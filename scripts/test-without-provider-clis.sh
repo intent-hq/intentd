@@ -5,15 +5,20 @@
 #   e.g. scripts/test-without-provider-clis.sh cargo nextest run -p intent-services
 #
 # CI runners install Node but none of the provider CLIs (codex, claude,
-# opencode, auggie, ...). A test that reaches provider discovery passes on a
-# developer machine that has them and fails on CI (intentd#2462). This script
-# reproduces CI's view locally: inside a private mount namespace (bubblewrap)
-# every provider CLI the daemon could discover is masked with /dev/null and
-# the provider home folders (~/.codex, ~/.claude, ...) are replaced by empty
-# tmpfs mounts. Nothing outside the namespace changes. Daemons spawned by
-# e2e tests get an empty user specialists folder, as on CI (unit tests never
-# read the real one). Node stays visible, as on CI: a version-manager shim
-# shared with node/npx (Volta, mise) is left alone and reported instead.
+# opencode, auggie, ...) and have no global Git config (~/.gitconfig) or
+# GIT_AUTHOR_*/GIT_COMMITTER_* environment variables. A test that reaches
+# provider discovery or relies on host Git identity passes on a developer
+# machine and fails on CI (intentd#2462, intentd#4125). This script reproduces
+# CI's view locally: inside a private mount namespace (bubblewrap) every
+# provider CLI the daemon could discover is masked with /dev/null, the
+# provider home folders (~/.codex, ~/.claude, ...) and XDG Git config folders
+# (~/.config/git, $XDG_CONFIG_HOME/git) are replaced by empty tmpfs mounts,
+# host ~/.gitconfig and system gitconfig files are masked with an empty file, and
+# inherited Git config/identity env vars are unset. Nothing outside the
+# namespace changes. Daemons spawned by e2e tests get an empty user
+# specialists folder, as on CI (unit tests never read the real one). Node
+# stays visible, as on CI: a version-manager shim shared with node/npx (Volta,
+# mise) is left alone and reported instead.
 #
 # Mark a provider installed in a test with intent-services'
 # test_support::provider_installed instead of relying on the host.
@@ -204,8 +209,68 @@ for home_dir in "${PROVIDER_HOMES[@]}"; do
   args+=(--tmpfs "$home_path")
 done
 
+# Hide host global, XDG and system Git config so local runs match CI runners,
+# which have no ~/.gitconfig (intentd#4125). Masking in the mount namespace
+# catches both the git CLI and libgit2 (Repository::open does not read
+# GIT_CONFIG_GLOBAL), while leaving tests free to set a temp HOME/.gitconfig.
+# Bind a real 0-byte file (not /dev/null: bwrap's MS_NODEV makes opening a
+# bind-mounted device return EACCES, which makes git abort config reads).
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/intentd-no-provider-clis.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
+empty_gitconfig="$scratch/empty-gitconfig"
+: >"$empty_gitconfig"
+
+git_config_files=("$HOME/.gitconfig" /etc/gitconfig /usr/local/etc/gitconfig)
+if command -v git >/dev/null 2>&1; then
+  git_exec_path=$(git --exec-path 2>/dev/null || true)
+  if [[ -n "$git_exec_path" ]]; then
+    git_config_files+=("$git_exec_path/../../etc/gitconfig")
+  fi
+fi
+declare -A masked_git=()
+for git_cfg in "${git_config_files[@]}"; do
+  [[ -e "$git_cfg" ]] || continue
+  real=$(readlink -f "$git_cfg")
+  [[ -f "$real" && -z "${masked[$real]:-}" && -z "${masked_git[$real]:-}" ]] || continue
+  masked_git[$real]=1
+  args+=(--ro-bind "$empty_gitconfig" "$real")
+done
+git_config_dirs=("$HOME/.config/git")
+if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
+  git_config_dirs+=("$XDG_CONFIG_HOME/git")
+fi
+declare -A masked_git_dirs=()
+for git_dir in "${git_config_dirs[@]}"; do
+  [[ -d "$git_dir" ]] || continue
+  git_dir_real=$(cd "$git_dir" && pwd -P)
+  [[ -z "${masked_git_dirs[$git_dir_real]:-}" ]] || continue
+  case "$repo_root/" in "$git_dir_real"/*)
+    echo "test-without-provider-clis: keeping $git_dir (it contains $repo_root)" >&2
+    continue ;;
+  esac
+  case "$cwd_real/" in "$git_dir_real"/*)
+    echo "test-without-provider-clis: keeping $git_dir (it contains $cwd_real)" >&2
+    continue ;;
+  esac
+  masked_git_dirs[$git_dir_real]=1
+  args+=(--tmpfs "$git_dir_real")
+done
+git_env_vars=(
+  GIT_CONFIG_GLOBAL
+  GIT_CONFIG_SYSTEM
+  GIT_CONFIG_NOSYSTEM
+  GIT_CONFIG_PARAMETERS
+  GIT_CONFIG_COUNT
+  GIT_AUTHOR_NAME
+  GIT_AUTHOR_EMAIL
+  GIT_COMMITTER_NAME
+  GIT_COMMITTER_EMAIL
+  EMAIL
+)
+for var in "${git_env_vars[@]}" "${!GIT_CONFIG_KEY_@}" "${!GIT_CONFIG_VALUE_@}"; do
+  args+=(--unsetenv "$var")
+done
+
 mkdir -p "$scratch/user-specialists"
 args+=(--setenv INTENTD_USER_SPECIALISTS_DIR "$scratch/user-specialists")
 if [[ "${HIDE_NODE:-0}" == 1 ]]; then
@@ -221,11 +286,15 @@ if [[ "${SKIP_SELF_CHECK:-0}" == 1 ]]; then self_check=skipped; fi
 # not just the immediate command.
 args+=(--setenv INTENTD_PROVIDER_CLIS_HIDDEN "$self_check" --unshare-pid --proc /proc --die-with-parent)
 
-echo "test-without-provider-clis: hiding ${#masked[@]} CLI file(s) and provider home folders" >&2
+echo "test-without-provider-clis: hiding ${#masked[@]} CLI file(s), provider home folders, and host git config" >&2
 if [[ "${SKIP_SELF_CHECK:-0}" != 1 ]]; then
   (cd "$repo_root" && bwrap "${args[@]}" cargo test --quiet -p intent-providers --lib \
     -- --ignored --exact provider_cli_guard::no_provider_cli_visible) ||
     die "self-check failed: a provider CLI is still visible (see the test output above)"
+  if command -v git >/dev/null 2>&1; then
+    leaked_git=$(bwrap "${args[@]}" git -C / config --show-origin --list 2>/dev/null || true)
+    [[ -z "$leaked_git" ]] || die "self-check failed: host git config is still visible: $leaked_git"
+  fi
 fi
 # Foreground, so a terminal Ctrl-C reaches the whole sandboxed run. A
 # supervisor that signals only this script kills it, and --die-with-parent

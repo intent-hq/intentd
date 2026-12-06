@@ -188,7 +188,12 @@ pub fn add_submodule(worktree: &Path, child_worktree: &Path, sub_rel: &str) {
     // remove it so the local clone below can populate a clean directory.
     let mut sm = repo.submodule(&url, Path::new(sub_rel), true).unwrap();
     let _ = std::fs::remove_dir_all(&sub_path);
-    Repository::clone(&url, &sub_path).unwrap();
+    let sub_repo = Repository::clone(&url, &sub_path).unwrap();
+    {
+        let mut cfg = sub_repo.config().unwrap();
+        cfg.set_str("user.name", "Test").unwrap();
+        cfg.set_str("user.email", "test@example.com").unwrap();
+    }
     sm.add_to_index(true).unwrap();
     sm.add_finalize().unwrap();
 
@@ -211,4 +216,22 @@ pub fn add_submodule(worktree: &Path, child_worktree: &Path, sub_rel: &str) {
         &parent_refs,
     )
     .unwrap();
+}
+
+#[test]
+fn add_submodule_seeds_local_identity() {
+    let parent = init_repo("sub-ident-parent");
+    commit_file(parent.path(), "README.md", "parent\n");
+    let child = init_repo("sub-ident-child");
+    commit_file(child.path(), "lib.rs", "child\n");
+    add_submodule(parent.path(), child.path(), "sub");
+
+    let sub_repo = Repository::open(parent.path().join("sub")).unwrap();
+    let local = sub_repo
+        .config()
+        .unwrap()
+        .open_level(git2::ConfigLevel::Local)
+        .unwrap();
+    assert_eq!(local.get_string("user.name").unwrap(), "Test");
+    assert_eq!(local.get_string("user.email").unwrap(), "test@example.com");
 }
