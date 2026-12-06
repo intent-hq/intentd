@@ -3234,14 +3234,10 @@ impl Runner {
                         handshake
                     }
                     Err(error) => {
-                        let stderr: Vec<String> = connection
-                            .recent_stderr()
-                            .into_iter()
-                            .map(|line| agent.redactor.text(line))
-                            .collect();
-                        let timed_out = matches!(
-                            &error,
-                            intent_acp::AcpError::Timeout(method) if method == "initialize"
+                        let stderr = redacted_recent_stderr(connection, &agent.redactor);
+                        let timed_out = matches!(&error, intent_acp::AcpError::Timeout(_));
+                        let error_summary = intent_git::redact::redact_credentials(
+                            &agent.redactor.text(error.to_string()),
                         );
                         tracing::warn!(
                             agent = %agent.id,
@@ -3249,11 +3245,12 @@ impl Runner {
                             attempt = attempt_num,
                             pid,
                             timed_out,
+                            error = %error_summary,
                             elapsed_ms = elapsed_ms(launch_started),
                             step_ms = elapsed_ms(init_started),
                             stderr_lines = stderr.len(),
                             stderr = ?stderr,
-                            "node: agent start step initialize failed"
+                            "node: agent start step handshake failed"
                         );
                         return Err(error);
                     }
@@ -3332,7 +3329,20 @@ impl Runner {
                 }
             },
             status = child.wait() => {
-                return Outcome::ExitedAtStart(status.ok().and_then(|s| s.code()), None);
+                let code = status.ok().and_then(|s| s.code());
+                let stderr = redacted_recent_stderr(connection, &agent.redactor);
+                tracing::warn!(
+                    agent = %agent.id,
+                    provider = %agent.provider,
+                    attempt = attempt_num,
+                    pid,
+                    exit_code = ?code,
+                    elapsed_ms = elapsed_ms(launch_started),
+                    stderr_lines = stderr.len(),
+                    stderr = ?stderr,
+                    "node: provider exited during agent start"
+                );
+                return Outcome::ExitedAtStart(code, None);
             }
             _ = &mut *stop => return Outcome::Stopped,
         };
@@ -3374,7 +3384,20 @@ impl Runner {
                 Err(error) => return Outcome::StartFailed(error.to_string(), false),
             },
             status = child.wait() => {
-                return Outcome::ExitedAtStart(status.ok().and_then(|s| s.code()), None);
+                let code = status.ok().and_then(|s| s.code());
+                let stderr = redacted_recent_stderr(connection, &agent.redactor);
+                tracing::warn!(
+                    agent = %agent.id,
+                    provider = %agent.provider,
+                    attempt = attempt_num,
+                    pid,
+                    exit_code = ?code,
+                    elapsed_ms = elapsed_ms(launch_started),
+                    stderr_lines = stderr.len(),
+                    stderr = ?stderr,
+                    "node: provider exited during agent start"
+                );
+                return Outcome::ExitedAtStart(code, None);
             }
             _ = &mut *stop => return Outcome::Stopped,
         };
@@ -4224,6 +4247,22 @@ fn signed_out_error(provider: &str) -> String {
         "{}: {name} isn't signed in on this machine, and Default sends no sign-in of its own. Sign in to {name} on this machine, or pick a profile with an API key or token that is marked for remote machines.",
         codes::SIGNED_OUT
     )
+}
+
+/// Redact and cap recent provider stderr lines for start-failure diagnostics.
+fn redacted_recent_stderr(connection: &Connection, redactor: &Redactor) -> Vec<String> {
+    connection
+        .recent_stderr()
+        .into_iter()
+        .map(|line| {
+            let line = intent_git::redact::redact_credentials(&redactor.text(line));
+            let mut end = line.len().min(EXIT_DETAIL_MAX);
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line[..end].to_owned()
+        })
+        .collect()
 }
 
 /// Why an agent exited, as a turn refused after it says: the start failure

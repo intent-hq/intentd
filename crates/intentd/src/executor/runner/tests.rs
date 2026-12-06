@@ -899,9 +899,11 @@ fn node_runner_default_warm_npx_timeout_matches_local_npx_budget() {
     let dir = tempfile::tempdir().unwrap();
     let h = harness_with(dir.path().join("node"), 1, &[]);
     h.runner.adopt_head(Some("hs-1"), &[]);
+    let expected_warm_npx =
+        intent_acp::initialize_timeout().max(intent_acp::NPX_INITIALIZE_TIMEOUT);
     assert!(h.runner.initialize_timeout(false, true) >= COLD_INITIALIZE_TIMEOUT);
-    assert!(h.runner.initialize_timeout(false, true) >= intent_acp::NPX_INITIALIZE_TIMEOUT);
-    assert!(h.runner.initialize_timeout(true, true) >= intent_acp::NPX_INITIALIZE_TIMEOUT);
+    assert_eq!(h.runner.initialize_timeout(false, true), expected_warm_npx);
+    assert_eq!(h.runner.initialize_timeout(true, true), expected_warm_npx);
     assert_eq!(
         h.runner.initialize_timeout(false, false),
         intent_acp::initialize_timeout()
