@@ -1009,7 +1009,7 @@ impl PgStore {
         .bind(machine.platform.as_ref().map(encode).transpose()?)
         .bind(machine.capabilities.as_ref().map(encode).transpose()?)
         .bind(&machine.observed_at)
-        .bind(machine.state.as_str())
+        .bind(machine.state.db_str())
         .bind(&machine.added_at)
         .bind(&machine.last_connected_at)
         .bind(machine.node_protocol.map(i64::from))
@@ -1152,7 +1152,7 @@ impl PgStore {
         let done =
             sqlx::query("UPDATE exposed_machine SET state = $2 WHERE tenant_id = $1 AND id = $3")
                 .bind(self.tenant())
-                .bind(state.as_str())
+                .bind(state.db_str())
                 .bind(id)
                 .execute(&mut *tx)
                 .await

@@ -700,7 +700,7 @@ pub(crate) async fn add_machine(
         platform: Some(welcome.capabilities.platform),
         capabilities: Some(welcome.capabilities.clone()),
         observed_at: Some(welcome.capabilities.observed_at.clone()),
-        state: RemoteMachineState::Disconnected,
+        state: RemoteMachineState::Standby,
         added_at: previous
             .as_ref()
             .map_or_else(|| now.clone(), |row| row.added_at.clone()),

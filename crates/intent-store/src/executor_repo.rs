@@ -698,7 +698,7 @@ impl crate::SqliteStore {
         .bind(machine.platform.as_ref().map(encode).transpose()?)
         .bind(machine.capabilities.as_ref().map(encode).transpose()?)
         .bind(&machine.observed_at)
-        .bind(machine.state.as_str())
+        .bind(machine.state.db_str())
         .bind(&machine.added_at)
         .bind(&machine.last_connected_at)
         .bind(machine.node_protocol.map(i64::from))
@@ -880,7 +880,7 @@ impl crate::SqliteStore {
     ) -> Result<bool> {
         resting(state)?;
         let done = sqlx::query("UPDATE exposed_machine SET state = ? WHERE id = ?")
-            .bind(state.as_str())
+            .bind(state.db_str())
             .bind(id)
             .execute(self.write_pool())
             .await

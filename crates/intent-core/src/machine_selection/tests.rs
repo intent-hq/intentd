@@ -74,7 +74,7 @@ fn machine(id: &str, caps: Option<MachineCapabilities>) -> ExposedMachine {
         platform: caps.as_ref().map(|c| c.platform),
         observed_at: caps.as_ref().map(|c| c.observed_at.clone()),
         capabilities: caps,
-        state: RemoteMachineState::Disconnected,
+        state: RemoteMachineState::Standby,
         added_at: "2026-10-01T00:00:00Z".into(),
         last_connected_at: None,
         node_protocol: None,
@@ -1151,6 +1151,11 @@ fn stable_help_lists_identity_only_in_the_users_order() {
     assert!(reference.contains(
         "\n  ws.agent.machineModels(nodeId?, { provider?, model? }?) → { machines }  // Experimental."
     ));
+    assert!(
+        reference.contains("`standby` (ready on demand"),
+        "{reference}"
+    );
+    assert!(!reference.contains("`disconnected`"), "{reference}");
     assert!(reference.contains("To run an agent on one, pass `placement"));
     assert!(reference.contains("`ws.agent.setModel` can switch it"));
     assert_eq!(reference.lines().last(), Some(REMOTE_LONG_COMMANDS_HINT));
@@ -1778,6 +1783,7 @@ fn load_aware_help_points_at_each_machines_load() {
     )));
     for doc in [
         "→ { machines, local? }  // Experimental.",
+        "`standby` (ready on demand",
         "`load: { runningAgents, agentCap, cpuPercent?, memoryUsedBytes?, memoryTotalBytes?, loadAveragePercent? }`",
         "`runningAgents` (this backend's agents there)",
         "`local` is this backend's host in the same shape, counting every agent it runs",
@@ -1787,6 +1793,7 @@ fn load_aware_help_points_at_each_machines_load() {
     ] {
         assert!(reference.contains(doc), "{doc} missing: {reference}");
     }
+    assert!(!reference.contains("`disconnected`"), "{reference}");
     assert!(reference.contains("To run an agent on one, pass `placement"));
     assert_eq!(reference.lines().last(), Some(REMOTE_LONG_COMMANDS_HINT));
     for live in [FRESH, "2026-10-30", "signed-in", "opus", "last seen"] {
