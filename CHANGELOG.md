@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.359] - 2026-12-06
+
+### 🚀 Features
+
+- *(assistant)* Serve the app guide on demand through ws.help ([#4095](https://github.com/intent-hq/intentd/pull/4095))
+
+
 ## [0.11.358] - 2026-12-05
 
 ### 🐛 Bug Fixes
