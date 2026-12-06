@@ -647,8 +647,9 @@ Code or a provider whose catalog lists a login command. These buttons run that c
 in Intent's terminal drawer, and the drawer closes when the card's check passes.
 Otherwise the card shows a plain status: send the user to the provider's docs, linked
 from the card, to run the command in a terminal. A sign-in link clicked in that drawer
-opens in the system browser (older versions may differ: the click did nothing and
-required opening the link from a workspace terminal).
+opens the link menu (**Open in browser** and **Copy link**); older versions may differ
+(they opened it directly in the system browser, or did nothing and required opening the
+link from a workspace terminal).
 
 Pending frontend release: on Intent OS, which has no system browser, every web link
 Intent would send to the system browser (sign-in and help links, "open externally",
@@ -1860,15 +1861,20 @@ unavailable, use **Open file on GitHub** when offered or **Review on GitHub**.
 
 Clicking a GitHub issue or pull request link in a chat, a note, a terminal, or script
 output opens the link menu (when **GitHub link behavior** is **Show choices**, the
-default); in root and onboarding terminals the menu omits **Open in app**. If another
-workspace worked on that PR, the last menu item is **Open in original workspace**, which
-opens it; with several such workspaces it opens a submenu of their names, most recent
-first. Archived workspaces are included, and the submenu marks them **Archived**. Intent
-links a PR to a workspace when it discovers the PR on that workspace's branch or one of
-its submodules, or when an agent (on this computer or a remote machine) opens it with
-`gh pr create` in one of its submodules; such a PR stays listed after the agent leaves
-that branch. PRs seen only before this feature shipped are not linked until Intent sees
-them again; older versions may differ.
+default). In terminals and script output, clicking any other `http` or `https` link
+(including sign-in, `localhost`, and `daemon.localhost` links) also opens the link menu
+with **Open in browser**, **Open in app**, and **Copy link**; root and onboarding
+terminals omit **Open in app**, and popped-out tab windows open directly in the system
+browser. Hold **⌘** (**Ctrl** on Windows and Linux) while clicking a terminal link to
+open it directly in the workspace browser. If another workspace worked on a clicked PR,
+the last menu item is **Open in original workspace**, which opens it; with several such
+workspaces it opens a submenu of their names, most recent first. Archived workspaces
+are included, and the submenu marks them **Archived**. Intent links a PR to a workspace
+when it discovers the PR on that workspace's branch or one of its submodules, or when an
+agent (on this computer or a remote machine) opens it with `gh pr create` in one of its
+submodules; such a PR stays listed after the agent leaves that branch. PRs seen only
+before this feature shipped are not linked until Intent sees them again; older versions
+may differ.
 
 ## Rename a workspace
 
@@ -2360,17 +2366,18 @@ If the page closed itself, its empty page shows the message and **Retry** direct
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/features/navigation/link-handler.ts; src/features/terminal/TerminalAdapter.ts; src/lib/components/terminal/ScriptOutputViewer.svelte; src/lib/components/ui/tooltip/LinkTooltip.svelte; src/shared/utils/link-helpers.ts; messages/en.json. -->
 
-In a workspace, clicking a `daemon.localhost` or `client.localhost` link in a chat,
-a note, a terminal, or script output opens it in the workspace browser, not the system
-browser: only Intent resolves these names, `daemon.localhost` to the daemon's machine
-and `client.localhost` to yours. In workspace terminals and script output, non-auth
-`localhost`, `127.0.0.1`, and `[::1]` links also open in the workspace browser so
-remote-daemon dev servers auto-tunnel; sign-in/OAuth callbacks still open in the system
-browser. Hovering a `daemon.localhost` or `client.localhost` link in chat or a note
-shows **Click to open in app**. Most other web links open in the system browser unless
-you hold **⌘** (**Ctrl** on Windows and Linux) while clicking. Outside a workspace,
-such as in Settings or a root terminal, these links open in the system browser. Older
-versions may differ.
+In a workspace, clicking a `daemon.localhost` or `client.localhost` link in a chat or a
+note opens it in the workspace browser, not the system browser: only Intent resolves
+these names, `daemon.localhost` to the daemon's machine and `client.localhost` to yours.
+Hovering one in chat or a note shows **Click to open in app**. Most other web links in
+chat and notes open in the system browser unless you hold **⌘** (**Ctrl** on Windows
+and Linux) while clicking. In terminals and script output, clicking any `http` or
+`https` link (including `daemon.localhost` and `localhost`) opens the link menu so you
+can choose **Open in app** (which tunnels remote-daemon dev servers), **Open in
+browser**, or **Copy link**, and holding **⌘** (**Ctrl** on Windows and Linux) opens it
+directly in the workspace browser; popped-out tab windows open links in the system
+browser. Outside a workspace, such as in Settings or a root terminal, **Open in app**
+is unavailable and direct opens use the system browser. Older versions may differ.
 
 ## View images in desktop browser popups
 
