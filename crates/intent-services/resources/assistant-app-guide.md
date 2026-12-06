@@ -322,7 +322,7 @@ Open Settings and use these sidebar labels (English labels shown):
 | Token Savings | RTK, tool output and retention, agent features, tool approvals | `/settings?tab=token-savings#cli-optimization` |
 | Machines | Local machine, connected backend and saved remote connections | `/settings?tab=devices#devices` |
 | Mobile | Intent Mobile pairing and Remote Access | `/settings?tab=mobile#mobile` |
-| General | Notifications, updates, external apps, GitHub link behavior | `/settings?tab=app-behavior#notifications` |
+| General | Notifications, updates, external apps, terminal and GitHub link behavior | `/settings?tab=app-behavior#notifications` |
 | Appearance | Theme, colors, language, fonts, and chat display | `/settings?tab=display#theme` |
 | Performance | Animations and effects, agent backend | `/settings?tab=performance#agent-backend` |
 | Inputs | Notch, voice dictation, autocomplete, keyboard shortcuts, hardware | `/settings?tab=input#keyboard-shortcuts` |
@@ -655,9 +655,10 @@ Code or a provider whose catalog lists a login command. These buttons run that c
 in Intent's terminal drawer, and the drawer closes when the card's check passes.
 Otherwise the card shows a plain status: send the user to the provider's docs, linked
 from the card, to run the command in a terminal. A sign-in link clicked in that drawer
-opens the link menu (**Open in browser** and **Copy link**); older versions may differ
-(they opened it directly in the system browser, or did nothing and required opening the
-link from a workspace terminal).
+follows the **Terminal links** setting (see the link menu section): with the default,
+**Open in browser**, it opens in the system browser, and right-clicking it shows **Open in
+browser** and **Copy link**. Older versions may differ (they showed the link menu, or did
+nothing and required opening the link from a workspace terminal).
 
 Pending frontend release: on Intent OS, which has no system browser, every web link
 Intent would send to the system browser (sign-in and help links, "open externally",
@@ -1865,16 +1866,23 @@ expand its diff in place. Multiple files
 can stay open, and the preview scrolls through them together. If a patch is
 unavailable, use **Open file on GitHub** when offered or **Review on GitHub**.
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/features/navigation/{LinkActionMenu.svelte,link-action-menu-state.svelte.ts,link-handler.ts}; src/features/terminal/TerminalAdapter.ts; src/lib/components/terminal/ScriptOutputViewer.svelte; messages/en.json. Daemon: workspace.findByPullRequest, packages/intentd/crates/intent-store/migrations/0161_pull_request_workspace.sql. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/navigation/{LinkActionMenu.svelte,link-action-menu-state.svelte.ts,link-handler.ts}; src/features/terminal/TerminalAdapter.ts; src/features/terminal/utils/terminal-link.ts; src/lib/components/settings/{TerminalLinkSettings,GitHubLinkSettings}.svelte; src/lib/components/terminal/ScriptOutputViewer.svelte; messages/en.json. Daemon: workspace.findByPullRequest, packages/intentd/crates/intent-store/migrations/0161_pull_request_workspace.sql. -->
 
-Clicking a GitHub issue or pull request link in a chat, a note, a terminal, or script
-output opens the link menu (when **GitHub link behavior** is **Show choices**, the
-default). In terminals and script output, clicking any other `http` or `https` link
-(including sign-in, `localhost`, and `daemon.localhost` links) also opens the link menu
-with **Open in browser**, **Open in app**, and **Copy link**; root and onboarding
-terminals omit **Open in app**, and popped-out tab windows open directly in the system
-browser. Hold **⌘** (**Ctrl** on Windows and Linux) while clicking a terminal link to
-open it directly in the workspace browser. If another workspace worked on a clicked PR,
+Clicking a GitHub issue or pull request link in a chat or a note opens the link menu
+(when **GitHub issues and pull requests** in **Settings → General → Links** is **Show
+choices**, the default). In terminals and script output, a plain click on an `http` or
+`https` link does what **Terminal links** in the same card says: **Open in browser** (the
+default), **Show choices**, **Open in app**, or **Copy link**. A GitHub issue or pull
+request setting other than **Show choices** takes precedence for those links.
+When that plain-click action opens a link from a workspace terminal, `daemon.localhost`
+links open in the app (the system browser cannot reach them), and with **Open in app**
+sign-in links open in the system browser.
+Right-click a terminal link (or **Ctrl**-click on macOS) for the link menu with **Open in
+browser**, **Open in app**, and **Copy link**; root and onboarding terminals omit **Open
+in app**, and popped-out tab windows open directly in the system browser. Hold **⌘**
+(**Ctrl** on Windows and Linux) while clicking a terminal link to open it directly in the
+workspace browser. Older versions may differ: they showed the link menu on every plain
+click and ignored right-clicks. If another workspace worked on a clicked PR,
 the last menu item is **Open in original workspace**, which opens it; with several such
 workspaces it opens a submenu of their names, most recent first. Archived workspaces
 are included, and the submenu marks them **Archived**. Intent links a PR to a workspace
