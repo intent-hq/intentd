@@ -7,7 +7,9 @@ use intent_core::{AgentId, AgentStatus, Error, NoteId, WorkspaceApi, WorkspaceId
 use serde_json::json;
 
 use super::tests::{create_agent, link_child, seed_active_pr_monitor, seed_task, setup};
-use crate::hand_off::{fail_hand_off_step, HandOffParams, HandOffStep};
+use crate::hand_off::{
+    fail_hand_off_at, fail_hand_off_step, HandOffFault, HandOffParams, HandOffStep,
+};
 use crate::Services;
 
 fn params(from: &AgentId, message: &str) -> HandOffParams {
@@ -325,4 +327,72 @@ async fn kickoff_is_stamped_with_the_calling_person() {
         "{:?}",
         kickoff.metadata
     );
+}
+
+/// Step 1 is all-or-nothing (PROTOCOL §5.5: "When step 1 fails, nothing
+/// changed and the call errors"): a kickoff the send path rejects leaves no
+/// successor behind, and the source keeps its work.
+#[intent_test_macros::daemon_test]
+async fn a_rejected_kickoff_leaves_no_successor() {
+    let (_t, svc, ws) = setup().await;
+    let source = create_agent(&svc, &ws, "Keeper").await;
+    seed_active_pr_monitor(&svc, &ws, &source, 9).await;
+    let bad = HandOffParams {
+        // Neither `data` nor `attachmentId`: refused by the send.
+        image_blocks: Some(json!([{ "type": "image", "mimeType": "image/png" }])),
+        ..params(&source, "kickoff")
+    };
+    let err = svc
+        .agent_hand_off_op(bad)
+        .await
+        .expect_err("kickoff refused");
+    assert!(matches!(err, Error::InvalidParams(_)), "{err:?}");
+    let agents = svc.agent_list(ws.clone()).await.unwrap();
+    assert_eq!(agents.len(), 1, "no stray successor: {agents:?}");
+    assert_eq!(
+        svc.store
+            .list_pr_monitors_by_agent(&source)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let kept = svc.store.get_agent_session_summary(&source).await.unwrap();
+    assert!(kept.retired_at.is_none());
+}
+
+/// Step 1 still changes nothing when the send fails after the successor
+/// was created: the successor is deleted, no record is kept under the key,
+/// and a retry with the same key creates exactly one agent and finishes.
+#[intent_test_macros::daemon_test]
+async fn a_failed_kickoff_send_deletes_the_successor_and_a_retry_creates_one() {
+    let (_t, svc, ws) = setup().await;
+    let source = create_agent(&svc, &ws, "Retry").await;
+    let keyed = HandOffParams {
+        idempotency_key: Some("k-send".into()),
+        ..params(&source, "KICKOFF-ONCE")
+    };
+    fail_hand_off_at(&source, HandOffFault::KickoffSend);
+    svc.agent_hand_off_op(keyed.clone())
+        .await
+        .expect_err("kickoff send rejected");
+    let agents = svc.agent_list(ws.clone()).await.unwrap();
+    assert_eq!(agents.len(), 1, "no successor exists: {agents:?}");
+    assert_eq!(agents[0].id, source);
+
+    let result = svc.agent_hand_off_op(keyed).await.expect("retry");
+    assert_eq!(result["retired"], true, "{result}");
+    let to = AgentId::from(result["agentId"].as_str().unwrap());
+    let agents = svc.agent_list(ws.clone()).await.unwrap();
+    assert_eq!(
+        agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>(),
+        vec![to.clone()],
+        "exactly one successor, source retired"
+    );
+    let kickoffs: Vec<_> = user_turns(&svc, &to)
+        .await
+        .into_iter()
+        .filter(|t| t.contains("KICKOFF-ONCE"))
+        .collect();
+    assert_eq!(kickoffs.len(), 1, "one kickoff: {kickoffs:?}");
 }

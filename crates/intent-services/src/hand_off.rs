@@ -10,6 +10,11 @@
 //! and moved categories stay moved. Retirement is skipped when a transfer
 //! failed or the source has a descendant still running a turn.
 //!
+//! Step 1 is all-or-nothing: the kickoff's attachments are validated before
+//! the successor is created, and a successor whose kickoff the send path
+//! still rejects is deleted before the call errors, so a failed step 1
+//! leaves nothing behind and records nothing.
+//!
 //! With an `idempotencyKey` the call is replayable: the successor is
 //! recorded under (caller, source, key) right after the kickoff is sent, and
 //! the whole result once every step succeeded. Both records are read before
@@ -326,6 +331,12 @@ impl Services {
                 .flatten()
         });
         let placement = params.placement.clone().or(lite.placement);
+        // The send path's own attachment checks, run before anything is
+        // created so a malformed kickoff changes nothing.
+        crate::agent_ops::validate_file_blocks(METHOD, params.file_blocks.as_ref())?;
+        crate::agent_ops::validate_image_blocks(METHOD, params.image_blocks.as_ref())?;
+        self.validate_image_block_refs(METHOD, params.image_blocks.as_ref())
+            .await?;
         let extra = intent_core::AgentCreateExtra {
             provider,
             reasoning_effort,
@@ -350,21 +361,43 @@ impl Services {
             .ok_or_else(|| Error::Internal("agent.create returned no agent id".into()))?
             .to_string();
         let agent_name = agent["name"].as_str().unwrap_or(&source.name).to_string();
-        self.agent_send_message(
-            workspace_id.clone(),
-            AgentId::from(agent_id.as_str()),
-            params.message.clone(),
-            None,
-            params.image_blocks.clone(),
-            params.file_blocks.clone(),
-            None,
-            params.note_ids.clone(),
-            None,
-            params.context_references.clone(),
-            None,
-            MessageOrigin::User,
-        )
-        .await?;
+        let successor_id = AgentId::from(agent_id.as_str());
+        let sent = match hand_off_fault(from, HandOffFault::KickoffSend) {
+            Ok(()) => {
+                self.agent_send_message(
+                    workspace_id.clone(),
+                    successor_id.clone(),
+                    params.message.clone(),
+                    None,
+                    params.image_blocks.clone(),
+                    params.file_blocks.clone(),
+                    None,
+                    params.note_ids.clone(),
+                    None,
+                    params.context_references.clone(),
+                    None,
+                    MessageOrigin::User,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = sent {
+            // Step 1 changes nothing when it fails: delete the successor
+            // outright (no retirement, no grace window).
+            if let Err(delete) = self
+                .agent_delete_op(successor_id, Some(workspace_id.clone()))
+                .await
+            {
+                tracing::warn!(
+                    from = %from,
+                    successor = %agent_id,
+                    error = %delete,
+                    "hand-off: deleting the successor of a rejected kickoff failed"
+                );
+            }
+            return Err(e);
+        }
         Ok(Successor {
             agent_id,
             agent_name,
@@ -477,5 +510,46 @@ fn hand_off_failpoint(from: &AgentId, step: HandOffStep) -> Result<()> {
     reason = "the test build injects failures here"
 )]
 fn hand_off_failpoint(_from: &AgentId, _step: HandOffStep) -> Result<()> {
+    Ok(())
+}
+
+/// A one-shot fault inside a step (test builds only): it fires once, so a
+/// keyed retry runs clean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandOffFault {
+    /// The kickoff send fails after the successor was created.
+    KickoffSend,
+}
+
+#[cfg(test)]
+static FAULTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, HandOffFault>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Make `fault` fire once for the next hand-off of `from` (test builds only).
+#[cfg(test)]
+pub(crate) fn fail_hand_off_at(from: &AgentId, fault: HandOffFault) {
+    FAULTS
+        .lock()
+        .expect("hand-off faults poisoned")
+        .insert(from.0.clone(), fault);
+}
+
+#[cfg(test)]
+fn hand_off_fault(from: &AgentId, fault: HandOffFault) -> Result<()> {
+    let mut faults = FAULTS.lock().expect("hand-off faults poisoned");
+    if faults.get(&from.0) == Some(&fault) {
+        faults.remove(&from.0);
+        return Err(Error::Internal(format!("injected {fault:?} failure")));
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the test build injects failures here"
+)]
+fn hand_off_fault(_from: &AgentId, _fault: HandOffFault) -> Result<()> {
     Ok(())
 }
