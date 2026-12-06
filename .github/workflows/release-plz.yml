@@ -281,3 +281,27 @@ jobs:
     runs-on: ${{ fromJSON(needs.runner-route.outputs.runners || '{}')['ubuntu-24.04'] || fromJSON('["ubuntu-24.04"]') }}
     steps:
       - run: echo 'Release-plz confirmed no release is needed for this commit.'
+
+  # release-plz never tags the sitter (release-plz.toml): push
+  # sitter-v<version> at the Release-PR merge that introduced the version, so
+  # release-sitter.yml publishes it (intentd#4072's fix sat unreleased for two
+  # months behind a hand-pushed tag). A separate job, so a tag failure never
+  # marks the daemon's release job failed, and it still runs when that job
+  # fails. The RELEASE_PLZ_TOKEN checkout credentials make the push trigger
+  # release-sitter.yml (a GITHUB_TOKEN push would not). Every main push
+  # re-checks, so a missed tag is pushed on the next one.
+  release-sitter-tag:
+    name: Tag sitter release
+    needs: [release-plz-release, runner-route]
+    if: ${{ !cancelled() && github.repository_owner == 'intent-hq' }}
+    runs-on: ${{ fromJSON(needs.runner-route.outputs.runners || '{}')['ubuntu-24.04'] || fromJSON('["ubuntu-24.04"]') }}
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_PLZ_TOKEN }}
+      - name: Tag the sitter release
+        run: python3 -I -B scripts/sitter-release-tag.py
