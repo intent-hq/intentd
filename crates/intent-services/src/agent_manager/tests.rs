@@ -21606,6 +21606,109 @@ async fn image_reference_assembly_failure_preserves_retry_and_releases_worker() 
     mgr.stop(&id).await;
 }
 
+/// intentd#4095 review: an Assistant turn that fails before delivery leaves
+/// the app guide's rules and section list unsent, so the next delivered
+/// turn carries them, and only that one.
+#[tokio::test]
+async fn undelivered_assistant_turn_keeps_the_guide_list_for_the_next_turn() {
+    let (tmp, mgr, _bus) = manager_with_bus().await;
+    let mgr = Arc::new(mgr);
+    let (ws, id) = (WorkspaceId::chief(), AgentId::from("a-guide-undelivered"));
+    seed_agent(&mgr, &ws, &id).await;
+    let script = mock_agent_script();
+    let _env = EnvGuard::set_all(&[("MOCK_AGENT_SCRIPT_PATH", script.as_str())]);
+    set_session_provider(&mgr, &ws, &id, "mock").await;
+    let (_agent, log) = track_mock_agent_with_log(&mgr, &id, false);
+    mgr.handles
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .align_with_mock_for_test();
+    mgr.services
+        .store
+        .set_acp_session_id(&ws, &id, "acp-guide-undelivered")
+        .await
+        .unwrap();
+    let settle = || async {
+        timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            async {
+                while mgr.is_busy(&id) || mgr.slots.has_worker_for_test(&id) {
+                    tokio::task::yield_now().await;
+                }
+            },
+        )
+        .await
+        .expect("worker settles");
+    };
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "inspect the image".into(),
+        None,
+        super::TurnOptions {
+            image_blocks: Some(json!([{ "type": "image", "attachmentId": "att-guide-lost" }])),
+            ..super::TurnOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    settle().await;
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(method, _)| method != "session/prompt"));
+    let _ = mgr.services.dequeue_message(&id);
+    // A session/load resume keeps the provider session, which never saw
+    // the failed turn.
+    let (_resumed_agent, log) = track_mock_agent_with_log(&mgr, &id, true);
+    mgr.handles
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .align_with_mock_for_test();
+    mgr.start_session(
+        &id,
+        tmp.path.parent().unwrap().to_path_buf(),
+        intent_providers::find_provider("mock").unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let index = "\nSections (ws.help(\"guide.<section>\")):\n";
+    for (text, expects_index) in [("where is the QR code", true), ("thanks", false)] {
+        mgr.send_message(
+            id.clone(),
+            ws.clone(),
+            text.into(),
+            None,
+            super::TurnOptions::default(),
+        )
+        .await
+        .unwrap();
+        settle().await;
+        let calls = log.lock().unwrap();
+        let prompt = calls
+            .iter()
+            .rev()
+            .find(|(method, _)| method == "session/prompt")
+            .expect("turn reaches provider");
+        let delivered = prompt.1["prompt"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<String>();
+        assert!(delivered.contains(text));
+        assert!(delivered.contains("Intent app guide (sha256:"));
+        assert_eq!(delivered.contains(index), expects_index, "{text}");
+    }
+    mgr.stop(&id).await;
+}
+
 /// Prompt rendering (PROTOCOL §5.5): an attachment-reference file block
 /// becomes a `text` attachment notice naming the metadata and directing the
 /// model to `ws.file.getAttachment(attachmentId)`; a legacy inline-data file

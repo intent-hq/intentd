@@ -36,7 +36,8 @@ pub(super) fn steer_metadata(metadata: Option<Value>) -> Value {
 }
 
 /// The steer's text: the user content inside the same `Context:` block an
-/// ordinary turn gives `stdinContext` / `contextReferences`. Per-turn
+/// ordinary turn gives `stdinContext` / `contextReferences` (the Assistant's
+/// guide pointer, not its section list: the running turn has it). Per-turn
 /// decorations (snapshot line, role reminder, goal) are not repeated: the
 /// running turn already carries them.
 pub(super) fn steer_prompt(
@@ -44,7 +45,7 @@ pub(super) fn steer_prompt(
     content: &str,
     options: &TurnOptions,
 ) -> Vec<ContentBlock> {
-    let stdin_context = turn_stdin_context(workspace_id, options);
+    let stdin_context = turn_stdin_context(workspace_id, options, false);
     let text = crate::harness::latest().compose_turn_prompt(&crate::harness::TurnEnvelopeParams {
         first_turn_prepend: None,
         snapshot_line: None,
