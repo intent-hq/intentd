@@ -5928,6 +5928,36 @@ async fn providers_methods(
             let r = api.providers_catalog().await.map_err(domain_to_rpc)?;
             Ok(r)
         }
+        "providers.authFlow.start" => api
+            .provider_auth_flow_start(Value::Object(params.clone()))
+            .await
+            .map_err(domain_to_rpc),
+        "providers.authFlow.status" => {
+            let flow_id = opt_str(params, "flowId");
+            api.provider_auth_flow_status(flow_id)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "providers.authFlow.submitCode" => {
+            let flow_id = require_str_param(params, "flowId")?;
+            let code = require_str_param(params, "code")?;
+            api.provider_auth_flow_submit_code(flow_id, code)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "providers.authFlow.deliverCallback" => {
+            let flow_id = require_str_param(params, "flowId")?;
+            let query = require_str_param(params, "query")?;
+            api.provider_auth_flow_deliver_callback(flow_id, query)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "providers.authFlow.cancel" => {
+            let flow_id = opt_str(params, "flowId");
+            api.provider_auth_flow_cancel(flow_id)
+                .await
+                .map_err(domain_to_rpc)
+        }
         "providers.profiles.list" => {
             // Administrator-only, daemon-global (§5.54).
             let base = opt_str(params, "baseProviderId");

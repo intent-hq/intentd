@@ -131,6 +131,7 @@ pub mod checkout_transfer;
 mod claude_account_models;
 #[cfg(all(test, unix))]
 mod claude_adapter_contract;
+mod claude_auth_flow;
 mod clone_ops;
 pub mod codex_diagnostics;
 mod codex_session_title;
@@ -1497,6 +1498,10 @@ pub struct Services {
     /// returns the same codes. Shared across clones so the background poll
     /// task and every RPC handle observe the same slot.
     github_auth_flow: ProcessLocal<github_auth_ops::FlowState>,
+    /// Daemon-owned guided provider CLI auth flow (`providers.authFlow.*`,
+    /// PROTOCOL §5.62). Holds its own private `PtyHost` so auth PTYs never
+    /// appear in `terminal.*`. Shared across clones.
+    provider_auth_flow: ProcessLocal<claude_auth_flow::ProviderAuthFlowState>,
     collaboration_auth: ProcessLocal<collaboration_auth_ops::AuthState>,
     /// Test-only override for the GitHub login host the device flow talks to
     /// (`None` → `$INTENTD_GITHUB_LOGIN_BASE_URI` → `https://github.com`).
@@ -2444,6 +2449,10 @@ impl Services {
             github_auth_flow: ProcessLocal::new(
                 "github_auth_flow",
                 Arc::new(tokio::sync::Mutex::new(None)),
+            ),
+            provider_auth_flow: ProcessLocal::new(
+                "provider_auth_flow",
+                claude_auth_flow::ProviderAuthFlowState::new(),
             ),
             collaboration_auth: ProcessLocal::new(
                 "collaboration_auth",
@@ -9123,6 +9132,7 @@ impl Services {
         // Device-flow cancellation is cooperative: remove the generation and
         // join any in-flight token write/reconciliation instead of aborting it.
         self.github_auth_flow.lock().await.take();
+        self.provider_auth_flow.shutdown().await;
         {
             let acquire = self.gitlab_auth.lock();
             #[cfg(test)]
@@ -21220,6 +21230,10 @@ impl WorkspaceApi for Services {
             caps.insert("conversationGoal".into(), serde_json::json!(1));
             // Agent steer (§5.5 "Steering a running turn").
             caps.insert("agentSteer".into(), serde_json::json!(1));
+            // Guided provider auth flow (§5.62): regular daemons only.
+            if !self.orchestrator_mode() && !self.node_mode() {
+                caps.insert("providerAuthFlow".into(), serde_json::json!(1));
+            }
             Ok(serde_json::Value::Object(caps))
         })
     }
@@ -21267,6 +21281,43 @@ impl WorkspaceApi for Services {
             }
             Ok(catalog)
         })
+    }
+
+    fn provider_auth_flow_start(
+        &self,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.provider_auth_flow_start_impl(params))
+    }
+
+    fn provider_auth_flow_status(
+        &self,
+        flow_id: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.provider_auth_flow_status_impl(flow_id))
+    }
+
+    fn provider_auth_flow_submit_code(
+        &self,
+        flow_id: String,
+        code: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.provider_auth_flow_submit_code_impl(flow_id, code))
+    }
+
+    fn provider_auth_flow_deliver_callback(
+        &self,
+        flow_id: String,
+        query: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.provider_auth_flow_deliver_callback_impl(flow_id, query))
+    }
+
+    fn provider_auth_flow_cancel(
+        &self,
+        flow_id: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.provider_auth_flow_cancel_impl(flow_id))
     }
 
     fn provider_profiles_list(

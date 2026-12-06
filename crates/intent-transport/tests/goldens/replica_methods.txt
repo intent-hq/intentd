@@ -356,6 +356,11 @@ primitive.addReference local
 principal.list refuse
 principal.me refuse
 principal.revokeSelf refuse
+providers.authFlow.cancel refuse
+providers.authFlow.deliverCallback refuse
+providers.authFlow.start refuse
+providers.authFlow.status refuse
+providers.authFlow.submitCode refuse
 providers.catalog refuse
 providers.profiles.create refuse
 providers.profiles.delete refuse

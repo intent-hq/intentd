@@ -709,7 +709,11 @@ CLI with its own environment variables, for example a work and a personal accoun
 or a different endpoint. In **Settings → Providers**, open the ⋯ menu on Codex or
 Claude Code and choose **Add profile**, then a kind: **Different login**, **API key**
 (Claude Code only), **Token**, or **Advanced**. **Different login** creates a new
-sign-in folder under `~/intent/profiles/` on the daemon host. **Create & sign in**
+sign-in folder under `~/intent/profiles/` on the daemon host. For Claude Code, **Create & sign in**
+(and default Claude Code **Log in** or ⋯ → **Log In** on a Different-login profile) opens a guided
+in-app sign-in dialog that launches your browser and verifies your account without opening a
+terminal drawer, with a **Use terminal instead** option and manual code paste fallback (older
+versions open the bottom terminal drawer). For Codex, **Create & sign in**
 closes the dialog and runs the sign-in in the bottom terminal; the profile row shows
 **Waiting for sign-in…**, then a **Signed in** toast. Codex signs in with a one-time
 device code (`codex login --device-auth`) instead of a browser redirect; older versions
@@ -718,7 +722,9 @@ be turned on in ChatGPT → **Settings → Security** (or allowed by a workspace
 settings (instructions, MCP servers, skills). Later, ⋯ → **Log In** on a Different-login
 profile signs in again to the same folder. Removing that profile leaves its folder,
 with its saved login, on disk. **API key** saves an Anthropic key (optionally a custom
-endpoint); **Token** saves a `claude setup-token` token, or a Codex access token
+endpoint); **Token** saves a `claude setup-token` token — either via **Sign in with Claude**
+(guided browser sign-in that saves the token automatically; older versions require pasting it
+manually) or by pasting one — or a Codex access token
 (ChatGPT Business or Enterprise only). After **Create**, Intent runs a test prompt and
 shows **Key works** or **Key was rejected**. These kinds also unset inherited
 credentials that would otherwise win. Pending frontend release (not in current builds):

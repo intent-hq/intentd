@@ -2103,6 +2103,7 @@ const READ_ONLY_OWNER_LOCAL_READS: &[(&str, &[&str])] = &[
     ("presence.snapshot", &["presence"]),
     ("principal.list", &["principal_identity_refreshed_at"]),
     ("principal.me", &["principal_identity_refreshed_at"]),
+    ("providers.authFlow.status", &["provider_auth_flow"]),
     ("providers.catalog", &["provider_profiles"]),
     (
         "providers.profiles.list",
