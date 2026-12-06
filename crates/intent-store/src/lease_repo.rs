@@ -105,7 +105,7 @@ impl Lease {
         self.deadline = started + ttl;
     }
 
-    /// What kind of work is leased (for example `token-usage-scan`).
+    /// What kind of work is leased (for example `pr-refresh`).
     #[must_use]
     pub fn scope(&self) -> &str {
         &self.scope

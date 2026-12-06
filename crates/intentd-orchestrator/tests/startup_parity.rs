@@ -151,6 +151,23 @@ const STEPS: &[(&str, Step)] = &[
         "spawn_idempotency_reap_loop",
         Wired("IdempotencyReapJob::new"),
     ),
+    // The shared jobs (the token-usage scan): the daemon runs them on a job
+    // runner of its own, a tenant on its tenant runner (`start_job_runner`
+    // adds `shared_jobs`); both stop it cooperatively before the loops.
+    (
+        "intent_app::tenant::start_daemon_job_runner",
+        Wired("shared_jobs"),
+    ),
+    (
+        "intent_app::tenant::JobRunnerSlot::new",
+        Wired("JobRunnerSlot::new"),
+    ),
+    ("job_runner.stop", Wired("job_runner.stop")),
+    ("intent_services::jobs::JobLimits::default", Plumbing),
+    (
+        "intent_services::retention::TenantSweepTiming::default",
+        Plumbing,
+    ),
     // The tenant's stop (its self-fence's order).
     (
         "services.shutdown_pty_sessions",

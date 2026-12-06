@@ -38625,7 +38625,7 @@ async fn scan_all_token_usage_sweeps_multiple_workspaces() {
         .await
         .expect("msg");
 
-    svc.scan_all_token_usage().await;
+    svc.scan_all_token_usage(None).await;
 
     let w1 = svc.get_workspace(ws1).await.expect("get ws1");
     assert!(w1.token_usage.is_some());
@@ -38662,7 +38662,7 @@ async fn scan_all_token_usage_pauses_between_workspaces() {
     let svc = Services::new_isolated(store).with_workspaces_root(root.path().to_path_buf());
 
     let start = std::time::Instant::now();
-    svc.scan_all_token_usage().await;
+    svc.scan_all_token_usage(None).await;
     assert!(
         start.elapsed() >= crate::SWEEP_INTER_WORKSPACE_PAUSE * 3,
         "sweep should pause between each of the 3 workspaces"

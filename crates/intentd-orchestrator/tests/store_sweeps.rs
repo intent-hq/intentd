@@ -47,6 +47,7 @@ fn fast() -> TenantSweepTiming {
         retention_start_delay: Duration::ZERO,
         retention_interval: Some(Duration::from_millis(100)),
         reap_interval: Duration::from_millis(100),
+        token_usage_scan_interval: Duration::from_millis(100),
         limits: JobLimits {
             poll_min: Duration::from_millis(50),
             poll_max: Duration::from_millis(100),
@@ -217,6 +218,74 @@ async fn the_sweeps_run_as_the_tenants_jobs() {
         assert!(finished.period.is_some(), "{kind} is periodic");
         assert_eq!(finished.last_error, None, "{kind}");
     }
+    assert!(served.fence().fire("test over"));
+}
+
+/// The token-usage scan runs as the tenant's job, shared with the desktop
+/// daemon: its `usage.token-scan` row records finished runs, the workspace
+/// gets its tally and its `workspace:tokenUsage-changed` event, and nothing
+/// takes the old loop's `token-usage-scan` lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_token_usage_scan_runs_as_the_tenants_job() {
+    let Some(pool) = pool().await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let run = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+    let tenant = format!("scan-job-{run}");
+    let served = serve(&pool, &tenant, dir.path(), fast()).await;
+    let store = served.services().store().clone();
+    let ws = intent_core::WorkspaceId::new();
+    store
+        .insert_workspace(&intent_services::test_support::fixtures::workspace(&ws))
+        .await
+        .expect("insert a workspace");
+    let kind = intent_services::token_usage_scan::TOKEN_USAGE_SCAN_JOB;
+    let finished = tokio::time::timeout(wait(), async {
+        loop {
+            let status = store.job_status(kind, "").await.expect("read the job");
+            let tallied = store
+                .get_workspace(&ws)
+                .await
+                .expect("read the workspace")
+                .token_usage
+                .is_some();
+            if tallied && status.as_ref().is_some_and(|s| s.finished) {
+                return status.unwrap();
+            }
+            // timing-guard: poll until a scan run recorded its result
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the scan ran as the tenant's job");
+    assert_eq!(finished.period, Some(Duration::from_millis(100)));
+    assert_eq!(finished.last_error, None);
+    tokio::time::timeout(wait(), async {
+        loop {
+            let events = store
+                .query_events(&intent_store::EventQuery {
+                    workspace_id: Some(ws.clone()),
+                    event_types: vec!["workspace:tokenUsage-changed".into()],
+                    ..Default::default()
+                })
+                .await
+                .expect("query the events");
+            if !events.is_empty() {
+                return;
+            }
+            // timing-guard: poll until the event bus wrote the event
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the scan announced the tally");
+    let loop_leases: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM lease WHERE tenant_id = $1 AND scope = 'token-usage-scan'",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await
+    .expect("count the old loop's leases");
+    assert_eq!(loop_leases, 0, "no process takes the old loop's lease");
     assert!(served.fence().fire("test over"));
 }
 

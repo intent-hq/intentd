@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use intent_core::tenant_fence::SelfFence;
+use intent_services::jobs::JobHandler;
 use intent_services::retention::{EventRetentionJob, IdempotencyReapJob, TenantSweepTiming};
+use intent_services::token_usage_scan::TokenUsageScanJob;
 use intent_services::Services;
 use tokio::task::{AbortHandle, JoinHandle};
 
@@ -40,16 +42,18 @@ pub trait Admission {
 
 /// How many loops [`start_background`] keeps in [`Background`] when both
 /// admissions allow them.
-pub const LOOPS: usize = 13;
+pub const LOOPS: usize = 12;
 
 /// How many of them are the backend's own upkeep (`startup_work`), started
 /// in node mode too.
 pub const UPKEEP_LOOPS: usize = 1;
 
 /// The job runner a [`TenantRuntime`] adds to [`start_background`]'s loops
-/// ([`start_job_runner`]). It runs the tenant's store sweeps as jobs: event
-/// retention and the idempotency reaper. The desktop daemon runs its own
-/// sweep loops from `intentd` main.
+/// ([`start_job_runner`]). It runs the tenant's store sweeps (event
+/// retention and the idempotency reaper) and the [`shared_jobs`] as jobs.
+/// The desktop daemon runs the shared jobs on a runner of its own
+/// ([`start_daemon_job_runner`]) and its own sweep loops from `intentd`
+/// main.
 pub const JOB_RUNNER_LOOPS: usize = 1;
 
 /// How many loops a [`TenantRuntime`] keeps when both admissions allow them.
@@ -239,12 +243,6 @@ pub fn start_background(
     // the PR has been quiet for the debounce window. Safe when source control
     // is unconfigured (the tick logs and returns). Aborted on clean shutdown.
     let pr_monitor_loop = orchestration.spawn(|| services.spawn_pr_monitor_loop());
-    // Daemon-internal token-usage scan (§5.23/§19.1): every 300s, re-tally each
-    // workspace's per-agent/per-model token usage, persist the durable
-    // `tokenUsage` field, and emit `workspace:tokenUsage-changed` on deltas.
-    // There is no scan RPC. Aborted on clean shutdown.
-    let token_usage_scan = orchestration
-        .spawn(|| services.spawn_token_usage_scan_loop(std::time::Duration::from_secs(300)));
     // Completion-delivery worker (AS-3): wake parents holding a
     // completion watch when their delegated child finishes. No-op-safe without
     // an event bus. Held for the process lifetime and aborted on clean shutdown.
@@ -294,7 +292,6 @@ pub fn start_background(
         loops: vec![
             pr_refresh,
             pr_monitor_loop,
-            token_usage_scan,
             completion_delivery,
             auto_commit_loop,
             push_publisher,
@@ -309,31 +306,83 @@ pub fn start_background(
     }
 }
 
+/// The jobs both daemons run, the desktop daemon on its own runner
+/// ([`start_daemon_job_runner`]) and each orchestrator tenant on its tenant
+/// runner ([`start_job_runner`]), on `timing`: the token-usage scan
+/// ([`TokenUsageScanJob`], every 300 s by default; there is no scan RPC).
+/// They are orchestration work, as the scan's loop was: none when
+/// `orchestration` refuses (node mode).
+#[must_use]
+pub fn shared_jobs(
+    orchestration: &impl Admission,
+    timing: &TenantSweepTiming,
+) -> Vec<Arc<dyn JobHandler>> {
+    if !orchestration.allowed() {
+        return Vec::new();
+    }
+    vec![Arc::new(TokenUsageScanJob::new(
+        timing.token_usage_scan_interval,
+    ))]
+}
+
 /// Start the tenant's job runner under `startup_work` (backend upkeep),
 /// with the store sweeps as its jobs: event retention
 /// ([`intent_services::retention::EventRetentionJob`]) and the idempotency
-/// reaper ([`intent_services::retention::IdempotencyReapJob`]), on `timing`.
-/// Only a [`TenantRuntime`] starts it; the desktop daemon runs its own
-/// sweep loops from `intentd` main (with `SQLite` pool maintenance), so
-/// [`start_background`] leaves it out. `None` when `startup_work` refuses
+/// reaper ([`intent_services::retention::IdempotencyReapJob`]), plus the
+/// [`shared_jobs`] that `orchestration` admits, on `timing`. Only a
+/// [`TenantRuntime`] starts it; the desktop daemon runs the shared jobs on
+/// [`start_daemon_job_runner`] and its own sweep loops from `intentd` main
+/// (with `SQLite` pool maintenance). `None` when `startup_work` refuses
 /// (nothing is counted), and on a replica, which runs no jobs
 /// ([`Services::spawn_job_runner`] refuses there and counts the refusal).
+///
+/// Three periodic jobs share the tenant's job cap
+/// ([`JobLimits::tenant_cap`](intent_services::jobs::JobLimits), 2): each
+/// job is single-flight under its own lease, so a long scan holds one place
+/// and the short sweeps take turns on the other.
 #[must_use]
 pub fn start_job_runner(
     services: &Services,
     startup_work: &impl Admission,
+    orchestration: &impl Admission,
     timing: TenantSweepTiming,
 ) -> Option<JoinHandle<()>> {
     if !startup_work.allowed() {
         return None;
     }
-    let mut handlers: Vec<Arc<dyn intent_services::jobs::JobHandler>> = vec![
+    let mut handlers: Vec<Arc<dyn JobHandler>> = vec![
         Arc::new(EventRetentionJob::new(timing)),
         Arc::new(IdempotencyReapJob::new(timing)),
     ];
+    handlers.extend(shared_jobs(orchestration, &timing));
     // The two-process job tests' `test.block` kind; none in a production
     // build (intent-services without `test-hooks`).
     handlers.extend(intent_services::jobs::test_handlers_from_env());
+    services.spawn_job_runner(handlers, timing.limits)
+}
+
+/// Start the desktop daemon's job runner with the [`shared_jobs`], on
+/// `timing`'s scan interval and limits, as an orchestrator tenant runs them
+/// (one code path; the daemon reads no switch for it). The runner ends when
+/// the daemon's drain closes the settings task group; hold it in a
+/// [`JobRunnerSlot`] and stop it ([`JobRunnerSlot::stop`]) before the
+/// loops. `None` when `startup_work` refuses, or when there is no shared
+/// job to run: node mode refuses `orchestration`, so a node runs no job
+/// runner (the scan's loop did not run there either).
+#[must_use]
+pub fn start_daemon_job_runner(
+    services: &Services,
+    startup_work: &impl Admission,
+    orchestration: &impl Admission,
+    timing: TenantSweepTiming,
+) -> Option<JoinHandle<()>> {
+    if !startup_work.allowed() {
+        return None;
+    }
+    let handlers = shared_jobs(orchestration, &timing);
+    if handlers.is_empty() {
+        return None;
+    }
     services.spawn_job_runner(handlers, timing.limits)
 }
 
@@ -686,8 +735,8 @@ impl TenantRuntime {
     /// commands and the agent manager are shut down).
     ///
     /// Beyond [`start_background`] it runs the tenant's job runner, with
-    /// the store sweeps as jobs ([`start_job_runner`]), on their default
-    /// timing.
+    /// the store sweeps and the shared jobs ([`start_job_runner`]), on their
+    /// default timing.
     pub async fn start(
         services: &Services,
         data_dir: &Path,
@@ -743,7 +792,7 @@ impl TenantRuntime {
         restore_registries(services, startup_work, orchestration).await;
         let mut background = start_background(services, data_dir, startup_work, orchestration);
         let job_runner = JobRunnerSlot::new(
-            start_job_runner(services, startup_work, sweeps),
+            start_job_runner(services, startup_work, orchestration, sweeps),
             &sweeps.limits,
         );
         let loops = background

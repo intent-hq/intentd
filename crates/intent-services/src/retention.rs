@@ -214,10 +214,12 @@ pub const EVENT_RETENTION_JOB: &str = "store.event-retention";
 /// The job kind of a tenant's idempotency reaper ([`IdempotencyReapJob`]).
 pub const IDEMPOTENCY_REAP_JOB: &str = "store.idempotency-reap";
 
-/// When a tenant runtime's store sweep jobs run, and the limits of the
-/// runner that runs them. The default matches the desktop daemon's loops;
-/// tests shorten it. The start delays only apply to a job's first run: a
-/// job row that exists keeps its due time across restarts.
+/// When a job runner's jobs run, and the runner's limits: a tenant
+/// runtime's store sweeps, and the token-usage scan that both daemons run
+/// (`crate::token_usage_scan`; the desktop daemon's runner reads only the
+/// scan interval and the limits). The default matches the desktop daemon's
+/// loops; tests shorten it. The start delays only apply to a job's first
+/// run: a job row that exists keeps its due time across restarts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TenantSweepTiming {
     /// Delay before a new tenant's first retention run, clear of the
@@ -230,6 +232,10 @@ pub struct TenantSweepTiming {
     pub retention_interval: Option<StdDuration>,
     /// The reaper's period. Its first run is immediate.
     pub reap_interval: StdDuration,
+    /// The token-usage scan's period, and the delay before its first run
+    /// once its row is first seeded
+    /// ([`crate::token_usage_scan::DEFAULT_SCAN_INTERVAL`] by default).
+    pub token_usage_scan_interval: StdDuration,
     /// The tenant's job runner limits. A handler's next delay is at least
     /// [`crate::jobs::JobLimits::poll_min`].
     pub limits: crate::jobs::JobLimits,
@@ -241,6 +247,7 @@ impl Default for TenantSweepTiming {
             retention_start_delay: StdDuration::from_secs(30),
             retention_interval: None,
             reap_interval: StdDuration::from_secs(3600),
+            token_usage_scan_interval: crate::token_usage_scan::DEFAULT_SCAN_INTERVAL,
             limits: crate::jobs::JobLimits::default(),
         }
     }
