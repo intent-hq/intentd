@@ -345,6 +345,11 @@ primitive.addPatch
 primitive.addReference
 principal.list
 principal.revokeSelf
+providers.authFlow.cancel
+providers.authFlow.deliverCallback
+providers.authFlow.start
+providers.authFlow.status
+providers.authFlow.submitCode
 providers.profiles.create
 providers.profiles.delete
 providers.profiles.reorder

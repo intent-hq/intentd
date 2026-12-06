@@ -224,6 +224,11 @@ pub(crate) fn with_runtime_capabilities(
                 // again in its kept checkout (nodeProtocol 22).
                 capabilities["remoteSetupRetry"] = json!(1);
             }
+            // Guided provider auth flow (§5.62): served by regular daemons
+            // (never orchestrators or node-mode hosts).
+            if daemon_mode == intent_core::settings_file::DaemonMode::Regular {
+                capabilities["providerAuthFlow"] = json!(1);
+            }
             // Workspace homes are part of orchestrator mode
             // (`Services::workspace_homes`).
             if daemon_mode == intent_core::settings_file::DaemonMode::Orchestrator {
