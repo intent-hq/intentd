@@ -195,6 +195,18 @@ use crate::harness::v1::DEQUEUE_WAIT_NOTE_PREFIX;
 /// annotated unchanged (PROTOCOL §5.5).
 const DEQUEUE_WAIT_ANNOTATION_MIN_MS: i128 = 5_000;
 
+/// The section a remote agent's instructions end with unless it works in
+/// the workspace home's checkout: the app reads `intent://local/file/`
+/// links from the backend's checkout, and the agent's work reaches the
+/// backend only as git refs (intent-hq/intent#10853).
+pub(crate) const REMOTE_FILES_NOTICE: &str = "## Files on this machine\n\n\
+You run on another machine. The user's app reads workspace files from the backend's \
+checkout, not from yours, and your changes reach the backend only as git refs. So \
+`intent://local/file/...` links and embeds of files you create or change do not open \
+in the app, or open an older version; media shows \"Media could not load.\" To show an \
+image or video, upload it with `ws.note.saveAsset({ data, mimeType, originalName? })` \
+and embed the returned `url`. Put text the user must read in a note or in chat.";
+
 /// Transcript text of the `auto_unarchived` system row persisted when a turn
 /// start auto-unarchives an archived workspace (spec Contract wording).
 pub(crate) const AUTO_UNARCHIVE_NOTICE_TEXT: &str =
@@ -14181,6 +14193,16 @@ impl AgentManager {
                 },
             );
         }
+        if !self.works_in_workspace_home(workspace_id, session).await {
+            assembled.append(
+                &crate::prompt_sections::LayerTag::intent("remote-files", "Remote files notice"),
+                |mut prompt| {
+                    prompt.push_str("\n\n");
+                    prompt.push_str(REMOTE_FILES_NOTICE);
+                    prompt
+                },
+            );
+        }
         // No breakdown for a remote agent: its machine serves the
         // `workspace_api` description from its own build, so the backend
         // cannot size what the agent actually receives. Storing `None`
@@ -14201,6 +14223,26 @@ impl AgentManager {
             .unwrap()
             .insert(agent_id.clone());
         Ok(())
+    }
+
+    /// Whether remote agent `session` works in the checkout of the
+    /// workspace's current machine home, whose files the backend reads
+    /// through home calls.
+    async fn works_in_workspace_home(
+        &self,
+        workspace_id: &WorkspaceId,
+        session: &AgentSession,
+    ) -> bool {
+        let Some(checkout) =
+            intent_core::remote_launch::RemotePlacementView::from_metadata(session.metadata.as_ref())
+                .and_then(|view| view.home_checkout)
+        else {
+            return false;
+        };
+        matches!(
+            self.services.machine_home(workspace_id).await,
+            Ok(Some(home)) if home.home_id == checkout
+        )
     }
 
     /// Close admission before the composition root performs any teardown await.

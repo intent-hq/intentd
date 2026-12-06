@@ -615,6 +615,15 @@ async fn remote_manager(
     id: &AgentId,
     ws: &WorkspaceId,
 ) -> (TempDb, Arc<AgentManager>) {
+    remote_manager_in_mode(port, id, ws, false).await
+}
+
+async fn remote_manager_in_mode(
+    port: Arc<RemoteRuntimes>,
+    id: &AgentId,
+    ws: &WorkspaceId,
+    orchestrator: bool,
+) -> (TempDb, Arc<AgentManager>) {
     let tmp = TempDb::new();
     let store = Store::open(&tmp.path).await.expect("open store");
     let bus = EventBus::new(store.clone());
@@ -623,6 +632,7 @@ async fn remote_manager(
         intent_core::FileSecretStore::with_path(tmp.path.with_extension("secrets.json")),
     )
     .with_event_bus(bus.clone())
+    .with_orchestrator_mode(orchestrator)
     .with_remote_launch_port(port);
     let sink: Arc<dyn EventSink> = Arc::new(BusEventSink::new(bus));
     let mgr = Arc::new(AgentManager::new(services, sink, 8));
@@ -1157,6 +1167,91 @@ async fn a_remote_agents_prompt_matches_what_its_machine_serves() {
         "a provider that reads the full tool description gets no copy: {full}"
     );
     assert!(!full.contains("<available_skills>"), "{full}");
+}
+
+/// The prompt a remote agent's spawn stores.
+async fn stored_remote_prompt(mgr: &AgentManager, id: &AgentId, ws: &WorkspaceId) -> String {
+    let store = &mgr.services.store;
+    let session = store.get_agent_session_with_transcript(id).await.unwrap();
+    mgr.prepare_remote_system_prompt(id, ws, &session)
+        .await
+        .unwrap();
+    store
+        .get_agent_session_with_transcript(id)
+        .await
+        .unwrap()
+        .system_prompt
+        .unwrap_or_default()
+}
+
+/// The app reads `intent://local/file/` links from the backend's checkout,
+/// which a remote agent's own checkout never writes into
+/// (intent-hq/intent#10853): its prompt sends media to `ws.note.saveAsset`.
+#[tokio::test]
+async fn a_remote_agent_is_told_its_files_do_not_reach_the_app() {
+    let ws = WorkspaceId::from("ws-remote-files");
+    let id = AgentId::from("agent-remote-files");
+    let port = Arc::new(RemoteRuntimes {
+        runtime: None,
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
+    let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
+    assert!(prompt.contains(crate::agent_manager::REMOTE_FILES_NOTICE), "{prompt}");
+    assert!(prompt.contains("ws.note.saveAsset"), "{prompt}");
+}
+
+/// An agent in the workspace home's checkout needs no notice: the backend
+/// reads that checkout's files through home calls.
+#[tokio::test]
+async fn an_agent_in_the_workspace_home_gets_no_remote_files_notice() {
+    let ws = WorkspaceId::from("ws-home-files");
+    let id = AgentId::from("agent-home-files");
+    let port = Arc::new(RemoteRuntimes {
+        runtime: None,
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager_in_mode(port, &id, &ws, true).await;
+    let store = &mgr.services.store;
+    let home_id = intent_core::HomeId::new();
+    store
+        .set_workspace_home(
+            &ws,
+            &intent_core::WorkspaceHome {
+                home_id: home_id.clone(),
+                node_id: Some("node-1".into()),
+                cloud_machine_id: None,
+                name: "Mac".into(),
+                state: intent_core::HomeState::Attached,
+                since: now_iso(),
+                last_backup_at: None,
+                backup_warning: false,
+                setup: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut view = remote_view();
+    view.home_checkout = Some(home_id);
+    store
+        .set_agent_session_metadata_key_json(
+            &ws,
+            &id,
+            intent_core::remote_launch::REMOTE_PLACEMENT_METADATA_KEY,
+            &serde_json::to_string(&view).unwrap(),
+            &now_iso(),
+        )
+        .await
+        .unwrap();
+    let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
+    assert!(!prompt.contains(crate::agent_manager::REMOTE_FILES_NOTICE), "{prompt}");
+
+    // A home that has since moved no longer serves this agent's checkout.
+    let mut moved = store.get_workspace_home(&ws).await.unwrap().unwrap();
+    moved.home_id = intent_core::HomeId::new();
+    store.set_workspace_home(&ws, &moved).await.unwrap();
+    let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
+    assert!(prompt.contains(crate::agent_manager::REMOTE_FILES_NOTICE), "{prompt}");
 }
 
 /// A machine that put the instructions in the provider session
