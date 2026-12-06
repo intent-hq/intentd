@@ -255,6 +255,12 @@ impl Services {
         if auto_compact_due(&facts, now).is_err() {
             return Ok(false);
         }
+        if self
+            .parked_for_auto_compact(&session.workspace_id, agent_id)
+            .await
+        {
+            return Ok(false);
+        }
         tracing::info!(agent = %agent_id, used = usage.used, "auto-compacting an idle agent before its cache expires");
         match manager
             .compact(
@@ -270,6 +276,51 @@ impl Services {
             // adapter stopped advertising the command: not an error.
             Err(intent_core::Error::AgentCompact { .. }) => Ok(false),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Whether auto-compaction must leave this agent alone because its
+    /// workspace is parked: archived, retired or deleted, or the workspace
+    /// or the agent is waiting out a pending delete. A compaction turn must
+    /// never un-archive or revive a workspace. Fails closed: a lookup error
+    /// skips this sweep, and the next one retries.
+    pub(crate) async fn parked_for_auto_compact(
+        &self,
+        workspace_id: &intent_core::WorkspaceId,
+        agent_id: &AgentId,
+    ) -> bool {
+        use crate::delete_grace::PendingDeleteSubject;
+        if !matches!(
+            self.pending_agent_deletes
+                .deadline(&PendingDeleteSubject::Agent {
+                    workspace_id: workspace_id.clone(),
+                    agent_id: agent_id.clone(),
+                }),
+            Ok(None)
+        ) {
+            return true;
+        }
+        if workspace_id.is_chief() {
+            return false;
+        }
+        if !matches!(
+            self.pending_workspace_deletes
+                .deadline(&PendingDeleteSubject::Workspace(workspace_id.clone())),
+            Ok(None)
+        ) {
+            return true;
+        }
+        match self.store.get_workspace(workspace_id).await {
+            Ok(ws) => {
+                ws.archived
+                    || matches!(
+                        ws.status,
+                        intent_core::WorkspaceStatus::Archived
+                            | intent_core::WorkspaceStatus::Retired
+                            | intent_core::WorkspaceStatus::Deleted
+                    )
+            }
+            Err(_) => true,
         }
     }
 

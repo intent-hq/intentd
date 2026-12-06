@@ -1343,6 +1343,60 @@ impl Fixture {
     }
 }
 
+/// Auto-compaction never revives a parked workspace: once the workspace is
+/// archived, the scheduler leaves its large idle agent alone through the
+/// whole window, and the workspace stays archived.
+#[tokio::test]
+async fn auto_compaction_skips_an_archived_workspace() {
+    let scratch = common::test_tempdir_in("/tmp", "itd-auto-compact-archived-");
+    let offset_file = scratch.path().join("clock-offset");
+    let setup = Setup {
+        model: intent_providers::MOCK_LONG_CACHE_MODEL,
+        env: auto_compact_env(&offset_file),
+        ..Setup::default()
+    };
+    let Some(mut fixture) = Fixture::start_with(
+        "auto compaction archived",
+        &behavior(claude_tool_call("completed"), true),
+        setup,
+    )
+    .await
+    else {
+        return;
+    };
+    fixture.enable_auto_compact().await;
+    fixture.warm_up().await;
+    let row = fixture.idle_row().await;
+    assert_eq!(row["compactable"], true, "{row}");
+    let workspace = fixture.workspace.clone();
+    let archived = wss_rpc(
+        &mut fixture.rpc,
+        70,
+        "workspace.archive",
+        json!({ "workspaceId": workspace }),
+    )
+    .await;
+    assert_eq!(archived["workspace"]["archived"], true, "{archived}");
+
+    std::fs::write(&offset_file, IN_WINDOW_OFFSET_SECS).expect("move the clock");
+    // Twenty sweeps inside the window.
+    // timing-guard: proving an absence needs a bounded wait
+    let _ = fixture.agent_events_for(Duration::from_secs(2)).await;
+    assert!(
+        !fixture.prompts().iter().any(|p| p["text"] == "/compact"),
+        "no compaction in an archived workspace: {:#?}",
+        fixture.prompts()
+    );
+    let got = wss_rpc(
+        &mut fixture.rpc,
+        71,
+        "workspace.get",
+        json!({ "workspaceId": workspace }),
+    )
+    .await;
+    assert_eq!(got["workspace"]["archived"], true, "still archived: {got}");
+}
+
 /// A compaction-only turn gives the user nothing new to read (PROTOCOL §5.5:
 /// "no unread mark"): after the warm-up's turn-end Unread mark is raised and
 /// dismissed, a compaction with no `thenMessage` publishes no new Unread

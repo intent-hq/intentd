@@ -25,7 +25,7 @@ use std::sync::Arc;
 use intent_core::{now_iso, AgentId, Error, MessageOrigin, Result, WorkspaceId};
 use serde_json::{json, Value};
 
-use super::{AgentManager, TurnOptions};
+use super::{AgentManager, TryBeginOutcome, TurnOptions};
 use crate::agent_ops::new_message_id;
 use crate::Services;
 
@@ -728,7 +728,41 @@ impl AgentManager {
         then: Option<ThenMessage>,
         trigger: CompactionTrigger,
     ) -> Result<Value> {
-        let Some(claim) = self.try_begin_turn(&agent_id, &workspace_id).await else {
+        let claim = match trigger {
+            // A user's `agent.compact` starts a turn like `agent.sendMessage`
+            // does, un-archiving the workspace (#1216).
+            CompactionTrigger::User => self.try_begin_turn(&agent_id, &workspace_id).await,
+            // Auto-compaction must never un-archive or revive a workspace:
+            // claim without the auto-unarchive, then re-check the workspace
+            // while holding the slot, as the worker's raced re-claim does
+            // (monorepo#2513). The sweep checked it already; this closes the
+            // window between that read and the claim.
+            CompactionTrigger::Auto => {
+                match self
+                    .try_begin_outcome(&agent_id, &workspace_id, false)
+                    .await
+                {
+                    TryBeginOutcome::Started(claim) => {
+                        if self
+                            .services
+                            .parked_for_auto_compact(&workspace_id, &agent_id)
+                            .await
+                        {
+                            claim.release(true).await;
+                            return Err(Error::AgentCompact {
+                                code: "workspace_parked",
+                                message: "the workspace is archived or being deleted".to_string(),
+                            });
+                        }
+                        Some(claim)
+                    }
+                    TryBeginOutcome::Busy
+                    | TryBeginOutcome::ReapClaimed
+                    | TryBeginOutcome::ReviveFailed => None,
+                }
+            }
+        };
+        let Some(claim) = claim else {
             return Err(agent_busy());
         };
         let tracker = match self
