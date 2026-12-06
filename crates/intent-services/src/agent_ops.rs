@@ -5231,10 +5231,17 @@ impl Services {
         // cleared when the provider process stops.
         lite.steerable = self.agent_steer().steerable(&lite.id);
         // Context-occupancy overlay (intent-hq/intent#3797): the latest ACP
-        // `usage_update` `used`/`size` for this agent, from the in-memory
-        // registry (O(1) map lookup, never persisted). Omitted when no live
-        // report exists (fresh session, daemon restart).
-        lite.context_usage = self.context_usage_for(&lite.id);
+        // `usage_update` `used`/`size` for this agent from the write-through
+        // registry (O(1) map lookup), with the provider's prompt-cache expiry
+        // and the advertised compact command (intent-hq/intent#10787).
+        lite.context_usage = self.context_usage_for(&lite.id).map(|usage| {
+            crate::agent_session::with_cache_expiry(
+                usage,
+                lite.provider.as_deref(),
+                lite.model.as_deref(),
+            )
+        });
+        lite.compactable = self.compactable_for(&lite.id);
         // Liveness overlay on `lastActivity` (monorepo#3647): the persisted
         // `updated_at` freezes at turn start (nothing persists until the turn
         // ends), so mid-turn the live-turn slot's stream stamp is the newer

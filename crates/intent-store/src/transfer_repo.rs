@@ -140,6 +140,7 @@ fn export_select(table: &str, predicate: &str) -> String {
 #[cfg(test)]
 pub(crate) const TRANSFER_EXCLUDED_TABLES: &[(&str, &str)] = &[
     ("agent_session_prompt", "rides inside the agent_session rows (AGENT_SESSION_PROMPT_COLUMNS): export joins it in, import splits it out"),
+    ("agent_context_usage", "live provider context occupancy of the source daemon; the imported session starts a fresh provider context"),
     ("agent_dismissal_notice", "notice dedupe receipts of the source daemon; an imported agent's persisted dismissal marker still guards its latest id"),
     ("agent_browser_sender", "connection-bound device receipts belong to the source daemon; imported agents must not inherit its client identities"),
     ("invite_nonce", "short-lived invite.challenge nonces bound to this daemon's invites; never transferred"),

@@ -77,6 +77,7 @@ mod completion_watches;
 mod delete_grace;
 mod desktop;
 mod discussions;
+mod context_usage;
 mod dismissal_notice;
 mod events;
 #[cfg(test)]

@@ -28,6 +28,7 @@ mod workspace_label;
 mod workspace_plain_folder;
 mod workspace_retired;
 
+mod context_usage;
 mod derived_index;
 mod message_search_id;
 mod metadata_key_json;

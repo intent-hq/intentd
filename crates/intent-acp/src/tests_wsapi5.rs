@@ -1074,6 +1074,7 @@ fn agent_lite(id: &str, name: &str, status: AgentStatus, is_responding: bool) ->
         steerable: false,
         last_stream_activity_at: None,
         context_usage: None,
+        compactable: false,
         stats: None,
         created_at: "2026-01-01T00:00:00Z".to_string(),
         updated_at: "2026-01-01T00:00:00Z".to_string(),

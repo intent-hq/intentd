@@ -1667,13 +1667,47 @@ pub(crate) const ACTIVITY_THROTTLE: std::time::Duration = std::time::Duration::f
 /// writer observe the same state.
 pub(crate) type LiveTurns = Arc<Mutex<HashMap<AgentId, LiveTurn>>>;
 
-/// Per-agent latest context-window occupancy from ACP `usage_update`
-/// (intent-hq/intent#3797): latest-wins per live session, in-memory only —
-/// never a token-tally input, dropped with the session on delete and on
-/// daemon restart. Shared across [`Services`] clones so the notification
-/// writer and the `agent.get`/`agent.list` projection overlay observe the
-/// same state.
-pub(crate) type ContextUsages = Arc<Mutex<HashMap<AgentId, ContextUsage>>>;
+/// One agent's context state: the latest ACP `usage_update` occupancy
+/// (intent-hq/intent#3797) and whether its adapter advertised a `compact`
+/// command (intent-hq/intent#10787).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct AgentContextState {
+    pub(crate) usage: Option<ContextUsage>,
+    pub(crate) compactable: bool,
+}
+
+/// Per-agent context state, latest-wins — never a token-tally input. A
+/// write-through cache of the `agent_context_usage` table (hydrated at
+/// startup), so it survives a daemon restart. Shared across [`Services`]
+/// clones so the notification writer and the `agent.get`/`agent.list`
+/// projection overlay observe the same state.
+pub(crate) type ContextUsages = Arc<Mutex<HashMap<AgentId, AgentContextState>>>;
+
+/// `usage` with `cacheExpiresAt` / `cacheLifetimeMs` for the agent's provider
+/// and model (intent-hq/intent#10787).
+pub(crate) fn with_cache_expiry(
+    mut usage: ContextUsage,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> ContextUsage {
+    let lifetime = intent_providers::cache_lifetime(provider.unwrap_or_default(), model);
+    let lifetime_ms = u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX);
+    usage.cache_expires_at = intent_core::iso_plus_ms(&usage.updated_at, lifetime_ms);
+    usage.cache_lifetime_ms = Some(lifetime_ms);
+    usage
+}
+
+fn context_state_row(agent_id: &AgentId, state: &AgentContextState) -> intent_store::AgentContextUsageRow {
+    intent_store::AgentContextUsageRow {
+        agent_id: agent_id.clone(),
+        usage: state.usage.as_ref().map(|u| intent_store::StoredContextUsage {
+            used: u.used,
+            size: u.size,
+            updated_at: u.updated_at.clone(),
+        }),
+        compactable: state.compactable,
+    }
+}
 
 /// Per-agent silent tail (ms of `session/update` silence before the prompt
 /// resolved) of the most recently ended turn (intent-hq/monorepo#2669):
@@ -2812,39 +2846,113 @@ impl Services {
 
     /// Record the latest context-window occupancy reported by an ACP
     /// `usage_update` for `agent_id` (intent-hq/intent#3797): latest-wins,
-    /// in-memory only — never folded into token tallies. `pub(crate)` so
-    /// in-crate tests can seed the registry without driving a stream.
-    pub(crate) fn record_context_usage(&self, agent_id: &AgentId, used: u64, size: u64) {
-        if let Ok(mut usages) = self.context_usages.lock() {
-            usages.insert(
-                agent_id.clone(),
-                ContextUsage {
-                    used,
-                    size,
-                    updated_at: now_iso(),
-                },
-            );
+    /// never folded into token tallies, and written through to the store so
+    /// it survives a restart (intent-hq/intent#10787).
+    pub(crate) async fn record_context_usage(&self, agent_id: &AgentId, used: u64, size: u64) {
+        let row = {
+            let Ok(mut states) = self.context_usages.lock() else {
+                return;
+            };
+            let state = states.entry(agent_id.clone()).or_default();
+            state.usage = Some(ContextUsage {
+                used,
+                size,
+                updated_at: now_iso(),
+                cache_expires_at: None,
+                cache_lifetime_ms: None,
+            });
+            context_state_row(agent_id, state)
+        };
+        self.persist_context_state(row).await;
+    }
+
+    /// Record whether the agent's adapter advertised a `compact` command in
+    /// its latest ACP `available_commands_update` (intent-hq/intent#10787).
+    /// Writes only on a change.
+    pub(crate) async fn record_compact_command(&self, agent_id: &AgentId, compactable: bool) {
+        let row = {
+            let Ok(mut states) = self.context_usages.lock() else {
+                return;
+            };
+            let state = states.entry(agent_id.clone()).or_default();
+            if state.compactable == compactable {
+                return;
+            }
+            state.compactable = compactable;
+            context_state_row(agent_id, state)
+        };
+        self.persist_context_state(row).await;
+    }
+
+    async fn persist_context_state(&self, row: intent_store::AgentContextUsageRow) {
+        if let Err(e) = self.store.upsert_agent_context_usage(&row).await {
+            tracing::debug!(agent = %row.agent_id, error = %e, "persist context usage failed");
         }
     }
 
-    /// The latest recorded context-window occupancy for `agent_id`, or `None`
-    /// when no live `usage_update` has reported one (fresh session, daemon
-    /// restart). Read by the `AgentLite` service projection overlay.
+    /// Load every persisted context state into the registry (daemon
+    /// startup). Returns the number of agents loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error when the read fails.
+    pub async fn hydrate_context_usages(&self) -> Result<usize> {
+        let rows = self.store.list_agent_context_usages().await?;
+        let count = rows.len();
+        if let Ok(mut states) = self.context_usages.lock() {
+            for row in rows {
+                states.insert(
+                    row.agent_id,
+                    AgentContextState {
+                        usage: row.usage.map(|u| ContextUsage {
+                            used: u.used,
+                            size: u.size,
+                            updated_at: u.updated_at,
+                            cache_expires_at: None,
+                            cache_lifetime_ms: None,
+                        }),
+                        compactable: row.compactable,
+                    },
+                );
+            }
+        }
+        Ok(count)
+    }
+
+    /// The latest recorded context-window occupancy for `agent_id`, without
+    /// the cache expiry (see [`with_cache_expiry`]), or `None` when no
+    /// report exists. Read by the `AgentLite` service projection overlay.
     pub(crate) fn context_usage_for(&self, agent_id: &AgentId) -> Option<ContextUsage> {
         self.context_usages
             .lock()
             .ok()
-            .and_then(|usages| usages.get(agent_id).cloned())
+            .and_then(|states| states.get(agent_id).and_then(|s| s.usage.clone()))
     }
 
-    /// Drop an agent's recorded context occupancy (registry hygiene, mirrors
-    /// the other per-agent in-memory maps): called on agent delete, session
-    /// recreate (CAS winner only — the old session's report is stale), and
-    /// the vanished-session cleanup sweep, so the map never leaks entries or
-    /// serves a snapshot for a session that no longer exists.
+    /// Whether the agent's adapter advertised a `compact` command.
+    pub(crate) fn compactable_for(&self, agent_id: &AgentId) -> bool {
+        self.context_usages
+            .lock()
+            .ok()
+            .is_some_and(|states| states.get(agent_id).is_some_and(|s| s.compactable))
+    }
+
+    /// Drop an agent's in-memory context state (registry hygiene, mirrors
+    /// the other per-agent in-memory maps): called on agent delete and the
+    /// vanished-session cleanup sweep, whose session-row delete cascades the
+    /// persisted row.
     pub(crate) fn clear_context_usage(&self, agent_id: &AgentId) {
-        if let Ok(mut usages) = self.context_usages.lock() {
-            usages.remove(agent_id);
+        if let Ok(mut states) = self.context_usages.lock() {
+            states.remove(agent_id);
+        }
+    }
+
+    /// Drop an agent's context state, in memory and in the store: a session
+    /// recreate that starts a fresh provider context (intent-hq/intent#10787).
+    pub(crate) async fn reset_context_usage(&self, agent_id: &AgentId) {
+        self.clear_context_usage(agent_id);
+        if let Err(e) = self.store.delete_agent_context_usage(agent_id).await {
+            tracing::debug!(agent = %agent_id, error = %e, "clear persisted context usage failed");
         }
     }
 
@@ -4129,7 +4237,7 @@ impl Services {
         // Preserve the winner's usage, effective model and effort metadata.
         let (modes, thought_level, filled_model) = if canonical == resp.session_id.0.as_ref() {
             if replacing {
-                self.clear_context_usage(&stored.id);
+                self.reset_context_usage(&stored.id).await;
             }
             Box::pin(self.bind_profile_native_session(&stored)).await;
             self.persist_effective_model(
@@ -4548,11 +4656,18 @@ impl Services {
         notifications: &mut mpsc::UnboundedReceiver<IncomingNotification>,
         agent_id: &AgentId,
         workspace_id: Option<&WorkspaceId>,
-    ) {
+    ) -> Option<bool> {
         use tokio::time::{timeout, Duration, Instant};
         const SETTLE: Duration = Duration::from_millis(50);
         const CAP: Duration = Duration::from_millis(500);
-        let log_notice = |note: IncomingNotification| {
+        // The adapter's command list is live state, not replay: keep the
+        // latest compact advertisement for the caller (intent-hq/intent#10787).
+        let mut compact = None;
+        let mut log_notice = |note: IncomingNotification| {
+            if let Some(advertised) = session::advertised_compact_command(&note) {
+                compact = Some(advertised);
+                return;
+            }
             // Notices are live diagnostics, never replayed conversation. Avoid
             // parsing/accumulating the discarded historical text and tool payloads.
             if note.params["update"]["sessionUpdate"] == "notice" {
@@ -4581,6 +4696,7 @@ impl Services {
                                                      // quiet for the settle window → done
             }
         }
+        compact
     }
 
     /// Drive a `session/prompt` turn: stream `session/update`s onto the bus and
@@ -7632,6 +7748,10 @@ impl Services {
         workspace_id: &WorkspaceId,
         transcript: &mut Transcript,
     ) -> bool {
+        if let Some(compactable) = session::advertised_compact_command(note) {
+            self.record_compact_command(agent_id, compactable).await;
+            return false;
+        }
         let Some(mut mapped) =
             session::map_notification_with_callback_routes(note, &transcript.callback_routes)
         else {
@@ -7750,7 +7870,8 @@ impl Services {
                 // latest-wins in the in-memory per-agent registry — a signal
                 // for the `contextUsage` read overlay, NEVER folded into the
                 // token tallies.
-                self.record_context_usage(agent_id, usage.used, usage.size);
+                self.record_context_usage(agent_id, usage.used, usage.size)
+                    .await;
                 // §5.23: cumulative per ACP session, so the latest report
                 // wins. Recorded on the transcript and persisted with the
                 // turn's token snapshot; it materializes no transcript

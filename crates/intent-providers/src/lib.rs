@@ -25,6 +25,7 @@ fn disable_node_compile_cache() {
 pub mod adapter_cli;
 pub mod antigravity;
 pub mod args;
+pub mod cache_lifetime;
 pub mod checkpoint;
 pub mod config;
 pub mod cursor;
@@ -40,6 +41,9 @@ pub mod version_gate;
 pub use args::{
     build_provider_args, build_provider_env, build_provider_env_for_spawn,
     build_provider_env_with_unsloth, enhanced_path, ArgInputs, UnslothEndpoint, UnslothModelLimit,
+};
+pub use cache_lifetime::{
+    auto_compact_eligible, cache_lifetime, AUTO_COMPACT_MIN_LIFETIME, DEFAULT_CACHE_LIFETIME,
 };
 pub use config::npx_install_args;
 pub use config::{
