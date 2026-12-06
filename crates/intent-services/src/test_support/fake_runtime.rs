@@ -43,6 +43,7 @@ pub(crate) struct FakeRuntime {
     calls: Mutex<Vec<&'static str>>,
     monitor_completions: Mutex<HashSet<(AgentId, String)>>,
     monitor_workers: Mutex<HashMap<AgentId, String>>,
+    monitor_cancel_guards: Mutex<Vec<usize>>,
 }
 
 static UNAVAILABLE: UnavailableRuntime = UnavailableRuntime;
@@ -196,6 +197,11 @@ impl FakeRuntime {
     /// The port calls the fake answered, in order.
     pub(crate) fn calls(&self) -> Vec<&'static str> {
         self.calls.lock().unwrap().clone()
+    }
+
+    /// How many leases each script-monitor cancel's writes guarded, in order.
+    pub(crate) fn monitor_cancel_guards(&self) -> Vec<usize> {
+        self.monitor_cancel_guards.lock().unwrap().clone()
     }
 
     fn record(&self, call: &'static str) {
@@ -564,6 +570,10 @@ impl RuntimePort for FakeRuntime {
     ) -> BoxFuture<'a, Result<Vec<AgentId>>> {
         Box::pin(async move {
             self.record("cancel_script_monitors");
+            self.monitor_cancel_guards
+                .lock()
+                .unwrap()
+                .push(intent_store::LeaseWriteGuards::current().len());
             let store = svc.store();
             let owners = store
                 .script_notification_owners(workspace_id, agent_id)

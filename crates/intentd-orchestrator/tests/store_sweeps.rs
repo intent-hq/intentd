@@ -50,6 +50,8 @@ fn fast() -> TenantSweepTiming {
         token_usage_scan_interval: Duration::from_millis(100),
         attachment_sweep_interval: Duration::from_millis(100),
         attachment_sweep_start_delay: Duration::ZERO,
+        auto_archive_interval: Duration::from_millis(100),
+        auto_archive_start_delay: Duration::ZERO,
         limits: JobLimits {
             poll_min: Duration::from_millis(50),
             poll_max: Duration::from_millis(100),
@@ -325,6 +327,67 @@ async fn the_attachment_sweep_runs_as_the_tenants_job() {
         attachment_keys(&pool, &other).await,
         ["expired", "live"],
         "another tenant's bindings are not this tenant's to sweep"
+    );
+    assert!(served.fence().fire("test over"));
+}
+
+/// The auto-archive sweep runs as the tenant's job, shared with the desktop
+/// daemon: with `workspace.autoArchiveIdleAfterDays` on (read live from the
+/// tenant's settings), its `workspace.auto-archive` runs archive the
+/// workspace idle past the window and keep the recent one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_auto_archive_runs_as_the_tenants_job() {
+    let Some(pool) = pool().await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let run = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+    let tenant = format!("auto-archive-{run}");
+    let served = serve(&pool, &tenant, dir.path(), fast()).await;
+    let services = served.services();
+    let store = services.store().clone();
+    let idle = intent_core::WorkspaceId::new();
+    let recent = intent_core::WorkspaceId::new();
+    for (id, created) in [(&idle, OLD.to_string()), (&recent, intent_core::now_iso())] {
+        let mut ws = intent_services::test_support::fixtures::workspace(id);
+        ws.created_at = created;
+        store
+            .insert_workspace(&ws)
+            .await
+            .expect("insert a workspace");
+    }
+    services
+        .settings_registry()
+        .expect("the tenant's settings")
+        .apply(&[(
+            "workspace.autoArchiveIdleAfterDays".to_string(),
+            serde_json::json!(7),
+        )])
+        .expect("turn auto-archive on");
+    let kind = intent_services::auto_archive::AUTO_ARCHIVE_JOB;
+    let finished = tokio::time::timeout(wait(), async {
+        loop {
+            let status = store.job_status(kind, "").await.expect("read the job");
+            let archived = store
+                .get_workspace(&idle)
+                .await
+                .expect("read the workspace")
+                .archived;
+            if archived && status.as_ref().is_some_and(|s| s.finished) {
+                return status.unwrap();
+            }
+            // timing-guard: poll until a run archived the idle workspace
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the auto-archive ran as the tenant's job");
+    assert_eq!(finished.period, Some(Duration::from_millis(100)));
+    assert!(
+        !store
+            .get_workspace(&recent)
+            .await
+            .expect("read the workspace")
+            .archived,
+        "a recent workspace is kept"
     );
     assert!(served.fence().fire("test over"));
 }

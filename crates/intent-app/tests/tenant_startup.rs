@@ -56,6 +56,11 @@ async fn admitted_loops_run_until_stopped() {
         tenant::start_background(&services, dir.path(), &Fixed(true), &Fixed(true));
     settled().await;
     assert_eq!(background.loops_running(), tenant::LOOPS);
+    assert_eq!(
+        (tenant::LOOPS, tenant::TENANT_LOOPS),
+        (11, 12),
+        "the auto-archive sweep runs as a job, not a loop"
+    );
     background.stop_loops().await;
     assert_eq!(background.loops_running(), 0);
 }
@@ -72,13 +77,15 @@ async fn node_mode_runs_only_the_backends_own_upkeep() {
     assert_eq!(background.loops_running(), 0);
 }
 
-/// The scan and the attachment sweep every 50 ms, the sweep's first at
-/// once; the runner polls fast.
+/// The scan, the attachment sweep and the auto-archive sweep every 50 ms,
+/// the sweeps' first at once; the runner polls fast.
 fn fast_jobs() -> intent_services::retention::TenantSweepTiming {
     intent_services::retention::TenantSweepTiming {
         token_usage_scan_interval: std::time::Duration::from_millis(50),
         attachment_sweep_interval: std::time::Duration::from_millis(50),
         attachment_sweep_start_delay: std::time::Duration::ZERO,
+        auto_archive_interval: std::time::Duration::from_millis(50),
+        auto_archive_start_delay: std::time::Duration::ZERO,
         limits: intent_services::jobs::JobLimits {
             poll_min: std::time::Duration::from_millis(10),
             poll_max: std::time::Duration::from_millis(50),
@@ -89,10 +96,11 @@ fn fast_jobs() -> intent_services::retention::TenantSweepTiming {
 }
 
 /// Both daemons run the same shared jobs: the attachment idempotency
-/// sweep (backend upkeep, so node mode runs it too) and the token-usage
-/// scan (orchestration work, which node mode does not run).
+/// sweep (backend upkeep, so node mode runs it too), the token-usage scan
+/// and the auto-archive sweep (orchestration work, which node mode does not
+/// run).
 #[test]
-fn the_shared_jobs_are_the_attachment_sweep_and_the_token_usage_scan() {
+fn the_shared_jobs_are_the_attachment_sweep_the_scan_and_auto_archive() {
     let timing = intent_services::retention::TenantSweepTiming::default();
     let kinds = |orchestration: bool| -> Vec<String> {
         tenant::shared_jobs(&Fixed(orchestration), &timing)
@@ -105,6 +113,7 @@ fn the_shared_jobs_are_the_attachment_sweep_and_the_token_usage_scan() {
         [
             intent_services::attachment_idempotency_sweep::ATTACHMENT_IDEMPOTENCY_SWEEP_JOB,
             intent_services::token_usage_scan::TOKEN_USAGE_SCAN_JOB,
+            intent_services::auto_archive::AUTO_ARCHIVE_JOB,
         ]
     );
     assert_eq!(
@@ -120,6 +129,8 @@ fn the_shared_jobs_are_the_attachment_sweep_and_the_token_usage_scan() {
         Some(std::time::Duration::from_secs(24 * 3600))
     );
     assert_eq!(specs[1].period, Some(std::time::Duration::from_secs(300)));
+    assert_eq!(specs[2].period, Some(std::time::Duration::from_secs(3600)));
+    assert_eq!(specs[2].first_delay, std::time::Duration::from_secs(180));
 }
 
 /// The desktop daemon's job runner runs the token-usage scan: a scan job
@@ -259,7 +270,69 @@ async fn node_mode_runs_only_the_attachment_sweep_job() {
         "node mode seeds no scan job"
     );
     assert!(
+        services
+            .store()
+            .job_status(intent_services::auto_archive::AUTO_ARCHIVE_JOB, "")
+            .await
+            .unwrap()
+            .is_none(),
+        "node mode seeds no auto-archive job"
+    );
+    assert!(
         tenant::start_daemon_job_runner(&services, &Fixed(false), &Fixed(true), fast_jobs())
             .is_none()
     );
+}
+
+/// The desktop daemon's job runner runs the auto-archive sweep, reading
+/// `workspace.autoArchiveIdleAfterDays` live: a workspace idle past the
+/// window is archived, a recent one is kept.
+#[tokio::test]
+async fn the_daemon_job_runner_archives_idle_workspaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = std::sync::Arc::new(
+        intent_services::SettingsRegistry::load(dir.path().join("config.toml")).expect("registry"),
+    );
+    registry
+        .apply(&[(
+            "workspace.autoArchiveIdleAfterDays".to_string(),
+            serde_json::json!(7),
+        )])
+        .expect("turn auto-archive on");
+    let services = composed(&dir).await.with_settings_registry(registry);
+    let idle = intent_core::WorkspaceId::new();
+    let recent = intent_core::WorkspaceId::new();
+    for (id, created) in [
+        (&idle, "2020-01-01T00:00:00Z".to_string()),
+        (&recent, intent_core::now_iso()),
+    ] {
+        let mut ws = intent_services::test_support::fixtures::workspace(id);
+        ws.created_at = created;
+        services.store().insert_workspace(&ws).await.unwrap();
+    }
+    let runner =
+        tenant::start_daemon_job_runner(&services, &Fixed(true), &Fixed(true), fast_jobs())
+            .expect("the daemon starts a job runner");
+    let store = services.store().clone();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(20)),
+        async {
+            loop {
+                let status = store
+                    .job_status(intent_services::auto_archive::AUTO_ARCHIVE_JOB, "")
+                    .await
+                    .unwrap();
+                if status.is_some_and(|s| s.finished) {
+                    break;
+                }
+                // timing-guard: poll until the auto-archive job ran
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("the auto-archive sweep runs as the daemon's job");
+    runner.abort();
+    assert!(store.get_workspace(&idle).await.unwrap().archived);
+    assert!(!store.get_workspace(&recent).await.unwrap().archived);
 }
