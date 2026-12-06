@@ -262,7 +262,7 @@ impl JobRunner {
             // A job is due that this pass could not take (another runner
             // holds it, or no slot was free): look again when a held lease
             // lapses; a run that ends here wakes the runner sooner.
-            Ok(Some(due_in)) if due_in.is_zero() => Pass::Sleep(self.held_lease_wait(&kinds).await),
+            Ok(Some(due_in)) if due_in.is_zero() => Pass::Sleep(self.held_lease_wait().await),
             Ok(Some(due_in)) => {
                 Pass::Sleep(due_in.clamp(self.limits.poll_min, self.limits.poll_max))
             }
@@ -274,15 +274,16 @@ impl JobRunner {
         }
     }
 
-    /// How long to sleep while a due job is held: until the earliest live
-    /// job lease of `kinds` lapses (a dead runner's lease lapses then; a
-    /// live one is renewed before it), between `poll_min` and `poll_max`.
-    /// Without one (the tenant cap is full of other kinds' leases, or the
-    /// lease lapsed since the pass), `poll_max`, as before.
-    async fn held_lease_wait(&self, kinds: &[&str]) -> Duration {
-        match self.store.next_job_lease_expiry_in(kinds).await {
+    /// How long to sleep while a due job is left untaken: until the
+    /// tenant's earliest live job lease lapses (a dead runner's lease
+    /// lapses then and frees its job or a place under the cap; a live one
+    /// is renewed before it), between `poll_min` and `poll_max`. With no
+    /// live job lease (one lapsed since the pass), the job may be free
+    /// now: `poll_min`.
+    pub(super) async fn held_lease_wait(&self) -> Duration {
+        match self.store.next_job_lease_expiry_in().await {
             Ok(Some(expiry_in)) => expiry_in.clamp(self.limits.poll_min, self.limits.poll_max),
-            Ok(None) => self.limits.poll_max,
+            Ok(None) => self.limits.poll_min,
             Err(e) => {
                 tracing::warn!(error = %e, "job runner: reading the next job lease expiry failed");
                 self.limits.poll_max

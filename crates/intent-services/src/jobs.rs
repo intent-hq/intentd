@@ -21,9 +21,9 @@
 //! 5. sleeps until the next job is due, between [`JobLimits::poll_min`] and
 //!    [`JobLimits::poll_max`] (another process may add or move jobs), or
 //!    until a run ends. While a due job is left untaken (its lease held,
-//!    or the tenant cap full), it sleeps until the earliest live job lease
-//!    of its kinds lapses instead, in the same bounds, so a killed runner's
-//!    job is taken about [`JobLimits::poll_min`] after its lease lapses.
+//!    or the tenant cap full), it sleeps until the tenant's earliest live
+//!    job lease lapses instead, in the same bounds, so a killed runner's
+//!    job is taken soon after its lease lapses.
 //!
 //! Policy lives here, not in the store: the retry delay (the store's
 //! [`job_retry_delay`], capped at the period or an hour, ±10 % jitter),
