@@ -16,21 +16,13 @@ use crate::cli::Channel;
 /// Current `state.json` schema version.
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 
-/// Serialize install/activation/prune and schedule mutations across updater processes.
+/// Serialize install/activation/prune and schedule mutations across updater
+/// processes on every platform (`flock` on Unix, `LockFileEx` on Windows).
 ///
 /// # Errors
 /// Returns an I/O error if the lock cannot be created or acquired.
-pub fn lock(path: &Path) -> io::Result<StateLock> {
-    let file = open_lock_file(&path.with_extension("lock"))?;
-    #[cfg(unix)]
-    {
-        nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive)
-            .map_err(|(_, error)| io::Error::from(error))
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(file)
-    }
+pub fn lock(path: &Path) -> io::Result<FileLock> {
+    exclusive_lock(&path.with_extension("lock"))
 }
 
 /// Serialize the update-check endpoint transaction (read activity flags →
@@ -40,9 +32,8 @@ pub fn lock(path: &Path) -> io::Result<StateLock> {
 ///
 /// # Errors
 /// Returns an I/O error if the lock cannot be created or acquired.
-pub fn activity_lock(state_path: &Path) -> io::Result<ActivityLock> {
-    ActivityLock::acquire(&state_path.with_file_name("activity.lock"), true)
-        .and_then(|lock| lock.ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock)))
+pub fn activity_lock(state_path: &Path) -> io::Result<FileLock> {
+    exclusive_lock(&state_path.with_file_name("activity.lock"))
 }
 
 /// Blocking exclusive lock on `lock_path` across processes on every
@@ -50,9 +41,18 @@ pub fn activity_lock(state_path: &Path) -> io::Result<ActivityLock> {
 ///
 /// # Errors
 /// Returns an I/O error if the lock cannot be created or acquired.
-pub fn exclusive_lock(lock_path: &Path) -> io::Result<ActivityLock> {
-    ActivityLock::acquire(lock_path, true)
+pub fn exclusive_lock(lock_path: &Path) -> io::Result<FileLock> {
+    FileLock::acquire(lock_path, true)
         .and_then(|lock| lock.ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock)))
+}
+
+/// Non-blocking [`lock`]: `None` while another holder has it.
+///
+/// # Errors
+/// Returns an I/O error if the lock file cannot be opened or locked.
+#[cfg(test)]
+pub(crate) fn try_lock(path: &Path) -> io::Result<Option<FileLock>> {
+    FileLock::acquire(&path.with_extension("lock"), false)
 }
 
 /// Non-blocking [`activity_lock`]: `None` while another holder has it.
@@ -60,8 +60,8 @@ pub fn exclusive_lock(lock_path: &Path) -> io::Result<ActivityLock> {
 /// # Errors
 /// Returns an I/O error if the lock file cannot be opened or locked.
 #[cfg(test)]
-pub(crate) fn try_activity_lock(state_path: &Path) -> io::Result<Option<ActivityLock>> {
-    ActivityLock::acquire(&state_path.with_file_name("activity.lock"), false)
+pub(crate) fn try_activity_lock(state_path: &Path) -> io::Result<Option<FileLock>> {
+    FileLock::acquire(&state_path.with_file_name("activity.lock"), false)
 }
 
 fn open_lock_file(lock_path: &Path) -> io::Result<fs::File> {
@@ -75,20 +75,21 @@ fn open_lock_file(lock_path: &Path) -> io::Result<fs::File> {
         .open(lock_path)
 }
 
-/// RAII exclusive lock on `activity.lock`, held per open file
+#[cfg(not(any(unix, windows)))]
+compile_error!("intentd-sitter file locks are only implemented for unix and windows");
+
+/// RAII exclusive lock on a lock file, held per open file
 /// (description/handle), so it excludes other processes and other opens
 /// in this process alike. Released on drop.
 #[derive(Debug)]
-pub struct ActivityLock {
+pub struct FileLock {
     #[cfg(unix)]
     _lock: nix::fcntl::Flock<fs::File>,
     #[cfg(windows)]
     file: fs::File,
-    #[cfg(not(any(unix, windows)))]
-    _file: fs::File,
 }
 
-impl ActivityLock {
+impl FileLock {
     /// `Ok(None)` only when `blocking` is false and the lock is held.
     fn acquire(lock_path: &Path, blocking: bool) -> io::Result<Option<Self>> {
         let file = open_lock_file(lock_path)?;
@@ -141,16 +142,11 @@ impl ActivityLock {
             }
             Err(error)
         }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = blocking;
-            Ok(Some(Self { _file: file }))
-        }
     }
 }
 
 #[cfg(windows)]
-impl Drop for ActivityLock {
+impl Drop for FileLock {
     fn drop(&mut self) {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
@@ -168,13 +164,6 @@ impl Drop for ActivityLock {
         }
     }
 }
-
-/// RAII state lock. Exact remote updates are available on Unix only.
-#[cfg(unix)]
-pub type StateLock = nix::fcntl::Flock<fs::File>;
-/// Non-Unix sitters retain channel-only behavior.
-#[cfg(not(unix))]
-pub type StateLock = fs::File;
 
 /// Contents of `state.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -389,5 +378,70 @@ mod tests {
         assert_eq!(json["last_check_at"], "2026-07-23T01:02:03Z");
         assert_eq!(json["schema"], 1);
         assert_eq!(json["channel"], "stable");
+    }
+
+    #[test]
+    fn state_lock_blocks_second_holder_until_released() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sitter").join("state.json");
+        let first = lock(&path).unwrap();
+        assert!(try_lock(&path).unwrap().is_none());
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let waiter_path = path.clone();
+        let waiter = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let _second = lock(&waiter_path).unwrap();
+            acquired_tx
+                .send(load(&waiter_path).current_version)
+                .unwrap();
+        });
+
+        started_rx
+            .recv_timeout(intentd_test_support::test_timeout(Duration::from_secs(5)))
+            .unwrap();
+        assert!(matches!(
+            acquired_rx.recv_timeout(intentd_test_support::test_timeout(Duration::from_millis(
+                50
+            ))),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(try_lock(&path).unwrap().is_none());
+
+        save(
+            &path,
+            &SitterState {
+                current_version: Some("2.0.0".to_string()),
+                ..SitterState::default()
+            },
+        )
+        .unwrap();
+        drop(first);
+
+        let seen = acquired_rx
+            .recv_timeout(intentd_test_support::test_timeout(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(seen.as_deref(), Some("2.0.0"));
+        waiter.join().unwrap();
+        assert!(try_lock(&path).unwrap().is_some());
+    }
+
+    #[test]
+    fn activity_lock_and_state_lock_are_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sitter").join("state.json");
+        let activity = activity_lock(&path).unwrap();
+        let state_guard = lock(&path).unwrap();
+        assert!(try_activity_lock(&path).unwrap().is_none());
+        assert!(try_lock(&path).unwrap().is_none());
+        drop(state_guard);
+        assert!(try_lock(&path).unwrap().is_some());
+        assert!(try_activity_lock(&path).unwrap().is_none());
+        drop(activity);
+        assert!(try_activity_lock(&path).unwrap().is_some());
     }
 }
