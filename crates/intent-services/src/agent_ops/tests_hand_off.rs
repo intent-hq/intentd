@@ -397,6 +397,81 @@ async fn a_failed_kickoff_send_deletes_the_successor_and_a_retry_creates_one() {
     assert_eq!(kickoffs.len(), 1, "one kickoff: {kickoffs:?}");
 }
 
+/// The kickoff-sent mark failing to save after a successful send: the
+/// retry with the same key finds the kickoff in the successor's
+/// transcript, sends no second kickoff and creates no second agent.
+#[intent_test_macros::daemon_test]
+async fn a_lost_kickoff_mark_does_not_resend_the_kickoff() {
+    let (_t, svc, ws) = setup().await;
+    let source = create_agent(&svc, &ws, "Marker").await;
+    let keyed = HandOffParams {
+        idempotency_key: Some("k-mark".into()),
+        ..params(&source, "KICKOFF-MARK")
+    };
+    fail_hand_off_at(&source, HandOffFault::KickoffMarkSave);
+    svc.agent_hand_off_op(keyed.clone())
+        .await
+        .expect_err("the mark failed to save");
+    let agents = svc.agent_list(ws.clone()).await.unwrap();
+    assert_eq!(agents.len(), 2, "the successor exists: {agents:?}");
+
+    let result = svc.agent_hand_off_op(keyed).await.expect("retry");
+    assert_eq!(result["retired"], true, "{result}");
+    let to = AgentId::from(result["agentId"].as_str().unwrap());
+    let agents = svc.agent_list(ws.clone()).await.unwrap();
+    assert_eq!(
+        agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>(),
+        vec![to.clone()],
+        "no second successor"
+    );
+    let kickoffs: Vec<_> = user_turns(&svc, &to)
+        .await
+        .into_iter()
+        .filter(|t| t.contains("KICKOFF-MARK"))
+        .collect();
+    assert_eq!(kickoffs.len(), 1, "one kickoff: {kickoffs:?}");
+}
+
+/// A call that dies between reserving the successor and sending its
+/// kickoff: the retry with the same key sends exactly one kickoff, to the
+/// same successor.
+#[intent_test_macros::daemon_test]
+async fn a_crash_before_the_kickoff_sends_it_once_on_retry() {
+    let (_t, svc, ws) = setup().await;
+    let source = create_agent(&svc, &ws, "Crashy").await;
+    let keyed = HandOffParams {
+        idempotency_key: Some("k-crash".into()),
+        ..params(&source, "KICKOFF-CRASH")
+    };
+    fail_hand_off_at(&source, HandOffFault::CrashBeforeKickoff);
+    svc.agent_hand_off_op(keyed.clone())
+        .await
+        .expect_err("simulated crash before the kickoff");
+    let agents = svc.agent_list(ws.clone()).await.unwrap();
+    let reserved = agents
+        .iter()
+        .find(|a| a.id != source)
+        .expect("the reserved successor exists")
+        .id
+        .clone();
+    assert!(
+        user_turns(&svc, &reserved).await.is_empty(),
+        "no kickoff yet"
+    );
+
+    let result = svc.agent_hand_off_op(keyed).await.expect("retry");
+    assert_eq!(result["agentId"], reserved.0, "same successor: {result}");
+    assert_eq!(result["retired"], true, "{result}");
+    let kickoffs: Vec<_> = user_turns(&svc, &reserved)
+        .await
+        .into_iter()
+        .filter(|t| t.contains("KICKOFF-CRASH"))
+        .collect();
+    assert_eq!(kickoffs.len(), 1, "one kickoff: {kickoffs:?}");
+    let agents = svc.agent_list(ws.clone()).await.unwrap();
+    assert_eq!(agents.len(), 1, "no second successor: {agents:?}");
+}
+
 /// A delegation-group save that fails after the watches moved reports the
 /// watches that moved, names `transfer_watches` and keeps the source. A
 /// retry with the same key saves the group again and only then retires.

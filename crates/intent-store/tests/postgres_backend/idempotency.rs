@@ -360,3 +360,22 @@ async fn a_late_release_leaves_a_later_reservation_of_the_same_process() {
     );
     assert!(a.renew_idempotent("", "place", &second).await.unwrap());
 }
+
+parity_test!(idempotency_delete_drops_only_the_named_key, |store| {
+    for (ws, key) in [("ws-1", "k1"), ("ws-1", "k2"), ("ws-2", "k1")] {
+        assert!(store
+            .put_idempotent(ws, key, "agent.handOff", "{}")
+            .await
+            .unwrap());
+    }
+    store.delete_idempotent("ws-1", "k1").await.unwrap();
+    assert_eq!(store.get_idempotent("ws-1", "k1").await.unwrap(), None);
+    assert!(store.get_idempotent("ws-1", "k2").await.unwrap().is_some());
+    assert!(store.get_idempotent("ws-2", "k1").await.unwrap().is_some());
+    // Deleting a missing key is a no-op, and the key records afresh.
+    store.delete_idempotent("ws-1", "k1").await.unwrap();
+    assert!(store
+        .put_idempotent("ws-1", "k1", "agent.handOff", "{\"again\":1}")
+        .await
+        .unwrap());
+});

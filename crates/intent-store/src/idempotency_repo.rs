@@ -150,6 +150,18 @@ impl Store {
         dispatch!(self, backend => backend.put_idempotent(workspace_id, key, method, result_json).await)
     }
 
+    /// Drop the stored record for `(workspace_id, key)`: a keyed operation
+    /// that recorded an intermediate step and then undid it (e.g. a hand-off
+    /// whose kickoff was rejected after its successor was reserved). A no-op
+    /// when nothing is stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn delete_idempotent(&self, workspace_id: &str, key: &str) -> Result<()> {
+        dispatch!(self, backend => backend.delete_idempotent(workspace_id, key).await)
+    }
+
     /// Reaper sweep (design §5.4): delete rows whose `created_at` is strictly
     /// older than `cutoff` (an RFC-3339 string), returning the number removed.
     /// Uses `idx_idempotency_created`; idempotent — a re-run removes nothing more.
@@ -242,6 +254,16 @@ impl crate::SqliteStore {
         .await
         .map_err(|e| Error::Internal(format!("idempotency insert failed: {e}")))?;
         Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn delete_idempotent(&self, workspace_id: &str, key: &str) -> Result<()> {
+        sqlx::query("DELETE FROM idempotency_key WHERE workspace_id = ? AND idempotency_key = ?")
+            .bind(workspace_id)
+            .bind(key)
+            .execute(self.write_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("idempotency delete failed: {e}")))?;
+        Ok(())
     }
 
     pub async fn reap_idempotent(&self, cutoff: &str) -> Result<u64> {

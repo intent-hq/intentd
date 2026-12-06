@@ -17,11 +17,16 @@
 //! still rejects is deleted before the call errors, so a failed step 1
 //! leaves nothing behind and records nothing.
 //!
-//! With an `idempotencyKey` the call is replayable: the successor is
-//! recorded under (caller, source, key) right after the kickoff is sent, and
-//! the whole result once every step succeeded. Both records are read before
-//! the source guards, so a retry after the source was retired finds the same
-//! successor, re-runs only the idempotent steps 2 and 3, and never starts a
+//! With an `idempotencyKey` the call is replayable. Under (caller, source,
+//! key) the successor is reserved right after it is created and before its
+//! kickoff is sent (with the kickoff's message id), the kickoff is marked
+//! sent once the send succeeded, and the whole result is recorded once every
+//! step succeeded. The records are read before the source guards, so a
+//! retry after the source was retired finds the same successor and re-runs
+//! only the idempotent steps 2 and 3. A retry that finds the reservation
+//! without the sent mark (the call died or its mark failed to save) looks
+//! the kickoff up by its message id in the successor's transcript and queue
+//! and sends it only when it is missing, so a same-key retry never starts a
 //! second kickoff. A watch transfer whose delegation-group save failed is
 //! finished by the retry, which saves every group naming the successor
 //! again before it retires the source.
@@ -124,6 +129,25 @@ struct Successor {
     agent_id: String,
     #[serde(rename = "agentName")]
     agent_name: String,
+    /// The kickoff's message id, so a retry can tell whether it arrived.
+    /// Absent on records written before the kickoff was reserved, which
+    /// were only written after the kickoff was sent.
+    #[serde(
+        rename = "kickoffMessageId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    kickoff_message_id: Option<String>,
+}
+
+/// The idempotency records of a keyed hand-off.
+struct Keyed<'a> {
+    /// The successor reserved by an earlier call with the key.
+    recorded: Option<Successor>,
+    /// Whether that call's kickoff was marked sent.
+    kickoff_sent: bool,
+    successor_key: &'a str,
+    kickoff_key: &'a str,
 }
 
 impl Services {
@@ -178,6 +202,7 @@ impl Services {
                 .map_err(|e| Error::Internal(format!("decode hand-off result failed: {e}")));
         }
         let successor_key = format!("{scope}\u{1f}successor");
+        let kickoff_key = format!("{scope}\u{1f}kickoff");
         let recorded = match self
             .store
             .get_idempotent(&workspace_id.0, &successor_key)
@@ -189,12 +214,19 @@ impl Services {
             ),
             None => None,
         };
+        let kickoff_sent = self
+            .store
+            .get_idempotent(&workspace_id.0, &kickoff_key)
+            .await?
+            .is_some();
+        let keyed = Keyed {
+            recorded,
+            kickoff_sent,
+            successor_key: &successor_key,
+            kickoff_key: &kickoff_key,
+        };
         let result = self
-            .hand_off_run(
-                &params,
-                &workspace_id,
-                Some((recorded, successor_key.as_str())),
-            )
+            .hand_off_run(&params, &workspace_id, Some(keyed))
             .await?;
         if result.get("failedStep").is_none() {
             self.store
@@ -204,33 +236,15 @@ impl Services {
         Ok(result)
     }
 
-    /// Steps 1–3. `keyed` carries the recorded successor (when a previous
-    /// call with the key already created it) and the key to record a new
-    /// one under.
+    /// Steps 1–3. `keyed` carries the key's records.
     async fn hand_off_run(
         &self,
         params: &HandOffParams,
         workspace_id: &WorkspaceId,
-        keyed: Option<(Option<Successor>, &str)>,
+        keyed: Option<Keyed<'_>>,
     ) -> Result<Value> {
         let from = &params.from_agent_id;
-        let (recorded, successor_key) = match keyed {
-            Some((recorded, key)) => (recorded, Some(key)),
-            None => (None, None),
-        };
-        let successor = if let Some(successor) = recorded {
-            successor
-        } else {
-            let successor = self.hand_off_create(params, workspace_id).await?;
-            if let Some(key) = successor_key {
-                let record = serde_json::to_string(&successor)
-                    .map_err(|e| Error::Internal(format!("encode hand-off record: {e}")))?;
-                self.store
-                    .put_idempotent(&workspace_id.0, key, METHOD, &record)
-                    .await?;
-            }
-            successor
-        };
+        let successor = self.hand_off_step_one(params, workspace_id, keyed).await?;
         let to = AgentId::from(successor.agent_id.as_str());
 
         let mut failed = None;
@@ -298,7 +312,102 @@ impl Services {
     }
 
     /// Step 1: the successor, with `message` as its first and only turn.
-    /// The guards run here, so a keyed retry past this step skips them.
+    /// Resumes a keyed call's reserved successor, sending its kickoff only
+    /// when it never arrived; otherwise creates one. A failure changes
+    /// nothing: a successor whose kickoff is rejected is deleted, together
+    /// with its reservation.
+    async fn hand_off_step_one(
+        &self,
+        params: &HandOffParams,
+        workspace_id: &WorkspaceId,
+        keyed: Option<Keyed<'_>>,
+    ) -> Result<Successor> {
+        let from = &params.from_agent_id;
+        let Some(keyed) = keyed else {
+            let successor = self.hand_off_create(params, workspace_id).await?;
+            self.hand_off_send_kickoff(params, workspace_id, &successor, None)
+                .await?;
+            return Ok(successor);
+        };
+        if let Some(successor) = keyed.recorded {
+            if keyed.kickoff_sent || successor.kickoff_message_id.is_none() {
+                return Ok(successor);
+            }
+            let to = AgentId::from(successor.agent_id.as_str());
+            let exists = match self.store.get_agent_session_summary(&to).await {
+                Ok(_) => true,
+                Err(Error::NotFound(_)) => false,
+                Err(e) => return Err(e),
+            };
+            if exists {
+                if !self.hand_off_kickoff_arrived(&successor).await? {
+                    self.hand_off_send_kickoff(
+                        params,
+                        workspace_id,
+                        &successor,
+                        Some(keyed.successor_key),
+                    )
+                    .await?;
+                }
+                self.store
+                    .put_idempotent(&workspace_id.0, keyed.kickoff_key, METHOD, "{}")
+                    .await?;
+                return Ok(successor);
+            }
+            // The reserved successor is gone (its cleanup was cut short):
+            // drop the reservation and start over.
+            self.store
+                .delete_idempotent(&workspace_id.0, keyed.successor_key)
+                .await?;
+        }
+        let successor = self.hand_off_create(params, workspace_id).await?;
+        let record = serde_json::to_string(&successor)
+            .map_err(|e| Error::Internal(format!("encode hand-off record: {e}")));
+        let reserved = match record {
+            Ok(record) => {
+                self.store
+                    .put_idempotent(&workspace_id.0, keyed.successor_key, METHOD, &record)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = reserved {
+            self.hand_off_delete_successor(from, workspace_id, &successor, None)
+                .await;
+            return Err(e);
+        }
+        // A call that dies here leaves a reserved successor without its
+        // kickoff; the retry sends it.
+        hand_off_fault(from, HandOffFault::CrashBeforeKickoff)?;
+        self.hand_off_send_kickoff(params, workspace_id, &successor, Some(keyed.successor_key))
+            .await?;
+        // A failed mark is safe: the retry finds the kickoff by its id.
+        hand_off_fault(from, HandOffFault::KickoffMarkSave)?;
+        self.store
+            .put_idempotent(&workspace_id.0, keyed.kickoff_key, METHOD, "{}")
+            .await?;
+        Ok(successor)
+    }
+
+    /// Whether the successor already has its kickoff, in its transcript or
+    /// waiting in its queue.
+    async fn hand_off_kickoff_arrived(&self, successor: &Successor) -> Result<bool> {
+        let Some(message_id) = successor.kickoff_message_id.as_deref() else {
+            return Ok(true);
+        };
+        let to = AgentId::from(successor.agent_id.as_str());
+        if self
+            .store
+            .get_agent_message_by_id(&to, message_id)
+            .await?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        Ok(self.submission_replay(&to, message_id, None)?.is_some())
+    }
+
+    /// The source guards and the successor itself (no kickoff yet).
     async fn hand_off_create(
         &self,
         params: &HandOffParams,
@@ -361,14 +470,31 @@ impl Services {
             .ok_or_else(|| Error::Internal("agent.create returned no agent id".into()))?
             .to_string();
         let agent_name = agent["name"].as_str().unwrap_or(&source.name).to_string();
-        let successor_id = AgentId::from(agent_id.as_str());
+        Ok(Successor {
+            agent_id,
+            agent_name,
+            kickoff_message_id: Some(crate::agent_ops::new_message_id()),
+        })
+    }
+
+    /// Send the kickoff under its reserved message id. A rejected send
+    /// deletes the successor and its reservation (`successor_key`), so
+    /// step 1 changes nothing.
+    async fn hand_off_send_kickoff(
+        &self,
+        params: &HandOffParams,
+        workspace_id: &WorkspaceId,
+        successor: &Successor,
+        successor_key: Option<&str>,
+    ) -> Result<()> {
+        let from = &params.from_agent_id;
         let sent = match hand_off_fault(from, HandOffFault::KickoffSend) {
-            Ok(()) => {
-                self.agent_send_message(
+            Ok(()) => self
+                .agent_send_message(
                     workspace_id.clone(),
-                    successor_id.clone(),
+                    AgentId::from(successor.agent_id.as_str()),
                     params.message.clone(),
-                    None,
+                    successor.kickoff_message_id.clone(),
                     params.image_blocks.clone(),
                     params.file_blocks.clone(),
                     None,
@@ -379,29 +505,46 @@ impl Services {
                     MessageOrigin::User,
                 )
                 .await
-            }
+                .map(|_| ()),
             Err(e) => Err(e),
         };
         if let Err(e) = sent {
-            // Step 1 changes nothing when it fails: delete the successor
-            // outright (no retirement, no grace window).
-            if let Err(delete) = self
-                .agent_delete_op(successor_id, Some(workspace_id.clone()))
-                .await
-            {
-                tracing::warn!(
-                    from = %from,
-                    successor = %agent_id,
-                    error = %delete,
-                    "hand-off: deleting the successor of a rejected kickoff failed"
-                );
-            }
+            self.hand_off_delete_successor(from, workspace_id, successor, successor_key)
+                .await;
             return Err(e);
         }
-        Ok(Successor {
-            agent_id,
-            agent_name,
-        })
+        Ok(())
+    }
+
+    /// Delete a successor outright (no retirement, no grace window), then
+    /// its reservation. Best-effort: a keyed retry finds a reservation whose
+    /// successor is gone and starts over.
+    async fn hand_off_delete_successor(
+        &self,
+        from: &AgentId,
+        workspace_id: &WorkspaceId,
+        successor: &Successor,
+        successor_key: Option<&str>,
+    ) {
+        let id = AgentId::from(successor.agent_id.as_str());
+        if let Err(e) = self.agent_delete_op(id, Some(workspace_id.clone())).await {
+            tracing::warn!(
+                from = %from,
+                successor = %successor.agent_id,
+                error = %e,
+                "hand-off: deleting the successor of a rejected kickoff failed"
+            );
+            return;
+        }
+        if let Some(key) = successor_key {
+            if let Err(e) = self.store.delete_idempotent(&workspace_id.0, key).await {
+                tracing::warn!(
+                    from = %from,
+                    error = %e,
+                    "hand-off: dropping the reservation of a deleted successor failed"
+                );
+            }
+        }
     }
 
     /// Step 2a: every active PR monitor, in one statement.
@@ -536,6 +679,10 @@ fn hand_off_failpoint(_from: &AgentId, _step: HandOffStep) -> Result<()> {
 pub(crate) enum HandOffFault {
     /// The kickoff send fails after the successor was created.
     KickoffSend,
+    /// The call dies after reserving the successor, before the kickoff.
+    CrashBeforeKickoff,
+    /// Saving the kickoff-sent mark fails after the kickoff was sent.
+    KickoffMarkSave,
     /// Saving a delegation group fails after the watches moved.
     GroupSave,
 }
