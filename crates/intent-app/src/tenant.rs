@@ -44,7 +44,7 @@ pub trait Admission {
 
 /// How many loops [`start_background`] keeps in [`Background`] when both
 /// admissions allow them.
-pub const LOOPS: usize = 11;
+pub const LOOPS: usize = 12;
 
 /// How many of them are the backend's own upkeep (`startup_work`), started
 /// in node mode too.
@@ -283,6 +283,12 @@ pub fn start_background(
     // Aborted on clean shutdown.
     let auto_retire_loop = orchestration.spawn(|| services.spawn_auto_retire_loop());
     // Automatic archive (PROTOCOL §5.1) runs as a job: see `shared_jobs`.
+    // Idle auto-compaction (PROTOCOL §5.5): every 30 s, compact a large idle
+    // agent shortly before its prompt cache expires when
+    // `agents.autoCompactEnabled` is on (read live). Started after the
+    // context-usage hydration, so agents already in their window are
+    // considered. Aborted on clean shutdown.
+    let auto_compact_loop = orchestration.spawn(|| services.spawn_auto_compact_loop());
     let execution_context_loop = startup_work.spawn(|| services.spawn_execution_context_loop());
     Background {
         sweeps,
@@ -297,6 +303,7 @@ pub fn start_background(
             tracked_changes_sweep,
             script_output_sweep,
             auto_retire_loop,
+            auto_compact_loop,
             execution_context_loop,
         ],
     }

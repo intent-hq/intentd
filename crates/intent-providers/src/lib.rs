@@ -44,6 +44,7 @@ pub use args::{
 };
 pub use cache_lifetime::{
     auto_compact_eligible, cache_lifetime, AUTO_COMPACT_MIN_LIFETIME, DEFAULT_CACHE_LIFETIME,
+    MOCK_LONG_CACHE_MODEL,
 };
 pub use config::npx_install_args;
 pub use config::{

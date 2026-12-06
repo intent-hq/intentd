@@ -13,6 +13,11 @@ use crate::config::base_provider_id;
 /// Lifetime for a provider or model with no table entry.
 pub const DEFAULT_CACHE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
+/// A model id for the E2E-only `mock` provider that gets a 60-minute cache,
+/// so end-to-end tests cover auto-compaction; every other mock model keeps
+/// the 5-minute default.
+pub const MOCK_LONG_CACHE_MODEL: &str = "long-cache";
+
 /// Auto-compaction runs only for lifetimes of at least this long: with a
 /// short cache, "shortly before expiry" means right after every turn.
 pub const AUTO_COMPACT_MIN_LIFETIME: Duration = Duration::from_secs(30 * 60);
@@ -93,6 +98,12 @@ const TABLE: &[Entry] = &[
         model_prefix: "",
         lifetime: minutes(5),
     },
+    // The E2E-only mock provider (needs MOCK_AGENT_SCRIPT_PATH).
+    Entry {
+        provider: "mock",
+        model_prefix: MOCK_LONG_CACHE_MODEL,
+        lifetime: minutes(60),
+    },
     // Hidden provider; its adapter was not available to audit.
     Entry {
         provider: "cortex",
@@ -139,6 +150,7 @@ mod tests {
             ("cursor", Some("auto"), 5),
             ("auggie", Some("sonnet5"), 5),
             ("cortex", Some("claude-sonnet-5"), 5),
+            ("mock", Some(MOCK_LONG_CACHE_MODEL), 60),
         ];
         for (provider, model, want) in cases {
             assert_eq!(
@@ -174,5 +186,7 @@ mod tests {
         for p in ["codex", "antigravity", "pi", "opencode", "droid", "mock"] {
             assert!(!auto_compact_eligible(p, None), "{p}");
         }
+        assert!(!auto_compact_eligible("mock", Some("default")));
+        assert!(auto_compact_eligible("mock", Some(MOCK_LONG_CACHE_MODEL)));
     }
 }
