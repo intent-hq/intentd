@@ -246,11 +246,15 @@ impl Services {
             }) => {
                 // This is evidence for the captured GitLab connection only.
                 // Do not feed it to the legacy daemon-wide GitHub quota gate.
+                // Judge it on the clock the GitLab client resolved it with.
+                let now = chrono::DateTime::<chrono::Utc>::from(
+                    self.repository_connection_directory().wall_now(),
+                );
                 let reset = quota
                     .reset_at
                     .and_then(|value| i64::try_from(value).ok())
                     .and_then(|value| chrono::DateTime::from_timestamp(value, 0))
-                    .filter(|at| *at > chrono::Utc::now());
+                    .filter(|at| *at > now);
                 (None, reset.map(|at| at.to_rfc3339()))
             }
             Err(failure) => {
