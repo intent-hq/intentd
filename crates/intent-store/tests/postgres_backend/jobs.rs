@@ -1035,10 +1035,17 @@ parity_test!(due_jobs_lists_only_the_given_kinds, |store| {
     assert!(store.due_jobs(&[], 2).await.unwrap().is_empty());
     assert_eq!(store.next_job_due_in(&[]).await.unwrap(), None);
 });
+
 parity_test!(
     next_job_lease_expiry_in_reads_the_earliest_live_job_lease,
     |store| {
-        assert_eq!(store.next_job_lease_expiry_in().await.unwrap(), None);
+        assert_eq!(
+            store
+                .next_job_lease_expiry_in(Duration::ZERO)
+                .await
+                .unwrap(),
+            None
+        );
 
         // A lease of another scope is not a job lease.
         let plain = store
@@ -1047,7 +1054,10 @@ parity_test!(
             .unwrap()
             .expect("free");
         assert_eq!(
-            store.next_job_lease_expiry_in().await.unwrap(),
+            store
+                .next_job_lease_expiry_in(Duration::ZERO)
+                .await
+                .unwrap(),
             None,
             "only job leases count"
         );
@@ -1059,7 +1069,7 @@ parity_test!(
             .unwrap()
             .expect("free");
         let expiry = store
-            .next_job_lease_expiry_in()
+            .next_job_lease_expiry_in(Duration::ZERO)
             .await
             .unwrap()
             .expect("a live job lease");
@@ -1072,7 +1082,7 @@ parity_test!(
             .unwrap()
             .expect("free");
         let expiry = store
-            .next_job_lease_expiry_in()
+            .next_job_lease_expiry_in(Duration::ZERO)
             .await
             .unwrap()
             .expect("live job leases");
@@ -1081,11 +1091,20 @@ parity_test!(
             "the earliest expiry: {expiry:?} > {SHORT_TTL:?}"
         );
 
-        // A released lease no longer counts.
+        // A released lease no longer counts, even within a lapse window.
         store.release_lease(short).await.unwrap();
         assert_about(
             store
-                .next_job_lease_expiry_in()
+                .next_job_lease_expiry_in(HOUR)
+                .await
+                .unwrap()
+                .expect("the long lease"),
+            TTL,
+            "a released lease is not a lapsed one",
+        );
+        assert_about(
+            store
+                .next_job_lease_expiry_in(Duration::ZERO)
                 .await
                 .unwrap()
                 .expect("the long lease"),
@@ -1103,9 +1122,19 @@ parity_test!(
         // timing-guard: the lease must lapse by the store clock; nothing to observe before it
         tokio::time::sleep(SHORT_TTL + PAST).await;
         assert_eq!(
-            store.next_job_lease_expiry_in().await.unwrap(),
+            store
+                .next_job_lease_expiry_in(Duration::ZERO)
+                .await
+                .unwrap(),
             None,
             "a lapsed lease does not count"
+        );
+        // Unless it lapsed within the window the caller asks about: then it
+        // lapsed just now (its job may be free).
+        assert_eq!(
+            store.next_job_lease_expiry_in(HOUR).await.unwrap(),
+            Some(Duration::ZERO),
+            "a lease that lapsed within the window counts as zero"
         );
     }
 );
@@ -1126,7 +1155,7 @@ async fn next_job_lease_expiry_in_reads_only_the_tenants_leases() {
         .expect("free");
     assert_about(
         other
-            .next_job_lease_expiry_in()
+            .next_job_lease_expiry_in(Duration::ZERO)
             .await
             .unwrap()
             .expect("its own lease"),
@@ -1134,7 +1163,7 @@ async fn next_job_lease_expiry_in_reads_only_the_tenants_leases() {
         "the holder's tenant sees it",
     );
     assert_eq!(
-        mine.next_job_lease_expiry_in().await.unwrap(),
+        mine.next_job_lease_expiry_in(Duration::ZERO).await.unwrap(),
         None,
         "another tenant's lease does not count"
     );

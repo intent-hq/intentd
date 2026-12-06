@@ -715,7 +715,8 @@ async fn a_job_held_by_a_dead_runner_runs_soon_after_its_lease_lapses() {
 
 /// A due job left untaken because the tenant cap is full of another
 /// kind's leases (a killed runner with other handlers held them) runs
-/// once the lease lapses: the runner wakes on any job lease's expiry.
+/// once that lease lapses, not a `poll_max` later. (That the wait follows
+/// any kind's lease is `with_no_live_job_lease_the_held_wait_is_poll_min`.)
 #[tokio::test]
 async fn a_job_blocked_by_the_cap_runs_soon_after_another_kinds_lease_lapses() {
     let (_dir, services) = services().await;
@@ -767,7 +768,10 @@ async fn with_no_live_job_lease_the_held_wait_is_poll_min() {
         ..fast()
     };
     let runner = super::runner::JobRunner::new(services.clone(), Vec::new(), limits);
-    assert_eq!(runner.held_lease_wait().await, limits.poll_min);
+    assert_eq!(
+        runner.held_lease_wait(Duration::ZERO).await,
+        limits.poll_min
+    );
 
     let ttl = Duration::from_secs(60);
     let held = services
@@ -776,7 +780,7 @@ async fn with_no_live_job_lease_the_held_wait_is_poll_min() {
         .await
         .unwrap()
         .expect("no other holder");
-    let wait = runner.held_lease_wait().await;
+    let wait = runner.held_lease_wait(Duration::ZERO).await;
     assert_within(
         wait,
         ttl.saturating_sub(SLACK),
@@ -784,5 +788,71 @@ async fn with_no_live_job_lease_the_held_wait_is_poll_min() {
         "until the live lease lapses",
     );
     services.store().release_lease(held).await.unwrap();
-    assert_eq!(runner.held_lease_wait().await, limits.poll_min);
+    assert_eq!(
+        runner.held_lease_wait(Duration::ZERO).await,
+        limits.poll_min
+    );
+}
+
+/// A take that failed (a store error, or a job no longer due at its
+/// start) leaves nothing held, so the held wait would be `poll_min`: a
+/// write that keeps failing would be retried every second. After a failed
+/// take the runner waits `poll_max`, as after any store error.
+#[tokio::test]
+async fn after_a_failed_take_the_untaken_wait_is_poll_max() {
+    let (_dir, services) = services().await;
+    let limits = JobLimits {
+        poll_max: HOUR,
+        ..fast()
+    };
+    let mut runner = super::runner::JobRunner::new(services.clone(), Vec::new(), limits);
+    assert_eq!(
+        runner.untaken_wait().await,
+        limits.poll_min,
+        "only held jobs: the held wait"
+    );
+    runner.fail_take_for_tests();
+    assert_eq!(runner.untaken_wait().await, limits.poll_max);
+}
+
+/// A due job's blocking lease that lapsed during the pass (between the
+/// refused acquire and the expiry read) is not masked by another job's
+/// longer live lease: the held wait counts a lease that lapsed since the
+/// pass began as lapsed just now, so the runner looks again after
+/// `poll_min`, not at the other lease's expiry.
+#[tokio::test]
+async fn a_blocker_that_lapsed_during_the_pass_is_not_masked_by_a_longer_lease() {
+    let (_dir, services) = services().await;
+    let limits = JobLimits {
+        poll_max: HOUR,
+        ..fast()
+    };
+    let runner = super::runner::JobRunner::new(services.clone(), Vec::new(), limits);
+    let store = services.store();
+    let ttl = Duration::from_secs(60);
+    let _long = store
+        .acquire_job_lease("test.long", "", ttl, 4)
+        .await
+        .unwrap()
+        .expect("free");
+    let short = Duration::from_millis(100);
+    let _blocker = store
+        .acquire_job_lease("test.blocked", "", short, 4)
+        .await
+        .unwrap()
+        .expect("free");
+    // timing-guard: the blocker must lapse; nothing to observe before it
+    tokio::time::sleep(short * 3).await;
+    let pass = Duration::from_secs(5);
+    assert_eq!(
+        runner.held_lease_wait(pass).await,
+        limits.poll_min,
+        "the blocker lapsed during the pass"
+    );
+    assert_within(
+        runner.held_lease_wait(Duration::ZERO).await,
+        ttl.saturating_sub(SLACK),
+        ttl,
+        "a lapse before the pass does not count",
+    );
 }

@@ -318,22 +318,31 @@ impl Store {
         dispatch!(self, backend => backend.next_job_due_in(kinds).await)
     }
 
-    /// The time until the tenant's earliest live job lease (any kind, any
-    /// process) lapses (zero at the moment it does), by the clock the
-    /// leases expire by: the database clock on Postgres, this process's
-    /// clock on `SQLite`; `None` without one. A read. A runner that could
-    /// not take a due job (another runner holds its lease, or the tenant
-    /// cap is full) sleeps until then rather than its longest poll: any
-    /// job lease that lapses may free that job or a place under the cap,
-    /// so a dead runner's job is taken soon after its lease lapses. A live
-    /// holder renews before then, so the runner finds it held and sleeps
-    /// again.
+    /// The time until the tenant's earliest job lease (any kind, any
+    /// process) lapses, by the clock the leases expire by: the database
+    /// clock on Postgres, this process's clock on `SQLite`. A lease that
+    /// lapsed within the last `lapsed_within` and was not released counts
+    /// as zero (it lapsed just now); `None` without either. A read.
+    ///
+    /// A runner that could not take a due job (another runner holds its
+    /// lease, or the tenant cap is full) sleeps until then rather than its
+    /// longest poll: any job lease that lapses may free that job or a place
+    /// under the cap, so a dead runner's job is taken soon after its lease
+    /// lapses. A live holder renews before then, so the runner finds it
+    /// held and sleeps again. The runner passes the time since its pass
+    /// began as `lapsed_within`, so a blocking lease that lapsed during
+    /// the pass wakes it at once, whatever other leases are live.
     ///
     /// # Errors
     ///
+    /// `Error::InvalidParams` for a `lapsed_within` over [`JOB_DELAY_MAX`];
     /// `Error::Internal` if the read fails.
-    pub async fn next_job_lease_expiry_in(&self) -> Result<Option<Duration>> {
-        dispatch!(self, backend => backend.next_job_lease_expiry_in().await)
+    pub async fn next_job_lease_expiry_in(
+        &self,
+        lapsed_within: Duration,
+    ) -> Result<Option<Duration>> {
+        bounded(lapsed_within, "lapse window")?;
+        dispatch!(self, backend => backend.next_job_lease_expiry_in(lapsed_within).await)
     }
 
     /// Acquires the lease of job (`kind`, `key`) for `ttl`, as
@@ -490,8 +499,11 @@ impl crate::SqliteStore {
     }
 
     #[expect(clippy::unused_async, reason = "mirrors the Postgres read")]
-    pub async fn next_job_lease_expiry_in(&self) -> Result<Option<Duration>> {
-        Ok(self.leases.next_job_expiry_in())
+    pub async fn next_job_lease_expiry_in(
+        &self,
+        lapsed_within: Duration,
+    ) -> Result<Option<Duration>> {
+        Ok(self.leases.next_job_expiry_in(lapsed_within))
     }
 
     #[expect(clippy::unused_async, reason = "mirrors the Postgres lease")]
