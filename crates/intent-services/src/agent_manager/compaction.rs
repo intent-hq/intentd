@@ -43,10 +43,6 @@ pub(crate) enum CompactionTrigger {
     /// `agent.compact`.
     User,
     /// Idle auto-compaction.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "idle auto-compaction lands next")
-    )]
     Auto,
 }
 

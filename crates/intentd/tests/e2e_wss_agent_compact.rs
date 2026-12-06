@@ -68,8 +68,13 @@ impl Drop for Daemon {
     }
 }
 
-fn spawn_serve(data_dir: &Path, env: &[(&str, &str)]) -> GuardedChild {
-    let log = std::fs::File::create(data_dir.join("daemon.log")).expect("create daemon log");
+fn spawn_serve(data_dir: &Path, env: &[(String, String)]) -> GuardedChild {
+    // Appended, so a restarted daemon's log follows the first one's.
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data_dir.join("daemon.log"))
+        .expect("open daemon log");
     let workspaces_dir = data_dir.join("workspaces");
     std::fs::create_dir_all(&workspaces_dir).expect("mkdir hermetic workspaces dir");
     common::enable_ws_api(data_dir);
@@ -378,10 +383,63 @@ struct Fixture {
     agent: String,
     rpc: Ws,
     sub: Ws,
+    env: Vec<(String, String)>,
+}
+
+/// How [`Fixture::start_with`] sets up the daemon and the agent.
+struct Setup<'a> {
+    specialist: bool,
+    /// The agent's model (`default` unless a test needs another cache
+    /// lifetime).
+    model: &'a str,
+    /// Extra daemon environment.
+    env: Vec<(String, String)>,
+}
+
+impl Default for Setup<'_> {
+    fn default() -> Self {
+        Self {
+            specialist: false,
+            model: "default",
+            env: Vec::new(),
+        }
+    }
+}
+
+/// Connect the subscriber and RPC sockets of a daemon on `data_dir`.
+async fn connect(data_dir: &Path, workspace: &str) -> (Ws, Ws) {
+    let socket = data_dir.join("intentd.sock");
+    assert!(await_uds(&socket).await, "daemon did not start");
+    let status = common::await_wss_status(&socket).await;
+    let port = u16::try_from(status["result"]["port"].as_u64().expect("port")).unwrap();
+    let cfg = client_config(status["result"]["fingerprint"].as_str().expect("fp"));
+    let mut sub = connect_ws(port, cfg.clone()).await;
+    let subscribed = wss_rpc(
+        &mut sub,
+        1,
+        "events.subscribe",
+        json!({ "workspaceId": workspace, "eventTypes": ["agent:*"] }),
+    )
+    .await;
+    assert!(subscribed["subscriptionId"].is_string(), "{subscribed}");
+    let rpc = connect_ws(port, cfg).await;
+    (sub, rpc)
 }
 
 impl Fixture {
     async fn start(test: &str, behavior: &Value, specialist: bool) -> Option<Self> {
+        Self::start_with(
+            test,
+            behavior,
+            Setup {
+                specialist,
+                ..Setup::default()
+            },
+        )
+        .await
+    }
+
+    async fn start_with(test: &str, behavior: &Value, setup: Setup<'_>) -> Option<Self> {
         let script = gate(test)?;
         let guard = common::test_tempdir_in("/tmp", "itd-wss-compact-");
         let data_dir = guard.path().to_path_buf();
@@ -393,36 +451,26 @@ impl Fixture {
             .join("sessions.jsonl")
             .to_string_lossy()
             .into_owned();
-        let env: [(&str, &str); 5] = [
-            ("MOCK_AGENT_SESSION_LOG", &session_log),
+        let mut env: Vec<(String, String)> = [
+            ("MOCK_AGENT_SESSION_LOG", session_log.as_str()),
             ("INTENTD_AUTH_TOKEN", TOKEN),
-            ("MOCK_AGENT_SCRIPT_PATH", &script),
-            ("MOCK_AGENT_BEHAVIOR", &behavior),
-            ("MOCK_AGENT_PROMPT_LOG", &prompt_log),
-        ];
+            ("MOCK_AGENT_SCRIPT_PATH", script.as_str()),
+            ("MOCK_AGENT_BEHAVIOR", behavior.as_str()),
+            ("MOCK_AGENT_PROMPT_LOG", prompt_log.as_str()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        env.extend(setup.env);
         let child = spawn_serve(&data_dir, &env);
         let daemon = Daemon {
             child,
             data_dir: guard,
         };
-        let socket = data_dir.join("intentd.sock");
-        assert!(await_uds(&socket).await, "daemon did not start");
-        let status = common::await_wss_status(&socket).await;
-        let port = u16::try_from(status["result"]["port"].as_u64().expect("port")).unwrap();
-        let cfg = client_config(status["result"]["fingerprint"].as_str().expect("fp"));
-        let mut sub = connect_ws(port, cfg.clone()).await;
-        let subscribed = wss_rpc(
-            &mut sub,
-            1,
-            "events.subscribe",
-            json!({ "workspaceId": workspace, "eventTypes": ["agent:*"] }),
-        )
-        .await;
-        assert!(subscribed["subscriptionId"].is_string(), "{subscribed}");
-        let mut rpc = connect_ws(port, cfg).await;
+        let (sub, mut rpc) = connect(&data_dir, &workspace).await;
         let mut create = json!({ "workspaceId": workspace, "name": "Compactor",
-            "model": "default", "provider": "mock" });
-        if specialist {
+            "model": setup.model, "provider": "mock" });
+        if setup.specialist {
             create["specialistId"] = json!("developer");
         }
         let created = wss_rpc(&mut rpc, 2, "agent.create", create).await;
@@ -437,7 +485,19 @@ impl Fixture {
             agent,
             rpc,
             sub,
+            env,
         })
+    }
+
+    /// Stop the daemon (no graceful shutdown) and start it again on the
+    /// same data directory, reconnecting both sockets.
+    async fn restart(&mut self) {
+        let _ = self.daemon.child.kill_tree();
+        let _ = std::fs::remove_file(self.data_dir.join("intentd.sock"));
+        self.daemon.child = spawn_serve(&self.data_dir, &self.env);
+        let (sub, rpc) = connect(&self.data_dir, &self.workspace).await;
+        self.sub = sub;
+        self.rpc = rpc;
     }
 
     /// Events for the agent until (and including) its next `agent:idle`.
@@ -1175,4 +1235,310 @@ async fn compact_is_refused_without_a_compact_command() {
     assert!(!rows.iter().any(|r| r.content.to_string().contains(THEN)));
     assert!(!fixture.prompts().iter().any(|p| p["text"] == "/compact"));
     let _ = &fixture.daemon;
+}
+
+/// Seconds after the warm-up's usage report that put the scheduler's clock
+/// inside the 60-minute cache's last five minutes (minute 57).
+const IN_WINDOW_OFFSET_SECS: &str = "3420";
+
+/// Daemon environment for the auto-compaction scheduler: a 100 ms sweep and
+/// an injected clock read from `offset_file` (absent = the wall clock).
+fn auto_compact_env(offset_file: &Path) -> Vec<(String, String)> {
+    vec![
+        (
+            "INTENTD_AUTO_COMPACT_TICK_MS".to_string(),
+            "100".to_string(),
+        ),
+        (
+            "INTENTD_AUTO_COMPACT_CLOCK_OFFSET_FILE".to_string(),
+            offset_file.to_string_lossy().into_owned(),
+        ),
+    ]
+}
+
+impl Fixture {
+    /// `agents.autoCompactEnabled` on, with the lowest threshold.
+    async fn enable_auto_compact(&mut self) {
+        let updated = wss_rpc(
+            &mut self.rpc,
+            30,
+            "settings.update",
+            json!({ "changes": [
+                { "path": "agents.autoCompactEnabled", "value": true },
+                { "path": "agents.autoCompactThresholdTokens", "value": 10_000 },
+            ] }),
+        )
+        .await;
+        assert!(updated.is_object(), "{updated}");
+    }
+
+    /// Wait until the provider received `count` `/compact` prompts.
+    async fn await_compact_prompts(&self, count: usize) {
+        let reached = timeout(common::rpc_read_timeout(), async {
+            loop {
+                let seen = self
+                    .prompts()
+                    .iter()
+                    .filter(|p| p["text"] == "/compact")
+                    .count();
+                if seen >= count {
+                    return;
+                }
+                // timing-guard: poll the prompt log for the scheduler's turn
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(
+            reached.is_ok(),
+            "{count} /compact prompt(s) expected: {:#?}",
+            self.prompts()
+        );
+    }
+}
+
+/// Idle auto-compaction (PROTOCOL §5.5 "Auto-compaction"): once the
+/// injected clock reaches the last five minutes of the agent's 60-minute
+/// cache, the scheduler runs a bare `/compact` turn with `trigger: "auto"`.
+/// Like `agent.compact` it is not a completion: no `agent:idle`, and a
+/// completion watch armed meanwhile stays armed with no wake. With no new
+/// turn, later sweeps leave the agent alone even though its usage report
+/// (so its window) did not move: at most once per idle period.
+#[tokio::test]
+async fn auto_compaction_before_cache_expiry_is_not_a_completion_and_runs_once() {
+    const DO_WATCH: &str = "AUTO_COMPACT_DO_WATCH";
+    let watch_js = r"
+        const agents = await ws.agent.list();
+        const t = agents.find(a => a.name === 'Compactor');
+        const r = await ws.agent.watch(t.id);
+        return 'watched=' + r.ok;
+    ";
+    let scratch = common::test_tempdir_in("/tmp", "itd-auto-compact-");
+    let release = scratch.path().join("release");
+    let offset_file = scratch.path().join("clock-offset");
+    // No smaller usage report: the agent stays over the threshold and in
+    // its window after the compaction.
+    let id = format!("toolu_{}", uuid::Uuid::new_v4().simple());
+    let compact = json!({
+        "omitResponse": true,
+        "releaseFile": release.to_string_lossy(),
+        "rawUpdates": [
+            { "sessionUpdate": "tool_call", "toolCallId": id, "kind": "think",
+              "title": "Compact conversation", "status": "in_progress" },
+            { "sessionUpdate": "tool_call_update", "toolCallId": id, "status": "completed" },
+        ],
+    });
+    let mut behavior = behavior(compact, true);
+    let rules = behavior["rules"].as_array_mut().expect("rules");
+    rules.insert(
+        0,
+        json!({ "ifPromptContains": "[WORKSPACE EVENTS]", "response": "watcher woke" }),
+    );
+    rules.insert(
+        1,
+        json!({
+            "ifPromptContains": DO_WATCH,
+            "toolCall": {
+                "name": "workspace_api",
+                "arguments": { "code": watch_js, "summary": "watch the compactor" }
+            },
+            "response": "watch registered",
+        }),
+    );
+    let setup = Setup {
+        model: intent_providers::MOCK_LONG_CACHE_MODEL,
+        env: auto_compact_env(&offset_file),
+        ..Setup::default()
+    };
+    let Some(mut fixture) = Fixture::start_with("auto compaction", &behavior, setup).await else {
+        return;
+    };
+    fixture.enable_auto_compact().await;
+    fixture.warm_up().await;
+    let row = fixture.idle_row().await;
+    assert_eq!(row["contextUsage"]["used"], USED_BEFORE, "{row}");
+    assert_eq!(row["compactable"], true, "{row}");
+    // Let the warm-up's `agent:idle` reach the completion pipeline first
+    // (see `compaction_without_a_then_message_wakes_no_completion_watch`).
+    // timing-guard: no wire signal marks the warm-up idle as delivered
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !fixture.prompts().iter().any(|p| p["text"] == "/compact"),
+        "nothing compacts before the window: {:#?}",
+        fixture.prompts()
+    );
+
+    std::fs::write(&offset_file, IN_WINDOW_OFFSET_SECS).expect("move the clock");
+    fixture.await_compact_prompts(1).await;
+    assert_eq!(
+        fixture
+            .prompts()
+            .iter()
+            .find(|p| p["text"] == "/compact")
+            .expect("compact prompt")["text"],
+        "/compact",
+        "the auto compaction is bare"
+    );
+
+    // A peer agent watches the compactor while it compacts.
+    let created = wss_rpc(
+        &mut fixture.rpc,
+        20,
+        "agent.create",
+        json!({ "workspaceId": fixture.workspace, "name": "Watcher",
+            "model": "default", "provider": "mock" }),
+    )
+    .await;
+    let watcher = created["agent"]["id"]
+        .as_str()
+        .expect("watcher id")
+        .to_string();
+    let sent = wss_rpc(
+        &mut fixture.rpc,
+        21,
+        "agent.sendMessage",
+        json!({ "workspaceId": fixture.workspace, "agentId": watcher, "content": DO_WATCH }),
+    )
+    .await;
+    assert_eq!(sent["success"], true, "{sent}");
+    fixture.await_watch_count(&watcher, 1).await;
+    std::fs::write(&release, "go").expect("release the compaction");
+
+    let mut events = Vec::new();
+    loop {
+        let event = next_agent_event(&mut fixture.sub, &fixture.agent).await;
+        let settled = event["type"] == "agent:status-changed" && event["data"]["status"] == "idle";
+        events.push(event);
+        if settled {
+            break;
+        }
+    }
+    // Twenty more sweeps: a second compaction or a late idle would show.
+    // timing-guard: proving an absence needs a bounded wait
+    events.extend(fixture.agent_events_for(Duration::from_secs(2)).await);
+    assert!(
+        !events.iter().any(|e| e["type"] == "agent:idle"),
+        "an auto compaction is not a completion: {events:#?}"
+    );
+    let rows = transcript(&fixture.data_dir, &fixture.agent).await;
+    let notices: Vec<&Row> = rows
+        .iter()
+        .filter(|r| r.metadata["type"] == "context_compaction")
+        .collect();
+    assert_eq!(notices.len(), 1, "once per idle period: {rows:#?}");
+    assert_eq!(notices[0].metadata["trigger"], "auto", "{rows:#?}");
+    assert_eq!(notices[0].metadata["status"], "completed", "{rows:#?}");
+    assert_eq!(notices[0].metadata["usedBefore"], USED_BEFORE, "{rows:#?}");
+    assert_eq!(notices[0].role, "system");
+    fixture.await_compact_prompts(1).await;
+    assert_eq!(
+        fixture
+            .prompts()
+            .iter()
+            .filter(|p| p["text"] == "/compact")
+            .count(),
+        1,
+        "once per idle period: {:#?}",
+        fixture.prompts()
+    );
+
+    // The watch is still armed and the watcher never woke.
+    let _ = fixture.idle_row().await;
+    fixture.await_watch_count(&watcher, 1).await;
+    assert!(
+        !fixture.prompts().iter().any(|p| p["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("[WORKSPACE EVENTS]"))),
+        "no completion wake for the watcher: {:#?}",
+        fixture.prompts()
+    );
+}
+
+/// The scheduler runs after the startup hydration: an agent already in its
+/// window when the daemon restarts is auto-compacted (its provider started
+/// first), and a message sent during the compaction waits in the queue and
+/// is delivered right after it, as one ordinary turn whose `agent:idle` is
+/// the only one.
+#[tokio::test]
+async fn auto_compaction_after_restart_delivers_a_message_sent_meanwhile() {
+    let scratch = common::test_tempdir_in("/tmp", "itd-auto-compact-restart-");
+    let release = scratch.path().join("release");
+    let offset_file = scratch.path().join("clock-offset");
+    let mut compact = claude_tool_call("completed");
+    compact["releaseFile"] = json!(release.to_string_lossy());
+    let behavior = behavior(compact, true);
+    let setup = Setup {
+        model: intent_providers::MOCK_LONG_CACHE_MODEL,
+        env: auto_compact_env(&offset_file),
+        ..Setup::default()
+    };
+    let Some(mut fixture) =
+        Fixture::start_with("auto compaction after restart", &behavior, setup).await
+    else {
+        return;
+    };
+    fixture.enable_auto_compact().await;
+    fixture.warm_up().await;
+    let _ = fixture.idle_row().await;
+
+    std::fs::write(&offset_file, IN_WINDOW_OFFSET_SECS).expect("move the clock");
+    fixture.restart().await;
+    fixture.await_compact_prompts(1).await;
+    assert_eq!(
+        fixture.sessions().len(),
+        2,
+        "the provider was started again"
+    );
+
+    let sent = wss_rpc(
+        &mut fixture.rpc,
+        50,
+        "agent.sendMessage",
+        json!({ "workspaceId": fixture.workspace, "agentId": fixture.agent, "content": THEN }),
+    )
+    .await;
+    assert_eq!(sent["success"], true, "{sent}");
+    assert!(
+        !fixture
+            .prompts()
+            .iter()
+            .any(|p| p["text"].as_str().is_some_and(|t| t.contains(THEN))),
+        "the message waits for the compaction"
+    );
+    std::fs::write(&release, "go").expect("release the compaction");
+    let events = fixture.until_idle().await;
+    assert_eq!(
+        events.iter().filter(|e| e["type"] == "agent:idle").count(),
+        1,
+        "{events:#?}"
+    );
+
+    let texts: Vec<String> = fixture
+        .prompts()
+        .iter()
+        .filter_map(|p| p["text"].as_str().map(str::to_string))
+        .collect();
+    let compact_at = texts.iter().position(|t| t == "/compact").expect("compact");
+    let then_at: Vec<usize> = texts
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.contains(THEN))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(then_at.len(), 1, "delivered once: {texts:#?}");
+    assert!(then_at[0] > compact_at, "after the compaction: {texts:#?}");
+
+    let rows = transcript(&fixture.data_dir, &fixture.agent).await;
+    let notice = rows
+        .iter()
+        .position(|r| r.metadata["type"] == "context_compaction")
+        .expect("notice row");
+    assert_eq!(rows[notice].metadata["trigger"], "auto", "{rows:#?}");
+    assert_eq!(rows[notice].metadata["status"], "completed", "{rows:#?}");
+    assert_eq!(rows[notice].metadata["usedAfter"], USED_AFTER, "{rows:#?}");
+    let then_row = rows
+        .iter()
+        .position(|r| r.role == "user" && r.content.to_string().contains(THEN))
+        .expect("then row");
+    assert!(then_row > notice, "{rows:#?}");
 }

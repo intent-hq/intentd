@@ -106,6 +106,7 @@ impl OriginalTurn {
     }
 }
 
+pub(crate) mod auto_compact;
 pub(crate) mod compaction;
 mod monitor_wake;
 mod repository_origin;

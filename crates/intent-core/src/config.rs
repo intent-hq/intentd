@@ -88,6 +88,18 @@ pub const DEFAULT_TOOL_PAYLOAD_RETENTION_DAYS: u32 = 0;
 /// Upper bound accepted for `agents.toolPayloadRetentionDays` (ten years).
 pub const TOOL_PAYLOAD_RETENTION_DAYS_MAX: u32 = 3650;
 
+/// Default `agents.resumePromptThresholdTokens` and
+/// `agents.autoCompactThresholdTokens` (intent-hq/intent#10787): the minimum
+/// `contextUsage.used` for the client's resume prompt and for idle
+/// auto-compaction.
+pub const DEFAULT_CONTEXT_THRESHOLD_TOKENS: u32 = 200_000;
+
+/// Lower bound accepted for the two context-size thresholds.
+pub const CONTEXT_THRESHOLD_TOKENS_MIN: u32 = 10_000;
+
+/// Upper bound accepted for the two context-size thresholds.
+pub const CONTEXT_THRESHOLD_TOKENS_MAX: u32 = 10_000_000;
+
 /// Default ephemeral-event retention TTL in hours (`events.streamRetentionHours`,
 /// §10.2); `0` disables the retention/compaction sweep entirely. Defaults to 72h
 /// (3 days) so dev/release databases do not grow unboundedly; set to `0` to opt
