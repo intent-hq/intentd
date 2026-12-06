@@ -7211,6 +7211,46 @@ async fn forced_wal_checkpoint_blames_a_reader_outside_intentd() {
     );
 }
 
+/// intent-hq/intent#10613: an idle read-pool connection that still holds a
+/// read transaction pins the WAL, and the drain used to count it as idle and
+/// blame another process. The drain now closes it, and the retry truncates.
+#[tokio::test]
+async fn forced_wal_checkpoint_closes_an_idle_read_connection_left_in_a_transaction() {
+    let tmp = TempDb::new();
+    let wal_path = PathBuf::from(format!("{}-wal", tmp.path.display()));
+    let store = store_with_wal_frames(&tmp).await;
+    write_wal_frames(&store, 0).await;
+    {
+        // A raw BEGIN is invisible to SQLx, so the connection goes back to
+        // the pool idle with its read transaction still open.
+        let mut leaked = store.read_pool().acquire().await.unwrap();
+        sqlx::query("BEGIN").execute(&mut *leaked).await.unwrap();
+        sqlx::query("SELECT count(*) FROM wal_load")
+            .fetch_one(&mut *leaked)
+            .await
+            .unwrap();
+    }
+    write_wal_frames(&store, 100).await;
+
+    let mut checkpointer = crate::WalCheckpointer::new(16, 0);
+    let outcome = store.sqlite().wal_checkpoint_tick(&mut checkpointer).await;
+    assert_eq!(
+        outcome,
+        crate::WalTickOutcome::TruncatedAfterDrain {
+            closed_stale_readers: 1
+        }
+    );
+    assert_eq!(std::fs::metadata(&wal_path).map_or(0, |m| m.len()), 0);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM wal_load")
+        .fetch_one(store.read_pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows, 16,
+        "the read pool reopens a connection for later reads"
+    );
+}
+
 /// A read-pool transaction that never ends is an intentd bug: the drain
 /// times out on it and the tick counts the connections still in use.
 #[tokio::test]
@@ -7308,7 +7348,11 @@ async fn truncate_after_draining(at_newest_frame: bool) {
         intentd_test_support::test_timeout(std::time::Duration::from_secs(60)),
     );
     let outcome = store.sqlite().wal_checkpoint_tick(&mut checkpointer).await;
-    if outcome != crate::WalTickOutcome::TruncatedAfterDrain {
+    if outcome
+        != (crate::WalTickOutcome::TruncatedAfterDrain {
+            closed_stale_readers: 0,
+        })
+    {
         release.abort();
         panic!("expected TruncatedAfterDrain, got {outcome:?}");
     }
