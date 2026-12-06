@@ -22,8 +22,12 @@ import sys
 import tomllib
 
 MANIFEST = "crates/intentd-sitter/Cargo.toml"
-# The Release PR's squash titles, as in release-plz.yml's concurrency group.
-RELEASE_SUBJECT = re.compile(r"chore(\((intentd|intentd-sitter)\))?: release\b")
+# release-plz's Release PR squash titles: "chore: release", optionally
+# followed by " vX.Y.Z" and/or the " (#N)" PR suffix (release-plz.yml's
+# concurrency group lists the same prefixes).
+RELEASE_SUBJECT = re.compile(
+    r"chore(\((intentd|intentd-sitter)\))?: release( v[0-9]+\.[0-9]+\.[0-9]+\S*)?( \(#[0-9]+\))?"
+)
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?")
 
 
@@ -79,7 +83,7 @@ def main():
         print(f"::warning::no main commit introduced intentd-sitter {version}; {tag} not pushed")
         return 0
     subject = git("log", "-1", "--format=%s", commit).stdout.strip()
-    if not RELEASE_SUBJECT.match(subject):
+    if not RELEASE_SUBJECT.fullmatch(subject):
         print(f"::warning::intentd-sitter {version} came from {commit[:12]} \"{subject}\", "
               f"which is not a Release-PR merge; {tag} not pushed. Release the sitter "
               "through the Release PR, or push the tag by hand if this bump is intended.")

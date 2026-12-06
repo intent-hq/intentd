@@ -16,6 +16,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/sitter-release-tag.py"
 MANIFEST = "crates/intentd-sitter/Cargo.toml"
+# setup-python exports the interpreter's library directory through these;
+# its builds hard-code /opt/hostedtoolcache as their RUNPATH.
+LOADER_PATH = ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH")
 
 
 def manifest(version, dep="1.0.0"):
@@ -39,6 +42,7 @@ class SitterReleaseTagTests(unittest.TestCase):
             "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
         }
+        self.env.update({name: os.environ[name] for name in LOADER_PATH if name in os.environ})
         self.git("init", "-q", "--bare", str(self.origin), cwd=base)
         self.git("init", "-q", "-b", "main", str(self.repo), cwd=base)
         self.git("remote", "add", "origin", str(self.origin))
@@ -136,6 +140,33 @@ class SitterReleaseTagTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("::error::", result.stdout + result.stderr)
         self.assertNotIn("sitter-v0.1.25", self.remote_tags())
+
+    def test_lookalike_subjects_are_not_release_merges(self):
+        for n, subject in enumerate(("chore: release-notes tweak", "chore: released the sitter",
+                                     "chore(intentd-sitter): release-plz config")):
+            with self.subTest(subject=subject):
+                version = f"0.1.{25 + n}"
+                self.commit(subject, {MANIFEST: manifest(version)})
+                result = self.run_script()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(f"sitter-v{version}", self.remote_tags())
+
+    def test_a_side_branch_bump_is_judged_by_its_first_parent_merge(self):
+        self.git("checkout", "-q", "-b", "side")
+        self.commit("fix: bump sitter on a branch", {MANIFEST: manifest("0.1.25")})
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "chore: release (#9)", "side")
+        merge = self.git("rev-parse", "HEAD")
+        self.git("push", "-q", "origin", "HEAD:refs/heads/main")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.remote_tags().get("sitter-v0.1.25"), merge)
+
+    def test_unreachable_remote_fails(self):
+        self.commit("chore: release", {MANIFEST: manifest("0.1.25")})
+        result = self.run_script("--remote", str(self.repo.parent / "missing.git"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("::error::", result.stderr)
 
     def test_unreadable_manifest_fails(self):
         self.commit("chore: release", {MANIFEST: "[package]\nname = \"intentd-sitter\"\n"})
