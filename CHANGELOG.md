@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.361] - 2026-12-06
+
+### 🚀 Features
+
+- *(sitter)* Update the sitter binary itself when a new sitter release ships ([#4132](https://github.com/intent-hq/intentd/pull/4132))
+- *(models)* Warn and reset stale Claude account models ([#4128](https://github.com/intent-hq/intentd/pull/4128))
+- *(surface)* Codify help-text policy and support one-step surface refresh ([#4133](https://github.com/intent-hq/intentd/pull/4133))
+
+### 🐛 Bug Fixes
+
+- *(autocomplete)* Strip replies that repeat the last words of the draft ([#4129](https://github.com/intent-hq/intentd/pull/4129))
+- *(node)* Log remote start timings and use NPX_INITIALIZE_TIMEOUT for warm npx starts ([#4130](https://github.com/intent-hq/intentd/pull/4130))
+
+### 📚 Documentation
+
+- *(assistant)* Document terminal web link menu and tab-window fallback ([#4131](https://github.com/intent-hq/intentd/pull/4131))
+
+
 ## [0.11.360] - 2026-12-06
 
 ### 🚀 Features
