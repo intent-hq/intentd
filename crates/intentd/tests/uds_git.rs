@@ -713,6 +713,10 @@ fn add_submodule(parent: &Path, child: &Path, sub_rel: &str) {
         ],
     );
     git(parent, &["commit", "-q", "-m", "add submodule"]);
+    let sub = parent.join(sub_rel);
+    git(&sub, &["config", "user.name", "Test"]);
+    git(&sub, &["config", "user.email", "test@example.com"]);
+    git(&sub, &["config", "commit.gpgsign", "false"]);
 }
 
 /// Over-the-wire submodule-gitlink guard (monorepo#1714 follow-up):
