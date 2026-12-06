@@ -2264,9 +2264,9 @@ expect_reader_error "crates/gamma/tests/smoke.rs: 'changed-tests: not a source r
 # harness versions keep byte for byte. intentd#3997 edited it and learned that
 # from the session-surface goldens 50 minutes into test-changed, so a tools.rs
 # change runs those goldens before every other plan.
-frozen_expr="binary_id(=intent-services)&(test(/^session_surface_goldens::/)|test(=context_budget::context_budget_report))"
-frozen_plan="-p intent-services --lib -E $frozen_expr"
-frozen_note="note: crates/intent-acp/src/mcp_server/tools.rs holds workspace_api help text frozen for older harness versions; the frozen-surface goldens run first (a change needs a new harness version)"
+frozen_expr="(binary_id(=intent-services)&(test(/^session_surface_goldens::/)|test(/^context_budget::/)))|(binary_id(=intent-acp)&(test(=mcp_server::tools::tests::condensed_description_size_budget)|test(=mcp_server::tools::tests::compact_description_fits_within_truncation_budget)|test(=mcp_server::tools::tests::description_only_names_bound_methods)|test(=mcp_server::tools::tests::every_bound_method_is_documented)|test(=mcp_server::tools::tests::namespace_index_matches_documented_surface)))"
+frozen_plan="-p intent-acp -p intent-services --lib -E $frozen_expr"
+frozen_note="note: crates/intent-acp/src/mcp_server/tools.rs holds workspace_api help text frozen for older harness versions; the surface goldens, budgets, and bound-method tests run first (additive bound commands: 'make update-surface-goldens'; wording/behavior changes: 'make new-harness-version')"
 setup_intent_acp() {
   write crates/intent-acp/Cargo.toml $'[package]\nname = "intent-acp"'
   write crates/intent-acp/src/lib.rs
@@ -2284,8 +2284,8 @@ edit crates/alpha/tests/one.rs
 run_script
 g update-ref refs/remotes/origin/main "$base_sha"
 expect_ok
-expect_plan "-p intent-services --lib -E '$frozen_expr'" "-p alpha --test one" "-p intent-acp --lib --bins --tests"
-[[ "$(grep -m1 '^\[test-changed\] cargo nextest run ' <<<"$stdout")" == "[test-changed] cargo nextest run -p intent-services --lib -E '$frozen_expr'" ]] ||
+expect_plan "-p intent-acp -p intent-services --lib -E '$frozen_expr'" "-p alpha --test one" "-p intent-acp --lib --bins --tests"
+[[ "$(grep -m1 '^\[test-changed\] cargo nextest run ' <<<"$stdout")" == "[test-changed] cargo nextest run -p intent-acp -p intent-services --lib -E '$frozen_expr'" ]] ||
   fail "$case_name: the goldens are not the first plan:"$'\n'"$stdout"
 expect_cargo "$frozen_plan" "-p alpha --test one" "-p intent-acp --lib --bins --tests"
 [[ "$stdout" == *"[test-changed] $frozen_note"* ]] || fail "$case_name: no frozen-surface note: $stdout"
@@ -2306,7 +2306,7 @@ edit crates/intent-acp/src/mcp_server/tools.rs
 run_script --instrumented
 g update-ref refs/remotes/origin/main "$base_sha"
 expect_ok
-[[ "${cargo_log%%$'\n'*}" == "$repo: INTENTD_TEST_TIMEOUT_MULTIPLIER=3 llvm-cov --no-report nextest -p intent-services --lib --no-tests=warn -E ($frozen_expr) and (not test(/^auggie_context_e2e::/))" ]] ||
+[[ "${cargo_log%%$'\n'*}" == "$repo: INTENTD_TEST_TIMEOUT_MULTIPLIER=3 llvm-cov --no-report nextest -p intent-acp -p intent-services --lib --no-tests=warn -E ($frozen_expr) and (not test(/^auggie_context_e2e::/))" ]] ||
   fail "$case_name: cargo argv was"$'\n'"$cargo_log"
 [[ "$stdout" == *"[coverage-changed] $frozen_note"* ]] || fail "$case_name: no frozen-surface note: $stdout"
 
@@ -2418,14 +2418,20 @@ real_tree_cases() {
 
   # The goldens are named by test path, not checked by --check-map: a rename
   # of either one fails here instead of silently selecting nothing.
-  case_name="real tree: a tools.rs change runs the real frozen-surface goldens first"
+  case_name="real tree: a tools.rs change runs the real frozen-surface goldens, budgets, and bound-method tests first"
   real_case crates/intent-acp/src/mcp_server/tools.rs
-  [[ "$(grep -m1 '^\[test-changed\] cargo nextest run ' <<<"$stdout")" == "[test-changed] cargo nextest run -p intent-services --lib -E '$frozen_expr'" ]] ||
+  [[ "$(grep -m1 '^\[test-changed\] cargo nextest run ' <<<"$stdout")" == "[test-changed] cargo nextest run -p intent-acp -p intent-services --lib -E '$frozen_expr'" ]] ||
     fail "$case_name: plan was"$'\n'"$stdout"
   if ! grep -q '^mod session_surface_goldens;$' "$real_repo/crates/intent-services/src/lib.rs" ||
     ! grep -q '^mod context_budget;$' "$real_repo/crates/intent-services/src/lib.rs" ||
-    ! grep -q '^async fn context_budget_report()' "$real_repo/crates/intent-services/src/context_budget.rs"; then
-    fail "$case_name: crates/intent-services no longer declares the goldens the plan names"
+    ! grep -q '^async fn context_budget_report()' "$real_repo/crates/intent-services/src/context_budget.rs" ||
+    ! grep -q '^async fn realistic_fixture_halves_context()' "$real_repo/crates/intent-services/src/context_budget.rs" ||
+    ! grep -q 'fn condensed_description_size_budget()' "$real_repo/crates/intent-acp/src/mcp_server/tools.rs" ||
+    ! grep -q 'fn compact_description_fits_within_truncation_budget()' "$real_repo/crates/intent-acp/src/mcp_server/tools.rs" ||
+    ! grep -q 'fn description_only_names_bound_methods()' "$real_repo/crates/intent-acp/src/mcp_server/tools.rs" ||
+    ! grep -q 'fn every_bound_method_is_documented()' "$real_repo/crates/intent-acp/src/mcp_server/tools.rs" ||
+    ! grep -q 'fn namespace_index_matches_documented_surface()' "$real_repo/crates/intent-acp/src/mcp_server/tools.rs"; then
+    fail "$case_name: intent-services or intent-acp no longer declares the surface checks the plan names"
   fi
 
   case_name="real map: --check-map accepts the real map"

@@ -30,8 +30,26 @@ use intent_providers::ProviderConfig;
 
 use crate::session_surfaces::SessionSurfaces;
 use crate::skills::SkillMetadata;
+use crate::test_support::golden_rows::{self, Field};
 use crate::test_support::goldens::{seed_agent, setup, TempDb};
 use crate::Services;
+
+const SOURCE: &str = "src/context_budget.rs";
+const UPDATE_COMMAND: &str = "make update-surface-goldens";
+
+fn ceiling_rows<'a>(rows: impl IntoIterator<Item = (&'a str, usize, usize)>) -> String {
+    golden_rows::inline_rows_source(
+        rows.into_iter()
+            .map(|(id, top, sub)| vec![Field::Str(id), Field::Count(top), Field::Count(sub)]),
+    )
+}
+
+fn ceiling_items<'a>(rows: impl IntoIterator<Item = (&'a str, usize, usize)>) -> String {
+    golden_rows::inline_items_source(
+        rows.into_iter()
+            .map(|(id, top, sub)| vec![Field::Str(id), Field::Count(top), Field::Count(sub)]),
+    )
+}
 
 /// The release the cut is measured against.
 const BASELINE: &str = "3.9";
@@ -849,22 +867,35 @@ async fn context_budget_report() {
     println!("{clean_report}");
     assert_eq!(clean_fixture.skills.len(), 3);
     let mut over = Vec::new();
-    let mut actual = Vec::new();
+    let mut measured_rows = Vec::new();
+    let mut updated_rows = Vec::new();
     for provider in intent_providers::config::ACP_PROVIDERS {
         let total = |role| clean.rows[&(provider.id.to_owned(), role)].1.chars();
         let (top, sub) = (total(Role::TopLevel), total(Role::SubAgent));
-        actual.push(format!("    (\"{}\", {top}, {sub}),", provider.id));
-        match CLEAN_CEILING.iter().find(|row| row.0 == provider.id) {
-            Some(&(_, top_max, sub_max)) if top <= top_max && sub <= sub_max => {}
-            _ => over.push(provider.id),
+        measured_rows.push((provider.id, top, sub));
+        if let Some(&(_, top_max, sub_max)) = CLEAN_CEILING.iter().find(|row| row.0 == provider.id)
+        {
+            if top > top_max || sub > sub_max {
+                over.push(provider.id);
+            }
+            updated_rows.push((provider.id, top.max(top_max), sub.max(sub_max)));
+        } else {
+            over.push(provider.id);
+            updated_rows.push((provider.id, top, sub));
         }
+    }
+    if golden_rows::updating() {
+        if !over.is_empty() || updated_rows.len() != CLEAN_CEILING.len() {
+            golden_rows::rewrite_table(SOURCE, "CLEAN_CEILING", &ceiling_rows(updated_rows));
+        }
+        return;
     }
     assert!(
         over.is_empty(),
         "clean fixture over its ceiling (or missing a row) on {over:?}: Intent's own text grew \
-         on harness {CANDIDATE}. Cut it, or for a deliberate addition update CLEAN_CEILING \
-         (measured rows below).\n{}\n{clean_report}",
-        actual.join("\n")
+         on harness {CANDIDATE}. Cut it, or for an additive bound ws.* command / deliberate \
+         addition refresh with `{UPDATE_COMMAND}` (measured rows below).\n{}{clean_report}",
+        ceiling_rows(measured_rows)
     );
 }
 
@@ -893,14 +924,15 @@ async fn realistic_fixture_halves_context() {
             row.0
         );
     }
-    let mut over = Vec::new();
+    let mut hard_over = Vec::new();
+    let mut ceiling_over = Vec::new();
     for ((provider, role), (baseline, candidate)) in &measured.rows {
         let exception = REALISTIC_INJECTED_RULES_CEILING
             .iter()
             .find(|row| row.0 == provider.as_str());
         let Some(&(_, top_max, sub_max)) = exception else {
             if ratio(baseline.chars(), candidate.chars()) > REALISTIC_MAX_RATIO {
-                over.push(format!(
+                hard_over.push(format!(
                     "{provider} {}: {} > {:.0}% of {}",
                     role.label(),
                     candidate.chars(),
@@ -915,7 +947,7 @@ async fn realistic_fixture_halves_context() {
             intent_chars(candidate, measured.placement.1.as_deref()),
         );
         if ratio(old, new) > REALISTIC_MAX_RATIO {
-            over.push(format!(
+            hard_over.push(format!(
                 "{provider} {}: Intent-owned {new} > {:.0}% of {old}",
                 role.label(),
                 100.0 * REALISTIC_MAX_RATIO,
@@ -927,17 +959,73 @@ async fn realistic_fixture_halves_context() {
             top_max
         };
         if candidate.chars() > max {
-            over.push(format!(
+            ceiling_over.push(format!(
                 "{provider} {}: {} > ceiling {max} (REALISTIC_INJECTED_RULES_CEILING)",
                 role.label(),
                 candidate.chars(),
             ));
         }
     }
+    if golden_rows::updating() {
+        assert!(
+            hard_over.is_empty(),
+            "harness {CANDIDATE} failed the 50% realistic/Intent-owned gate (cannot auto-raise):\n{}\n{}",
+            hard_over.join("\n"),
+            report(&REALISTIC, &measured, fixture.skills.len())
+        );
+        if !ceiling_over.is_empty() {
+            let updated: Vec<(&str, usize, usize)> = REALISTIC_INJECTED_RULES_CEILING
+                .iter()
+                .map(|&(id, top_max, sub_max)| {
+                    let top = measured.rows[&(id.to_owned(), Role::TopLevel)].1.chars();
+                    let sub = measured.rows[&(id.to_owned(), Role::SubAgent)].1.chars();
+                    (id, top.max(top_max), sub.max(sub_max))
+                })
+                .collect();
+            golden_rows::rewrite_inline_table(
+                SOURCE,
+                "REALISTIC_INJECTED_RULES_CEILING",
+                &ceiling_items(updated),
+            );
+        }
+        return;
+    }
+    hard_over.extend(ceiling_over);
     assert!(
-        over.is_empty(),
-        "harness {CANDIDATE} is over budget on the realistic fixture:\n{}\n{}",
-        over.join("\n"),
+        hard_over.is_empty(),
+        "harness {CANDIDATE} is over budget on the realistic fixture \
+         (for an additive bound ws.* command hitting REALISTIC_INJECTED_RULES_CEILING, \
+         refresh with `{UPDATE_COMMAND}`):\n{}\n{}",
+        hard_over.join("\n"),
         report(&REALISTIC, &measured, fixture.skills.len())
+    );
+}
+
+/// The update command rewrites both ceiling tables in rustfmt's layout:
+/// rebuilding each table from its own rows leaves this file byte-identical.
+#[test]
+fn tables_regenerate_in_rustfmt_layout() {
+    if golden_rows::updating() {
+        return;
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(SOURCE);
+    let source = std::fs::read_to_string(path).expect("read this file");
+    assert_eq!(
+        golden_rows::splice_table(
+            &source,
+            "CLEAN_CEILING",
+            &ceiling_rows(CLEAN_CEILING.iter().copied())
+        ),
+        source,
+        "CLEAN_CEILING"
+    );
+    assert_eq!(
+        golden_rows::splice_inline_table(
+            &source,
+            "REALISTIC_INJECTED_RULES_CEILING",
+            &ceiling_items(REALISTIC_INJECTED_RULES_CEILING.iter().copied())
+        ),
+        source,
+        "REALISTIC_INJECTED_RULES_CEILING"
     );
 }

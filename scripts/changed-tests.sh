@@ -87,11 +87,13 @@
 #                                    (module-less: --lib whole)
 #   .config/e2e-test-map.txt itself  every mapped end-to-end module
 #   crates/intent-acp/src/mcp_server/tools.rs
-#                                    also, as the first plan, the goldens that
-#                                    freeze its help text for older harness
-#                                    versions: -p intent-services --lib -E
-#                                    '<session_surface_goldens, context_budget_report>'
-#                                    with a note; exit 3 names their make test-select
+#                                    also, as the first plan, the tests that
+#                                    guard its help text, ceilings, budgets and
+#                                    bindings: -p intent-acp -p intent-services
+#                                    --lib -E '<session_surface_goldens,
+#                                    context_budget, condensed/compact budget,
+#                                    bound-method and index checks>' with a
+#                                    note; exit 3 names their make test-select
 #   outside crates/, inert           ignored: *.md, LICENSE, NOTICE, .gitignore,
 #                                    .github/**, docs/**, deny.toml,
 #                                    release-plz.toml, dist-workspace.toml
@@ -417,14 +419,17 @@ git rev-parse --git-dir >/dev/null 2>&1 || die 2 "$repo_root is not a git checko
 e2e_map=.config/e2e-test-map.txt
 
 # Frozen help text: sessions on older harness versions keep these files'
-# workspace_api text byte for byte, which the intent-services goldens below
-# pin. intentd#3997 edited tools.rs and learned that 50 minutes into
-# test-changed, so a change to one of them runs the goldens as the first plan.
+# workspace_api text byte for byte, which the intent-services goldens and
+# ceilings and the intent-acp budget and bound-method tests pin. intentd#3997
+# hit the goldens 50 minutes into test-changed, and intentd#4106 hit four
+# separate CI rounds across the goldens, ceilings, condensed budget and
+# bound-method checks, so a change to one of them runs all four together as
+# the first plan.
 frozen_surface_sources=" crates/intent-acp/src/mcp_server/tools.rs "
-frozen_surface_expr="binary_id(=intent-services)&(test(/^session_surface_goldens::/)|test(=context_budget::context_budget_report))"
+frozen_surface_expr="(binary_id(=intent-services)&(test(/^session_surface_goldens::/)|test(/^context_budget::/)))|(binary_id(=intent-acp)&(test(=mcp_server::tools::tests::condensed_description_size_budget)|test(=mcp_server::tools::tests::compact_description_fits_within_truncation_budget)|test(=mcp_server::tools::tests::description_only_names_bound_methods)|test(=mcp_server::tools::tests::every_bound_method_is_documented)|test(=mcp_server::tools::tests::namespace_index_matches_documented_surface)))"
 frozen_surface_hits=""
 frozen_surface_note() {
-  echo "note: $1 holds workspace_api help text frozen for older harness versions; the frozen-surface goldens run first (a change needs a new harness version)"
+  echo "note: $1 holds workspace_api help text frozen for older harness versions; the surface goldens, budgets, and bound-method tests run first (additive bound commands: 'make update-surface-goldens'; wording/behavior changes: 'make new-harness-version')"
 }
 e2e_entries=""
 map_errors=""
@@ -1322,8 +1327,9 @@ while IFS=$'\t' read -r crate filter; do
   plans+="$members$filter"$'\n'
 done <<<"$selections"
 # Ahead of every other plan, even one that also selects these tests: it
-# builds one crate's library and fails within minutes.
-[[ -z "$frozen_surface_hits" ]] || plans="-p intent-services --lib -E $frozen_surface_expr"$'\n'"$plans"
+# builds only the intent-acp and intent-services libraries and fails within
+# minutes across goldens, ceilings, budgets and bound-method checks together.
+[[ -z "$frozen_surface_hits" ]] || plans="-p intent-acp -p intent-services --lib -E $frozen_surface_expr"$'\n'"$plans"
 
 # Whether crate $1's manifest declares feature $2 under [features].
 crate_declares_feature() {

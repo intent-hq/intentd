@@ -5,8 +5,10 @@
 //! variants joined: top-level, sub-agent, chief, top-level with remote
 //! placement text, and a plain folder with placement text (dropped there).
 //!
-//! Refresh every table here after a deliberate change with
-//! `INTENTD_UPDATE_GOLDENS=1 make test-select E='test(session_surface_goldens)'`.
+//! Refresh every table here (together with context ceilings and the condensed
+//! budget) after an additive bound `ws.*` command or all-version fix with
+//! `make update-surface-goldens` (low-level:
+//! `INTENTD_UPDATE_GOLDENS=1 make test-select E='test(session_surface_goldens)'`).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -126,8 +128,7 @@ const PLACEMENT: &str = "Remote placement (experimental): fixture machine list.\
 const SEPARATOR: &str = "\n\u{0}\n";
 
 const SOURCE: &str = "src/session_surface_goldens.rs";
-const UPDATE_COMMAND: &str =
-    "INTENTD_UPDATE_GOLDENS=1 make test-select E='test(session_surface_goldens)'";
+const UPDATE_COMMAND: &str = "make update-surface-goldens";
 
 type Row<'a> = (&'a str, usize, &'a str, usize, &'a str);
 
@@ -407,8 +408,10 @@ async fn v3_10_workspace_api_surfaces() {
     if let Some(diff) = check_table("V3_10_WORKSPACE_API", V3_10_WORKSPACE_API, &actual) {
         panic!(
             "harness 3.10 workspace_api surfaces differ ({diff}). \
-             3.12 reuses these surfaces, so live sessions carry this text: move the change to a \
-             new harness version, or for a deliberate all-session fix refresh the rows with:\n\
+             3.12+ reuses these surfaces, so live sessions carry this text. \
+             Wording/behavior changes to existing commands go in a new harness version \
+             (`make new-harness-version`); additive bound ws.* commands or all-session \
+             fixes refresh all surface goldens and budgets with:\n\
              {UPDATE_COMMAND}"
         );
     }
@@ -521,10 +524,10 @@ async fn frozen_sessions_keep_tool_description_and_system_prompt() {
     }
     if let Some(diff) = check_table("FROZEN_SURFACES", FROZEN_SURFACES, &actual) {
         panic!(
-            "frozen surfaces differ ({diff}). A new provider \
-             adds its row. A changed row means sessions on a frozen harness see new text: \
-             gate the change on a new harness version, or for a deliberate fix to every \
-             version refresh the rows with:\n{UPDATE_COMMAND}"
+            "frozen surfaces differ ({diff}). A new provider adds its row. \
+             Wording/behavior changes to existing commands go in a new harness version \
+             (`make new-harness-version`); additive bound ws.* commands or all-session \
+             fixes refresh all surface goldens and budgets with:\n{UPDATE_COMMAND}"
         );
     }
 }

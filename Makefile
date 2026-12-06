@@ -15,7 +15,7 @@
 # new-harness-version makes the routine edits of a harness version bump.
 
 MONOREPO_ROOT := ../..
-FORWARDED_TARGETS := check test test-changed test-select test-stress gate list-tests update-method-goldens coverage-changed fmt clippy check-windows check-macos lint-sources
+FORWARDED_TARGETS := check test test-changed test-select test-stress gate list-tests update-method-goldens update-surface-goldens coverage-changed fmt clippy check-windows check-macos lint-sources
 
 # Forward only to the intent monorepo: an unrelated Makefile two levels up
 # must not be mistaken for it, so ../../.gitmodules has to name this path.
