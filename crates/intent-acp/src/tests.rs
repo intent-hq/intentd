@@ -2080,6 +2080,75 @@ mod session_tests {
             call.input["code"],
             "return await ws.workspace.getDetails();"
         );
+        // Antigravity 1.5.25 emits flat `rawInput` (with `toolSummary`) and
+        // `"Run mcp_<server>_<tool>"` titles, with or without `_meta`.
+        let agy_flat = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "mcp-flat-1",
+            "title": "Run mcp_workspace-mcp_workspace_api",
+            "kind": "other",
+            "status": "pending",
+            "rawInput": {
+                "code": "return await ws.workspace.details();",
+                "summary": "Read workspace details",
+                "toolSummary": "Workspace details"
+            }
+        });
+        let Some(MappedUpdate::ToolCall(flat_call)) =
+            session::map_session_update(&serde_json::from_value(agy_flat).unwrap())
+        else {
+            panic!("tool call expected")
+        };
+        assert_eq!(flat_call.tool_name, "workspace_api");
+        assert!(flat_call.name_authoritative);
+        assert_eq!(flat_call.input["summary"], "Read workspace details");
+
+        let agy_flat_with_meta = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "mcp-flat-meta-1",
+            "title": "Run mcp_workspace-mcp_workspace_api",
+            "kind": "other",
+            "status": "pending",
+            "rawInput": {
+                "code": "return await ws.workspace.details();",
+                "summary": "Read workspace details",
+                "toolSummary": "Workspace details"
+            },
+            "_meta": {
+                "is_mcp_tool_call": true,
+                "mcp": { "tool": "workspace_api", "server": "workspace-mcp" }
+            }
+        });
+        let Some(MappedUpdate::ToolCall(meta_call)) =
+            session::map_session_update(&serde_json::from_value(agy_flat_with_meta).unwrap())
+        else {
+            panic!("tool call expected")
+        };
+        assert_eq!(meta_call.tool_name, "workspace_api");
+        assert!(meta_call.name_authoritative);
+        assert_eq!(meta_call.input["summary"], "Read workspace details");
+
+        // A foreign Antigravity MCP tool whose arguments happen to look like
+        // workspace_api keeps its authoritative `{server}_{tool}` name.
+        let agy_foreign = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "mcp-foreign-1",
+            "title": "Run mcp_python_execute",
+            "kind": "other",
+            "status": "pending",
+            "rawInput": {
+                "code": "print(1)",
+                "summary": "Run script",
+                "toolSummary": "Python run"
+            }
+        });
+        let Some(MappedUpdate::ToolCall(foreign_call)) =
+            session::map_session_update(&serde_json::from_value(agy_foreign).unwrap())
+        else {
+            panic!("tool call expected")
+        };
+        assert_eq!(foreign_call.tool_name, "python_execute");
+        assert!(foreign_call.name_authoritative);
         let mut unrelated = frame;
         unrelated.as_object_mut().unwrap().remove("_meta");
         let Some(MappedUpdate::ToolCall(call)) =
@@ -2408,6 +2477,45 @@ mod session_tests {
             session::derive_tool_name("mcp__server__", None),
             "mcp__server__"
         );
+    }
+
+    #[test]
+    fn derive_tool_name_rewrites_antigravity_mcp_titles() {
+        // Antigravity titles MCP tools `Run mcp_<server>_<tool>` (or bare
+        // `mcp_<server>_<tool>` / `Running mcp_...` / permission `?` suffix).
+        for title in [
+            "Run mcp_workspace-mcp_workspace_api",
+            "Running mcp_workspace-mcp_workspace_api",
+            "Run mcp_workspace-mcp_workspace_api?",
+            "mcp_workspace-mcp_workspace_api",
+            "Run mcp__workspace-mcp__workspace_api",
+            "Run mcp.workspace-mcp.workspace_api",
+        ] {
+            assert_eq!(
+                session::derive_tool_name(title, None),
+                "workspace_api",
+                "title={title}"
+            );
+        }
+        assert_eq!(
+            session::derive_tool_name("Run mcp_github_list_issues", None),
+            "github_list_issues"
+        );
+        assert_eq!(
+            session::derive_tool_name("mcp_github_list_issues", None),
+            "github_list_issues"
+        );
+        // Prose titles and malformed single-segment `mcp_` tokens pass through.
+        for title in [
+            "Run mcp_workspace-mcp_workspace_api now",
+            "Call mcp_github_list_issues",
+            "mcp_server",
+            "mcp_server_",
+            "mcp__server",
+            "Run update_steps",
+        ] {
+            assert_eq!(session::derive_tool_name(title, None), title);
+        }
     }
 
     #[test]

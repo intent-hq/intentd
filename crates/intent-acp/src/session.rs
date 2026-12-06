@@ -958,28 +958,45 @@ fn resolve_input_and_name(
     raw_input: Option<&Value>,
     meta: Option<&serde_json::Map<String, Value>>,
 ) -> (Value, String, bool) {
-    // Antigravity wraps MCP arguments and identifies the tool in ACP metadata.
-    // Require both captured markers and the matching title to avoid unwrapping
-    // an unrelated provider's legitimate `arguments` parameter.
+    // Antigravity wraps MCP arguments (older versions) or passes flat arguments
+    // with `Run mcp_<server>_<tool>` titles (agy 1.5.25+). Require captured
+    // markers and a matching title so an unrelated provider's `arguments`
+    // parameter is never unwrapped.
     if let Some(meta) = meta.filter(|meta| meta.get("is_mcp_tool_call") == Some(&Value::Bool(true)))
     {
-        if let (Some(server), Some(tool), Some(arguments)) = (
+        if let (Some(server), Some(tool)) = (
             meta.get("mcp")
                 .and_then(|m| m.get("server"))
                 .and_then(Value::as_str),
             meta.get("mcp")
                 .and_then(|m| m.get("tool"))
                 .and_then(Value::as_str),
-            raw_input
-                .and_then(|v| v.get("arguments"))
-                .and_then(Value::as_object),
         ) {
-            if title == format!("{server}_{tool}") {
-                let mut input = arguments.clone();
-                if let Some(acp_title) = raw_input.and_then(|v| v.get("_acpTitle")) {
-                    input.insert("_acpTitle".into(), acp_title.clone());
+            let rewritten = format!("{server}_{tool}");
+            let title_matches = title == rewritten
+                || strip_run_mcp_title_wrapper(title)
+                    .strip_prefix("mcp_")
+                    .is_some_and(|rest| rest == rewritten);
+            if title_matches {
+                if let Some(arguments) = raw_input
+                    .and_then(|v| v.get("arguments"))
+                    .and_then(Value::as_object)
+                {
+                    let mut input = arguments.clone();
+                    if let Some(acp_title) = raw_input.and_then(|v| v.get("_acpTitle")) {
+                        input.insert("_acpTitle".into(), acp_title.clone());
+                    }
+                    return (
+                        Value::Object(input),
+                        strip_workspace_mcp_affix(&rewritten),
+                        true,
+                    );
                 }
-                return (Value::Object(input), strip_workspace_mcp_affix(title), true);
+                return (
+                    raw_input.cloned().unwrap_or(Value::Null),
+                    strip_workspace_mcp_affix(&rewritten),
+                    true,
+                );
             }
         }
     }
@@ -1138,6 +1155,9 @@ fn derive_tool_name_inner(
     if let Some(rewritten) = split_claude_mcp_title(title) {
         return (strip_workspace_mcp_affix(&rewritten), true);
     }
+    if let Some(rewritten) = split_antigravity_mcp_title(title) {
+        return (strip_workspace_mcp_affix(&rewritten), true);
+    }
     if infer_workspace_api && raw_input.is_some_and(intent_core::is_workspace_api_input) {
         return ("workspace_api".to_string(), false);
     }
@@ -1278,16 +1298,27 @@ fn split_name_prefix(title: &str) -> Option<&str> {
     Some(name)
 }
 
+fn strip_run_mcp_title_wrapper(title: &str) -> &str {
+    if let Some(rest) = title
+        .strip_prefix("Run ")
+        .or_else(|| title.strip_prefix("Running "))
+    {
+        return rest.strip_suffix('?').unwrap_or(rest);
+    }
+    title
+}
+
 /// Recognize codex's dot-separated ACP title form for MCP tools —
 /// `mcp.<server>.<tool>`, where the server segment contains no dots and the
 /// title carries no whitespace (so prose titles containing dots never match)
 /// — and rewrite it to the `{server}_{tool}` name shared with
 /// [`unwrap_codex_mcp_input`]. Returns `None` for any other title.
 fn split_codex_mcp_title(title: &str) -> Option<String> {
-    if title.contains(char::is_whitespace) {
+    let candidate = strip_run_mcp_title_wrapper(title);
+    if candidate.contains(char::is_whitespace) {
         return None;
     }
-    let rest = title.strip_prefix("mcp.")?;
+    let rest = candidate.strip_prefix("mcp.")?;
     let (server, tool) = rest.split_once('.')?;
     if server.is_empty() || tool.is_empty() {
         return None;
@@ -1301,15 +1332,36 @@ fn split_codex_mcp_title(title: &str) -> Option<String> {
 /// `mcp__` never match) — and rewrite it to the `{server}_{tool}` name shared
 /// with [`split_codex_mcp_title`]. Returns `None` for any other title.
 fn split_claude_mcp_title(title: &str) -> Option<String> {
-    if title.contains(char::is_whitespace) {
+    let candidate = strip_run_mcp_title_wrapper(title);
+    if candidate.contains(char::is_whitespace) {
         return None;
     }
-    let rest = title.strip_prefix("mcp__")?;
+    let rest = candidate.strip_prefix("mcp__")?;
     let (server, tool) = rest.split_once("__")?;
     if server.is_empty() || tool.is_empty() {
         return None;
     }
     Some(format!("{server}_{tool}"))
+}
+
+/// Recognize Antigravity's single-underscore MCP title form —
+/// `mcp_<server>_<tool>` (or `Run mcp_<server>_<tool>` / `Running mcp_...` /
+/// `Run mcp_...?`), with no whitespace in the identifier — and return
+/// `{server}_{tool}`.
+fn split_antigravity_mcp_title(title: &str) -> Option<String> {
+    let candidate = strip_run_mcp_title_wrapper(title);
+    if candidate.contains(char::is_whitespace) {
+        return None;
+    }
+    let rest = candidate.strip_prefix("mcp_")?;
+    if rest.starts_with('_') {
+        return None;
+    }
+    let (server, tool) = rest.split_once('_')?;
+    if server.is_empty() || tool.is_empty() {
+        return None;
+    }
+    Some(rest.to_string())
 }
 
 /// Strip `workspace-mcp` server affixes from an MCP tool name: auggie appends
