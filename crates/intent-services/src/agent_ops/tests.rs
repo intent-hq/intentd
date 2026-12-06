@@ -818,7 +818,7 @@ async fn retire_and_restore_reject_cross_workspace_targets() {
 
 /// Link `child` under `parent` and pin its persisted status — the fixture
 /// for the retire guard/cascade tests below.
-async fn link_child(
+pub(super) async fn link_child(
     svc: &Services,
     ws: &WorkspaceId,
     child: &AgentId,
@@ -25639,7 +25639,7 @@ async fn seed_active_hook(
 /// the idle-visibility lookups read persisted monitor rows, so no poll loop
 /// is needed. Mirrors [`seed_active_hook`] for the pr-monitor-waiting
 /// classification.
-async fn seed_active_pr_monitor(
+pub(super) async fn seed_active_pr_monitor(
     svc: &Services,
     ws: &WorkspaceId,
     agent: &AgentId,

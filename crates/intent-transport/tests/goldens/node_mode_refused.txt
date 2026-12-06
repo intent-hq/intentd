@@ -32,6 +32,7 @@ agent.getQueue
 agent.getSession
 agent.getSessionStats
 agent.getSubscriptions
+agent.handOff
 agent.importSession
 agent.importableSessions.list
 agent.list

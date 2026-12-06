@@ -32,6 +32,7 @@ read agent.getQueue
 read agent.getSession
 read agent.getSessionStats
 read agent.getSubscriptions
+forbidden-to-agent agent.handOff
 mutating agent.importSession
 mutating agent.importableSessions.list
 read agent.list

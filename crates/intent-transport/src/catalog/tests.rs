@@ -574,6 +574,10 @@ const USER_ORIGIN_MESSAGE_ENTRY_POINTS: &[(&str, &str)] = &[
         "a wire edit of a human-authored entry (stamped, or user-origin) re-stamps the editor; agent/daemon edits keep the author",
     ),
     (
+        "agent.handOff",
+        "the kickoff is a user-origin send through `WorkspaceApi::agent_send_message` from `Services::agent_hand_off_op`, which stamps it (`kickoff_is_stamped_with_the_calling_person`)",
+    ),
+    (
         "agent.queueMessage",
         "stamped on the queue entry in `WorkspaceApi::agent_queue_message`; the drain re-persists it",
     ),
@@ -678,10 +682,10 @@ fn user_origin_message_entry_points_frozen() {
     }
     assert_eq!(
         USER_ORIGIN_MESSAGE_ENTRY_POINTS.len(),
-        15,
+        16,
         "the user-origin entry points including explicit queue batching, \
          workspace.create's initialAgent kickoff, the §5.56 secret-request \
-         notices and agent.compact's thenMessage; a change here needs \
+         notices, agent.compact's thenMessage and agent.handOff's kickoff; a change here needs \
          attribution coverage and docs/protocol/ updated alongside"
     );
 

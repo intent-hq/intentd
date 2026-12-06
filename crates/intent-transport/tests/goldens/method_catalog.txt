@@ -99,6 +99,7 @@ router agent.getQueue
 router agent.getSession
 router agent.getSessionStats
 router agent.getSubscriptions
+router agent.handOff
 router agent.importSession
 router agent.importableSessions.list
 router agent.list

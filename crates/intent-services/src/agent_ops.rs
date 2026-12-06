@@ -910,6 +910,9 @@ mod tests_delegate_provider_resolution;
 mod tests_settings_default_effort;
 
 #[cfg(test)]
+mod tests_hand_off;
+
+#[cfg(test)]
 mod tests_catalog_default_model;
 
 #[cfg(test)]
@@ -9152,7 +9155,21 @@ impl Services {
     /// still traversed, so grandchildren under a deleted intermediary are
     /// found. Cycle-safe via a visited set (parent links cannot cycle in
     /// practice, but a corrupt row must not hang the retire).
-    async fn collect_retire_descendants(&self, root: &AgentId) -> Result<Vec<AgentSessionSummary>> {
+    /// Whether any non-retired descendant of `root` (transitively) is still
+    /// running a turn: the condition under which `agent.retire` refuses and
+    /// `agent.handOff` skips the retirement.
+    pub(crate) async fn has_running_descendant(&self, root: &AgentId) -> Result<bool> {
+        Ok(self
+            .collect_retire_descendants(root)
+            .await?
+            .iter()
+            .any(|c| c.retired_at.is_none() && c.status.is_running_turn()))
+    }
+
+    pub(crate) async fn collect_retire_descendants(
+        &self,
+        root: &AgentId,
+    ) -> Result<Vec<AgentSessionSummary>> {
         let mut seen: HashSet<String> = HashSet::from([root.0.clone()]);
         let mut frontier = vec![root.clone()];
         let mut out = Vec::new();
@@ -19539,6 +19556,73 @@ impl Services {
                 Ok(result)
             }
         }
+    }
+
+    /// Put `to` in `from`'s place in `assignedAgentIds` on every task note of
+    /// the workspace that lists `from` (`agent.handOff`), returning the notes
+    /// rewritten. Like [`Self::strip_agents_from_workspace_tasks`], each note
+    /// is re-read and rewritten under its write lane.
+    pub(crate) async fn replace_agent_in_workspace_tasks(
+        &self,
+        workspace_id: &WorkspaceId,
+        from: &AgentId,
+        to: &AgentId,
+    ) -> Result<Vec<intent_core::Note>> {
+        let lists_from = |note: &intent_core::Note| {
+            note.metadata
+                .task
+                .as_ref()
+                .is_some_and(|t| t.assigned_agent_ids.contains(from))
+        };
+        let mut updated = Vec::new();
+        for listed in self.store.list_notes(workspace_id).await? {
+            if !lists_from(&listed) {
+                continue;
+            }
+            let write_lane = self.lock_note_content(workspace_id, &listed.id).await;
+            let mut attempt = 0;
+            let note = loop {
+                attempt += 1;
+                let mut note = match self.store.get_note_metadata(workspace_id, &listed.id).await {
+                    Ok(note) => note,
+                    Err(intent_core::Error::NotFound(_)) => break None,
+                    Err(e) => return Err(e),
+                };
+                if !lists_from(&note) {
+                    break None;
+                }
+                if let Some(task) = note.metadata.task.as_mut() {
+                    let mut seen = false;
+                    task.assigned_agent_ids.retain_mut(|a| {
+                        if a == from || a == to {
+                            let keep = !seen;
+                            seen = true;
+                            *a = to.clone();
+                            keep
+                        } else {
+                            true
+                        }
+                    });
+                }
+                note.updated_at = now_iso();
+                self.park_note_metadata_write(attempt).await;
+                match self.store.update_note_metadata(&write_lane, &note).await {
+                    Ok(_) => break Some(note),
+                    Err(e)
+                        if crate::retry_metadata_conflict(
+                            &e,
+                            false,
+                            attempt,
+                            "agent.handOff",
+                            &listed.id,
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
+            };
+            drop(write_lane);
+            updated.extend(note);
+        }
+        Ok(updated)
     }
 
     /// Daemon-side equivalent of the FE `task.removeAgentFromAllTasks`: strip

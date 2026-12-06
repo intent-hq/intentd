@@ -1580,10 +1580,26 @@ fn project_specialist_row(def: &Value) -> Value {
 
 /// Soft-retire inertness on the agent-facing read surface: resolve the
 /// target via `agent_get` (workspace-scoped) and reject retired sessions
-/// with a clear "agent is retired" error. Shared by `status` /
-/// `readConversation` / `summary` / `getQueue` — the wire-level reads
-/// (`agent.get`, `agent.getConversation`) deliberately still serve retired
-/// rows so the FE can render the preserved conversation read-only.
+/// with a clear "agent is retired" error. Shared by `status` / `summary` /
+/// `getQueue` — the wire-level reads (`agent.get`, `agent.getConversation`)
+/// deliberately still serve retired rows so the FE can render the preserved
+/// conversation read-only, and so do the transcript reads below
+/// ([`require_readable_transcript`]).
+/// Retired transcript reads (`agentHandOff: 1`, PROTOCOL §5.5):
+/// `readConversation` and `getMessageBlock` serve a retired agent of the
+/// caller's workspace read-only, so a successor can read the conversation it
+/// took over. The target must still resolve in this workspace.
+async fn require_readable_transcript(
+    api: &Arc<dyn WorkspaceApi>,
+    ws: &WorkspaceId,
+    agent_id: &AgentId,
+) -> Result<(), String> {
+    api.agent_get(agent_id.clone(), Some(ws.clone()))
+        .await
+        .map(|_| ())
+        .map_err(map_err)
+}
+
 async fn require_active_target(
     api: &Arc<dyn WorkspaceApi>,
     ws: &WorkspaceId,
@@ -1802,7 +1818,7 @@ async fn read_conversation(
 ) -> Result<Value, String> {
     let agent_id_str = req_str(args, "agentId").map_err(|_| "agentId is required".to_string())?;
     let agent_id = AgentId::from(agent_id_str.as_str());
-    let _ = require_active_target(api, ws, &agent_id).await?;
+    require_readable_transcript(api, ws, &agent_id).await?;
     let last_n = args.get("lastN").and_then(Value::as_i64);
     let page_token = opt_str(args, "pageToken");
     // Slim projection (§5.5): agents get bounded tool/image bodies like every
@@ -1841,7 +1857,7 @@ async fn get_message_block(
 ) -> Result<Value, String> {
     let agent_id_str = req_str(args, "agentId").map_err(|_| "agentId is required".to_string())?;
     let agent_id = AgentId::from(agent_id_str.as_str());
-    let _ = require_active_target(api, ws, &agent_id).await?;
+    require_readable_transcript(api, ws, &agent_id).await?;
     let message_id = req_str(args, "messageId").map_err(|_| "messageId is required".to_string())?;
     let block_id = req_str(args, "blockId").map_err(|_| "blockId is required".to_string())?;
     let page = message_block_page(args)?;

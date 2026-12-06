@@ -2967,6 +2967,22 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `agent.handOff` (PROTOCOL §5.5 "Resume cost"): continue the source
+    /// agent's work in a new top-level agent, move its PR monitors, watches
+    /// and task assignment there, and retire it. `params` is the wire params
+    /// object (`fromAgentId`, `message`, …).
+    fn agent_hand_off(
+        &self,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = params;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_hand_off not implemented".to_string(),
+            ))
+        })
+    }
+
     /// A recognized `/goal` command sent through `agent.sendMessage` /
     /// `agent.queueMessage` with `interpretCommands: true` (PROTOCOL §5.5
     /// "Conversation goal"); `statement` is the parsed, untrimmed-safe
