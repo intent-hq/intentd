@@ -33,24 +33,72 @@ const fn minutes(m: u64) -> Duration {
 /// Rows at the default value are kept so a measured value replaces one row.
 const TABLE: &[Entry] = &[
     // Claude Code writes 1-hour cache entries (API-key users can get 5 min).
-    Entry { provider: "claude-code", model_prefix: "", lifetime: minutes(60) },
+    Entry {
+        provider: "claude-code",
+        model_prefix: "",
+        lifetime: minutes(60),
+    },
     // OpenAI in-memory retention is minutes; codex does not report 24 h use.
-    Entry { provider: "codex", model_prefix: "gpt-", lifetime: minutes(5) },
+    Entry {
+        provider: "codex",
+        model_prefix: "gpt-",
+        lifetime: minutes(5),
+    },
     // Gemini implicit caching has no guaranteed lifetime.
-    Entry { provider: "antigravity", model_prefix: "gemini-", lifetime: minutes(5) },
+    Entry {
+        provider: "antigravity",
+        model_prefix: "gemini-",
+        lifetime: minutes(5),
+    },
     // xAI documents no lifetime.
-    Entry { provider: "grok", model_prefix: "grok-", lifetime: minutes(5) },
+    Entry {
+        provider: "grok",
+        model_prefix: "grok-",
+        lifetime: minutes(5),
+    },
     // DeepSeek's disk cache has no documented lifetime.
-    Entry { provider: "dsh", model_prefix: "deepseek-", lifetime: minutes(5) },
+    Entry {
+        provider: "dsh",
+        model_prefix: "deepseek-",
+        lifetime: minutes(5),
+    },
     // Routers do not report which vendor rule applied.
-    Entry { provider: "pi", model_prefix: "", lifetime: minutes(5) },
-    Entry { provider: "opencode", model_prefix: "", lifetime: minutes(5) },
-    Entry { provider: "unsloth", model_prefix: "", lifetime: minutes(5) },
-    Entry { provider: "droid", model_prefix: "", lifetime: minutes(5) },
-    Entry { provider: "cursor", model_prefix: "", lifetime: minutes(5) },
-    Entry { provider: "auggie", model_prefix: "", lifetime: minutes(5) },
+    Entry {
+        provider: "pi",
+        model_prefix: "",
+        lifetime: minutes(5),
+    },
+    Entry {
+        provider: "opencode",
+        model_prefix: "",
+        lifetime: minutes(5),
+    },
+    Entry {
+        provider: "unsloth",
+        model_prefix: "",
+        lifetime: minutes(5),
+    },
+    Entry {
+        provider: "droid",
+        model_prefix: "",
+        lifetime: minutes(5),
+    },
+    Entry {
+        provider: "cursor",
+        model_prefix: "",
+        lifetime: minutes(5),
+    },
+    Entry {
+        provider: "auggie",
+        model_prefix: "",
+        lifetime: minutes(5),
+    },
     // Hidden provider; its adapter was not available to audit.
-    Entry { provider: "cortex", model_prefix: "", lifetime: minutes(5) },
+    Entry {
+        provider: "cortex",
+        model_prefix: "",
+        lifetime: minutes(5),
+    },
 ];
 
 /// The prompt-cache lifetime for `provider` (a registered id or a profile
@@ -105,7 +153,10 @@ mod tests {
     #[test]
     fn unknown_provider_or_model_family_uses_the_default() {
         assert_eq!(cache_lifetime("mock", Some("x")), DEFAULT_CACHE_LIFETIME);
-        assert_eq!(cache_lifetime("future-provider", None), DEFAULT_CACHE_LIFETIME);
+        assert_eq!(
+            cache_lifetime("future-provider", None),
+            DEFAULT_CACHE_LIFETIME
+        );
         assert_eq!(cache_lifetime("codex", Some("o9")), DEFAULT_CACHE_LIFETIME);
     }
 
@@ -116,7 +167,10 @@ mod tests {
 
     #[test]
     fn only_claude_code_is_auto_compact_eligible() {
-        assert!(auto_compact_eligible("claude-code", Some("claude-opus-5-5")));
+        assert!(auto_compact_eligible(
+            "claude-code",
+            Some("claude-opus-5-5")
+        ));
         for p in ["codex", "antigravity", "pi", "opencode", "droid", "mock"] {
             assert!(!auto_compact_eligible(p, None), "{p}");
         }

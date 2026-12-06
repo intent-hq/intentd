@@ -45391,8 +45391,15 @@ mod context_usage_projection {
         svc.record_context_usage(&id, 352_000, 1_000_000).await;
 
         let restarted = Services::new_isolated(svc.store().clone());
-        assert_eq!(restarted.context_usage_for(&id), None, "nothing before hydration");
-        assert_eq!(restarted.hydrate_context_usages().await.expect("hydrate"), 1);
+        assert_eq!(
+            restarted.context_usage_for(&id),
+            None,
+            "nothing before hydration"
+        );
+        assert_eq!(
+            restarted.hydrate_context_usages().await.expect("hydrate"),
+            1
+        );
         let session = restarted
             .store()
             .get_agent_session_with_transcript(&id)
@@ -45431,7 +45438,10 @@ mod context_usage_projection {
         svc.reset_context_usage(&id).await;
         assert_eq!(svc.context_usage_for(&id), None);
         let restarted = Services::new_isolated(svc.store().clone());
-        assert_eq!(restarted.hydrate_context_usages().await.expect("hydrate"), 0);
+        assert_eq!(
+            restarted.hydrate_context_usages().await.expect("hydrate"),
+            0
+        );
         let session = restarted
             .store()
             .get_agent_session_with_transcript(&id)

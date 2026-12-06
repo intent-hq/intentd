@@ -75,7 +75,9 @@ pub fn iso_minutes_ago(minutes: i64) -> String {
 #[must_use]
 pub fn iso_plus_ms(iso: &str, ms: u64) -> Option<String> {
     let at = parse_iso(iso)?;
-    Some(format_utc_fixed9(at + Duration::milliseconds(ms.cast_signed())))
+    Some(format_utc_fixed9(
+        at + Duration::milliseconds(ms.cast_signed()),
+    ))
 }
 
 /// UTC timestamp `ms` milliseconds in the future, as an RFC-3339 string. Backs

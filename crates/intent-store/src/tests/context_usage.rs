@@ -24,7 +24,10 @@ async fn context_usage_is_latest_wins_and_follows_the_agent() {
         usage: None,
         compactable: true,
     };
-    store.upsert_agent_context_usage(&commands_only).await.unwrap();
+    store
+        .upsert_agent_context_usage(&commands_only)
+        .await
+        .unwrap();
     assert_eq!(
         store.list_agent_context_usages().await.unwrap(),
         vec![commands_only.clone()]

@@ -3255,7 +3255,10 @@ mod session_tests {
             session::advertised_compact_command(&commands(&["init", "review"])),
             Some(false)
         );
-        assert_eq!(session::advertised_compact_command(&commands(&[])), Some(false));
+        assert_eq!(
+            session::advertised_compact_command(&commands(&[])),
+            Some(false)
+        );
         let usage = IncomingNotification {
             method: "session/update".to_string(),
             params: json!({
