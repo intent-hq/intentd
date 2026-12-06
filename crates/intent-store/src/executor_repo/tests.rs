@@ -253,7 +253,7 @@ fn machine(id: &str, credential: &str, added_at: &str) -> ExposedMachine {
         platform: None,
         capabilities: None,
         observed_at: None,
-        state: RemoteMachineState::Disconnected,
+        state: RemoteMachineState::Standby,
         added_at: added_at.into(),
         last_connected_at: None,
         node_protocol: None,
@@ -304,7 +304,7 @@ async fn exposed_machines_replace_by_id_and_report_the_replaced_credential() {
         store.save_exposed_machine(&bad).await,
         Err(Error::InvalidParams(_))
     ));
-    bad.state = RemoteMachineState::Disconnected;
+    bad.state = RemoteMachineState::Standby;
     bad.hosts.clear();
     bad.tc_address = None;
     assert!(matches!(

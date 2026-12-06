@@ -628,7 +628,7 @@ async fn expose_node(svc: &Services, providers: Vec<intent_core::node_link::Prov
                 homes: None,
             }),
             observed_at: Some(observed_at),
-            state: intent_core::machines::RemoteMachineState::Disconnected,
+            state: intent_core::machines::RemoteMachineState::Standby,
             added_at: intent_core::now_iso(),
             last_connected_at: None,
             node_protocol: None,

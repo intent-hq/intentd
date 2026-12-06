@@ -313,7 +313,7 @@ fn mac_studio() -> ExposedMachine {
         platform,
         capabilities: Some(capabilities),
         observed_at: Some("2026-11-09T11:50:46.82102Z".into()),
-        state: RemoteMachineState::Disconnected,
+        state: RemoteMachineState::Standby,
         added_at: "2026-10-01T00:00:00Z".into(),
         last_connected_at: Some("2026-11-09T11:50:47.464045323Z".into()),
         node_protocol: None,

@@ -862,7 +862,7 @@ version only when the machine's intentd is older than the app expects. Pending f
 (not in current builds): hover or focus a saved machine or node name to see the
 **Operating system** and **Providers** sections when those details are available.
 Switched-off providers are hidden, and offline or unknown machines show no icons, except
-a machine the backend runs agents on: while idle (disconnected) it still
+a machine the backend runs agents on: while on standby (older versions may show idle or disconnected) it still
 shows the providers from its last report, or **Needs Node.js** when some providers would run once Node.js is installed (they fetch their adapter through `npx`; hover it for which ones), else **No providers ready**. **Add machine** opens **Set up a new machine** (when cloud machines can be added, it
 is the first item of a menu next to **Add cloud**; the machine rail's **Add machine** opens
 it too), which offers **Paste an intent:// link**, **Enter connection details** (host, port and access
@@ -890,7 +890,7 @@ adds the host to the window's host rail when the rail is on, shows it, and opens
 shows its plain name (no **(connected backend)**). An orchestrator's row shows a hub icon after its name instead of a subtitle. A row whose
 intentd is older than the app's shows an orange dot after its name. Hovering the name
 shows one plain-text tooltip with the row's details: **Host only: sends agents to runners**,
-**Status**, **Version** (with the app's version when it is older), **Address** for a remote,
+**Status** (**Standby** when a runner or saved host has no live link; older versions may show **Idle** or **Disconnected**), **Version** (with the app's version when it is older), **Address** for a remote,
 agent load, **OS** and providers. On the host on screen it also lists
 **Runner for** (hosts that may run agents on it), and its **…** menu has **Revoke access
 for <host>** for each; there is no separate Hosts with access section (older versions may differ). A saved host stays
