@@ -257,7 +257,9 @@ impl Services {
             .await
             .map_err(|_| AdmissionError::Unavailable)?
             .ok_or(AdmissionError::Unavailable)?;
-        let now = time::OffsetDateTime::now_utc();
+        // The poll judges the stored retryAt against this time; take it from
+        // the clock the original's GitLab clients use.
+        let now = time::OffsetDateTime::from(original.repository_connection_directory().wall_now());
         let flushed = lease
             .guard_writes(async {
                 // Even plain Flush derives sendable content from a freshly admitted read.
