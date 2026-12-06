@@ -4756,7 +4756,7 @@ impl AgentManager {
                 None
             };
             let skills_environment = self
-                .skill_environment(agent_type, &cwd, opts.profile_env.cloned())
+                .skill_environment(opts.provider.id, &cwd, opts.profile_env.cloned())
                 .await;
             if let Some(mut assembled) = crate::rules::assemble_system_prompt_sections(
                 &self.services.store,
@@ -4954,6 +4954,7 @@ impl AgentManager {
         let terminal_host: Arc<dyn intent_acp::TerminalHost> =
             self.services.ports.runtime().agent_terminal_host(
                 &self.services,
+                &agent_id,
                 opts.provider.terminal_requires_shell,
                 Some(cwd.clone()),
             );
@@ -5208,7 +5209,7 @@ impl AgentManager {
     /// skills an agent's prompt lists.
     async fn skill_environment(
         &self,
-        agent_type: &str,
+        provider_id: &str,
         cwd: &std::path::Path,
         profile_env: Option<intent_acp::ProfileEnv>,
     ) -> crate::skill_catalog::SkillEnvironment {
@@ -5219,12 +5220,13 @@ impl AgentManager {
         )
         .await;
         let mut environment = crate::skill_catalog::SkillEnvironment::new(
-            agent_type,
+            provider_id,
             Some(crate::skill_catalog::intent_mcp_servers(
                 &settings, &configs,
             )),
         );
-        if let Some(cli) = intent_providers::installed_cli::InstalledCli::for_provider(agent_type) {
+        if let Some(cli) = intent_providers::installed_cli::InstalledCli::for_provider(provider_id)
+        {
             if let Ok(context) =
                 crate::installed_cli::InstalledContext::discover_for(cli, profile_env.map(Arc::new))
                     .await
@@ -7623,6 +7625,10 @@ impl AgentManager {
         if let Some(child) = child {
             child.kill_tree().await;
         }
+        self.services
+            .pty()
+            .kill_scope(&crate::feature_ports::agent_terminal_scope(agent_id))
+            .await;
         removed
     }
 
@@ -7701,6 +7707,11 @@ impl AgentManager {
         if !children.is_empty() {
             RuntimeTeardown::kill_trees(children).await;
         }
+        let scopes: Vec<String> = agent_ids
+            .iter()
+            .map(crate::feature_ports::agent_terminal_scope)
+            .collect();
+        self.services.pty().kill_scopes(&scopes).await;
         fence
     }
 
@@ -14513,6 +14524,11 @@ impl AgentManager {
             }
         }
         RuntimeTeardown::kill_trees(children).await;
+        let scopes: Vec<String> = ids
+            .iter()
+            .map(crate::feature_ports::agent_terminal_scope)
+            .collect();
+        self.services.pty().kill_scopes(&scopes).await;
         // The daemon-managed Unsloth server is not an agent child — tear it
         // down explicitly so a clean shutdown never orphans it.
         self.unsloth.shutdown().await;

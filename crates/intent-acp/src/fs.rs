@@ -129,10 +129,34 @@ impl FileService {
     ///
     /// Returns [`AcpError::Fs`] if the path escapes the sandbox or the file cannot be read as UTF-8.
     pub async fn read(&self, requested: &Path) -> AcpResult<String> {
+        self.read_range(requested, None, None).await
+    }
+
+    /// Read a UTF-8 text file inside the sandbox, applying ACP's optional
+    /// 1-based `line` offset and `limit` line count when present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AcpError::Fs`] if the path escapes the sandbox or the file cannot be read as UTF-8.
+    pub async fn read_range(
+        &self,
+        requested: &Path,
+        line: Option<u32>,
+        limit: Option<u32>,
+    ) -> AcpResult<String> {
         let path = self.resolve(requested)?;
-        tokio::fs::read_to_string(&path)
+        let content = tokio::fs::read_to_string(&path)
             .await
-            .map_err(|e| AcpError::Fs(format!("read {}: {e}", path.display())))
+            .map_err(|e| AcpError::Fs(format!("read {}: {e}", path.display())))?;
+        if line.is_none() && limit.is_none() {
+            return Ok(content);
+        }
+        let start = line.unwrap_or(1).saturating_sub(1) as usize;
+        let iter = content.split_inclusive('\n').skip(start);
+        Ok(match limit {
+            Some(max_lines) => iter.take(max_lines as usize).collect(),
+            None => iter.collect(),
+        })
     }
 
     /// Write a UTF-8 text file inside the sandbox, creating parent directories

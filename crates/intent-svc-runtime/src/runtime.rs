@@ -2004,6 +2004,7 @@ impl RuntimePort for RuntimeFeature {
     fn agent_terminal_host(
         &self,
         svc: &Services,
+        agent_id: &AgentId,
         terminal_requires_shell: bool,
         session_cwd: Option<PathBuf>,
     ) -> Arc<dyn intent_acp::TerminalHost> {
@@ -2012,6 +2013,7 @@ impl RuntimePort for RuntimeFeature {
             svc.settings_registry(),
             terminal_requires_shell,
             session_cwd,
+            Some(intent_services::agent_terminal_scope(agent_id)),
         ))
     }
 }
