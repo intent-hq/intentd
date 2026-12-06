@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use intent_core::node_link::{SubmodulePin, PREPARED_CHECKOUT_PROTOCOL};
+use intent_core::node_link::{PreparedCheckout, SubmodulePin, PREPARED_CHECKOUT_PROTOCOL};
 
 use super::*;
 
@@ -141,7 +141,7 @@ impl Fixture {
     async fn launch_frame(&self, link: &mut NodeEnd, agent: &AgentId) -> LaunchCommand {
         let _runtime = self.port().runtime(&self.services, agent).await.unwrap();
         link.expect(|frame| match frame {
-            LinkFrame::Launch(command) => Some(command),
+            LinkFrame::Launch(command) => Some(*command),
             _ => None,
         })
         .await
@@ -493,7 +493,7 @@ async fn only_prepared_agents_get_a_checkout() {
     let (f, mut link, _machine) = prepared_fixture().await;
     let (prepared, _) = f.placed().await;
     let launch = f.launch_frame(&mut link, &prepared).await;
-    assert_eq!(launch.checkout, Some(Box::default()));
+    assert_eq!(launch.checkout, Some(PreparedCheckout::default()));
 
     let (legacy, mut view) = f.placed().await;
     view.submodules = None;
@@ -596,7 +596,7 @@ async fn setup_records_and_output_reach_the_agents_placement() {
     let (agent, _) = f.placed().await;
     let _runtime = f.port().runtime(&f.services, &agent).await.unwrap();
     link.expect(|frame| match frame {
-        LinkFrame::Launch(command) => Some(command),
+        LinkFrame::Launch(command) => Some(*command),
         _ => None,
     })
     .await;

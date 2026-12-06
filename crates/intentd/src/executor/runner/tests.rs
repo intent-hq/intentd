@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use intent_core::node_link::LaunchLabels;
+
 use super::*;
 use crate::executor::storage::Storage;
 
@@ -217,7 +219,7 @@ fn launch(id: &str) -> LaunchCommand {
         harness_version: None,
         session_meta: None,
         warm: None,
-        labels: Box::default(),
+        labels: LaunchLabels::default(),
     }
 }
 
@@ -1387,10 +1389,10 @@ async fn node_runner_opens_the_provider_session_with_heads_session_meta() {
     });
     let load = json!({ "systemPrompt": "INSTRUCTIONS", "loaded": true });
     let with_meta = |resumed_from_disk: bool| LaunchCommand {
-        session_meta: Some(Box::new(intent_core::node_link::LaunchSessionMeta {
+        session_meta: Some(intent_core::node_link::LaunchSessionMeta {
             new: Some(object(new.clone())),
             load: Some(object(load.clone())),
-        })),
+        }),
         resumed_from_disk,
         ..launch("a1")
     };
@@ -3259,7 +3261,7 @@ fn setup_started(id: &str) -> impl Fn(&JournalRecord) -> bool + '_ {
 fn launch_with_setup(id: &str, script: Option<&str>, timeout_secs: Option<u64>) -> LaunchCommand {
     use intent_core::node_link::{PreparedCheckout, SetupCommand};
     let mut command = launch(id);
-    command.checkout = Some(Box::new(PreparedCheckout {
+    command.checkout = Some(PreparedCheckout {
         submodules: Vec::new(),
         setup: script.map(|script| SetupCommand {
             script: script.into(),
@@ -3267,7 +3269,7 @@ fn launch_with_setup(id: &str, script: Option<&str>, timeout_secs: Option<u64>) 
             source_branch: "main".into(),
             timeout_secs,
         }),
-    }));
+    });
     command
 }
 

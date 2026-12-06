@@ -1654,7 +1654,7 @@ pub struct LaunchCommand {
     /// session's is. Any protocol: an older machine ignores it and runs the
     /// provider's default effort.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<Box<str>>,
+    pub reasoning_effort: Option<String>,
     /// The commit head recorded as the agent's `base` ref; the node fetches
     /// it over the git connection and checks it out for the agent.
     pub base_commit: String,
@@ -1675,7 +1675,7 @@ pub struct LaunchCommand {
     /// What the node prepares in the checkout before the agent starts; sent
     /// only on a link of [`PREPARED_CHECKOUT_PROTOCOL`] or later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkout: Option<Box<PreparedCheckout>>,
+    pub checkout: Option<PreparedCheckout>,
     /// The user MCP servers the provider sees, each proxied to head's MCP
     /// hub; sent only on a link of [`MCP_PROXY_PROTOCOL`] or later.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1690,13 +1690,13 @@ pub struct LaunchCommand {
     /// `checkout`. Sent only on a link of [`SHARED_CHECKOUT_PROTOCOL`] or
     /// later, and naming a home only on [`HOMES_PROTOCOL`] or later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkout_of: Option<Box<CheckoutOf>>,
+    pub checkout_of: Option<CheckoutOf>,
     /// A top-level agent's GitHub branch and remote. Sent only on a link of
     /// [`FORGE_TOKEN_PROTOCOL`] or later, never for a sub-agent or an agent
     /// sharing another agent's checkout; with a home checkout only on
     /// [`HOME_FORGE_PROTOCOL`] or later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forge: Option<Box<ForgeLaunch>>,
+    pub forge: Option<ForgeLaunch>,
     /// The populated submodules of the agent's checkout whose own `origin`
     /// is on GitHub: the machine gives each that `origin`. Sent only with
     /// [`Self::forge`]; needs no protocol of its own: a machine from before
@@ -1707,7 +1707,7 @@ pub struct LaunchCommand {
     /// backend. Sent only on a link of [`FORGE_FETCH_PROTOCOL`] or later,
     /// only for a sub-agent, never with [`Self::forge`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forge_fetch: Option<Box<ForgeFetchLaunch>>,
+    pub forge_fetch: Option<ForgeFetchLaunch>,
     /// The workspace checkout's submodules a sub-agent also fetches
     /// through the backend, each on GitHub. Sent only with
     /// [`Self::forge_fetch`]; needs no protocol of its own: a machine from
@@ -1718,13 +1718,13 @@ pub struct LaunchCommand {
     /// checkout at this start, for every agent; absent when none resolves.
     /// Needs no protocol: a machine from before ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_identity: Option<Box<GitIdentity>>,
+    pub git_identity: Option<GitIdentity>,
     /// The name of this machine, sent when the agent's previous launch was
     /// on another machine (today, a new E2B sandbox): its first turn is
     /// told what came with it. Needs no protocol: a machine
     /// from before ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_machine: Option<Box<MachineName>>,
+    pub new_machine: Option<MachineName>,
     /// The machine was stopped and started again from its disk (a
     /// Northflank resume or container restart) since this agent last ran
     /// there: its first turn is told what was kept and lost. Needs no
@@ -1736,24 +1736,24 @@ pub struct LaunchCommand {
     /// older backend): the legacy description. Needs no protocol: a
     /// machine from before ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub harness_version: Option<Box<str>>,
+    pub harness_version: Option<String>,
     /// The provider session `_meta` the machine passes unchanged on
     /// `session/new` and `session/load`. Sent only on a link of
     /// [`SESSION_META_PROTOCOL`] or later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_meta: Option<Box<LaunchSessionMeta>>,
+    pub session_meta: Option<LaunchSessionMeta>,
     /// The repository's warm script: a new checkout of the agent gets the
     /// ignored build output of the machine's warm template for the
     /// repository, which the machine builds with this script. Sent with
     /// [`Self::checkout`] when the repository has one. Needs no protocol:
     /// a machine from before ignores it and runs setup cold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warm: Option<Box<WarmCommand>>,
+    pub warm: Option<WarmCommand>,
     /// Display labels for the hosted agent, top-level `agentName` and
     /// `workspaceTitle` on the wire. Needs no protocol: a machine from
     /// before ignores them.
     #[serde(flatten)]
-    pub labels: Box<LaunchLabels>,
+    pub labels: LaunchLabels,
 }
 
 /// [`LaunchCommand::warm`]: how the machine builds the repository's warm
@@ -1839,7 +1839,7 @@ where
 }
 
 /// [`LaunchCommand::new_machine`]: a machine's name, a plain string on the
-/// wire (boxed in the launch, which is at its size limit).
+/// wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct MachineName(pub String);
@@ -2883,7 +2883,9 @@ pub enum LinkFrame {
     HeartbeatReply {
         nonce: u64,
     },
-    Launch(LaunchCommand),
+    /// Boxed so `LaunchCommand` can grow without tripping
+    /// `clippy::large_enum_variant`.
+    Launch(Box<LaunchCommand>),
     /// Start a turn: `prompt` is the ACP content blocks.
     #[serde(rename_all = "camelCase")]
     Prompt {

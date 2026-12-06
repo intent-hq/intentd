@@ -15,8 +15,8 @@ use intent_acp::AcpError;
 use intent_core::agent_runtime::AgentRuntime;
 use intent_core::machines::ExecutorCredential;
 use intent_core::node_link::{
-    JournalBody, JournalRecord, LaunchCommand, LinkFrame, LinkHello, LinkOutcome, LinkWelcome,
-    MachineCapabilities, StopId, StopOutcome,
+    JournalBody, JournalRecord, LaunchCommand, LaunchLabels, LinkFrame, LinkHello, LinkOutcome,
+    LinkWelcome, MachineCapabilities, StopId, StopOutcome,
 };
 use intent_core::nodes::{NodeArch, NodeCounter, NodeOs};
 use intent_core::placement::AgentPlatform;
@@ -2010,7 +2010,7 @@ mod stop_acks {
             harness_version: None,
             session_meta: None,
             warm: None,
-            labels: Box::default(),
+            labels: LaunchLabels::default(),
             profile_env: None,
         }
     }

@@ -2657,7 +2657,7 @@ impl RemoteNode {
         }
         // On the link it actually goes out on, after any rebind above.
         let session_prompt = command.fit_session_meta(link.protocol());
-        link.send(&LinkFrame::Launch(command)).await?;
+        link.send(&LinkFrame::Launch(Box::new(command))).await?;
         if session_prompt {
             runtime.set_session_prompt();
         }

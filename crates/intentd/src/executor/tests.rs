@@ -12,8 +12,8 @@ use tokio::sync::broadcast;
 use intent_acp::PermissionPolicy;
 use intent_core::machines::ExecutorCredential;
 use intent_core::node_link::{
-    BindDecision, JournalBody, JournalRecord, LaunchCommand, LeaseBinding, LinkFrame, LinkHello,
-    MachineCapacity, ProviderStatus, NODE_LINK_PROTOCOLS, SKILLS_PROTOCOL,
+    BindDecision, JournalBody, JournalRecord, LaunchCommand, LaunchLabels, LeaseBinding, LinkFrame,
+    LinkHello, MachineCapacity, ProviderStatus, NODE_LINK_PROTOCOLS, SKILLS_PROTOCOL,
 };
 use intent_core::nodes::NodeCounter;
 use intent_core::placement::CapacityRefusal;
@@ -517,7 +517,7 @@ fn hello_from(head: &str, generation: u64, lease: &str, acked: u64) -> LinkHello
 }
 
 fn launch_of(id: &str, provider: &str) -> LinkFrame {
-    LinkFrame::Launch(LaunchCommand {
+    LinkFrame::Launch(Box::new(LaunchCommand {
         agent_id: AgentId::from(id),
         workspace_id: WorkspaceId::from("ws-1"),
         provider: provider.into(),
@@ -542,8 +542,8 @@ fn launch_of(id: &str, provider: &str) -> LinkFrame {
         harness_version: None,
         session_meta: None,
         warm: None,
-        labels: Box::default(),
-    })
+        labels: LaunchLabels::default(),
+    }))
 }
 
 /// A launch the machine refuses without spawning anything (no such
@@ -895,7 +895,7 @@ async fn executor_shutdown_settles_launches_arriving_on_a_live_link() {
         .unwrap();
     replay_complete(&mut dialed).await;
     let launch = |id: String| {
-        LinkFrame::Launch(LaunchCommand {
+        LinkFrame::Launch(Box::new(LaunchCommand {
             agent_id: AgentId::from(id),
             workspace_id: WorkspaceId::from("ws-1"),
             provider: "mock".into(),
@@ -920,8 +920,8 @@ async fn executor_shutdown_settles_launches_arriving_on_a_live_link() {
             harness_version: None,
             session_meta: None,
             warm: None,
-            labels: Box::default(),
-        })
+            labels: LaunchLabels::default(),
+        }))
     };
     dialed.link.send(&launch("a0".into())).await.unwrap();
     dialed
@@ -1664,10 +1664,8 @@ async fn a_running_agent_reports_its_launch_display_labels() {
     let LinkFrame::Launch(mut command) = launch_of("a1", "mock") else {
         unreachable!()
     };
-    command.labels = Box::new(intent_core::node_link::LaunchLabels::new(
-        Some("Fix login"),
-        Some("Auth work"),
-    ));
+    command.labels =
+        intent_core::node_link::LaunchLabels::new(Some("Fix login"), Some("Auth work"));
     let Some((node, _admission, _id, _dialed)) =
         running_agent_from(dir.path(), LinkFrame::Launch(command)).await
     else {

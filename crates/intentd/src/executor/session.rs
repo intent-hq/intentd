@@ -161,7 +161,7 @@ async fn apply(
         return Applied::Stale;
     }
     match frame {
-        LinkFrame::Launch(command) => runner.launch(command).await,
+        LinkFrame::Launch(command) => runner.launch(*command).await,
         LinkFrame::Prompt {
             agent_id,
             turn_id,
