@@ -1,6 +1,6 @@
 [package]
 name = "intent-svc-remote"
-version = "0.11.359"
+version = "0.11.360"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true

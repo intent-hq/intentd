@@ -2,6 +2,32 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.360] - 2026-12-06
+
+### 🚀 Features
+
+- *(settings)* Add the setupScriptBanner.state setting ([#4120](https://github.com/intent-hq/intentd/pull/4120))
+- *(assistant)* Return whole sections from the guide search ([#4122](https://github.com/intent-hq/intentd/pull/4122))
+
+### 🐛 Bug Fixes
+
+- *(store)* Close idle read connections that still hold a read transaction ([#4118](https://github.com/intent-hq/intentd/pull/4118))
+- Refuse git root and submodule paths in git.agentCommit explicit files ([#4125](https://github.com/intent-hq/intentd/pull/4125))
+
+### 🔧 Refactor
+
+- *(node)* Box the launch frame once instead of its members ([#4121](https://github.com/intent-hq/intentd/pull/4121))
+
+### 📚 Documentation
+
+- *(assistant)* Document terminal and script link handling ([#4123](https://github.com/intent-hq/intentd/pull/4123))
+- *(app-guide)* Document diff routing for changed file links ([#4126](https://github.com/intent-hq/intentd/pull/4126))
+
+### 🧪 Testing
+
+- Share one clock between the polling scheduler and GitLab client ([#4110](https://github.com/intent-hq/intentd/pull/4110))
+
+
 ## [0.11.359] - 2026-12-06
 
 ### 🚀 Features
