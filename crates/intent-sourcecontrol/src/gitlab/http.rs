@@ -147,7 +147,11 @@ impl GitLabSourceControl {
             if missing {
                 if let Some(receipt) = receipt {
                     receipt.observe_missing_checkout_resource(
-                        super::GitlabResponseObservation::from_headers(404, &headers),
+                        super::GitlabResponseObservation::from_headers(
+                            404,
+                            &headers,
+                            (self.clock)(),
+                        ),
                     );
                 }
                 return Ok((Value::Null, headers));
@@ -156,7 +160,9 @@ impl GitLabSourceControl {
         if status.as_u16() == 400 && matches!(scope.purpose, Purpose::ProjectCreate) {
             if let Some(receipt) = receipt {
                 receipt.observe(super::GitlabResponseObservation::from_headers(
-                    400, &headers,
+                    400,
+                    &headers,
+                    (self.clock)(),
                 ));
             }
             let mut bytes = Vec::new();
@@ -185,6 +191,7 @@ impl GitLabSourceControl {
             receipt.observe(super::GitlabResponseObservation::from_headers(
                 status.as_u16(),
                 &headers,
+                (self.clock)(),
             ));
         }
         if !status.is_success() {

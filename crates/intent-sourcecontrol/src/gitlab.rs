@@ -1539,4 +1539,22 @@ mod tests {
         let optional = json!({"name": "lint", "status": "failed", "allow_failure": true});
         assert_eq!(job_state(&optional).unwrap(), CheckState::Neutral);
     }
+
+    #[test]
+    fn credential_backoff_resolves_quota_reset_against_the_given_clock() {
+        // Far from the real clock: a wall-clock read would give no backoff
+        // (reset long past) or a decades-long one, never exactly 30 s.
+        let fixed = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let mut headers = HeaderMap::new();
+        headers.insert("ratelimit-remaining", "0".parse().unwrap());
+        headers.insert("ratelimit-reset", "2000000030".parse().unwrap());
+        let before = std::time::Instant::now();
+        let observation = GitlabResponseObservation::from_headers(200, &headers, fixed);
+        let after = std::time::Instant::now();
+        let until = observation
+            .backoff_until
+            .expect("exhausted quota backs off");
+        let window = Duration::from_secs(30);
+        assert!(before + window <= until && until <= after + window);
+    }
 }

@@ -82,16 +82,16 @@ pub struct GitlabResponseObservation {
     pub backoff_until: Option<Instant>,
 }
 impl GitlabResponseObservation {
-    pub(super) fn from_headers(status: u16, headers: &HeaderMap) -> Self {
+    /// `now` is the client's wall clock (see `GitLabSourceControl::with_clock`);
+    /// it converts the absolute `RateLimit-Reset` into a delay, which is then
+    /// anchored to the monotonic clock.
+    pub(super) fn from_headers(status: u16, headers: &HeaderMap, now: SystemTime) -> Self {
         let number = |name: &str| headers.get(name)?.to_str().ok()?.parse::<u64>().ok();
         let throttled = status == 429;
         let exhausted = throttled || number("ratelimit-remaining") == Some(0);
-        let reset_after = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|now| {
-                number("ratelimit-reset").map(|at| Duration::from_secs(at).saturating_sub(now))
-            });
+        let reset_after = now.duration_since(UNIX_EPOCH).ok().and_then(|now| {
+            number("ratelimit-reset").map(|at| Duration::from_secs(at).saturating_sub(now))
+        });
         let retry_after = throttled
             .then(|| number("retry-after"))
             .flatten()
