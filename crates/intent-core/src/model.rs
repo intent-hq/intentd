@@ -1109,13 +1109,12 @@ pub struct TokenUsageTotals {
     pub cost: Option<UsageCost>,
 }
 
-/// Context-window occupancy of a live ACP session (PROTOCOL §5.5), from the
-/// latest `usage_update` notification's required `used`/`size` fields
+/// Context-window occupancy of an agent's ACP session (PROTOCOL §5.5), from
+/// the latest `usage_update` notification's required `used`/`size` fields
 /// (intent-hq/intent#3797). Point-in-time occupancy (input + cache tokens vs.
 /// the model's context window) — a UI signal, never a token-tally input.
-/// Latest-wins per live session, held in-memory only: a daemon restart or an
-/// ACP session recreate drops it and the field disappears until the next
-/// report.
+/// Latest-wins and persisted (intent-hq/intent#10787): it survives a daemon
+/// restart and is cleared on delete and on a fresh-context session recreate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextUsage {
@@ -1125,6 +1124,14 @@ pub struct ContextUsage {
     pub size: u64,
     /// RFC-3339 timestamp of the report this snapshot came from.
     pub updated_at: String,
+    /// RFC-3339 time the provider's prompt cache expires: `updated_at` plus
+    /// [`Self::cache_lifetime_ms`] (intent-hq/intent#10787). Set by the
+    /// service projection; omitted when not computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_expires_at: Option<String>,
+    /// The prompt-cache lifetime used for [`Self::cache_expires_at`], in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_lifetime_ms: Option<u64>,
 }
 
 // serde's `skip_serializing_if` requires a `fn(&T) -> bool` signature.
@@ -5421,13 +5428,18 @@ pub struct AgentLite {
     #[serde(default)]
     pub steerable: bool,
     /// Context-window occupancy from the latest ACP `usage_update`
-    /// (intent-hq/intent#3797, additive): `{ used, size, updatedAt }` —
-    /// latest-wins per live session, in-memory only (a daemon restart drops
-    /// it). Omitted when no live report exists. Stays `None` in
-    /// [`AgentLite::from_session`] (no runtime context) and is overlaid by
-    /// the service projection.
+    /// (intent-hq/intent#3797, additive): `{ used, size, updatedAt,
+    /// cacheExpiresAt?, cacheLifetimeMs? }` — latest-wins, persisted
+    /// (intent-hq/intent#10787). Omitted when no report exists. Stays `None`
+    /// in [`AgentLite::from_session`] and is overlaid by the service
+    /// projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_usage: Option<ContextUsage>,
+    /// The agent's adapter advertised a `compact` command in its latest ACP
+    /// `available_commands_update` (intent-hq/intent#10787, additive).
+    /// Omitted when `false`; overlaid by the service projection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compactable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<SessionStats>,
     pub created_at: String,
@@ -5700,6 +5712,7 @@ impl AgentLite {
             steerable: false,
             last_stream_activity_at: None,
             context_usage: None,
+            compactable: false,
             stats: session.stats,
             last_activity: Some(session.updated_at.clone()),
             created_at: session.created_at,

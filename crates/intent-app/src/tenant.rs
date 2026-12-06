@@ -94,6 +94,17 @@ pub async fn restore_registries(
         }
     }
 
+    // Load persisted per-agent context usage (intent-hq/intent#10787) so
+    // `contextUsage`, its cache expiry and `compactable` survive a restart.
+    // Best-effort: the next provider report refills an agent's entry.
+    if orchestration.allowed() {
+        match services.hydrate_context_usages().await {
+            Ok(0) => {}
+            Ok(loaded) => tracing::info!(loaded, "hydrated persisted agent context usage"),
+            Err(e) => tracing::warn!(error = %e, "agent context usage hydration failed"),
+        }
+    }
+
     // Rehydrate active background hooks (`scheduled`/`running` rows) so their
     // schedules resume after a restart; hooks whose owning agent is gone are
     // cancelled instead. Best-effort: a failure is logged but never aborts

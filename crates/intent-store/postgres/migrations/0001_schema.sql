@@ -263,6 +263,19 @@ CREATE TABLE IF NOT EXISTS agent_dismissal_notice (
     PRIMARY KEY (tenant_id, agent_id, message_id)
 );
 
+-- sqlite: 0214_agent_context_usage.sql
+-- Latest context-window occupancy per agent (ACP usage_update) and its
+-- advertised compact command, latest-wins.
+CREATE TABLE IF NOT EXISTS agent_context_usage (
+    tenant_id text NOT NULL,
+    agent_id text NOT NULL,
+    used bigint,
+    size bigint,
+    updated_at text,
+    compactable boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (tenant_id, agent_id)
+);
+
 CREATE TABLE IF NOT EXISTS agent_flipped_completion (
     tenant_id text NOT NULL,
     agent_id text NOT NULL,
@@ -2181,6 +2194,7 @@ ALTER TABLE advisory_wake_delivery DROP CONSTRAINT IF EXISTS advisory_wake_deliv
 ALTER TABLE advisory_wake_delivery DROP CONSTRAINT IF EXISTS advisory_wake_delivery_parent_agent_id_fkey, ADD CONSTRAINT advisory_wake_delivery_parent_agent_id_fkey FOREIGN KEY (tenant_id, parent_agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE agent_browser_sender DROP CONSTRAINT IF EXISTS agent_browser_sender_tenant_id_agent_id_fkey, ADD CONSTRAINT agent_browser_sender_tenant_id_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE agent_browser_sender DROP CONSTRAINT IF EXISTS agent_browser_sender_tenant_id_client_id_fkey, ADD CONSTRAINT agent_browser_sender_tenant_id_client_id_fkey FOREIGN KEY (tenant_id, client_id) REFERENCES client (tenant_id, id) ON DELETE SET NULL (client_id);
+ALTER TABLE agent_context_usage DROP CONSTRAINT IF EXISTS agent_context_usage_tenant_id_agent_id_fkey, ADD CONSTRAINT agent_context_usage_tenant_id_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE agent_dismissal_notice DROP CONSTRAINT IF EXISTS agent_dismissal_notice_tenant_id_agent_id_fkey, ADD CONSTRAINT agent_dismissal_notice_tenant_id_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE agent_flipped_completion DROP CONSTRAINT IF EXISTS agent_flipped_completion_agent_id_fkey, ADD CONSTRAINT agent_flipped_completion_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE agent_message DROP CONSTRAINT IF EXISTS agent_message_agent_id_fkey, ADD CONSTRAINT agent_message_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;

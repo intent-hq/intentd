@@ -5685,10 +5685,15 @@ impl AgentManager {
                 {
                     let mut guard = notes.lock().await;
                     let (guard_mut, ws) = (&mut guard, &session_record.workspace_id);
-                    boxed_await(move || {
+                    let compact = boxed_await(move || {
                         Services::drain_replay_notifications(guard_mut, agent_id, Some(ws))
                     })
                     .await;
+                    if let Some(compactable) = compact {
+                        self.services
+                            .record_compact_command(agent_id, compactable)
+                            .await;
+                    }
                 }
                 boxed_await(|| {
                     Self::maybe_bypass_permissions(
@@ -8222,7 +8227,14 @@ impl AgentManager {
         // channel lock is released when its task drops, so this cannot deadlock.
         {
             let mut guard = notes.lock().await;
-            Services::drain_replay_notifications(&mut guard, agent_id, workspace_id.as_ref()).await;
+            if let Some(compactable) =
+                Services::drain_replay_notifications(&mut guard, agent_id, workspace_id.as_ref())
+                    .await
+            {
+                self.services
+                    .record_compact_command(agent_id, compactable)
+                    .await;
+            }
         }
         // Mark the process idle (reapable) but keep its handle so it survives
         // for a follow-up resume. Flip BEFORE the slot release so the release
@@ -11973,6 +11985,14 @@ impl AgentManager {
         // context occupancy is recorded in-memory and any cost is persisted
         // cost-only (§5.23) — no turn, no busy slot, no phantom stream events
         // — instead of being dropped.
+        // The adapter's command list (intent-hq/intent#10787) opens no turn.
+        if let Some(compactable) = intent_acp::session::advertised_compact_command(&first) {
+            drop(guard);
+            self.services
+                .record_compact_command(agent_id, compactable)
+                .await;
+            return true;
+        }
         match intent_acp::session::map_notification(&first) {
             // A thought chunk materializes a `thinking` block just like a
             // message chunk materializes a `text` one, so it opens a turn on
@@ -11994,7 +12014,8 @@ impl AgentManager {
                 // Context occupancy (intent-hq/intent#3797): latest-wins
                 // in-memory record, never a token-tally input.
                 self.services
-                    .record_context_usage(agent_id, usage.used, usage.size);
+                    .record_context_usage(agent_id, usage.used, usage.size)
+                    .await;
                 if let Some(cost) = usage.cost {
                     self.services
                         .persist_cost_only_ordered(
@@ -17471,7 +17492,7 @@ async fn run_message_worker(
                                         let mut guard = notes.lock().await;
                                         let (guard_mut, agent, ws) =
                                             (&mut guard, &agent_id, &workspace_id);
-                                        boxed_await(move || {
+                                        let compact = boxed_await(move || {
                                             Services::drain_replay_notifications(
                                                 guard_mut,
                                                 agent,
@@ -17479,6 +17500,11 @@ async fn run_message_worker(
                                             )
                                         })
                                         .await;
+                                        if let Some(compactable) = compact {
+                                            mgr.services
+                                                .record_compact_command(&agent_id, compactable)
+                                                .await;
+                                        }
                                     }
                                 } else {
                                     boxed_await(|| mgr.kill_child_only(&agent_id)).await;

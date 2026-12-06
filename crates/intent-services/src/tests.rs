@@ -45305,8 +45305,8 @@ mod context_usage_projection {
         let lite = svc.project_lite_with_flags(session);
         assert_eq!(lite.context_usage, None, "no report → omitted");
 
-        svc.record_context_usage(&id, 53_000, 200_000);
-        svc.record_context_usage(&id, 61_500, 200_000);
+        svc.record_context_usage(&id, 53_000, 200_000).await;
+        svc.record_context_usage(&id, 61_500, 200_000).await;
         let session = svc
             .store()
             .get_agent_session_with_transcript(&id)
@@ -45334,8 +45334,8 @@ mod context_usage_projection {
         let (_tmp, svc, ws) = setup().await;
         let id = create_agent(&svc, &ws).await;
         let other = create_agent(&svc, &ws).await;
-        svc.record_context_usage(&id, 10_000, 200_000);
-        svc.record_context_usage(&other, 20_000, 200_000);
+        svc.record_context_usage(&id, 10_000, 200_000).await;
+        svc.record_context_usage(&other, 20_000, 200_000).await;
 
         svc.agent_delete_op(id.clone(), None).await.expect("delete");
         assert_eq!(
@@ -45365,7 +45365,7 @@ mod context_usage_projection {
         let root = tempfile::tempdir().expect("workspaces root");
         let svc = svc.with_workspaces_root(root.path().to_path_buf());
         let id = create_agent(&svc, &ws).await;
-        svc.record_context_usage(&id, 10_000, 200_000);
+        svc.record_context_usage(&id, 10_000, 200_000).await;
 
         intent_core::with_caller(
             intent_core::Caller::Daemon,
@@ -45378,6 +45378,69 @@ mod context_usage_projection {
             None,
             "deleted workspace's agent entry dropped"
         );
+    }
+
+    /// intent-hq/intent#10787: usage and the advertised compact command are
+    /// persisted, so a restarted daemon (a fresh `Services` over the same
+    /// store) serves them after hydration, with the cache expiry computed
+    /// from the provider's lifetime.
+    #[tokio::test]
+    async fn persisted_usage_survives_restart_with_cache_expiry() {
+        let (_tmp, svc, ws) = setup().await;
+        let id = create_agent(&svc, &ws).await;
+        svc.record_compact_command(&id, true).await;
+        svc.record_context_usage(&id, 352_000, 1_000_000).await;
+
+        let restarted = Services::new_isolated(svc.store().clone());
+        assert_eq!(restarted.context_usage_for(&id), None, "nothing before hydration");
+        assert_eq!(restarted.hydrate_context_usages().await.expect("hydrate"), 1);
+        let session = restarted
+            .store()
+            .get_agent_session_with_transcript(&id)
+            .await
+            .expect("get");
+        let lite = restarted.project_lite_with_flags(session);
+        assert!(lite.compactable, "compact command survives restart");
+        let usage = lite.context_usage.clone().expect("usage survives restart");
+        assert_eq!((usage.used, usage.size), (352_000, 1_000_000));
+        let lifetime = intent_providers::cache_lifetime(
+            lite.provider.as_deref().unwrap_or_default(),
+            lite.model.as_deref(),
+        );
+        let lifetime_ms = u64::try_from(lifetime.as_millis()).unwrap();
+        assert_eq!(usage.cache_lifetime_ms, Some(lifetime_ms));
+        assert_eq!(
+            usage.cache_expires_at,
+            intent_core::iso_plus_ms(&usage.updated_at, lifetime_ms)
+        );
+        let wire = serde_json::to_value(&lite).expect("serialize");
+        assert!(wire["contextUsage"]["cacheExpiresAt"].is_string());
+        assert_eq!(wire["compactable"], true);
+    }
+
+    /// A fresh-context session recreate clears the persisted usage (and the
+    /// compact flag, which the new session re-advertises); a later report
+    /// overwrites nothing stale. An agent that never advertised `compact`
+    /// omits `compactable` on the wire.
+    #[tokio::test]
+    async fn fresh_context_reset_clears_persisted_usage() {
+        let (_tmp, svc, ws) = setup().await;
+        let id = create_agent(&svc, &ws).await;
+        svc.record_compact_command(&id, true).await;
+        svc.record_context_usage(&id, 352_000, 1_000_000).await;
+
+        svc.reset_context_usage(&id).await;
+        assert_eq!(svc.context_usage_for(&id), None);
+        let restarted = Services::new_isolated(svc.store().clone());
+        assert_eq!(restarted.hydrate_context_usages().await.expect("hydrate"), 0);
+        let session = restarted
+            .store()
+            .get_agent_session_with_transcript(&id)
+            .await
+            .expect("get");
+        let wire = serde_json::to_value(restarted.project_lite_with_flags(session)).unwrap();
+        assert!(wire.get("contextUsage").is_none());
+        assert!(wire.get("compactable").is_none());
     }
 }
 
