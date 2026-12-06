@@ -2949,6 +2949,24 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `agent.compact` (PROTOCOL §5.5 "Resume cost"): compact the agent's
+    /// context with its adapter's `compact` command as a bare prompt turn,
+    /// then deliver `then_message` (the wire `thenMessage` object) as an
+    /// ordinary user message. Returns `{ success: true, compactionId }`.
+    fn agent_compact(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        agent_id: AgentId,
+        then_message: Option<serde_json::Value>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id, then_message);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_compact not implemented".to_string(),
+            ))
+        })
+    }
+
     /// A recognized `/goal` command sent through `agent.sendMessage` /
     /// `agent.queueMessage` with `interpretCommands: true` (PROTOCOL §5.5
     /// "Conversation goal"); `statement` is the parsed, untrimmed-safe

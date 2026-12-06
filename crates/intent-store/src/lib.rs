@@ -102,10 +102,11 @@ mod client_repo;
 mod comment_repo;
 mod completion_wake_delivery_repo;
 mod completion_watch_repo;
+mod context_usage_repo;
 mod daemon_ownership;
 mod delegation_group_repo;
 mod derived_index;
-mod context_usage_repo;
+mod system_notice_repo;
 pub use context_usage_repo::{AgentContextUsageRow, StoredContextUsage};
 mod dismissal_notice_repo;
 pub use derived_index::{

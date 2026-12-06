@@ -132,6 +132,10 @@ impl AgentManager {
         if !self.is_busy(agent_id) {
             return SteerTarget::Idle;
         }
+        // A compaction turn runs a bare `/compact`: a steer waits behind it.
+        if self.services.compaction_running(agent_id) {
+            return SteerTarget::Queue;
+        }
         let Some(method) = self.services.agent_steer().method(agent_id) else {
             return SteerTarget::Unsupported;
         };
