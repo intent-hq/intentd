@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.364] - 2026-12-06
+
+### 🚀 Features
+
+- *(remote)* Rename RemoteMachineState::Disconnected to Standby ([#4144](https://github.com/intent-hq/intentd/pull/4144))
+- *(providers)* Add daemon-owned guided Claude auth flow (providers.authFlow.*) ([#4138](https://github.com/intent-hq/intentd/pull/4138))
+- *(providers)* Add Gemini API key profile support for Antigravity ([#4135](https://github.com/intent-hq/intentd/pull/4135))
+- Run the token-usage scan as a job on both daemons ([#4141](https://github.com/intent-hq/intentd/pull/4141))
+
+### 🐛 Bug Fixes
+
+- *(spawn)* Strip launchd-inherited XPC_FLAGS from child processes ([#4140](https://github.com/intent-hq/intentd/pull/4140))
+
+### 📚 Documentation
+
+- *(app-guide)* Describe the terminal link default action setting ([#4154](https://github.com/intent-hq/intentd/pull/4154))
+
+### 🧪 Testing
+
+- Take the explicit Check/Flush time from the provider clock ([#4146](https://github.com/intent-hq/intentd/pull/4146))
+- *(guidance)* Share live fixture across harness versions in continuation test ([#4143](https://github.com/intent-hq/intentd/pull/4143))
+
+
 ## [0.11.363] - 2026-12-06
 
 ### 🐛 Bug Fixes
