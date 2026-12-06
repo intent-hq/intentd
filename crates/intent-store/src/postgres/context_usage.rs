@@ -6,6 +6,9 @@ use super::{db, PgStore};
 use crate::context_usage_repo::{row_from_parts, to_i64};
 use crate::AgentContextUsageRow;
 
+/// `agent_id, used, size, updated_at, compactable` of one row.
+type ContextUsageColumns = (String, Option<i64>, Option<i64>, Option<String>, bool);
+
 impl PgStore {
     pub async fn upsert_agent_context_usage(&self, row: &AgentContextUsageRow) -> Result<()> {
         let usage = row.usage.as_ref();
@@ -43,7 +46,7 @@ impl PgStore {
 
     pub async fn list_agent_context_usages(&self) -> Result<Vec<AgentContextUsageRow>> {
         let mut tx = self.begin().await?;
-        let rows: Vec<(String, Option<i64>, Option<i64>, Option<String>, bool)> = sqlx::query_as(
+        let rows: Vec<ContextUsageColumns> = sqlx::query_as(
             "SELECT agent_id, used, size, updated_at, compactable FROM agent_context_usage \
              WHERE tenant_id = $1",
         )
