@@ -15461,6 +15461,9 @@ async fn wss_git_agent_commit_rejects_registered_root_in_files_and_accepts_git_r
     git(&repo, &["commit", "-q", "-m", "add submodule"]);
 
     let sub = repo.join("packages/sub");
+    git(&sub, &["config", "user.name", "Test"]);
+    git(&sub, &["config", "user.email", "test@example.com"]);
+    git(&sub, &["config", "commit.gpgsign", "false"]);
     std::fs::write(sub.join("upstream.txt"), "upstream\n").unwrap();
     git(&sub, &["add", "upstream.txt"]);
     git(&sub, &["commit", "-q", "-m", "advance sub"]);

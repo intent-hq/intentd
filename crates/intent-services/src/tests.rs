@@ -24690,6 +24690,12 @@ mod file_tracking {
         add_submodule(&repo.dir, &child.dir, "packages/sub");
         let (_t, svc, ws) = svc_with_repo(&repo).await;
         let sub_dir = repo.dir.join("packages").join("sub");
+        {
+            let sub_git = Repository::open(&sub_dir).unwrap();
+            let mut cfg = sub_git.config().unwrap();
+            cfg.set_str("user.name", "Test").unwrap();
+            cfg.set_str("user.email", "test@example.com").unwrap();
+        }
         let reg = svc
             .git_root_register(
                 ws.clone(),
@@ -25006,6 +25012,236 @@ mod file_tracking {
         let msg = format!("{err}");
         assert!(msg.contains(inner_id.as_str()), "names inner root: {msg}");
         assert!(msg.contains("gitRootId"), "{msg}");
+    }
+
+    /// Regression: a symlink owned by the parent repository that points to a
+    /// registered git root or into a submodule must remain committable in the
+    /// parent repo (Git records the `120000` symlink blob itself), while a
+    /// symlink inside a nested registered git root pointing back to a parent
+    /// file must still be refused with that nested root's `gitRootId`.
+    #[cfg(unix)]
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_preserves_terminal_symlink_boundaries() {
+        let repo = init_git_repo();
+        let child = init_git_repo();
+        add_submodule(&repo.dir, &child.dir, "packages/sub");
+        let nested = repo.dir.join("vendor").join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        {
+            let nested_git = Repository::init(&nested).unwrap();
+            let mut cfg = nested_git.config().unwrap();
+            cfg.set_str("user.name", "Test").unwrap();
+            cfg.set_str("user.email", "test@example.com").unwrap();
+        }
+        commit_file(&nested, "seed.txt", "seed\n", "seed nested");
+
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let sub_reg = svc
+            .git_root_register(
+                ws.clone(),
+                "packages/sub".to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let sub_root_id = WorkspaceGitRootId(sub_reg["id"].as_str().unwrap().to_string());
+        let nested_reg = svc
+            .git_root_register(
+                ws.clone(),
+                "vendor/nested".to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let nested_root_id = WorkspaceGitRootId(nested_reg["id"].as_str().unwrap().to_string());
+
+        // Parent-owned symlinks pointing to the registered submodule root, a
+        // file inside the submodule, and the non-submodule registered root.
+        std::os::unix::fs::symlink("packages/sub", repo.dir.join("sub_link")).unwrap();
+        std::os::unix::fs::symlink("packages/sub/seed.txt", repo.dir.join("file_link")).unwrap();
+        std::os::unix::fs::symlink("vendor/nested", repo.dir.join("nested_link")).unwrap();
+
+        let ok = svc
+            .git_agent_commit(
+                ws.clone(),
+                "add parent symlinks".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec![
+                    "sub_link".to_string(),
+                    "file_link".to_string(),
+                    "nested_link".to_string(),
+                ]),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.file_count, 3);
+        for name in ["sub_link", "file_link", "nested_link"] {
+            assert!(
+                ok.files.iter().any(|f| f == name),
+                "expected {name} in committed files: {:?}",
+                ok.files
+            );
+        }
+
+        // Naming the actual destination root still fails.
+        let err = svc
+            .git_agent_commit(
+                ws.clone(),
+                "commit actual sub".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["packages/sub".to_string()]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains(sub_root_id.as_str()), "{err}");
+
+        // A symlink inside a nested registered root pointing back to a parent
+        // file still belongs to the nested root and must be refused with its id.
+        std::os::unix::fs::symlink("../../seed.txt", nested.join("escape_link")).unwrap();
+        let err = svc
+            .git_agent_commit(
+                ws,
+                "commit nested escape symlink".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["vendor/nested/escape_link".to_string()]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains(nested_root_id.as_str()), "{msg}");
+        assert!(msg.contains("gitRootId"), "{msg}");
+    }
+
+    /// Regression: when targeting a nested registered root `inner` whose parent
+    /// `outer` is also registered, a path inside an unregistered submodule
+    /// `deep` of `inner` must NOT suggest the ancestor `outer`'s `gitRootId`.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_submodule_internal_ignores_ancestor_registered_root() {
+        let primary = init_git_repo();
+        let outer = init_git_repo();
+        let inner = outer.dir.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        {
+            let inner_git = Repository::init(&inner).unwrap();
+            let mut cfg = inner_git.config().unwrap();
+            cfg.set_str("user.name", "Test").unwrap();
+            cfg.set_str("user.email", "test@example.com").unwrap();
+        }
+        commit_file(&inner, "seed.txt", "seed\n", "seed inner");
+        let deep_src = init_git_repo();
+        add_submodule(&inner, &deep_src.dir, "deep");
+        std::fs::write(inner.join("deep").join("file.txt"), "dirty\n").unwrap();
+
+        let (_t, svc, ws) = svc_with_repo(&primary).await;
+        let outer_reg = svc
+            .git_root_register(
+                ws.clone(),
+                outer.dir.to_string_lossy().to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let outer_id = WorkspaceGitRootId(outer_reg["id"].as_str().unwrap().to_string());
+        let inner_reg = svc
+            .git_root_register(
+                ws.clone(),
+                inner.to_string_lossy().to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let inner_id = WorkspaceGitRootId(inner_reg["id"].as_str().unwrap().to_string());
+
+        let err = svc
+            .git_agent_commit(
+                ws,
+                "commit inside unregistered deep sub".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["deep/file.txt".to_string()]),
+                false,
+                Some(inner_id),
+            )
+            .await
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("submodule 'deep'"), "{msg}");
+        assert!(
+            !msg.contains(outer_id.as_str()),
+            "must not suggest ancestor root id: {msg}"
+        );
+    }
+
+    /// Regression: a mixed `files` list spanning an unregistered outer
+    /// submodule and a registered nested root inside it must not conflate
+    /// their `gitRootId` attributions in the error message.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_keeps_distinct_roots_under_same_submodule_separate() {
+        let repo = init_git_repo();
+        let outer_src = init_git_repo();
+        add_submodule(&repo.dir, &outer_src.dir, "outer");
+        let outer_dir = repo.dir.join("outer");
+        let inner_dir = outer_dir.join("inner");
+        std::fs::create_dir_all(&inner_dir).unwrap();
+        {
+            let inner_git = Repository::init(&inner_dir).unwrap();
+            let mut cfg = inner_git.config().unwrap();
+            cfg.set_str("user.name", "Test").unwrap();
+            cfg.set_str("user.email", "test@example.com").unwrap();
+        }
+        commit_file(&inner_dir, "seed.txt", "seed\n", "seed inner");
+        std::fs::write(inner_dir.join("a.txt"), "a\n").unwrap();
+        std::fs::write(outer_dir.join("b.txt"), "b\n").unwrap();
+
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let inner_reg = svc
+            .git_root_register(
+                ws.clone(),
+                "outer/inner".to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let inner_id = WorkspaceGitRootId(inner_reg["id"].as_str().unwrap().to_string());
+
+        for files in [
+            vec!["outer/inner/a.txt".to_string(), "outer/b.txt".to_string()],
+            vec!["outer/b.txt".to_string(), "outer/inner/a.txt".to_string()],
+        ] {
+            let err = svc
+                .git_agent_commit(
+                    ws.clone(),
+                    "mixed outer and inner".to_string(),
+                    Some(AgentId::from("agent-a")),
+                    None,
+                    Some(files),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            let msg = format!("{err}");
+            assert!(
+                msg.contains(&format!(
+                    "outer/inner/a.txt (submodule 'outer', gitRootId: '{}')",
+                    inner_id.as_str()
+                )),
+                "inner file attributed to inner_id: {msg}"
+            );
+            assert!(
+                msg.contains("outer/b.txt (submodule 'outer')"),
+                "outer file not conflated with inner_id: {msg}"
+            );
+        }
     }
 
     /// A `userRequested` no-files checkpoint still commits only the

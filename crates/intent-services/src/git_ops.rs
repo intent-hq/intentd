@@ -120,6 +120,32 @@ fn canonicalize_lossy(path: &Path) -> PathBuf {
     cleaned
 }
 
+fn ends_with_dir_marker(raw: &str) -> bool {
+    raw.ends_with('/')
+        || raw.ends_with('\\')
+        || raw.ends_with("/.")
+        || raw.ends_with("\\.")
+        || raw == "."
+}
+
+/// Resolve ancestor symlinks for an explicit `files` candidate while preserving
+/// a terminal symlink entry's own path (Git commits a symlink as a `120000`
+/// entry in the parent repo rather than dereferencing its destination).
+fn canonicalize_candidate(raw: &str, candidate_abs: &Path) -> PathBuf {
+    let cleaned: PathBuf = candidate_abs
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+    if !ends_with_dir_marker(raw)
+        && std::fs::symlink_metadata(&cleaned).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        if let (Some(parent), Some(name)) = (cleaned.parent(), cleaned.file_name()) {
+            return canonicalize_lossy(parent).join(name);
+        }
+    }
+    canonicalize_lossy(&cleaned)
+}
+
 struct RegisteredRootInfo<'a> {
     root: &'a intent_core::WorkspaceGitRoot,
     canon: PathBuf,
@@ -174,24 +200,17 @@ fn format_unregistered_submodule_error(matches: &[(&str, &str)]) -> Error {
 }
 
 fn format_submodule_internal_error(
-    by_submodule: std::collections::BTreeMap<
-        &str,
-        (Vec<&str>, Option<&intent_core::WorkspaceGitRoot>),
-    >,
+    by_submodule: std::collections::BTreeMap<(&str, Option<&str>), Vec<&str>>,
 ) -> Error {
     let mut root_ids: Vec<&str> = Vec::new();
     let detail = by_submodule
         .into_iter()
-        .map(|(sm, (paths, root))| match root {
-            Some(r) => {
-                if !root_ids.contains(&r.id.as_str()) {
-                    root_ids.push(r.id.as_str());
+        .map(|((sm, root_id), paths)| match root_id {
+            Some(id) => {
+                if !root_ids.contains(&id) {
+                    root_ids.push(id);
                 }
-                format!(
-                    "{} (submodule '{sm}', gitRootId: '{}')",
-                    paths.join(", "),
-                    r.id
-                )
+                format!("{} (submodule '{sm}', gitRootId: '{id}')", paths.join(", "))
             }
             None => format!("{} (submodule '{sm}')", paths.join(", ")),
         })
@@ -301,10 +320,8 @@ pub(crate) fn reject_submodule_or_git_root_files(
 
     let mut exact_roots: Vec<(&str, &intent_core::WorkspaceGitRoot)> = Vec::new();
     let mut unregistered_submodules: Vec<(&str, &str)> = Vec::new();
-    let mut by_submodule: std::collections::BTreeMap<
-        &str,
-        (Vec<&str>, Option<&intent_core::WorkspaceGitRoot>),
-    > = std::collections::BTreeMap::new();
+    let mut by_submodule: std::collections::BTreeMap<(&str, Option<&str>), Vec<&str>> =
+        std::collections::BTreeMap::new();
     let mut nested_root_internals: Vec<(&str, &intent_core::WorkspaceGitRoot, PathBuf)> =
         Vec::new();
 
@@ -315,7 +332,7 @@ pub(crate) fn reject_submodule_or_git_root_files(
         } else {
             workdir.join(f)
         };
-        let candidate_canon = canonicalize_lossy(&candidate_abs);
+        let candidate_canon = canonicalize_candidate(f, &candidate_abs);
         let canon_rel = intent_git::submodule::strip_prefix_components(
             &candidate_canon,
             &canon_worktree,
@@ -356,30 +373,28 @@ pub(crate) fn reject_submodule_or_git_root_files(
             let matched_root = other_roots
                 .iter()
                 .filter(|ri| {
-                    intent_git::submodule::strip_prefix_components(
-                        &candidate_canon,
-                        &ri.canon,
-                        ignore_case,
-                    )
-                    .is_some()
-                        || ri.nested_rel.as_ref().is_some_and(|nr| {
-                            intent_git::submodule::strip_prefix_components(
-                                Path::new(sm),
-                                nr,
-                                ignore_case,
-                            )
-                            .is_some_and(|rest| rest.as_os_str().is_empty())
-                        })
+                    ri.nested_rel.is_some()
+                        && (intent_git::submodule::strip_prefix_components(
+                            &candidate_canon,
+                            &ri.canon,
+                            ignore_case,
+                        )
+                        .is_some()
+                            || ri.nested_rel.as_ref().is_some_and(|nr| {
+                                intent_git::submodule::strip_prefix_components(
+                                    Path::new(sm),
+                                    nr,
+                                    ignore_case,
+                                )
+                                .is_some_and(|rest| rest.as_os_str().is_empty())
+                            }))
                 })
                 .max_by_key(|ri| ri.depth)
                 .map(|ri| ri.root);
-            let entry = by_submodule
-                .entry(sm)
-                .or_insert_with(|| (Vec::new(), matched_root));
-            entry.0.push(f.as_str());
-            if entry.1.is_none() {
-                entry.1 = matched_root;
-            }
+            by_submodule
+                .entry((sm, matched_root.map(|r| r.id.as_str())))
+                .or_default()
+                .push(f.as_str());
             continue;
         }
 

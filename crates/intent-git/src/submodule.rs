@@ -392,11 +392,17 @@ pub fn to_repo_relative(workdir: Option<&Path>, raw: &str, ignore_case: bool) ->
 }
 
 /// Canonicalize `p`, falling back to canonicalizing its parent and re-joining
-/// the file name so a path that does not exist on disk (a staged deletion)
-/// still resolves its symlinked ancestry.
+/// the file name so a path that does not exist on disk (a staged deletion) or a
+/// terminal symlink (which Git records as a `120000` entry at its own path, not
+/// its target) still resolves its symlinked ancestry without dereferencing the
+/// final component.
 fn canonical_ish(p: &Path) -> Option<std::path::PathBuf> {
-    if let Ok(full) = std::fs::canonicalize(p) {
-        return Some(full);
+    let is_terminal_symlink =
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    if !is_terminal_symlink {
+        if let Ok(full) = std::fs::canonicalize(p) {
+            return Some(full);
+        }
     }
     let parent = p.parent()?;
     let name = p.file_name()?;
@@ -594,6 +600,25 @@ mod tests {
         assert_eq!(
             to_repo_relative(Some(dir.path()), &abs.to_string_lossy(), false),
             "sub/gone.txt"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn to_repo_relative_preserves_terminal_symlink_identity() {
+        let dir = init_repo("to-repo-relative-term-symlink");
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub").join("a.txt"), "a\n").unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("sub").join("a.txt"),
+            dir.path().join("link.txt"),
+        )
+        .unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let abs_link = canonical.join("link.txt");
+        assert_eq!(
+            to_repo_relative(Some(dir.path()), &abs_link.to_string_lossy(), false),
+            "link.txt"
         );
     }
 
