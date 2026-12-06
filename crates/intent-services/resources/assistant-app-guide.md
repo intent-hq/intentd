@@ -909,9 +909,10 @@ Naming a machine always starts it there. Older versions may differ: they kept a 
 sub-agents on its machine even when it was full. An agent can ask for an **isolated** sub-agent when
 parallel sub-agents would edit the same files or run colliding builds or dev servers: it gets
 its own checkout, started from a copy of the parent's work, on the parent's machine or sandbox
-or the first other row that can take it, and its commits come back on its own refs. **This
-computer** gives no isolated checkout, so with no other machine or cloud entry the request is
-refused instead of sharing the checkout. Older versions may differ. Pending frontend release (not in
+or the first other row that can take it, and its commits come back on its own refs. On **This
+computer** it runs in a second Intent process that the app starts and adds to the machine list
+as **This computer (isolated)**; it uses the same sign-ins. Removing that row is safe: the next
+isolated sub-agent adds it again. Older versions may differ. Pending frontend release (not in
 current builds): above the list, the owner can set **Start new agents on** to **First available in
 order** (the default) or **Least busy**. With **Least busy**, an agent started without a **Start on**
 choice tries the rows from the least loaded: connected machines and the host itself are compared by

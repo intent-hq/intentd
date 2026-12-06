@@ -3882,6 +3882,9 @@ fn isolate_placement(placement: &mut intent_core::placement::AgentPlacement, iso
     }
 }
 
+/// What the local runner is called in hints (its machine row's name).
+const LOCAL_RUNNER_NAME: &str = "This computer (isolated)";
+
 /// `placement-unavailable` reason `no-isolated-place`: no row of an
 /// isolated walk passed or refused.
 fn no_isolated_place() -> Error {
@@ -3907,6 +3910,9 @@ enum ParentPlace {
         placement: intent_core::placement::AgentPlacement,
         node_name: String,
     },
+    /// The parent's place refused before admission: the local runner of an
+    /// isolated create did not start. The ordered list decides.
+    Refused(Error),
 }
 
 fn inherited_placement_hint(node_name: &str, backend_runs_agents: bool) -> String {
@@ -6780,6 +6786,7 @@ impl Services {
                         Err(error) => return Err(error),
                     }
                 }
+                ParentPlace::Refused(error) => first_refusal = Some(error),
                 ParentPlace::None => {}
             }
         }
@@ -6980,14 +6987,31 @@ impl Services {
             .map_or(!constraints.constrains_platform(), |host| {
                 constraints.matches_platform(host)
             });
-        // The backend's own place is the shared workspace checkout.
-        if !isolated
-            && self.may_run_agents_locally()
+        if self.may_run_agents_locally()
             && constraints.target != Some(PlacementTarget::Remote)
             && host_matches
             && !self.local_provider_disabled(provider)
         {
-            return Ok(ParentPlace::Here);
+            if !isolated {
+                return Ok(ParentPlace::Here);
+            }
+            // The backend's own place is the shared workspace checkout: an
+            // isolated child runs on this computer's local runner instead.
+            return Ok(match self.ports.remote_launch().local_runner(self).await {
+                Ok(Some(node_id)) => ParentPlace::Machine {
+                    placement: AgentPlacement {
+                        target: Some(PlacementTarget::Remote),
+                        node_id: Some(node_id),
+                        os: constraints.os,
+                        arch: constraints.arch,
+                        ..Default::default()
+                    },
+                    node_name: LOCAL_RUNNER_NAME.to_owned(),
+                },
+                Ok(None) => ParentPlace::None,
+                Err(error) if is_placement_refusal(&error) => ParentPlace::Refused(error),
+                Err(error) => return Err(error),
+            });
         }
         Ok(ParentPlace::None)
     }
@@ -7048,8 +7072,29 @@ impl Services {
         for key in order {
             let placement = match key {
                 // "This computer" runs agents in the shared workspace
-                // checkout, never an isolated one.
-                MachineOrderKey::Local if isolated => continue,
+                // checkout: an isolated agent runs on its local runner.
+                MachineOrderKey::Local if isolated => {
+                    let host_matches = AgentPlatform::host()
+                        .map_or(!constrained, |host| constraints.matches_platform(host));
+                    if !host_matches || self.local_provider_disabled(provider) {
+                        continue;
+                    }
+                    match self.ports.remote_launch().local_runner(self).await {
+                        Ok(Some(node_id)) => AgentPlacement {
+                            target: Some(PlacementTarget::Remote),
+                            node_id: Some(node_id),
+                            os: constraints.os,
+                            arch: constraints.arch,
+                            ..Default::default()
+                        },
+                        Ok(None) => continue,
+                        Err(error) if is_placement_refusal(&error) => {
+                            first_refusal.get_or_insert(error);
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
                 MachineOrderKey::Local => {
                     let host_matches = AgentPlatform::host()
                         .map_or(!constrained, |host| constraints.matches_platform(host));

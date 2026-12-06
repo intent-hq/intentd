@@ -1746,6 +1746,18 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// The local runner's machine id (nodes.md "Local runners"), started
+    /// and paired now: where an isolated agent runs instead of "This
+    /// computer". `None` where this backend has no runner.
+    ///
+    /// # Errors
+    ///
+    /// A placement refusal when the runner does not start or pair.
+    fn local_runner<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<Option<String>>> {
+        let _ = svc;
+        Box::pin(async { Ok(None) })
+    }
+
     /// The work a backend (`target: "local"`) sub-agent of remote agent
     /// `parent` starts from: the parent's machine is asked to push now, then
     /// the parent's (or its checkout owner's) `head` and `wip` refs are

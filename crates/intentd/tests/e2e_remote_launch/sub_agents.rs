@@ -706,33 +706,33 @@ async fn a_remote_agents_isolated_sub_agent_gets_its_own_checkout_on_its_machine
     shows(&repo, &format!("{child_refs}/wip:child.txt"), "from child").await;
 }
 
-/// A local parent's isolated sub-agent never shares the workspace
-/// checkout: it goes to a machine and starts from the workspace's commit
-/// and uncommitted changes, which stay in the workspace as they were.
+/// A local parent's isolated sub-agents run on this computer's local
+/// runner, a second intentd the backend starts and pairs on first use: each
+/// in its own checkout there, started from the workspace's commit and
+/// uncommitted changes, which stay in the workspace as they were. Both use
+/// the same runner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_local_agents_isolated_sub_agent_goes_to_a_machine_with_its_work() {
+async fn a_local_agents_isolated_sub_agents_run_on_the_local_runner() {
     if intent_providers::resolve_on_path("node").is_none()
         || intent_providers::resolve_on_path("git").is_none()
     {
-        eprintln!("skipping isolated sub-agent e2e: node or git not on PATH");
+        eprintln!("skipping local runner e2e: node or git not on PATH");
         return;
     }
-    let scratch = common::test_tempdir_in("/tmp", "itd-isol-");
+    let scratch = common::test_tempdir_in("/tmp", "itd-runner-");
     let repo = repo_with_commit(scratch.path());
-    let (_head, port, cfg, ws_id) = start_backend(&scratch.path().join("head"), &repo).await;
-    let mut rpc_ws = connect(port, cfg.clone()).await;
-    let backend = ok(&mut rpc_ws, 1, "remoteMachines.backendInfo", json!({})).await;
-    let backend_id = backend["backendId"].as_str().unwrap().to_owned();
-    let node_dir = scratch.path().join("node");
-    std::fs::create_dir_all(&node_dir).unwrap();
-    let machine = start_machine(&node_dir, &backend_id).await;
-    ok(
-        &mut rpc_ws,
-        2,
-        "remoteMachines.add",
-        add_params(&machine, "E2E node"),
+    let fixture = format!(
+        "{}/tests/fixtures/node-test-agent.mjs",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let head_dir = scratch.path().join("head");
+    let (_head, port, cfg, ws_id) = start_backend_with(
+        &head_dir,
+        &repo,
+        &[("MOCK_AGENT_SCRIPT_PATH", fixture.as_str())],
     )
     .await;
+    let mut rpc_ws = connect(port, cfg.clone()).await;
     let mut events = connect(port, cfg.clone()).await;
     ok(
         &mut events,
@@ -751,9 +751,15 @@ async fn a_local_agents_isolated_sub_agent_goes_to_a_machine_with_its_work() {
     let parent_id = parent["agent"]["id"].as_str().unwrap().to_owned();
     assert!(parent["agent"]["nodeId"].is_null(), "{parent}");
 
-    let child_prompt = r#"wsapi const p = await ws.file.read("parent.txt"); const i = await ws.workspace.info(); return JSON.stringify({ marker: "isol-1", p, path: i.path });"#;
+    let child_prompt = |marker: &str| {
+        format!(
+            r#"wsapi const p = await ws.file.read("parent.txt"); const i = await ws.workspace.info(); return JSON.stringify({{ marker: "{marker}", p, path: i.path }});"#
+        )
+    };
     let code = format!(
-        r#"wsapi await ws.file.write("parent.txt", "from parent"); const i = await ws.workspace.info(); const c = await ws.agent.create("Child", {child_prompt:?}, {{ provider: "mock", model: "default", isolated: true }}); return JSON.stringify({{ marker: "parent-1", path: i.path, c }});"#
+        r#"wsapi await ws.file.write("parent.txt", "from parent"); const i = await ws.workspace.info(); const a = await ws.agent.create("First", {first:?}, {{ provider: "mock", model: "default", isolated: true }}); const b = await ws.agent.create("Second", {second:?}, {{ provider: "mock", model: "default", isolated: true }}); return JSON.stringify({{ marker: "parent-1", path: i.path, a, b }});"#,
+        first = child_prompt("first-1"),
+        second = child_prompt("second-1"),
     );
     let reply = wsapi_turn(
         &mut rpc_ws,
@@ -766,27 +772,72 @@ async fn a_local_agents_isolated_sub_agent_goes_to_a_machine_with_its_work() {
     .await;
     let made = wsapi_value(&reply);
     let parent_path = made["path"].as_str().unwrap().to_owned();
-    let child_id = agent_named(&mut rpc_ws, &ws_id, "Child", 60).await;
-    let child = ok(
-        &mut rpc_ws,
-        100,
-        "agent.get",
-        json!({ "workspaceId": ws_id, "agentId": child_id }),
-    )
-    .await;
-    assert_eq!(
-        child["agent"]["nodeId"],
-        machine.daemon_id.as_str(),
-        "\"This computer\" has no isolated checkout: the child goes to the machine: {child}"
-    );
-    let seen = reply_containing(&mut rpc_ws, (&ws_id, &child_id), "isol-1", 120).await;
-    let seen: Value = serde_json::from_str(&seen).unwrap();
-    let text = seen.to_string();
     assert!(
-        text.contains("from parent"),
-        "the child starts with the workspace's uncommitted edit: {text}"
+        made["a"].to_string().contains("in its own checkout"),
+        "the notice says the child has its own checkout: {made}"
     );
-    assert!(!text.contains(&parent_path), "{text}");
+
+    let mut children = Vec::new();
+    let mut nodes = Vec::new();
+    for (name, marker, id) in [("First", "first-1", 100), ("Second", "second-1", 300)] {
+        let child_id = agent_named(&mut rpc_ws, &ws_id, name, id).await;
+        let seen = reply_containing(&mut rpc_ws, (&ws_id, &child_id), marker, id + 50).await;
+        let seen: Value = serde_json::from_str(&seen).unwrap();
+        let text = seen.to_string();
+        assert!(
+            text.contains("from parent"),
+            "{name} starts with the workspace's uncommitted edit: {text}"
+        );
+        let child = ok(
+            &mut rpc_ws,
+            id + 150,
+            "agent.get",
+            json!({ "workspaceId": ws_id, "agentId": child_id }),
+        )
+        .await;
+        assert_eq!(
+            child["agent"]["nodeName"], "This computer (isolated)",
+            "{name} runs on the local runner: {child}"
+        );
+        nodes.push(child["agent"]["nodeId"].as_str().unwrap().to_owned());
+        assert!(!text.contains(&parent_path), "{name} has its own checkout: {text}");
+        children.push((child_id, text));
+    }
+    assert_eq!(nodes[0], nodes[1], "both children use the same runner");
+    let runner_dir = head_dir.join("local-runner");
+    assert!(
+        runner_dir.join("runner.json").exists(),
+        "the runner lives under the backend's data dir"
+    );
+    let credentials: Vec<_> = std::fs::read_dir(runner_dir.join("executor"))
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect();
+    assert_eq!(credentials.len(), 1, "one credential: {credentials:?}");
+    let homes: Vec<_> = children
+        .iter()
+        .map(|(child_id, text)| {
+            let home = agent_home(&runner_dir, &credentials[0], child_id);
+            assert!(
+                text.contains(&*home.to_string_lossy()),
+                "{child_id} works in {}: {text}",
+                home.display()
+            );
+            home
+        })
+        .collect();
+    assert_ne!(homes[0], homes[1], "each child has its own checkout on the runner");
+
+    let machines = ok(&mut rpc_ws, 600, "remoteMachines.list", json!({})).await;
+    let runners: Vec<&Value> = machines["machines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["name"] == "This computer (isolated)")
+        .collect();
+    assert_eq!(runners.len(), 1, "the runner is paired once: {machines}");
+    assert_eq!(runners[0]["id"], nodes[0].as_str(), "{machines}");
+
     assert_eq!(
         git(Path::new(&parent_path), &["status", "--porcelain"]).trim(),
         "?? parent.txt",
@@ -794,20 +845,20 @@ async fn a_local_agents_isolated_sub_agent_goes_to_a_machine_with_its_work() {
     );
 }
 
-/// With nowhere to give an agent its own checkout (only "This computer"),
-/// `isolated: true` is refused before any write, never placed in the
-/// shared checkout; and it is refused with options that ask for sharing.
+/// With nowhere to give an agent its own checkout (a platform neither this
+/// computer nor any machine has), `isolated: true` is refused before any
+/// write, never placed in the shared checkout; and it is refused with
+/// options that ask for sharing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_isolated_create_never_falls_back_to_a_shared_checkout() {
-    if intent_providers::resolve_on_path("node").is_none()
-        || intent_providers::resolve_on_path("git").is_none()
-    {
-        eprintln!("skipping isolated create e2e: node or git not on PATH");
+    if intent_providers::resolve_on_path("git").is_none() {
+        eprintln!("skipping isolated create e2e: git not on PATH");
         return;
     }
     let scratch = common::test_tempdir_in("/tmp", "itd-isonone-");
     let repo = repo_with_commit(scratch.path());
-    let (_head, port, cfg, ws_id) = start_backend(&scratch.path().join("head"), &repo).await;
+    let head_dir = scratch.path().join("head");
+    let (_head, port, cfg, ws_id) = start_backend(&head_dir, &repo).await;
     let mut rpc_ws = connect(port, cfg.clone()).await;
 
     let hello = ok(
@@ -817,19 +868,18 @@ async fn an_isolated_create_never_falls_back_to_a_shared_checkout() {
         json!({ "clientId": "isolated-e2e", "name": "Isolated E2E" }),
     )
     .await;
-    assert_eq!(
-        hello["server"]["capabilities"]["isolatedPlacement"],
-        1,
-        "{hello}"
-    );
+    let capabilities = &hello["server"]["capabilities"];
+    assert_eq!(capabilities["isolatedPlacement"], 1, "{hello}");
+    assert_eq!(capabilities["localRunners"], 1, "{hello}");
     let count = |listed: &Value| listed["agents"].as_array().map_or(0, Vec::len);
     let before = count(&ok(&mut rpc_ws, 90, "agent.list", json!({ "workspaceId": ws_id })).await);
 
+    let elsewhere = if cfg!(target_os = "windows") { "linux" } else { "windows" };
     let refused = rpc(
         &mut rpc_ws,
         2,
         "agent.create",
-        json!({ "workspaceId": ws_id, "name": "Iso", "model": "default", "provider": "mock", "isolated": true }),
+        json!({ "workspaceId": ws_id, "name": "Iso", "model": "default", "provider": "mock", "isolated": true, "placement": { "os": elsewhere } }),
     )
     .await;
     assert_eq!(refused["error"]["code"], -32602, "{refused}");
@@ -879,41 +929,8 @@ async fn an_isolated_create_never_falls_back_to_a_shared_checkout() {
         before,
         "no refused create wrote an agent: {listed}"
     );
-
-    // A local agent asking for an isolated sub-agent gets the same refusal.
-    let mut events = connect(port, cfg.clone()).await;
-    ok(
-        &mut events,
-        7,
-        "events.subscribe",
-        json!({ "eventTypes": ["agent:*"], "workspaceId": ws_id }),
-    )
-    .await;
-    let parent = ok(
-        &mut rpc_ws,
-        10,
-        "agent.create",
-        json!({ "workspaceId": ws_id, "name": "Local parent", "model": "default", "provider": "mock" }),
-    )
-    .await;
-    let parent_id = parent["agent"]["id"].as_str().unwrap().to_owned();
-    let code = r#"wsapi let error = null; try { await ws.agent.create("Kid", "hi", { provider: "mock", model: "default", isolated: true }); } catch (e) { error = String(e && e.message || e); } return JSON.stringify({ marker: "lp-1", error });"#;
-    let reply = wsapi_turn(
-        &mut rpc_ws,
-        &mut events,
-        (&ws_id, &parent_id),
-        code,
-        "lp-1",
-        20,
-    )
-    .await;
-    let made = wsapi_value(&reply);
     assert!(
-        made["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("its own checkout")),
-        "the sub-agent is refused, not shared: {made}"
+        !head_dir.join("local-runner").exists(),
+        "a refused create starts no local runner"
     );
-    let listed = ok(&mut rpc_ws, 60, "agent.list", json!({ "workspaceId": ws_id })).await;
-    assert_eq!(count(&listed), before + 1, "only the parent exists: {listed}");
 }
