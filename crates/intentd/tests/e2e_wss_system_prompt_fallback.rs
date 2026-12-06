@@ -1122,13 +1122,10 @@ async fn assistant_reads_app_guide_sections_over_wss() {
     assert!(!section.contains("<!--"));
     assert_eq!(text("byTitle"), section);
     let found = text("found");
-    assert!(
-        found.contains("## Find the mobile pairing QR code"),
-        "{found}"
-    );
+    assert!(found.starts_with(&section), "whole section first: {found}");
     assert!(found.len() < app_guide_text().len() / 10);
     assert!(
-        text("nothing").contains("No guide paragraph contains"),
+        text("nothing").contains("No guide section contains"),
         "{receipt}"
     );
     let missing = text("missing");
