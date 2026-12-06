@@ -36,11 +36,24 @@ impl Fixture {
         .await
     }
 
+    pub async fn with_store(store: Store) -> Self {
+        let dir = crate::test_support::test_tempdir("repository-admission-sources-");
+        Self::build(dir, store, |_| {}).await
+    }
+
     async fn new_with(configure: impl FnOnce(&mut Workspace)) -> Self {
         let dir = crate::test_support::test_tempdir("repository-admission-sources-");
+        let store = Store::open(&dir.path().join("store.db")).await.unwrap();
+        Self::build(dir, store, configure).await
+    }
+
+    async fn build(
+        dir: tempfile::TempDir,
+        store: Store,
+        configure: impl FnOnce(&mut Workspace),
+    ) -> Self {
         let path = dir.path().join("repo");
         init(&path);
-        let store = Store::open(&dir.path().join("store.db")).await.unwrap();
         let mut workspace = chief_workspace();
         workspace.id = WorkspaceId::new();
         workspace.branch = "main".into();
