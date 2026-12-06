@@ -7251,6 +7251,108 @@ async fn forced_wal_checkpoint_closes_an_idle_read_connection_left_in_a_transact
     );
 }
 
+/// A stale read names the statements that opened its transaction, even after
+/// later statements ran inside it; a new transaction replaces them.
+#[tokio::test]
+async fn stale_read_connection_reports_the_statements_that_opened_it() {
+    let tmp = TempDb::new();
+    let store = store_with_wal_frames(&tmp).await;
+    let mut conn = store.read_pool().acquire().await.unwrap();
+    sqlx::query("SELECT 1").fetch_one(&mut *conn).await.unwrap();
+    assert!(crate::open_read_state(&mut conn).await.unwrap().is_none());
+
+    // `SELECT 1` reads no table, so the deferred BEGIN holds no read until
+    // the count; the statement after the count runs inside the read.
+    sqlx::query("BEGIN").execute(&mut *conn).await.unwrap();
+    sqlx::query("SELECT 1").fetch_one(&mut *conn).await.unwrap();
+    sqlx::query("SELECT count(*) FROM wal_load")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 2").fetch_one(&mut *conn).await.unwrap();
+    let open = crate::open_read_state(&mut conn)
+        .await
+        .unwrap()
+        .expect("the BEGIN left a transaction open");
+    assert!(open.explicit_transaction);
+    assert_eq!(open.opened_by, "BEGIN | SELECT count(*) FROM wal_load");
+    assert!(open.opened_ago.is_some());
+
+    sqlx::query("ROLLBACK").execute(&mut *conn).await.unwrap();
+    sqlx::query("SELECT 3").fetch_one(&mut *conn).await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *conn).await.unwrap();
+    sqlx::query("SELECT count(*) + 4 FROM wal_load")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    let open = crate::open_read_state(&mut conn)
+        .await
+        .unwrap()
+        .expect("the second BEGIN left a transaction open");
+    assert_eq!(open.opened_by, "BEGIN | SELECT count(*) + 4 FROM wal_load");
+    sqlx::query("ROLLBACK").execute(&mut *conn).await.unwrap();
+}
+
+/// A statement stepped but never reset holds a read with autocommit on: it
+/// is both the running statement and the opener.
+#[tokio::test]
+async fn stale_read_connection_reports_an_unreset_statement_as_its_opener() {
+    const SQL: &str = "SELECT count(*) FROM wal_load";
+    let tmp = TempDb::new();
+    let store = store_with_wal_frames(&tmp).await;
+    let mut conn = store.read_pool().acquire().await.unwrap();
+    let stmt = {
+        let mut handle = conn.lock_handle().await.unwrap();
+        let db = handle.as_raw_handle().as_ptr();
+        let sql = std::ffi::CString::new(SQL).unwrap();
+        let mut stmt = std::ptr::null_mut();
+        // SAFETY: the handle is locked; the statement is finalized below,
+        // before the connection goes back to the pool.
+        unsafe {
+            assert_eq!(
+                libsqlite3_sys::sqlite3_prepare_v2(
+                    db,
+                    sql.as_ptr(),
+                    -1,
+                    &raw mut stmt,
+                    std::ptr::null_mut()
+                ),
+                libsqlite3_sys::SQLITE_OK
+            );
+            assert_eq!(
+                libsqlite3_sys::sqlite3_step(stmt),
+                libsqlite3_sys::SQLITE_ROW
+            );
+        }
+        stmt
+    };
+    let open = crate::open_read_state(&mut conn)
+        .await
+        .unwrap()
+        .expect("the unreset statement holds a read");
+    assert!(!open.explicit_transaction);
+    assert_eq!(open.running_sql, SQL);
+    assert_eq!(open.opened_by, SQL);
+
+    let _handle = conn.lock_handle().await.unwrap();
+    // SAFETY: the statement came from this connection and is finalized once.
+    unsafe { libsqlite3_sys::sqlite3_finalize(stmt) };
+}
+
+/// Closing a read connection releases its tracker.
+#[tokio::test]
+async fn closing_a_read_connection_stops_tracking_it() {
+    use sqlx::Connection;
+
+    let tmp = TempDb::new();
+    let store = store_with_wal_frames(&tmp).await;
+    let mut conn = store.read_pool().acquire().await.unwrap();
+    let db = conn.lock_handle().await.unwrap().as_raw_handle().as_ptr() as usize;
+    assert!(crate::read_tracking::is_tracked(db));
+    conn.detach().close().await.unwrap();
+    assert!(!crate::read_tracking::is_tracked(db));
+}
+
 /// A read-pool transaction that never ends is an intentd bug: the drain
 /// times out on it and the tick counts the connections still in use.
 #[tokio::test]

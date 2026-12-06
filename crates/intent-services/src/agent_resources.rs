@@ -107,6 +107,7 @@ macro_rules! for_each_agent_resource {
         PrMonitors.$method($svc, $arg).await;
         CompletionWatches.$method($svc, $arg).await;
         RuntimeMemory.$method($svc, $arg).await;
+        AgentTerminals.$method($svc, $arg).await;
         TempFolders.$method($svc, $arg).await;
     }};
 }
@@ -453,6 +454,46 @@ impl AgentResource for TempFolders {
         if let Some(manager) = svc.agent_manager() {
             manager
                 .remove_agent_tmp_dirs(workspace.agent_ids, AgentTmpRemoval::Deleted)
+                .await;
+        }
+    }
+}
+
+struct AgentTerminals;
+
+impl AgentResource for AgentTerminals {
+    async fn agent_deleted(&self, svc: &Services, agent: DeletedAgent<'_>) {
+        svc.pty()
+            .kill_scope(&crate::feature_ports::agent_terminal_scope(agent.agent_id))
+            .await;
+    }
+
+    async fn agent_retired(&self, svc: &Services, agent_id: &AgentId) {
+        svc.pty()
+            .kill_scope(&crate::feature_ports::agent_terminal_scope(agent_id))
+            .await;
+    }
+
+    async fn agent_restored(&self, _svc: &Services, _agent_id: &AgentId) {
+        // Restoring a retired agent does not resurrect killed PTYs.
+    }
+
+    async fn workspace_archived(&self, _svc: &Services, _sweep: &mut ArchiveSweep) {
+        // Archive leaves provider runtimes alive.
+    }
+
+    async fn workspace_unarchived(&self, _svc: &Services, _workspace_id: &WorkspaceId) {
+        // Nothing to reclaim on unarchive.
+    }
+
+    async fn workspace_retired(&self, _svc: &Services, _workspace_id: &WorkspaceId) {
+        // Workspace retirement stops agents via `stop_many`, which kills each agent's terminal scope.
+    }
+
+    async fn workspace_deleted(&self, svc: &Services, workspace: DeletedWorkspace<'_>) {
+        for agent_id in workspace.agent_ids {
+            svc.pty()
+                .kill_scope(&crate::feature_ports::agent_terminal_scope(agent_id))
                 .await;
         }
     }

@@ -83,9 +83,10 @@ pub fn is_workspace_api_input(input: &Value) -> bool {
         .and_then(Value::as_str)
         .is_some_and(|s| !s.is_empty())
         && obj.get("summary").is_some_and(Value::is_string)
+        && obj.get("toolSummary").is_none_or(Value::is_string)
         && obj
             .keys()
-            .all(|k| matches!(k.as_str(), "code" | "summary" | "_acpTitle"))
+            .all(|k| matches!(k.as_str(), "code" | "summary" | "toolSummary" | "_acpTitle"))
 }
 
 /// Where in the turn transcript a registered attachment is emitted.
@@ -498,6 +499,17 @@ mod tests {
         assert!(is_workspace_api_input(
             &json!({ "code": "return 1", "summary": "One", "_acpTitle": "One" })
         ));
+        assert!(is_workspace_api_input(&json!({
+            "code": "return 1",
+            "summary": "One",
+            "toolSummary": "Return one",
+            "_acpTitle": "Run mcp_workspace-mcp_workspace_api"
+        })));
+        assert!(!is_workspace_api_input(&json!({
+            "code": "return 1",
+            "summary": "One",
+            "toolSummary": 42
+        })));
         assert!(!is_workspace_api_input(&json!({ "code": "return 1" })));
         assert!(!is_workspace_api_input(&json!({ "summary": "One" })));
         assert!(!is_workspace_api_input(

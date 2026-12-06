@@ -645,16 +645,23 @@ impl PluginPaths {
         Self { base: base.into() }
     }
 
-    /// `~/.intent`, or [`USER_DIR_ENV`] when set. Unit tests get no user tier
-    /// unless they pass one.
-    pub(crate) fn user() -> Option<Self> {
+    /// Explicit [`USER_DIR_ENV`] override when set outside unit tests.
+    pub(crate) fn from_env() -> Option<Self> {
         if cfg!(test) {
             return None;
         }
         std::env::var_os(USER_DIR_ENV)
             .filter(|dir| !dir.is_empty())
             .map(|dir| Self::new(PathBuf::from(dir)))
-            .or_else(|| Self::home().map(|home| Self::new(home.join(".intent"))))
+    }
+
+    /// `~/.intent`, or [`USER_DIR_ENV`] when set. Unit tests get no user tier
+    /// unless they pass one.
+    pub(crate) fn user() -> Option<Self> {
+        if cfg!(test) {
+            return None;
+        }
+        Self::from_env().or_else(|| Self::home().map(|home| Self::new(home.join(".intent"))))
     }
 
     pub(crate) fn home() -> Option<PathBuf> {

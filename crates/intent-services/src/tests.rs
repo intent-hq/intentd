@@ -29137,7 +29137,8 @@ mod usage_stats_recording {
         for (agent, (added, deleted)) in
             [("agent-a", first), ("agent-b", replay), ("agent-c", grown)]
         {
-            crate::usage_stats::record_lines_changed(store, &ws, Some(agent), added, deleted).await;
+            crate::usage_stats::record_lines_changed(store, &ws, Some(agent), None, added, deleted)
+                .await;
         }
         assert_eq!(lines_for(&svc, "unknown").await, (14, 5));
     }
@@ -29223,7 +29224,7 @@ mod usage_stats_recording {
             (Some("agent-a"), solo_first),
             (Some("agent-a"), solo_growth),
         ] {
-            crate::usage_stats::record_lines_changed(store, &ws, agent, added, deleted).await;
+            crate::usage_stats::record_lines_changed(store, &ws, agent, None, added, deleted).await;
         }
         assert_eq!(lines_for(&svc, "unknown").await, (21, 5));
     }
@@ -29242,12 +29243,14 @@ mod usage_stats_recording {
             crate::file_tracking::track_change(store, change(&ws, "a.ts", Some(&agent), 10, 2))
                 .await
                 .expect("track");
-        crate::usage_stats::record_lines_changed(store, &ws, Some(&agent), delta.0, delta.1).await;
+        crate::usage_stats::record_lines_changed(store, &ws, Some(&agent), None, delta.0, delta.1)
+            .await;
         let delta =
             crate::file_tracking::track_change(store, change(&ws, "a.ts", Some(&agent), 15, 3))
                 .await
                 .expect("track grown");
-        crate::usage_stats::record_lines_changed(store, &ws, Some(&agent), delta.0, delta.1).await;
+        crate::usage_stats::record_lines_changed(store, &ws, Some(&agent), None, delta.0, delta.1)
+            .await;
         assert_eq!(lines_for(&svc, "Opus 4.8").await, (15, 3));
         assert_eq!(providers_for(&svc, "Opus 4.8").await, vec!["auggie"]);
 
@@ -29275,9 +29278,9 @@ mod usage_stats_recording {
         let (_t, svc, ws) = setup().await;
         let store = svc.store();
         // No acting agent → not agentic activity → skipped.
-        crate::usage_stats::record_lines_changed(store, &ws, None, 5, 1).await;
+        crate::usage_stats::record_lines_changed(store, &ws, None, None, 5, 1).await;
         // Attributed but zero delta → skipped.
-        crate::usage_stats::record_lines_changed(store, &ws, Some("agent-x"), 0, 0).await;
+        crate::usage_stats::record_lines_changed(store, &ws, Some("agent-x"), None, 0, 0).await;
         assert!(store
             .list_usage_stats_hourly()
             .await
@@ -29285,7 +29288,7 @@ mod usage_stats_recording {
             .is_empty());
         // Attributed to an agent whose session (and thus model) is unknown →
         // recorded under the "unknown" model AND the "unknown" provider.
-        crate::usage_stats::record_lines_changed(store, &ws, Some("agent-ghost"), 3, 1).await;
+        crate::usage_stats::record_lines_changed(store, &ws, Some("agent-ghost"), None, 3, 1).await;
         assert_eq!(lines_for(&svc, "unknown").await, (3, 1));
         assert_eq!(providers_for(&svc, "unknown").await, vec!["unknown"]);
     }

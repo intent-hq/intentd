@@ -340,7 +340,7 @@ pub(crate) async fn record_session_started(
     let now = OffsetDateTime::now_utc();
     let bucket = hour_bucket_utc(now);
     let local = recording_local_offset().map(|o| local_stamp(now, o));
-    let provider_id = crate::agent_session::resolve_provider_id(provider, configured_default);
+    let provider_id = crate::agent_session::resolve_base_provider_id(provider, configured_default);
     // No resolved display model exists at creation time — the configOptions
     // resolution (D13/D14) only happens at session open.
     let model = stats_model_key(raw_model, None, provider_id.as_deref());
@@ -373,6 +373,7 @@ pub(crate) async fn record_lines_changed(
     store: &Store,
     workspace_id: &WorkspaceId,
     agent_id: Option<&str>,
+    configured_default: Option<&str>,
     lines_added: u64,
     lines_deleted: u64,
 ) {
@@ -387,7 +388,10 @@ pub(crate) async fn record_lines_changed(
         .await
     {
         Ok((model, resolved, provider, _)) => {
-            let provider_id = crate::agent_session::resolve_provider_id(provider.as_deref(), None);
+            let provider_id = crate::agent_session::resolve_base_provider_id(
+                provider.as_deref(),
+                configured_default,
+            );
             (model, resolved, provider_id)
         }
         Err(e) => {

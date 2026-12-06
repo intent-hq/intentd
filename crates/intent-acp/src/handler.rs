@@ -225,7 +225,11 @@ impl ClientRequestHandler {
             Ok(p) => p,
             Err(e) => return conn.respond_error(id, invalid_params(e)).await,
         };
-        match self.files.read(&parsed.path).await {
+        match self
+            .files
+            .read_range(&parsed.path, parsed.line, parsed.limit)
+            .await
+        {
             Ok(content) => {
                 let result = serde_json::to_value(ReadTextFileResponse::new(content))?;
                 conn.respond_result(id, result).await

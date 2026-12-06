@@ -166,6 +166,7 @@ mod invite_nonce_repo;
 mod presence_focus_repo;
 mod principal_repo;
 mod quota;
+mod read_tracking;
 mod repository_authority_repo;
 mod repository_lifecycle;
 mod repository_selection_repo;
@@ -1657,7 +1658,8 @@ async fn close_stale_readers(held: Vec<PooledReader>) -> u32 {
         tracing::warn!(
             explicit_transaction = open.explicit_transaction,
             running_sql = %open.running_sql,
-            recently_prepared = %open.recently_prepared,
+            opened_by = %open.opened_by,
+            opened_secs_ago = open.opened_ago.map(|ago| ago.as_secs()),
             "an idle intentd read connection still held a read transaction, pinning the WAL; \
              closing it"
         );
@@ -1672,26 +1674,26 @@ async fn close_stale_readers(held: Vec<PooledReader>) -> u32 {
 }
 
 /// What an idle connection still holding a transaction shows about it.
-struct OpenRead {
+pub(crate) struct OpenRead {
     /// A `BEGIN` without its `COMMIT`/`ROLLBACK` (autocommit off), rather than
     /// a statement that was never reset.
-    explicit_transaction: bool,
+    pub(crate) explicit_transaction: bool,
     /// Statements stepped but not reset; `SQLx` resets each after use, so
     /// usually none.
-    running_sql: String,
-    /// The newest statements prepared on the connection. Cached statements
-    /// are reused, so this hints at, but does not prove, what it ran.
-    recently_prepared: String,
+    pub(crate) running_sql: String,
+    /// The statement that opened the transaction, and for a `BEGIN` the one
+    /// after it ([`read_tracking`]).
+    pub(crate) opened_by: String,
+    /// How long ago the transaction opened.
+    pub(crate) opened_ago: Option<Duration>,
 }
 
 /// `Some` when `conn` holds a transaction.
-async fn open_read_state(conn: &mut PooledReader) -> sqlx::Result<Option<OpenRead>> {
+pub(crate) async fn open_read_state(conn: &mut PooledReader) -> sqlx::Result<Option<OpenRead>> {
     const SQL_CHARS: usize = 200;
-    const RECENT_STATEMENTS: usize = 3;
     let mut handle = conn.lock_handle().await?;
     let db = handle.as_raw_handle().as_ptr();
     let mut running = Vec::new();
-    let mut recent = Vec::new();
     // SAFETY: `handle` locks the connection for this scope, so no statement
     // runs on `db` concurrently; the statement pointers come from `db` and
     // are only read here, and `sqlite3_sql` text lives as long as its
@@ -1702,38 +1704,30 @@ async fn open_read_state(conn: &mut PooledReader) -> sqlx::Result<Option<OpenRea
         {
             return Ok(None);
         }
-        // `sqlite3_next_stmt` lists the newest prepared statement first.
         let mut stmt = libsqlite3_sys::sqlite3_next_stmt(db, std::ptr::null_mut());
         while !stmt.is_null() {
-            let busy = libsqlite3_sys::sqlite3_stmt_busy(stmt) != 0;
-            if busy || recent.len() < RECENT_STATEMENTS {
+            if libsqlite3_sys::sqlite3_stmt_busy(stmt) != 0 {
                 let sql = libsqlite3_sys::sqlite3_sql(stmt);
                 if !sql.is_null() {
                     let text = std::ffi::CStr::from_ptr(sql).to_string_lossy();
-                    let text = text.chars().take(SQL_CHARS).collect::<String>();
-                    if busy {
-                        running.push(text.clone());
-                    }
-                    if recent.len() < RECENT_STATEMENTS {
-                        recent.push(text);
-                    }
+                    running.push(text.chars().take(SQL_CHARS).collect::<String>());
                 }
             }
             stmt = libsqlite3_sys::sqlite3_next_stmt(db, stmt);
         }
         libsqlite3_sys::sqlite3_get_autocommit(db) == 0
     };
-    let list = |sql: Vec<String>| {
-        if sql.is_empty() {
-            "none".to_string()
-        } else {
-            sql.join(" | ")
-        }
-    };
+    let (opened_by, opened_ago) =
+        read_tracking::opened_by(db).unwrap_or_else(|| ("not tracked".to_string(), None));
     Ok(Some(OpenRead {
         explicit_transaction,
-        running_sql: list(running),
-        recently_prepared: list(recent),
+        running_sql: if running.is_empty() {
+            "none".to_string()
+        } else {
+            running.join(" | ")
+        },
+        opened_by,
+        opened_ago,
     }))
 }
 
@@ -1818,7 +1812,7 @@ async fn connect_write_owned(
         opts
     };
 
-    retain_pool_owner(SqlitePoolOptions::new(), owner.clone())
+    retain_pool_owner(SqlitePoolOptions::new(), owner.clone(), false)
         .max_connections(1)
         .acquire_timeout(acquire_timeout)
         .connect_with(retain_owner(opts, owner))
@@ -2178,7 +2172,7 @@ async fn connect_read_owned_timeout(
     // database and still succeed under `query_only`.
     let opts = opts.pragma("query_only", "ON");
 
-    retain_pool_owner(SqlitePoolOptions::new(), owner.clone())
+    retain_pool_owner(SqlitePoolOptions::new(), owner.clone(), true)
         .max_connections(32)
         .acquire_timeout(acquire_timeout)
         .connect_with(retain_owner(opts, owner))
@@ -2195,14 +2189,22 @@ async fn connect_read_owned_timeout(
 /// option PRAGMAs before this hook, so owned options contain only local settings.
 /// Internal acquisition timeouts may cancel this future; the `SQLite` destructor
 /// then retains the lease until the actual busy worker finishes and closes.
+/// `track_reads` records transaction openers ([`read_tracking`]).
 fn retain_pool_owner(
     options: SqlitePoolOptions,
     owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
+    track_reads: bool,
 ) -> SqlitePoolOptions {
-    match owner {
-        Some(owner) => options.after_connect(move |connection, _metadata| {
-            let owner = owner.clone();
-            Box::pin(async move {
+    if owner.is_none() && !track_reads {
+        return options;
+    }
+    options.after_connect(move |connection, _metadata| {
+        let owner = owner.clone();
+        Box::pin(async move {
+            if track_reads {
+                read_tracking::install(connection).await?;
+            }
+            if let Some(owner) = owner {
                 connection.lock_handle().await?.create_collation(
                     "intent_daemon_ownership",
                     move |left, right| {
@@ -2221,11 +2223,10 @@ fn retain_pool_owner(
                 ))
                 .execute(connection)
                 .await?;
-                Ok(())
-            })
-        }),
-        None => options,
-    }
+            }
+            Ok(())
+        })
+    })
 }
 
 /// Attach the lease to both future connection creation and the actual `SQLite`
