@@ -56,6 +56,12 @@ impl LeaseWriteGuards {
         self.0.is_empty()
     }
 
+    /// How many leases are guarded.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
     /// Runs `fut` with these guards, for work moved into another task.
     pub async fn scope<F: Future>(self, fut: F) -> F::Output {
         GUARDS.scope(self, fut).await

@@ -42635,20 +42635,27 @@ impl Services {
             // The archive retired the workspace's home: its machine gets
             // the stop now (or after its next bind).
             this.home_setups.forget(&id);
-            fence
-                .guard_writes(this.ports.remote_launch().send_home_stops(&this, &id))
+            // From here on the archive is committed: its cleanup guards the
+            // archive fence only, not the caller's leases (the auto-archive
+            // job's lease), so a caller that loses its lease now cannot
+            // leave the archive half-finished. The detached tail below
+            // likewise inherits none.
+            intent_store::LeaseWriteGuards::default()
+                .scope(fence.guard_writes(this.ports.remote_launch().send_home_stops(&this, &id)))
                 .await;
             if automatic {
-                match fence
-                    .guard_writes(
-                        this.ports
-                            .runtime()
-                            .cancel_script_monitors_deferring_redelivery(
-                                &this,
-                                &id,
-                                None,
-                                "workspace-archived",
-                            ),
+                match intent_store::LeaseWriteGuards::default()
+                    .scope(
+                        fence.guard_writes(
+                            this.ports
+                                .runtime()
+                                .cancel_script_monitors_deferring_redelivery(
+                                    &this,
+                                    &id,
+                                    None,
+                                    "workspace-archived",
+                                ),
+                        ),
                     )
                     .await
                 {

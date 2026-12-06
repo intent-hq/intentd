@@ -258,9 +258,11 @@ impl Services {
                 continue;
             }
             // The archive runs on a writer task of its own, which inherits
-            // the job lease's write guard, so a run the job runner drops
+            // the job lease's write guard for the commit (a run whose lease
+            // was lost archives nothing), so a run the job runner drops
             // (its lease lost, the drain) cannot cut an archive short
-            // between its commit and its tail: the task finishes it.
+            // between its commit and its tail: the task finishes it, and
+            // the cleanup after the commit no longer guards the job lease.
             let this = self.clone();
             let id = ws.id.clone();
             let Some(archive) =
@@ -629,6 +631,35 @@ mod tests {
             runner.abort();
             assert!(archived(&f.store, &idle.id).await);
             assert!(!archived(&f.store, &recent.id).await);
+        }
+
+        /// The archive commits under the job lease, but the cleanup after
+        /// the commit does not guard it (only the archive fence's lease,
+        /// which a store only this process uses does not take): a run that
+        /// loses its job lease (or is drained) right after the commit still
+        /// cancels the archived workspace's script monitors.
+        #[intent_test_macros::daemon_test]
+        async fn the_cleanup_after_the_commit_does_not_guard_the_job_lease() {
+            let f = fixture().await;
+            let idle = create_workspace(&f).await;
+            idle_for(&f.store, &idle.id, 30).await;
+            let svc =
+                crate::test_support::fake_runtime::FakeRuntime::install(with_idle_days(&f, 7));
+            due_now(&f.store).await;
+            let runner = svc
+                .spawn_job_runner(
+                    vec![Arc::new(AutoArchiveJob::new(HOUR, Duration::ZERO))],
+                    fast(),
+                )
+                .expect("a runner");
+            finished_run(&f.store, None).await;
+            runner.abort();
+            assert!(archived(&f.store, &idle.id).await);
+            assert_eq!(
+                crate::test_support::fake_runtime::FakeRuntime::of(&svc).monitor_cancel_guards(),
+                vec![0],
+                "the monitor cancel does not guard the job lease"
+            );
         }
 
         /// With the window off (the default), a run archives nothing and
