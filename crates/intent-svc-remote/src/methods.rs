@@ -48,7 +48,10 @@ pub(crate) fn machine_json(row: &ExposedMachine, live: Option<&dyn LinkView>) ->
         machine.insert("tcAddress".into(), json!(tc_address));
     }
     machine.insert("fingerprint".into(), json!(row.fingerprint));
-    machine.insert("state".into(), json!(state));
+    // Keep legacy `"disconnected"` on desktop-facing `RemoteMachine` payloads
+    // so older desktop builds do not drop standby rows; `remoteMachines.models`
+    // emits `"standby"` directly.
+    machine.insert("state".into(), json!(state.legacy_wire_str()));
     machine.insert(
         "runningAgents".into(),
         json!(live.map_or(0, LinkView::live_agents)),

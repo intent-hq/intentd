@@ -187,9 +187,17 @@ fn remote_machine_state_names_match_the_wire() {
         );
         assert_eq!(RemoteMachineState::parse(state.as_str()), Some(state));
         assert_eq!(RemoteMachineState::parse(state.db_str()), Some(state));
+        assert_eq!(
+            RemoteMachineState::parse(state.legacy_wire_str()),
+            Some(state)
+        );
     }
     assert_eq!(RemoteMachineState::Standby.as_str(), "standby");
     assert_eq!(RemoteMachineState::Standby.db_str(), "disconnected");
+    assert_eq!(
+        RemoteMachineState::Standby.legacy_wire_str(),
+        "disconnected"
+    );
     assert_eq!(
         RemoteMachineState::parse("disconnected"),
         Some(RemoteMachineState::Standby)

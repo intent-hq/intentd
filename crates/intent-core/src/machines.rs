@@ -408,6 +408,21 @@ impl RemoteMachineState {
         }
     }
 
+    /// The legacy wire name for `RemoteMachine.state` responses and events.
+    ///
+    /// Keeps `"disconnected"` on desktop-consumed `RemoteMachine` payloads so
+    /// older desktop builds (whose strict allowlist rejects `"standby"`) do not
+    /// drop standby runners; upgraded clients normalize `"disconnected"` to
+    /// `"standby"`, and `remoteMachines.models` (`ws.agent.machineModels`)
+    /// emits [`Self::as_str`] (`"standby"`) directly.
+    #[must_use]
+    pub fn legacy_wire_str(self) -> &'static str {
+        match self {
+            Self::Standby => "disconnected",
+            other => other.as_str(),
+        }
+    }
+
     /// Parse a wire or persisted state name (accepting legacy `"disconnected"`
     /// as [`Self::Standby`]).
     #[must_use]

@@ -70,7 +70,9 @@ async fn add_probes_then_saves_the_machine_and_keeps_the_token_secret() {
     assert_eq!(machine_json["hosts"], json!(["127.0.0.1", "192.0.2.10"]));
     assert_eq!(machine_json["tcAddress"], "tc-machine");
     assert_eq!(machine_json["port"], json!(machine.port));
-    assert_eq!(machine_json["state"], "standby");
+    // Desktop-facing `RemoteMachine.state` keeps legacy `"disconnected"` so
+    // older desktop builds do not drop standby runners.
+    assert_eq!(machine_json["state"], "disconnected");
     assert_eq!(machine_json["runningAgents"], 0);
     assert_eq!(machine_json["capabilities"]["capacity"]["agentCap"], 2);
     assert!(machine_json["addedAt"].is_string());
@@ -84,7 +86,7 @@ async fn add_probes_then_saves_the_machine_and_keeps_the_token_secret() {
 
     let listed = backend.call("list", json!({})).await.unwrap();
     assert_eq!(listed["machines"].as_array().unwrap().len(), 1);
-    assert_eq!(listed["machines"][0]["state"], "standby");
+    assert_eq!(listed["machines"][0]["state"], "disconnected");
     assert_eq!(
         listed["machines"][0]["nodeProtocol"],
         json!(intent_core::node_link::NODE_LINK_PROTOCOLS.max)
