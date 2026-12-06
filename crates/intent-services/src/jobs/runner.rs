@@ -288,7 +288,9 @@ impl JobRunner {
     /// How long to sleep while a due job is left untaken. After a failed
     /// take (a store error, or a job no longer due at its start), as
     /// after any store error, `poll_max`: a write that keeps failing is
-    /// not retried every `poll_min`. Otherwise every untaken job was held
+    /// not retried every `poll_min` (a job held by a dead runner then waits
+    /// that long too, as before this wait existed, while another take in
+    /// the same pass keeps failing). Otherwise every untaken job was held
     /// (by a lease, or the cap): [`Self::held_lease_wait`], counting a
     /// lease that lapsed since the pass began, which may have been the
     /// blocker.
@@ -358,7 +360,12 @@ impl JobRunner {
         if self.services.settings_tasks.is_closed() {
             return Some(Pass::Draining);
         }
-        let kind = self.kinds.get(&job.kind)?;
+        // Unreachable while `due_jobs` reads only runnable kinds; counted as
+        // a failed take so it could never retry every `poll_min` unlogged.
+        let Some(kind) = self.kinds.get(&job.kind) else {
+            self.take_failed = true;
+            return None;
+        };
         let spec = kind.spec.clone();
         let handler = Arc::clone(&kind.handler);
         let lease = match self
