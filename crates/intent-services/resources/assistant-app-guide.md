@@ -1902,11 +1902,16 @@ In **Home → Workspaces**, click a list row or board card to select it and show
 preview. Double-click it, or press Cmd+Enter (Ctrl+Enter on Windows and Linux) on a
 focused row or card, to open the workspace directly.
 
-To select several workspaces, Cmd-click (Ctrl-click on Windows and Linux) each one.
-Shift-click selects every workspace between the last workspace you plain-clicked or
-Cmd/Ctrl-clicked and the one you Shift-click; further Shift-clicks keep that starting
-point (click A, Shift-click C, then Shift-click E selects A to E). With nothing
-selected, Shift-click selects just that workspace.
+To open a workspace in a background tab, middle-click its row or card, or
+Cmd-click its title (Ctrl-click on Windows and Linux). Your current tab and Home
+selection stay the same.
+
+To select several workspaces, Cmd-click (Ctrl-click on Windows and Linux) each row
+or card outside its title. Shift-click selects every workspace between the last
+workspace you clicked normally or toggled with Cmd/Ctrl-click and the one you
+Shift-click. Further Shift-clicks keep that starting point (click A, Shift-click C,
+then Shift-click E selects A to E). With nothing selected, Shift-click selects just
+that workspace.
 A bar at the bottom shows the count with **Archive**, **Transfer…**, **Purge folders**
 and **Delete**; right-clicking a selected workspace offers the same actions. Each
 action applies only to the selected workspaces it fits (Archive to active ones,
