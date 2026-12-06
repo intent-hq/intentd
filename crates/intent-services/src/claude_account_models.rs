@@ -92,7 +92,11 @@ fn clear_stale_at(path: &Path, now_ms: u64, wait: Duration) -> std::io::Result<b
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     }
-    let _lock = ConfigLock::acquire(path, wait)?;
+    let lock = ConfigLock::acquire(path, wait)?;
+    rewrite_locked(path, now_ms, &lock)
+}
+
+fn rewrite_locked(path: &Path, now_ms: u64, lock: &ConfigLock) -> std::io::Result<bool> {
     // Claude Code may have saved while this waited: decide on the current file.
     let target = std::fs::canonicalize(path)?;
     let text = std::fs::read_to_string(&target)?;
@@ -111,13 +115,26 @@ fn clear_stale_at(path: &Path, now_ms: u64, wait: Duration) -> std::io::Result<b
     std::io::Write::write_all(&mut tmp, out.as_bytes())?;
     tmp.as_file()
         .set_permissions(std::fs::metadata(&target)?.permissions())?;
+    if !lock.still_held() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "lost Claude Code's config lock before saving; refresh again",
+        ));
+    }
     tmp.persist(&target).map_err(|e| e.error)?;
     Ok(true)
 }
 
 /// Claude Code's config lock: the folder `<config path>.lock`, made with
 /// proper-lockfile next to the path it opens (not a symlink's target).
-struct ConfigLock(PathBuf);
+/// Other writers take over a lock untouched for [`LOCK_STALE`], so this one
+/// is never refreshed and must commit well inside that lease.
+struct ConfigLock {
+    path: PathBuf,
+    /// The lock folder's mtime at creation; a successor's folder differs.
+    stamp: std::time::SystemTime,
+    since: Instant,
+}
 
 impl ConfigLock {
     fn acquire(config: &Path, wait: Duration) -> std::io::Result<Self> {
@@ -127,7 +144,20 @@ impl ConfigLock {
         let deadline = Instant::now() + wait;
         loop {
             match std::fs::create_dir(&lock) {
-                Ok(()) => return Ok(Self(lock)),
+                Ok(()) => {
+                    let since = Instant::now();
+                    return match std::fs::metadata(&lock).and_then(|m| m.modified()) {
+                        Ok(stamp) => Ok(Self {
+                            path: lock,
+                            stamp,
+                            since,
+                        }),
+                        Err(e) => {
+                            let _ = std::fs::remove_dir(&lock);
+                            Err(e)
+                        }
+                    };
+                }
                 Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
                 Err(_) => {}
             }
@@ -148,11 +178,24 @@ impl ConfigLock {
             std::thread::sleep(Duration::from_millis(25));
         }
     }
+
+    /// Inside half the lease, and no successor replaced the folder.
+    fn still_held(&self) -> bool {
+        self.since.elapsed() < LOCK_STALE / 2 && self.owns_folder()
+    }
+
+    fn owns_folder(&self) -> bool {
+        std::fs::metadata(&self.path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t == self.stamp)
+    }
 }
 
 impl Drop for ConfigLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.0);
+        if self.owns_folder() {
+            let _ = std::fs::remove_dir(&self.path);
+        }
     }
 }
 

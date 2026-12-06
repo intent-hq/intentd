@@ -298,3 +298,52 @@ async fn refresh_takes_over_an_abandoned_lock() {
     assert!(clear_stale_at(&file, NOW, std::time::Duration::ZERO).unwrap());
     assert!(!lock_dir(dir.path()).exists());
 }
+
+#[test]
+fn a_refresh_that_outlives_its_lease_saves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(".claude.json");
+    let before = config(Some(NOW - 25 * DAY), FABLE);
+    std::fs::write(&file, &before).unwrap();
+
+    let mut lock = ConfigLock::acquire(&file, std::time::Duration::ZERO).unwrap();
+    lock.since = std::time::Instant::now().checked_sub(LOCK_STALE).unwrap();
+    let err = rewrite_locked(&file, NOW, &lock).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    drop(lock);
+    assert!(!lock_dir(dir.path()).exists(), "its own lock is released");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stalled_refresh_keeps_its_successors_lock_and_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(".claude.json");
+    std::fs::write(&file, config(Some(NOW - 25 * DAY), FABLE)).unwrap();
+
+    let stalled = ConfigLock::acquire(&file, std::time::Duration::ZERO).unwrap();
+    // It stops touching the lock; another writer takes it over and saves.
+    let old = std::time::SystemTime::now() - LOCK_STALE - std::time::Duration::from_secs(5);
+    std::fs::File::open(lock_dir(dir.path()))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let successor = ConfigLock::acquire(&file, std::time::Duration::ZERO).unwrap();
+    let mut changed = saved(dir.path());
+    changed["mcpServers"] = serde_json::json!({"docs": {}});
+    let successor_save = serde_json::to_string(&changed).unwrap();
+    std::fs::write(&file, &successor_save).unwrap();
+
+    let err = rewrite_locked(&file, NOW, &stalled).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), successor_save);
+    drop(stalled);
+    assert!(
+        lock_dir(dir.path()).exists(),
+        "the successor's lock is kept"
+    );
+    assert!(successor.still_held());
+    drop(successor);
+    assert!(!lock_dir(dir.path()).exists());
+}
