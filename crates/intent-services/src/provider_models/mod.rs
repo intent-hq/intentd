@@ -525,8 +525,7 @@ where
 {
     let api_key_mode = profile
         .as_ref()
-        .and_then(intent_acp::ProfileEnv::antigravity_gemini_dir)
-        .is_some();
+        .is_some_and(intent_acp::ProfileEnv::uses_antigravity_api_key);
     let probe_dir = if api_key_mode {
         isolated_antigravity_api_key_dir()
     } else {

@@ -427,8 +427,44 @@ fi
         Some(true)
     );
     let fetched =
-        super::fetch_antigravity_models_in(Some(bin), Some(&user_app_data), Some(profile)).await;
+        super::fetch_antigravity_models_in(Some(bin.clone()), Some(&user_app_data), Some(profile))
+            .await;
     assert_eq!(fetched.models.unwrap().len(), 6, "{:?}", fetched.warning);
+
+    // Regression: even when `with_api_key_home(None)` left `antigravity_gemini_dir()`
+    // unset (e.g. HOME unset), probes must still detect API-key mode directly from
+    // GEMINI_API_KEY and exclude the user's OAuth files.
+    let raw_profile = intent_acp::ProfileEnv::new(
+        "antigravity@p1",
+        "f1",
+        vec![
+            ("GEMINI_API_KEY".into(), Some("AIzaProbeKey123".into())),
+            (
+                "GOOGLE_GEMINI_BASE_URL".into(),
+                Some("https://gemini.probe.invalid".into()),
+            ),
+        ],
+    )
+    .with_api_key_home(None);
+    assert_eq!(raw_profile.antigravity_gemini_dir(), None);
+    assert_eq!(
+        super::probe_antigravity_auth_in(
+            bin.clone(),
+            Some(&user_app_data),
+            Some(raw_profile.clone())
+        )
+        .await,
+        Some(true)
+    );
+    let raw_fetched =
+        super::fetch_antigravity_models_in(Some(bin), Some(&user_app_data), Some(raw_profile))
+            .await;
+    assert_eq!(
+        raw_fetched.models.unwrap().len(),
+        6,
+        "{:?}",
+        raw_fetched.warning
+    );
 }
 
 /// Serializes the child-spawning timeout/PID tests against each other and the

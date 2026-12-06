@@ -286,6 +286,14 @@ impl ProfileEnv {
         self.set_value_ignoring_case(intent_providers::antigravity::GEMINI_DIR_LAUNCH_ENV)
     }
 
+    /// Whether this overlay supplies a non-empty `GEMINI_API_KEY` (case-insensitive)
+    /// for Antigravity, independent of whether a persistent `--gemini-dir` was derived.
+    #[must_use]
+    pub fn uses_antigravity_api_key(&self) -> bool {
+        self.set_value_ignoring_case(intent_providers::antigravity::API_KEY_ENV)
+            .is_some()
+    }
+
     /// Whether [`Self::with_api_key_home`] applied to a Codex profile: the adapter signs
     /// this profile in with its key at launch.
     #[must_use]
@@ -436,19 +444,52 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn settings_already_use_gemini_provider(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("modelProvider")?.as_str().map(|s| s == "gemini"))
+        .unwrap_or(false)
+}
+
 fn seed_antigravity_api_key_settings(gemini_dir: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+
     let app_data = gemini_dir.join(intent_providers::antigravity::DEFAULT_APP_DATA_DIR);
     create_private_dir(&app_data)?;
     let settings_path = app_data.join(intent_providers::antigravity::SETTINGS_FILE);
-    let expected = intent_providers::antigravity::GEMINI_API_SETTINGS_JSON;
-    if std::fs::read_to_string(&settings_path).ok().as_deref() == Some(expected) {
+    if settings_already_use_gemini_provider(&settings_path) {
         return Ok(());
     }
-    std::fs::write(&settings_path, expected)?;
+    let tmp_path = app_data.join(format!(
+        ".{}.{}.tmp",
+        intent_providers::antigravity::SETTINGS_FILE,
+        uuid::Uuid::new_v4()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(intent_providers::antigravity::GEMINI_API_SETTINGS_JSON.as_bytes())?;
+        file.flush()
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &settings_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        if settings_already_use_gemini_provider(&settings_path) {
+            return Ok(());
+        }
+        return Err(err);
     }
     Ok(())
 }
@@ -920,5 +961,60 @@ mod tests {
         assert_eq!(profile.secret_values(), vec!["sk-work-secret".to_string()]);
         assert!(profile.controls("OPENAI_BASE_URL"));
         assert!(!profile.controls("UNRELATED"));
+    }
+
+    #[test]
+    fn antigravity_settings_seeding_preserves_gemini_json_and_replaces_atomically() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = ProfileEnv::new(
+            "antigravity@work",
+            "f1",
+            vec![(
+                "gemini_api_key".into(),
+                Some("AIzaAtomicKey1234567890".into()),
+            )],
+        );
+        assert!(profile.uses_antigravity_api_key());
+        assert_eq!(profile.antigravity_gemini_dir(), None);
+
+        let prepared = profile.clone().with_api_key_home(Some(home.path()));
+        let gemini_dir = std::path::PathBuf::from(prepared.antigravity_gemini_dir().unwrap());
+        let app_data = gemini_dir.join(intent_providers::antigravity::DEFAULT_APP_DATA_DIR);
+        let settings_path = app_data.join(intent_providers::antigravity::SETTINGS_FILE);
+
+        let custom_json = "{\n  \"modelProvider\": \"gemini\",\n  \"theme\": \"dark\"\n}\n";
+        std::fs::write(&settings_path, custom_json).unwrap();
+        let _ = profile.clone().with_api_key_home(Some(home.path()));
+        assert_eq!(
+            std::fs::read_to_string(&settings_path).unwrap(),
+            custom_json,
+            "existing settings.json with modelProvider=gemini should not be rewritten"
+        );
+
+        std::fs::write(&settings_path, "{\"modelProvider\":\"antigravity\"}\n").unwrap();
+        let _ = profile.with_api_key_home(Some(home.path()));
+        assert_eq!(
+            std::fs::read_to_string(&settings_path).unwrap(),
+            intent_providers::antigravity::GEMINI_API_SETTINGS_JSON
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&settings_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let leftover_temps: Vec<_> = std::fs::read_dir(&app_data)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "leftover tmp files: {leftover_temps:?}"
+        );
     }
 }
