@@ -88,23 +88,14 @@ impl ActualRead {
         f
     }
 
-    async fn from_auth(server: &ReadServer, auth: Fixture) -> Self {
-        Self::from_auth_with(server, auth, GitFixture::new().await).await
-    }
-
-    async fn from_auth_with(server: &ReadServer, mut auth: Fixture, mut git: GitFixture) -> Self {
+    async fn from_auth(server: &ReadServer, mut auth: Fixture) -> Self {
+        let git = GitFixture::with_store(auth.service.store.clone()).await;
         auth.service = Arc::new(
             auth.service
                 .as_ref()
                 .clone()
                 .with_workspaces_root(git.dir.path().join("owned-workspaces")),
         );
-        auth.service
-            .store
-            .insert_workspace(&git.workspace)
-            .await
-            .unwrap();
-        git.store = auth.service.store.clone();
         git.git(
             &git.path,
             &[

@@ -26,13 +26,23 @@ impl LiveFixture {
     pub(crate) async fn new(http: &ReadServer) -> Self {
         Self::from_base(ActualRead::new(http).await).await
     }
-    pub(crate) async fn with_version(http: &ReadServer, version: &str) -> Self {
-        Self::from_base_with_version(ActualRead::new(http).await, version).await
-    }
     async fn from_base(base: ActualRead) -> Self {
-        Self::from_base_with_version(base, "3.0").await
+        let (session, physical, owner) = Self::bind_session(&base, "3.0").await;
+        Self {
+            base,
+            session,
+            physical,
+            owner,
+        }
     }
-    async fn from_base_with_version(base: ActualRead, version: &str) -> Self {
+    pub(crate) async fn bind_session(
+        base: &ActualRead,
+        version: &str,
+    ) -> (
+        AgentSession,
+        RepositoryPhysicalOwner,
+        Arc<RepositoryContextOwner>,
+    ) {
         let session: AgentSession = serde_json::from_value(json!({
             "id":AgentId::new(),"workspaceId":base.git.workspace.id,"name":"real-context",
             "status":"active","harnessVersion":version, "createdAt":"2026-09-28T00:00:00Z","updatedAt":"2026-09-28T00:00:00Z"
@@ -69,18 +79,20 @@ impl LiveFixture {
             &physical,
         )
         .unwrap();
-        Self {
-            base,
-            session,
-            physical,
-            owner,
-        }
+        (session, physical, owner)
     }
     pub(crate) fn server(&self) -> WorkspaceMcpServer {
-        WorkspaceMcpServer::new(self.base.api(), self.session.workspace_id.clone())
-            .with_caller_agent_id(Some(self.session.id.clone()))
-            .with_request_context(self.owner.mcp_context())
-            .with_repository_guidance(&self.session, self.owner.guidance_source())
+        Self::server_for(&self.base, &self.session, &self.owner)
+    }
+    pub(crate) fn server_for(
+        base: &ActualRead,
+        session: &AgentSession,
+        owner: &Arc<RepositoryContextOwner>,
+    ) -> WorkspaceMcpServer {
+        WorkspaceMcpServer::new(base.api(), session.workspace_id.clone())
+            .with_caller_agent_id(Some(session.id.clone()))
+            .with_request_context(owner.mcp_context())
+            .with_repository_guidance(session, owner.guidance_source())
     }
     pub(crate) async fn selection(&self, change: RepositorySelectionChange) {
         let store = &self.base.auth.service.store;
@@ -98,11 +110,17 @@ impl LiveFixture {
     pub(crate) async fn prompt_capture(
         &self,
     ) -> crate::repository_context_output::RepositoryPromptContext {
+        Self::prompt_capture_for(&self.session, &self.owner).await
+    }
+    pub(crate) async fn prompt_capture_for(
+        session: &AgentSession,
+        owner: &Arc<RepositoryContextOwner>,
+    ) -> crate::repository_context_output::RepositoryPromptContext {
         with_caller(
             Caller::Agent {
-                agent_id: self.session.id.clone(),
+                agent_id: session.id.clone(),
             },
-            async { self.owner.capture_prompt().unwrap() },
+            async { owner.capture_prompt().unwrap() },
         )
         .await
     }
@@ -112,16 +130,25 @@ impl LiveFixture {
         RepositoryPromptRequest,
         PreparedRepositoryOptional<Arc<PreparedContextFacts>>,
     ) {
+        Self::observe_for(&self.session, &self.owner).await
+    }
+    pub(crate) async fn observe_for(
+        session: &AgentSession,
+        owner: &Arc<RepositoryContextOwner>,
+    ) -> (
+        RepositoryPromptRequest,
+        PreparedRepositoryOptional<Arc<PreparedContextFacts>>,
+    ) {
         with_caller(
             Caller::Agent {
-                agent_id: self.session.id.clone(),
+                agent_id: session.id.clone(),
             },
             async {
-                let original = self.owner.callback.capture_prompt().unwrap();
+                let original = owner.callback.capture_prompt().unwrap();
                 let prepared = original
                     .run(Box::pin(async {
                         let scope = original.read().capture_optional()?;
-                        scope.run_optional(|local| self.owner.prepare(local))?.await
+                        scope.run_optional(|local| owner.prepare(local))?.await
                     }))
                     .unwrap()
                     .await
