@@ -262,7 +262,9 @@ over 2560 bytes, the values stay in memory and are lost when intentd restarts (t
 library shows which). Each app has an audit log in the app library.
 An app with the models permission can make one-shot model calls with the user's providers.
 With Claude Code (and its profiles) such a call can also use web search and web fetch, and
-no other tools; other providers answer without them. Older versions may differ.
+no other tools; other providers answer without them. An app with the workspaceRead permission
+can read live workspace metadata (such as titles, branches, worktree paths, and archive state),
+without accessing notes, files, or tokens unless separately approved. Older versions may differ.
 Sources: packages/intentd/crates/intent-acp/src/intent_app_kit/mod.rs,
 packages/cloudlands-fe/src/features/intent-apps/launcher/IntentAppLauncherButton.svelte,
 packages/cloudlands-fe/src/features/intent-apps/main/app-launcher-request.ts,

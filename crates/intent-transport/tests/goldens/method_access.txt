@@ -106,6 +106,8 @@ app.storage.get guest=refused member=refused chat=none
 app.storage.list guest=refused member=refused chat=none
 app.storage.set guest=refused member=refused chat=none
 app.uninstall guest=refused member=refused chat=none
+app.workspaces.get guest=refused member=refused chat=none
+app.workspaces.list guest=refused member=refused chat=none
 backends.report guest=refused member=refused chat=none
 browser.closeTab guest=refused member=allowed chat=none
 browser.exec guest=refused member=allowed chat=none

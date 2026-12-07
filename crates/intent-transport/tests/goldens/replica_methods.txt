@@ -105,6 +105,8 @@ app.storage.get refuse
 app.storage.list refuse
 app.storage.set refuse
 app.uninstall refuse
+app.workspaces.get refuse
+app.workspaces.list refuse
 backends.report refuse
 browser.closeTab refuse
 browser.exec refuse

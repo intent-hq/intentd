@@ -63,7 +63,7 @@ async fn reserved_and_misplaced_features_are_invalid_manifests() {
     let f = fx().await;
     for (i, (level, features)) in [
         (3, vec!["mcp"]),
-        (3, vec!["workspaceRead"]),
+        (1, vec!["workspaceRead"]),
         (3, vec!["agentTasks"]),
         (2, vec!["network"]),
         (2, vec!["clipboardRead"]),

@@ -584,13 +584,15 @@ async fn app_methods_need_the_app_principal_and_apps_get_no_library() {
         "app.notify",
         "app.models.list",
         "app.complete",
+        "app.workspaces.list",
+        "app.workspaces.get",
     ] {
         for caller in [owner(), agent(), Caller::Daemon] {
             let e = f
                 .call_as(
                     caller,
                     method,
-                    json!({ "key": "k", "value": 1, "title": "t", "prompt": "p" }),
+                    json!({ "key": "k", "value": 1, "title": "t", "prompt": "p", "workspaceId": "ws" }),
                 )
                 .await
                 .unwrap_err();
@@ -1546,4 +1548,328 @@ async fn a_write_admitted_before_uninstall_never_lands_after_it() {
         .await
         .unwrap();
     assert_eq!(got["found"], false, "{got}");
+}
+
+#[intent_test_macros::daemon_test]
+async fn workspace_read_lists_gets_paginates_filters_and_audits() {
+    let f = fx().await;
+    // Seed additional workspaces covering untitled, archived, retired, remote, deleted, chief, and home.
+    let mut active_titled = intent_core::Workspace {
+        id: WorkspaceId::from_string("ws-active"),
+        title: "Pretty Workspace Title".into(),
+        branch: "feat/pretty".into(),
+        status: intent_core::WorkspaceStatus::Active,
+        status_message: Some("  Working on it  ".into()),
+        repository_name: Some("intent".into()),
+        worktree_path: Some("/tmp/ws-active/intent".into()),
+        created_at: "2026-12-01T10:00:00.000Z".into(),
+        updated_at: "2026-12-01T12:00:00.000Z".into(),
+        last_activity: Some("2026-12-01T12:00:00.000Z".into()),
+        tags: vec!["m2".into()],
+        ..Default::default()
+    };
+    let untitled = intent_core::Workspace {
+        id: WorkspaceId::from_string("ws-untitled"),
+        title: "ws-untitled".into(),
+        branch: "ws-untitled".into(),
+        status: intent_core::WorkspaceStatus::Active,
+        status_message: Some("   ".into()),
+        repository_path: Some("/tmp/ws-untitled".into()),
+        created_at: "2026-12-02T10:00:00.000Z".into(),
+        updated_at: "2026-12-02T10:00:00.000Z".into(),
+        ..Default::default()
+    };
+    let archived = intent_core::Workspace {
+        id: WorkspaceId::from_string("ws-archived"),
+        title: "Archived Work".into(),
+        branch: "feat/old".into(),
+        status: intent_core::WorkspaceStatus::Archived,
+        archived: true,
+        worktree_path: Some("/tmp/ws-archived/intent".into()),
+        created_at: "2026-11-15T10:00:00.000Z".into(),
+        updated_at: "2026-11-16T10:00:00.000Z".into(),
+        ..Default::default()
+    };
+    let retired = intent_core::Workspace {
+        id: WorkspaceId::from_string("ws-retired"),
+        title: "Retired Work".into(),
+        branch: "feat/retired".into(),
+        status: intent_core::WorkspaceStatus::Retired,
+        archived: true,
+        worktree_path: Some("/tmp/should-be-null".into()),
+        created_at: "2026-10-01T10:00:00.000Z".into(),
+        updated_at: "2026-10-02T10:00:00.000Z".into(),
+        ..Default::default()
+    };
+    let remote = intent_core::Workspace {
+        id: WorkspaceId::from_string("ws-remote"),
+        title: "Remote Work".into(),
+        branch: "feat/remote".into(),
+        status: intent_core::WorkspaceStatus::Active,
+        is_remote: true,
+        worktree_path: Some("/remote/path".into()),
+        created_at: "2026-12-03T10:00:00.000Z".into(),
+        updated_at: "2026-12-03T10:00:00.000Z".into(),
+        ..Default::default()
+    };
+    let deleted = intent_core::Workspace {
+        id: WorkspaceId::from_string("ws-deleted"),
+        title: "Deleted Work".into(),
+        status: intent_core::WorkspaceStatus::Deleted,
+        created_at: "2026-12-04T10:00:00.000Z".into(),
+        updated_at: "2026-12-04T10:00:00.000Z".into(),
+        ..Default::default()
+    };
+    for ws in [
+        &active_titled,
+        &untitled,
+        &archived,
+        &retired,
+        &remote,
+        &deleted,
+    ] {
+        f.svc.store.insert_workspace(ws).await.unwrap();
+    }
+
+    // Install level 2 app requesting workspaceRead; first decline it to verify feature denial.
+    write_bundle(
+        &f.root,
+        "wsr",
+        &manifest("ws-reader", 2, &["workspaceRead"]),
+        &[],
+    );
+    let hash = f.install("wsr", false).await["app"]["bundleHash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.approve("ws-reader", &hash, 2, &[]).await;
+    let (denied_app, _ended) = f.open_app("ws-reader").await;
+    for (m, p) in [
+        ("app.workspaces.list", json!({})),
+        ("app.workspaces.get", json!({ "workspaceId": "ws-active" })),
+    ] {
+        let e = f.call_as(denied_app.clone(), m, p).await.unwrap_err();
+        assert_eq!(
+            code(&e),
+            "forbidden: feature workspaceRead not approved",
+            "{m}"
+        );
+    }
+
+    // Now approve workspaceRead.
+    f.approve("ws-reader", &hash, 2, &["workspaceRead"]).await;
+    let (app, _ended) = f.open_app("ws-reader").await;
+
+    // Default list excludes archived, retired, deleted, and chief.
+    let active = f
+        .call_as(app.clone(), "app.workspaces.list", json!({}))
+        .await
+        .unwrap();
+    let ids: Vec<&str> = active["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"ws-active"), "{active}");
+    assert!(ids.contains(&"ws-untitled"), "{active}");
+    assert!(ids.contains(&"ws-remote"), "{active}");
+    assert!(!ids.contains(&"ws-archived"), "{active}");
+    assert!(!ids.contains(&"ws-retired"), "{active}");
+    assert!(!ids.contains(&"ws-deleted"), "{active}");
+    assert!(!ids.contains(&intent_core::CHIEF_WORKSPACE_ID), "{active}");
+
+    // Verify exact AppWorkspace projection fields.
+    let row = active["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == "ws-active")
+        .unwrap();
+    assert_eq!(row["title"], "Pretty Workspace Title");
+    assert_eq!(row["hasTitle"], true);
+    assert_eq!(row["status"], "Active");
+    assert_eq!(row["archived"], false);
+    assert_eq!(row["statusMessage"], "Working on it");
+    assert_eq!(row["branch"], "feat/pretty");
+    assert_eq!(row["repositoryName"], "intent");
+    assert_eq!(row["worktreePath"], "/tmp/ws-active/intent");
+    assert_eq!(row["tags"], json!(["m2"]));
+
+    let untitled_row = active["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == "ws-untitled")
+        .unwrap();
+    assert_eq!(untitled_row["hasTitle"], false);
+    assert_eq!(untitled_row["statusMessage"], Value::Null);
+    assert_eq!(untitled_row["worktreePath"], "/tmp/ws-untitled");
+
+    let remote_row = active["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == "ws-remote")
+        .unwrap();
+    assert_eq!(remote_row["worktreePath"], Value::Null);
+
+    // includeArchived alone never returns retired rows; includeRetired opts them in with worktreePath: null.
+    let with_archived = f
+        .call_as(
+            app.clone(),
+            "app.workspaces.list",
+            json!({ "includeArchived": true }),
+        )
+        .await
+        .unwrap();
+    let arch_ids: Vec<&str> = with_archived["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["id"].as_str().unwrap())
+        .collect();
+    assert!(arch_ids.contains(&"ws-archived"), "{with_archived}");
+    assert!(!arch_ids.contains(&"ws-retired"), "{with_archived}");
+
+    let with_retired = f
+        .call_as(
+            app.clone(),
+            "app.workspaces.list",
+            json!({ "includeArchived": true, "includeRetired": true }),
+        )
+        .await
+        .unwrap();
+    let retired_row = with_retired["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == "ws-retired")
+        .unwrap();
+    assert_eq!(retired_row["status"], "Retired");
+    assert_eq!(retired_row["archived"], true);
+    assert_eq!(retired_row["worktreePath"], Value::Null);
+
+    // Pagination + filter-mismatched cursor refusal.
+    let p1 = f
+        .call_as(
+            app.clone(),
+            "app.workspaces.list",
+            json!({ "includeArchived": true, "limit": 2 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p1["workspaces"].as_array().unwrap().len(), 2);
+    let cursor = p1["nextCursor"].as_str().unwrap().to_owned();
+    let mismatch = f
+        .call_as(
+            app.clone(),
+            "app.workspaces.list",
+            json!({ "includeArchived": false, "cursor": cursor }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&mismatch), "invalid-params");
+    let p2 = f
+        .call_as(
+            app.clone(),
+            "app.workspaces.list",
+            json!({ "includeArchived": true, "limit": 2, "cursor": cursor }),
+        )
+        .await
+        .unwrap();
+    assert!(!p2["workspaces"].as_array().unwrap().is_empty());
+
+    // Live title + archive state reflected immediately without workspace.json.
+    active_titled.title = "Renamed Live Title".into();
+    f.svc.store.update_workspace(&active_titled).await.unwrap();
+    f.svc
+        .store
+        .archive_workspace_detaching_guests(&active_titled.id, "2026-01-06T00:00:00Z")
+        .await
+        .unwrap();
+    let got = f
+        .call_as(
+            app.clone(),
+            "app.workspaces.get",
+            json!({ "workspaceId": "ws-active" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(got["workspace"]["title"], "Renamed Live Title");
+    assert_eq!(got["workspace"]["archived"], true);
+    assert_eq!(got["workspace"]["status"], "Archived");
+
+    // not-found for unknown, deleted, chief, and internal home ids.
+    for hidden in [
+        "no-such-ws",
+        "ws-deleted",
+        intent_core::CHIEF_WORKSPACE_ID,
+        "__home__:test",
+    ] {
+        let e = f
+            .call_as(
+                app.clone(),
+                "app.workspaces.get",
+                json!({ "workspaceId": hidden }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(code(&e), "not-found", "{hidden}");
+    }
+
+    // Invalid params.
+    for bad in [
+        ("app.workspaces.list", json!({ "limit": 0 })),
+        ("app.workspaces.list", json!({ "limit": 201 })),
+        ("app.workspaces.list", json!({ "cursor": "bogus" })),
+        ("app.workspaces.get", json!({ "workspaceId": "" })),
+    ] {
+        let e = f.call_as(app.clone(), bad.0, bad.1).await.unwrap_err();
+        assert_eq!(code(&e), "invalid-params", "{}", bad.0);
+    }
+
+    // Audit log recorded allowed and refused calls.
+    let audit = f
+        .call(
+            "app.audit.list",
+            json!({ "appId": "ws-reader", "limit": 100 }),
+        )
+        .await;
+    let entries = audit["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["action"] == "app.workspaces.list" && e["outcome"] == "ok"),
+        "{audit}"
+    );
+    assert!(
+        entries.iter().any(|e| e["action"] == "app.workspaces.get"
+            && e["outcome"] == "denied"
+            && e["code"] == "forbidden"),
+        "{audit}"
+    );
+    assert!(
+        entries.iter().any(|e| e["action"] == "app.workspaces.get"
+            && e["outcome"] == "error"
+            && e["code"] == "not-found"),
+        "{audit}"
+    );
+
+    // Rate limit: 60 calls per rolling 60 s.
+    let mut hit_limit = false;
+    for _ in 0..70 {
+        match f
+            .call_as(app.clone(), "app.workspaces.list", json!({ "limit": 1 }))
+            .await
+        {
+            Ok(_) => {}
+            Err(e) => {
+                assert_eq!(code(&e), "rate-limited");
+                hit_limit = true;
+                break;
+            }
+        }
+    }
+    assert!(hit_limit, "expected app.workspaces.* rate limit to trigger");
 }

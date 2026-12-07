@@ -591,7 +591,7 @@ impl Services {
         }
     }
 
-    fn acquire_slot(
+    pub(crate) fn acquire_slot(
         &self,
         kind: &'static str,
         app_id: &str,
