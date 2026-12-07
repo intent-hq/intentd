@@ -403,8 +403,7 @@ async fn the_daemon_job_runner_purges_overdue_archived_workspaces() {
                 if status.is_some_and(|s| s.finished) && !root.join(old.as_str()).exists() {
                     break;
                 }
-                // timing-guard: poll until the auto-retire job ran and its
-                // detached folder sweep ended
+                // timing-guard: poll until the job ran and its folder sweep ended
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         },
