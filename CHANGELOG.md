@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.370] - 2026-12-07
+
+### 🚀 Features
+
+- *(jobs)* Keyed jobs, job classes and wakes in the runner and store ([#4181](https://github.com/intent-hq/intentd/pull/4181))
+- *(apps)* Implement M2 workspaceRead capability ([#4184](https://github.com/intent-hq/intentd/pull/4184))
+- *(executor)* Add remoteAgents.workDir config setting and workspace home pointers ([#4178](https://github.com/intent-hq/intentd/pull/4178))
+
+
 ## [0.11.369] - 2026-12-07
 
 ### 🚀 Features
