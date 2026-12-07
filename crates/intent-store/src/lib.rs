@@ -1659,20 +1659,34 @@ async fn force_after_draining(
         // On Windows the pooled write connection can keep a WAL read lock
         // after its transactions end: `SQLite` reports no transaction, yet
         // closing the connection frees the WAL (intent-hq/intent#10613).
-        if close_write_connection(write_pool).await {
+        let writer_closed = close_write_connection(write_pool).await;
+        let (mut log, mut checkpointed) = (log, checkpointed);
+        if writer_closed {
             match force_wal_checkpoint(write_pool).await {
                 Ok(((0, frames, checkpointed), _)) => {
                     tracing::warn!(
                         frames,
                         checkpointed,
                         pinned_secs = seen_for.as_secs(),
-                        "closing the write connection freed a pinned WAL, and the checkpoint \
-                         truncated it; the connection held a WAL read lock after its \
-                         transactions ended"
+                        "after closing the write connection, the forced checkpoint truncated a \
+                         pinned WAL; the write connection most likely held a WAL read lock after \
+                         its transactions ended, unless the pinning reader ended meanwhile"
                     );
                     return WalTickOutcome::TruncatedAfterWriterClose;
                 }
-                Ok((_, new_writer)) => writer = new_writer,
+                Ok(((busy, retry_log, retry_checkpointed), new_writer)) => {
+                    if retry_log < log || retry_checkpointed > pinned_at {
+                        tracing::info!(
+                            busy,
+                            frames = retry_log,
+                            checkpointed = retry_checkpointed,
+                            "after closing the write connection the checkpoint passed the \
+                             pinned frame, but newer readers kept it busy; the next tick retries"
+                        );
+                        return WalTickOutcome::BusyAfterDrain;
+                    }
+                    (log, checkpointed, writer) = (retry_log, retry_checkpointed, new_writer);
+                }
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
@@ -1693,6 +1707,7 @@ async fn force_after_draining(
             frames = log,
             checkpointed,
             closed_stale_readers,
+            writer_closed,
             pinned_secs = seen_for.as_secs(),
             intentd_connections = %connections.counts_text(),
             read_pool_size = read_pool.size(),
@@ -1700,9 +1715,9 @@ async fn force_after_draining(
             write_pool_size = write_pool.size(),
             idle_since_pin = %connections.oldest_text(),
             "WAL checkpoint stayed pinned with no intentd read-pool connection holding a read \
-             from before (idle ones included), and closing the write connection did not free \
-             it; another process, or an intentd connection outside both pools, holds a read \
-             transaction on the database. \
+             from before (idle ones included), and closing the write connection (if \
+             writer_closed) did not free it; another process, or an intentd connection outside \
+             both pools, holds a read transaction on the database. \
              intentd_connections counts every open intentd connection; more than the pool \
              sizes means one left its pool still open. idle_since_pin lists connections with \
              no transaction started since the pin was first seen (pinned_secs ago), oldest \

@@ -310,7 +310,7 @@ impl Writer {
 /// Every tracked connection to the writer's database. Names those that
 /// could hold a read: idle for at least `idle_for`, and neither listed in
 /// `without_read` (raw addresses checked to hold none) nor `writer`, the
-/// write connection opened after the pinned one was closed. Without a
+/// pooled write connection the last forced checkpoint ran on. Without a
 /// writer, connections to every database are counted.
 pub(crate) fn report(
     writer: Option<&Writer>,

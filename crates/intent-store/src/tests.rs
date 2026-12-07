@@ -7647,6 +7647,52 @@ async fn a_wal_rewind_seen_while_backing_off_starts_a_new_pin() {
     sqlx::query("ROLLBACK").execute(&mut second).await.unwrap();
 }
 
+/// A raw connection outside every intentd pool, holding a read transaction.
+fn raw_reader(path: &std::path::Path) -> usize {
+    let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    let begin = std::ffi::CString::new("BEGIN; SELECT count(*) FROM wal_load;").unwrap();
+    let mut db = std::ptr::null_mut();
+    // SAFETY: a private connection that only the calling test uses.
+    unsafe {
+        assert_eq!(
+            libsqlite3_sys::sqlite3_open_v2(
+                path.as_ptr(),
+                &raw mut db,
+                libsqlite3_sys::SQLITE_OPEN_READONLY,
+                std::ptr::null()
+            ),
+            libsqlite3_sys::SQLITE_OK
+        );
+        assert_eq!(
+            libsqlite3_sys::sqlite3_exec(
+                db,
+                begin.as_ptr(),
+                None,
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            libsqlite3_sys::SQLITE_OK
+        );
+    }
+    db as usize
+}
+
+fn end_raw_reader(db: usize) {
+    let db = db as *mut libsqlite3_sys::sqlite3;
+    let rollback = std::ffi::CString::new("ROLLBACK").unwrap();
+    // SAFETY: the test's own connection from `raw_reader`, used by nothing else.
+    unsafe {
+        libsqlite3_sys::sqlite3_exec(
+            db,
+            rollback.as_ptr(),
+            None,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        libsqlite3_sys::sqlite3_close(db);
+    }
+}
+
 /// intent-hq/intent#10613: on Windows the pooled write connection can keep a
 /// WAL read lock after its transactions end, and only closing it frees the
 /// WAL. A reader that lets go when the writer closes stands in for that
@@ -7656,50 +7702,15 @@ async fn pinned_wal_is_freed_by_closing_the_write_connection() {
     let tmp = TempDb::new();
     let store = store_with_wal_frames(&tmp).await;
     write_wal_frames(&store, 0).await;
-    let old_writer = writer_of(&store).await;
-
-    let path = std::ffi::CString::new(tmp.path.to_str().unwrap()).unwrap();
-    let mut holder = std::ptr::null_mut();
-    let begin = std::ffi::CString::new("BEGIN; SELECT count(*) FROM wal_load;").unwrap();
-    // SAFETY: a private connection that only this test uses.
-    unsafe {
-        assert_eq!(
-            libsqlite3_sys::sqlite3_open_v2(
-                path.as_ptr(),
-                &raw mut holder,
-                libsqlite3_sys::SQLITE_OPEN_READONLY,
-                std::ptr::null()
-            ),
-            libsqlite3_sys::SQLITE_OK
-        );
-        assert_eq!(
-            libsqlite3_sys::sqlite3_exec(
-                holder,
-                begin.as_ptr(),
-                None,
-                std::ptr::null_mut(),
-                std::ptr::null_mut()
-            ),
-            libsqlite3_sys::SQLITE_OK
-        );
-    }
+    let old_writer = writer_of(&store).await.db();
+    let holder = raw_reader(&tmp.path);
     write_wal_frames(&store, 100).await;
-    let holder = holder as usize;
+    let old_writer_closed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = old_writer_closed.clone();
     crate::AFTER_WRITER_CLOSE.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
-            let holder = holder as *mut libsqlite3_sys::sqlite3;
-            let rollback = std::ffi::CString::new("ROLLBACK").unwrap();
-            // SAFETY: the test's own connection, used by nothing else.
-            unsafe {
-                libsqlite3_sys::sqlite3_exec(
-                    holder,
-                    rollback.as_ptr(),
-                    None,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                );
-                libsqlite3_sys::sqlite3_close(holder);
-            }
+            seen.set(!crate::connection_tracking::is_tracked(old_writer));
+            end_raw_reader(holder);
         }));
     });
 
@@ -7707,15 +7718,45 @@ async fn pinned_wal_is_freed_by_closing_the_write_connection() {
     let outcome = store.sqlite().wal_checkpoint_tick(&mut checkpointer).await;
     assert_eq!(outcome, crate::WalTickOutcome::TruncatedAfterWriterClose);
     assert!(
-        crate::AFTER_WRITER_CLOSE.with(|hook| hook.borrow().is_none()),
+        old_writer_closed.get(),
         "the pinned tick closed the write connection"
     );
-    assert!(!crate::connection_tracking::is_tracked(old_writer.db()));
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM wal_load")
         .fetch_one(store.write_pool())
         .await
         .unwrap();
     assert_eq!(rows, 16, "the pool opens a new write connection");
+}
+
+/// Closing the writer frees the pin, but a reader that started after the
+/// close keeps the retry busy past the pinned frame. That is not a pin
+/// outside intentd: the tick does not back off, and the next one retries.
+#[tokio::test]
+async fn a_busy_retry_after_closing_the_writer_is_not_reported_as_pinned() {
+    let tmp = TempDb::new();
+    let store = store_with_wal_frames(&tmp).await;
+    write_wal_frames(&store, 0).await;
+    let holder = raw_reader(&tmp.path);
+    write_wal_frames(&store, 100).await;
+    let newer = std::rc::Rc::new(std::cell::Cell::new(0_usize));
+    let started = newer.clone();
+    let path = tmp.path.clone();
+    crate::AFTER_WRITER_CLOSE.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            end_raw_reader(holder);
+            started.set(raw_reader(&path));
+        }));
+    });
+
+    let mut checkpointer = crate::WalCheckpointer::new(16, 0);
+    let outcome = store.sqlite().wal_checkpoint_tick(&mut checkpointer).await;
+    end_raw_reader(newer.get());
+    assert_eq!(outcome, crate::WalTickOutcome::BusyAfterDrain);
+    assert_eq!(
+        store.sqlite().wal_checkpoint_tick(&mut checkpointer).await,
+        crate::WalTickOutcome::Truncated,
+        "no backoff: the next tick retries and truncates"
+    );
 }
 
 /// A read-pool transaction that never ends is an intentd bug: the drain
