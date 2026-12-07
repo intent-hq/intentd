@@ -19737,10 +19737,20 @@ impl Services {
         }
     }
 
-    /// Whether hook wake `id` is already in `agent_id`'s live queue or
-    /// message history.
+    /// Whether hook wake `id` is already in `agent_id`'s live queue, popped
+    /// for a turn (draining), or in its message history.
     async fn hook_wake_delivered(&self, agent_id: &AgentId, id: &str) -> Result<bool> {
         if self.find_queued_message(agent_id, id).is_some() {
+            return Ok(true);
+        }
+        // Popped for its turn and not yet in the history (committing).
+        if self
+            .draining_queue_entries
+            .lock()
+            .unwrap()
+            .get(agent_id)
+            .is_some_and(|entries| entries.iter().any(|e| e.matches_submission(id)))
+        {
             return Ok(true);
         }
         Ok(self

@@ -298,8 +298,9 @@ parity_test!(the_hook_wake_outbox_appends_and_clears_by_id, |store| {
 
 // `reconcile_creates_and_deletes` for hooks: a pre-upgrade active hook gets
 // its row, due at its next run; a running hook interrupted with no row gets
-// a fresh countdown; an overdue one is due now; rows of terminal or deleted
-// hooks go.
+// a fresh countdown; an overdue one is due now; one whose next run does
+// not parse waits its delay (and does not fail the pass); rows of terminal
+// or deleted hooks go.
 parity_test!(reconcile_creates_rows_for_pre_upgrade_hooks, |store| {
     seed_parents(&store).await;
     store
@@ -317,12 +318,15 @@ parity_test!(reconcile_creates_rows_for_pre_upgrade_hooks, |store| {
     cron.cron = Some("0 * * * *".into());
     cron.next_run_at = Some(iso_in(Duration::from_secs(1200)));
     store.insert_hook(&cron).await.unwrap();
+    let mut garbled = hook("h-garbled", HookState::Scheduled);
+    garbled.next_run_at = Some("not a time".into());
+    store.insert_hook(&garbled).await.unwrap();
     store
         .insert_hook(&hook("h-gone", HookState::Cancelled))
         .await
         .unwrap();
     // As before the upgrade: active hooks without rows, orphan rows.
-    for id in ["h-old", "h-overdue", "h-running", "h-cron"] {
+    for id in ["h-old", "h-overdue", "h-running", "h-cron", "h-garbled"] {
         assert!(store.delete_keyed_job(HOOK_JOB_KIND, id).await.unwrap());
     }
     for id in ["h-gone", "h-deleted"] {
@@ -333,7 +337,7 @@ parity_test!(reconcile_creates_rows_for_pre_upgrade_hooks, |store| {
     }
 
     let changed = store.reconcile_keyed_jobs(&HOOK_KEYED_KIND).await.unwrap();
-    assert_eq!((changed.inserted, changed.deleted), (4, 2));
+    assert_eq!((changed.inserted, changed.deleted), (5, 2));
     assert_about(job_due_in(&store, "h-old").await.unwrap(), HOUR, "next run");
     assert_eq!(job_due_in(&store, "h-overdue").await, Some(Duration::ZERO));
     assert_about(
@@ -345,6 +349,11 @@ parity_test!(reconcile_creates_rows_for_pre_upgrade_hooks, |store| {
         job_due_in(&store, "h-cron").await.unwrap(),
         Duration::from_secs(1200),
         "cron next run",
+    );
+    assert_about(
+        job_due_in(&store, "h-garbled").await.unwrap(),
+        Duration::from_secs(60),
+        "an unparsable next run counts as absent",
     );
     assert_eq!(job_due_in(&store, "h-gone").await, None);
     assert_eq!(job_due_in(&store, "h-deleted").await, None);

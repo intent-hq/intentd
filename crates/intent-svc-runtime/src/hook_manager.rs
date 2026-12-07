@@ -982,14 +982,15 @@ pub(crate) trait HookServicesExt {
         exec_error: Option<String>,
     ) -> Result<()>;
     async fn persist_hook_state(&self, hook: &mut Hook, state: StateUpdate) -> Result<()>;
-    async fn evict_hook_after_store_error(&self, hook: &mut Hook, cause: &Error);
-    async fn expire_hook(&self, hook: &mut Hook);
+    async fn evict_hook_after_store_error(&self, hook: &mut Hook, cause: &Error) -> Result<()>;
+    async fn expire_hook(&self, hook: &mut Hook) -> Result<()>;
     fn expiry_wake(&self, hook: &Hook) -> HookWake;
     fn run_at_fired_wake(&self, hook: &Hook) -> HookWake;
     async fn finish_expiry(&self, hook: &Hook, wake: &HookWake);
     async fn resettle_owner_after_hook_terminal(&self, hook: &Hook);
     fn hook_wake(&self, hook: &Hook, message: &str, reason: &str) -> HookWake;
     async fn deliver_hook_wakes(&self, hook: &Hook, wakes: &[HookWake]);
+    async fn hook_wake_is_durable(&self, agent_id: &AgentId, id: &str) -> bool;
     async fn emit_hook_event(&self, event_type: &str, hook: &Hook, next_run_at: Option<String>);
 }
 
@@ -1619,13 +1620,15 @@ impl HookServicesExt for Services {
             .store()
             .cancel_hook(&hook.hook_id, wakes_json(&wakes).as_deref())
             .await?;
-        self.abort_hook_run(&hook.hook_id);
         if !cancelled {
+            // A run that ended the hook first (dispatch, eviction, expiry)
+            // is left to finish its tail: its event and its owner's wake.
             return Err(Error::InvalidParams(format!(
                 "hook.cancel: hook {} is not active",
                 hook.hook_id.0
             )));
         }
+        self.abort_hook_run(&hook.hook_id);
         self.emit_hook_event(HOOK_CANCELLED, &hook, None).await;
         match settlement {
             CancelSettlement::Notify(_) => self.deliver_hook_wakes(&hook, &wakes).await,
@@ -1796,7 +1799,12 @@ impl HookServicesExt for Services {
                 hook_id.0
             )));
         }
-        if !self.wake_job(HOOK_JOB_KIND, &hook_id.0).await? {
+        // An active hook without a row (from before hooks were jobs, until
+        // the first reconcile) gets its row from the reconcile, then runs.
+        if !self.wake_job(HOOK_JOB_KIND, &hook_id.0).await?
+            && (self.reconcile_hook_jobs().await? == 0
+                || !self.wake_job(HOOK_JOB_KIND, &hook_id.0).await?)
+        {
             return Err(Error::Internal(format!(
                 "hook.runNow: hook {} has no scheduled run",
                 hook_id.0
@@ -1845,11 +1853,11 @@ impl HookServicesExt for Services {
     /// the hook; a run cut short by shutdown fails, so the row stays and the
     /// run is retried (the row stays `running`, which the next run claims).
     ///
-    /// Past the re-read the run is an automatic delivery
-    /// ([`Services::feature_delivery_tasks`], `spawn_draining`): shutdown
-    /// waits for a run in flight to finish queueing its owner wake before
-    /// the agent queues are persisted, and once deliveries close a run
-    /// fails with `ShuttingDown`, leaving the row for the next process.
+    /// The run stays inside the job's run (under its lease and write guard),
+    /// so a shutdown that releases the lease also drops the run: no other
+    /// process can run the hook while this one still does. Its owner wakes
+    /// are durable before delivery (the outbox), so a run dropped mid-way
+    /// loses none ([`Services::deliver_hook_wakes`](crate::hook_manager::HookServicesExt::deliver_hook_wakes)).
     async fn run_hook_job(&self, hook_id: &HookId) -> Result<JobNext> {
         let read = self
             .hook_store_retry(hook_id, "get_hook", || self.store().get_hook(hook_id))
@@ -1859,15 +1867,7 @@ impl HookServicesExt for Services {
             Ok(_) | Err(Error::NotFound(_)) => return Ok(JobNext::Remove),
             Err(e) => return Err(e),
         };
-        let services = self.clone();
-        let Some(run) = self
-            .feature_delivery_tasks()
-            .spawn_draining(async move { services.run_active_hook(hook).await })
-        else {
-            return Err(Error::ShuttingDown);
-        };
-        run.await
-            .unwrap_or_else(|e| Err(Error::Internal(format!("hook run task ended: {e}"))))
+        self.run_active_hook(hook).await
     }
 
     /// [`Self::run_hook_job`] past its re-read: `hook` was active.
@@ -1889,7 +1889,7 @@ impl HookServicesExt for Services {
             return Ok(JobNext::Remove);
         }
         if is_expired(hook.expires_at.as_deref(), self.hook_clock_skew_ms()) {
-            self.expire_hook(&mut hook).await;
+            self.expire_hook(&mut hook).await?;
             return Ok(JobNext::Remove);
         }
         let stop = Arc::new(tokio::sync::Notify::new());
@@ -1918,7 +1918,7 @@ impl HookServicesExt for Services {
             Ok(None) => Ok(JobNext::Remove),
             Err(Error::ShuttingDown) => Err(Error::ShuttingDown),
             Err(e) => {
-                self.evict_hook_after_store_error(&mut hook, &e).await;
+                self.evict_hook_after_store_error(&mut hook, &e).await?;
                 Ok(JobNext::Remove)
             }
         }
@@ -2004,7 +2004,7 @@ impl HookServicesExt for Services {
         // The pre-run steps above may have slept through retries: re-check
         // the deadline, so a script never starts at/after `expiresAt`.
         if is_expired(hook.expires_at.as_deref(), self.hook_clock_skew_ms()) {
-            self.expire_hook(hook).await;
+            self.expire_hook(hook).await?;
             return Ok(None);
         }
         self.emit_hook_event(HOOK_RUN_STARTED, hook, None).await;
@@ -2472,13 +2472,14 @@ impl HookServicesExt for Services {
         Ok(())
     }
 
-    /// Best-effort eviction after a store error ended a run: without this
-    /// the row can stay `running`/`scheduled` and be retried forever. The
-    /// write is guarded (a hook cancelled meanwhile stays cancelled, and no
-    /// one is woken) and carries the owner's wake; every step is best-effort
-    /// (the store may still be failing) — log and move on rather than
-    /// propagate.
-    async fn evict_hook_after_store_error(&self, hook: &mut Hook, cause: &Error) {
+    /// Eviction after a store error ended a run: without this the row can
+    /// stay `running`/`scheduled` and be retried forever. The write is
+    /// guarded (a hook cancelled meanwhile stays cancelled, and no one is
+    /// woken) and carries the owner's wake. If that write fails too (the
+    /// store is still failing) nothing is announced and the error is
+    /// returned, so the hook's job row stays and the run is retried; the
+    /// steps after the write are best-effort.
+    async fn evict_hook_after_store_error(&self, hook: &mut Hook, cause: &Error) -> Result<()> {
         let error = format!("scheduler stopped after a store error: {cause}");
         tracing::warn!(hook = %hook.hook_id.0, error = %error, "evicting hook after store error");
         if let Err(e) = self
@@ -2494,19 +2495,20 @@ impl HookServicesExt for Services {
         let notice = intent_services::feature_api::harness::latest_hook_framing()
             .hook_evicted_internal_error_notice(&hook.name, &bound_wake_text(&error));
         let wake = self.hook_wake(hook, &notice, "evicted");
+        let wakes = wakes_json(std::slice::from_ref(&wake));
+        let id = &hook.hook_id;
         match self
-            .store()
-            .finish_hook(
-                &hook.hook_id,
-                HookState::Evicted,
-                wakes_json(std::slice::from_ref(&wake)).as_deref(),
-            )
+            .hook_store_retry(id, "evict_hook", || {
+                self.store()
+                    .finish_hook(id, HookState::Evicted, wakes.as_deref())
+            })
             .await
         {
             Ok(true) => {}
-            Ok(false) => return,
+            Ok(false) => return Ok(()),
             Err(e) => {
-                tracing::warn!(hook = %hook.hook_id.0, error = %e, "failed to persist hook evicted state");
+                tracing::warn!(hook = %hook.hook_id.0, error = %e, "failed to persist hook evicted state; the run is retried");
+                return Err(e);
             }
         }
         self.emit_hook_event(HOOK_EVICTED, hook, None).await;
@@ -2517,33 +2519,37 @@ impl HookServicesExt for Services {
         self.maybe_emit_display_status_changed(&hook.workspace_id)
             .await;
         self.maybe_emit_waiting_changed(&hook.workspace_id).await;
+        Ok(())
     }
 
     /// Expire an active hook whose TTL deadline has passed and no run is in
     /// flight: one guarded write persists `expired` with the owner's wake in
     /// the outbox, then [`Services::finish_expiry`](crate::hook_manager::HookServicesExt::finish_expiry) emits and delivers it. A
     /// hook that is no longer active (cancelled meanwhile) is left untouched.
-    /// Persistence is best-effort: a store error is logged.
-    async fn expire_hook(&self, hook: &mut Hook) {
+    /// A failed write announces nothing and returns the error, so the hook's
+    /// job row stays and the expiry run is retried.
+    async fn expire_hook(&self, hook: &mut Hook) -> Result<()> {
         hook.state = HookState::Expired;
         hook.next_run_at = None;
         let wake = self.expiry_wake(hook);
+        let wakes = wakes_json(std::slice::from_ref(&wake));
+        let id = &hook.hook_id;
         match self
-            .store()
-            .finish_hook(
-                &hook.hook_id,
-                HookState::Expired,
-                wakes_json(std::slice::from_ref(&wake)).as_deref(),
-            )
+            .hook_store_retry(id, "expire_hook", || {
+                self.store()
+                    .finish_hook(id, HookState::Expired, wakes.as_deref())
+            })
             .await
         {
             Ok(true) => {}
-            Ok(false) => return,
+            Ok(false) => return Ok(()),
             Err(e) => {
-                tracing::warn!(hook = %hook.hook_id.0, error = %e, "failed to persist hook expiry");
+                tracing::warn!(hook = %hook.hook_id.0, error = %e, "failed to persist hook expiry; the run is retried");
+                return Err(e);
             }
         }
         self.finish_expiry(hook, &wake).await;
+        Ok(())
     }
 
     /// The TTL-expiry wake: names the hook, its run count and the reschedule
@@ -2670,13 +2676,34 @@ impl HookServicesExt for Services {
     /// skipped by the delivery. Best-effort: a failed delivery is logged,
     /// never propagated — the hook's own transition already persisted; one
     /// refused by shutdown or a store error stays in the outbox for
-    /// [`crate::hook_jobs::HookWakeOutboxJob`].
+    /// [`crate::hook_jobs::HookWakeOutboxJob`]. A delivered wake is cleared
+    /// only once it is durable ([`Services::hook_wake_is_durable`](crate::hook_manager::HookServicesExt::hook_wake_is_durable): in the
+    /// owner's saved queue or messages, since a delivery may succeed with an
+    /// in-memory enqueue whose save failed) and shutdown has not begun (the
+    /// settings group, closed first, or automatic deliveries closed: its
+    /// queue entry may land after the queues' last save). A kept wake is
+    /// delivered by a later outbox pass, or found there by id and only
+    /// cleared.
     ///
     /// Every wake marks a hook transition the owner may be waiting on, so
     /// the deferral backstop runs after each delivery attempt: a FAILED wake
     /// on an idle owner whose last hook just terminated must still settle
     /// the owner's deferred completion watches (a successful wake makes the
     /// backstop a no-op — the queued/running wake turn owns the settlement).
+    /// Whether hook wake `id` is saved for `agent_id`: in its saved queue
+    /// or its messages (a read error counts as not saved).
+    async fn hook_wake_is_durable(&self, agent_id: &AgentId, id: &str) -> bool {
+        if matches!(self.store().agent_queue_has(agent_id, id).await, Ok(true)) {
+            return true;
+        }
+        matches!(
+            self.store()
+                .get_agent_message_by_id_with_pruned(agent_id, id)
+                .await,
+            Ok(Some(_))
+        )
+    }
+
     async fn deliver_hook_wakes(&self, hook: &Hook, wakes: &[HookWake]) {
         let mut cleared = Vec::with_capacity(wakes.len());
         for wake in wakes {
@@ -2695,7 +2722,24 @@ impl HookServicesExt for Services {
                 )
                 .await
             {
-                Ok(_) => cleared.push(wake.id.as_str()),
+                Ok(_)
+                    if self.feature_settings_tasks().is_closed()
+                        || self.feature_delivery_tasks().is_closed() =>
+                {
+                    tracing::info!(
+                        hook = %hook.hook_id.0,
+                        "hook owner wake delivered during shutdown; the outbox keeps it"
+                    );
+                }
+                Ok(_) if self.hook_wake_is_durable(&hook.agent_id, &wake.id).await => {
+                    cleared.push(wake.id.as_str());
+                }
+                Ok(_) => {
+                    tracing::info!(
+                        hook = %hook.hook_id.0,
+                        "hook owner wake queued but not yet saved; the outbox keeps it"
+                    );
+                }
                 Err(e @ (Error::ShuttingDown | Error::Internal(_) | Error::NotOwner(_))) => {
                     tracing::warn!(
                         hook = %hook.hook_id.0,
@@ -7094,6 +7138,101 @@ mod tests {
         assert_eq!(expired.run_count, 1, "no run at/after expiry");
         assert!(expired.next_run_at.is_none());
         assert!(!hook_job_alive(&svc, &hook.hook_id).await);
+    }
+
+    /// A failed expiry write announces nothing and keeps the hook's job
+    /// row (the run fails and is retried): the hook stays active in the
+    /// store, so it must keep a row, and its owner is not told it expired.
+    #[tokio::test]
+    async fn a_failed_expiry_write_keeps_the_job_row() {
+        let (_tmp, _root, svc, ws, owner) = setup().await;
+        let (fault, seen) = store_fault("expire_hook", usize::MAX);
+        let svc = svc
+            .with_hook_store_retry_base(Duration::from_millis(5))
+            .with_hook_store_fault(fault);
+        start_hook_jobs(&svc);
+        let hook = countdown_row(
+            &ws,
+            &owner,
+            "expiry-write-fails",
+            Some(next_run_at_iso(-120_000)),
+            next_run_at_iso(-60_000),
+        );
+        svc.store().insert_hook(&hook).await.unwrap();
+        let deadline = std::time::Instant::now() + poll_deadline();
+        while seen.lock().unwrap().len() < HOOK_STORE_RETRY_ATTEMPTS as usize {
+            assert!(std::time::Instant::now() < deadline, "the expiry run ran");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Past the first run's retries the runner has recorded its failure.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let stored = svc.store().get_hook(&hook.hook_id).await.unwrap();
+        assert_eq!(stored.state, HookState::Scheduled);
+        assert!(
+            hook_job_alive(&svc, &hook.hook_id).await,
+            "an active hook keeps its job row"
+        );
+        let types = hook_event_types(&svc, &ws, &[]).await;
+        assert!(!types.contains(&HOOK_EXPIRED.to_string()), "{types:?}");
+        assert_eq!(wake_count(&svc, &owner, "expired").await, 0);
+    }
+
+    /// A cancel that loses the race to a run's own terminal write (the hook
+    /// already dispatched) is refused and leaves that run alone, so the run
+    /// finishes its tail (its event and its owner's wake).
+    #[tokio::test]
+    async fn a_cancel_after_the_run_ended_the_hook_does_not_stop_the_run() {
+        let (_tmp, _root, svc, ws, owner) = setup().await;
+        let hook = countdown_row(
+            &ws,
+            &owner,
+            "ended-first",
+            Some(next_run_at_iso(600_000)),
+            next_run_at_iso(3_600_000),
+        );
+        svc.store().insert_hook(&hook).await.unwrap();
+        // The run in flight in this process, which just committed the
+        // hook's dispatch.
+        let stop = Arc::new(tokio::sync::Notify::new());
+        svc.runtime()
+            .hook_tasks
+            .lock()
+            .unwrap()
+            .insert(hook.hook_id.clone(), Arc::clone(&stop));
+        assert!(svc
+            .store()
+            .finish_hook(&hook.hook_id, HookState::Dispatched, None)
+            .await
+            .unwrap());
+        let err = svc
+            .hook_cancel_op(&ws, &hook.hook_id, Some(&owner))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidParams(_)), "{err}");
+        let stopped = tokio::time::timeout(Duration::from_millis(100), stop.notified()).await;
+        assert!(stopped.is_err(), "the run was not stopped");
+    }
+
+    /// The outbox pass leaves a wake younger than its bound (it may still be
+    /// in its own run's delivery) and delivers it once the bound passes it.
+    #[tokio::test]
+    async fn the_outbox_pass_skips_a_wake_younger_than_its_bound() {
+        let (_tmp, _root, svc, ws, owner) = setup().await;
+        let mut hook = countdown_row(&ws, &owner, "young-wake", None, next_run_at_iso(3_600_000));
+        hook.state = HookState::Dispatched;
+        let wake = svc.hook_wake(&hook, "young wake", "dispatched");
+        svc.store()
+            .insert_hook_with_wakes(&hook, wakes_json(&[wake]).as_deref())
+            .await
+            .unwrap();
+        let bound = OffsetDateTime::now_utc() - crate::hook_jobs::HOOK_WAKE_REDELIVERY_AGE;
+        assert_eq!(svc.redeliver_hook_wakes(bound).await.unwrap(), 0);
+        assert_eq!(svc.store().hook_pending_wakes().await.unwrap().len(), 1);
+        assert_eq!(wake_count(&svc, &owner, "young wake").await, 0);
+        let later = OffsetDateTime::now_utc() + Duration::from_secs(1);
+        assert_eq!(svc.redeliver_hook_wakes(later).await.unwrap(), 1);
+        assert!(svc.store().hook_pending_wakes().await.unwrap().is_empty());
+        assert_eq!(wait_for_wake_count(&svc, &owner, "young wake", 1).await, 1);
     }
 
     /// A cron hook's post-run reschedule recomputes the next fire from the

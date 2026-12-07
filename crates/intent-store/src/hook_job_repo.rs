@@ -44,15 +44,18 @@ pub const HOOK_JOB_FALLBACK_PERIOD: Duration = Duration::from_secs(3600);
 
 /// The reconcile of the hook rows ([`Store::reconcile_keyed_jobs`]). A
 /// missing row is due as [`hook_job_schedule`] computes it (now when
-/// overdue); a `running` delay hook (a run cut short before the upgrade)
+/// overdue, both the due time and the period capped at [`JOB_DELAY_MAX`],
+/// ten years; a timestamp that does not parse counts as absent, on both
+/// backends, so one bad row cannot fail the tenant's reconcile); a `running` delay hook (a run cut short before the upgrade)
 /// waits a fresh delay instead, so the interrupted run is not repeated at
 /// once.
 pub const HOOK_KEYED_KIND: KeyedKind = KeyedKind {
     kind: HOOK_JOB_KIND,
     sqlite: KeyedKindSql {
         insert_missing: "INSERT INTO job (kind, job_key, period_ms, due_at, created_at) \
-            SELECT 'hook', hook_id, CASE WHEN delay_ms > 0 THEN delay_ms ELSE 3600000 END, \
-            MAX(?1, MIN( \
+            SELECT 'hook', hook_id, \
+            CASE WHEN delay_ms > 0 THEN MIN(delay_ms, 315360000000) ELSE 3600000 END, \
+            MAX(?1, MIN(?1 + 315360000000, \
               CASE WHEN state = 'running' AND delay_ms > 0 AND cron IS NULL AND run_at IS NULL \
                 THEN ?1 + delay_ms \
                 ELSE COALESCE( \
@@ -70,16 +73,23 @@ pub const HOOK_KEYED_KIND: KeyedKind = KeyedKind {
             AND hook.state IN ('scheduled', 'running'))",
     },
     postgres: KeyedKindSql {
-        insert_missing: "INSERT INTO job (tenant_id, kind, job_key, period_ms, due_at, created_at) \
-            SELECT $1, 'hook', h.hook_id, CASE WHEN h.delay_ms > 0 THEN h.delay_ms ELSE 3600000 END, \
-            GREATEST(clock_timestamp(), LEAST( \
+        insert_missing:
+            "INSERT INTO job (tenant_id, kind, job_key, period_ms, due_at, created_at) \
+            SELECT $1, 'hook', h.hook_id, \
+            CASE WHEN h.delay_ms > 0 THEN LEAST(h.delay_ms, 315360000000) ELSE 3600000 END, \
+            GREATEST(clock_timestamp(), LEAST(clock_timestamp() + interval '3650 days', \
               CASE WHEN h.state = 'running' AND h.delay_ms > 0 AND h.cron IS NULL \
                 AND h.run_at IS NULL \
                 THEN clock_timestamp() + h.delay_ms * interval '1 millisecond' \
-                ELSE COALESCE(h.next_run_at::timestamptz, h.run_at::timestamptz, \
+                ELSE COALESCE( \
+                  CASE WHEN h.next_run_at ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}' \
+                    THEN h.next_run_at::timestamptz END, \
+                  CASE WHEN h.run_at ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}' \
+                    THEN h.run_at::timestamptz END, \
                   clock_timestamp() + h.delay_ms * interval '1 millisecond') \
               END, \
-              COALESCE(h.expires_at::timestamptz, 'infinity'::timestamptz))), \
+              COALESCE(CASE WHEN h.expires_at ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}' \
+                THEN h.expires_at::timestamptz END, 'infinity'::timestamptz))), \
             clock_timestamp() \
             FROM hook h WHERE h.tenant_id = $1 AND h.state IN ('scheduled', 'running') \
             ON CONFLICT (tenant_id, kind, job_key) DO NOTHING",
@@ -267,6 +277,18 @@ impl Store {
     pub async fn drop_hook_job(&self, hook_id: &HookId) -> Result<bool> {
         dispatch!(self, backend => backend.drop_hook_job(hook_id).await)
     }
+
+    /// Whether `agent_id`'s saved queue (`agent_queue`, not the process's
+    /// in-memory copy) has an entry with id `id`: a hook wake is cleared
+    /// from its outbox only once its delivery is durable, in this queue or
+    /// in the owner's messages.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Internal` if the read fails.
+    pub async fn agent_queue_has(&self, agent_id: &AgentId, id: &str) -> Result<bool> {
+        dispatch!(self, backend => backend.agent_queue_has(agent_id, id).await)
+    }
 }
 
 /// `pending_wake` with the wakes of bind `?N` appended (`SQLite`).
@@ -405,6 +427,18 @@ impl crate::SqliteStore {
         Ok(())
     }
 
+    pub async fn agent_queue_has(&self, agent_id: &AgentId, id: &str) -> Result<bool> {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM agent_queue WHERE agent_id = ? AND id = ?)",
+        )
+        .bind(&agent_id.0)
+        .bind(id)
+        .fetch_one(self.read_pool())
+        .await
+        .map(|found| found != 0)
+        .map_err(internal("read agent queue entry"))
+    }
+
     pub async fn drop_hook_job(&self, hook_id: &HookId) -> Result<bool> {
         let pool = self.write_pool().clone();
         crate::with_write_txn_retry(|| async {
@@ -477,6 +511,27 @@ mod tests {
 
         let (due, _) = hook_job_schedule(&hook(Some(&iso(-time::Duration::minutes(1))), None, 1));
         assert_eq!(due, Duration::ZERO, "overdue: due now");
+    }
+
+    /// The reconcile SQL spells [`JOB_DELAY_MAX`] out (milliseconds, and
+    /// `3650 days` on Postgres): keep them in step.
+    #[test]
+    fn the_reconcile_caps_match_the_job_delay_max() {
+        assert_eq!(JOB_DELAY_MAX.as_millis(), 315_360_000_000);
+        assert_eq!(JOB_DELAY_MAX, Duration::from_secs(3650 * 86_400));
+        for sql in [
+            HOOK_KEYED_KIND.sqlite.insert_missing,
+            HOOK_KEYED_KIND.postgres.insert_missing,
+        ] {
+            assert_eq!(
+                sql.matches("315360000000").count(),
+                if sql.contains("$1") { 1 } else { 2 }
+            );
+        }
+        assert!(HOOK_KEYED_KIND
+            .postgres
+            .insert_missing
+            .contains("interval '3650 days'"));
     }
 
     #[test]

@@ -1,6 +1,9 @@
 //! Keyed jobs (Postgres). Mirrors `keyed_job_repo.rs`, which states the
-//! rules. Due times come from the database clock alone; every write takes
-//! the owner fence (`begin_owner_write`), so a request handle is refused.
+//! rules. Due times come from the database clock alone; every write of its
+//! own takes the owner fence (`begin_owner_write`), so a request handle is
+//! refused. The `_tx` helpers write in the caller's transaction and take its
+//! fence: a hook write (`hook_jobs.rs`, `begin_write`) keeps its job row in
+//! the same transaction, and every such caller is owner work.
 
 use std::time::Duration;
 

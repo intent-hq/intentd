@@ -190,6 +190,22 @@ impl PgStore {
         tx.commit().await.map_err(db)
     }
 
+    pub async fn agent_queue_has(&self, agent_id: &AgentId, id: &str) -> Result<bool> {
+        let mut tx = self.begin().await?;
+        let found: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM agent_queue \
+             WHERE tenant_id = $1 AND agent_id = $2 AND id = $3)",
+        )
+        .bind(self.tenant())
+        .bind(&agent_id.0)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal("read agent queue entry"))?;
+        tx.commit().await.map_err(db)?;
+        Ok(found)
+    }
+
     pub async fn drop_hook_job(&self, hook_id: &HookId) -> Result<bool> {
         let mut tx: WriteTx = self.begin_write().await?;
         let deleted = super::keyed_jobs::delete_keyed_job_tx(

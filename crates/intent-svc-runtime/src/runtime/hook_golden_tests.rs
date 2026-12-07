@@ -349,7 +349,9 @@ async fn golden_hook_eviction_internal_error_notice_bytes() {
     };
     svc.store().insert_hook(&hook).await.expect("insert");
     let cause = intent_core::Error::Internal("db locked".to_string());
-    svc.evict_hook_after_store_error(&mut hook, &cause).await;
+    svc.evict_hook_after_store_error(&mut hook, &cause)
+        .await
+        .expect("evict");
     let texts = wake_texts_when(&svc, &owner, 1).await;
     assert_eq!(
         texts,

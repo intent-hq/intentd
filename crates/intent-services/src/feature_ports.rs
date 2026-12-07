@@ -1231,10 +1231,7 @@ pub fn wake_id(metadata: Option<&serde_json::Value>) -> Option<String> {
 /// The deterministic id of a hook wake (`hook-wake:<hook>:<n>`, the hook's
 /// outbox entry), if `metadata` describes one: its queue entry and message
 /// row take this id, so a redelivered wake is a no-op.
-#[expect(
-    clippy::must_use_candidate,
-    reason = "internal doc-hidden feature API, not a public library API"
-)]
+#[must_use]
 pub fn hook_wake_id(metadata: Option<&serde_json::Value>) -> Option<String> {
     let md = metadata?;
     (md["type"] == "hook_wake")
