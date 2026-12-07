@@ -24209,6 +24209,131 @@ impl Services {
         resumed
     }
 
+    /// Reconnect-triggered auto-resume sweep for a remote execution node:
+    /// resumes every pending `interrupted_agent` row tagged
+    /// [`crate::agent_session::NODE_RESTART_INTERRUPTED_REASON`] whose agent is
+    /// placed on `machine_id`, via [`Self::resume_interrupted_agent`]. Rows
+    /// pending for other reasons or on other machines are left untouched.
+    pub async fn resume_node_interrupted_agents(&self, machine_id: &str) -> usize {
+        let services = self.clone();
+        let machine_id = machine_id.to_owned();
+        let Some(owner) = self.settings_tasks.spawn_draining(async move {
+            services
+                .resume_node_interrupted_agents_owned(&machine_id)
+                .await
+        }) else {
+            return 0;
+        };
+        match owner.await {
+            Ok(resumed) => resumed,
+            Err(error) => {
+                tracing::error!(%error, "node-restart resume owner failed");
+                0
+            }
+        }
+    }
+
+    async fn resume_node_interrupted_agents_owned(&self, machine_id: &str) -> usize {
+        let rows = match self.store.list_interrupted_agents().await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!(
+                    machine = %machine_id,
+                    error = %e,
+                    "node-restart resume: failed to list interrupted agents"
+                );
+                return 0;
+            }
+        };
+        let node_reason = crate::agent_session::NODE_RESTART_INTERRUPTED_REASON;
+        let mut resumed = 0usize;
+        for interrupted in rows {
+            if self.settings_tasks.is_closed() {
+                break;
+            }
+            if interrupted.reason.as_deref() != Some(node_reason) {
+                continue;
+            }
+            let agent_id = interrupted.agent_id.clone();
+            let session = match self.store.get_agent_session_summary(&agent_id).await {
+                Ok(session) => session,
+                Err(Error::NotFound(_)) => {
+                    self.feature_remote_launch_port()
+                        .clear_node_restart_interrupted(self, &agent_id);
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        machine = %machine_id,
+                        error = %e,
+                        "node-restart resume: session lookup failed; leaving row pending"
+                    );
+                    continue;
+                }
+            };
+            let placed_node = intent_core::remote_launch::RemotePlacementView::from_metadata(
+                session.metadata.as_ref(),
+            )
+            .map(|view| view.node_id);
+            let placed_node = match placed_node {
+                Some(node) => Some(node),
+                None => self
+                    .store
+                    .get_remote_agent(&agent_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|record| record.node_id),
+            };
+            if placed_node.as_deref() != Some(machine_id) {
+                continue;
+            }
+            if session.retired_at.is_some()
+                || matches!(
+                    session.status,
+                    intent_core::AgentStatus::Deleted | intent_core::AgentStatus::Completed
+                )
+            {
+                self.feature_remote_launch_port()
+                    .clear_node_restart_interrupted(self, &agent_id);
+                continue;
+            }
+            if let Some(reason) = self.unattended_resume_hold(&agent_id).await {
+                tracing::info!(
+                    agent_id = %agent_id,
+                    machine = %machine_id,
+                    reason,
+                    "node-restart resume: provider cannot run; leaving pending"
+                );
+                continue;
+            }
+            match self.resume_interrupted_agent(&agent_id).await {
+                Ok(()) => {
+                    tracing::info!(
+                        agent_id = %agent_id,
+                        workspace = %interrupted.workspace_id,
+                        machine = %machine_id,
+                        "node-restart resume: resumed interrupted remote agent"
+                    );
+                    resumed += 1;
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        agent_id = %agent_id,
+                        machine = %machine_id,
+                        error = %e,
+                        "node-restart resume: resume skipped (already resolved or transient failure)"
+                    );
+                }
+            }
+        }
+        if resumed > 0 {
+            tracing::info!(machine = %machine_id, resumed, "node-restart resume: sweep complete");
+        }
+        resumed
+    }
+
     /// Resume an interrupted agent (INT-41 phase 2): atomically claim the row, re-register
     /// parent completion watch when delegated, then deliver a continuation message.
     ///
@@ -24558,6 +24683,8 @@ impl Services {
             return Err(e);
         }
 
+        self.feature_remote_launch_port()
+            .clear_node_restart_interrupted(self, agent_id);
         Ok(())
     }
 
@@ -24617,6 +24744,8 @@ impl Services {
             }
         };
         self.invalidate_agent_list_cache(&workspace_id);
+        self.feature_remote_launch_port()
+            .clear_node_restart_interrupted(self, agent_id);
 
         // Rehydrate delegation groups for this workspace (idempotent, best-effort).
         let _ = self.rehydrate_delegation_groups(&workspace_id).await;

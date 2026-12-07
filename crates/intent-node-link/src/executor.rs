@@ -373,7 +373,7 @@ impl ExecutorLinks {
         let node_id = self.host.node_id();
         {
             let mut current = self.current.lock().await;
-            if self.epoch() != epoch {
+            if self.epoch() != epoch || !self.host.ready() {
                 drop(current);
                 reject(socket, codes::UNAVAILABLE).await;
                 return Err(super::unavailable());

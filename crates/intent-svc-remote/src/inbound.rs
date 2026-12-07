@@ -12,6 +12,7 @@ use intent_transport::node_link::IncomingRequest;
 use tokio::time::Instant;
 
 use crate::rpc::HeadCalls;
+use crate::RemoteServicesExt as _;
 
 /// [`NodeInbound`] answered with the backend's [`Services`].
 pub(crate) struct ServicesInbound {
@@ -87,6 +88,20 @@ impl NodeInbound for ServicesInbound {
 
     fn homes_after_bind(&self, link: Arc<dyn LinkView>) {
         crate::homes::after_bind(self.services.clone(), link);
+    }
+
+    fn has_pending_node_resumes(&self, machine_id: &str) -> bool {
+        self.services
+            .remote_feature()
+            .is_some_and(|feature| feature.has_pending_node_resumes(machine_id))
+    }
+
+    fn node_after_bind(&self, link: Arc<dyn LinkView>) {
+        let svc = self.services.clone();
+        let machine_id = link.machine_id();
+        crate::spawn_until_closed(self.services.clone(), async move {
+            svc.resume_node_interrupted_agents(&machine_id).await;
+        });
     }
 
     fn home_record<'a>(

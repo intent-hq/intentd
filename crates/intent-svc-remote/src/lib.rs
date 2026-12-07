@@ -32,6 +32,7 @@
 //! the model is told about remote placement only while a machine is
 //! exposed to this backend. In node mode no connector ever starts.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -130,6 +131,10 @@ pub struct RemoteFeature {
     /// The second intentd on this computer that gives isolated agents their
     /// own checkout (nodes.md "Local runners").
     pub(crate) local_runner: local_runner::LocalRunner,
+    /// Remote agents interrupted by a node shutdown (`node_restart`), keyed by
+    /// `node_id`: keeps the machine's connector redialing until it reconnects
+    /// and resumes them.
+    pending_node_resumes: Mutex<HashMap<String, HashSet<intent_core::AgentId>>>,
 }
 
 /// [`RemoteFeature::background_tasks`]: how many tasks
@@ -247,6 +252,31 @@ impl RemoteFeature {
     #[must_use]
     pub fn running_node(&self, machine_id: &str) -> Option<Node> {
         self.connections.0.running(machine_id)
+    }
+
+    pub(crate) fn note_pending_node_resume(
+        &self,
+        machine_id: &str,
+        agent_id: &intent_core::AgentId,
+    ) {
+        lock(&self.pending_node_resumes)
+            .entry(machine_id.to_owned())
+            .or_default()
+            .insert(agent_id.clone());
+    }
+
+    pub(crate) fn clear_pending_node_resume(&self, agent_id: &intent_core::AgentId) {
+        let mut map = lock(&self.pending_node_resumes);
+        map.retain(|_, agents| {
+            agents.remove(agent_id);
+            !agents.is_empty()
+        });
+    }
+
+    pub(crate) fn has_pending_node_resumes(&self, machine_id: &str) -> bool {
+        lock(&self.pending_node_resumes)
+            .get(machine_id)
+            .is_some_and(|agents| !agents.is_empty())
     }
 
     /// Every running connector.
@@ -504,6 +534,20 @@ async fn resume_exposed_machines(svc: &Services) -> Vec<String> {
         return Vec::new();
     }
     cloud::spawn_supervisor(svc);
+    if let Ok(rows) = svc.store().list_interrupted_agents().await {
+        for row in rows {
+            if row.reason.as_deref()
+                != Some(
+                    intent_services::feature_api::agent_session::NODE_RESTART_INTERRUPTED_REASON,
+                )
+            {
+                continue;
+            }
+            if let Ok(Some(record)) = svc.store().get_remote_agent(&row.agent_id).await {
+                feature.note_pending_node_resume(&record.node_id, &row.agent_id);
+            }
+        }
+    }
     let candidates = match machines_with_live_records(svc).await {
         Ok(candidates) => candidates,
         Err(error) => {
@@ -545,6 +589,8 @@ async fn resume_exposed_machines(svc: &Services) -> Vec<String> {
                             tracing::info!(%error, "remote machine: a home's machine is not reachable yet");
                         }
                     });
+                } else if feature.has_pending_node_resumes(&machine_id) {
+                    node.wake();
                 }
                 started.push(machine_id);
             }

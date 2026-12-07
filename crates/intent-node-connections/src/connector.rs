@@ -365,6 +365,11 @@ pub struct Shared {
     /// disk: a `not-running` stop answer for one is final, no exit record
     /// is coming.
     lost_processes: Mutex<HashSet<AgentId>>,
+    /// The link generation on which each agent's `node-shutting-down` exit
+    /// occurred (or `generation - 1` when replayed / detected at replay end),
+    /// used to tell whether a newer link has already bound before enrollment
+    /// finished.
+    shutdown_exit_generations: Mutex<HashMap<AgentId, u64>>,
     /// When the machine last had agent activity: a prompt sent, a journal
     /// record of an agent ingested, or a home call. A cloud machine's idle
     /// pause counts from it (intent-hq/intent#9237).
@@ -623,6 +628,7 @@ impl Shared {
             || !lock(&self.home_waiters).is_empty()
             || !lock(&self.home_call_waiters).is_empty()
             || self.holds_homes.load(std::sync::atomic::Ordering::SeqCst)
+            || self.has_pending_node_resumes()
             || !self.terminals.is_empty()
             || !self.home_scripts.is_empty()
             || (self
@@ -1446,6 +1452,24 @@ impl Shared {
         }
     }
 
+    /// Whether the machine's inbound domain has agents interrupted by a node
+    /// shutdown waiting for this machine to reconnect.
+    fn has_pending_node_resumes(&self) -> bool {
+        self.inbound
+            .as_ref()
+            .is_some_and(|inbound| inbound.has_pending_node_resumes(&self.machine_id()))
+    }
+
+    /// Record the link generation of a `node-shutting-down` exit for `agent_id`.
+    pub(crate) fn record_shutdown_exit(&self, agent_id: &AgentId, generation: u64) {
+        lock(&self.shutdown_exit_generations).insert(agent_id.clone(), generation);
+    }
+
+    /// Take the link generation of `agent_id`'s latest `node-shutting-down` exit.
+    pub fn take_shutdown_exit_generation(&self, agent_id: &AgentId) -> Option<u64> {
+        lock(&self.shutdown_exit_generations).remove(agent_id)
+    }
+
     /// The machine started again from its disk: `agents`' processes are
     /// gone, so no exit record of theirs is coming, and their runtimes here
     /// end with `error` (a waiting prompt is redriven on a relaunch).
@@ -1907,6 +1931,7 @@ impl RemoteNode {
             resending: Mutex::new(HashMap::new()),
             stop_exits: Mutex::new(HashMap::new()),
             lost_processes: Mutex::default(),
+            shutdown_exit_generations: Mutex::default(),
             last_activity: Mutex::new(Instant::now()),
             use_gate: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -2842,6 +2867,12 @@ impl RemoteNode {
         self.shared.processes_lost(agents, error);
     }
 
+    /// Take the link generation of `agent_id`'s latest `node-shutting-down` exit.
+    #[must_use]
+    pub fn take_shutdown_exit_generation(&self, agent_id: &AgentId) -> Option<u64> {
+        self.shared.take_shutdown_exit_generation(agent_id)
+    }
+
     /// Whether the machine has work now; one without any may be paused.
     #[must_use]
     pub fn busy(&self) -> bool {
@@ -3240,6 +3271,12 @@ async fn run(
         if let Some(hook) = &shared.tuning.before_publish.0 {
             hook(&shared);
         }
+        let pre_bind_missing: Vec<(AgentId, Arc<crate::agents::AgentSink>)> = shared
+            .agents
+            .live_sinks()
+            .into_iter()
+            .filter(|(id, _)| !welcome.running_agents.contains(id))
+            .collect();
         shared.link.send_replace(Some(link.clone()));
         // The same check as after the dial, once the link is published: a
         // pause counts before it closes the published link, so either it
@@ -3282,6 +3319,9 @@ async fn run(
                 inbound.homes_after_bind(shared.clone());
             }
         }
+        if let Some(inbound) = shared.inbound() {
+            inbound.node_after_bind(shared.clone());
+        }
         shared.terminals.after_bind(&link);
         tracing::info!(
             machine = %target.id,
@@ -3294,6 +3334,7 @@ async fn run(
             lease: &lease,
             link: &link,
             forge,
+            pre_bind_missing,
         };
         let ended = serve(
             &shared,
@@ -3378,6 +3419,10 @@ struct Served<'a> {
     link: &'a NodeLink,
     /// Changes of the GitHub token to send (nodeProtocol 15).
     forge: Option<watch::Receiver<crate::link::forge_token::Held>>,
+    /// Live sinks attached before this link bound that were absent from
+    /// `welcome.running_agents`: if still live after `ReplayComplete`, their
+    /// processes vanished on the node without journaling `Exited`.
+    pre_bind_missing: Vec<(AgentId, Arc<crate::agents::AgentSink>)>,
 }
 
 /// Ingest one link's journal, answer its requests and connect requests,
@@ -3389,6 +3434,7 @@ async fn serve(
         lease,
         link,
         mut forge,
+        mut pre_bind_missing,
     }: Served<'_>,
     ingest: &mut Ingest,
     mut events: LinkEvents,
@@ -3416,9 +3462,12 @@ async fn serve(
                 match event {
                     LinkEvent::Frame(LinkFrame::Journal(record)) => {
                         let seq = record.seq;
+                        let link_gen = link.binding().generation.0;
+                        let replaying = ingest.is_replaying();
+                        let is_exit = matches!(record.body, JournalBody::Exited { .. });
                         match ingest.accept(seq) {
                             Step::Ingest => {
-                                ingest_record(shared, record).await;
+                                ingest_record(shared, record, link_gen, replaying).await;
                             }
                             Step::IngestAfterLoss { lost } => {
                                 tracing::warn!(
@@ -3426,7 +3475,7 @@ async fn serve(
                                     through = lost.1 .0,
                                     "remote machine: journal records were lost on the machine"
                                 );
-                                ingest_record(shared, record).await;
+                                ingest_record(shared, record, link_gen, replaying).await;
                             }
                             Step::Skip => {}
                             Step::Resync => {
@@ -3439,13 +3488,26 @@ async fn serve(
                             }
                         }
                         *lock(&shared.ingested) = ingest.ingested();
-                        if acks.record(shared.tuning.ack_interval, shared.tuning.ack_batch) {
+                        if acks.record(shared.tuning.ack_interval, shared.tuning.ack_batch)
+                            || is_exit
+                        {
                             acks.flush(lease, link, ingest.ingested()).await;
                         }
                     }
                     LinkEvent::Frame(LinkFrame::ReplayComplete { through_seq }) => {
                         ingest.replay_complete();
                         tracing::debug!(through = through_seq.0, "remote machine: replay complete");
+                        let prev_gen = link.binding().generation.0.saturating_sub(1);
+                        for (agent_id, sink) in pre_bind_missing.drain(..) {
+                            if sink.is_live() {
+                                lock(&shared.lost_processes).insert(agent_id.clone());
+                                shared.record_shutdown_exit(&agent_id, prev_gen);
+                                sink.end(&format!(
+                                    "{}: the node restarted",
+                                    intent_core::node_link::NODE_SHUTTING_DOWN_CODE
+                                ));
+                            }
+                        }
                         acks.flush(lease, link, ingest.ingested()).await;
                     }
                     LinkEvent::Frame(LinkFrame::CapabilitiesReply { capabilities }) => {
@@ -3792,7 +3854,12 @@ async fn serve_git(
 /// Hand one ingested record on: an agent's to its placement and sink. A
 /// home's record is acknowledged and dropped while this backend holds no
 /// homes.
-async fn ingest_record(shared: &Shared, record: intent_core::node_link::JournalRecord) {
+async fn ingest_record(
+    shared: &Shared,
+    record: intent_core::node_link::JournalRecord,
+    link_generation: u64,
+    replaying: bool,
+) {
     let Some(agent_id) = record.agent_id().cloned() else {
         if let Some(inbound) = shared.inbound() {
             inbound.home_record(shared, record).await;
@@ -3802,6 +3869,27 @@ async fn ingest_record(shared: &Shared, record: intent_core::node_link::JournalR
     shared.note_activity();
     record_placement(shared, &agent_id, &record).await;
     let exited = Shared::exited_agent(&agent_id, &record);
+    let is_node_shutdown = match &record.body {
+        JournalBody::Exited {
+            error: Some(err), ..
+        }
+        | JournalBody::TurnEnded {
+            error: Some(err), ..
+        } => err
+            .strip_prefix("node-agent-not-running: ")
+            .unwrap_or(err)
+            .starts_with(intent_core::node_link::NODE_SHUTTING_DOWN_CODE),
+        _ => false,
+    };
+    if is_node_shutdown {
+        let gen = if replaying {
+            link_generation.saturating_sub(1)
+        } else {
+            link_generation
+        };
+        lock(&shared.lost_processes).insert(agent_id.clone());
+        shared.record_shutdown_exit(&agent_id, gen);
+    }
     shared.agents.deliver(&agent_id, record);
     shared.stop_exit_ingested(exited);
 }
@@ -3871,6 +3959,9 @@ async fn record_placement(
             JournalBody::Exited {
                 error: Some(error), ..
             } => {
+                if error.starts_with(intent_core::node_link::NODE_SHUTTING_DOWN_CODE) {
+                    return;
+                }
                 let error = PlacementError::from_node_error(error);
                 Box::new(move |view| {
                     if view.effective_isolation == EffectiveIsolation::Pending {

@@ -291,6 +291,13 @@ async fn next_refusal(refusals: &mut tokio::sync::watch::Receiver<Option<String>
 
 fn outcome(end: TurnEnd) -> Result<PromptOutcome, AcpError> {
     if let Some(error) = end.error {
+        if error
+            .strip_prefix("node-agent-not-running: ")
+            .unwrap_or(&error)
+            .starts_with(intent_core::node_link::NODE_SHUTTING_DOWN_CODE)
+        {
+            return Err(transport(&error));
+        }
         return Err(AcpError::Rpc(JsonRpcError {
             code: TURN_FAILED_CODE,
             message: error,

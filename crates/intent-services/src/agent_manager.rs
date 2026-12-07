@@ -17814,6 +17814,21 @@ async fn run_message_worker(
                             .await;
                             mgr.release_in_flight_slot(&agent_id, admission);
                             break 'outer;
+                        } else if node_restart_interrupt_error(&e) {
+                            // Remote node shutdown/restart: `run_prompt_turn`
+                            // already enrolled the turn as interrupted and
+                            // emitted the interrupted `agent:stream:end`.
+                            // Suppress terminal failure and silent redrive,
+                            // drop the dead runtime handle, and fall through to
+                            // the shared end-of-turn drain so any continuation
+                            // parked by a fast reconnect is delivered on a
+                            // fresh runtime.
+                            tracing::info!(
+                                agent = %agent_id,
+                                error = %e,
+                                "turn interrupted by node shutdown — enrolled for reconnect resume, suppressing terminal failure"
+                            );
+                            boxed_await(|| mgr.kill_child_only(&agent_id)).await;
                         } else if suspend_interrupt_error(&e) {
                             // Sleep-induced interruption (Task C):
                             // `run_prompt_turn` already enrolled the turn as
@@ -21024,6 +21039,16 @@ fn suspend_interrupt_error(err: &Error) -> bool {
         err,
         Error::Internal(msg)
             if msg.starts_with(crate::agent_session::PROMPT_SUSPEND_INTERRUPT_PREFIX)
+    )
+}
+
+/// Whether a `run_turn` error carries the node-shutdown interrupt marker from
+/// `run_prompt_turn` ([`crate::agent_session::PROMPT_NODE_RESTART_INTERRUPT_PREFIX`]).
+fn node_restart_interrupt_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Internal(msg)
+            if msg.starts_with(crate::agent_session::PROMPT_NODE_RESTART_INTERRUPT_PREFIX)
     )
 }
 

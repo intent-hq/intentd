@@ -1404,3 +1404,248 @@ async fn a_remote_agents_retry_after_an_empty_failed_turn_still_asks_for_names()
     assert!(first.contains("ws.workspace.setTitle"), "{first}");
     assert!(first.contains("ws.workspace.setAgentName"), "{first}");
 }
+
+/// A remote turn that fails with `node-shutting-down` before any output (such
+/// as a script-monitor wake landing while the node daemon is updating) enrolls
+/// as `node_restart`-interrupted instead of silently redriving into the
+/// shutting-down node or surfacing a terminal error. When the node reconnects,
+/// `resume_node_interrupted_agents` resumes it with the standard harness
+/// shutdown/restart continuation and tail recap.
+#[tokio::test]
+async fn pre_output_node_shutting_down_enrolls_and_resumes_on_reconnect() {
+    let ws = WorkspaceId::from("ws-node-restart-pre");
+    let id = AgentId::from("agent-node-restart-pre");
+    let fake = FakeRuntime::new();
+    *fake.exited.lock().unwrap() = Some("node-shutting-down: the node is shutting down".to_owned());
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager_in_mode(port.clone(), &id, &ws, true).await;
+    let mut sub = mgr
+        .services
+        .event_bus
+        .as_ref()
+        .unwrap()
+        .subscribe(crate::events::SubscriptionFilter::default());
+
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "run it again?".into(),
+        None,
+        super::super::TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    fake.wait_prompts(1).await;
+    wait_idle(&mgr, &id).await;
+
+    // Must NOT have burned a silent redrive slamming into the shutting-down node.
+    assert_eq!(
+        fake.prompts.lock().unwrap().len(),
+        1,
+        "node-shutting-down must not silently redrive before reconnect"
+    );
+    assert_eq!(port.asked.load(Ordering::SeqCst), 1);
+
+    // No terminal error status or `agent:failed` event; stream:end is interrupted.
+    let status = mgr
+        .services
+        .store
+        .get_agent_session_status(&id)
+        .await
+        .unwrap();
+    assert_ne!(status, AgentStatus::Error, "status must not be Error");
+
+    let mut saw_failed = false;
+    let mut saw_interrupted_end = false;
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(50)),
+        sub.recv(),
+    )
+    .await
+    {
+        for ev in batch {
+            if ev.event_type == intent_core::events::AGENT_FAILED {
+                saw_failed = true;
+            }
+            if ev.event_type == intent_core::events::AGENT_STREAM_END
+                && ev.data["stopReason"] == "interrupted"
+                && ev.data["interruptReason"] == "daemon_shutdown"
+            {
+                saw_interrupted_end = true;
+            }
+        }
+    }
+    assert!(!saw_failed, "node shutdown must not emit agent:failed");
+    assert!(
+        saw_interrupted_end,
+        "node shutdown must emit interrupted agent:stream:end"
+    );
+
+    let row = mgr
+        .services
+        .store
+        .get_interrupted_agent(&id)
+        .await
+        .unwrap()
+        .expect("interrupted_agent row enrolled");
+    assert_eq!(
+        row.reason.as_deref(),
+        Some(crate::agent_session::NODE_RESTART_INTERRUPTED_REASON)
+    );
+
+    // Another machine's reconnect must not resume `node-1`'s agent.
+    assert_eq!(
+        mgr.services.resume_node_interrupted_agents("node-2").await,
+        0
+    );
+    assert!(mgr
+        .services
+        .store
+        .get_interrupted_agent(&id)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Simulate `node-1` coming back online after its update.
+    *fake.exited.lock().unwrap() = None;
+    fake.alive.store(true, Ordering::SeqCst);
+    assert_eq!(
+        mgr.services.resume_node_interrupted_agents("node-1").await,
+        1
+    );
+    fake.wait_prompts(2).await;
+    fake.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+
+    assert!(
+        mgr.services
+            .store
+            .get_interrupted_agent(&id)
+            .await
+            .unwrap()
+            .is_none(),
+        "interrupted row resolved after reconnect resume"
+    );
+    let resumed_prompt = serde_json::to_string(&fake.prompts.lock().unwrap()[1].1).unwrap();
+    assert!(
+        resumed_prompt.contains("due to a harness shutdown and restart"),
+        "expected harness-interruption continuation: {resumed_prompt}"
+    );
+    assert!(
+        resumed_prompt.contains("run it again?"),
+        "expected interrupted turn tail recap: {resumed_prompt}"
+    );
+}
+
+/// A remote turn interrupted mid-stream by `node-shutting-down` preserves its
+/// partial assistant output and resumes cleanly on reconnect with the partial
+/// turn in the recap.
+#[tokio::test]
+async fn mid_turn_node_shutting_down_preserves_partial_and_resumes_on_reconnect() {
+    let ws = WorkspaceId::from("ws-node-restart-mid");
+    let id = AgentId::from("agent-node-restart-mid");
+    let fake = FakeRuntime::new();
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager_in_mode(port, &id, &ws, true).await;
+
+    // Seed an unrelated pending row (system_suspend) on another agent to verify
+    // `resume_node_interrupted_agents` never touches non-`node_restart` rows.
+    let other_ws = WorkspaceId::from("ws-node-restart-other");
+    let other = AgentId::from("agent-suspend-untouched");
+    seed_agent(&mgr, &other_ws, &other).await;
+    mgr.services
+        .store
+        .insert_interrupted_agent_with_reason(
+            &other,
+            &other_ws,
+            "active",
+            &now_iso(),
+            Some(crate::agent_session::InterruptReason::SystemSuspend.as_str()),
+        )
+        .await
+        .unwrap();
+
+    // Stream partial output before the node shuts down.
+    fake.stream_before_quota(
+        &super::super::remote_session_id(&id),
+        "partial progress before update",
+        None,
+    );
+    *fake.exited.lock().unwrap() = Some("node-shutting-down: the node is shutting down".to_owned());
+
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "finish the refactor".into(),
+        None,
+        super::super::TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    fake.wait_prompts(1).await;
+    wait_idle(&mgr, &id).await;
+
+    // Partial output is preserved tagged `daemon_shutdown`.
+    let session = mgr
+        .services
+        .store
+        .get_agent_session_with_transcript(&id)
+        .await
+        .unwrap();
+    let partial = session
+        .messages
+        .iter()
+        .find(|m| m.role == "assistant")
+        .expect("partial assistant row persisted");
+    assert!(
+        partial
+            .content
+            .to_string()
+            .contains("partial progress before update"),
+        "{partial:?}"
+    );
+    assert_eq!(
+        partial
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("interruptReason"))
+            .and_then(|v| v.as_str()),
+        Some("daemon_shutdown")
+    );
+
+    // Reconnect resumes ONLY our `node_restart` row, leaving `system_suspend` pending.
+    *fake.exited.lock().unwrap() = None;
+    fake.alive.store(true, Ordering::SeqCst);
+    assert_eq!(
+        mgr.services.resume_node_interrupted_agents("node-1").await,
+        1
+    );
+    fake.wait_prompts(2).await;
+    fake.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+
+    let resumed_prompt = serde_json::to_string(&fake.prompts.lock().unwrap()[1].1).unwrap();
+    assert!(
+        resumed_prompt.contains("due to a harness shutdown and restart"),
+        "{resumed_prompt}"
+    );
+    assert!(
+        resumed_prompt.contains("partial progress before update"),
+        "expected partial output in tail recap: {resumed_prompt}"
+    );
+    assert!(
+        mgr.services
+            .store
+            .get_interrupted_agent(&other)
+            .await
+            .unwrap()
+            .is_some(),
+        "system_suspend row must stay pending"
+    );
+}

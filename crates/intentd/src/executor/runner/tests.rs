@@ -4126,3 +4126,68 @@ async fn quick_actions_end_on_cancel_and_on_link_loss() {
     assert_eq!(third.await.unwrap().outcome, OneShotOutcome::Cancelled);
     assert!(lock(&runner.inner.one_shots).is_empty());
 }
+
+/// Stopping running agents during node daemon shutdown journals
+/// `node-shutting-down`, while an agent already stopped by head keeps `None`.
+#[tokio::test]
+async fn node_runner_shutdown_journals_shutting_down_for_running_agents() {
+    let Some(h) = harness(2, &[]) else { return };
+    h.runner.launch(launch("a1")).await;
+    h.runner.launch(launch("a2")).await;
+    wait_for(&h.runner, "a1 started", started("a1")).await;
+    wait_for(&h.runner, "a2 started", started("a2")).await;
+
+    // Head-requested stop before shutdown keeps `error: None`.
+    h.runner.stop(&AgentId::from("a2")).wait().await;
+    // Shutdown stops `a1`, which must journal `node-shutting-down`.
+    h.runner.shutdown().await;
+
+    let all = records(&h.runner).await;
+    let a1_err = exit_error(find(&all, exited("a1"))).expect("shutdown stop carries error");
+    assert!(a1_err.starts_with(codes::SHUTTING_DOWN), "{a1_err}");
+    assert_eq!(
+        exit_error(find(&all, exited("a2"))),
+        None,
+        "head-requested stop keeps error: None"
+    );
+}
+
+/// A same-node relaunch without `resumed_from_disk` (such as after a node
+/// `intentd` update) still loads the recorded provider session via
+/// `session/load`, without prepending the cloud disk-resume notice.
+#[tokio::test]
+async fn node_runner_loads_recorded_session_on_same_node_relaunch() {
+    let sessions = tempfile::tempdir().unwrap();
+    let dir = sessions.path().to_string_lossy().into_owned();
+    let Some(h) = harness(1, &["--sessions", &dir]) else {
+        return;
+    };
+    let a1 = AgentId::from("a1");
+    h.runner.launch(launch("a1")).await;
+    h.runner
+        .prompt(&a1, "t1".into(), text("remember apples"))
+        .await;
+    wait_for(&h.runner, "first turn end", turn_ended("a1", "t1")).await;
+    tokio::time::timeout(wait(), h.runner.stop(&a1).wait())
+        .await
+        .unwrap();
+
+    // Relaunch with `resumed_from_disk: false` (normal node restart / update).
+    h.runner.launch(launch("a1")).await;
+    h.runner
+        .prompt(&a1, "t2".into(), text("recall apples"))
+        .await;
+    let all = wait_for(&h.runner, "relaunch turn end", turn_ended("a1", "t2")).await;
+    let said = |expected: &str| {
+        all.iter().any(|r| {
+            r.turn_id.as_deref() == Some("t2")
+                && matches!(&r.body, JournalBody::Notification { notification }
+                    if notification.to_string().contains(expected))
+        })
+    };
+    assert!(said("recall apples: yes"), "{all:#?}");
+    assert!(!said("from its disk"), "{all:#?}");
+    tokio::time::timeout(wait(), h.runner.stop(&a1).wait())
+        .await
+        .unwrap();
+}

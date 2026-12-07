@@ -107,6 +107,7 @@ pub trait MachineAgents: Send + Sync {
         reason: &'a str,
     ) -> BoxFuture<'a, Vec<AgentId>>;
     fn processes_lost(&self, ids: &[AgentId], error: &str);
+    fn take_shutdown_exit_generation(&self, id: &AgentId) -> Option<u64>;
     fn setup_output_tail(&self, id: &AgentId) -> Option<(String, bool)>;
     fn remove_budget(&self) -> Duration;
     fn machine_skills(&self, query: bool) -> BoxFuture<'_, MachineSkills>;
@@ -300,6 +301,9 @@ impl MachineAgents for RemoteNode {
     }
     fn processes_lost(&self, ids: &[AgentId], error: &str) {
         RemoteNode::processes_lost(self, ids, error);
+    }
+    fn take_shutdown_exit_generation(&self, id: &AgentId) -> Option<u64> {
+        RemoteNode::take_shutdown_exit_generation(self, id)
     }
     fn setup_output_tail(&self, id: &AgentId) -> Option<(String, bool)> {
         RemoteNode::setup_output_tail(self, id)

@@ -76,7 +76,9 @@ pub mod agent_manager {
 
 /// Provider resolution for agent sessions.
 pub mod agent_session {
-    pub use crate::agent_session::{derived_default_provider, resolve_provider_id};
+    pub use crate::agent_session::{
+        derived_default_provider, resolve_provider_id, NODE_RESTART_INTERRUPTED_REASON,
+    };
 }
 
 /// The discovered-binary search path.

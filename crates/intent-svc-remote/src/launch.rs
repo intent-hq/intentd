@@ -1448,6 +1448,9 @@ impl RemoteLaunchPort for RemoteLaunch {
             let Some(feature) = svc.remote_feature() else {
                 return;
             };
+            for agent_id in agent_ids {
+                feature.clear_pending_node_resume(agent_id);
+            }
             // One read for the whole list, so deleting a workspace of local
             // agents costs one statement, not one per agent.
             let records = match svc.store().get_remote_agents(agent_ids).await {
@@ -1823,12 +1826,15 @@ impl RemoteLaunchPort for RemoteLaunch {
             // The provider session `_meta` a local session gets (for Claude
             // Code its instructions as the system prompt and the native-tool
             // denylist), on a link that has it; below, the instructions ride
-            // the first prompt. The machine loads a recorded session only
-            // after a disk resume, so `load` rides only then: the frame
-            // carries one copy of the prompt otherwise.
+            // the first prompt. `load` rides on a disk resume or a relaunch on
+            // the same machine (so `session/load` restores the recorded
+            // provider session); first launches omit it to avoid duplicating
+            // the system prompt in one frame.
+            let same_machine_relaunch =
+                view.launched_on.as_deref() == Some(record.node_id.as_str());
             let session_meta = if protocol >= SESSION_META_PROTOCOL {
                 svc.remote_session_meta(agent_id).await.map(|mut meta| {
-                    if !resumed_from_disk {
+                    if !resumed_from_disk && !same_machine_relaunch {
                         meta.load = None;
                     }
                     meta
@@ -1957,6 +1963,46 @@ impl RemoteLaunchPort for RemoteLaunch {
         params: serde_json::Value,
     ) -> BoxFuture<'a, Result<serde_json::Value>> {
         Box::pin(crate::cloud::call(svc, method, params))
+    }
+
+    fn note_node_restart_interrupted<'a>(
+        &'a self,
+        svc: &'a Services,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let feature = svc.remote_feature()?;
+            let node_id = match svc.store().get_remote_agent(agent_id).await {
+                Ok(Some(record)) => record.node_id,
+                _ => svc
+                    .store()
+                    .get_agent_session_summary(agent_id)
+                    .await
+                    .ok()
+                    .and_then(|s| RemotePlacementView::from_metadata(s.metadata.as_ref()))
+                    .map(|v| v.node_id)?,
+            };
+            feature.note_pending_node_resume(&node_id, agent_id);
+            if let Some(node) = feature.running_node(&node_id) {
+                let shutdown_gen = node.take_shutdown_exit_generation(agent_id);
+                let current_gen = node.current_link().map(|l| l.binding().generation.0);
+                if let (Some(at), Some(now)) = (shutdown_gen, current_gen) {
+                    if now > at {
+                        return Some(node_id);
+                    }
+                }
+                if current_gen.is_none() {
+                    node.wake();
+                }
+            }
+            None
+        })
+    }
+
+    fn clear_node_restart_interrupted(&self, svc: &Services, agent_id: &AgentId) {
+        if let Some(feature) = svc.remote_feature() {
+            feature.clear_pending_node_resume(agent_id);
+        }
     }
 }
 

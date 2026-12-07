@@ -2024,6 +2024,26 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
             )))
         })
     }
+
+    /// Record that remote agent `agent_id` was interrupted by a node shutdown
+    /// and should be resumed once its node binds a new link. Returns
+    /// `Some(node_id)` if the node has already bound a strictly newer link
+    /// generation since the shutdown exit (so the caller should schedule a
+    /// debounced resume immediately); otherwise the connector keeps redialing
+    /// and triggers resume on the next bind.
+    fn note_node_restart_interrupted<'a>(
+        &'a self,
+        svc: &'a Services,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Option<String>> {
+        let _ = (svc, agent_id);
+        Box::pin(async { None })
+    }
+
+    /// Remove `agent_id` from any machine's pending node-restart resume set.
+    fn clear_node_restart_interrupted(&self, svc: &Services, agent_id: &AgentId) {
+        let _ = (svc, agent_id);
+    }
 }
 
 /// The reason an orchestrator's quick action is unavailable when its list

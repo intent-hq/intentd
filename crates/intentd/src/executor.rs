@@ -234,6 +234,9 @@ pub(crate) struct ExecutorService {
     /// Revoked backends being stopped; shutdown waits for them, so a
     /// backend taken out of `backends` is never abandoned half-stopped.
     stopping: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Latched at the start of [`Self::shutdown`] so `/node/*` refuses new
+    /// binds while existing links drain and close before `wss_stop`.
+    shutting_down: std::sync::atomic::AtomicBool,
     /// Test seam: `revoked()` signals the first sender once it has taken
     /// the backend out, then waits on the receiver before registering its
     /// stop.
@@ -285,6 +288,7 @@ impl ExecutorService {
             resources: Mutex::new(None),
             load: Mutex::new(LoadState::default()),
             stopping: Mutex::new(Vec::new()),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             revoke_pause: Mutex::new(None),
         });
@@ -310,6 +314,8 @@ impl ExecutorService {
     /// work pushed before its backend's links close. Run it before the WSS
     /// listener stops, which closes those links.
     pub(crate) async fn shutdown(&self) {
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let tasks: Vec<_> = [
             lock(&self.worker).take(),
             lock(&self.refresher).take(),
@@ -874,12 +880,28 @@ async fn stop_backend(backend: Backend) {
     backend.helpers.abort();
 }
 
+/// Longest shutdown waits for the bound backend to acknowledge the final
+/// `node-shutting-down` exit records before closing the links.
+const SHUTDOWN_JOURNAL_ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The daemon is stopping: stop a backend's agents while its links are still
-/// up, so each one's last work is pushed to the backend, then close the
-/// links and settle their sessions. The runner closes its own admission
-/// first, so nothing is launched behind the stop (intent-hq/intent#8437).
+/// up, so each one's last work is pushed to the backend and its exit records
+/// reach head, then close the links and settle their sessions. The runner
+/// closes its own admission first, so nothing is launched behind the stop
+/// (intent-hq/intent#8437).
 async fn stop_backend_for_shutdown(backend: Backend) {
     backend.runner.shutdown().await;
+    if !backend.links.is_empty() {
+        let all_closed = async {
+            for link in &backend.links {
+                link.closed().await;
+            }
+        };
+        tokio::select! {
+            () = backend.runner.wait_acked(SHUTDOWN_JOURNAL_ACK_WAIT) => {}
+            () = all_closed => {}
+        }
+    }
     for link in &backend.links {
         link.close();
     }
@@ -933,7 +955,7 @@ async fn serve_connections(
 
 impl ExecutorHost for ExecutorService {
     fn ready(&self) -> bool {
-        true
+        !self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn node_id(&self) -> String {
@@ -1047,9 +1069,11 @@ impl ExecutorSlot {
 }
 
 impl ExecutorHost for ExecutorSlot {
-    /// No executor host until the service is installed.
+    /// No executor host until the service is installed and not shutting down.
     fn ready(&self) -> bool {
-        self.0.get().is_some()
+        self.0
+            .get()
+            .is_some_and(|service| ExecutorHost::ready(service.as_ref()))
     }
 
     fn node_id(&self) -> String {

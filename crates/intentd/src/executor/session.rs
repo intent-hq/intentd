@@ -195,6 +195,7 @@ async fn apply(
                 tracing::warn!(%error, "node: closing link after a bad acknowledgement");
                 return Applied::Close;
             }
+            runner.note_acked(seq);
         }
         other => {
             tracing::debug!(frame = ?other.channel(), "node: ignoring unexpected frame");

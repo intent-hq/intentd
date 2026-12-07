@@ -452,6 +452,48 @@ async fn a_launch_carries_the_local_session_meta_from_protocol_21() {
     f.node.shutdown();
 }
 
+/// A relaunch of a Claude Code agent on the same machine it already ran on
+/// carries `sessionMeta.load` even without `resumedFromDisk`, so a node
+/// `intentd` update can restore its recorded provider session via
+/// `session/load`.
+#[tokio::test]
+async fn a_same_machine_relaunch_carries_session_meta_load() {
+    let (f, mut link, _machine) = fixture().await;
+    let (agent, _view) = f.placed().await;
+    let store = f.services.store();
+    let mut session = store
+        .get_agent_session_with_transcript(&agent)
+        .await
+        .unwrap();
+    session.provider = Some("claude-code".into());
+    session.system_prompt = Some("RELAUNCH-META-MARKER".into());
+    store
+        .update_agent_session(&workspace(), &session)
+        .await
+        .unwrap();
+
+    // Mark the agent as having already started on this same machine.
+    let node_id = f.node.status().node_id;
+    crate::view::update(store, &workspace(), &agent, |view| {
+        view.launched_on = Some(node_id.clone());
+    })
+    .await
+    .unwrap();
+
+    let _runtime = f.port().runtime(&f.services, &agent).await.unwrap();
+    let launch = link
+        .expect(|frame| match frame {
+            LinkFrame::Launch(command) if command.agent_id == agent => Some(command),
+            _ => None,
+        })
+        .await;
+    assert!(!launch.resumed_from_disk);
+    let meta = launch.session_meta.expect("session meta");
+    let loaded = meta.load.expect("same-machine relaunch keeps meta.load");
+    assert_eq!(loaded["systemPrompt"], "RELAUNCH-META-MARKER", "{loaded:?}");
+    f.node.shutdown();
+}
+
 /// The placement change `Started` records is announced as `agent:updated`,
 /// so the agent channel pushes the agent's list row with `isolated`
 /// instead of leaving it at `pending` until the agent is opened (remote

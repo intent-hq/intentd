@@ -113,9 +113,10 @@ impl AgentSink {
     }
 
     /// The machine ended the agent without an exit record reaching head
-    /// (it revoked this backend's credential): it exits with `error`, so
-    /// waiting prompts fail and it is no longer live. A recorded exit wins.
-    fn end(&self, error: &str) {
+    /// (it revoked this backend's credential, or restarted without journaling
+    /// an exit): it exits with `error`, so waiting prompts fail and it is no
+    /// longer live. A recorded exit wins.
+    pub(crate) fn end(&self, error: &str) {
         let mut state = lock(&self.state);
         if state.exit.is_none() {
             state.exit = Some(Exit {
@@ -138,7 +139,7 @@ impl AgentSink {
     }
 
     /// Neither exited on the node nor stopped by head.
-    fn is_live(&self) -> bool {
+    pub(crate) fn is_live(&self) -> bool {
         let state = lock(&self.state);
         state.exit.is_none() && !state.closed
     }
@@ -235,6 +236,15 @@ impl Agents {
             .iter()
             .filter(|(_, sink)| sink.is_live())
             .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// The attached agents that are still live, with their current sinks.
+    pub(crate) fn live_sinks(&self) -> Vec<(AgentId, Arc<AgentSink>)> {
+        lock(&self.sinks)
+            .iter()
+            .filter(|(_, sink)| sink.is_live())
+            .map(|(id, sink)| (id.clone(), sink.clone()))
             .collect()
     }
 

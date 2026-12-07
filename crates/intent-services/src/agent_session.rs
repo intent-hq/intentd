@@ -208,6 +208,34 @@ pub(crate) const PROMPT_IDLE_TIMEOUT_STREAMED_SUFFIX: &str = "[turn streamed out
 pub(crate) const PROMPT_SUSPEND_INTERRUPT_PREFIX: &str =
     "session/prompt interrupted by system suspend:";
 
+/// `interrupted_agent.reason` tag for turns interrupted by a remote execution
+/// node shutting down or restarting (for example during a node `intentd`
+/// update). Resumed automatically when that node binds a new link.
+pub const NODE_RESTART_INTERRUPTED_REASON: &str = "node_restart";
+
+/// Prefix marking a `session/prompt` failure caused by a remote node shutting
+/// down or restarting: [`Services::run_prompt_turn`] already enrolled the turn
+/// as interrupted (partial persisted with [`InterruptReason::DaemonShutdown`] +
+/// `interrupted_agent` row tagged [`NODE_RESTART_INTERRUPTED_REASON`]) and
+/// emitted the interrupted terminal `agent:stream:end` instead of
+/// `agent:failed`, so the turn worker suppresses the terminal-failure path.
+pub(crate) const PROMPT_NODE_RESTART_INTERRUPT_PREFIX: &str =
+    "session/prompt interrupted by node shutdown:";
+
+/// Whether an ACP prompt error indicates that the remote execution node shut
+/// down or restarted (prefix-anchored so provider output quoting the code
+/// cannot false-trigger it).
+fn is_node_shutdown_transport_error(err: &AcpError) -> bool {
+    matches!(
+        err,
+        AcpError::Transport(msg)
+            if msg
+                .strip_prefix("node-agent-not-running: ")
+                .unwrap_or(msg)
+                .starts_with(intent_core::node_link::NODE_SHUTTING_DOWN_CODE)
+    )
+}
+
 /// Prefix of the auth-required `session/prompt` failure mapping
 /// (intent-hq/intent#3941): [`Services::run_prompt_turn`] surfaces such a
 /// failure as `Error::InvalidParams("session/prompt: provider \"…\" … is not
@@ -5407,6 +5435,27 @@ impl Services {
         // BEFORE the terminal emits below, so a redriven attempt never
         // flashes a failed turn at the FE. Any error after streamed content
         // keeps the existing terminal emit path unchanged.
+        // Remote node shutdown / restart interruption: the node stopped or
+        // refused this agent because the node daemon is shutting down (e.g. an
+        // intentd update), or restarted without journaling an exit. Enroll it
+        // as interrupted (suppressing both pre-output silent redrive into the
+        // shutting-down node and terminal failure) so it auto-resumes with the
+        // standard harness-interruption continuation once the node reconnects.
+        if matches!(&result, Err(e) if is_node_shutdown_transport_error(e)) {
+            let err = result.expect_err("node shutdown implies Err");
+            return self
+                .enroll_node_restart_interrupted_turn(
+                    agent_id,
+                    workspace_id,
+                    message_id,
+                    turn_started_at,
+                    blocks,
+                    tool_tally,
+                    turn_id,
+                    err,
+                )
+                .await;
+        }
         // A remote agent's automatic switch (quota failover, or the timed
         // return home) is unconfirmed until the node runs it: the node
         // starts the agent asynchronously, so a start failure (a backup not
@@ -6436,6 +6485,148 @@ impl Services {
                 services.resume_suspend_interrupted_agents().await;
             })
             .is_some()
+    }
+
+    pub(crate) fn schedule_node_restart_self_heal(
+        &self,
+        machine_id: String,
+        debounce: Duration,
+    ) -> bool {
+        let services = self.clone();
+        let tasks = (*self.settings_tasks).clone();
+        self.settings_tasks
+            .spawn_draining(async move {
+                tokio::select! {
+                    biased;
+                    () = tasks.closed() => return,
+                    () = tokio::time::sleep(debounce) => {}
+                }
+                services.resume_node_interrupted_agents(&machine_id).await;
+            })
+            .is_some()
+    }
+
+    /// Enroll a turn interrupted because its remote execution node shut down
+    /// or restarted. Persists the partial turn tagged
+    /// [`InterruptReason::DaemonShutdown`], writes an `interrupted_agent` row
+    /// tagged [`NODE_RESTART_INTERRUPTED_REASON`], emits the interrupted
+    /// `agent:stream:end` (never `agent:failed`), and registers the agent for
+    /// automatic resume once the node binds a new link (or schedules an
+    /// immediate debounced resume if the node has already reconnected).
+    #[expect(clippy::too_many_arguments)]
+    async fn enroll_node_restart_interrupted_turn(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        message_id: String,
+        started_at: String,
+        blocks: Vec<Value>,
+        tool_tally: ToolTallyCell,
+        turn_id: Option<&str>,
+        err: AcpError,
+    ) -> Result<StopReason> {
+        let correlation_id = message_id.clone();
+        let block_count = blocks.len();
+        let preview_text_blocks = text_block_strings(&blocks);
+        let live = LiveTurn {
+            message_id,
+            blocks,
+            final_text_block_open: false,
+            started_at,
+            last_activity_at: now_iso(),
+            last_activity_emit: None,
+            flush_pending: false,
+            flush_failed: false,
+            pending_prefix: None,
+            tool_tally,
+            held_text: None,
+        };
+        let interrupted_message_id = self
+            .flush_partial_turn_on_interruption(
+                agent_id,
+                live,
+                InterruptReason::DaemonShutdown,
+                None,
+                false,
+            )
+            .await
+            .appended_message_id()
+            .map(str::to_owned);
+        let prev_status = match self.store.get_agent_session_summary(agent_id).await {
+            Ok(session) => serde_json::to_string(&session.status)
+                .unwrap_or_else(|_| "\"active\"".to_string())
+                .trim_matches('"')
+                .to_string(),
+            Err(e) => {
+                tracing::debug!(
+                    agent = %agent_id,
+                    error = %e,
+                    "node-restart enrollment: session status lookup failed, defaulting prev_status=active"
+                );
+                "active".to_string()
+            }
+        };
+        match self
+            .store
+            .insert_interrupted_agent_with_reason(
+                agent_id,
+                workspace_id,
+                &prev_status,
+                &now_iso(),
+                Some(NODE_RESTART_INTERRUPTED_REASON),
+            )
+            .await
+        {
+            Ok(_) => {
+                if let Some(machine_id) = self
+                    .feature_remote_launch_port()
+                    .note_node_restart_interrupted(self, agent_id)
+                    .await
+                {
+                    let debounce = wake_resume_self_heal_debounce().min(Duration::from_millis(250));
+                    self.schedule_node_restart_self_heal(machine_id, debounce);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    agent = %agent_id,
+                    workspace_id = %workspace_id.0,
+                    error = %e,
+                    "failed to enroll node-restart-interrupted agent row"
+                );
+            }
+        }
+        let mut end_data = json!({
+            "agentId": agent_id.0,
+            "stopReason": "interrupted",
+            "interruptReason": InterruptReason::DaemonShutdown.as_str(),
+        });
+        if let Some(ref mid) = interrupted_message_id {
+            end_data["messageId"] = json!(mid);
+        }
+        if let Some(tid) = turn_id {
+            end_data["turnId"] = json!(tid);
+        }
+        stamp_preview_fields(&mut end_data, &preview_text_blocks);
+        trace_stream_lifecycle(
+            Some(correlation_id.as_str()),
+            "message",
+            "agent_stream_end",
+            None,
+            block_count,
+            "interrupted",
+        );
+        self.publish_agent_event(workspace_id, agent_id, AGENT_STREAM_END, end_data)
+            .await;
+        self.flush_deferred_attention(agent_id, workspace_id).await;
+        tracing::info!(
+            agent = %agent_id,
+            error = %err,
+            "turn interrupted by node shutdown — enrolled for reconnect resume"
+        );
+        Err(Error::Internal(format!(
+            "{PROMPT_NODE_RESTART_INTERRUPT_PREFIX} {err}"
+        )))
     }
 
     /// Enroll a sleep-induced turn failure: a transient upstream disconnect or
