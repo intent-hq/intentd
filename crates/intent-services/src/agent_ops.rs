@@ -7676,7 +7676,11 @@ impl Services {
                 view = stored;
             }
         }
-        if let Some(notice) = intent_core::remote_launch::sub_agent_notice(&view) {
+        if let Some(notice) = intent_core::remote_launch::sub_agent_notice(
+            &view,
+            workspace_id.as_str(),
+            agent_id.as_str(),
+        ) {
             if let Some(obj) = created.as_object_mut() {
                 obj.insert("notice".into(), json!(notice));
             }
