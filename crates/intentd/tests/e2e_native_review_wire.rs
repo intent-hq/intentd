@@ -1021,6 +1021,9 @@ fn execute_query(h: &Harness, p: &Value, action: &str) -> Value {
 fn reconcile_query(h: &Harness, p: &Value) -> Value {
     json!({"workspaceId":h.workspace,"root":p["reviewOperation"]["root"],"operationId":p["reviewOperation"]["operationId"]})
 }
+// macOS libgit2 uses SecureTransport, which trusts only the Keychain, so the
+// fixture CA (SSL_CERT_FILE / http.sslCAInfo) cannot reach the HTTPS push.
+#[cfg(not(target_os = "macos"))]
 #[tokio::test]
 async fn native_review_real_cold_uds_wss_commit_https_push_ready_create_and_receipts() {
     if run_in_tls_process(
@@ -5429,18 +5432,22 @@ mod startup_milestones {
         );
         assert!(!read(&bytes).complete);
         assert!(String::from_utf8_lossy(&bytes).contains("\"overflow\":"));
-        let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
-        let session = Session::with_file(full);
-        let original: Result<(), u8> = result(Phase::Runtime, || Err(23));
-        assert_eq!(original, Err(23));
-        let counters = STATE.with(|s| {
-            let s = s.borrow();
-            let s = s.as_ref().unwrap();
-            (s.counts.io, s.counts.dropped, s.failed)
-        });
-        eprintln!("startup real write failure: {counters:?}");
-        assert!(counters.0 > 0 && counters.1 > 0 && counters.2);
-        drop(session);
+        // /dev/full (every write fails with ENOSPC) is Linux-only.
+        #[cfg(target_os = "linux")]
+        {
+            let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+            let session = Session::with_file(full);
+            let original: Result<(), u8> = result(Phase::Runtime, || Err(23));
+            assert_eq!(original, Err(23));
+            let counters = STATE.with(|s| {
+                let s = s.borrow();
+                let s = s.as_ref().unwrap();
+                (s.counts.io, s.counts.dropped, s.failed)
+            });
+            eprintln!("startup real write failure: {counters:?}");
+            assert!(counters.0 > 0 && counters.1 > 0 && counters.2);
+            drop(session);
+        }
     }
     #[test]
     fn native_startup_milestones_destination_and_lifetime() {

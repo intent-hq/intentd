@@ -210,9 +210,11 @@ fn client_config(fingerprint: &str) -> Arc<ClientConfig> {
 /// The returned guard removes the dir on drop (including on panic); set
 /// `INTENTD_TEST_KEEP_TMP` (non-empty) to keep it around for debugging.
 fn test_tempdir(prefix: &str) -> tempfile::TempDir {
+    // Canonical root: macOS temp folders sit under the /var symlink.
+    let root = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp root");
     let mut dir = tempfile::Builder::new()
         .prefix(prefix)
-        .tempdir()
+        .tempdir_in(root)
         .expect("create test tempdir");
     if std::env::var_os("INTENTD_TEST_KEEP_TMP").is_some_and(|v| !v.is_empty()) {
         dir.disable_cleanup(true);
