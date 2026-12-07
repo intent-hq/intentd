@@ -8975,24 +8975,30 @@ impl Services {
                 // startup recovery, so the replay window must not reach it.
                 let mut lag = completion_lag::CompletionLagState::new(now_iso());
                 while let Some(delivery) = sub.recv_delivery().await {
-                    let events = match delivery {
-                        Delivery::Batch(events) => events,
+                    match delivery {
+                        Delivery::Batch(events) => {
+                            for event in events {
+                                if lag.first_sighting(&event) {
+                                    services.handle_completion_event(&event).await;
+                                }
+                            }
+                        }
                         // The ring dropped events at this point. Completions
                         // are logged before broadcast: replay the ones this
-                        // loop has not handled (the seen set also skips
-                        // replayed events still queued behind this marker).
+                        // loop has not handled. The lag state also skips the
+                        // live copies of replayed rows still queued behind
+                        // this marker.
                         Delivery::Lagged(skipped) => {
                             tracing::warn!(skipped, "completion delivery loop lagged; replaying completions from the event log");
-                            services.completion_events_for_replay(&lag).await
+                            let events = services.completion_events_for_replay(&lag).await;
+                            lag.replay_read_at(now_iso());
+                            for event in events {
+                                if lag.first_replay_sighting(&event) {
+                                    services.handle_completion_event(&event).await;
+                                }
+                            }
                         }
-                        Delivery::Fence(_) | Delivery::Monitor(_) | Delivery::HistoryChanged => {
-                            continue;
-                        }
-                    };
-                    for event in events {
-                        if lag.first_sighting(&event) {
-                            services.handle_completion_event(&event).await;
-                        }
+                        Delivery::Fence(_) | Delivery::Monitor(_) | Delivery::HistoryChanged => {}
                     }
                 }
             })

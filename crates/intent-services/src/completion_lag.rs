@@ -40,12 +40,23 @@ const REPLAY_PAGE: i64 = 256;
 /// Forgetting by count instead could let a replay handle a report-less
 /// `agent:idle` twice and fire a watch re-armed since (no report identity
 /// guards it).
+///
+/// A replay also reads ahead of the lag marker: rows whose live copies are
+/// still queued behind it. Those ids are kept in `replayed`, apart from the
+/// time-based forgetting, until no copy can still arrive. The writer
+/// broadcasts in commit order, and every replayed row was committed before
+/// the replay's read finished (`replayed_through`), so a live event stamped
+/// after that point was committed, and broadcast, after every copy.
 pub(crate) struct CompletionLagState {
     started_at: String,
     newest: Option<String>,
     seen: HashSet<String>,
     /// `(timestamp, id)` in handling order, for forgetting old ids.
     order: VecDeque<(String, String)>,
+    /// Ids handled by a replay whose live copy may still be queued.
+    replayed: HashSet<String>,
+    /// When the latest replay's log read finished.
+    replayed_through: Option<String>,
 }
 
 impl CompletionLagState {
@@ -55,11 +66,54 @@ impl CompletionLagState {
             newest: None,
             seen: HashSet::new(),
             order: VecDeque::new(),
+            replayed: HashSet::new(),
+            replayed_through: None,
         }
     }
 
-    /// Record `event` as handled; `false` when it was handled already.
+    /// A live event from the subscription: `true` when the loop must handle
+    /// it, `false` when it was handled already (live or by a replay).
     pub(crate) fn first_sighting(&mut self, event: &Event) -> bool {
+        if self.replayed.remove(&event.id) {
+            return false;
+        }
+        if self
+            .replayed_through
+            .as_deref()
+            .is_some_and(|through| event.timestamp.as_str() > through)
+        {
+            // Committed after the replay read, so every queued copy of a
+            // replayed row has already been delivered.
+            self.replayed.clear();
+            self.replayed_through = None;
+        }
+        self.record(event)
+    }
+
+    /// Mark the end of a replay's log read; call it right after the read,
+    /// before handling its rows.
+    pub(crate) fn replay_read_at(&mut self, at: String) {
+        if self
+            .replayed_through
+            .as_deref()
+            .is_none_or(|through| at.as_str() > through)
+        {
+            self.replayed_through = Some(at);
+        }
+    }
+
+    /// A row read by a replay: `true` when the loop must handle it. A handled
+    /// row is remembered until its live copy (if any) has drained.
+    pub(crate) fn first_replay_sighting(&mut self, event: &Event) -> bool {
+        if !self.record(event) {
+            return false;
+        }
+        self.replayed.insert(event.id.clone());
+        true
+    }
+
+    /// Record `event` as handled; `false` when it was handled already.
+    fn record(&mut self, event: &Event) -> bool {
         if !self.seen.insert(event.id.clone()) {
             return false;
         }
@@ -195,6 +249,46 @@ mod tests {
         assert!(!state.seen.contains("old"), "an unreadable id is forgotten");
         assert!(state.seen.contains("mid"), "a readable id is kept");
         assert!(old.timestamp < state.replay_since());
+    }
+
+    /// A replay spanning more than the skew window: handling its newer rows
+    /// forgets the older ids for re-reads, but their live copies still
+    /// queued behind the lag marker must not be handled again (a report-less
+    /// idle would fire a watch re-armed after the replay).
+    #[test]
+    fn queued_copies_of_a_long_replay_are_not_handled_again() {
+        let mut state = CompletionLagState::new("2026-01-01T00:00:00.000000000Z".into());
+        let old = event("old", "2026-01-01T00:00:10.000000000Z");
+        let new = event("new", "2026-01-01T00:02:00.000000000Z");
+        state.replay_read_at("2026-01-01T00:02:01.000000000Z".into());
+        assert!(state.first_replay_sighting(&old));
+        assert!(state.first_replay_sighting(&new));
+        assert!(
+            !state.seen.contains("old"),
+            "the newer row moved the window past the older one"
+        );
+        // The live copies drain after the replay.
+        assert!(!state.first_sighting(&old), "queued copy of an old row");
+        assert!(!state.first_sighting(&new), "queued copy of a new row");
+        // A row committed after the read but stamped before it is still new.
+        let late = event("late", "2026-01-01T00:02:00.500000000Z");
+        assert!(state.first_sighting(&late));
+        // An event stamped after the read proves the copies have drained.
+        let next = event("next", "2026-01-01T00:02:05.000000000Z");
+        assert!(state.first_sighting(&next));
+        assert!(state.replayed.is_empty());
+        assert!(state.replayed_through.is_none());
+    }
+
+    #[test]
+    fn a_later_replay_keeps_the_later_read_boundary() {
+        let mut state = CompletionLagState::new("2026-01-01T00:00:00.000000000Z".into());
+        state.replay_read_at("2026-01-01T00:01:00.000000000Z".into());
+        state.replay_read_at("2026-01-01T00:00:30.000000000Z".into());
+        assert_eq!(
+            state.replayed_through.as_deref(),
+            Some("2026-01-01T00:01:00.000000000Z")
+        );
     }
 
     #[test]
