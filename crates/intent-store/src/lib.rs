@@ -146,7 +146,7 @@ mod job_repo;
 mod keyed_job_repo;
 pub use forge_budget_repo::{
     forge_pause_deadline_rfc3339, ForgeBudgetPolicy, ForgeBudgetStatus, ForgeGrant,
-    ForgePauseChange, ForgeProbe, FORGE_BUDGET_MAX_PAUSE, FORGE_BUDGET_MAX_WAIT,
+    ForgePauseChange, ForgeProbe, ForgeWaitingTake, FORGE_BUDGET_MAX_PAUSE, FORGE_BUDGET_MAX_WAIT,
     FORGE_PROBE_MAX_RESET,
 };
 pub use job_repo::{

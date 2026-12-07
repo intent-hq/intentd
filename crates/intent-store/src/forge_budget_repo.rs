@@ -6,6 +6,14 @@
 //!   tokens for the time since the last refill, then grants the cost or
 //!   says how long to wait. [`Store::settle_forge_budget`] refunds or
 //!   charges the difference once the run counted its real requests.
+//! - **A waiting list.** A denied take of at least `policy.hold_min_cost`
+//!   (a repository list) marks the row with its cost until its wait plus
+//!   `policy.hold_ttl`, renewed by each denied retry. While the mark lives,
+//!   a smaller take is granted only if the bucket keeps the list's cost
+//!   after it, so steady small takes cannot keep a list waiting forever;
+//!   with no list waiting, small takes have the whole bucket. A granted
+//!   take at least as large clears the mark, and a waiter that stopped
+//!   retrying stops holding small takes back once its mark expires.
 //! - **Refill rate.** `policy.rate_per_hour`, lowered while a fresh quota
 //!   probe says the forge's remaining quota cannot serve it: at most
 //!   `share_percent` of the probed `remaining`, spread over the time the
@@ -57,6 +65,15 @@ pub struct ForgeBudgetPolicy {
     pub share_percent: u64,
     /// How long a probe lowers the rate after it was recorded.
     pub probe_fresh_for: Duration,
+    /// A take of at least this cost is a list take: when it is denied it
+    /// marks the row as waiting, and while the mark lives a smaller take
+    /// is granted only if the bucket keeps the waiting cost after it, so
+    /// steady small takes cannot keep a list waiting forever.
+    pub hold_min_cost: u64,
+    /// How long a waiting mark outlives the wait its denial reported. Each
+    /// denied retry renews it; a waiter that stopped retrying (its process
+    /// died) stops holding small takes back once it expires.
+    pub hold_ttl: Duration,
 }
 
 /// The answer to a take.
@@ -113,8 +130,22 @@ pub struct ForgeBudgetStatus {
     pub probe_claimed_at_ms: Option<i64>,
     /// The last recorded probe (all `None` before one, or after a failed one).
     pub probe: ForgeProbe,
+    /// The list take waiting for tokens, while its mark is live.
+    pub waiting: Option<ForgeWaitingTake>,
     /// The database clock at the read.
     pub now_ms: i64,
+}
+
+/// A denied list take's mark on a forge budget row
+/// ([`ForgeBudgetPolicy::hold_min_cost`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForgeWaitingTake {
+    /// The waiting take's cost: smaller takes leave this many tokens.
+    pub cost: u64,
+    /// When the mark was first set (Unix milliseconds).
+    pub since_ms: i64,
+    /// When the mark expires unless a denied retry renews it.
+    pub until_ms: i64,
 }
 
 impl ForgeBudgetStatus {
@@ -138,6 +169,9 @@ pub(crate) struct BudgetRow {
     pub(crate) probe_remaining: Option<i64>,
     pub(crate) probe_limit: Option<i64>,
     pub(crate) probe_reset_at_ms: Option<i64>,
+    pub(crate) waiting_cost: Option<i64>,
+    pub(crate) waiting_since_ms: Option<i64>,
+    pub(crate) waiting_until_ms: Option<i64>,
 }
 
 impl BudgetRow {
@@ -153,6 +187,9 @@ impl BudgetRow {
         probe_remaining: None,
         probe_limit: None,
         probe_reset_at_ms: None,
+        waiting_cost: None,
+        waiting_since_ms: None,
+        waiting_until_ms: None,
     };
 
     pub(crate) fn status(&self, now_ms: i64) -> ForgeBudgetStatus {
@@ -170,7 +207,26 @@ impl BudgetRow {
                     .probe_reset_at_ms
                     .and_then(|ms| u64::try_from(ms / 1000).ok()),
             },
+            waiting: self.waiting(now_ms),
             now_ms,
+        }
+    }
+
+    /// The waiting mark, while it is live at `now_ms`.
+    pub(crate) fn waiting(&self, now_ms: i64) -> Option<ForgeWaitingTake> {
+        match (
+            self.waiting_cost,
+            self.waiting_since_ms,
+            self.waiting_until_ms,
+        ) {
+            (Some(cost), Some(since_ms), Some(until_ms)) if until_ms > now_ms => {
+                Some(ForgeWaitingTake {
+                    cost: u64::try_from(cost).unwrap_or(0),
+                    since_ms,
+                    until_ms,
+                })
+            }
+            _ => None,
         }
     }
 }
@@ -271,6 +327,13 @@ pub(crate) mod rules {
     /// and leaves it negative, at least `-capacity`), else reports the
     /// wait. A pause in force denies first; tokens keep refilling during
     /// a pause, as the forge's window resets behind it.
+    ///
+    /// While a list take waits (its live mark, see
+    /// [`ForgeBudgetPolicy::hold_min_cost`]), a smaller take must also
+    /// leave the list's cost in the bucket (capped at capacity), and its
+    /// wait ends no later than the mark's expiry. A denied list take sets
+    /// or renews the mark until its wait plus `hold_ttl`; a granted take at
+    /// least as large clears it, and an expired mark is cleared.
     pub(crate) fn take(
         row: &mut BudgetRow,
         policy: &ForgeBudgetPolicy,
@@ -281,10 +344,20 @@ pub(crate) mod rules {
         if let Some(until) = row.paused_until_ms.filter(|until| *until > now) {
             return ForgeGrant::Paused(ms_duration(until - now));
         }
-        let cost = as_f64(cost);
-        let need = cost.min(as_f64(policy.capacity));
+        let mark = row.waiting(now);
+        if mark.is_none() {
+            clear_waiting(row);
+        }
+        let capacity = as_f64(policy.capacity);
+        let need = as_f64(cost).min(capacity);
+        // A smaller take leaves the waiting list's cost behind.
+        let held_by = mark.filter(|mark| cost < mark.cost);
+        let need = held_by.map_or(need, |mark| (need + as_f64(mark.cost)).min(capacity));
         if row.tokens >= need {
-            row.tokens = (row.tokens - cost).max(-as_f64(policy.capacity));
+            row.tokens = (row.tokens - as_f64(cost)).max(-capacity);
+            if mark.is_some_and(|mark| cost >= mark.cost) {
+                clear_waiting(row);
+            }
             return ForgeGrant::Granted { tokens: row.tokens };
         }
         let (rate, lowered_until) = refill_rate(row, policy, now);
@@ -300,7 +373,28 @@ pub(crate) mod rules {
             let stale_in = (at - now) as f64;
             wait_ms = wait_ms.min(stale_in);
         }
-        ForgeGrant::Wait(wait(wait_ms))
+        // A held take comes back when the mark expires.
+        if let Some(mark) = held_by {
+            #[expect(clippy::cast_precision_loss, reason = "milliseconds")]
+            let expires_in = (mark.until_ms - now) as f64;
+            wait_ms = wait_ms.min(expires_in);
+        }
+        let wait = wait(wait_ms);
+        if cost >= policy.hold_min_cost && held_by.is_none() {
+            row.waiting_cost = Some(i64::try_from(cost).unwrap_or(i64::MAX));
+            row.waiting_since_ms = Some(mark.map_or(now, |mark| mark.since_ms));
+            row.waiting_until_ms = Some(
+                now.saturating_add(duration_ms(wait))
+                    .saturating_add(duration_ms(policy.hold_ttl)),
+            );
+        }
+        ForgeGrant::Wait(wait)
+    }
+
+    fn clear_waiting(row: &mut BudgetRow) {
+        row.waiting_cost = None;
+        row.waiting_since_ms = None;
+        row.waiting_until_ms = None;
     }
 
     /// Refunds `reserved - used` (or charges the overrun), keeping the
@@ -602,7 +696,9 @@ impl Store {
     /// Takes `cost` tokens from forge budget `key` before a background
     /// job's forge calls: refills it under `policy`, then grants, or
     /// reports the wait (too few tokens) or the pause in force. A denied
-    /// take deducts nothing. An owner write.
+    /// take deducts nothing; a denied list take marks the row as waiting
+    /// and smaller takes leave its cost (see the module docs). An owner
+    /// write.
     ///
     /// # Errors
     ///
@@ -823,11 +919,15 @@ fn row_from_sqlite(r: &sqlx::sqlite::SqliteRow) -> BudgetRow {
         probe_remaining: r.get("probe_remaining"),
         probe_limit: r.get("probe_limit"),
         probe_reset_at_ms: r.get("probe_reset_at"),
+        waiting_cost: r.get("waiting_cost"),
+        waiting_since_ms: r.get("waiting_since"),
+        waiting_until_ms: r.get("waiting_until"),
     }
 }
 
 const SQLITE_COLUMNS: &str = "tokens, refilled_at, paused_until, pause_early_lift, probed_at, \
-     probe_claimed_at, probe_remaining, probe_limit, probe_reset_at";
+     probe_claimed_at, probe_remaining, probe_limit, probe_reset_at, waiting_cost, \
+     waiting_since, waiting_until";
 
 impl crate::SqliteStore {
     pub(crate) async fn forge_budget_write(
@@ -853,14 +953,16 @@ impl crate::SqliteStore {
                 sqlx::query(
                     "INSERT INTO forge_budget (forge_key, tokens, refilled_at, paused_until, \
                      pause_early_lift, probed_at, probe_claimed_at, probe_remaining, probe_limit, \
-                     probe_reset_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     probe_reset_at, waiting_cost, waiting_since, waiting_until, updated_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                      ON CONFLICT (forge_key) DO UPDATE SET tokens = excluded.tokens, \
                      refilled_at = excluded.refilled_at, paused_until = excluded.paused_until, \
                      pause_early_lift = excluded.pause_early_lift, probed_at = excluded.probed_at, \
                      probe_claimed_at = excluded.probe_claimed_at, \
                      probe_remaining = excluded.probe_remaining, \
                      probe_limit = excluded.probe_limit, probe_reset_at = excluded.probe_reset_at, \
-                     updated_at = excluded.updated_at",
+                     waiting_cost = excluded.waiting_cost, waiting_since = excluded.waiting_since, \
+                     waiting_until = excluded.waiting_until, updated_at = excluded.updated_at",
                 )
                 .bind(key)
                 .bind(budget.tokens)
@@ -872,6 +974,9 @@ impl crate::SqliteStore {
                 .bind(budget.probe_remaining)
                 .bind(budget.probe_limit)
                 .bind(budget.probe_reset_at_ms)
+                .bind(budget.waiting_cost)
+                .bind(budget.waiting_since_ms)
+                .bind(budget.waiting_until_ms)
                 .bind(now)
                 .execute(&mut *tx)
                 .await
@@ -915,6 +1020,8 @@ mod tests {
             capacity: 100,
             share_percent: 50,
             probe_fresh_for: Duration::from_secs(300),
+            hold_min_cost: 40,
+            hold_ttl: Duration::from_secs(360),
         }
     }
 
@@ -1247,5 +1354,131 @@ mod tests {
             "the interval restarts at the record"
         );
         assert!(claim_probe(&mut row, now + 70_000, interval));
+    }
+
+    fn granted(grant: ForgeGrant) -> bool {
+        matches!(grant, ForgeGrant::Granted { .. })
+    }
+
+    // Small takes (3 tokens, twelve a second against a refill of one a
+    // second) keep the bucket near empty. A list (40) retrying once a minute
+    // must still be served within a bounded time: its first denial marks
+    // the row and the small takes leave its cost in the bucket.
+    #[test]
+    fn a_waiting_list_is_served_within_a_bounded_time_under_steady_small_takes() {
+        let start = HOUR_MS;
+        let mut row = full(start);
+        row.tokens = 0.0;
+        let mut served_at = None;
+        let mut now = start;
+        while now <= start + 10 * 60_000 {
+            if (now - start) % 60_000 == 0 && granted(take(&mut row, &policy(), now, 40)) {
+                served_at = Some(now - start);
+                break;
+            }
+            take(&mut row, &policy(), now, 3);
+            now += 250;
+        }
+        let served_at = served_at.expect("the list was never served under steady small takes");
+        // 40 tokens at one a second, served at the next minute's retry.
+        assert!(served_at <= 60_000, "served after {served_at} ms");
+        assert_eq!(row.waiting(now), None, "a served list clears its mark");
+    }
+
+    #[test]
+    fn small_takes_keep_full_burst_while_no_list_waits() {
+        let now = HOUR_MS;
+        let mut row = full(now);
+        let mut grants = 0;
+        while granted(take(&mut row, &policy(), now, 3)) {
+            grants += 1;
+        }
+        assert_eq!(grants, 33, "the whole bucket (100) in takes of 3");
+        // After a list was served, small takes have the whole bucket again.
+        let mut row = full(now);
+        row.tokens = 10.0;
+        assert!(matches!(
+            take(&mut row, &policy(), now, 40),
+            ForgeGrant::Wait(_)
+        ));
+        assert!(row.waiting(now).is_some());
+        let later = now + 30_000;
+        assert!(granted(take(&mut row, &policy(), later, 40)));
+        assert_eq!(row.waiting(later), None);
+        row.tokens = 9.0;
+        let mut grants = 0;
+        while granted(take(&mut row, &policy(), later, 3)) {
+            grants += 1;
+        }
+        assert_eq!(grants, 3, "down to zero with no list waiting");
+    }
+
+    #[test]
+    fn a_denied_list_marks_the_row_and_holds_only_smaller_takes() {
+        let now = HOUR_MS;
+        let mut row = full(now);
+        row.tokens = 10.0;
+        assert_eq!(
+            take(&mut row, &policy(), now, 40),
+            ForgeGrant::Wait(Duration::from_secs(30))
+        );
+        assert_eq!(
+            row.waiting(now),
+            Some(ForgeWaitingTake {
+                cost: 40,
+                since_ms: now,
+                until_ms: now + 30_000 + 360_000,
+            })
+        );
+        // A small take must leave 40: it waits for 43, 33 s away.
+        assert_eq!(
+            take(&mut row, &policy(), now, 3),
+            ForgeGrant::Wait(Duration::from_secs(33)),
+            "a held take deducts nothing"
+        );
+        assert!((row.tokens - 10.0).abs() < f64::EPSILON);
+        // A renewed denial keeps the first denial's time.
+        let retry = now + 5_000;
+        assert!(matches!(
+            take(&mut row, &policy(), retry, 40),
+            ForgeGrant::Wait(_)
+        ));
+        let mark = row.waiting(retry).expect("still waiting");
+        assert_eq!(mark.since_ms, now);
+        assert_eq!(mark.until_ms, retry + 25_000 + 360_000);
+        // Once the bucket keeps the list's cost after it, a small take goes.
+        let refilled = now + 33_000;
+        assert!(granted(take(&mut row, &policy(), refilled, 3)));
+        assert!(granted(take(&mut row, &policy(), refilled, 40)));
+    }
+
+    #[test]
+    fn an_abandoned_list_mark_expires() {
+        let now = HOUR_MS;
+        let mut row = full(now);
+        row.tokens = 0.0;
+        assert!(matches!(
+            take(&mut row, &policy(), now, 40),
+            ForgeGrant::Wait(_)
+        ));
+        let until = row.waiting(now).expect("marked").until_ms;
+        // The waiter never retries. Before the expiry, a held take's wait
+        // ends no later than the expiry.
+        row.tokens = 10.0;
+        row.refilled_at_ms = until - 1_000;
+        assert_eq!(
+            take(&mut row, &policy(), until - 1_000, 3),
+            ForgeGrant::Wait(Duration::from_secs(1))
+        );
+        // After it, small takes drain the bucket as if no list waited.
+        row.tokens = 10.0;
+        row.refilled_at_ms = until;
+        let mut grants = 0;
+        while granted(take(&mut row, &policy(), until, 3)) {
+            grants += 1;
+        }
+        assert_eq!(grants, 3);
+        assert_eq!(row.waiting(until), None);
+        assert_eq!(row.waiting_cost, None, "an expired mark is cleared");
     }
 }
