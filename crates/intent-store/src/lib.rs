@@ -137,11 +137,16 @@ mod draft_repo;
 mod event_repo;
 mod event_subscription_repo;
 mod executor_repo;
+mod forge_budget_repo;
 mod hook_repo;
 mod host_membership_repo;
 mod idempotency_repo;
 mod job_repo;
 mod keyed_job_repo;
+pub use forge_budget_repo::{
+    ForgeBudgetPolicy, ForgeBudgetStatus, ForgeGrant, ForgePauseChange, ForgeProbe,
+    FORGE_BUDGET_MAX_WAIT,
+};
 pub use job_repo::{
     job_retry_delay, DueJob, JobResult, JobRun, JobSeed, JobState, JobStatus, JOB_DELAY_MAX,
     JOB_ERROR_MAX_BYTES, JOB_LEASE_SCOPE_PREFIX,
