@@ -261,7 +261,7 @@ async fn apply_setup_retry(
     Some(LinkFrame::SetupRetryReply(reply))
 }
 
-/// Apply a `workerStop` frame (nodeProtocol 25, §5.5b) for `binding`'s
+/// Apply a `workerStop` frame (nodeProtocol 26, §5.5b) for `binding`'s
 /// session and build its `workerStopReply`. A replaced link stops and answers
 /// nothing.
 async fn apply_worker_stop(
@@ -463,7 +463,7 @@ pub(super) async fn serve_link(
                     }
                 });
             }
-            // Stops one provider background worker (§5.5b, nodeProtocol 25).
+            // Stops one provider background worker (§5.5b, nodeProtocol 26).
             LinkEvent::Frame(LinkFrame::WorkerStop(stop)) if protocol >= AGENT_WORKERS_PROTOCOL => {
                 let link = link.clone();
                 let runner = runner.clone();

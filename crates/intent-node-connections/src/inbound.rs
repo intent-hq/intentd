@@ -56,7 +56,7 @@ pub trait LinkView: Send + Sync {
     fn watch_backup_warning(&self, home_id: &HomeId, wait: BoxFuture<'static, ()>);
 
     /// Ask the machine to stop one remote agent's §5.5b background worker
-    /// (nodeProtocol 25).
+    /// (nodeProtocol 26).
     fn worker_stop(
         &self,
         stop: WorkerStop,
@@ -149,7 +149,7 @@ pub trait NodeInbound: Send + Sync + 'static {
     ) -> BoxFuture<'a, ()>;
 
     /// A remote agent's provider session initialized for §5.5b worker
-    /// observations (nodeProtocol 25).
+    /// observations (nodeProtocol 26).
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors JournalBody::WorkerSession fields"
@@ -165,7 +165,7 @@ pub trait NodeInbound: Send + Sync + 'static {
         negotiated: bool,
     ) -> BoxFuture<'a, ()>;
 
-    /// One diverted §5.5b worker frame from a remote agent (nodeProtocol 25).
+    /// One diverted §5.5b worker frame from a remote agent (nodeProtocol 26).
     fn agent_worker_event<'a>(
         &'a self,
         agent_id: &'a AgentId,

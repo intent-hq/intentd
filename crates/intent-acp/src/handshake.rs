@@ -112,7 +112,7 @@ pub async fn handshake_within(
 
 /// [`handshake_within`] with optional AIR `asyncTasks` capability request for
 /// §5.5b provider worker observations (used by remote executors on
-/// `nodeProtocol 25+`).
+/// `nodeProtocol 26+`).
 ///
 /// # Errors
 ///

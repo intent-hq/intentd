@@ -569,7 +569,7 @@ impl Projection {
 }
 
 /// Remote stop callback for a §5.5b worker running on another machine
-/// (nodeProtocol 25, intent-hq/intent#10944): takes
+/// (nodeProtocol 26, intent-hq/intent#10944): takes
 /// `(connection_generation, session_id, async_task_id)` and returns whether
 /// the remote provider confirmed `stopped: true`.
 pub type RemoteWorkerStopper = Arc<
@@ -655,7 +655,7 @@ impl AgentWorkers {
     }
 
     /// Start a new generation for a remote agent's provider session
-    /// (nodeProtocol 25, intent-hq/intent#10944).
+    /// (nodeProtocol 26, intent-hq/intent#10944).
     pub(crate) fn begin_remote(
         &self,
         scope: Scope,

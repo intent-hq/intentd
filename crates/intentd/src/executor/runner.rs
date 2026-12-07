@@ -760,7 +760,7 @@ struct Agent {
     /// The forge token value its current process was spawned with
     /// (nodeProtocol 15), masked machine-wide while held.
     forge_lease: Mutex<Option<super::forge::SpawnLease>>,
-    /// Live §5.5b worker connection state on this node (nodeProtocol 25):
+    /// Live §5.5b worker connection state on this node (nodeProtocol 26):
     /// answers `workerStop` and counts running background workers for
     /// `Runner::work()`.
     workers: Arc<Mutex<AgentWorkerState>>,
@@ -1307,7 +1307,7 @@ enum Mark {
     /// The load answered: drop what it still replays until the provider
     /// is quiet, then acknowledge.
     Replayed { ack: Option<oneshot::Sender<()>> },
-    /// nodeProtocol 25: provider session initialized for §5.5b workers.
+    /// nodeProtocol 26: provider session initialized for §5.5b workers.
     WorkerSession {
         connection_generation: String,
         acp_session_id: String,
@@ -1315,7 +1315,7 @@ enum Mark {
         adapter_version: Option<String>,
         negotiated: bool,
     },
-    /// nodeProtocol 25: one diverted §5.5b worker frame.
+    /// nodeProtocol 26: one diverted §5.5b worker frame.
     WorkerEvent {
         connection_generation: String,
         session_id: Option<String>,
@@ -1795,7 +1795,7 @@ impl Runner {
         }
     }
 
-    /// Answer a backend's `workerStop` frame (nodeProtocol 25,
+    /// Answer a backend's `workerStop` frame (nodeProtocol 26,
     /// intent-hq/intent#10944) by forwarding `_session/async_task/stop` to
     /// the agent's live provider connection when the generation still matches.
     pub(super) async fn stop_worker(&self, stop: WorkerStop) -> WorkerStopReply {

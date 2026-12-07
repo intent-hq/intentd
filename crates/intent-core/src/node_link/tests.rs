@@ -97,11 +97,11 @@ fn the_daemon_to_daemon_link_speaks_protocols_7_to_16() {
     // homes, 20 run exit reasons, 21 the provider session `_meta`, 22 the
     // setup retry, 23 `forge` in a home, 24 the GitLab token and forge; a
     // protocol-7 peer still binds and runs agents.
-    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 25 });
+    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 26 });
     assert_eq!(SETUP_RETRY_PROTOCOL, 22);
     assert_eq!(HOME_FORGE_PROTOCOL, 23);
     assert_eq!(GITLAB_FORGE_PROTOCOL, 24);
-    assert_eq!(AGENT_WORKERS_PROTOCOL, 25);
+    assert_eq!(AGENT_WORKERS_PROTOCOL, 26);
     assert_eq!(ONE_SHOT_PROTOCOL, 18);
     assert_eq!(SCRIPT_PROTOCOL, 8);
     assert_eq!(FINAL_STOP_PROTOCOL, 9);

@@ -409,7 +409,7 @@ pub struct Shared {
         >,
     >,
     /// Waiting for the machine's `workerStopReply`, by request id
-    /// (nodeProtocol 25).
+    /// (nodeProtocol 26).
     worker_stop_waiters: Mutex<
         HashMap<
             intent_core::node_link::LinkId,

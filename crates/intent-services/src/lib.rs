@@ -17263,7 +17263,7 @@ impl Services {
         &self.agent_workers
     }
 
-    /// Record a remote agent's initialized §5.5b worker session (nodeProtocol 25,
+    /// Record a remote agent's initialized §5.5b worker session (nodeProtocol 26,
     /// intent-hq/intent#10944) and broadcast the updated snapshot.
     #[doc(hidden)]
     #[expect(
@@ -17302,7 +17302,7 @@ impl Services {
         self.publish_workers_snapshot(snapshot);
     }
 
-    /// Ingest one remote agent's §5.5b worker event (nodeProtocol 25,
+    /// Ingest one remote agent's §5.5b worker event (nodeProtocol 26,
     /// intent-hq/intent#10944) and broadcast if state changed.
     #[doc(hidden)]
     pub fn remote_worker_event(

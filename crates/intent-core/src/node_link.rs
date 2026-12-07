@@ -82,17 +82,17 @@ fn is_false(value: &bool) -> bool {
 /// 22 adds the setup retry ([`SETUP_RETRY_PROTOCOL`]); 23 adds `forge` for
 /// a top-level agent in a home checkout ([`HOME_FORGE_PROTOCOL`]); 24
 /// adds the backend's GitLab token and a GitLab `forge`
-/// ([`GITLAB_FORGE_PROTOCOL`]); 25 adds provider background worker forwarding
-/// ([`AGENT_WORKERS_PROTOCOL`]);
+/// ([`GITLAB_FORGE_PROTOCOL`]); 25 adds delegated node invites (intentd#4172);
+/// 26 adds provider background worker forwarding ([`AGENT_WORKERS_PROTOCOL`]);
 /// each keeps everything the one before has. Neither 6 nor the single-node
 /// 5 ever shipped, and a protocol-6 peer cannot confirm a stop, so this
-/// build speaks 7 to 25: a backend never takes a stop as confirmed by a machine
+/// build speaks 7 to 26: a backend never takes a stop as confirmed by a machine
 /// that cannot acknowledge it. The
 /// prepared enrollment-based versions 2-4 in monorepo
 /// `docs/protocol/node-link.md` are a different protocol. Within a version,
 /// later additions are optional with defaults, so peers on different builds
 /// interoperate inside their common range.
-pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 25 };
+pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 26 };
 
 /// The first protocol with reads of an agent's checkout files for
 /// `ws.file.pull`: the [`LinkFrame::CheckoutRead`] /
@@ -166,7 +166,7 @@ pub const GITLAB_FORGE_PROTOCOL: u32 = 24;
 /// [`LinkFrame::WorkerStopReply`]. Below this version the machine requests no
 /// `asyncTasks` extension and sends neither journal body, and the backend
 /// sends no `workerStop`.
-pub const AGENT_WORKERS_PROTOCOL: u32 = 25;
+pub const AGENT_WORKERS_PROTOCOL: u32 = 26;
 
 /// A home frame for a `homeId` the machine does not hold, or that is not in
 /// the bound hello's `leaseHomes`.
@@ -2879,7 +2879,7 @@ pub enum LinkChannel {
     Script,
 }
 
-/// Backend to machine (nodeProtocol 25): ask a remote agent's live provider
+/// Backend to machine (nodeProtocol 26): ask a remote agent's live provider
 /// connection to stop one background worker (`_session/async_task/stop`). The
 /// body is closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2892,7 +2892,7 @@ pub struct WorkerStop {
     pub async_task_id: String,
 }
 
-/// Machine to backend (nodeProtocol 25): the answer to a [`WorkerStop`].
+/// Machine to backend (nodeProtocol 26): the answer to a [`WorkerStop`].
 /// `error` is set when the generation no longer matches, the provider
 /// connection closed, or the provider returned a JSON-RPC/transport error.
 /// The body is closed.
@@ -3064,9 +3064,9 @@ pub enum LinkFrame {
     SetupRetry(SetupRetry),
     /// Machine to backend (nodeProtocol 22): the answer to a `setupRetry`.
     SetupRetryReply(SetupRetryReply),
-    /// Backend to machine (nodeProtocol 25): stop one provider background worker.
+    /// Backend to machine (nodeProtocol 26): stop one provider background worker.
     WorkerStop(WorkerStop),
-    /// Machine to backend (nodeProtocol 25): the answer to a `workerStop`.
+    /// Machine to backend (nodeProtocol 26): the answer to a `workerStop`.
     WorkerStopReply(WorkerStopReply),
 }
 
@@ -3706,7 +3706,7 @@ pub enum JournalBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rewritten: Option<String>,
     },
-    /// nodeProtocol 25: the remote agent's provider session initialized and
+    /// nodeProtocol 26: the remote agent's provider session initialized and
     /// bound its ACP session for §5.5b background-worker observation.
     #[serde(rename_all = "camelCase")]
     WorkerSession {
@@ -3718,7 +3718,7 @@ pub enum JournalBody {
         adapter_version: Option<String>,
         negotiated: bool,
     },
-    /// nodeProtocol 25: one diverted provider worker frame (§5.5b).
+    /// nodeProtocol 26: one diverted provider worker frame (§5.5b).
     #[serde(rename_all = "camelCase")]
     WorkerEvent {
         connection_generation: String,
