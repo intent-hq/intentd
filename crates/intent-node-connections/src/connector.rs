@@ -1676,7 +1676,8 @@ impl Shared {
             ConnectFailure::UpdateRequired(_) => RemoteMachineState::UpdateRequired,
             ConnectFailure::Local(_)
             | ConnectFailure::Cloud { .. }
-            | ConnectFailure::Orchestrator => return,
+            | ConnectFailure::Orchestrator
+            | ConnectFailure::Unwanted => return,
         };
         let id = self.machine_id();
         if let Err(error) = self.store.set_exposed_machine_state(&id, state).await {
@@ -2986,7 +2987,16 @@ async fn run(
                 let target = shared.target();
                 let next_hello = || {
                     let lease = lease.clone();
-                    async move { lease.next_hello(ingested).await }
+                    let shared = shared.clone();
+                    async move {
+                        // A route can answer long after the dial began (a
+                        // machine that drops connects instead of refusing
+                        // them): bind only if the link is still wanted.
+                        if !asked && !shared.wants_link() {
+                            return Err(crate::connect::unwanted_hello());
+                        }
+                        lease.next_hello(ingested).await
+                    }
                 };
                 let tuning = &shared.tuning.connect;
                 let version = version.as_deref();
@@ -3032,6 +3042,12 @@ async fn run(
             route,
         } = match connected {
             Ok(connected) => connected,
+            // Nothing bound and nothing failed: park until the link is
+            // wanted again.
+            Err(ConnectFailure::Unwanted) => {
+                retry = false;
+                continue;
+            }
             Err(failure) => {
                 tracing::warn!(machine = %target.id, failure = ?failure, "remote machine: cannot connect");
                 if let ConnectFailure::Cloud { message, data, .. } = &failure {
