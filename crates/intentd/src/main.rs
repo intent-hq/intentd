@@ -45,6 +45,7 @@ mod executor;
 mod git_credential;
 #[cfg(unix)]
 mod git_remote_intent;
+mod machines_cmd;
 mod plugin_exec;
 mod rpc_profile;
 mod shutdown;
@@ -162,6 +163,12 @@ enum Command {
         /// Print the raw `agent.memoryUsage` JSON instead of the table.
         #[arg(long)]
         json: bool,
+    },
+    /// List and copy-transfer runners, cloud entries, runner order, and saved
+    /// hosts to another connected machine.
+    Machines {
+        #[command(subcommand)]
+        action: machines_cmd::MachinesAction,
     },
     /// Shut down gracefully and confirm exit; already stopped succeeds.
     /// Escalates within a bounded wait if needed (Unix signals or Windows
@@ -546,6 +553,10 @@ async fn async_main(cli: Cli, store_backend: Option<store_backend::StoreBackend>
             Command::Status => cmd_status().await,
             Command::Agents { json } => match resolve_config() {
                 Ok(config) => agents_cmd::run(&config.socket_path, json).await,
+                Err(e) => to_exit(Err(e)),
+            },
+            Command::Machines { action } => match resolve_config() {
+                Ok(config) => machines_cmd::run(&config.socket_path, action).await,
                 Err(e) => to_exit(Err(e)),
             },
             Command::Stop => cmd_stop().await,

@@ -553,7 +553,7 @@ impl Services {
                 ..
             } => Ok(Some(pr_monitor_wire(
                 monitor,
-                self.sweep_rate_limit_paused_until().as_deref(),
+                self.sweep_rate_limit_paused_until().await.as_deref(),
             ))),
             PersistedMonitorTarget::Resolved { target, .. } => {
                 let Ok(current) = crate::repository_read_policy::capture(self) else {

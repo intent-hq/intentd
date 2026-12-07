@@ -420,6 +420,7 @@ impl Running {
                 admission,
                 launch,
                 one_shot: None,
+                node_invite: None,
                 home_records,
                 report: report.clone(),
                 executable: std::env::current_exe().unwrap(),

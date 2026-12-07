@@ -86,7 +86,7 @@ async fn qualified_scheduler_slow_or_failed_gitlab_preserves_healthy_github_prog
             service.poll_pr_monitors().await;
             assert!(forge.fetches() >= fetched + 2);
         }
-        assert!(!service.sweeps_rate_limited());
+        assert!(!service.sweeps_rate_limited().await);
         let github_after = service
             .store
             .get_pr_monitor(&github.monitor_id)

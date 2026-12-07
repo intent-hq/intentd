@@ -579,6 +579,7 @@ async fn context_output_provider_child_revision_and_public_quota_do_not_become_p
                 .auth
                 .service
                 .sweep_rate_limit_paused_until()
+                .await
                 .is_none());
         }
         f.owner.drain_jobs().await;

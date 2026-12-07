@@ -160,6 +160,7 @@ fn harness_tuned(
     let auth_failures = Arc::new(Mutex::new(Vec::new()));
     let runner = Runner::new(RunnerConfig {
         one_shot: None,
+        node_invite: None,
         home_records: None,
         admission: admission.clone(),
         launch: Arc::new(FixtureLaunch(ProviderLaunch {
@@ -481,6 +482,7 @@ async fn a_pump_ending_without_an_exit_record_settles_it_as_lost() {
     let storage = Arc::new(Storage::open(&dir.path().join("node"), None).unwrap());
     let runner = Runner::new(RunnerConfig {
         one_shot: None,
+        node_invite: None,
         home_records: None,
         admission: Arc::new(CountAdmission::new(1)),
         launch: Arc::new(FixtureLaunch(ProviderLaunch {
@@ -947,6 +949,7 @@ async fn node_runner_warm_npx_start_gets_at_least_npx_initialize_timeout() {
     let checkouts = crate::executor::checkout::PlainCheckouts::new(storage.clone());
     let runner = Runner::new(RunnerConfig {
         one_shot: None,
+        node_invite: None,
         home_records: None,
         admission: Arc::new(CountAdmission::new(2)),
         launch: Arc::new(FixtureLaunch(ProviderLaunch {
@@ -4039,6 +4042,7 @@ fn quick_action_runner(dir: &std::path::Path) -> Runner {
     let storage = Arc::new(Storage::open(&dir.join("node"), None).unwrap());
     Runner::new(RunnerConfig {
         one_shot: Some(Arc::new(Hangs)),
+        node_invite: None,
         home_records: None,
         admission: Arc::new(CountAdmission::new(1)),
         launch: Arc::new(FixtureLaunch(ProviderLaunch {

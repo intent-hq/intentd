@@ -183,7 +183,7 @@ impl Services {
         let intervals = self
             .workspace_automatic_check_intervals(std::slice::from_ref(workspace_id), now)
             .await?;
-        if self.sweeps_rate_limited() {
+        if self.sweeps_rate_limited().await {
             return Ok(pr_ops::PrRefreshOutcome::Skipped);
         }
         let interval_secs = intervals.get(workspace_id).copied().unwrap_or(60);
@@ -335,7 +335,7 @@ impl Services {
             return;
         };
         let gate = self.idle_pr_refresh_gate_secs();
-        let admitted = (!self.sweeps_rate_limited())
+        let admitted = (!self.sweeps_rate_limited().await)
             .then(|| self.admit_automatic_pr_refresh(&ws.id, None, gate))
             .flatten();
         let refreshed = match admitted {

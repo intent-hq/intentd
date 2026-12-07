@@ -621,6 +621,15 @@ fn masked_copy(frame: &LinkFrame) -> LinkFrame {
                 .map(|_| crate::node_link::SecretValue::from(MASK)),
             ..forge.clone()
         }),
+        LinkFrame::NodeInviteReply(reply) => {
+            LinkFrame::NodeInviteReply(crate::node_link::NodeInviteReply {
+                uri: reply
+                    .uri
+                    .as_ref()
+                    .map(|_| crate::node_link::SecretValue::from(MASK)),
+                ..reply.clone()
+            })
+        }
         // A home `host.exec`'s command, arguments and environment can hold
         // tokens, as a terminal's can.
         LinkFrame::HomeCall(call) if call.method == "host.exec" => {
@@ -816,6 +825,16 @@ fn light_frame(frame: &LinkFrame) -> Value {
             "type": "setupRetryReply",
             "requestId": reply.request_id,
             "agentId": agent(&reply.agent_id),
+            "outcome": reply.outcome,
+            "error": reply.error.as_deref().map(field),
+        }),
+        LinkFrame::NodeInvite(req) => json!({
+            "type": "nodeInvite",
+            "requestId": req.request_id,
+        }),
+        LinkFrame::NodeInviteReply(reply) => json!({
+            "type": "nodeInviteReply",
+            "requestId": reply.request_id,
             "outcome": reply.outcome,
             "error": reply.error.as_deref().map(field),
         }),

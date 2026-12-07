@@ -1472,6 +1472,9 @@ async fn dispatch(
         "cloudMachines" => {
             crate::stack_frame::boxed_await(|| cloud_machines_methods(api, method, params)).await
         }
+        "savedHosts" => {
+            crate::stack_frame::boxed_await(|| saved_hosts_methods(api, method, params)).await
+        }
         "remoteLinkTraffic" => {
             crate::stack_frame::boxed_await(|| remote_link_traffic_methods(api, method, params))
                 .await
@@ -2674,6 +2677,22 @@ async fn remote_machines_methods(
         "remoteMachines.order" => remote_machines(api, "order", params).await,
         "remoteMachines.setOrder" => remote_machines(api, "setOrder", params).await,
         "remoteMachines.setStrategy" => remote_machines(api, "setStrategy", params).await,
+        "remoteMachines.transferExport" => remote_machines(api, "transferExport", params).await,
+        "remoteMachines.transferImport" => remote_machines(api, "transferImport", params).await,
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn saved_hosts_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        "savedHosts.list" => saved_hosts(api, "list", params).await,
+        "savedHosts.upsert" => saved_hosts(api, "upsert", params).await,
+        "savedHosts.remove" => saved_hosts(api, "remove", params).await,
+        "savedHosts.exportSecrets" => saved_hosts(api, "exportSecrets", params).await,
         _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
     }
 }
@@ -7542,6 +7561,16 @@ async fn cloud_machines(
     params: &Map<String, Value>,
 ) -> Result<Value, RpcErr> {
     api.cloud_machines(method, Value::Object(params.clone()))
+        .await
+        .map_err(domain_to_rpc)
+}
+
+async fn saved_hosts(
+    api: &dyn WorkspaceApi,
+    method: &'static str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    api.saved_hosts(method, Value::Object(params.clone()))
         .await
         .map_err(domain_to_rpc)
 }

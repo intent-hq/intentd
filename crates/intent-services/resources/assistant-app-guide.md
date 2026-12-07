@@ -924,7 +924,16 @@ setup with the host choices (paste a link, enter details, **Install a host**); *
 under Runners offers **Install a runner** and, when cloud runners can be added, the cloud
 providers. Running agents on other machines and cloud machines is available whenever the
 backend supports it, with no Labs switch (older versions had a Labs **Remote agents** switch).
-<!-- Sources: packages/cloudlands-fe/src/lib/components/settings/{DevicesSettings,DeviceRow}.svelte; packages/cloudlands-fe/src/features/remote-machines/{MachineName,MachineOrderPlainRow}.svelte; packages/cloudlands-fe/src/features/remote-machines/{machine-order,start-on}.ts. -->
+To copy a host's runners (exposed machines, invite-only nodes, cloud entries, and runner
+order/strategy) and saved hosts to another connected host, use **Transfer machines…** under
+Hosts (or **Transfer machines here…** in a host row's **…** menu), or run
+`intentd machines transfer <target>` from the CLI (`intentd machines list` lists saved hosts
+and runners). The transfer is copy-only: nothing is removed from the source host and existing
+entries on the destination are kept. Older desktop apps without transfer controls can run
+`intentd machines transfer <target>` from the CLI instead (saved-host name lookup uses hosts
+registered with the local daemon; an `intent://pair?v=1&...` URI works directly without
+prior registration).
+<!-- Sources: packages/cloudlands-fe/src/lib/components/settings/{DevicesSettings,DeviceRow}.svelte; packages/cloudlands-fe/src/features/remote-machines/{MachineName,MachineOrderPlainRow,TransferMachinesModal}.svelte; packages/cloudlands-fe/src/features/remote-machines/{machine-order,start-on}.ts; packages/intentd/crates/intentd/src/machines_cmd.rs. -->
 <!-- Labs (SSH machine setup, desktop app only): describe only when the user asks about
 installing over SSH, and say it is Labs (turn on **SSH machine setup** in
 Settings → Advanced → Labs). With it on, the install cards also offer

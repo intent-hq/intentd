@@ -408,6 +408,14 @@ pub struct Shared {
             oneshot::Sender<intent_core::node_link::SetupRetryReply>,
         >,
     >,
+    /// Waiting for the machine's `nodeInviteReply`, by request id
+    /// (nodeProtocol 25).
+    node_invite_waiters: Mutex<
+        HashMap<
+            intent_core::node_link::LinkId,
+            oneshot::Sender<intent_core::node_link::NodeInviteReply>,
+        >,
+    >,
     /// Waiting for the machine's `workerStopReply`, by request id
     /// (nodeProtocol 26).
     worker_stop_waiters: Mutex<
@@ -625,6 +633,7 @@ impl Shared {
             || !lock(&self.skills_waiters).is_empty()
             || !lock(&self.push_waiters).is_empty()
             || !lock(&self.setup_retry_waiters).is_empty()
+            || !lock(&self.node_invite_waiters).is_empty()
             || !lock(&self.worker_stop_waiters).is_empty()
             || !lock(&self.checkout_waiters).is_empty()
             || !lock(&self.one_shot_waiters).is_empty()
@@ -651,6 +660,7 @@ impl Shared {
             || !lock(&self.skills_waiters).is_empty()
             || !lock(&self.push_waiters).is_empty()
             || !lock(&self.setup_retry_waiters).is_empty()
+            || !lock(&self.node_invite_waiters).is_empty()
             || !lock(&self.worker_stop_waiters).is_empty()
             || !lock(&self.checkout_waiters).is_empty()
             || !lock(&self.one_shot_waiters).is_empty()
@@ -1978,6 +1988,7 @@ impl RemoteNode {
             skills_waiters: Mutex::new(HashMap::new()),
             push_waiters: Mutex::new(HashMap::new()),
             setup_retry_waiters: Mutex::new(HashMap::new()),
+            node_invite_waiters: Mutex::new(HashMap::new()),
             worker_stop_waiters: Mutex::new(HashMap::new()),
             checkout_waiters: Mutex::new(HashMap::new()),
             one_shot_waiters: Mutex::new(HashMap::new()),
@@ -2356,6 +2367,43 @@ impl RemoteNode {
         }
         .await;
         lock(&self.shared.setup_retry_waiters).remove(&request_id);
+        reply
+    }
+
+    /// Ask the machine to mint a short-lived single-use `intent://node` invite
+    /// (`nodeInvite`, nodeProtocol 25) and wait up to `wait` for its answer.
+    ///
+    /// # Errors
+    ///
+    /// As [`RemoteNode::connect`]; `node-link-timeout` when the machine does
+    /// not answer in time.
+    pub async fn node_invite(
+        &self,
+        label: Option<String>,
+        wait: Duration,
+    ) -> Result<intent_core::node_link::NodeInviteReply> {
+        let request_id = intent_core::node_link::LinkId::new_v4();
+        let (tx, rx) = oneshot::channel();
+        lock(&self.shared.node_invite_waiters).insert(request_id, tx);
+        let reply = async {
+            self.connect().await?;
+            self.shared
+                .send(&LinkFrame::NodeInvite(
+                    intent_core::node_link::NodeInviteRequest { request_id, label },
+                ))
+                .await?;
+            tokio::time::timeout(wait, rx)
+                .await
+                .map_err(|_| {
+                    Error::Internal(format!(
+                        "{}: the machine did not answer the node invite request",
+                        link::codes::TIMEOUT
+                    ))
+                })?
+                .map_err(|_| Error::Internal(link::codes::CLOSED.into()))
+        }
+        .await;
+        lock(&self.shared.node_invite_waiters).remove(&request_id);
         reply
     }
 
@@ -3151,6 +3199,7 @@ async fn run(
                 lock(&shared.skills_waiters).clear();
                 lock(&shared.push_waiters).clear();
                 lock(&shared.setup_retry_waiters).clear();
+                lock(&shared.node_invite_waiters).clear();
                 lock(&shared.worker_stop_waiters).clear();
                 lock(&shared.checkout_waiters).clear();
                 lock(&shared.one_shot_waiters).clear();
@@ -3245,6 +3294,7 @@ async fn run(
             lock(&shared.skills_waiters).clear();
             lock(&shared.push_waiters).clear();
             lock(&shared.setup_retry_waiters).clear();
+            lock(&shared.node_invite_waiters).clear();
             lock(&shared.worker_stop_waiters).clear();
             lock(&shared.checkout_waiters).clear();
             lock(&shared.one_shot_waiters).clear();
@@ -3382,6 +3432,7 @@ async fn run(
         lock(&shared.skills_waiters).clear();
         lock(&shared.push_waiters).clear();
         lock(&shared.setup_retry_waiters).clear();
+        lock(&shared.node_invite_waiters).clear();
         lock(&shared.worker_stop_waiters).clear();
         lock(&shared.checkout_waiters).clear();
         lock(&shared.one_shot_waiters).clear();
@@ -3593,6 +3644,13 @@ async fn serve(
                     LinkEvent::Frame(LinkFrame::SetupRetryReply(reply)) => {
                         if let Some(waiter) =
                             lock(&shared.setup_retry_waiters).remove(&reply.request_id)
+                        {
+                            let _ = waiter.send(reply);
+                        }
+                    }
+                    LinkEvent::Frame(LinkFrame::NodeInviteReply(reply)) => {
+                        if let Some(waiter) =
+                            lock(&shared.node_invite_waiters).remove(&reply.request_id)
                         {
                             let _ = waiter.send(reply);
                         }

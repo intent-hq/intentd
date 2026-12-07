@@ -187,6 +187,15 @@ pub(crate) trait MachineOneShot: Send + Sync {
     ) -> intent_core::BoxFuture<'static, intent_core::node_link::OneShotReply>;
 }
 
+/// Mints a short-lived single-use `intent://node` invite for an authenticated
+/// backend transferring this runner to another backend (`nodeInvite`, nodeProtocol 25).
+pub(crate) trait MachineNodeInvite: Send + Sync {
+    fn mint(
+        &self,
+        request: intent_core::node_link::NodeInviteRequest,
+    ) -> intent_core::BoxFuture<'static, intent_core::node_link::NodeInviteReply>;
+}
+
 /// A running home call: the binding generation of the link that asked for
 /// it, and the sender that ends it (taken once sent).
 type RunningHomeCall = (NodeCounter, Option<tokio::sync::oneshot::Sender<()>>);
@@ -254,6 +263,8 @@ pub(crate) type HomeWatchGuard = Box<dyn std::any::Any + Send>;
 pub(super) struct RunnerConfig {
     /// Runs quick actions; `None` answers every `oneShot` as unavailable.
     pub one_shot: Option<Arc<dyn MachineOneShot>>,
+    /// Mints delegated node invites (`nodeInvite`, nodeProtocol 25).
+    pub node_invite: Option<Arc<dyn MachineNodeInvite>>,
     /// Answers home calls; `None` refuses every `homeCall`.
     pub home_records: Option<Arc<dyn HomeRecords>>,
     pub admission: Arc<dyn Admission>,
@@ -313,6 +324,7 @@ pub(super) struct Runner {
 
 struct Inner {
     one_shot: Option<Arc<dyn MachineOneShot>>,
+    node_invite: Option<Arc<dyn MachineNodeInvite>>,
     home_records: Option<Arc<dyn HomeRecords>>,
     /// Running home calls, by request id, with the binding generation of
     /// the link that asked for them and the sender that ends one (taken
@@ -1367,6 +1379,7 @@ impl Runner {
         Self {
             inner: Arc::new(Inner {
                 one_shot: config.one_shot,
+                node_invite: config.node_invite,
                 one_shots: Mutex::new(HashMap::new()),
                 home_records: config.home_records,
                 home_calls: Mutex::new(HashMap::new()),
@@ -3163,6 +3176,25 @@ impl Runner {
     /// (`setupRetry`, nodeProtocol 22): answered `started` once the run is
     /// recorded running and `setupStarted` is journaled; the script runs on
     /// and journals `setupFinished`. A retry under way is joined.
+    pub(super) async fn node_invite(
+        &self,
+        request: intent_core::node_link::NodeInviteRequest,
+    ) -> intent_core::node_link::NodeInviteReply {
+        if let Some(minter) = self.inner.node_invite.clone() {
+            minter.mint(request).await
+        } else {
+            intent_core::node_link::NodeInviteReply {
+                request_id: request.request_id,
+                outcome: intent_core::node_link::NodeInviteOutcome::Refused,
+                uri: None,
+                error: Some(format!(
+                    "{}: delegated node invites are unavailable on this machine",
+                    intent_core::node_link::node_invite_link_codes::FAILED
+                )),
+            }
+        }
+    }
+
     pub(super) async fn setup_retry(&self, retry: SetupRetry) -> SetupRetryReply {
         use intent_core::node_link::setup_retry_codes as refused;
         let SetupRetry {

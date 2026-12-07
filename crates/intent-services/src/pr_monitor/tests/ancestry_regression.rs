@@ -450,7 +450,7 @@ async fn ancestry_compare_quota_pauses_sweep_and_keeps_monitor_baseline() {
         .unwrap();
     assert_eq!(failed.last_snapshot, before.last_snapshot);
     assert!(failed.last_error.is_some());
-    assert!(svc.sweep_rate_limit.paused_remaining().is_some());
+    assert!(svc.sweeps_rate_limited().await);
     assert_eq!(mock.calls("/compare/"), 2);
     let observed = mock.calls("GetPrObservation");
     svc.poll_pr_monitors().await;

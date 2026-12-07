@@ -2949,7 +2949,7 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
         number(
             "prMonitor.hourlyRequestBudget",
             "PR monitor hourly request budget",
-            "Forge REST calls per hour the centralized loop plans to spend across all monitored PRs — a cadence cost model, not a hard ceiling: each PR poll is costed at 3 calls (a single-page estimate; paginated review lists and REST fallbacks cost more), so the per-PR interval stretches above pollSeconds once PRs × 3 × 3600 / budget exceeds it; requests are not counted or blocked against it. 1500 is ~30% of GitHub's 5,000/h core quota (minimum 60, maximum 5000)",
+            "Forge calls per hour shared by every background forge job (PR monitor polls, PR refresh and git-root discovery) across all daemon processes: a budget holding a tenth of this (at least 50) refills at this rate, slower while the forge reports too little remaining quota (quotaSharePercent). Each job reserves its cost (a PR poll 3, a PR record read 4, a repository list 40), settles it against the requests it made, and waits when the budget is empty; the PR monitor also stretches its per-PR interval above pollSeconds once PRs × 3 × 3600 / budget exceeds it. On-demand reads are not counted. 1500 is ~30% of GitHub's 5,000/h core quota (minimum 60, maximum 5000)",
             "prMonitor",
             Some(60.0),
             Some(5_000.0),

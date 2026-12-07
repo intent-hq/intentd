@@ -197,20 +197,18 @@ pub const DEFAULT_PR_MONITOR_POLL_SECONDS: u64 = 60;
 /// forge. Sub-minimum values (notably `0`) are clamped up at read time.
 pub const MIN_PR_MONITOR_POLL_SECONDS: u64 = 10;
 
-/// Default for `prMonitor.hourlyRequestBudget` — the forge REST calls per
-/// hour the centralized PR-monitor loop plans to spend across every
-/// monitored PR. This is a **cadence cost model**, not a hard ceiling: the
-/// loop does not count or block requests against it; it derives the per-PR
-/// poll interval from it, costing each distinct-PR poll
-/// `PR_MONITOR_REQUESTS_PER_POLL` (3) steady-state REST calls and stretching
-/// the interval above `pollSeconds` once `distinct PRs × 3 × 3600 / budget`
-/// exceeds it. Actual spend can differ from the model (the 3-call unit is a
-/// single-page estimate — multi-page review lists and degraded-path REST
-/// fallbacks cost more; GraphQL reads ride their own quota); the shared
-/// rate-limit gate is the backstop for genuine quota exhaustion. 1500/h is
-/// ~30% of GitHub's
-/// 5,000/h authenticated core quota, leaving headroom for the PR-refresh
-/// sweep and agents' own `gh` use.
+/// Default for `prMonitor.hourlyRequestBudget` — the forge calls per hour
+/// every background forge job (PR monitor polls, PR refresh, git-root
+/// discovery) of every process of the tenant shares: the refill rate of the
+/// shared forge budget (`intent-services` `forge_budget`). Jobs reserve their
+/// cost before calling the forge, settle it against the HTTP attempts they
+/// made, and wait while the budget is empty. The PR-monitor loop also
+/// derives its per-PR poll interval from it, costing each distinct-PR poll
+/// `PR_MONITOR_REQUESTS_PER_POLL` (3) calls and stretching the interval
+/// above `pollSeconds` once `distinct PRs × 3 × 3600 / budget` exceeds it.
+/// On-demand reads take nothing from it. 1500/h is ~30% of GitHub's
+/// 5,000/h authenticated core quota, leaving headroom for agents' own `gh`
+/// use.
 pub const DEFAULT_PR_MONITOR_HOURLY_REQUEST_BUDGET: u64 = 1500;
 
 /// Floor for `prMonitor.hourlyRequestBudget` (one call per minute). Sub-floor
