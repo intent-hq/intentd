@@ -62,6 +62,8 @@ mod forge_budget;
 mod harness;
 #[path = "postgres_backend/homes.rs"]
 mod homes;
+#[path = "postgres_backend/hook_jobs.rs"]
+mod hook_jobs;
 #[path = "postgres_backend/hooks.rs"]
 mod hooks;
 #[path = "postgres_backend/idempotency.rs"]

@@ -11,7 +11,6 @@
 //! composition root's.
 
 use std::collections::{BTreeMap, HashMap};
-use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -56,10 +55,9 @@ pub(crate) struct RuntimeFeature {
     /// so the agent's own TTL / output pattern apply. In-memory: after a
     /// restart the default monitor simply behaves like an explicit one.
     auto_start_monitors: Mutex<HashMap<(WorkspaceId, String), String>>,
-    /// Live per-hook scheduler tasks for the background hook service
-    /// (`hook.*`). Shared across clones so the RPC/MCP front doors and the
-    /// tasks themselves observe the same set; rehydrated from the `hook`
-    /// table at boot via [`Services::rehydrate_hooks`](crate::hook_manager::HookServicesExt::rehydrate_hooks).
+    /// The background hook runs in flight in this process (`hook` jobs), so
+    /// `hook.cancel` and a workspace delete stop a local run at once. Shared
+    /// across clones.
     pub(crate) hook_tasks: hook_manager::HookTasks,
     /// Remote agents' machine runs, shared by every manager view; set up by
     /// the first view built over the owner's services.
@@ -116,10 +114,6 @@ impl RuntimeStateExt for Services {
 /// Runtime entry points the daemon calls on [`Services`] directly, through
 /// the composition root's `StartupExt`.
 pub trait RuntimeServicesExt {
-    /// Re-arm the active hooks from the store at boot; resolves to the
-    /// number of hooks resumed.
-    fn rehydrate_hooks(&self) -> impl Future<Output = Result<usize>> + Send;
-
     /// Start the periodic script output retention sweep.
     fn spawn_script_output_sweep_loop(&self) -> tokio::task::JoinHandle<()>;
 
@@ -138,10 +132,6 @@ pub trait RuntimeServicesExt {
 }
 
 impl RuntimeServicesExt for Services {
-    fn rehydrate_hooks(&self) -> impl Future<Output = Result<usize>> + Send {
-        HookServicesExt::rehydrate_hooks(self)
-    }
-
     fn spawn_script_output_sweep_loop(&self) -> tokio::task::JoinHandle<()> {
         ScriptOutputCleanupExt::spawn_script_output_sweep_loop(self)
     }
@@ -1947,8 +1937,11 @@ impl RuntimePort for RuntimeFeature {
         })
     }
 
-    fn rehydrate_hooks<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<usize>> {
-        Box::pin(HookServicesExt::rehydrate_hooks(svc))
+    fn reconcile_hook_jobs<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let inserted = HookServicesExt::reconcile_hook_jobs(svc).await?;
+            Ok(usize::try_from(inserted).unwrap_or(usize::MAX))
+        })
     }
 
     fn command_script_activity(&self, svc: &Services) -> CommandScriptActivity {

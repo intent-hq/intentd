@@ -15,6 +15,7 @@
 
 mod archive_runner;
 mod browser_tabs;
+pub mod hook_jobs;
 mod hook_manager;
 mod host_execution;
 mod remote_scripts;
@@ -49,6 +50,20 @@ pub(crate) mod test_runtime {
     #[cfg(unix)]
     use intent_services::feature_api::EventBus;
 
+    /// Runs the background hook jobs ([`crate::hook_jobs`]) on `svc`, as a
+    /// tenant's job runner does, polling often so a due row runs promptly.
+    /// Start it on the `Services` a test finally uses: the runner keeps the
+    /// clone it was given.
+    pub(crate) fn start_hook_jobs(svc: &Services) {
+        let limits = intent_services::jobs::JobLimits {
+            poll_min: std::time::Duration::from_millis(10),
+            poll_max: std::time::Duration::from_millis(100),
+            ..intent_services::jobs::JobLimits::default()
+        };
+        let runner = svc.spawn_job_runner(crate::hook_jobs::hook_job_handlers(), limits);
+        assert!(runner.is_some(), "the test runner starts");
+    }
+
     /// Core's [`goldens::setup`] with the runtime registered.
     pub(crate) async fn goldens_setup() -> (goldens::TempDb, Services, WorkspaceId) {
         let (tmp, services, ws) = goldens::setup().await;
@@ -79,6 +94,7 @@ pub(crate) mod test_runtime {
     }
 }
 
+pub use hook_jobs::hook_job_handlers;
 pub use runtime::{register, RuntimeServicesExt};
 
 #[cfg(test)]

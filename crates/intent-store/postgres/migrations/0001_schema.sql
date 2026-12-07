@@ -1064,6 +1064,8 @@ CREATE TABLE IF NOT EXISTS home_stop (
     CHECK ((reason = 'moved') = (orphaned_at IS NOT NULL))
 );
 
+-- pending_wake is the owner-wake outbox (`hook_job_repo.rs`).
+-- sqlite: 0217_hook_pending_wake.sql
 CREATE TABLE IF NOT EXISTS hook (
     tenant_id text NOT NULL,
     hook_id text NOT NULL,
@@ -1085,6 +1087,7 @@ CREATE TABLE IF NOT EXISTS hook (
     dispatch_count bigint NOT NULL DEFAULT 0,
     cron text,
     run_at text,
+    pending_wake text,
     row_seq bigint NOT NULL,
     PRIMARY KEY (tenant_id, hook_id),
     CHECK (state IN
@@ -2145,6 +2148,7 @@ CREATE INDEX IF NOT EXISTS idx_hook_active_agent ON hook (tenant_id, agent_id, c
 CREATE INDEX IF NOT EXISTS idx_hook_state ON hook (tenant_id, state);
 CREATE INDEX IF NOT EXISTS idx_hook_agent ON hook (tenant_id, agent_id);
 CREATE INDEX IF NOT EXISTS idx_hook_workspace ON hook (tenant_id, workspace_id);
+CREATE INDEX IF NOT EXISTS idx_hook_pending_wake ON hook (tenant_id, hook_id) WHERE pending_wake IS NOT NULL;
 CREATE INDEX IF NOT EXISTS host_invite_order_idx ON host_invite (tenant_id, created_at, id);
 CREATE INDEX IF NOT EXISTS host_member_order_idx ON host_member (tenant_id, added_at, principal_id);
 CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_key (tenant_id, created_at);

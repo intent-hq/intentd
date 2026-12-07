@@ -154,8 +154,48 @@ fn hook_list_row_from_row(r: &SqliteRow) -> Result<HookListRow> {
     }))
 }
 
+/// Inserts hook row `h` with outbox `wakes` inside the caller's write
+/// `conn` (`SQLite`); the caller writes its job row
+/// (`hook_job_repo::insert_hook_with_wakes`).
+pub(crate) async fn insert_hook_sqlite(
+    conn: &mut sqlx::SqliteConnection,
+    h: &Hook,
+    wakes: Option<&str>,
+) -> Result<()> {
+    let sql = format!(
+        "INSERT INTO hook ({COLUMNS}, pending_wake) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(&h.hook_id.0)
+        .bind(&h.workspace_id.0)
+        .bind(&h.agent_id.0)
+        .bind(&h.name)
+        .bind(&h.code)
+        .bind(h.delay_ms)
+        .bind(state_to_db(h.state))
+        .bind(&h.created_at)
+        .bind(&h.last_run_at)
+        .bind(&h.next_run_at)
+        .bind(h.run_count)
+        .bind(&h.last_error)
+        .bind(&h.last_logs)
+        .bind(&h.last_state)
+        .bind(&h.expires_at)
+        .bind(i64::from(h.perpetual))
+        .bind(h.dispatch_count)
+        .bind(&h.cron)
+        .bind(&h.run_at)
+        .bind(wakes)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| intent_core::Error::Internal(format!("insert hook failed: {e}")))?;
+    Ok(())
+}
+
 impl Store {
-    /// Insert a new hook row.
+    /// Insert a new hook row and, when it is active, its job row
+    /// (`hook_job_repo`), in one transaction.
     ///
     /// # Errors
     ///
@@ -419,34 +459,7 @@ impl Store {
 
 impl crate::SqliteStore {
     pub async fn insert_hook(&self, h: &Hook) -> Result<()> {
-        let sql = format!(
-            "INSERT INTO hook ({COLUMNS}) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        );
-        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(&h.hook_id.0)
-            .bind(&h.workspace_id.0)
-            .bind(&h.agent_id.0)
-            .bind(&h.name)
-            .bind(&h.code)
-            .bind(h.delay_ms)
-            .bind(state_to_db(h.state))
-            .bind(&h.created_at)
-            .bind(&h.last_run_at)
-            .bind(&h.next_run_at)
-            .bind(h.run_count)
-            .bind(&h.last_error)
-            .bind(&h.last_logs)
-            .bind(&h.last_state)
-            .bind(&h.expires_at)
-            .bind(i64::from(h.perpetual))
-            .bind(h.dispatch_count)
-            .bind(&h.cron)
-            .bind(&h.run_at)
-            .execute(self.write_pool())
-            .await
-            .map_err(|e| intent_core::Error::Internal(format!("insert hook failed: {e}")))?;
-        Ok(())
+        self.insert_hook_with_wakes(h, None).await
     }
 
     pub async fn get_hook(&self, hook_id: &HookId) -> Result<Hook> {

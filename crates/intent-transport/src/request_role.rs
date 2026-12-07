@@ -286,8 +286,8 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("github.revoke", OwnerOnly),
     ("github.unresolveThread", OwnerOnly),
     ("github.users.search", ReadOnly),
-    // Aborts this process's hook scheduler task (`hook_tasks`), writes the
-    // state unguarded and wakes the owning agent: agent runtime.
+    // A guarded write that deletes the hook's job row, then stops this
+    // process's run in flight and wakes the owning agent: agent runtime.
     ("hook.cancel", OwnerOnly),
     ("hook.list", ReadOnly),
     ("hook.runNow", OwnerOnly),
@@ -925,7 +925,7 @@ mod tests {
         );
         assert_eq!(label("note.saveAsset"), Some(OwnerOnly));
         // Slice 5's named candidates that stay owner work, by inspection:
-        // hook.cancel aborts this process's hook scheduler task and wakes the
+        // hook.cancel stops this process's hook run in flight and wakes the
         // owning agent; prMonitor.cancel drops this process's catch-up marker
         // and queued wake and wakes the owning agent; the push links rewrite a
         // process-cached state blob and kick this process's relay publisher.

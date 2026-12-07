@@ -2841,6 +2841,7 @@ dependencies = [
  "intentd-test-support",
  "nix 0.32.0",
  "regex",
+ "serde",
  "serde_json",
  "sqlx",
  "tempfile",

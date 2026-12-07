@@ -1,6 +1,9 @@
 //! Keyed jobs (Postgres). Mirrors `keyed_job_repo.rs`, which states the
-//! rules. Due times come from the database clock alone; every write takes
-//! the owner fence (`begin_owner_write`), so a request handle is refused.
+//! rules. Due times come from the database clock alone; every write of its
+//! own takes the owner fence (`begin_owner_write`), so a request handle is
+//! refused. The `_tx` helpers write in the caller's transaction and take its
+//! fence: a hook write (`hook_jobs.rs`, `begin_write`) keeps its job row in
+//! the same transaction, and every such caller is owner work.
 
 use std::time::Duration;
 
@@ -54,10 +57,6 @@ fn internal(what: &'static str) -> impl Fn(sqlx::Error) -> intent_core::Error {
 
 /// Ensures keyed row (`kind`, `key`) of `tenant` inside the caller's write
 /// `tx`: see `keyed_job_repo::ensure_keyed_job_tx`.
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(dead_code, reason = "the first keyed kind's resource write calls it")
-)]
 pub(crate) async fn ensure_keyed_job_tx(
     tx: &mut WriteTx,
     tenant: &str,
@@ -80,10 +79,6 @@ pub(crate) async fn ensure_keyed_job_tx(
 
 /// Deletes keyed row (`kind`, `key`) of `tenant` inside the caller's write
 /// `tx`; `true` when it existed.
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(dead_code, reason = "the first keyed kind's resource write calls it")
-)]
 pub(crate) async fn delete_keyed_job_tx(
     tx: &mut WriteTx,
     tenant: &str,
