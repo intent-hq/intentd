@@ -7585,6 +7585,68 @@ async fn a_new_pin_at_the_same_frame_reports_its_own_holder() {
     }
 }
 
+/// A rewind seen while backing off ends the pin too: the WAL can grow past
+/// its old size before the next forced attempt, which pins at the same frame
+/// but must still list a holder opened after the first pin.
+#[tokio::test]
+async fn a_wal_rewind_seen_while_backing_off_starts_a_new_pin() {
+    use sqlx::Connection;
+
+    let tmp = TempDb::new();
+    let store = store_with_wal_frames(&tmp).await;
+    let mut checkpointer = crate::WalCheckpointer::new(16, 1);
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    let mut first = store.write_pool().acquire().await.unwrap().detach();
+    sqlx::query("BEGIN").execute(&mut first).await.unwrap();
+    sqlx::query("SELECT 'first holder', count(*) FROM wal_load")
+        .fetch_one(&mut first)
+        .await
+        .unwrap();
+    write_wal_frames(&store, 0).await;
+    assert_eq!(
+        store.sqlite().wal_checkpoint_tick(&mut checkpointer).await,
+        crate::WalTickOutcome::PinnedOutside
+    );
+    sqlx::query("ROLLBACK").execute(&mut first).await.unwrap();
+    first.close().await.unwrap();
+
+    // Copy every frame so the next write rewinds the WAL, then pin it again
+    // at frame 0 and write fewer frames than before.
+    sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    let mut second = store.write_pool().acquire().await.unwrap().detach();
+    sqlx::query("BEGIN").execute(&mut second).await.unwrap();
+    sqlx::query("SELECT 'second holder', count(*) FROM wal_load")
+        .fetch_one(&mut second)
+        .await
+        .unwrap();
+    let body = vec![7_u8; 256 * 1024];
+    sqlx::query("INSERT INTO wal_load (id, body) VALUES (100, ?)")
+        .bind(&body)
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.sqlite().wal_checkpoint_tick(&mut checkpointer).await,
+        crate::WalTickOutcome::BackingOff
+    );
+    write_wal_frames(&store, 200).await;
+    assert_eq!(
+        store.sqlite().wal_checkpoint_tick(&mut checkpointer).await,
+        crate::WalTickOutcome::PinnedOutside
+    );
+    let logged = crate::LAST_PIN_REPORT
+        .with(|last| last.borrow().clone())
+        .expect("the pinned tick logs a connection report");
+    assert!(logged.contains("second holder"), "{logged}");
+    sqlx::query("ROLLBACK").execute(&mut second).await.unwrap();
+}
+
 /// A read-pool transaction that never ends is an intentd bug: the drain
 /// times out on it and the tick counts the connections still in use.
 #[tokio::test]

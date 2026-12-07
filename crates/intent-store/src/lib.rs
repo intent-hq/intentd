@@ -1517,8 +1517,16 @@ impl WalCheckpointer {
                 return WalTickOutcome::Failed;
             }
         };
+        // A pinned WAL only grows: a smaller one rewound since, so a later
+        // pin is a new one even at the same frame. Every tick records the
+        // size, so a rewind seen while backing off is not lost.
+        self.pin_seen = match self.pin_seen {
+            Some((at, log, since)) if frames >= log && frames > self.force_frames => {
+                Some((at, frames, since))
+            }
+            _ => None,
+        };
         if frames <= self.force_frames {
-            self.pin_seen = None;
             return WalTickOutcome::Passive;
         }
         if self.skip_force_ticks > 0 {
@@ -1535,8 +1543,6 @@ impl WalCheckpointer {
                 WalTickOutcome::Truncated
             }
             Ok(((_, frames, pinned_at), writer)) => {
-                // A pinned WAL only grows: a smaller one rewound since, so
-                // this is a new pin even at the same frame.
                 let since = match self.pin_seen {
                     Some((at, log, since)) if at == pinned_at && frames >= log => since,
                     _ => std::time::Instant::now(),
