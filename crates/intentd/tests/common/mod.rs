@@ -794,7 +794,6 @@ pub fn hermetic_fixture_identity(cmd: &mut std::process::Command, data_dir: &Pat
     // does not hide the host's GitHub account. Tagged, so a later pass (after
     // the caller put its own `gh` shim on PATH) can undo it; a caller's own
     // setting stays.
-    const HOST_GH_OFF: &str = "macos-host-gh";
     let disable = intent_core::process_policy::DISABLE_GH_CREDENTIALS_ENV;
     let ours = cmd.get_envs().any(|(key, value)| {
         key == std::ffi::OsStr::new(disable) && value == Some(HOST_GH_OFF.as_ref())
@@ -811,6 +810,10 @@ pub fn hermetic_fixture_identity(cmd: &mut std::process::Command, data_dir: &Pat
         }
     }
 }
+
+/// The value [`hermetic_fixture_identity`] gives the gh-credentials switch on
+/// macOS, so a later pass can tell its own setting from a caller's.
+const HOST_GH_OFF: &str = "macos-host-gh";
 
 /// Whether the daemon would find the runner's own `gh` rather than a test's
 /// shim placed ahead of it (same search order as intent-sourcecontrol's lookup).
