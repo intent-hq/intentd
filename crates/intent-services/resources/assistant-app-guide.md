@@ -2331,6 +2331,10 @@ status alone. Controls depend on the conversation's state and your access.
 For one queued message, use **Edit**, **Send now**, or **Remove** in the queue
 header. While editing, **Save** and **Cancel** stay beside the message. With
 several queued messages, each message has its own controls; the header offers bulk actions.
+The same controls appear on queued messages in a Notch conversation (older versions
+show Notch queued messages read-only).
+
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/hud/components/DockConversationPanel.svelte; src/lib/components/chat/QueuedMessageList.svelte. -->
 
 <!-- Sources: packages/intentd/crates/intent-services/src/agent_manager/steer.rs; packages/intentd/crates/intent-acp/src/steering.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/agent.rs (effective_priority). -->
 
