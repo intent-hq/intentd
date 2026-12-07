@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.368] - 2026-12-07
+
+### 🚀 Features
+
+- Run the automatic purge as an hourly job ([#4163](https://github.com/intent-hq/intentd/pull/4163))
+
+### 🐛 Bug Fixes
+
+- *(agents)* Tell remote agents their files do not reach the app ([#4160](https://github.com/intent-hq/intentd/pull/4160))
+- *(agent)* Take the steer hold baseline before sending the steer ([#4162](https://github.com/intent-hq/intentd/pull/4162))
+
+
 ## [0.11.367] - 2026-12-07
 
 ### 🚀 Features
