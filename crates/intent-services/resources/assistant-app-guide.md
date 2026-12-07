@@ -364,14 +364,13 @@ These shortcuts change the same Appearance preferences for all chats on this dev
 **Collapse tool activity** groups back-to-back tool calls and thinking steps into one
 expandable row. Starting with the desktop release that turns it on by default, it is
 on unless the user turned it off; a user who turned it off keeps it off.
-**Collapse intermediate output** is off by default. Turn it on in **Settings → Appearance**
-or the chat pane's **More** menu for the condensed conversation: while the agent works, a
-**Working** row shows elapsed time and a live preview; finished work folds into one
-**Worked for** row above the final reply (for example **Worked for 3m 12s**; turns from
-an older daemon show **Worked** with no time), automatic updates collapse into one updates
-row, and chat search opens any collapsed row containing a match. Turn it off for the full
-transcript, with every intermediate message, tool call, and reasoning step inline. Apps
-without the setting show every step.
+**Collapse intermediate output** is off by default. When on, a finished turn's work
+(tool calls, thinking, and the agent's notes between them) folds into one **Worked for**
+row above the final reply, for example **Worked for 3m 12s**. Click the row to show the
+work, and click again to fold it. Turns that are still running, were stopped, or end
+without a written reply stay expanded. Chat search opens the row when a match is inside
+it. Turns from an older daemon show **Worked** with no time. Apps without the setting
+show every step.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/ChatAppearanceSettings.svelte (collapse-intermediate-output); src/store/renderer/slices/user-preferences/user-preferences-slice.ts (collapseToolRuns, collapseIntermediateOutput defaults); src/lib/components/chat/ChatContentLane.svelte; src/features/layout/tab-types/AgentViewSettingsDropdown.svelte; src/lib/components/chat/StreamingMessageContent.svelte (turn fold). Daemon: packages/intentd/crates/intent-services/src/agent_session.rs (turn_timing_metadata). -->
 
@@ -1877,10 +1876,7 @@ an agent is a particular conversation doing work.
 
 <!-- Sources: packages/cloudlands-fe/src/lib/components/chat/questions/QuestionWizard.svelte. -->
 
-Pending agent questions open above the composer; with **Collapse intermediate
-output** on, they appear under the agent's message instead. Paste images into
-**Or type your own answer…** to attach removable previews and send them with your
-answers, with or without text.
+When answering agent questions above the composer, paste images into **Or type your own answer…** to attach removable previews and send them with your answers, with or without text.
 
 If you answer an agent's questions in a normal message instead, the agent can withdraw its open questions itself and the question cards disappear. Older versions may keep the cards until you answer or dismiss them.
 
@@ -1892,10 +1888,16 @@ message is present, **Up Arrow** in an empty composer edits that message first.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/ChatPanel.svelte; src/lib/components/chat/input/TipTapEditor.svelte; src/lib/utils/user-message-presentation.ts. -->
 
-With **Collapse intermediate output** on, your own messages stay as full bubbles.
-While the agent works, a **Working** row shows the elapsed time and a short preview
-of its latest activity; when it finishes, the work folds behind **Worked for**
-above the final reply. Select either row to read the full trace. A prompt stays
+<!-- Labs (Condensed conversation): describe only when the user asks about the condensed
+conversation or when developing or testing it, and say it is Labs. It is off by default:
+turn on **Condensed conversation** in Settings → Advanced → Labs, and it shows only while
+**Collapse intermediate output** is also on. With the Labs switch off, Collapse
+intermediate output only folds finished work as described under Appearance.
+
+With both on, your own messages stay as full bubbles. Pending agent questions appear
+under the agent's message instead of above the composer. While the agent works, a
+**Working** row shows the elapsed time and a short preview of its latest activity;
+when it finishes, the work folds behind **Worked for** above the final reply. Select either row to read the full trace. A prompt stays
 pinned at the top while you read its reply.
 
 Automatic updates from hooks, scripts, PRs, and other agents collapse into one
@@ -1918,21 +1920,21 @@ MR card, select the title to open it in the app; **Check & send** runs a fresh
 check and sends pending updates, and the eye icon stops watching. The button that
 jumps to the latest message sits at the right end of the tray.
 
-Turn **Collapse intermediate output** off to see every intermediate message, tool
-call, and reasoning step inline. The choice is saved on this device.
+Turn either switch off for the regular transcript. Both choices are saved on this device.
+In the condensed view, the scrollbar covers only loaded history. Initial loading stops
+once the reading area is filled; scroll up for earlier history. Your place stays fixed
+as more messages arrive, without reserving empty space for hidden activity. Browser
+previews also show PNG, JPEG, GIF, and WebP workspace images inline and in the image
+viewer, with retry, copy, and download (not video). -->
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/{ChatPanel,LiveRequestConversation,RequestBackgroundGroup,RequestReply,ConversationResponse,ConversationResponseSegment,WorkActivitySummary,LiveWorkClip,CylinderScroller,AutomaticEventDetail,AutomaticInputDetails,TaskEventDetail,AutomatedWakeCardHeader,ChatMessage,MessageContent,StreamingMessageContent,InterruptionNotice,ResponseGroup,StreamingStatus,ChatFileChangesSummary,AutoCommitStatus,NewMessagesDivider,EventSubscriptionsCard,AgentSubscriptions,AgentWorkersRow,WatchTray,WatchPill,WatchDetailsCard,MonitoredPrsRow,PrWatchDetails,MonitoredScriptsRow,BackgroundHooksRow,ScrollToBottomButton}.svelte; src/lib/components/ui/scroll-area/scroll-area.svelte; src/lib/components/chat/questions/QuestionWizard.svelte; src/lib/components/chat/{live-request-timeline,event-wake-summary,conversation-turns,response-activity,response-activity-context,answer-selection,automated-wake-presentation,chat-search,subscription-disclosure,watch-tray-context,operational-run-collapse,operational-window-items}.ts; src/lib/utils/review-monitor-presentation.ts; src/lib/components/chat/operational-panel.svelte.ts; src/lib/utils/{pr-monitor-wake-summary,script-monitor-wake-attribution,smartScroll}.ts; src/shared/i18n/formatters.ts; src/routes/(app)/settings/+page.svelte; src/store/renderer/slices/user-preferences/{user-preferences-slice,user-preferences-selectors}.ts; src/store/renderer/slices/user-preferences/sagas/user-preferences-persistence-saga.ts; messages/en.json. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/LabsSettings.svelte; src/lib/components/chat/{ChatPanel,LiveRequestConversation,RequestBackgroundGroup,RequestReply,ConversationResponse,ConversationResponseSegment,WorkActivitySummary,LiveWorkClip,CylinderScroller,AutomaticEventDetail,AutomaticInputDetails,TaskEventDetail,AutomatedWakeCardHeader,ChatMessage,MessageContent,StreamingMessageContent,InterruptionNotice,ResponseGroup,StreamingStatus,ChatFileChangesSummary,AutoCommitStatus,NewMessagesDivider,EventSubscriptionsCard,AgentSubscriptions,AgentWorkersRow,WatchTray,WatchPill,WatchDetailsCard,MonitoredPrsRow,PrWatchDetails,MonitoredScriptsRow,BackgroundHooksRow,ScrollToBottomButton}.svelte; src/lib/components/ui/scroll-area/scroll-area.svelte; src/lib/components/chat/questions/QuestionWizard.svelte; src/features/file/services/read-image.ts; src/lib/actions/browser-workspace-image.ts; src/lib/components/chat/{live-request-timeline,event-wake-summary,conversation-turns,response-activity,response-activity-context,answer-selection,automated-wake-presentation,chat-search,subscription-disclosure,watch-tray-context,operational-run-collapse,operational-window-items}.ts; src/lib/utils/review-monitor-presentation.ts; src/lib/components/chat/operational-panel.svelte.ts; src/lib/utils/{pr-monitor-wake-summary,script-monitor-wake-attribution,smartScroll}.ts; src/shared/i18n/formatters.ts; src/routes/(app)/settings/+page.svelte; src/store/renderer/slices/user-preferences/{user-preferences-slice,user-preferences-selectors}.ts; src/store/renderer/slices/user-preferences/sagas/user-preferences-persistence-saga.ts; messages/en.json. -->
 
 On desktop, recent conversation messages appear progressively, newest first, while
 older messages in the initial window load. The conversation stays bottom-aligned
 unless you scroll away; older-history loading becomes available when that initial
 window finishes. Scroll up to load and read earlier questions and responses;
-your place is kept while older messages load.
-In the condensed view, the scrollbar covers only loaded history. Initial
-loading stops once the reading area is filled; scroll up for earlier history.
-Your place stays fixed as more messages arrive, without reserving empty space
-for hidden activity. If loading between two sections stops, use **Retry** to try
-again. Older clients may show the initial messages together.
+your place is kept while older messages load. If loading between two sections
+stops, use **Retry** to try again. Older clients may show the initial messages together.
 
 <!-- Sources: packages/cloudlands-fe/src/lib/components/chat/{ChatPanel,LiveRequestConversation}.svelte; packages/cloudlands-fe/src/lib/components/chat/{chat-viewport-fill,chat-scroll-anchor}.ts; packages/cloudlands-fe/src/lib/utils/smartScroll.ts; packages/intentd/crates/intent-transport/src/{conn,subscriptions}.rs. -->
 
@@ -2783,11 +2785,7 @@ document, report, archive, and binary assets requires a supporting desktop app; 
 display saved images and videos but do not open or download non-media document or binary
 asset links (and older daemons may differ).
 
-Browser previews can show PNG, JPEG, GIF, and WebP workspace images inline and open them in
-the image viewer, with retry, copy, and download. This browser support does not include
-video; verify video and native desktop behavior in Electron.
-
-<!-- Sources: packages/cloudlands-fe/src/lib/utils/workspace-file-image.ts; packages/cloudlands-fe/src/features/file/services/read-image.ts; packages/cloudlands-fe/src/lib/actions/browser-workspace-image.ts; packages/cloudlands-fe/src/lib/components/markdown/MarkdownViewer.svelte; packages/cloudlands-fe/src/lib/components/ui/ImageLightbox.svelte; packages/cloudlands-fe/src/main/protocol-handlers.ts; packages/intentd/crates/intent-acp/src/mcp_server/bindings/note.rs (saveAsset); packages/intentd/crates/intent-acp/src/mcp_server/bindings/file.rs (publish); packages/intentd/crates/intent-services/src/remote_artifacts.rs. -->
+<!-- Sources: packages/cloudlands-fe/src/lib/utils/workspace-file-image.ts; packages/cloudlands-fe/src/main/protocol-handlers.ts; packages/intentd/crates/intent-acp/src/mcp_server/bindings/note.rs (saveAsset); packages/intentd/crates/intent-acp/src/mcp_server/bindings/file.rs (publish); packages/intentd/crates/intent-services/src/remote_artifacts.rs. -->
 
 With a supporting daemon, a tool output too large to load in one read shows its first part in agent chat with **Output truncated — showing <size> of <size>**, or a preview with **Too large to show in full — showing a preview**. An image too large to load keeps its thumbnail with **The full image is too large to show**. Regenerating a message re-sends its original images even when they are too large to show. A single message too large for one page shows its first part, without the parts that did not fit, and a **Show full message** button that loads the rest.
 
