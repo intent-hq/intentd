@@ -106,6 +106,77 @@ pub struct DialedLink {
 
 type Socket = WebSocketStream<TlsStream<DialStream>>;
 
+/// Dial `endpoint`'s `/ws` JSON-RPC WebSocket endpoint with pinned TLS and
+/// bearer token auth (direct host or Tailcat pipe client).
+pub struct WssRpcClient {
+    socket: Socket,
+    next_id: u64,
+}
+
+impl WssRpcClient {
+    /// Connect to `endpoint`'s `/ws` endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Link/TLS/auth errors if the endpoint cannot be reached or rejects the token.
+    pub async fn connect(endpoint: &NodeEndpoint) -> Result<Self> {
+        let socket =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_with(endpoint, "/ws", &[], true))
+                .await
+                .map_err(|_| super::unavailable())??;
+        Ok(Self { socket, next_id: 1 })
+    }
+
+    /// Send one JSON-RPC request and await its matching response.
+    ///
+    /// # Errors
+    ///
+    /// Transport, timeout, or JSON-RPC errors.
+    pub async fn call(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let text = serde_json::to_string(&req)
+            .map_err(|e| Error::Internal(format!("encode rpc request: {e}")))?;
+        self.socket
+            .send(Message::Text(text.into()))
+            .await
+            .map_err(|_| super::unavailable())?;
+        tokio::time::timeout(timeout, async {
+            loop {
+                match self.socket.next().await {
+                    Some(Ok(Message::Text(body))) => {
+                        let parsed: serde_json::Value = serde_json::from_str(&body)
+                            .map_err(|e| Error::Internal(format!("invalid rpc response: {e}")))?;
+                        if parsed.get("id").and_then(serde_json::Value::as_u64) == Some(id) {
+                            return Ok(parsed);
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        let _ = self.socket.send(Message::Pong(payload)).await;
+                    }
+                    Some(Ok(Message::Pong(_) | Message::Binary(_) | Message::Frame(_))) => {}
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => {
+                        return Err(super::unavailable());
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| Error::Internal(format!("{}: request timed out", codes::TIMEOUT)))?
+    }
+}
+
 /// Dial the control/journal/RPC connection and bind with `hello`. Head must
 /// have durably advanced `hello.binding.generation` before calling, and
 /// uses a new generation for every dial.

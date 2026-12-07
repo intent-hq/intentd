@@ -63,6 +63,7 @@ const NAMESPACE_DOCS: &[(&str, &str)] = &[
     ("push", "methods/push.md"),
     ("remoteMachines", "methods/nodes.md"),
     ("rules", "methods/misc-namespaces.md"),
+    ("savedHosts", "methods/nodes.md"),
     ("script", "methods/scripts.md"),
     ("scriptMonitor", "methods/script-monitors.md"),
     ("search", "methods/search-drafts.md"),

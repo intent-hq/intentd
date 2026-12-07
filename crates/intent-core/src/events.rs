@@ -560,6 +560,10 @@ pub const CLOUD_MACHINE_CHANGED: &str = "cloudMachine:changed";
 // LinkTrafficRecord[], capture: LinkTrafficCapture }`; global, owner-only and
 // never persisted. Records are redacted before they are kept.
 pub const REMOTE_LINK_TRAFFIC_RECORDS: &str = "remoteLinkTraffic:records";
+// Owner-only saved hosts registry changed (desktop sync or incoming transfer).
+// Payload `{ action: "updated" | "imported" | "removed", count, hosts }`;
+// global, owner-only, never carries bearer tokens.
+pub const SAVED_HOSTS_CHANGED: &str = "savedHosts:changed";
 
 pub const HOST_MEMBERS_CHANGED: &str = "host:members-changed";
 pub const HOST_INVITES_CHANGED: &str = "host:invites-changed";
@@ -821,6 +825,7 @@ pub const ALL_EVENT_TYPES: &[&str] = &[
     REMOTE_MACHINE_CHANGED,
     CLOUD_MACHINE_CHANGED,
     REMOTE_LINK_TRAFFIC_RECORDS,
+    SAVED_HOSTS_CHANGED,
     APP_UI_NAVIGATE,
     APP_UI_HIGHLIGHT,
     APP_WORKSPACE_OPEN,

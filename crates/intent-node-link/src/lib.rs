@@ -56,6 +56,7 @@ pub mod test_support {
 pub use dial::socket_config;
 pub use dial::{
     dial_claim, dial_git, dial_link, ClaimDialError, DialedLink, NodeEndpoint, TailcatRoute,
+    WssRpcClient,
 };
 #[doc(hidden)]
 pub use executor::ExecutorRoute;

@@ -375,6 +375,8 @@ remoteMachines.refresh
 remoteMachines.remove
 remoteMachines.setOrder
 remoteMachines.setStrategy
+remoteMachines.transferExport
+remoteMachines.transferImport
 repo.list
 repo.remove
 repo.warmCache
@@ -385,6 +387,10 @@ repoConfig.save
 rules.get
 rules.list
 rules.update
+savedHosts.exportSecrets
+savedHosts.list
+savedHosts.remove
+savedHosts.upsert
 script.archive
 script.create
 script.get

@@ -103,6 +103,7 @@ mod node_invite_ops;
 mod orchestrator_create;
 mod plain_folder;
 mod remote_machine_ops;
+mod saved_host_ops;
 pub use remote_machine_ops::homes_unsupported;
 mod remote_skills;
 mod retire;
@@ -37597,6 +37598,14 @@ impl WorkspaceApi for Services {
         params: serde_json::Value,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(self.cloud_machines_op(method, params))
+    }
+
+    fn saved_hosts(
+        &self,
+        method: &'static str,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.saved_hosts_op(method, params))
     }
 
     // Presence (multiplayer w5) — see `presence`.

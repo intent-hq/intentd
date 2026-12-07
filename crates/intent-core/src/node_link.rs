@@ -82,16 +82,17 @@ fn is_false(value: &bool) -> bool {
 /// 22 adds the setup retry ([`SETUP_RETRY_PROTOCOL`]); 23 adds `forge` for
 /// a top-level agent in a home checkout ([`HOME_FORGE_PROTOCOL`]); 24
 /// adds the backend's GitLab token and a GitLab `forge`
-/// ([`GITLAB_FORGE_PROTOCOL`]);
+/// ([`GITLAB_FORGE_PROTOCOL`]); 25 adds delegated node invites
+/// ([`NODE_INVITE_PROTOCOL`]);
 /// each keeps everything the one before has. Neither 6 nor the single-node
 /// 5 ever shipped, and a protocol-6 peer cannot confirm a stop, so this
-/// build speaks 7 to 24: a backend never takes a stop as confirmed by a machine
+/// build speaks 7 to 25: a backend never takes a stop as confirmed by a machine
 /// that cannot acknowledge it. The
 /// prepared enrollment-based versions 2-4 in monorepo
 /// `docs/protocol/node-link.md` are a different protocol. Within a version,
 /// later additions are optional with defaults, so peers on different builds
 /// interoperate inside their common range.
-pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 24 };
+pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 25 };
 
 /// The first protocol with reads of an agent's checkout files for
 /// `ws.file.pull`: the [`LinkFrame::CheckoutRead`] /
@@ -158,6 +159,12 @@ pub const HOME_FORGE_PROTOCOL: u32 = 23;
 /// root ([`gitlab_root_valid`]) and [`ForgeLaunch::gitlab`]. The backend
 /// sends neither on a link that negotiated less.
 pub const GITLAB_FORGE_PROTOCOL: u32 = 24;
+
+/// The first protocol with delegated node invites: the [`LinkFrame::NodeInvite`]
+/// / [`LinkFrame::NodeInviteReply`] frames, which let an authorized backend ask
+/// a runner for a short-lived single-use `intent://node` invite during machine
+/// transfer. The backend sends no `nodeInvite` on a link that negotiated less.
+pub const NODE_INVITE_PROTOCOL: u32 = 25;
 
 /// A home frame for a `homeId` the machine does not hold, or that is not in
 /// the bound hello's `leaseHomes`.
@@ -2342,6 +2349,44 @@ pub struct SetupRetryReply {
     pub error: Option<String>,
 }
 
+/// Backend to machine (nodeProtocol 25): request a short-lived single-use
+/// `intent://node` invite for transferring this runner to another backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeInviteRequest {
+    pub request_id: LinkId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// How a [`NodeInviteRequest`] was answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NodeInviteOutcome {
+    Created,
+    Refused,
+}
+
+/// `nodeInviteReply.error` codes.
+pub mod node_invite_link_codes {
+    pub const ORCHESTRATOR_MODE: &str = "node-invite-orchestrator-mode";
+    pub const NO_ROUTE: &str = "node-invite-no-route";
+    pub const FAILED: &str = "node-invite-failed";
+}
+
+/// Machine to backend (nodeProtocol 25): answer to a [`NodeInviteRequest`].
+/// `uri` carries the invite secret and is redacted from Debug and link traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeInviteReply {
+    pub request_id: LinkId,
+    pub outcome: NodeInviteOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<SecretValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// A secret value on the link (nodeProtocol 14): wiped from memory when
 /// dropped, never rendered by `Debug`.
 #[derive(Clone, PartialEq, Eq)]
@@ -3028,6 +3073,10 @@ pub enum LinkFrame {
     SetupRetry(SetupRetry),
     /// Machine to backend (nodeProtocol 22): the answer to a `setupRetry`.
     SetupRetryReply(SetupRetryReply),
+    /// Backend to machine (nodeProtocol 25): ask the runner for a single-use node invite.
+    NodeInvite(NodeInviteRequest),
+    /// Machine to backend (nodeProtocol 25): the answer to a `nodeInvite`.
+    NodeInviteReply(NodeInviteReply),
 }
 
 /// A chunk of an agent's or (nodeProtocol 19) a home's checkout progress
@@ -3201,6 +3250,8 @@ impl LinkFrame {
             | Self::HomeStopAck(_)
             | Self::SetupRetry(_)
             | Self::SetupRetryReply(_)
+            | Self::NodeInvite(_)
+            | Self::NodeInviteReply(_)
             // Input first: typing works while output floods.
             | Self::PtyOpen(_)
             | Self::PtyInput(_)
@@ -3269,6 +3320,7 @@ impl LinkFrame {
             {
                 HOME_FORGE_PROTOCOL
             }
+            Self::NodeInvite(_) | Self::NodeInviteReply(_) => NODE_INVITE_PROTOCOL,
             Self::SetupRetry(_) | Self::SetupRetryReply(_) => SETUP_RETRY_PROTOCOL,
             Self::PtyExited(exited) if exited.exit_reason.is_some() => EXIT_REASON_PROTOCOL,
             Self::ScriptExited(exited) if exited.exit_reason.is_some() => EXIT_REASON_PROTOCOL,
@@ -3379,7 +3431,8 @@ impl LinkFrame {
             | Self::PtyAck(_)
             | Self::HomeCall(_)
             | Self::HomeCallCancel(_)
-            | Self::SetupRetry(_) => true,
+            | Self::SetupRetry(_)
+            | Self::NodeInvite(_) => true,
             Self::Welcome(_)
             | Self::Journal(_)
             | Self::ReplayComplete { .. }
@@ -3404,7 +3457,8 @@ impl LinkFrame {
             | Self::PtyExited(_)
             | Self::HomeCallReply(_)
             | Self::HomeEvents(_)
-            | Self::SetupRetryReply(_) => false,
+            | Self::SetupRetryReply(_)
+            | Self::NodeInviteReply(_) => false,
         }
     }
 

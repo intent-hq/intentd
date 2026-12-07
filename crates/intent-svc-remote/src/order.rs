@@ -216,6 +216,64 @@ pub(crate) async fn publish(svc: &Services) {
     announce(svc).await;
 }
 
+/// Merge a transferred runner order and/or strategy into this host's current
+/// rows atomically under [`lock`] and announce the updated list.
+pub(crate) async fn apply_transfer_order(
+    svc: &Services,
+    incoming_order: Option<&[MachineOrderKey]>,
+    incoming_strategy: Option<MachineStrategy>,
+    cloud_id_map: &HashMap<String, String>,
+) -> Result<(bool, bool)> {
+    let _turn = lock(svc).await;
+    let mut order_applied = false;
+    let mut strategy_applied = false;
+
+    if let Some(incoming) = incoming_order {
+        if !incoming.is_empty() {
+            let current_rows = current(svc).await?;
+            let valid_keys: Vec<MachineOrderKey> =
+                current_rows.iter().map(|row| row.key.clone()).collect();
+            let mut merged: Vec<MachineOrderKey> = Vec::with_capacity(valid_keys.len());
+            for key in incoming {
+                let mapped = match key {
+                    MachineOrderKey::Local => MachineOrderKey::Local,
+                    MachineOrderKey::Machine { node_id } => MachineOrderKey::Machine {
+                        node_id: node_id.clone(),
+                    },
+                    MachineOrderKey::Cloud { cloud_machine_id } => MachineOrderKey::Cloud {
+                        cloud_machine_id: cloud_id_map
+                            .get(cloud_machine_id)
+                            .cloned()
+                            .unwrap_or_else(|| cloud_machine_id.clone()),
+                    },
+                };
+                if valid_keys.contains(&mapped) && !merged.contains(&mapped) {
+                    merged.push(mapped);
+                }
+            }
+            for key in valid_keys {
+                if !merged.contains(&key) {
+                    merged.push(key);
+                }
+            }
+            if !merged.is_empty() {
+                save(svc, &merged).await?;
+                order_applied = true;
+            }
+        }
+    }
+
+    if let Some(chosen) = incoming_strategy {
+        svc.store()
+            .set_setting(MACHINE_STRATEGY_STATE_KEY, chosen.as_str())
+            .await?;
+        strategy_applied = true;
+    }
+
+    announce(svc).await;
+    Ok((order_applied, strategy_applied))
+}
+
 async fn announce(svc: &Services) {
     match (current(svc).await, strategy(svc).await) {
         (Ok(list), Ok(strategy)) => publish_list(svc, &list, strategy).await,
