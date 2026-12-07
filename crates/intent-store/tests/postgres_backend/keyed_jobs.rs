@@ -208,7 +208,6 @@ parity_test!(remove_deletes_the_runs_row, |store| {
         "no run started under the lease"
     );
     store.start_job(&lease, HOUR).await.unwrap().unwrap();
-    store.wake_job("test.keyed", "gone").await.unwrap();
     store.finish_job(&lease, JobResult::Remove).await.unwrap();
     store.release_lease(lease).await.unwrap();
     assert!(
@@ -217,7 +216,7 @@ parity_test!(remove_deletes_the_runs_row, |store| {
             .await
             .unwrap()
             .is_none(),
-        "the row goes, a wake during the run notwithstanding"
+        "the row goes"
     );
 });
 
@@ -409,5 +408,143 @@ parity_test!(
             KeyedReconcile::default(),
             "a second reconcile finds nothing to do"
         );
+    }
+);
+
+/// Starts a run of (`kind`, `key`): its lease, after the start.
+async fn started(store: &Store, kind: &str, key: &str) -> intent_store::Lease {
+    let lease = store
+        .acquire_job_lease(kind, key, TTL, 8)
+        .await
+        .unwrap()
+        .unwrap();
+    store.start_job(&lease, HOUR).await.unwrap().unwrap();
+    lease
+}
+
+async fn finished(store: &Store, lease: intent_store::Lease, result: JobResult) {
+    store.finish_job(&lease, result).await.unwrap();
+    store.release_lease(lease).await.unwrap();
+}
+
+// A wake during a one-shot keyed run keeps the row, due now, instead of
+// letting the success delete it.
+parity_test!(a_wake_during_a_one_shot_run_is_not_lost, |store| {
+    store
+        .ensure_keyed_job("test.once", "k", Duration::ZERO, None)
+        .await
+        .unwrap();
+    let lease = started(&store, "test.once", "k").await;
+    assert!(store.wake_job("test.once", "k").await.unwrap());
+    finished(&store, lease, JobResult::Done { next: None }).await;
+    let status = store
+        .job_status("test.once", "k")
+        .await
+        .unwrap()
+        .expect("the woken one-shot row stays");
+    assert_eq!(status.due_in, Duration::ZERO);
+    assert_eq!(status.attempt, 0, "the run succeeded");
+    // The next run, not woken, ends the one-shot row.
+    let lease = started(&store, "test.once", "k").await;
+    finished(&store, lease, JobResult::Done { next: None }).await;
+    assert!(store.job_status("test.once", "k").await.unwrap().is_none());
+});
+
+// A resource write (ensure) or a pull that moves a running row earlier is
+// kept through the finish: the finish never moves the row later than they
+// asked.
+parity_test!(an_ensure_or_pull_during_a_run_is_not_lost, |store| {
+    for key in ["ensured", "pulled", "failed"] {
+        store
+            .ensure_keyed_job("test.keyed", key, Duration::ZERO, Some(HOUR))
+            .await
+            .unwrap();
+    }
+    let ensured = started(&store, "test.keyed", "ensured").await;
+    let pulled = started(&store, "test.keyed", "pulled").await;
+    let failed = started(&store, "test.keyed", "failed").await;
+    store
+        .ensure_keyed_job("test.keyed", "ensured", Duration::ZERO, Some(HOUR))
+        .await
+        .unwrap();
+    store
+        .pull_job_due("test.keyed", "pulled", Duration::from_secs(600))
+        .await
+        .unwrap();
+    store
+        .ensure_keyed_job("test.keyed", "failed", Duration::from_secs(60), Some(HOUR))
+        .await
+        .unwrap();
+    finished(&store, ensured, JobResult::Done { next: None }).await;
+    finished(
+        &store,
+        pulled,
+        JobResult::Done {
+            next: Some(HOUR * 2),
+        },
+    )
+    .await;
+    finished(
+        &store,
+        failed,
+        JobResult::Failed {
+            error: "boom".into(),
+            retry_after: HOUR,
+        },
+    )
+    .await;
+    assert_eq!(
+        due_in(&store, "test.keyed", "ensured").await,
+        Duration::ZERO
+    );
+    assert_about(
+        due_in(&store, "test.keyed", "pulled").await,
+        Duration::from_secs(600),
+        "the pull bounds the next delay",
+    );
+    assert_about(
+        due_in(&store, "test.keyed", "failed").await,
+        Duration::from_secs(60),
+        "the ensure bounds the retry",
+    );
+});
+
+// A run that returns `Remove` while its resource was written again (a
+// resource recreated under the same key, or a wake) keeps the row, due as
+// asked: the next run re-reads the resource.
+parity_test!(remove_keeps_a_row_written_during_the_run, |store| {
+    store
+        .ensure_keyed_job("test.keyed", "back", Duration::ZERO, Some(HOUR))
+        .await
+        .unwrap();
+    let lease = started(&store, "test.keyed", "back").await;
+    store
+        .ensure_keyed_job("test.keyed", "back", Duration::ZERO, Some(HOUR))
+        .await
+        .unwrap();
+    finished(&store, lease, JobResult::Remove).await;
+    assert_eq!(
+        due_in(&store, "test.keyed", "back").await,
+        Duration::ZERO,
+        "the recreated resource keeps its row"
+    );
+});
+
+// A resource deleted during its run deleted the row with it: the finish
+// reports `NotFound`, not a run it cannot match.
+parity_test!(
+    a_finish_after_the_resource_deleted_the_row_is_not_found,
+    |store| {
+        store
+            .ensure_keyed_job("test.keyed", "gone", Duration::ZERO, Some(HOUR))
+            .await
+            .unwrap();
+        let lease = started(&store, "test.keyed", "gone").await;
+        assert!(store.delete_keyed_job("test.keyed", "gone").await.unwrap());
+        assert!(matches!(
+            store.finish_job(&lease, JobResult::Remove).await,
+            Err(Error::NotFound(_))
+        ));
+        store.release_lease(lease).await.unwrap();
     }
 );

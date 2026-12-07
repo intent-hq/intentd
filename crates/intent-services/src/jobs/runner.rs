@@ -53,7 +53,10 @@ struct Kind {
 }
 
 /// One job class in this runner: its local slots and the kinds whose live
-/// leases its store cap counts.
+/// leases its store cap counts. The kinds are this runner's handlers of the
+/// class, so during a rolling upgrade a newer process's extra kind of the
+/// class is not counted here (the class may briefly exceed its cap by that
+/// kind's runs).
 struct Class {
     slots: Arc<Semaphore>,
     cap: u32,
@@ -654,6 +657,11 @@ async fn finish(store: &Store, keeper: &LeaseKeeper, kind: &str, result: JobResu
     };
     match finished {
         Ok(()) => {}
+        // A keyed job's resource deleted its row during the run: nothing to
+        // record.
+        Err(Error::NotFound(e)) => {
+            tracing::debug!(kind, error = %e, "job runner: the run's row is gone");
+        }
         Err(e) if expected(&e) => {
             tracing::info!(kind, error = %e, "job runner: the run's result was not recorded");
         }

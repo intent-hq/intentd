@@ -12,11 +12,14 @@
 //!   [`KeyedKind`] inserts the missing rows of its active resources and
 //!   deletes the rows of gone ones, with two statements per backend kept
 //!   next to its resource's repo and listed in [`KEYED_KINDS`].
-//! - **Wakes are writes.** [`Store::wake_job`] makes a row due now and
-//!   records `woken_at`; `start_job` clears it, so a value at the finish
-//!   means a wake came during the run, and the finish makes the row due now
-//!   rather than after its next delay. [`Store::pull_job_due`] makes a row
-//!   due within a bound without that mark.
+//! - **Wakes are writes.** [`Store::wake_job`] makes a row due now,
+//!   [`Store::pull_job_due`] within a bound, and a resource's ensure at its
+//!   due time; each also lowers `wake_due_at`, the latest due time asked
+//!   for since the run started. `start_job` clears it, and every finish
+//!   keeps the row due no later than it: a run in flight never loses a
+//!   wake, a pull or a resource write, a one-shot row stays for it, and a
+//!   `Remove` keeps a row written during the run (the resource may be back
+//!   under the same key) for its next run to re-read.
 //! - **Fair due page.** [`Store::due_jobs_fair`] reads at most `per_kind`
 //!   due rows of each kind, so a kind with a long overdue backlog cannot
 //!   hide the others.
@@ -152,8 +155,7 @@ impl Store {
     }
 
     /// "Run this job now": makes the scheduled row (`kind`, `key`) due now
-    /// (never later) and marks the wake, so a run in flight that finishes
-    /// after it leaves the row due now too. `false` when there is no
+    /// (never later), and so does the finish of a run in flight. `false` when there is no
     /// scheduled row. An owner write; the caller also wakes its own runner
     /// (`Services::wake_job`).
     ///
@@ -167,8 +169,8 @@ impl Store {
     }
 
     /// Makes the scheduled row (`kind`, `key`) due within `within` (never
-    /// later than it was), without a wake mark. `false` when there is no
-    /// scheduled row.
+    /// later than it was); the finish of a run in flight keeps that bound.
+    /// `false` when there is no scheduled row.
     ///
     /// # Errors
     ///
@@ -240,7 +242,8 @@ impl Store {
 
 /// Ensures keyed row (`kind`, `key`) inside the caller's write `conn`
 /// (`SQLite`): created due `due_in` from now, or moved earlier to it (never
-/// later); the period follows `period`. The caller validates with
+/// later, also past the finish of a run in flight); the period follows
+/// `period`. The caller validates with
 /// [`validate_keyed`].
 ///
 /// # Errors
@@ -261,7 +264,9 @@ pub(crate) async fn ensure_keyed_job_tx(
     sqlx::query(
         "INSERT INTO job (kind, job_key, period_ms, due_at, created_at) VALUES (?, ?, ?, ?, ?) \
          ON CONFLICT (kind, job_key) DO UPDATE SET \
-         due_at = MIN(job.due_at, excluded.due_at), period_ms = excluded.period_ms",
+         due_at = MIN(job.due_at, excluded.due_at), \
+         wake_due_at = MIN(COALESCE(job.wake_due_at, excluded.due_at), excluded.due_at), \
+         period_ms = excluded.period_ms",
     )
     .bind(kind)
     .bind(key)
@@ -317,9 +322,11 @@ impl crate::SqliteStore {
         crate::with_write_txn_retry(|| async {
             let now = crate::job_repo::now_ms();
             let woken = sqlx::query(
-                "UPDATE job SET due_at = MIN(due_at, ?), woken_at = ? \
+                "UPDATE job SET due_at = MIN(due_at, ?), \
+                 wake_due_at = MIN(COALESCE(wake_due_at, ?), ?) \
                  WHERE kind = ? AND job_key = ? AND state = 'scheduled'",
             )
+            .bind(now)
             .bind(now)
             .bind(now)
             .bind(kind)
@@ -338,9 +345,12 @@ impl crate::SqliteStore {
         crate::with_write_txn_retry(|| async {
             let due = crate::job_repo::now_ms().saturating_add(millis(within));
             let pulled = sqlx::query(
-                "UPDATE job SET due_at = MIN(due_at, ?) \
+                "UPDATE job SET due_at = MIN(due_at, ?), \
+                 wake_due_at = MIN(COALESCE(wake_due_at, ?), ?) \
                  WHERE kind = ? AND job_key = ? AND state = 'scheduled'",
             )
+            .bind(due)
+            .bind(due)
             .bind(due)
             .bind(kind)
             .bind(key)

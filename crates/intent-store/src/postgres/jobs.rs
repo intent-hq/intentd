@@ -14,7 +14,7 @@ use sqlx::Row;
 
 use super::{db, PgStore, WriteTx};
 use crate::job_repo::{
-    attempt_of, from_millis, leased_job, millis, not_started, shape_changed, token_of,
+    attempt_of, from_millis, leased_job, millis, not_started, row_gone, shape_changed, token_of,
     truncate_error, DueJob, JobResult, JobRun, JobSeed, JobState, JobStatus,
 };
 use crate::lease_repo::Lease;
@@ -70,7 +70,7 @@ const NEXT_LEASE_EXPIRY_SQL: &str = "SELECT GREATEST(0, CEIL(EXTRACT(EPOCH FROM 
 /// (this run has none yet), and makes it due again $5 ms from now.
 const START_SQL: &str = "UPDATE job SET attempt = attempt + 1, \
      last_started_at = clock_timestamp(), last_token = $4, last_lease_id = $6, \
-     last_finished_at = NULL, woken_at = NULL, \
+     last_finished_at = NULL, wake_due_at = NULL, \
      due_at = clock_timestamp() + $5::bigint * interval '1 millisecond' \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND state = 'scheduled' \
      AND due_at <= clock_timestamp() \
@@ -81,27 +81,29 @@ const START_SQL: &str = "UPDATE job SET attempt = attempt + 1, \
 /// that started no run (or another process's lease with the same token)
 /// records none.
 ///
-/// A periodic job's success: due $6 ms from now (its period when NULL), or
-/// at once when a wake came during the run (`woken_at`, cleared at start).
+/// A periodic job's success: due $6 ms from now (its period when NULL),
+/// never later than `wake_due_at` (a wake, pull or ensure since the start;
+/// `LEAST` skips a NULL). A one-shot job matches only with `wake_due_at`
+/// set, and stays due then.
 const DONE_SQL: &str = "UPDATE job SET \
-     due_at = CASE WHEN woken_at IS NOT NULL THEN clock_timestamp() \
-       ELSE clock_timestamp() + COALESCE($6::bigint, period_ms) * interval '1 millisecond' END, \
+     due_at = CASE WHEN period_ms IS NULL THEN wake_due_at \
+       ELSE LEAST(clock_timestamp() + COALESCE($6::bigint, period_ms) * interval '1 millisecond', \
+       wake_due_at) END, \
      attempt = 0, last_error = NULL, last_finished_at = clock_timestamp() \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND last_token = $4 \
      AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled' \
-     AND period_ms IS NOT NULL";
+     AND (period_ms IS NOT NULL OR wake_due_at IS NOT NULL)";
 
-/// A one-shot job's success: its row goes.
+/// A one-shot job's success: its row goes (unless DONE_SQL kept it).
 const DONE_ONCE_SQL: &str = "DELETE FROM job \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND last_token = $4 \
      AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled' \
-     AND period_ms IS NULL";
+     AND period_ms IS NULL AND wake_due_at IS NULL";
 
 /// A failure: error $6, due again $7 ms from now (at once after a wake
 /// during the run).
 const FAILED_SQL: &str = "UPDATE job SET last_error = $6, last_finished_at = clock_timestamp(), \
-     due_at = CASE WHEN woken_at IS NOT NULL THEN clock_timestamp() \
-       ELSE clock_timestamp() + $7::bigint * interval '1 millisecond' END \
+     due_at = LEAST(clock_timestamp() + $7::bigint * interval '1 millisecond', wake_due_at) \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND last_token = $4 \
      AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled'";
 
@@ -112,10 +114,23 @@ const DEAD_SQL: &str = "UPDATE job SET state = 'dead', last_error = $6, \
      AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled' \
      AND period_ms IS NULL";
 
-/// The run's resource is gone: its row goes, periodic or not.
+/// The run's resource is gone: its row goes, periodic or not, unless a
+/// wake, pull or ensure wrote it since the start.
 const REMOVE_SQL: &str = "DELETE FROM job \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND last_token = $4 \
-     AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled'";
+     AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled' \
+     AND wake_due_at IS NULL";
+
+/// A `Remove` of a row written since the start: it stays, due as asked.
+const REMOVE_KEPT_SQL: &str = "UPDATE job SET due_at = wake_due_at, attempt = 0, \
+     last_error = NULL, last_finished_at = clock_timestamp() \
+     WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND last_token = $4 \
+     AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled' \
+     AND wake_due_at IS NOT NULL";
+
+/// Whether job ($2 kind, $3 key) of tenant $1 has a row.
+const EXISTS_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM job WHERE tenant_id = $1 AND kind = $2 AND job_key = $3)";
 
 /// Job ($2 kind, $3 key) of tenant $1, with the milliseconds until due.
 const STATUS_SQL: &str = "SELECT state, period_ms, attempt, last_error, last_token, \
@@ -282,14 +297,35 @@ impl PgStore {
                 .await
                 .map_err(internal("record dead job"))?
                 .rows_affected(),
-            JobResult::Remove => base(REMOVE_SQL)
-                .execute(&mut *tx)
-                .await
-                .map_err(internal("remove job"))?
-                .rows_affected(),
+            JobResult::Remove => {
+                let removed = base(REMOVE_SQL)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(internal("remove job"))?
+                    .rows_affected();
+                if removed > 0 {
+                    removed
+                } else {
+                    base(REMOVE_KEPT_SQL)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(internal("keep a rewritten job"))?
+                        .rows_affected()
+                }
+            }
         };
         if matched == 0 {
+            let exists = sqlx::query_scalar::<_, bool>(EXISTS_SQL)
+                .bind(self.tenant())
+                .bind(kind)
+                .bind(key)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(internal("read job row"))?;
             let _ = tx.rollback().await;
+            if !exists {
+                return Err(row_gone(lease));
+            }
             return Err(not_started(lease));
         }
         tx.commit().await.map_err(db)

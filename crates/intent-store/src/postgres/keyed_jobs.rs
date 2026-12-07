@@ -11,16 +11,17 @@ use super::{db, PgStore, WriteTx};
 use crate::job_repo::{attempt_of, millis, DueJob};
 use crate::keyed_job_repo::{KeyedKind, KeyedReconcile};
 
-/// Makes scheduled job ($2 kind, $3 key) of tenant $1 due now (never later)
-/// and marks the wake.
+/// Makes scheduled job ($2 kind, $3 key) of tenant $1 due now (never later),
+/// also past a run in flight (`wake_due_at`; `LEAST` skips a NULL).
 const WAKE_SQL: &str = "UPDATE job SET due_at = LEAST(due_at, clock_timestamp()), \
-     woken_at = clock_timestamp() \
+     wake_due_at = LEAST(wake_due_at, clock_timestamp()) \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND state = 'scheduled'";
 
 /// Makes scheduled job ($2 kind, $3 key) of tenant $1 due within $4 ms
-/// (never later).
+/// (never later), also past a run in flight.
 const PULL_SQL: &str = "UPDATE job SET \
-     due_at = LEAST(due_at, clock_timestamp() + $4::bigint * interval '1 millisecond') \
+     due_at = LEAST(due_at, clock_timestamp() + $4::bigint * interval '1 millisecond'), \
+     wake_due_at = LEAST(wake_due_at, clock_timestamp() + $4::bigint * interval '1 millisecond') \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND state = 'scheduled'";
 
 /// Tenant $1's due scheduled jobs of kinds $2, at most $3 per kind, in
@@ -40,7 +41,8 @@ const ENSURE_KEYED_SQL: &str = "INSERT INTO job \
      VALUES ($1, $2, $3, $4, clock_timestamp() + $5::bigint * interval '1 millisecond', \
      clock_timestamp()) \
      ON CONFLICT (tenant_id, kind, job_key) DO UPDATE SET \
-     due_at = LEAST(job.due_at, excluded.due_at), period_ms = excluded.period_ms";
+     due_at = LEAST(job.due_at, excluded.due_at), \
+     wake_due_at = LEAST(job.wake_due_at, excluded.due_at), period_ms = excluded.period_ms";
 
 /// Deletes keyed job ($2 kind, $3 key) of tenant $1.
 const DELETE_KEYED_SQL: &str =
