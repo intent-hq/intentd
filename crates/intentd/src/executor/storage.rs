@@ -325,8 +325,11 @@ fn read_legacy_work_bases(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Read durable last-known runner work bases from `<data_dir>/executor-work-bases`.
-pub(super) fn read_known_work_bases(data_dir: &Path) -> Vec<PathBuf> {
-    read_path_list(&data_dir.join(EXECUTOR_WORK_BASES))
+/// Returns an empty list only when the file does not exist (`NotFound`); any
+/// other I/O error is propagated so callers preserve the existing recovery file
+/// and fail closed instead of overwriting or pruning unknown bases.
+pub(super) fn read_known_work_bases(data_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    read_path_list_strict(&data_dir.join(EXECUTOR_WORK_BASES))
 }
 
 /// Outcome of migrating pre-pointer workspace homes under one work base.
@@ -1162,6 +1165,11 @@ impl Storage {
                 self.root.display()
             );
         }
+        // Verify `<root>/legacy-work-bases` itself is readable (or absent) before
+        // allocating a replacement home in a new work base.
+        read_path_list_strict(&self.root.join(LEGACY_WORK_BASES)).context(
+            "cannot inspect retained legacy work bases; refusing to allocate a replacement home",
+        )?;
         // If any retained old work base is unreadable, we cannot prove
         // `home_id` is not already there: refuse to allocate a duplicate in a
         // new work base until the old base is readable/migrated.

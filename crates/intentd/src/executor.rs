@@ -698,9 +698,11 @@ impl ExecutorService {
             .get(credential)
             .cloned()
             .unwrap_or_default();
-        for base in storage::read_known_work_bases(&self.deps.data_dir) {
-            if !bases.contains(&base) {
-                bases.push(base);
+        if let Ok(known) = storage::read_known_work_bases(&self.deps.data_dir) {
+            for base in known {
+                if !bases.contains(&base) {
+                    bases.push(base);
+                }
             }
         }
         bases
@@ -1858,13 +1860,23 @@ fn startup_migrate_executor_legacy_homes(
     boot_base: Option<&std::path::Path>,
 ) -> HashMap<ExecutorCredentialId, Vec<PathBuf>> {
     let executor_dir = data_dir.join(EXECUTOR_DIR);
-    let known_bases = storage::read_known_work_bases(data_dir);
+    let known_bases = match storage::read_known_work_bases(data_dir) {
+        Ok(bases) => Some(bases),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "executor: could not read known runner work bases at startup; \
+                 preserving existing recovery file untouched"
+            );
+            None
+        }
+    };
     let boot_owned = boot_base.map(std::path::Path::to_path_buf);
     let mut bases: Vec<PathBuf> = Vec::new();
     for candidate in default_base
         .into_iter()
         .chain(boot_owned.iter().cloned())
-        .chain(known_bases.iter().cloned())
+        .chain(known_bases.iter().flatten().cloned())
     {
         if !bases.contains(&candidate) {
             bases.push(candidate);
@@ -1877,7 +1889,9 @@ fn startup_migrate_executor_legacy_homes(
             "executor: incomplete legacy workspace home scan at startup; retaining known work bases"
         );
     }
-    persist_known_work_bases(data_dir, boot_owned.as_ref(), &known_bases, &scan);
+    if let Some(known_bases) = &known_bases {
+        persist_known_work_bases(data_dir, boot_owned.as_ref(), known_bases, &scan);
+    }
     scan.unpersisted
 }
 
@@ -1901,7 +1915,12 @@ fn guard_runner_work_dir_change(
         return Ok(());
     }
     let executor_dir = data_dir.join(EXECUTOR_DIR);
-    let known_bases = storage::read_known_work_bases(data_dir);
+    let known_bases = storage::read_known_work_bases(data_dir).map_err(|error| {
+        intent_core::Error::Internal(format!(
+            "cannot change remoteAgents.workDir while reading known runner work bases fails \
+             ({error}); ensure executor recovery metadata is readable and retry"
+        ))
+    })?;
     let mut bases = Vec::new();
     if let Some(base) = home
         .filter(|h| h.is_absolute())
