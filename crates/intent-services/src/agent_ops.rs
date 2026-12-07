@@ -7120,6 +7120,7 @@ impl Services {
         let mut local_disabled = false;
         let constrained = constraints.constrains_platform();
         for key in order {
+            let row = format!("{key:?}");
             let placement = match key {
                 // "This computer" runs agents in the shared workspace
                 // checkout: an isolated agent runs on its local runner.
@@ -7139,6 +7140,7 @@ impl Services {
                         },
                         Ok(None) => continue,
                         Err(error) if is_placement_refusal(&error) => {
+                            tracing::info!(%error, "placement walk: the local runner refused");
                             first_refusal.get_or_insert(error);
                             continue;
                         }
@@ -7180,6 +7182,7 @@ impl Services {
                 // store or internal failure stops the walk, so it never
                 // quietly lands the agent on a lower row.
                 Err(error) if is_placement_refusal(&error) => {
+                    tracing::info!(%error, %row, "placement walk: row refused");
                     first_refusal.get_or_insert(error);
                 }
                 Err(error) => return Err(error),

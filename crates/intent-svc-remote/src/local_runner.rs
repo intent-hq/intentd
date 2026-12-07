@@ -78,6 +78,9 @@ pub(crate) struct LocalRunner {
     failed: std::sync::Mutex<Option<(Instant, String)>>,
     /// Set by [`LocalRunner::stop`]: no runner starts after it.
     stopping: std::sync::atomic::AtomicBool,
+    /// Whether the runner's first full report was waited for since this
+    /// backend started or last started it.
+    reported: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -177,6 +180,7 @@ pub(crate) async fn ensure(feature: &RemoteFeature, svc: &Services) -> Result<Op
     if let Some(error) = runner.recent_failure() {
         return Err(unavailable(runner, &error));
     }
+    let deadline = tokio::time::Instant::now() + start_wait();
     let ready = async {
         // `intentd call` on a folder with no runner writes default settings
         // (listener off), which `prepare` would then keep: ask only a runner
@@ -191,8 +195,8 @@ pub(crate) async fn ensure(feature: &RemoteFeature, svc: &Services) -> Result<Op
             // A runner that answers without a port is still starting, and
             // one whose socket accepts but did not answer is busy: a second
             // runner in its folder would only fight it.
-            Ok(_) => wait_listening(runner, &dir).await?,
-            Err(_) if socket_accepts(&dir) => wait_listening(runner, &dir).await?,
+            Ok(_) => wait_listening(runner, &dir, deadline).await?,
+            Err(_) if socket_accepts(&dir) => wait_listening(runner, &dir, deadline).await?,
             Err(_) => {
                 if feature.links_closed() || runner.stopping() {
                     return Err(Error::Internal("this backend is shutting down".into()));
@@ -206,6 +210,9 @@ pub(crate) async fn ensure(feature: &RemoteFeature, svc: &Services) -> Result<Op
                 }
                 prepare(&dir)?;
                 let spawned = spawn(&dir)?;
+                runner
+                    .reported
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
                 *crate::lock(&runner.child) = Some(spawned);
                 // A stop that ran meanwhile did not see this child.
                 if runner.stopping() {
@@ -214,10 +221,17 @@ pub(crate) async fn ensure(feature: &RemoteFeature, svc: &Services) -> Result<Op
                     }
                     return Err(Error::Internal("this backend is shutting down".into()));
                 }
-                wait_listening(runner, &dir).await?
+                wait_listening(runner, &dir, deadline).await?
             }
         };
-        pair(feature, svc, &dir, &status).await
+        let node_id = pair(feature, svc, &dir, &status).await?;
+        if !runner.reported.load(std::sync::atomic::Ordering::SeqCst) {
+            await_full_report(feature, svc, &node_id, deadline).await;
+            runner
+                .reported
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(node_id)
     };
     match ready.await {
         Ok(node_id) => {
@@ -287,13 +301,19 @@ fn own_env_removed(command: &mut tokio::process::Command) {
     }
 }
 
-/// Poll the runner's `system.status` until its listener has a port.
-async fn wait_listening(runner: &LocalRunner, dir: &Path) -> Result<Value> {
-    let wait = std::env::var(START_WAIT_ENV)
+fn start_wait() -> Duration {
+    std::env::var(START_WAIT_ENV)
         .ok()
         .and_then(|secs| secs.parse::<u64>().ok())
-        .map_or(START_WAIT, Duration::from_secs);
-    let deadline = tokio::time::Instant::now() + wait;
+        .map_or(START_WAIT, Duration::from_secs)
+}
+
+/// Poll the runner's `system.status` until its listener has a port.
+async fn wait_listening(
+    runner: &LocalRunner,
+    dir: &Path,
+    deadline: tokio::time::Instant,
+) -> Result<Value> {
     loop {
         if dir.join(SOCKET).exists() {
             if let Ok(status) = call(dir, "system.status", None).await {
@@ -317,7 +337,7 @@ async fn wait_listening(runner: &LocalRunner, dir: &Path) -> Result<Value> {
             }
             return Err(Error::Internal(format!(
                 "the runner's intentd did not listen within {}s: {}",
-                wait.as_secs(),
+                start_wait().as_secs(),
                 log_tail(dir)
             )));
         }
@@ -325,6 +345,65 @@ async fn wait_listening(runner: &LocalRunner, dir: &Path) -> Result<Value> {
         // readiness only on its own socket.
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// Wait, until `deadline`, for the runner's first full report: until then it
+/// lists its providers without models (a real provider's sign-in probe and
+/// model listing can outlast a capabilities request), and placement would
+/// pass it over for the next row. One request starts that report; it is
+/// recorded when it lands, even after the request timed out. A report that
+/// does not settle in time is left to admission.
+async fn await_full_report(
+    feature: &RemoteFeature,
+    svc: &Services,
+    node_id: &str,
+    deadline: tokio::time::Instant,
+) {
+    let Ok(node) = feature.node(svc, node_id).await else {
+        return;
+    };
+    // Its welcome report is recorded by the bind.
+    if !matches!(
+        tokio::time::timeout_at(deadline, node.connect()).await,
+        Ok(Ok(()))
+    ) {
+        return;
+    }
+    let settled = || async {
+        svc.store()
+            .get_exposed_machine(node_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| row.capabilities)
+            .is_some_and(|report| full_report(&report))
+    };
+    if settled().await {
+        return;
+    }
+    let _ = tokio::time::timeout_at(deadline, node.refresh_capabilities()).await;
+    loop {
+        if settled().await {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(
+                "local runner: its providers' models were not reported within {}s",
+                start_wait().as_secs()
+            );
+            return;
+        }
+        // timing-guard: the report lands on the store when the runner
+        // pushes it; nothing signals it here.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// A report past the runner's first look at its providers: it names them,
+/// and none waits for its model list.
+fn full_report(report: &intent_core::node_link::MachineCapabilities) -> bool {
+    !(report.providers.is_empty() && report.disabled_providers.is_empty())
+        && report.providers.iter().all(|provider| !provider.models_stale)
 }
 
 /// Make the runner one of this backend's machines, on the port it listens

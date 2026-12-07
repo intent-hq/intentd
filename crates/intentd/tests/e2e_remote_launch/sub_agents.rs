@@ -1044,6 +1044,44 @@ async fn a_local_agents_isolated_sub_agents_run_on_the_local_runner() {
     }
 }
 
+/// A runner that just started reports its providers without models until
+/// its first full report, which can outlast a capabilities request (a real
+/// provider's sign-in probe and model listing). An isolated create waits
+/// for it instead of passing the runner over (intent1: two creates went to
+/// a cloud entry while the runner was starting).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_isolated_create_waits_for_a_starting_runners_report() {
+    if intent_providers::resolve_on_path("node").is_none()
+        || intent_providers::resolve_on_path("git").is_none()
+    {
+        eprintln!("skipping local runner report e2e: node or git not on PATH");
+        return;
+    }
+    let scratch = common::test_tempdir_in("/tmp", "itd-runwarm-");
+    let repo = repo_with_commit(scratch.path());
+    let head_dir = scratch.path().join("head");
+    // Longer than the backend's 10 s capabilities request; the runner
+    // inherits it.
+    let (_head, port, cfg, ws_id) = start_backend_with(
+        &head_dir,
+        &repo,
+        &[("INTENTD_TEST_REPORT_DELAY_SECS", "12")],
+    )
+    .await;
+    let mut rpc_ws = connect(port, cfg.clone()).await;
+    let made = ok(
+        &mut rpc_ws,
+        2,
+        "agent.create",
+        json!({ "workspaceId": ws_id, "name": "Iso", "model": "default", "provider": "mock", "isolated": true }),
+    )
+    .await;
+    assert_eq!(
+        made["agent"]["nodeName"], "This computer (isolated)",
+        "the create waited for the runner's first full report: {made}"
+    );
+}
+
 /// A local runner that cannot start refuses an isolated create, naming the
 /// runner, and later creates get that refusal without another start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

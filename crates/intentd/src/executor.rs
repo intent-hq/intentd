@@ -1677,6 +1677,15 @@ impl MachineReport for DaemonReport {
         Box::pin(async move {
             self.prime();
             let _single = self.refreshing.lock().await;
+            // Test seam: a full report as slow as a real provider's sign-in
+            // probe and model listing.
+            if let Some(secs) = std::env::var("INTENTD_TEST_REPORT_DELAY_SECS")
+                .ok()
+                .and_then(|secs| secs.parse::<u64>().ok())
+            {
+                // timing-guard: test-only stand-in for slow provider probes.
+                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            }
             let seen = lock(&self.auth_failures).clone();
             let mut providers = self.services.executor_provider_capabilities(&seen).await;
             let routes = match &self.routes {
