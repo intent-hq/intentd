@@ -102,6 +102,7 @@ mod client_repo;
 mod comment_repo;
 mod completion_wake_delivery_repo;
 mod completion_watch_repo;
+mod connection_tracking;
 mod context_usage_repo;
 mod daemon_ownership;
 mod delegation_group_repo;
@@ -169,7 +170,7 @@ mod invite_nonce_repo;
 mod presence_focus_repo;
 mod principal_repo;
 mod quota;
-mod read_tracking;
+
 mod repository_authority_repo;
 mod repository_lifecycle;
 mod repository_selection_repo;
@@ -1602,14 +1603,21 @@ async fn force_after_draining(
     // rewound the WAL meanwhile.
     let (log, checkpointed) = copied;
     if log >= frames && checkpointed < log && checkpointed <= pinned_at {
+        // Every connection intentd opened, pooled or not: a count above the
+        // pool sizes, or a transaction opened about when the pin began,
+        // names the holder.
+        let connections = connection_tracking::report(write_pool).await;
         tracing::warn!(
             frames = log,
             checkpointed,
             closed_stale_readers,
+            intentd_connections = %connections.counts_text(),
+            oldest_transactions = %connections.oldest_text(),
             "WAL checkpoint stayed pinned with no intentd read-pool connection holding a read \
-             from before (idle ones included); another process (or a connection outside the \
-             read pool) holds a read transaction on the database, for example a SQLite browser \
-             or script. Close it so the WAL can shrink"
+             from before (idle ones included); another process, or an intentd connection \
+             outside the read pool, holds a read transaction on the database. \
+             intentd_connections counts intentd's open connections (the write pool has one), \
+             and oldest_transactions lists the ones whose transaction opened longest ago"
         );
         return WalTickOutcome::PinnedOutside;
     }
@@ -1735,7 +1743,7 @@ pub(crate) struct OpenRead {
     /// usually none.
     pub(crate) running_sql: String,
     /// The statement that opened the transaction, and for a `BEGIN` the one
-    /// after it ([`read_tracking`]).
+    /// after it ([`connection_tracking`]).
     pub(crate) opened_by: String,
     /// How long ago the transaction opened.
     pub(crate) opened_ago: Option<Duration>,
@@ -1771,7 +1779,7 @@ pub(crate) async fn open_read_state(conn: &mut PooledReader) -> sqlx::Result<Opt
         libsqlite3_sys::sqlite3_get_autocommit(db) == 0
     };
     let (opened_by, opened_ago) =
-        read_tracking::opened_by(db).unwrap_or_else(|| ("not tracked".to_string(), None));
+        connection_tracking::opened_by(db).unwrap_or_else(|| ("not tracked".to_string(), None));
     Ok(Some(OpenRead {
         explicit_transaction,
         running_sql: if running.is_empty() {
@@ -1865,7 +1873,7 @@ async fn connect_write_owned(
         opts
     };
 
-    retain_pool_owner(SqlitePoolOptions::new(), owner.clone(), false)
+    retain_pool_owner(SqlitePoolOptions::new(), owner.clone(), "write")
         .max_connections(1)
         .acquire_timeout(acquire_timeout)
         .connect_with(retain_owner(opts, owner))
@@ -2039,6 +2047,7 @@ async fn replay_leftover_wal_inner(
     );
     let replay = async {
         let mut conn = opts.connect().await?;
+        connection_tracking::install(&mut conn, "replay").await?;
         sqlx::query("PRAGMA schema_version")
             .fetch_one(&mut conn)
             .await?;
@@ -2225,7 +2234,7 @@ async fn connect_read_owned_timeout(
     // database and still succeed under `query_only`.
     let opts = opts.pragma("query_only", "ON");
 
-    retain_pool_owner(SqlitePoolOptions::new(), owner.clone(), true)
+    retain_pool_owner(SqlitePoolOptions::new(), owner.clone(), "read")
         .max_connections(32)
         .acquire_timeout(acquire_timeout)
         .connect_with(retain_owner(opts, owner))
@@ -2242,21 +2251,16 @@ async fn connect_read_owned_timeout(
 /// option PRAGMAs before this hook, so owned options contain only local settings.
 /// Internal acquisition timeouts may cancel this future; the `SQLite` destructor
 /// then retains the lease until the actual busy worker finishes and closes.
-/// `track_reads` records transaction openers ([`read_tracking`]).
+/// Each connection is tracked under `role` ([`connection_tracking`]).
 fn retain_pool_owner(
     options: SqlitePoolOptions,
     owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
-    track_reads: bool,
+    role: &'static str,
 ) -> SqlitePoolOptions {
-    if owner.is_none() && !track_reads {
-        return options;
-    }
     options.after_connect(move |connection, _metadata| {
         let owner = owner.clone();
         Box::pin(async move {
-            if track_reads {
-                read_tracking::install(connection).await?;
-            }
+            connection_tracking::install(connection, role).await?;
             if let Some(owner) = owner {
                 connection.lock_handle().await?.create_collation(
                     "intent_daemon_ownership",

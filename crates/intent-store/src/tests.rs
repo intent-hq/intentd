@@ -7373,9 +7373,40 @@ async fn closing_a_read_connection_stops_tracking_it() {
     let store = store_with_wal_frames(&tmp).await;
     let mut conn = store.read_pool().acquire().await.unwrap();
     let db = conn.lock_handle().await.unwrap().as_raw_handle().as_ptr() as usize;
-    assert!(crate::read_tracking::is_tracked(db));
+    assert!(crate::connection_tracking::is_tracked(db));
     conn.detach().close().await.unwrap();
-    assert!(!crate::read_tracking::is_tracked(db));
+    assert!(!crate::connection_tracking::is_tracked(db));
+}
+
+/// A connection that left the write pool still holding a read pins the WAL
+/// from outside both pools: the drain finds nothing, and the connection
+/// report counts it and names the statements that opened its read.
+#[tokio::test]
+async fn pinned_wal_report_names_a_leaked_write_connection() {
+    let tmp = TempDb::new();
+    let store = store_with_wal_frames(&tmp).await;
+    write_wal_frames(&store, 0).await;
+    let mut leaked = store.write_pool().acquire().await.unwrap().detach();
+    sqlx::query("BEGIN").execute(&mut leaked).await.unwrap();
+    sqlx::query("SELECT count(*) FROM wal_load")
+        .fetch_one(&mut leaked)
+        .await
+        .unwrap();
+    write_wal_frames(&store, 100).await;
+
+    let mut checkpointer = crate::WalCheckpointer::new(16, 0);
+    let outcome = store.sqlite().wal_checkpoint_tick(&mut checkpointer).await;
+    assert_eq!(outcome, crate::WalTickOutcome::PinnedOutside);
+
+    let report = crate::connection_tracking::report(store.write_pool()).await;
+    assert_eq!(report.count("write"), 2, "{report}");
+    let leaked_entry = report
+        .oldest
+        .iter()
+        .find(|c| c.opened_by == "BEGIN | SELECT count(*) FROM wal_load")
+        .unwrap_or_else(|| panic!("the leaked read is reported: {report}"));
+    assert_eq!(leaked_entry.role, "write", "{report}");
+    sqlx::query("ROLLBACK").execute(&mut leaked).await.unwrap();
 }
 
 /// A read-pool transaction that never ends is an intentd bug: the drain
