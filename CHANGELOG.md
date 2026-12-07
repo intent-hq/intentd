@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.372] - 2026-12-07
+
+### 🚀 Features
+
+- *(services)* Background sweeps draw from the shared forge budget ([#4201](https://github.com/intent-hq/intentd/pull/4201))
+
+
 ## [0.11.371] - 2026-12-07
 
 ### 🚀 Features
