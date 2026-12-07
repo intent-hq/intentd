@@ -80,6 +80,17 @@ pub fn iso_plus_ms(iso: &str, ms: u64) -> Option<String> {
     ))
 }
 
+/// `iso` minus `ms` milliseconds, as a fixed-width RFC-3339 string (so it
+/// compares lexicographically with stored event timestamps); `None` when
+/// `iso` is malformed. Backs the completion loop's lag replay window.
+#[must_use]
+pub fn iso_minus_ms(iso: &str, ms: u64) -> Option<String> {
+    let at = parse_iso(iso)?;
+    Some(format_utc_fixed9(
+        at - Duration::milliseconds(ms.cast_signed()),
+    ))
+}
+
 /// UTC timestamp `ms` milliseconds in the future, as an RFC-3339 string. Backs
 /// the delete grace window's `deleteAt` deadline (`now + undoDelayMs`, §5.1).
 #[must_use]
