@@ -30,7 +30,7 @@ use crate::pr_monitor_repo::{
     workspace_reads_by_workspace_from_rows, workspace_reads_from_rows, MonitorQualificationOutcome,
     MonitorTargetProvenance, PersistedMonitorTarget, PrMonitorPollUpdate, PreparedMonitorWrite,
     QualifiedPrMonitor, TargetColumns, WorkspacePrMonitorReads, COLUMNS, LEGACY_LOOKUP,
-    PAUSE_UNTIL_SEPARATOR, PR_MONITOR_PAUSE_MARKER, TARGET_COLUMNS,
+    PAUSE_UNTIL_SEPARATOR, PR_MONITOR_PAUSE_MARKER, PR_MONITOR_SWEEP_BATCH, TARGET_COLUMNS,
 };
 use crate::subscription_agent_repo::{SubscriptionAgentProjection, IDS_PER_STATEMENT};
 use crate::QuotaWrite;
@@ -883,6 +883,81 @@ impl PgStore {
             .iter()
             .map(|row| PrMonitorId(row.get::<String, _>(0)))
             .collect())
+    }
+
+    pub async fn delete_finished_pr_monitors_for_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<u64> {
+        let context = "delete finished pr monitors for workspace failed";
+        let limit = super::purge::probe::batch_rows(self.tenant(), PR_MONITOR_SWEEP_BATCH);
+        let mut removed: u64 = 0;
+        loop {
+            let mut tx = self.begin_write().await?;
+            let affected = sqlx::query(
+                "DELETE FROM pr_monitor WHERE tenant_id = $1 AND monitor_id IN ( \
+                     SELECT monitor_id FROM pr_monitor \
+                     WHERE tenant_id = $1 AND workspace_id = $2 \
+                       AND state IN ('completed', 'cancelled') \
+                     LIMIT $3 \
+                 )",
+            )
+            .bind(self.tenant())
+            .bind(&workspace_id.0)
+            .bind(limit)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| internal(context, e))?
+            .rows_affected();
+            tx.commit().await.map_err(|e| internal(context, e))?;
+            removed += affected;
+            if affected < limit.cast_unsigned() {
+                return Ok(removed);
+            }
+        }
+    }
+
+    pub async fn sweep_finished_pr_monitors(&self, cutoff: &str) -> Result<u64> {
+        let context = "sweep finished pr monitors failed";
+        let retired = crate::enum_to_db(&intent_core::WorkspaceStatus::Retired)?;
+        let limit = super::purge::probe::batch_rows(self.tenant(), PR_MONITOR_SWEEP_BATCH);
+        let mut removed: u64 = 0;
+        loop {
+            let mut tx = self.begin_write().await?;
+            let affected = sqlx::query(
+                "WITH ranked AS ( \
+                     SELECT m.monitor_id, m.state, m.updated_at, w.status AS ws_status, \
+                       ROW_NUMBER() OVER ( \
+                         PARTITION BY m.workspace_id, m.state \
+                         ORDER BY m.updated_at COLLATE \"C\" DESC, m.row_seq ASC \
+                       ) AS state_rank \
+                     FROM pr_monitor m \
+                     JOIN workspace w ON w.tenant_id = $1 AND w.id = m.workspace_id \
+                     WHERE m.tenant_id = $1 AND m.state IN ('completed', 'cancelled') \
+                 ) \
+                 DELETE FROM pr_monitor WHERE tenant_id = $1 AND monitor_id IN ( \
+                     SELECT monitor_id FROM ranked \
+                     WHERE ws_status = $2 \
+                        OR (state = 'cancelled' AND updated_at COLLATE \"C\" < $3) \
+                        OR (state = 'completed' AND state_rank > 1 \
+                            AND updated_at COLLATE \"C\" < $3) \
+                     LIMIT $4 \
+                 )",
+            )
+            .bind(self.tenant())
+            .bind(&retired)
+            .bind(cutoff)
+            .bind(limit)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| internal(context, e))?
+            .rows_affected();
+            tx.commit().await.map_err(|e| internal(context, e))?;
+            removed += affected;
+            if affected < limit.cast_unsigned() {
+                return Ok(removed);
+            }
+        }
     }
 
     pub async fn prepare_monitor_insert(
