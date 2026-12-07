@@ -647,7 +647,17 @@ pub(super) fn remove_agent_homes_with_retained(
             }
         }
     }
-    let mut legacy_bases = read_legacy_work_bases(root);
+    let mut legacy_bases = match read_path_list_strict(&root.join(LEGACY_WORK_BASES)) {
+        Ok(bases) => bases,
+        Err(error) => {
+            tracing::warn!(
+                path = %root.display(),
+                %error,
+                "executor: could not read retained legacy work bases; deferring storage removal"
+            );
+            return false;
+        }
+    };
     for base in extra_legacy_bases {
         if is_plain_absolute(base) && !legacy_bases.contains(base) {
             legacy_bases.push(base.clone());
@@ -699,6 +709,10 @@ pub(super) struct Storage {
     work_base: Option<WorkBaseResolver>,
     /// Held while a home is looked up, made or removed.
     homes: std::sync::Mutex<()>,
+    /// Daemon `data_dir` holding `<data_dir>/executor-work-bases`, when attached.
+    /// Checked strictly in `home_dir` before allocating a replacement home so an
+    /// unreadable global recovery file never allows creating a duplicate home.
+    known_work_bases_dir: Option<PathBuf>,
     /// Legacy work bases whose migration failed AND could not yet be durably
     /// persisted to `<root>/legacy-work-bases` (e.g. read-only/full `<root>`).
     /// Kept in memory so lookup/cleanup never loses them and `home_dir` refuses
@@ -763,6 +777,7 @@ impl Storage {
             git_socket: git_socket.unwrap_or_else(|| root.join(GIT_SOCKET)),
             work_base: None,
             homes: std::sync::Mutex::default(),
+            known_work_bases_dir: None,
             unpersisted_legacy_bases: std::sync::Mutex::default(),
             _lock: lock,
         })
@@ -785,6 +800,15 @@ impl Storage {
     /// a later `remoteAgents.workDir` switch keeps them tracked and cleanable.
     pub(super) fn with_work_base_resolver(mut self, resolver: WorkBaseResolver) -> Self {
         self.work_base = Some(resolver);
+        self.migrate_legacy_homes();
+        self
+    }
+
+    /// Attach the daemon's `data_dir` so `Storage` includes durable bases from
+    /// `<data_dir>/executor-work-bases` and strictly refuses allocating
+    /// replacement homes while that recovery record is unreadable.
+    pub(super) fn with_known_work_bases_dir(mut self, data_dir: PathBuf) -> Self {
+        self.known_work_bases_dir = Some(data_dir);
         self.migrate_legacy_homes();
         self
     }
@@ -826,6 +850,15 @@ impl Storage {
 
     fn all_retained_legacy_bases(&self) -> Vec<PathBuf> {
         let mut bases = read_legacy_work_bases(&self.root);
+        if let Some(data_dir) = &self.known_work_bases_dir {
+            if let Ok(known) = read_known_work_bases(data_dir) {
+                for base in known {
+                    if !bases.contains(&base) {
+                        bases.push(base);
+                    }
+                }
+            }
+        }
         let held = self
             .unpersisted_legacy_bases
             .lock()
@@ -1165,8 +1198,14 @@ impl Storage {
                 self.root.display()
             );
         }
-        // Verify `<root>/legacy-work-bases` itself is readable (or absent) before
-        // allocating a replacement home in a new work base.
+        // Verify both `<data_dir>/executor-work-bases` (when attached) and
+        // `<root>/legacy-work-bases` are readable (or absent) before allocating
+        // a replacement home in a new work base.
+        if let Some(data_dir) = &self.known_work_bases_dir {
+            read_known_work_bases(data_dir).context(
+                "cannot inspect known runner work bases; refusing to allocate a replacement home",
+            )?;
+        }
         read_path_list_strict(&self.root.join(LEGACY_WORK_BASES)).context(
             "cannot inspect retained legacy work bases; refusing to allocate a replacement home",
         )?;

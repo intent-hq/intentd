@@ -497,13 +497,15 @@ impl ExecutorService {
         let root = base.join(&credential.0);
         let id = credential.0.clone();
         let work_base = self.deps.work_base.clone();
-        let retained_legacy = self.retained_legacy_bases_for(credential);
+        let data_dir = self.deps.data_dir.clone();
+        let retained_legacy = self.retained_legacy_bases_for(credential)?;
         let storage = Arc::new(
             tokio::task::spawn_blocking(move || {
                 let socket = storage::git_socket_path(&base, &id, &storage::runtime_base())?;
                 Ok::<_, anyhow::Error>(
                     Storage::open(&root, Some(socket))?
                         .with_work_base_resolver(work_base)
+                        .with_known_work_bases_dir(data_dir)
                         .with_retained_legacy_bases(&retained_legacy),
                 )
             })
@@ -692,20 +694,23 @@ impl ExecutorService {
 
     /// Legacy work bases retained for `credential`: in-memory unpersisted
     /// bases for this credential plus any durable last-known runner work bases
-    /// recorded in `<data_dir>/executor-work-bases`.
-    fn retained_legacy_bases_for(&self, credential: &ExecutorCredentialId) -> Vec<PathBuf> {
+    /// recorded in `<data_dir>/executor-work-bases`. Propagates non-`NotFound`
+    /// read errors so callers fail closed instead of proceeding with an
+    /// incomplete base set.
+    fn retained_legacy_bases_for(
+        &self,
+        credential: &ExecutorCredentialId,
+    ) -> anyhow::Result<Vec<PathBuf>> {
         let mut bases = lock(&self.retained_legacy_bases)
             .get(credential)
             .cloned()
             .unwrap_or_default();
-        if let Ok(known) = storage::read_known_work_bases(&self.deps.data_dir) {
-            for base in known {
-                if !bases.contains(&base) {
-                    bases.push(base);
-                }
+        for base in storage::read_known_work_bases(&self.deps.data_dir)? {
+            if !bases.contains(&base) {
+                bases.push(base);
             }
         }
-        bases
+        Ok(bases)
     }
 
     /// Stop a revoked backend's agents and close its links, then (when
@@ -717,7 +722,11 @@ impl ExecutorService {
         let root = (forget && storage::valid_id(&credential.0))
             .then(|| self.deps.data_dir.join(EXECUTOR_DIR).join(&credential.0));
         let work_base = (self.deps.work_base)().ok().flatten();
-        let retained_legacy = self.retained_legacy_bases_for(credential);
+        let data_dir = self.deps.data_dir.clone();
+        let in_memory_retained = lock(&self.retained_legacy_bases)
+            .get(credential)
+            .cloned()
+            .unwrap_or_default();
         #[cfg(test)]
         if backend.is_some() {
             let pause = lock(&self.revoke_pause).take();
@@ -738,7 +747,7 @@ impl ExecutorService {
                 stop_backend(backend).await;
             }
             if let Some(root) = root {
-                remove_storage(root, work_base, retained_legacy).await;
+                remove_storage(root, work_base, data_dir, in_memory_retained).await;
             }
         }));
     }
@@ -770,11 +779,21 @@ impl ExecutorService {
             if active.contains(&id) || lock(&self.backends).contains_key(&id) {
                 continue;
             }
-            let retained_legacy = self.retained_legacy_bases_for(&id);
+            let retained_legacy = match self.retained_legacy_bases_for(&id) {
+                Ok(bases) => bases,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "executor: cannot read known runner work bases; deferring inactive storage cleanup"
+                    );
+                    return;
+                }
+            };
             tracing::info!("executor: removing a revoked credential's storage");
             remove_storage(
                 base.join(name),
                 (self.deps.work_base)().ok().flatten(),
+                self.deps.data_dir.clone(),
                 retained_legacy,
             )
             .await;
@@ -783,14 +802,23 @@ impl ExecutorService {
 }
 
 /// Remove a revoked credential's storage root. Its agents' homes go
-/// first; when one stays, the root (with the records naming them) stays
-/// too, for the next purge.
+/// first; when one stays — or when the durable known-work-bases recovery file
+/// cannot be read — the root (with the records naming them) stays too, for the
+/// next purge.
 async fn remove_storage(
     root: PathBuf,
     work_base: Option<PathBuf>,
-    retained_legacy_bases: Vec<PathBuf>,
+    data_dir: PathBuf,
+    mut retained_legacy_bases: Vec<PathBuf>,
 ) {
     let removed = tokio::task::spawn_blocking(move || {
+        let known_bases = storage::read_known_work_bases(&data_dir)
+            .map_err(|e| std::io::Error::other(format!("read known runner work bases: {e}")))?;
+        for base in known_bases {
+            if !retained_legacy_bases.contains(&base) {
+                retained_legacy_bases.push(base);
+            }
+        }
         if !storage::remove_agent_homes_with_retained(
             &root,
             work_base.as_deref(),

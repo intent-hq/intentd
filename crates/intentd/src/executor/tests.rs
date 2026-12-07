@@ -3704,4 +3704,142 @@ fn unreadable_recovery_file_preserved_across_restart_and_recovers_when_readable(
         .expect("workDir change succeeds once recovery file is readable and migrated");
 }
 
+#[tokio::test]
+async fn unreadable_recovery_file_blocks_open_allocation_and_defers_cleanup() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let work_a = dir.path().join("custom-work-a");
+    let work_b = dir.path().join("custom-work-b");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let api = MachineApi::new();
+    let cred = api.credential(&token());
+    let cred_id = &cred.id.0;
+    let root = data_dir.join(EXECUTOR_DIR).join(cred_id);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+
+    // Pre-pointer legacy home exists only in `work_a`; global `executor-work-bases`
+    // is the sole durable record of `work_a` (no per-credential `legacy-work-bases`).
+    let legacy_home = storage::work_dir(&work_a, cred_id)
+        .join("homes")
+        .join("h-live-ro");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(legacy_home.join("work"))
+        .unwrap();
+    std::fs::write(legacy_home.join("workspace"), "ws-live-ro").unwrap();
+    storage::write_known_work_bases(&data_dir, std::slice::from_ref(&work_a)).unwrap();
+
+    // Start an ExecutorService configured on `work_b` (as after restart from
+    // an external `config.toml` edit) and make `executor-work-bases` unreadable.
+    let recovery_file = data_dir.join("executor-work-bases");
+    let mut locked_recovery = std::fs::metadata(&recovery_file).unwrap().permissions();
+    locked_recovery.set_mode(0o000);
+    std::fs::set_permissions(&recovery_file, locked_recovery).unwrap();
+
+    let node = Running::start_with(
+        &data_dir,
+        api.clone(),
+        CountAdmission::new(2),
+        BTreeMap::new(),
+    )
+    .await;
+
+    // 1. Backend open propagates the recovery-file read error instead of
+    // opening Storage with an empty retained set.
+    let open_err = node
+        .service
+        .open_backend(&cred)
+        .await
+        .err()
+        .expect("open_backend must fail closed while executor-work-bases is unreadable");
+    assert!(
+        open_err.to_string().contains("executor-work-bases"),
+        "{open_err:#}"
+    );
+
+    // 2. Even an already-open Storage with `known_work_bases_dir` attached
+    // refuses allocating a replacement home in `work_b` while the recovery file
+    // is unreadable, leaving `work_b` clean and `work_a` untouched.
+    let hid = intent_core::HomeId::from("h-live-ro");
+    let wid = intent_core::WorkspaceId::from("ws-live-ro");
+    {
+        let live_storage = storage::Storage::open(&root, None)
+            .unwrap()
+            .with_work_base(Some(&work_b))
+            .with_known_work_bases_dir(data_dir.clone());
+        let alloc_err = live_storage.home_dir(&wid, &hid).expect_err(
+            "home_dir must refuse replacement allocation while recovery file is unreadable",
+        );
+        assert!(
+            alloc_err
+                .to_string()
+                .contains("refusing to allocate a replacement home"),
+            "{alloc_err:#}"
+        );
+        assert!(
+            !storage::work_dir(&work_b, cred_id)
+                .join("homes")
+                .join("h-live-ro")
+                .exists(),
+            "no duplicate home may be created in work_b"
+        );
+    }
+
+    // 3. Revocation and inactive-storage purge defer destructive cleanup while
+    // `executor-work-bases` is unreadable: both `<root>` and `legacy_home` stay.
+    api.revoked.lock().unwrap().insert(cred.id.clone());
+    node.service.remove_inactive_storage().await;
+    assert!(
+        root.exists() && legacy_home.exists(),
+        "remove_inactive_storage must defer deleting metadata while recovery file is unreadable"
+    );
+
+    node.service.revoked(&cred.id, true);
+    node.stop().await;
+    assert!(
+        root.exists() && legacy_home.exists(),
+        "revoked() cleanup must defer deleting metadata while recovery file is unreadable"
+    );
+
+    // 4. Restore readability on `executor-work-bases`: now live Storage finds
+    // the original `work_a` home (no duplicate in `work_b`), and inactive-storage
+    // purge cleanly deletes BOTH `legacy_home` in `work_a` AND `<root>`.
+    let mut restored_recovery = std::fs::metadata(&recovery_file).unwrap().permissions();
+    restored_recovery.set_mode(0o600);
+    std::fs::set_permissions(&recovery_file, restored_recovery).unwrap();
+
+    {
+        let recovered_storage = storage::Storage::open(&root, None)
+            .unwrap()
+            .with_work_base(Some(&work_b))
+            .with_known_work_bases_dir(data_dir.clone());
+        assert_eq!(
+            recovered_storage.home_dir(&wid, &hid).unwrap(),
+            legacy_home,
+            "once readable, Storage must reuse the original home in work_a"
+        );
+        assert!(!storage::work_dir(&work_b, cred_id)
+            .join("homes")
+            .join("h-live-ro")
+            .exists());
+    }
+
+    let node_after =
+        Running::start_with(&data_dir, api, CountAdmission::new(2), BTreeMap::new()).await;
+    node_after.service.remove_inactive_storage().await;
+    node_after.stop().await;
+    assert!(
+        !legacy_home.exists() && !root.exists(),
+        "once recovery file is readable, inactive-storage purge cleans both work_a home and root"
+    );
+}
+
 mod homes;
