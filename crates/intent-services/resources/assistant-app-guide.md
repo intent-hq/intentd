@@ -1419,11 +1419,14 @@ and then retire. Older versions may differ.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/modals/ReplaceAgentModal.svelte; src/shared/utils/{replace-agent-handoff,replace-agent-eligibility}.ts; src/features/remote-machines/agent-location.ts; messages/en.json. -->
 
-**Large idle agents.** An agent's tab header shows its context size, such as
-"352K / 1M". Once the agent has been idle long enough for its provider's prompt cache to
-expire, the size is marked **cache expired**: the next message re-sends the whole
-context at full price. When you send to such an agent and its context is large, Intent
-asks first:
+**Large idle agents.** An agent's composer shows a circular context usage ring beside
+the Send button once the provider reports context usage (older versions showed the size
+in the tab header). The ring shifts to amber as the window fills or when the provider's
+prompt cache expires for a large context, where it expands to an **Expired** pill
+because the next message re-sends the whole context at full price. Clicking the ring
+opens a popover with token usage, remaining capacity, prompt cache status, and direct
+**Compact** (disabled while a turn is running) and **Hand off** actions. When you send
+to a large agent whose prompt cache has expired, Intent also asks first:
 
 - **Hand off** opens a dialog with a first message for a fresh agent (a summary of the
   conversation, its task, PR monitors and watches, then your draft) that you can edit,
@@ -1447,7 +1450,7 @@ before their cache expires; this is off by default and works only for providers 
 long prompt cache. Apps without these controls send messages normally. Older versions
 may differ.
 
-<!-- Sources: packages/intentd/crates/intent-services/src/{hand_off.rs,settings.rs,agent_manager/compaction.rs,agent_manager/auto_compact.rs}; packages/intentd/crates/intent-acp/src/mcp_server/bindings/agent.rs (require_readable_transcript); packages/cloudlands-fe/src/features/resume-cost/components/{ContextUsageIndicator,ResumeCostPrompt,HandOffAgentModal}.svelte; packages/cloudlands-fe/src/features/resume-cost/utils/{resume-prompt,hand-off}.ts; packages/cloudlands-fe/src/lib/components/settings/ResumeCostSettings.svelte; packages/cloudlands-fe/messages/en.json. -->
+<!-- Sources: packages/intentd/crates/intent-services/src/{hand_off.rs,settings.rs,agent_manager/compaction.rs,agent_manager/auto_compact.rs}; packages/intentd/crates/intent-acp/src/mcp_server/bindings/agent.rs (require_readable_transcript); packages/cloudlands-fe/src/features/resume-cost/components/{ContextUsageIndicator,ResumeCostPrompt,HandOffAgentModal}.svelte; packages/cloudlands-fe/src/features/resume-cost/utils/{resume-prompt,hand-off}.ts; packages/cloudlands-fe/src/features/resume-cost/resume-cost-saga.ts; packages/cloudlands-fe/src/lib/components/chat/ChatPanel.svelte; packages/cloudlands-fe/src/lib/components/chat/input/SimpleRichInput.svelte; packages/cloudlands-fe/src/lib/components/settings/ResumeCostSettings.svelte; packages/cloudlands-fe/messages/en.json. -->
 
 Grouped by status, Home sorts workspaces into **Needs you**, **Running**, **Waiting**,
 and **Done & idle**, in that priority order. **Running** covers an agent at work, a
