@@ -115,6 +115,8 @@ pub const BIG_BLOCK_BYTES: usize = 2 * 1024 * 1024;
 /// exposed to this backend.
 pub const EXECUTOR_BACKENDS: usize = 30;
 pub const EXPOSED_MACHINES: usize = 30;
+/// Saved remote host connections stored via `savedHosts.upsert`.
+pub const SAVED_HOSTS: usize = 30;
 /// Cloud machine rows (one per live E2B sandbox) and their provider.
 pub const CLOUD_MACHINES: usize = 30;
 /// Extra hello'd device connections kept open for `client.list`.
@@ -1279,6 +1281,28 @@ pub async fn runtime(
             seeded.large_asset = url;
         }
     }
+    let saved_hosts: Vec<Value> = (0..SAVED_HOSTS)
+        .map(|i| {
+            json!({
+                "id": format!("large-state-saved-host-{i:02}"),
+                "label": format!("Host {i} — {}", prose(i + 4, 40).replace('\n', " ")),
+                "host": format!("10.20.{i}.1"),
+                "hosts": [format!("10.20.{i}.1"), format!("host-{i:02}.local")],
+                "port": 7443,
+                "fingerprint": format!("{:064x}", i + 4_000),
+                "tcAddress": format!("tc{:032x}", i + 4_000),
+                "detectHosts": true,
+                "token": format!("{:064x}", i + 5_000),
+            })
+        })
+        .collect();
+    let r = client
+        .call(
+            "savedHosts.upsert",
+            &json!({ "hosts": saved_hosts, "mode": "sync", "replaceAll": true }),
+        )
+        .await;
+    expect_ok("savedHosts.upsert", &r);
     devices
 }
 

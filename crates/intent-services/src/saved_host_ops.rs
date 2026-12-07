@@ -465,6 +465,7 @@ impl Services {
                         "identity": identity,
                         "label": input.label,
                         "status": "failed",
+                        "code": "missing-token",
                         "error": "missing bearer token",
                     }));
                     continue;
@@ -474,6 +475,7 @@ impl Services {
                         "identity": identity,
                         "label": input.label,
                         "status": "failed",
+                        "code": "limit-reached",
                         "error": format!("saved hosts limit ({MAX_SAVED_HOSTS}) reached"),
                     }));
                     continue;

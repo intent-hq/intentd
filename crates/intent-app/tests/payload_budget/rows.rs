@@ -1648,6 +1648,14 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
         )
         .with_reason("Unscoped, only the global user-override rules are listed."),
         row(
+            "savedHosts.exportSecrets",
+            vec![v("default", json!({}), Items("/hosts", seed::SAVED_HOSTS))],
+        ),
+        row(
+            "savedHosts.list",
+            vec![v("default", json!({}), Items("/hosts", seed::SAVED_HOSTS))],
+        ),
+        row(
             "script.get",
             vec![
                 v(
