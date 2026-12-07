@@ -1157,7 +1157,8 @@ mod find_provider_binary_tests {
     fn unique_temp_dir(tag: &str) -> tempfile::TempDir {
         let mut dir = tempfile::Builder::new()
             .prefix(&format!("intent-providers-{tag}-"))
-            .tempdir()
+            // Canonical root: discovery resolves macOS's /var symlink.
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
             .expect("create test temp dir");
         if std::env::var_os("INTENTD_TEST_KEEP_TMP").is_some_and(|v| !v.is_empty()) {
             dir.disable_cleanup(true);
@@ -1990,7 +1991,8 @@ mod override_aware_discovery_tests {
     fn unique_temp_dir(tag: &str) -> tempfile::TempDir {
         let mut dir = tempfile::Builder::new()
             .prefix(&format!("intent-providers-{tag}-"))
-            .tempdir()
+            // Canonical root: discovery resolves macOS's /var symlink.
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
             .expect("create test temp dir");
         if std::env::var_os("INTENTD_TEST_KEEP_TMP").is_some_and(|v| !v.is_empty()) {
             dir.disable_cleanup(true);
@@ -2354,7 +2356,8 @@ mod windows_resolution_tests {
     fn unique_temp_dir(tag: &str) -> tempfile::TempDir {
         let mut dir = tempfile::Builder::new()
             .prefix(&format!("intent-providers-{tag}-"))
-            .tempdir()
+            // Canonical root: discovery resolves macOS's /var symlink.
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
             .expect("create test temp dir");
         if std::env::var_os("INTENTD_TEST_KEEP_TMP").is_some_and(|v| !v.is_empty()) {
             dir.disable_cleanup(true);

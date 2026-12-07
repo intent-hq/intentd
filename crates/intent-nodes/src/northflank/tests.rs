@@ -1436,7 +1436,8 @@ async fn readiness_ends_at_the_first_poll_that_sees_a_running_container() {
 /// logs its arguments and, when `setpriv`, a `setpriv` that logs its
 /// options and runs the command after `--`. The command prints `ran` and
 /// the uid it was given.
-#[cfg(unix)]
+// The setup script runs in Linux images and uses GNU `stat -c`.
+#[cfg(target_os = "linux")]
 fn run_setup(
     home: &std::path::Path,
     owner: Option<(u32, u32)>,
@@ -1491,7 +1492,7 @@ fn run_setup(
     (output, std::fs::read_to_string(&log).unwrap_or_default())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn the_setup_hands_the_home_over_only_when_the_owner_differs_then_drops_to_the_user() {
     use std::os::unix::fs::MetadataExt as _;

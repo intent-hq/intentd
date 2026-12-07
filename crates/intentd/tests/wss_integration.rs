@@ -11574,7 +11574,7 @@ async fn multi_bind_partial_failure_is_all_or_nothing() {
     }
     // Occupy a port on 127.0.0.1 (listening) while keeping ::1 on the same
     // port owned but bindable, then ask for [::1, 127.0.0.1] on it.
-    let (_blocker, _v6_guard, port) = reserve_dual_stack_port_with_v4_blocker();
+    let (_blocker, v6_guard, port) = reserve_dual_stack_port_with_v4_blocker();
 
     let (api, bus, _store, _registry, dir) = make_services(None, None).await;
     let tls = ensure_tls_certificate(dir.path()).expect("cert");
@@ -11590,6 +11590,9 @@ async fn multi_bind_partial_failure_is_all_or_nothing() {
         ..WsOptions::default()
     };
     let ws = WsApiServer::new(api, bus, &tls, &token_store, opts, None).expect("server");
+    // BSD SO_REUSEADDR never shares a bound endpoint, so on macOS the guard
+    // would fail the server's own ::1 bind: release it just before.
+    let _v6_guard = (!cfg!(target_os = "macos")).then_some(v6_guard);
     let err = ws
         .start()
         .await

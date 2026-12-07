@@ -790,6 +790,27 @@ pub fn hermetic_fixture_identity(cmd: &mut std::process::Command, data_dir: &Pat
         .env("INTENTD_SECRETS_FILE", secrets)
         // A machine's agent checkouts stay out of the runner's home.
         .env("INTENTD_EXECUTOR_WORK_DIR", data_dir.join("w"));
+    if cfg!(target_os = "macos") && host_gh_would_run(cmd, data_dir) {
+        // macOS `gh` reads its login from the Keychain, so an empty
+        // GH_CONFIG_DIR does not hide the host's GitHub account.
+        cmd.env(intent_core::process_policy::DISABLE_GH_CREDENTIALS_ENV, "1");
+    }
+}
+
+/// Whether the daemon would find the host's `gh` rather than a fixture shim
+/// under `data_dir` (same search order as intent-sourcecontrol's lookup).
+fn host_gh_would_run(cmd: &std::process::Command, data_dir: &Path) -> bool {
+    let path = cmd
+        .get_envs()
+        .find(|(key, _)| *key == std::ffi::OsStr::new("PATH"))
+        .map_or_else(|| std::env::var_os("PATH"), |(_, value)| value.map(Into::into))
+        .unwrap_or_default();
+    let fallback = ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"].map(PathBuf::from);
+    std::env::split_paths(&path)
+        .chain(fallback)
+        .map(|dir| dir.join("gh"))
+        .find(|gh| gh.is_file())
+        .is_some_and(|gh| !gh.starts_with(data_dir))
 }
 
 /// Keep the test runner's command-scope git configuration out of `cmd`:
