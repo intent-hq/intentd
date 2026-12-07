@@ -124,7 +124,6 @@ pub fn app_guide_help(topic: &str) -> Option<std::result::Result<String, String>
 mod attachment_upload;
 mod auggie_cli;
 mod auto_commit;
-mod completion_lag;
 pub mod browser_ops;
 mod bundled_cli;
 mod capability;
@@ -138,6 +137,7 @@ mod clone_ops;
 pub mod codex_diagnostics;
 mod codex_session_title;
 mod complete_ops;
+mod completion_lag;
 #[cfg(test)]
 mod conditional_write_precedence_tests;
 mod config_watcher;

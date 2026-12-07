@@ -10,9 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use intent_core::events::{AGENT_FAILED, AGENT_IDLE};
-use intent_core::{
-    now_iso, ActorType, AgentDelegateInput, AgentId, EventActor, WorkspaceId,
-};
+use intent_core::{now_iso, ActorType, AgentDelegateInput, AgentId, EventActor, WorkspaceId};
 use intent_store::{NewEvent, Store};
 use serde_json::json;
 use tokio::time::timeout;
@@ -34,7 +32,12 @@ const RING: usize = 512;
 /// target before the forwarder reaches it.
 const FILL_AFTER: usize = RING * 2;
 
-fn completion(ws: &WorkspaceId, event_type: &str, agent: &str, data: serde_json::Value) -> NewEvent {
+fn completion(
+    ws: &WorkspaceId,
+    event_type: &str,
+    agent: &str,
+    data: serde_json::Value,
+) -> NewEvent {
     NewEvent {
         workspace_id: ws.clone(),
         timestamp: now_iso(),
@@ -77,7 +80,11 @@ async fn parent_text(svc: &Services, parent: &AgentId) -> String {
 
 async fn delegate(svc: &Services, ws: &WorkspaceId, parent: &AgentId) -> AgentId {
     let resp = svc
-        .agent_delegate_op(ws.clone(), AgentDelegateInput::default(), Some(parent.clone()))
+        .agent_delegate_op(
+            ws.clone(),
+            AgentDelegateInput::default(),
+            Some(parent.clone()),
+        )
         .await
         .expect("delegate");
     AgentId::from(resp["agentId"].as_str().expect("agentId"))

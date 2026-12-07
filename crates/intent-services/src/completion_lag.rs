@@ -65,7 +65,11 @@ impl CompletionLagState {
                 self.seen.remove(&old);
             }
         }
-        if self.newest.as_deref().is_none_or(|n| event.timestamp.as_str() > n) {
+        if self
+            .newest
+            .as_deref()
+            .is_none_or(|n| event.timestamp.as_str() > n)
+        {
             self.newest = Some(event.timestamp.clone());
         }
         true
@@ -97,7 +101,10 @@ impl Services {
         let mut events = Vec::new();
         loop {
             let query = EventQuery {
-                event_types: COMPLETION_EVENT_TYPES.iter().map(ToString::to_string).collect(),
+                event_types: COMPLETION_EVENT_TYPES
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
                 since: Some(since.clone()),
                 limit: Some(REPLAY_PAGE),
                 offset: Some(i64::try_from(events.len()).unwrap_or(i64::MAX)),
