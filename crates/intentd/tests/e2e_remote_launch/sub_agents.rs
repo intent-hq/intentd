@@ -1077,9 +1077,24 @@ async fn an_isolated_create_waits_for_a_starting_runners_report() {
     )
     .await;
     let mut rpc_ws = connect(port, cfg.clone()).await;
-    let made = ok(
+    // No model asked, so no full report is needed: this only starts and
+    // pairs the runner, which a slow CI runner may spend most of a budget on.
+    let warm = ok(
         &mut rpc_ws,
         2,
+        "agent.create",
+        json!({ "workspaceId": ws_id, "name": "Warm", "model": "default", "provider": "mock", "isolated": true }),
+    )
+    .await;
+    assert_eq!(
+        warm["agent"]["nodeName"], "This computer (isolated)",
+        "{warm}"
+    );
+    // A model only the full report lists: this create's own wait covers
+    // the report's delay (about 11 s after pairing), not the start.
+    let made = ok(
+        &mut rpc_ws,
+        3,
         "agent.create",
         json!({ "workspaceId": ws_id, "name": "Iso", "model": "long-cache", "provider": "mock", "isolated": true }),
     )
