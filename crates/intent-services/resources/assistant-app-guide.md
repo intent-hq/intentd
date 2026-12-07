@@ -1047,7 +1047,8 @@ or guests) also get **Retry setup** in the bar, which does the same once the tur
 the bar then shows **Running setup again on <machine>** and its output. A retry needs
 the agent to be running on its machine (send it a message first) and that machine to be up
 to date, and a sub-agent that works in its parent's checkout retries on the parent. When
-an agent can't start or its machine can't be reached, the notice stays in the chat. Older
+an agent can't start, or its machine can't be reached or its access was revoked, the notice
+stays in the chat. Dismissing a failure with the X also hides its **Retry setup**. Older
 versions may differ.
 <!-- Sources: packages/intentd/crates/intentd/src/executor/setup.rs; packages/intentd/crates/intent-svc-remote/src/setup_retry.rs; packages/cloudlands-fe/src/features/remote-machines/{AgentStatusBar.svelte,AgentPlacementNotice.svelte}. -->
 For a GitHub workspace, a new checkout on a machine first downloads the repository's
