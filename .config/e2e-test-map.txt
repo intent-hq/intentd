@@ -207,6 +207,7 @@ crates/*/src/*.rs                                     intent-app::auto_archive_i
 crates/*/src/*.rs                                     intent-app::auto_retire_is_a_job
 crates/*/src/*.rs                                     intent-app::primary_identity_refresh_is_a_job
 crates/*/src/*.rs                                     intent-app::hooks_are_jobs
+crates/*/src/*.rs                                     intent-app::git_root_maintenance_is_a_job
 crates/intentd/src/main.rs                            intentd-orchestrator::startup_parity
 crates/intent-app/src/lib.rs                          intentd-orchestrator::startup_parity
 crates/intent-app/src/tenant.rs                       intentd-orchestrator::startup_parity
