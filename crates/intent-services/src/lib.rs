@@ -4939,10 +4939,13 @@ impl Services {
 
     /// Load every store-backed list aggregate in a constant number of
     /// statements, each scoped to `workspace_ids` (one page), then pre-fold
-    /// the PR and legacy-question projections.
+    /// the PR and legacy-question projections. `pr_monitor_workspace_ids`
+    /// excludes retired workspaces so `workspace.list` / `workspace.subscribe`
+    /// never read `pr_monitor` rows for retired workspaces.
     async fn workspace_aggregate_snapshot(
         &self,
         workspace_ids: &[WorkspaceId],
+        pr_monitor_workspace_ids: &[WorkspaceId],
     ) -> WorkspaceAggregateSnapshot {
         let (max_note_updated_at, task_stats, sessions, unread) = tokio::join!(
             self.store.max_note_updated_at_by_workspace(workspace_ids),
@@ -4956,7 +4959,7 @@ impl Services {
             self.store
                 .workspaces_with_active_hooks_or_script_monitors(workspace_ids),
             self.store
-                .load_pr_monitor_reads_by_workspaces(workspace_ids),
+                .load_pr_monitor_reads_by_workspaces(pr_monitor_workspace_ids),
             self.store
                 .list_legacy_question_tail_candidates_by_workspace(workspace_ids),
             self.store.list_workspace_git_roots_with_prs(workspace_ids),
@@ -9280,7 +9283,14 @@ impl Services {
         let started = std::time::Instant::now();
         let count = list.len();
         let workspace_ids: Vec<_> = list.iter().map(|ws| ws.id.clone()).collect();
-        let mut snapshot = self.workspace_aggregate_snapshot(&workspace_ids).await;
+        let pr_monitor_workspace_ids: Vec<_> = list
+            .iter()
+            .filter(|ws| !ws.is_retired())
+            .map(|ws| ws.id.clone())
+            .collect();
+        let mut snapshot = self
+            .workspace_aggregate_snapshot(&workspace_ids, &pr_monitor_workspace_ids)
+            .await;
         for ws in list.iter_mut() {
             self.enrich_workspace_from_snapshot(ws, &snapshot, full)
                 .await;

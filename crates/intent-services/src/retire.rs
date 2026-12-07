@@ -420,6 +420,27 @@ impl Services {
         // included, before the provider processes stop.
         self.desktop_terminate_workspace(&id).await;
         self.release_retired_workspace_agents(&id).await;
+        match self
+            .store
+            .delete_finished_pr_monitors_for_workspace(&id)
+            .await
+        {
+            Ok(removed) if removed > 0 => {
+                tracing::info!(
+                    workspace = %id,
+                    removed,
+                    "retire: deleted finished PR monitor rows"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    workspace = %id,
+                    error = %e,
+                    "retire: failed to delete finished PR monitor rows; retention sweep will retry"
+                );
+            }
+        }
         if let Some(manager) = self.agent_manager() {
             let sessions = self.store.list_agent_session_summaries(&id).await?;
             let ids: Vec<AgentId> = sessions
