@@ -94,7 +94,7 @@ const DONE_SQL: &str = "UPDATE job SET \
      AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled' \
      AND (period_ms IS NOT NULL OR wake_due_at IS NOT NULL)";
 
-/// A one-shot job's success: its row goes (unless DONE_SQL kept it).
+/// A one-shot job's success: its row goes (unless `DONE_SQL` kept it).
 const DONE_ONCE_SQL: &str = "DELETE FROM job \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND last_token = $4 \
      AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled' \
