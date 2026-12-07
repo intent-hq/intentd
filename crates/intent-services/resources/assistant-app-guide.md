@@ -1947,11 +1947,12 @@ workspace; ask a new agent or edit the title yourself.
 
 ## Home Workspaces
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/features/home/{HomePage,HomeWorkspaceSettings,HomeWorkspaceBoard,HomeSelectionBar}.svelte; src/lib/components/modals/BulkTransferModal.svelte; src/store/renderer/slices/workspace-bulk-transfer/; src/features/home/{home-workspace-opening,home-multi-select,home-workspace-status-groups,home-workspaces-persistence,home-workspace-menu,home-workspace-labels,home-hidden-repos}.ts; src/lib/components/modals/WorkspaceWarningDialogs.svelte. Daemon: workspace.update `label`, packages/intentd/crates/intent-core/src/model.rs (normalize_workspace_label). -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/home/{HomePage,HomeWorkspaceSettings,HomeWorkspaceBoard,HomeWorkspaceTitle,HomeWorkspaceDetail,HomeSelectionBar}.svelte; src/lib/components/modals/BulkTransferModal.svelte; src/store/renderer/slices/workspace-bulk-transfer/; src/features/home/{home-workspace-opening,home-multi-select,home-workspace-status-groups,home-workspaces-persistence,home-workspace-menu,home-workspace-labels,home-hidden-repos}.ts; src/lib/components/modals/WorkspaceWarningDialogs.svelte. Daemon: workspace.update `label`, packages/intentd/crates/intent-core/src/model.rs (normalize_workspace_label). -->
 
 In **Home → Workspaces**, click a list row or board card to select it and show its
 preview. Double-click it, or press Cmd+Enter (Ctrl+Enter on Windows and Linux) on a
 focused row or card, to open the workspace directly.
+Hover a clipped workspace title to read it in full. Older versions may differ.
 
 To select several workspaces, Cmd-click (Ctrl-click on Windows and Linux) each one.
 Shift-click selects every workspace between the last workspace you plain-clicked or
