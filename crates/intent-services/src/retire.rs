@@ -367,6 +367,37 @@ impl Services {
             }
             ws
         };
+        // From here on the purge is committed: the rest guards none of the
+        // caller's leases (the auto-retire job's lease), so a caller that
+        // loses its lease (or is dropped: the job runs each purge on a task
+        // of its own) cannot leave a retired workspace with its folder, its
+        // agents or its remote final stops behind. The archive fence stays
+        // held until the folder sweep ends.
+        let ws = intent_store::LeaseWriteGuards::default()
+            .scope(self.finish_retire(ws, current.archived, caller_agent_id, drained, fence))
+            .await?;
+        Ok(RetireAttempt::Retired(Box::new(ws)))
+    }
+
+    /// The purge after its Retired flip committed: abort uploads, stop the
+    /// agents (remote ones get final stops) and terminals, run or wait for
+    /// the archive script, and remove the folder (on a detached task holding
+    /// `fence`). `was_archived` = the workspace was archived before this
+    /// retire (its archive script ran at archive time).
+    async fn finish_retire(
+        &self,
+        ws: Workspace,
+        was_archived: bool,
+        caller_agent_id: Option<AgentId>,
+        drained: Vec<AgentId>,
+        fence: crate::ArchiveFenceGuard,
+    ) -> Result<Workspace> {
+        let id = ws.id.clone();
+        crate::lifecycle_fence::park(
+            crate::lifecycle_fence::steps::RETIRE_WORKSPACE_AFTER_FLIP,
+            id.as_str(),
+        )
+        .await;
         // In-flight attachment uploads would otherwise keep staging chunks
         // and could commit into the deleted folder. After the flip, so a
         // `begin` racing this sweep is refused by the retired gate instead.
@@ -418,7 +449,7 @@ impl Services {
         }
         // An Active workspace runs its archive script here, with its agents
         // and terminals stopped; an archived one ran it at archive time.
-        if current.archived {
+        if was_archived {
             self.wait_for_archive_script(&id).await;
         } else if let Some(claimed) = self
             .claim_archive_script(&ws, crate::feature_ports::ArchiveScriptTrigger::Retire)
@@ -430,7 +461,7 @@ impl Services {
         let mut ws = ws;
         ws.activity = self.workspace_activity(&ws.id);
         self.attach_workspace_membership(&mut ws).await;
-        Ok(RetireAttempt::Retired(Box::new(ws)))
+        Ok(ws)
     }
 
     /// A remote agent of a standalone checkout cannot purge its own

@@ -52,6 +52,8 @@ fn fast() -> TenantSweepTiming {
         attachment_sweep_start_delay: Duration::ZERO,
         auto_archive_interval: Duration::from_millis(100),
         auto_archive_start_delay: Duration::ZERO,
+        auto_retire_interval: Duration::from_millis(100),
+        auto_retire_start_delay: Duration::ZERO,
         limits: JobLimits {
             poll_min: Duration::from_millis(50),
             poll_max: Duration::from_millis(100),
@@ -390,6 +392,92 @@ async fn the_auto_archive_runs_as_the_tenants_job() {
         "a recent workspace is kept"
     );
     assert!(served.fence().fire("test over"));
+}
+
+/// The auto-retire sweep (the automatic purge) runs as the tenant's job,
+/// shared with the desktop daemon: with `workspace.purgeArchivedAfterDays`
+/// on (read live from the tenant's settings), its `workspace.auto-retire`
+/// runs retire the workspace archived past the window (its folder removed)
+/// and keep the recently archived one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_auto_retire_runs_as_the_tenants_job() {
+    let Some(pool) = pool().await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let run = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+    let tenant = format!("auto-retire-{run}");
+    let served = serve(&pool, &tenant, dir.path(), fast()).await;
+    let services = served.services();
+    let store = services.store().clone();
+    // The tenant's workspaces root, under its own data directory.
+    let root = intentd_orchestrator::tenant_dir(dir.path(), &tenant).join("workspaces");
+    let old = intent_core::WorkspaceId::new();
+    let recent = intent_core::WorkspaceId::new();
+    for (id, archived_at) in [(&old, OLD.to_string()), (&recent, intent_core::now_iso())] {
+        store
+            .insert_workspace(&purgeable(&root, id, &archived_at))
+            .await
+            .expect("insert an archived workspace");
+    }
+    services
+        .settings_registry()
+        .expect("the tenant's settings")
+        .apply(&[(
+            "workspace.purgeArchivedAfterDays".to_string(),
+            serde_json::json!(7),
+        )])
+        .expect("turn the automatic purge on");
+    let kind = intent_services::auto_retire::AUTO_RETIRE_JOB;
+    let finished = tokio::time::timeout(wait(), async {
+        loop {
+            let status = store.job_status(kind, "").await.expect("read the job");
+            let retired = store
+                .get_workspace(&old)
+                .await
+                .expect("read the workspace")
+                .is_retired();
+            if retired
+                && !root.join(old.as_str()).exists()
+                && status.as_ref().is_some_and(|s| s.finished)
+            {
+                return status.unwrap();
+            }
+            // timing-guard: poll until a run purged the overdue workspace
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the auto-retire ran as the tenant's job");
+    assert_eq!(finished.period, Some(Duration::from_millis(100)));
+    assert!(
+        !store
+            .get_workspace(&recent)
+            .await
+            .expect("read the workspace")
+            .is_retired(),
+        "a recently archived workspace is kept"
+    );
+    assert!(root.join(recent.as_str()).is_dir(), "its folder is kept");
+    assert!(served.fence().fire("test over"));
+}
+
+/// An archived linked-worktree workspace under `root`, archived at
+/// `archived_at`, that the purge may retire: its `<root>/<id>` folder holds
+/// a file and its checkout is already gone (no git work to scan).
+fn purgeable(
+    root: &std::path::Path,
+    id: &intent_core::WorkspaceId,
+    archived_at: &str,
+) -> intent_core::Workspace {
+    let parent = root.join(id.as_str());
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::write(parent.join("leftover.txt"), "purged with the folder").unwrap();
+    let mut ws = intent_services::test_support::fixtures::workspace(id);
+    ws.repository_path = Some(root.join("repo").to_string_lossy().to_string());
+    ws.worktree_path = Some(parent.join("repo").to_string_lossy().to_string());
+    ws.checkout_mode = Some(intent_core::CheckoutMode::Worktree);
+    ws.archived = true;
+    ws.archived_at = Some(archived_at.to_string());
+    ws
 }
 
 /// Bind an `expired` (8 days old) and a `live` attachment idempotency key

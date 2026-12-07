@@ -16,6 +16,7 @@ use std::time::Duration;
 use intent_core::tenant_fence::SelfFence;
 use intent_services::attachment_idempotency_sweep::AttachmentIdempotencySweepJob;
 use intent_services::auto_archive::AutoArchiveJob;
+use intent_services::auto_retire::AutoRetireJob;
 use intent_services::jobs::JobHandler;
 use intent_services::retention::{EventRetentionJob, IdempotencyReapJob, TenantSweepTiming};
 use intent_services::token_usage_scan::TokenUsageScanJob;
@@ -44,7 +45,7 @@ pub trait Admission {
 
 /// How many loops [`start_background`] keeps in [`Background`] when both
 /// admissions allow them.
-pub const LOOPS: usize = 12;
+pub const LOOPS: usize = 11;
 
 /// How many of them are the backend's own upkeep (`startup_work`), started
 /// in node mode too.
@@ -277,12 +278,8 @@ pub fn start_background(
     // `scripts.outputRetentionHours` (read live; `0` disables), keeping the
     // current run of any running script. Aborted on clean shutdown.
     let script_output_sweep = orchestration.spawn(|| services.spawn_script_output_sweep_loop());
-    // Automatic purge (PROTOCOL §5.1): shortly after startup and then
-    // hourly, retire (purge the folders of) workspaces archived longer than
-    // `workspace.purgeArchivedAfterDays` (read live; absent = off).
-    // Aborted on clean shutdown.
-    let auto_retire_loop = orchestration.spawn(|| services.spawn_auto_retire_loop());
-    // Automatic archive (PROTOCOL §5.1) runs as a job: see `shared_jobs`.
+    // Automatic archive and automatic purge (PROTOCOL §5.1) run as jobs:
+    // see `shared_jobs`.
     // Idle auto-compaction (PROTOCOL §5.5): every 30 s, compact a large idle
     // agent shortly before its prompt cache expires when
     // `agents.autoCompactEnabled` is on (read live). Started after the
@@ -302,7 +299,6 @@ pub fn start_background(
             agent_locks_loop,
             tracked_changes_sweep,
             script_output_sweep,
-            auto_retire_loop,
             auto_compact_loop,
             execution_context_loop,
         ],
@@ -317,10 +313,11 @@ pub fn start_background(
 ///   daily by default): backend upkeep, as the boot sweep it replaces was,
 ///   so node mode runs it too.
 /// - The token-usage scan ([`TokenUsageScanJob`], every 300 s by default;
-///   there is no scan RPC) and the auto-archive sweep ([`AutoArchiveJob`],
-///   hourly by default, reading `workspace.autoArchiveIdleAfterDays` live):
-///   orchestration work, as their loops were, so none when `orchestration`
-///   refuses (node mode).
+///   there is no scan RPC), the auto-archive sweep ([`AutoArchiveJob`],
+///   hourly by default, reading `workspace.autoArchiveIdleAfterDays` live)
+///   and the auto-retire sweep ([`AutoRetireJob`], hourly by default,
+///   reading `workspace.purgeArchivedAfterDays` live): orchestration work,
+///   as their loops were, so none when `orchestration` refuses (node mode).
 #[must_use]
 pub fn shared_jobs(
     orchestration: &impl Admission,
@@ -338,6 +335,10 @@ pub fn shared_jobs(
             timing.auto_archive_interval,
             timing.auto_archive_start_delay,
         )));
+        jobs.push(Arc::new(AutoRetireJob::new(
+            timing.auto_retire_interval,
+            timing.auto_retire_start_delay,
+        )));
     }
     jobs
 }
@@ -353,13 +354,14 @@ pub fn shared_jobs(
 /// (nothing is counted), and on a replica, which runs no jobs
 /// ([`Services::spawn_job_runner`] refuses there and counts the refusal).
 ///
-/// Five periodic jobs share the tenant's job cap
+/// Six periodic jobs share the tenant's job cap
 /// ([`JobLimits::tenant_cap`](intent_services::jobs::JobLimits), 2): each
 /// job is single-flight under its own lease, so no job can hold both
 /// places, and the earliest due job takes the next free place: a long run
-/// delays the others, it cannot starve them. The long ones are the scan
-/// and the auto-archive sweep (a git check per idle workspace); while both
-/// run, the three short sweeps wait for the first to end.
+/// delays the others, it cannot starve them. The long ones are the scan,
+/// the auto-archive sweep (a git check per idle workspace) and the
+/// auto-retire sweep (a work scan and a folder removal per due workspace);
+/// while two of them run, the others wait for the first to end.
 #[must_use]
 pub fn start_job_runner(
     services: &Services,
