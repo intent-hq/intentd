@@ -263,8 +263,12 @@ library shows which). Each app has an audit log in the app library.
 An app with the models permission can make one-shot model calls with the user's providers.
 With Claude Code (and its profiles) such a call can also use web search and web fetch, and
 no other tools; other providers answer without them. An app with the workspaceRead permission
-can read live workspace metadata (such as titles, branches, worktree paths, and archive state),
-without accessing notes, files, or tokens unless separately approved. Older versions may differ.
+can read live workspace metadata (such as titles, branches, worktree paths, and archive state)
+only: file reads and commands require separate level 3 grants, and it never grants access to
+notes or daemon tokens. Workspace metadata access requires a supporting desktop host and is
+unavailable in older hosts. Clicking Revoke & Close in a level 3 app window asks for
+confirmation before revoking permissions and closing the window; older hosts revoke and close
+immediately. Older versions may differ.
 Sources: packages/intentd/crates/intent-acp/src/intent_app_kit/mod.rs,
 packages/cloudlands-fe/src/features/intent-apps/launcher/IntentAppLauncherButton.svelte,
 packages/cloudlands-fe/src/features/intent-apps/main/app-launcher-request.ts,
