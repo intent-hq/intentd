@@ -613,12 +613,50 @@ fn is_old_rotated_daemon_log(name: &str, today: &str) -> bool {
 
 struct ScanInputs {
     workspaces_root: Option<PathBuf>,
+    runner_work_dir: Option<PathBuf>,
     data_dir: PathBuf,
     temp_roots: Vec<PathBuf>,
     workspaces: Vec<Workspace>,
     active_workspace_ids: HashSet<String>,
     active_agent_tmp_dirs: HashSet<PathBuf>,
     policy: StoragePolicy,
+}
+
+/// Heuristic defense-in-depth check: whether `dir` looks like a runner
+/// credential directory (`<8-hex>` containing `.agent` children or a `homes/`
+/// subdirectory with `.home`/`workspace` markers). Prevents Storage Guard from
+/// treating runner checkouts as orphaned local workspaces even when paths
+/// overlap via hand-edited config or env vars.
+fn looks_like_runner_dir(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.len() != 8 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        if p.join(".agent").is_file() {
+            return true;
+        }
+        if entry.file_name() == "homes" {
+            if let Ok(homes) = std::fs::read_dir(&p) {
+                for home in homes.flatten() {
+                    let hp = home.path();
+                    if hp.join(".home").is_file() || hp.join("workspace").is_file() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn run_blocking_scan(
@@ -904,6 +942,13 @@ fn run_blocking_scan(
                 }
 
                 let ws = ws_by_id.get(&name).copied();
+                if ws.is_none()
+                    && (inputs.runner_work_dir.as_deref().is_some_and(|runner| {
+                        intent_core::settings_file::paths_overlap(&p, runner)
+                    }) || looks_like_runner_dir(&p))
+                {
+                    continue;
+                }
                 let is_active_agent = inputs.active_workspace_ids.contains(&name);
                 let ws_title = ws.map(|w| w.title.clone());
 
@@ -1353,6 +1398,23 @@ impl Services {
         try_workspaces_provisioning_parent(root_pinned, &location)
     }
 
+    pub(crate) fn resolved_runner_work_dir(&self) -> Option<PathBuf> {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|h| h.is_absolute());
+        if let Some(registry) = self.settings_registry.as_deref() {
+            return crate::try_runner_work_dir(&registry.snapshot(), home.as_deref());
+        }
+        let env_dir =
+            std::env::var_os("INTENTD_EXECUTOR_WORK_DIR").map(|v| v.to_string_lossy().into_owned());
+        intent_core::settings_file::resolve_remote_agents_work_dir(
+            env_dir.as_deref(),
+            home.as_deref(),
+        )
+        .ok()
+        .flatten()
+    }
+
     fn storage_data_dir(&self) -> &Path {
         &self.script_output_config.data_dir
     }
@@ -1480,6 +1542,7 @@ impl Services {
         let (active_workspace_ids, active_agent_tmp_dirs) =
             self.collect_active_usage_guards().await;
         let ws_root = self.resolved_workspaces_root();
+        let runner_work_dir = self.resolved_runner_work_dir();
         let policy = self.storage_policy();
         let temp_roots = self.storage_guard.resolve_temp_roots();
         let data_dir = self.storage_data_dir().to_path_buf();
@@ -1492,6 +1555,7 @@ impl Services {
         let (snapshot, by_id) = tokio::task::spawn_blocking(move || {
             run_blocking_scan(&ScanInputs {
                 workspaces_root: ws_root,
+                runner_work_dir,
                 data_dir,
                 temp_roots,
                 workspaces,
@@ -2311,5 +2375,62 @@ impl Services {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod runner_work_dir_guard_tests {
+    use super::*;
+
+    #[test]
+    fn storage_guard_skips_overlapping_runner_work_dir_and_marker_dirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_root = dir.path().join("workspaces");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // Case 1: runner_work_dir nested directly inside workspaces_root with a
+        // large build artifact directory (would otherwise be Tier 3 auto-deleted).
+        let nested_runner = ws_root.join("runner-work");
+        let nested_art = nested_runner
+            .join("deadbeef")
+            .join("0123456789ab")
+            .join("work")
+            .join("target");
+        std::fs::create_dir_all(&nested_art).unwrap();
+        std::fs::write(nested_art.join("big.bin"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+
+        // Case 2: a leftover 8-hex credential dir directly in workspaces_root
+        // with a `.agent` marker (not matching runner_work_dir, caught by heuristic).
+        let marker_cred = ws_root.join("cafebabe");
+        let marker_agent = marker_cred.join("fedcba987654");
+        let marker_art = marker_agent.join("work").join("node_modules");
+        std::fs::create_dir_all(&marker_art).unwrap();
+        std::fs::write(marker_agent.join(".agent"), "agent-1").unwrap();
+        std::fs::write(marker_art.join("pkg.bin"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+
+        let (inv, _) = run_blocking_scan(&ScanInputs {
+            workspaces_root: Some(ws_root),
+            runner_work_dir: Some(nested_runner),
+            data_dir,
+            temp_roots: vec![],
+            workspaces: vec![],
+            active_workspace_ids: HashSet::new(),
+            active_agent_tmp_dirs: HashSet::new(),
+            policy: StoragePolicy {
+                auto_cleanup_enabled: false,
+                low_space_threshold_gb: 20,
+                target_free_space_gb: 40,
+                predict_horizon_hours: 24,
+                idle_artifact_age_hours: 24,
+                auto_cleanup_include_archived_workspaces: true,
+            },
+        });
+        assert!(
+            inv.items.is_empty(),
+            "runner checkouts and artifacts must never be flagged by storage guard: {:?}",
+            inv.items
+        );
     }
 }

@@ -127,9 +127,10 @@ pub(crate) fn reconcile_providers(
 /// What the executor service is built from.
 pub(crate) struct ExecutorDeps {
     pub data_dir: PathBuf,
-    /// The base of the agents' work dirs ([`storage::work_base`]); `None`
-    /// keeps their homes in the data dir.
-    pub work_base: Option<PathBuf>,
+    /// Resolves the base of the agents' and workspace homes' work dirs
+    /// (`remoteAgents.workDir` / `INTENTD_EXECUTOR_WORK_DIR` / `~/.intentd/w`);
+    /// returning `Ok(None)` keeps checkouts in the data dir.
+    pub work_base: storage::WorkBaseResolver,
     /// This daemon's id: a bind must name it as `nodeId`.
     pub node_id: String,
     pub admission: Arc<dyn Admission>,
@@ -495,7 +496,7 @@ impl ExecutorService {
             tokio::task::spawn_blocking(move || {
                 let socket = storage::git_socket_path(&base, &id, &storage::runtime_base())?;
                 Ok::<_, anyhow::Error>(
-                    Storage::open(&root, Some(socket))?.with_work_base(work_base.as_deref()),
+                    Storage::open(&root, Some(socket))?.with_work_base_resolver(work_base),
                 )
             })
             .await??,
@@ -689,7 +690,7 @@ impl ExecutorService {
         let backend = lock(&self.backends).remove(credential);
         let root = (forget && storage::valid_id(&credential.0))
             .then(|| self.deps.data_dir.join(EXECUTOR_DIR).join(&credential.0));
-        let work_base = self.deps.work_base.clone();
+        let work_base = (self.deps.work_base)().ok().flatten();
         #[cfg(test)]
         if backend.is_some() {
             let pause = lock(&self.revoke_pause).take();
@@ -743,7 +744,7 @@ impl ExecutorService {
                 continue;
             }
             tracing::info!("executor: removing a revoked credential's storage");
-            remove_storage(base.join(name), self.deps.work_base.clone()).await;
+            remove_storage(base.join(name), (self.deps.work_base)().ok().flatten()).await;
         }
     }
 }
@@ -1696,10 +1697,14 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
     let service = match ExecutorService::start(
         ExecutorDeps {
             data_dir: parts.data_dir.to_owned(),
-            work_base: storage::work_base(
-                std::env::var_os(storage::WORK_DIR_ENV).as_deref(),
-                machine_home().as_deref(),
-            ),
+            work_base: {
+                let settings = parts.settings.clone();
+                Arc::new(move || {
+                    let snapshot = settings.snapshot();
+                    intent_services::resolve_runner_work_dir(&snapshot, machine_home().as_deref())
+                        .map_err(|e| anyhow::anyhow!("{e}"))
+                })
+            },
             node_id,
             admission: Arc::new(RegistryAdmission(parts.manager.clone())),
             launch: Arc::new(SettingsLaunch(

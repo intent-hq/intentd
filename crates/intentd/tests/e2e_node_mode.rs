@@ -491,3 +491,86 @@ async fn persisted_daemon_mode_selects_node_mode_at_next_start() {
     );
     daemon.stop(&mut uds).await;
 }
+
+#[tokio::test]
+async fn node_mode_remote_agents_work_dir_setting_pin_and_overlap_guard() {
+    let dir = common::test_tempdir_in("/tmp", "itd-nodewd-");
+
+    // 1. Default hermetic spawn sets INTENTD_EXECUTOR_WORK_DIR -> pinned on
+    // `remoteAgents.workDir`, visible on `settings.get`, refuses `settings.update`.
+    let mut daemon = Daemon::spawn(dir.path(), true, false);
+    let mut uds = daemon.ready().await;
+    let got = uds
+        .call("settings.get", json!({ "path": "remoteAgents.workDir" }))
+        .await;
+    assert_ok(&got, "get pinned remoteAgents.workDir");
+    assert_eq!(got["result"]["origin"], json!("flag"));
+    assert_eq!(
+        got["result"]["value"],
+        json!(dir.path().join("w").to_string_lossy().as_ref())
+    );
+    let pinned_update = uds
+        .call(
+            "settings.update",
+            json!({ "changes": [{ "path": "remoteAgents.workDir", "value": "/tmp/other" }] }),
+        )
+        .await;
+    assert_eq!(
+        pinned_update["error"]["code"], -32602,
+        "pinned workDir must refuse update: {pinned_update}"
+    );
+    daemon.stop(&mut uds).await;
+
+    // 2. Without INTENTD_EXECUTOR_WORK_DIR: editable in node mode, persists
+    // across restart, rejects relative paths and overlaps with INTENTD_WORKSPACES_DIR.
+    let workspaces_dir = dir.path().join("workspaces");
+    let custom_runner = dir.path().join("custom-runner");
+    let mut cmd = common::hermetic_serve_command(dir.path());
+    cmd.arg("--node")
+        .env("INTENTD_WORKSPACES_DIR", &workspaces_dir)
+        .env("INTENTD_ASSERT_HERMETIC_ROOT", "1")
+        .env("INTENTD_AUTH_TOKEN", TOKEN)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    common::hermetic_fixture_identity(&mut cmd, dir.path());
+    cmd.env_remove("INTENTD_EXECUTOR_WORK_DIR");
+    let mut unpinned = Daemon {
+        child: GuardedChild::spawn(&mut cmd).expect("spawn unpinned node daemon"),
+        data_dir: dir.path().to_path_buf(),
+    };
+    let mut uds = unpinned.ready().await;
+
+    let rel = uds
+        .call(
+            "settings.update",
+            json!({ "changes": [{ "path": "remoteAgents.workDir", "value": "rel/dir" }] }),
+        )
+        .await;
+    assert_eq!(rel["error"]["code"], -32602, "relative path: {rel}");
+
+    let overlap = uds
+        .call(
+            "settings.update",
+            json!({ "changes": [{ "path": "remoteAgents.workDir", "value": workspaces_dir.to_string_lossy() }] }),
+        )
+        .await;
+    assert_eq!(overlap["error"]["code"], -32602, "overlap: {overlap}");
+
+    assert_ok(
+        &uds.call(
+            "settings.update",
+            json!({ "changes": [{ "path": "remoteAgents.workDir", "value": custom_runner.to_string_lossy() }] }),
+        )
+        .await,
+        "set remoteAgents.workDir",
+    );
+    let got = uds
+        .call("settings.get", json!({ "path": "remoteAgents.workDir" }))
+        .await;
+    assert_ok(&got, "get updated remoteAgents.workDir");
+    assert_eq!(
+        got["result"]["value"],
+        json!(custom_runner.to_string_lossy().as_ref())
+    );
+    unpinned.stop(&mut uds).await;
+}

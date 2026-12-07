@@ -64,6 +64,7 @@ use crate::source_control_auth_ops::repository_owner::{
 pub(crate) const KNOWN_PATHS: &[&str] = &[
     "remoteAgents.permission",
     "remoteAgents.allowHomes",
+    "remoteAgents.workDir",
     "daemon.mode",
     "providers.active",
     "providers.enabled",
@@ -1067,6 +1068,13 @@ impl SettingsRegistry {
             other => other,
         })?;
         let snapshot = Arc::new(build_snapshot(&candidate)?);
+        let touches_runner_work_dir = changes.iter().any(|(p, _)| p == "remoteAgents.workDir");
+        let touches_worktrees_location = changes
+            .iter()
+            .any(|(p, _)| p == "workspace.worktreesLocation");
+        if touches_runner_work_dir || touches_worktrees_location {
+            validate_runner_work_dir_against_workspaces(&snapshot, touches_runner_work_dir)?;
+        }
         if build_snapshot(inner)?.effective.source_control.gitlab
             != snapshot.effective.source_control.gitlab
             && snapshot
@@ -1339,6 +1347,112 @@ fn build_snapshot(inner: &Inner) -> Result<SettingsSnapshot> {
 /// Serialize the typed file to its nested camelCase JSON tree.
 fn file_json(file: &SettingsFile) -> Result<Value> {
     serde_json::to_value(file).map_err(|e| Error::Internal(format!("settings serialize: {e}")))
+}
+
+/// Validate `remoteAgents.workDir` and ensure it does not overlap the host's
+/// local workspaces directory (`workspaces.root` pin, `workspace.worktreesLocation`,
+/// or default `~/intent/workspaces`) in either direction.
+fn validate_runner_work_dir_against_workspaces(
+    snapshot: &SettingsSnapshot,
+    strict_runner_dir: bool,
+) -> Result<()> {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|h| h.is_absolute());
+    let runner_dir = match intent_core::settings_file::resolve_remote_agents_work_dir(
+        crate::settings::remote_agents_work_dir(&snapshot.effective),
+        home.as_deref(),
+    ) {
+        Ok(dir) => dir,
+        Err(err) if strict_runner_dir => return Err(err),
+        Err(_) => None,
+    };
+    let Some(runner_dir) = runner_dir else {
+        return Ok(());
+    };
+    let local_root = effective_local_workspaces_root(snapshot);
+    if let Some(local_root) = local_root {
+        if intent_core::settings_file::paths_overlap(&runner_dir, &local_root) {
+            return Err(Error::InvalidParams(format!(
+                "remoteAgents.workDir ({}) must not overlap with the local workspaces \
+                 directory ({}); choose separate sibling folders",
+                runner_dir.display(),
+                local_root.display(),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the effective runner work directory from a settings snapshot,
+/// checking both validity (absolute after tilde expansion, no NUL) and
+/// non-overlap with the host's local workspaces directory.
+///
+/// # Errors
+///
+/// Returns `Error::InvalidParams` when `remoteAgents.workDir` is invalid or
+/// overlaps the local workspaces directory.
+pub fn resolve_runner_work_dir(
+    snapshot: &SettingsSnapshot,
+    home: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>> {
+    let dir = intent_core::settings_file::resolve_remote_agents_work_dir(
+        crate::settings::remote_agents_work_dir(&snapshot.effective),
+        home,
+    )?;
+    if let (Some(ref runner), Some(local_root)) = (&dir, effective_local_workspaces_root(snapshot))
+    {
+        if intent_core::settings_file::paths_overlap(runner, &local_root) {
+            return Err(Error::InvalidParams(format!(
+                "remoteAgents.workDir ({}) must not overlap with the local workspaces \
+                 directory ({}); choose separate sibling folders",
+                runner.display(),
+                local_root.display(),
+            )));
+        }
+    }
+    Ok(dir)
+}
+
+/// Non-erroring mirror of [`resolve_runner_work_dir`] for observability and
+/// defense-in-depth consumers (disk sampler, Storage Guard).
+#[must_use]
+pub fn try_runner_work_dir(
+    snapshot: &SettingsSnapshot,
+    home: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    intent_core::settings_file::resolve_remote_agents_work_dir(
+        crate::settings::remote_agents_work_dir(&snapshot.effective),
+        home,
+    )
+    .ok()
+    .flatten()
+}
+
+/// Resolve the effective local workspaces root for overlap checks from a
+/// settings snapshot (never panics under the hermetic test guard).
+pub(crate) fn effective_local_workspaces_root(
+    snapshot: &SettingsSnapshot,
+) -> Option<std::path::PathBuf> {
+    if snapshot.origin("workspaces.root") == Some(SettingOrigin::Flag) {
+        snapshot
+            .effective
+            .workspaces
+            .root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| std::path::PathBuf::from(intent_core::expand_tilde_string(s)))
+            .filter(|p| p.is_absolute())
+    } else {
+        let loc = snapshot
+            .effective
+            .workspace
+            .worktrees_location
+            .as_deref()
+            .unwrap_or_default();
+        crate::try_workspaces_provisioning_parent(false, loc)
+    }
 }
 
 /// Deserialize + range-validate a candidate JSON tree back into the typed

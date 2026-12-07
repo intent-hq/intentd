@@ -1459,6 +1459,10 @@ pub struct RemoteAgentsSettings {
     /// `remoteAgents.allowHomes` — whether this machine may hold workspace
     /// homes for the backends it is exposed to (default `true`).
     pub allow_homes: bool,
+    /// `remoteAgents.workDir` — base directory for remote agent checkouts and
+    /// workspace homes (`<workDir>/<8 hex of the credential>/...`). Empty or
+    /// omitted uses `~/.intentd/w`; overridden by `INTENTD_EXECUTOR_WORK_DIR`.
+    pub work_dir: Option<String>,
 }
 
 impl Default for RemoteAgentsSettings {
@@ -1466,6 +1470,7 @@ impl Default for RemoteAgentsSettings {
         Self {
             permission: RemoteAgentPermission::default(),
             allow_homes: true,
+            work_dir: None,
         }
     }
 }
@@ -1476,6 +1481,80 @@ impl RemoteAgentsSettings {
     pub fn allows_homes(&self) -> bool {
         self.allow_homes
     }
+}
+
+/// Resolve the base directory for runner checkouts (`remoteAgents.workDir` or
+/// `INTENTD_EXECUTOR_WORK_DIR`), expanding `~` for configured values and
+/// falling back to `<home>/.intentd/w` when unset.
+///
+/// # Errors
+///
+/// Returns `Error::InvalidParams` when a non-empty configured path contains a
+/// NUL byte or does not resolve to an absolute path.
+pub fn resolve_remote_agents_work_dir(
+    configured: Option<&str>,
+    home: Option<&std::path::Path>,
+) -> crate::Result<Option<std::path::PathBuf>> {
+    let trimmed = configured.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw) = trimmed {
+        if raw.contains('\0') {
+            return Err(crate::Error::InvalidParams(
+                "remoteAgents.workDir must not contain NUL bytes".into(),
+            ));
+        }
+        let dir = std::path::PathBuf::from(crate::expand_tilde_string(raw));
+        if !dir.is_absolute() {
+            return Err(crate::Error::InvalidParams(format!(
+                "remoteAgents.workDir must be an absolute path, got `{raw}`"
+            )));
+        }
+        return Ok(Some(dir));
+    }
+    Ok(home
+        .filter(|h| h.is_absolute())
+        .map(|h| h.join(".intentd").join("w")))
+}
+
+/// Lexically normalize an absolute path and canonicalize its nearest existing
+/// ancestor so symlinked aliases (e.g. `/var` vs `/private/var`) compare equal.
+fn normalize_for_overlap(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+
+    let mut lexical = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                lexical.pop();
+            }
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+    let mut existing = lexical.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return lexical;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return lexical;
+        };
+        existing = parent;
+    }
+    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
+/// Whether `a` and `b` are the same directory or one lies inside the other.
+#[must_use]
+pub fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let na = normalize_for_overlap(a);
+    let nb = normalize_for_overlap(b);
+    na.starts_with(&nb) || nb.starts_with(&na)
 }
 
 /// `remoteAgents.permission` values.
@@ -2688,6 +2767,13 @@ idleCheckIntervalMinutes = 60
 # Idle grace seconds -- how long (in seconds) the daemon must be continuously
 # idle before it requests an update check (minimum 10).
 idleGraceSeconds = 120
+
+[remoteAgents]
+# Runner work directory -- base directory for remote agent checkouts and
+# workspace homes when this host runs work for another host (empty/absent uses
+# ~/.intentd/w; INTENTD_EXECUTOR_WORK_DIR overrides; must not overlap the local
+# workspaces directory; short space-free paths are recommended).
+# workDir = "/path/to/runner-work"
 "#;
 
 #[cfg(test)]
@@ -4466,6 +4552,8 @@ mod tests {
     fn node_mode_settings_are_limited_to_three_families() {
         for path in [
             "remoteAgents.permission",
+            "remoteAgents.allowHomes",
+            "remoteAgents.workDir",
             "daemon.mode",
             "server.wsApi.enabled",
             "server.tunnel.enabled",
@@ -4484,6 +4572,45 @@ mod tests {
         ] {
             assert!(!node_mode_setting_allowed(path), "{path} must be refused");
         }
+    }
+
+    #[test]
+    fn remote_agents_work_dir_parses_and_resolves() {
+        let parsed = SettingsFile::parse_str("[remoteAgents]\nworkDir = \"/mnt/nvme/runner\"\n")
+            .expect("parse workDir");
+        assert_eq!(
+            parsed.remote_agents.work_dir.as_deref(),
+            Some("/mnt/nvme/runner")
+        );
+        let home = std::path::Path::new("/home/tester");
+        assert_eq!(
+            resolve_remote_agents_work_dir(None, Some(home)).unwrap(),
+            Some(std::path::PathBuf::from("/home/tester/.intentd/w"))
+        );
+        assert_eq!(
+            resolve_remote_agents_work_dir(Some("  "), Some(home)).unwrap(),
+            Some(std::path::PathBuf::from("/home/tester/.intentd/w"))
+        );
+        assert_eq!(
+            resolve_remote_agents_work_dir(Some("/mnt/nvme/runner"), Some(home)).unwrap(),
+            Some(std::path::PathBuf::from("/mnt/nvme/runner"))
+        );
+        assert!(resolve_remote_agents_work_dir(Some("relative/path"), Some(home)).is_err());
+        assert!(resolve_remote_agents_work_dir(Some("/bad\0path"), Some(home)).is_err());
+        assert_eq!(resolve_remote_agents_work_dir(None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn paths_overlap_catches_equal_nested_and_excludes_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("intent");
+        let child = a.join("runner");
+        let sibling = dir.path().join("intent2");
+        assert!(paths_overlap(&a, &a));
+        assert!(paths_overlap(&a, &child));
+        assert!(paths_overlap(&child, &a));
+        assert!(!paths_overlap(&a, &sibling));
+        assert!(!paths_overlap(&sibling, &a));
     }
 
     #[test]

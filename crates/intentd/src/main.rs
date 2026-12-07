@@ -3066,18 +3066,26 @@ async fn cmd_serve_owned(
     // applies to the sampler on restart. The non-panicking resolver returns
     // `None` under the hermetic test guard with no workspaces dir; the fields
     // then stay absent.
-    let workspaces_root_pinned =
-        boot_settings.origin("workspaces.root") == Some(intent_services::SettingOrigin::Flag);
-    let worktrees_location = boot_settings
-        .effective
-        .workspace
-        .worktrees_location
-        .clone()
-        .unwrap_or_default();
-    let workspaces_disk = match intent_services::try_workspaces_provisioning_parent(
-        workspaces_root_pinned,
-        &worktrees_location,
-    ) {
+    let workspaces_disk_root = if node_mode {
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|h| h.is_absolute());
+        intent_services::try_runner_work_dir(&boot_settings, home.as_deref())
+    } else {
+        let workspaces_root_pinned =
+            boot_settings.origin("workspaces.root") == Some(intent_services::SettingOrigin::Flag);
+        let worktrees_location = boot_settings
+            .effective
+            .workspace
+            .worktrees_location
+            .clone()
+            .unwrap_or_default();
+        intent_services::try_workspaces_provisioning_parent(
+            workspaces_root_pinned,
+            &worktrees_location,
+        )
+    };
+    let workspaces_disk = match workspaces_disk_root {
         Some(root) => spawn_workspaces_disk_sampler(root),
         None => Arc::new(WorkspacesDiskUsage::default()),
     };
@@ -5610,6 +5618,15 @@ fn apply_startup_pins(
             "specialists.dir",
             json!(dir.to_string_lossy()),
             "INTENTD_SPECIALISTS_DIR",
+        )?;
+    }
+    if let Some(dir) =
+        std::env::var_os("INTENTD_EXECUTOR_WORK_DIR").filter(|d| !d.as_os_str().is_empty())
+    {
+        pin(
+            "remoteAgents.workDir",
+            json!(dir.to_string_lossy()),
+            "INTENTD_EXECUTOR_WORK_DIR",
         )?;
     }
     Ok(())
@@ -8593,6 +8610,11 @@ fn report_config_status(config: &Config) {
             "INTENTD_SPECIALISTS_DIR",
             "specialists.dir",
             std::env::var_os("INTENTD_SPECIALISTS_DIR").is_some_and(|d| !d.is_empty()),
+        ),
+        (
+            "INTENTD_EXECUTOR_WORK_DIR",
+            "remoteAgents.workDir",
+            std::env::var_os("INTENTD_EXECUTOR_WORK_DIR").is_some_and(|d| !d.is_empty()),
         ),
     ];
     let mut any = false;

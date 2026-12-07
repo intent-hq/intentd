@@ -415,7 +415,7 @@ impl Running {
         let service = ExecutorService::start_with_checkouts(
             ExecutorDeps {
                 data_dir: data_dir.to_owned(),
-                work_base: None,
+                work_base: storage::static_work_base(None),
                 node_id: NODE_ID.into(),
                 admission,
                 launch,
