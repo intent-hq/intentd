@@ -1778,9 +1778,16 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
         &'a self,
         svc: &'a Services,
         provider: &'a str,
+        model: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<String>>> {
-        let _ = (svc, provider);
+        let _ = (svc, provider, model);
         Box::pin(async { Ok(None) })
+    }
+
+    /// The paired local runner's machine id, without starting it.
+    fn local_runner_id(&self, svc: &Services) -> Option<String> {
+        let _ = svc;
+        None
     }
 
     /// The work a backend (`target: "local"`) sub-agent of remote agent

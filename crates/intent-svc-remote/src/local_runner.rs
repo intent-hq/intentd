@@ -180,8 +180,8 @@ impl LocalRunner {
 
 /// Start the runner unless it answers, and pair it unless it is already one
 /// of this backend's machines (on its current port). For an agent of
-/// `provider` (a base id), a runner still starting is waited for until it
-/// reports that provider (see [`await_report`]). Returns its machine id, or
+/// `request`'s provider (a base id) and model, a runner still starting is
+/// waited for until its report can place it (see [`await_report`]). Returns its machine id, or
 /// `None` where this backend has no runner (an orchestrator, a node).
 ///
 /// # Errors
@@ -191,7 +191,7 @@ impl LocalRunner {
 pub(crate) async fn ensure(
     feature: &RemoteFeature,
     svc: &Services,
-    provider: Option<&str>,
+    request: Option<(&str, Option<&str>)>,
 ) -> Result<Option<String>> {
     let called = tokio::time::Instant::now();
     let runner = &feature.local_runner;
@@ -205,8 +205,8 @@ pub(crate) async fn ensure(
     // Outside the start lock: parallel creates wait side by side, each
     // within its own budget. One whose report is not in by then is refused
     // at once, never asked again by admission past that budget.
-    if let (Some(provider), Some(until)) = (provider, runner.report_deadline(called)) {
-        if !await_report(feature, svc, &node_id, provider, until).await {
+    if let (Some((provider, model)), Some(until)) = (request, runner.report_deadline(called)) {
+        if !await_report(feature, svc, &node_id, (provider, model), until).await {
             return Err(still_starting(&node_id, provider));
         }
     }
@@ -388,7 +388,8 @@ async fn wait_listening(
     }
 }
 
-/// Wait, until `deadline`, for a starting runner to report `provider`:
+/// Wait, until `deadline`, for a starting runner's report to place an
+/// agent of `provider` and `model`:
 /// until its first full report it lists its providers without models (a
 /// real provider's sign-in probe and model listing can outlast a
 /// capabilities request), and placement would pass it over for the next
@@ -398,7 +399,7 @@ async fn await_report(
     feature: &RemoteFeature,
     svc: &Services,
     node_id: &str,
-    provider: &str,
+    (provider, model): (&str, Option<&str>),
     deadline: tokio::time::Instant,
 ) -> bool {
     let reported = || async {
@@ -408,7 +409,7 @@ async fn await_report(
             .ok()
             .flatten()
             .and_then(|row| row.capabilities)
-            .is_some_and(|report| reports(&report, provider))
+            .is_some_and(|report| reports(&report, provider, model))
     };
     if reported().await {
         return true;
@@ -444,11 +445,23 @@ async fn await_report(
     }
 }
 
-/// Whether `report` says what the runner offers of `provider`: its model
-/// list, or (past the runner's first look at its providers) that it lacks it.
-fn reports(report: &intent_core::node_link::MachineCapabilities, provider: &str) -> bool {
+/// Whether `report` says what the runner offers of `provider`: with no
+/// `model` asked for, that it lists it; else that model, or its settled
+/// model list; past the runner's first look at its providers, that it
+/// lacks it.
+fn reports(
+    report: &intent_core::node_link::MachineCapabilities,
+    provider: &str,
+    model: Option<&str>,
+) -> bool {
     match report.providers.iter().find(|listed| listed.id == provider) {
-        Some(listed) => !listed.models_stale,
+        Some(listed) => model.is_none_or(|model| {
+            !listed.models_stale
+                || listed
+                    .models
+                    .iter()
+                    .any(|id| intent_core::machine_selection::model_listed(id, model))
+        }),
         None => !(report.providers.is_empty() && report.disabled_providers.is_empty()),
     }
 }

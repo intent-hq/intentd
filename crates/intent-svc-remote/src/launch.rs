@@ -1323,13 +1323,20 @@ impl RemoteLaunchPort for RemoteLaunch {
         &'a self,
         svc: &'a Services,
         provider: &'a str,
+        model: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async move {
             match svc.remote_feature() {
-                Some(feature) => crate::local_runner::ensure(feature, svc, Some(provider)).await,
+                Some(feature) => {
+                    crate::local_runner::ensure(feature, svc, Some((provider, model))).await
+                }
                 None => Ok(None),
             }
         })
+    }
+
+    fn local_runner_id(&self, svc: &Services) -> Option<String> {
+        svc.remote_feature()?.local_runner.paired()
     }
 
     fn backend_parent_work<'a>(

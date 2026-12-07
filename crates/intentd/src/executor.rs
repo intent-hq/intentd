@@ -1689,6 +1689,19 @@ impl MachineReport for DaemonReport {
             }
             let seen = lock(&self.auth_failures).clone();
             let mut providers = self.services.executor_provider_capabilities(&seen).await;
+            // Test seam, compiled out of release builds: `provider=model`
+            // pairs the full report lists, as a real provider's listing would.
+            if let Some(pairs) = cfg!(debug_assertions)
+                .then(|| std::env::var("INTENTD_TEST_REPORT_MODELS").ok())
+                .flatten()
+            {
+                for (id, model) in pairs.split(',').filter_map(|pair| pair.split_once('=')) {
+                    for provider in providers.iter_mut().filter(|p| p.id == id) {
+                        provider.models.push(model.to_owned());
+                        provider.models_stale = false;
+                    }
+                }
+            }
             let routes = match &self.routes {
                 Some(source) => source.machine_routes().await.ok(),
                 None => None,
