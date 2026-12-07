@@ -1485,8 +1485,10 @@ pub(crate) struct WalCheckpointer {
     skip_force_ticks: u32,
     pinned_in_a_row: u32,
     drain_wait: Duration,
-    /// The frame a busy forced checkpoint first stopped at, and when.
-    pin_seen: Option<(i64, std::time::Instant)>,
+    /// The frame a busy forced checkpoint first stopped at, the WAL size
+    /// last seen with it, and when it was first seen. Cleared when a tick
+    /// finds the WAL unpinned.
+    pin_seen: Option<(i64, i64, std::time::Instant)>,
 }
 
 impl WalCheckpointer {
@@ -1516,6 +1518,7 @@ impl WalCheckpointer {
             }
         };
         if frames <= self.force_frames {
+            self.pin_seen = None;
             return WalTickOutcome::Passive;
         }
         if self.skip_force_ticks > 0 {
@@ -1523,7 +1526,7 @@ impl WalCheckpointer {
             return WalTickOutcome::BackingOff;
         }
         let outcome = match force_wal_checkpoint(write_pool).await {
-            Ok((0, frames, checkpointed)) => {
+            Ok(((0, frames, checkpointed), _)) => {
                 tracing::info!(
                     frames,
                     checkpointed,
@@ -1531,19 +1534,19 @@ impl WalCheckpointer {
                 );
                 WalTickOutcome::Truncated
             }
-            Ok((_, frames, pinned_at)) => {
+            Ok(((_, frames, pinned_at), writer)) => {
+                // A pinned WAL only grows: a smaller one rewound since, so
+                // this is a new pin even at the same frame.
                 let since = match self.pin_seen {
-                    Some((at, since)) if at == pinned_at => since,
-                    _ => {
-                        let now = std::time::Instant::now();
-                        self.pin_seen = Some((pinned_at, now));
-                        now
-                    }
+                    Some((at, log, since)) if at == pinned_at && frames >= log => since,
+                    _ => std::time::Instant::now(),
                 };
+                self.pin_seen = Some((pinned_at, frames, since));
                 let pin = Pin {
                     frames,
                     at: pinned_at,
                     seen_for: since.elapsed(),
+                    writer,
                 };
                 force_after_draining(write_pool, read_pool, self.drain_wait, pin).await
             }
@@ -1563,6 +1566,7 @@ impl WalCheckpointer {
             WalTickOutcome::Failed => self.backoff_ticks,
             _ => {
                 self.pinned_in_a_row = 0;
+                self.pin_seen = None;
                 0
             }
         };
@@ -1578,11 +1582,12 @@ thread_local! {
 }
 
 /// A forced checkpoint that stayed busy at frame `at` of `frames`, first seen
-/// stopped there `seen_for` ago.
+/// stopped there `seen_for` ago, on `writer`.
 struct Pin {
     frames: i64,
     at: i64,
     seen_for: Duration,
+    writer: Option<connection_tracking::Writer>,
 }
 
 /// Handle a forced checkpoint that stayed busy (intent-hq/intent#10613):
@@ -1597,6 +1602,7 @@ async fn force_after_draining(
         frames,
         at: pinned_at,
         seen_for,
+        writer,
     } = pin;
     let started = std::time::Instant::now();
     let (held, drained) = drain_read_pool(read_pool, drain_wait).await;
@@ -1638,7 +1644,8 @@ async fn force_after_draining(
         // Every connection intentd opened, pooled or not: a count above the
         // pool sizes, or a transaction opened about when the pin began,
         // names the holder.
-        let connections = connection_tracking::report(write_pool, seen_for, &idle_without_read);
+        let connections =
+            connection_tracking::report(writer.as_ref(), seen_for, &idle_without_read);
         #[cfg(test)]
         LAST_PIN_REPORT.with(|last| *last.borrow_mut() = Some(connections.to_string()));
         tracing::warn!(
@@ -1662,7 +1669,7 @@ async fn force_after_draining(
         return WalTickOutcome::PinnedOutside;
     }
     match force_wal_checkpoint(write_pool).await {
-        Ok((0, frames, checkpointed)) => {
+        Ok(((0, frames, checkpointed), _)) => {
             tracing::info!(
                 frames,
                 checkpointed,
@@ -1674,7 +1681,7 @@ async fn force_after_draining(
                 closed_stale_readers,
             }
         }
-        Ok((busy, frames, checkpointed)) => {
+        Ok(((busy, frames, checkpointed), _)) => {
             tracing::info!(
                 busy,
                 frames,
@@ -1853,13 +1860,17 @@ where
     Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
 }
 
-async fn force_wal_checkpoint(write_pool: &StorePool) -> sqlx::Result<(i64, i64, i64)> {
+/// A forced checkpoint's row, and the write connection it ran on.
+async fn force_wal_checkpoint(
+    write_pool: &StorePool,
+) -> sqlx::Result<((i64, i64, i64), Option<connection_tracking::Writer>)> {
     // Hold the writer at most 1 s while open readers finish, then restore
     // the write pool's 5 s busy timeout. Until the restore succeeds the guard
     // closes the connection instead of pooling it (error or cancellation), so
     // the pool reopens it with the normal timeout.
     let mut guard = ShortBusyTimeoutGuard(Some(write_pool.acquire().await?));
     let conn = guard.0.as_mut().expect("connection held until disarmed");
+    let writer = connection_tracking::Writer::of(conn).await.ok();
     sqlx::query("PRAGMA busy_timeout = 1000")
         .execute(&mut **conn)
         .await?;
@@ -1868,7 +1879,7 @@ async fn force_wal_checkpoint(write_pool: &StorePool) -> sqlx::Result<(i64, i64,
         .execute(&mut **conn)
         .await?;
     guard.0.take();
-    result
+    result.map(|row| (row, writer))
 }
 
 struct ShortBusyTimeoutGuard(Option<sqlx::pool::PoolConnection<sqlx::Sqlite>>);

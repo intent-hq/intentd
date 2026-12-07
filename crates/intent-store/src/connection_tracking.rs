@@ -229,7 +229,8 @@ pub(crate) struct OpenConnection {
     pub(crate) opened_by: String,
     pub(crate) opened_ago: Option<Duration>,
     pub(crate) connected_ago: Duration,
-    /// `SQLite` refused to close it.
+    /// A close started and the connection is still open: `SQLite` refused
+    /// it, or (briefly) it is still closing.
     pub(crate) close_refused: bool,
 }
 
@@ -259,7 +260,7 @@ impl Report {
                     "{}{} connected {}s ago, opened {}: {}",
                     c.role,
                     if c.close_refused {
-                        " (close refused)"
+                        " (closing or close refused)"
                     } else {
                         ""
                     },
@@ -282,30 +283,38 @@ impl std::fmt::Display for Report {
     }
 }
 
-/// Every tracked connection to the database `write_pool` opens. Names those
-/// that could hold a read: idle for at least `idle_for`, and neither listed
-/// in `without_read` (raw addresses checked to hold none) nor the pooled
-/// write connection (a checkpoint on a connection holding a read fails
-/// instead of waiting). Never waits for a connection: when the writer is
-/// busy, connections to every database are counted.
+/// The pooled write connection, read while the checkpoint held it.
+pub(crate) struct Writer {
+    db: usize,
+    file: String,
+}
+
+impl Writer {
+    pub(crate) async fn of(conn: &mut sqlx::SqliteConnection) -> sqlx::Result<Self> {
+        let mut handle = conn.lock_handle().await?;
+        let db = handle.as_raw_handle().as_ptr();
+        // SAFETY: the handle is locked while the name is copied.
+        let file = unsafe { database_file(db) };
+        Ok(Self {
+            db: db as usize,
+            file,
+        })
+    }
+}
+
+/// Every tracked connection to the writer's database. Names those that
+/// could hold a read: idle for at least `idle_for`, and neither listed in
+/// `without_read` (raw addresses checked to hold none) nor the pooled write
+/// connection (a checkpoint on a connection holding a read fails instead of
+/// waiting). Without a writer, connections to every database are counted.
 pub(crate) fn report(
-    write_pool: &crate::StorePool,
+    writer: Option<&Writer>,
     idle_for: Duration,
     without_read: &[usize],
 ) -> Report {
-    let writer = write_pool.try_acquire().and_then(|mut conn| {
-        let mut handle = futures_util::FutureExt::now_or_never(conn.lock_handle())?.ok()?;
-        let db = handle.as_raw_handle().as_ptr();
-        // SAFETY: the handle is locked while the name is copied.
-        Some((unsafe { database_file(db) }, db as usize))
-    });
     let mut skip = without_read.to_vec();
-    skip.extend(writer.as_ref().map(|(_, db)| *db));
-    report_for(
-        writer.as_ref().map(|(file, _)| file.as_str()),
-        idle_for,
-        &skip,
-    )
+    skip.extend(writer.map(|w| w.db));
+    report_for(writer.map(|w| w.file.as_str()), idle_for, &skip)
 }
 
 fn report_for(file: Option<&str>, idle_for: Duration, skip: &[usize]) -> Report {
