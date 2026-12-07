@@ -9354,8 +9354,12 @@ async fn sub_threshold_queued_message_drains_without_annotation_over_wss() {
             "daemon-measured wait ({waited_ms}ms) exceeds the observed upper \
              bound {wait_upper_bound:?}: {drained}"
         );
+        // Principal and submission stamps stay row-level only (as above).
+        let mut folded = drained["metadata"].clone();
+        folded.as_object_mut().unwrap().remove("fromPrincipalId");
+        folded.as_object_mut().unwrap().remove("submissionIds");
         assert_eq!(
-            drained["contentBlocks"][0]["messageMetadata"], drained["metadata"],
+            drained["contentBlocks"][0]["messageMetadata"], folded,
             "annotated drain must fold the same messageMetadata: {drained}"
         );
     } else {
