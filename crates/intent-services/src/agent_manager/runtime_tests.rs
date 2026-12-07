@@ -1762,3 +1762,213 @@ async fn node_shutting_down_keeps_queued_messages_parked_and_excluded_from_start
         "parked follow-up must drain after continuation: {third}"
     );
 }
+
+/// Regression for PR #4197 review 6225408870: when reconnect recovery claims
+/// the `interrupted_agent` row in `SQLite` *during* worker teardown (before the
+/// worker reaches `kill_child_only` / `end_turn`, and before the continuation
+/// is admitted via `send_message`), queued follow-up work must stay parked
+/// until the continuation (with its interrupted-turn recap) is admitted.
+#[tokio::test]
+async fn node_shutting_down_overlapping_reconnect_claim_keeps_followup_behind_continuation() {
+    struct OverlapRemotePort {
+        inner: RemoteRuntimes,
+        runtime: Arc<FakeRuntime>,
+        park: Arc<crate::CompletionClassifyPark>,
+        resume_task: std::sync::Mutex<Option<tokio::task::JoinHandle<usize>>>,
+    }
+
+    impl crate::feature_ports::RemoteLaunchPort for OverlapRemotePort {
+        fn placements<'a>(
+            &'a self,
+            svc: &'a Services,
+        ) -> BoxFuture<'a, intent_core::Result<intent_core::placement::PlatformAvailability>>
+        {
+            self.inner.placements(svc)
+        }
+        fn placement_help<'a>(
+            &'a self,
+            svc: &'a Services,
+            workspace_id: &'a intent_core::WorkspaceId,
+            render: intent_core::machine_selection::PlacementHelpRenderer,
+        ) -> BoxFuture<'a, Option<String>> {
+            self.inner.placement_help(svc, workspace_id, render)
+        }
+        fn admit<'a>(
+            &'a self,
+            svc: &'a Services,
+            workspace_id: &'a WorkspaceId,
+            placement: &'a intent_core::placement::AgentPlacement,
+            needs: &'a intent_core::remote_launch::RemoteLaunchNeeds,
+        ) -> BoxFuture<'a, intent_core::Result<intent_core::remote_launch::RemotePlacementView>>
+        {
+            self.inner.admit(svc, workspace_id, placement, needs)
+        }
+        fn launch<'a>(
+            &'a self,
+            svc: &'a Services,
+            request: intent_core::remote_launch::RemoteLaunchRequest,
+        ) -> BoxFuture<'a, intent_core::Result<()>> {
+            self.inner.launch(svc, request)
+        }
+        fn runtime<'a>(
+            &'a self,
+            svc: &'a Services,
+            agent_id: &'a AgentId,
+        ) -> BoxFuture<'a, intent_core::Result<Arc<crate::feature_ports::RemoteRuntime>>> {
+            self.inner.runtime(svc, agent_id)
+        }
+
+        fn note_node_restart_interrupted<'a>(
+            &'a self,
+            svc: &'a Services,
+            _agent_id: &'a AgentId,
+        ) -> intent_core::BoxFuture<'a, Option<String>> {
+            let mut resume_svc = svc.clone();
+            let park = self.park.clone();
+            resume_svc.interrupted_resume_park = Some(park.clone());
+            let runtime = self.runtime.clone();
+            let handle_slot = &self.resume_task;
+            // Reconnect succeeds and starts resuming while this interrupted
+            // worker is still inside `run_prompt_turn` (before `kill_child_only`
+            // and `end_turn`).
+            *runtime.exited.lock().unwrap() = None;
+            runtime.alive.store(true, Ordering::SeqCst);
+            let task =
+                tokio::spawn(
+                    async move { resume_svc.resume_node_interrupted_agents("node-1").await },
+                );
+            *handle_slot.lock().unwrap() = Some(task);
+            Box::pin(async move {
+                // Wait until reconnect has atomically claimed the DB row
+                // (`get_interrupted_agent` is now `None`) and is paused right
+                // before `manager.send_message(continuation)`.
+                park.wait_reached().await;
+                None
+            })
+        }
+    }
+
+    let ws = WorkspaceId::from("ws-node-restart-overlap");
+    let id = AgentId::from("agent-node-restart-overlap");
+    let fake = FakeRuntime::new();
+    let park = crate::CompletionClassifyPark::new("node-restart overlap resume");
+    let port = Arc::new(OverlapRemotePort {
+        inner: RemoteRuntimes {
+            runtime: Some(fake.clone()),
+            asked: AtomicUsize::new(0),
+        },
+        runtime: fake.clone(),
+        park: park.clone(),
+        resume_task: std::sync::Mutex::new(None),
+    });
+
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let bus = EventBus::new(store.clone());
+    let services = Services::new_with_file_secrets(
+        store,
+        intent_core::FileSecretStore::with_path(tmp.path.with_extension("secrets.json")),
+    )
+    .with_event_bus(bus.clone())
+    .with_orchestrator_mode(true)
+    .with_remote_launch_port(port.clone());
+    let sink: Arc<dyn EventSink> = Arc::new(BusEventSink::new(bus));
+    let mgr = Arc::new(AgentManager::new(services, sink, 8));
+    seed_agent(&mgr, &ws, &id).await;
+    let view = remote_view();
+    mgr.services
+        .store
+        .set_agent_session_metadata_key_json(
+            &ws,
+            &id,
+            intent_core::remote_launch::REMOTE_PLACEMENT_METADATA_KEY,
+            &serde_json::to_string(&view).unwrap(),
+            &now_iso(),
+        )
+        .await
+        .unwrap();
+    mgr.services.attach_agent_manager(&mgr);
+
+    // Stream partial output before the node shuts down.
+    fake.stream_before_quota(
+        &super::super::remote_session_id(&id),
+        "partial before overlap",
+        None,
+    );
+    *fake.exited.lock().unwrap() = Some("node-shutting-down: the node is shutting down".to_owned());
+
+    // Queue an unrelated follow-up message BEFORE the interrupted turn ends.
+    let (queued_entry, _) = mgr.services.enqueue_message(
+        &id,
+        "unrelated follow-up during overlap".to_owned(),
+        None,
+        None,
+        None,
+        None,
+        false,
+        intent_core::MessageOrigin::User,
+    );
+
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "work before overlap".into(),
+        None,
+        super::super::TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    fake.wait_prompts(1).await;
+    // Worker finishes teardown (`kill_child_only`, `clear_worker`, `end_turn`)
+    // AFTER reconnect already claimed the DB row and paused before `send_message`.
+    wait_idle(&mgr, &id).await;
+
+    assert!(
+        mgr.services
+            .store
+            .get_interrupted_agent(&id)
+            .await
+            .unwrap()
+            .is_none(),
+        "interrupted row must already be claimed while resume is paused"
+    );
+    // Even an explicit queue drain kick while resume is paused post-claim must
+    // keep the unrelated follow-up parked.
+    mgr.clone().try_drain_queue(id.clone(), ws.clone()).await;
+    assert_eq!(
+        fake.prompts.lock().unwrap().len(),
+        1,
+        "queued follow-up must not run before continuation is admitted"
+    );
+    assert!(
+        mgr.services.is_message_queued(&id, &queued_entry.id),
+        "queued follow-up must remain parked until continuation is admitted"
+    );
+
+    // Release the paused resume task: continuation (with tail recap) runs
+    // FIRST, and only afterwards does the queued follow-up drain.
+    fake.finish.add_permits(2);
+    park.release();
+    let resume_task = port
+        .resume_task
+        .lock()
+        .unwrap()
+        .take()
+        .expect("resume task spawned");
+    assert_eq!(resume_task.await.unwrap(), 1);
+    fake.wait_prompts(3).await;
+    wait_idle(&mgr, &id).await;
+
+    let prompts = fake.prompts.lock().unwrap();
+    let second = serde_json::to_string(&prompts[1].1).unwrap();
+    let third = serde_json::to_string(&prompts[2].1).unwrap();
+    assert!(
+        second.contains("due to a harness shutdown and restart")
+            && second.contains("partial before overlap"),
+        "continuation with interrupted-turn recap must run before follow-up: {second}"
+    );
+    assert!(
+        third.contains("unrelated follow-up during overlap"),
+        "parked follow-up must run after continuation: {third}"
+    );
+}

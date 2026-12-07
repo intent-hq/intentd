@@ -10533,6 +10533,12 @@ impl AgentManager {
         if self.is_busy(&agent_id) {
             return;
         }
+        // Keep queued follow-up work parked while a remote node-restart
+        // interruption is waiting for its continuation prompt (and tail recap)
+        // to be admitted.
+        if self.services.is_node_restart_drain_parked(&agent_id) {
+            return;
+        }
         // Only claim the in-flight slot when at least one ready-to-send (not
         // under edit) message is waiting — an editing-only queue must stay
         // idle (PROTOCOL §5.5/§6.5 invariant: idle is permitted iff every
@@ -17353,39 +17359,17 @@ async fn run_message_worker(
                 } else {
                     Some(turn_result)
                 };
-                if compaction_node_restart {
-                    let still_pending =
-                        boxed_await(|| mgr.services.store.get_interrupted_agent(&agent_id))
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some_and(|row| {
-                                row.reason.as_deref()
-                                    == Some(crate::agent_session::NODE_RESTART_INTERRUPTED_REASON)
-                            });
-                    if still_pending {
-                        mgr.clear_worker(&agent_id);
-                        boxed_await(|| mgr.end_turn(&agent_id, admission)).await;
-                        let resolved_in_window =
-                            boxed_await(|| mgr.services.store.get_interrupted_agent(&agent_id))
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_none_or(|row| {
-                                    row.reason.as_deref()
-                                        != Some(
-                                            crate::agent_session::NODE_RESTART_INTERRUPTED_REASON,
-                                        )
-                                });
-                        if resolved_in_window {
-                            boxed_await(|| {
-                                mgr.clone()
-                                    .try_drain_queue(agent_id.clone(), workspace_id.clone())
-                            })
-                            .await;
-                        }
-                        return;
+                if compaction_node_restart && mgr.services.is_node_restart_drain_parked(&agent_id) {
+                    mgr.clear_worker(&agent_id);
+                    boxed_await(|| mgr.end_turn(&agent_id, admission)).await;
+                    if !mgr.services.is_node_restart_drain_parked(&agent_id) {
+                        boxed_await(|| {
+                            mgr.clone()
+                                .try_drain_queue(agent_id.clone(), workspace_id.clone())
+                        })
+                        .await;
                     }
+                    return;
                 }
                 match turn_result {
                     None => {}
@@ -17865,35 +17849,15 @@ async fn run_message_worker(
                                 "turn interrupted by node shutdown — enrolled for reconnect resume, suppressing terminal failure"
                             );
                             boxed_await(|| mgr.kill_child_only(&agent_id)).await;
-                            let still_pending =
-                                boxed_await(|| mgr.services.store.get_interrupted_agent(&agent_id))
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .is_some_and(|row| {
-                                        row.reason.as_deref()
-                                    == Some(crate::agent_session::NODE_RESTART_INTERRUPTED_REASON)
-                                    });
-                            if still_pending {
+                            if mgr.services.is_node_restart_drain_parked(&agent_id) {
                                 mgr.clear_worker(&agent_id);
                                 boxed_await(|| mgr.end_turn(&agent_id, admission)).await;
-                                // Close the fast-reconnect window: if reconnect
-                                // resolved the row between the check above and
-                                // `end_turn`, kick the queue now so nothing is
-                                // stranded.
-                                let resolved_in_window = boxed_await(|| {
-                                    mgr.services.store.get_interrupted_agent(&agent_id)
-                                })
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_none_or(|row| {
-                                    row.reason.as_deref()
-                                        != Some(
-                                            crate::agent_session::NODE_RESTART_INTERRUPTED_REASON,
-                                        )
-                                });
-                                if resolved_in_window {
+                                // Close the continuation-admission window: if
+                                // reconnect resume admitted the continuation
+                                // and cleared the park between the check above
+                                // and `end_turn`, kick the queue now so nothing
+                                // is stranded.
+                                if !mgr.services.is_node_restart_drain_parked(&agent_id) {
                                     boxed_await(|| {
                                         mgr.clone()
                                             .try_drain_queue(agent_id.clone(), workspace_id.clone())

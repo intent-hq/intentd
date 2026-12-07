@@ -602,6 +602,7 @@ async fn resume_exposed_machines(svc: &Services) -> Vec<String> {
                     .map(|record| record.node_id),
             };
             if let Some(node_id) = node_id {
+                svc.park_node_restart_drain(&row.agent_id);
                 feature.note_pending_node_resume(&node_id, &row.agent_id);
             }
         }

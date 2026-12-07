@@ -291,6 +291,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("workspace_mutations", CrossProcess("orders this process's operations only; on a shared store the deletion also holds the workspace's WORKSPACE_DELETION_SCOPE lease, which every other process's create or message checks in its own write")),
     ("in_flight_workspace_ids", Local),
     ("startup_resume_candidates", Local),
+    ("node_restart_drain_parked", Local),
     ("interrupted_list_park", TestSeam),
     ("interrupted_resume_park", TestSeam),
     ("workspace_delete_test_gate", TestSeam),

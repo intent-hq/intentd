@@ -1878,10 +1878,16 @@ impl Runner {
             new_machine: new_machine.as_ref().map(|machine| machine.0.clone()),
             resumed_from_disk,
             load_recorded: std::sync::atomic::AtomicBool::new(
-                new_machine.is_none()
-                    && session_meta
-                        .as_ref()
-                        .is_none_or(|meta| meta.load.is_some() || meta.new.is_none()),
+                resumed_from_disk
+                    || (new_machine.is_none()
+                        && session_meta.as_ref().is_none_or(|meta| {
+                            meta.load.is_some()
+                                || meta
+                                    .new
+                                    .as_ref()
+                                    .and_then(|v| v.get("claudeCode"))
+                                    .is_none()
+                        })),
             ),
             session_meta: session_meta.unwrap_or_default(),
             skills_catalog: Mutex::new(None),

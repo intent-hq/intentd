@@ -6566,6 +6566,10 @@ impl Services {
                 "active".to_string()
             }
         };
+        // Park queue draining before publishing the interrupted row so an
+        // overlapping reconnect claim cannot release queued follow-up work
+        // ahead of the continuation prompt and its tail recap.
+        self.park_node_restart_drain(agent_id);
         match self
             .store
             .insert_interrupted_agent_with_reason(
@@ -6588,6 +6592,7 @@ impl Services {
                 }
             }
             Err(e) => {
+                self.unpark_node_restart_drain(agent_id);
                 tracing::warn!(
                     agent = %agent_id,
                     workspace_id = %workspace_id.0,

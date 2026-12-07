@@ -24103,6 +24103,30 @@ impl Services {
 }
 
 impl Services {
+    /// Park automatic queue draining for `agent_id` after a remote node
+    /// shutdown until its reconnect continuation is admitted (or the
+    /// interruption is abandoned/cleared).
+    pub fn park_node_restart_drain(&self, agent_id: &AgentId) {
+        self.node_restart_drain_parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(agent_id.clone());
+    }
+
+    pub(crate) fn unpark_node_restart_drain(&self, agent_id: &AgentId) {
+        self.node_restart_drain_parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent_id);
+    }
+
+    pub(crate) fn is_node_restart_drain_parked(&self, agent_id: &AgentId) -> bool {
+        self.node_restart_drain_parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(agent_id)
+    }
+
     /// Wake-triggered auto-resume sweep (sleep-resume Task D): on a host wake the
     /// daemon's resume orchestrator calls this to resume every turn Task C
     /// enrolled as `system_suspend`-interrupted. It enumerates ONLY pending
@@ -24264,6 +24288,7 @@ impl Services {
             let session = match self.store.get_agent_session_summary(&agent_id).await {
                 Ok(session) => session,
                 Err(Error::NotFound(_)) => {
+                    self.unpark_node_restart_drain(&agent_id);
                     self.feature_remote_launch_port()
                         .clear_node_restart_interrupted(self, &agent_id);
                     continue;
@@ -24303,6 +24328,7 @@ impl Services {
                     intent_core::AgentStatus::Deleted | intent_core::AgentStatus::Completed
                 )
             {
+                self.unpark_node_restart_drain(&agent_id);
                 self.feature_remote_launch_port()
                     .clear_node_restart_interrupted(self, &agent_id);
                 continue;
@@ -24315,6 +24341,7 @@ impl Services {
                     ws.is_retired() || ws.status == intent_core::WorkspaceStatus::Archived
                 })
             {
+                self.unpark_node_restart_drain(&agent_id);
                 self.feature_remote_launch_port()
                     .clear_node_restart_interrupted_on_machine(self, machine_id, &agent_id);
                 continue;
@@ -24652,9 +24679,12 @@ impl Services {
         }
         let send_result = match self.agent_manager() {
             Some(manager) => {
+                let interrupt_priority = interrupted.reason.as_deref()
+                    == Some(crate::agent_session::NODE_RESTART_INTERRUPTED_REASON);
                 let options = match recap {
                     Some(recap) => crate::agent_manager::TurnOptions {
                         reject_on_shutdown: true,
+                        interrupt_priority,
                         prepend_delivery_groups: recap.delivery_groups,
                         prepend_content: Some(recap.text),
                         prepend_image_blocks: recap.image_blocks,
@@ -24665,6 +24695,7 @@ impl Services {
                     },
                     None => crate::agent_manager::TurnOptions {
                         reject_on_shutdown: true,
+                        interrupt_priority,
                         message_metadata: Some(continuation_metadata.clone()),
                         origin: intent_core::MessageOrigin::Automatic,
                         ..crate::agent_manager::TurnOptions::default()
@@ -24705,6 +24736,15 @@ impl Services {
 
         self.feature_remote_launch_port()
             .clear_node_restart_interrupted(self, agent_id);
+        let was_parked = self.is_node_restart_drain_parked(agent_id);
+        self.unpark_node_restart_drain(agent_id);
+        if was_parked {
+            if let Some(manager) = self.agent_manager() {
+                manager
+                    .try_drain_queue(agent_id.clone(), workspace_id.clone())
+                    .await;
+            }
+        }
         Ok(())
     }
 
@@ -24766,6 +24806,15 @@ impl Services {
         self.invalidate_agent_list_cache(&workspace_id);
         self.feature_remote_launch_port()
             .clear_node_restart_interrupted(self, agent_id);
+        let was_parked = self.is_node_restart_drain_parked(agent_id);
+        self.unpark_node_restart_drain(agent_id);
+        if was_parked {
+            if let Some(manager) = self.agent_manager() {
+                manager
+                    .try_drain_queue(agent_id.clone(), workspace_id.clone())
+                    .await;
+            }
+        }
 
         // Rehydrate delegation groups for this workspace (idempotent, best-effort).
         let _ = self.rehydrate_delegation_groups(&workspace_id).await;
