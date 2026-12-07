@@ -2122,10 +2122,11 @@ workspace yourself.
 
 To free disk space, right-click an archived workspace and choose **Purge workspace
 folder**, then confirm. This deletes the folder, including uncommitted changes and
-untracked files, but keeps conversations, notes, tasks and the git branch. The
-workspace card's status then reads "Workspace folder purged to free disk space.",
-and under the **Archived** filter its row and board card show a **Workspace purged**
-pill.
+untracked files, but keeps conversations, notes, tasks and the git branch. The workspace card's status then reads "Workspace folder purged to free disk space."
+Under the **Archived** filter, its list row shows a **Workspace purged** pill, while
+board and **Lineage** cards show an **Archived · Purged** footer (archived cards with
+their folder still on disk show an **Archived** footer; older versions show a
+**Workspace purged** pill on board cards and no archived card footer).
 Remote workspaces and workspaces opened on your own folder cannot be purged. A
 workspace whose folder is its own copy of the repository (CoW or Direct) can be
 purged only when nothing in it is missing from a remote: no uncommitted or untracked
@@ -2143,7 +2144,7 @@ the error names the machine and how many agents wait on it (older versions of th
 show only that the purge failed). Purge again once the machine is online, or remove
 the machine. The automatic purge retries every hour. Older versions refused
 the purge while the workspace had any remote agent.
-<!-- Sources: packages/intentd/crates/intent-services/src/retire.rs (drain_remote_agents_for_purge); packages/intentd/crates/intent-svc-remote/src/purge_drain.rs. -->
+<!-- Sources: packages/intentd/crates/intent-services/src/retire.rs (drain_remote_agents_for_purge); packages/intentd/crates/intent-svc-remote/src/purge_drain.rs; packages/cloudlands-fe/src/features/home/HomeWorkspaceCard.svelte. -->
 To purge automatically, turn on **Workspaces → Free disk space for
 archived workspaces** and set the number of days (7 when first turned on), or set
 `purgeArchivedAfterDays` in `config.toml`. It is off by default, runs about once an
