@@ -71,6 +71,17 @@ impl JobHandler for Counted {
     }
 }
 
+async fn until_runs(runs: &AtomicU32, n: u32, what: &str) {
+    tokio::time::timeout(wait(), async {
+        while runs.load(Ordering::SeqCst) < n {
+            // timing-guard: poll interval while waiting for the runner
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
 async fn status(store: &Store) -> Option<JobStatus> {
     store
         .job_status(PRIMARY_IDENTITY_REFRESH_JOB, "")
@@ -115,7 +126,12 @@ async fn a_refresh_links_the_primary_and_its_row_goes() {
     let (_dir, services) = unlinked(&forge).await;
     let store = services.store().clone();
 
-    let runner = services.spawn_job_runner(handlers(), fast()).unwrap();
+    let counted = Arc::new(Counted::default());
+    let runs = Arc::clone(&counted.0);
+    let runner = services
+        .spawn_job_runner(vec![counted as Arc<dyn JobHandler>], fast())
+        .unwrap();
+    until_runs(&runs, 1, "the refresh's run").await;
     until_row(&store, "the refresh's row to go", |s| s.is_none()).await;
     let primary = store.get_primary_principal().await.unwrap();
     assert_eq!(primary.login.as_deref(), Some("octocat"), "{primary:?}");
@@ -131,14 +147,7 @@ async fn a_refresh_links_the_primary_and_its_row_goes() {
     let runner = services
         .spawn_job_runner(vec![counted as Arc<dyn JobHandler>], fast())
         .unwrap();
-    tokio::time::timeout(wait(), async {
-        while runs.load(Ordering::SeqCst) == 0 {
-            // timing-guard: poll interval while waiting for the runner
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the restart's run");
+    until_runs(&runs, 1, "the restart's run").await;
     until_row(&store, "the restart's row to go", |s| s.is_none()).await;
     assert_eq!(
         forge.get_user_calls.load(Ordering::SeqCst),
@@ -196,7 +205,7 @@ async fn an_unreachable_forge_goes_dead_at_the_cap_and_a_restart_revives_it() {
     assert!(
         dead.last_error
             .as_deref()
-            .is_some_and(|e| e.contains("no forge identity is connected")),
+            .is_some_and(|e| e.contains("the forge identity is unreachable")),
         "the run's own failure is kept: {dead:?}"
     );
     assert_eq!(
@@ -221,6 +230,26 @@ async fn an_unreachable_forge_goes_dead_at_the_cap_and_a_restart_revives_it() {
         Some("octocat")
     );
     assert_eq!(forge.get_user_calls.load(Ordering::SeqCst), 2);
+    runner.abort();
+}
+
+/// A forge that rejects the credential is not connected: the run succeeds
+/// with nothing to retry, so the row goes after one forge call and the
+/// primary stays unlinked.
+#[tokio::test]
+async fn a_rejected_credential_is_a_success_with_nothing_to_retry() {
+    let forge = Arc::new(StubForge::unauthenticated());
+    let (_dir, services) = unlinked(&forge).await;
+    let store = services.store().clone();
+    let counted = Arc::new(Counted::default());
+    let runs = Arc::clone(&counted.0);
+    let runner = services
+        .spawn_job_runner(vec![counted as Arc<dyn JobHandler>], fast())
+        .unwrap();
+    until_runs(&runs, 1, "the run").await;
+    until_row(&store, "the row to go", |s| s.is_none()).await;
+    assert_eq!(forge.get_user_calls.load(Ordering::SeqCst), 1);
+    assert!(store.get_primary_principal().await.unwrap().login.is_none());
     runner.abort();
 }
 

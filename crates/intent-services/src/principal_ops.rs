@@ -1245,6 +1245,19 @@ impl Services {
     /// its initial identity. Explicit choices use `identity.select` or the
     /// `identity.provider` write hook, with the same generation fence.
     pub(crate) async fn refresh_primary_identity(&self, principal: Principal) -> Result<Principal> {
+        self.refresh_primary_identity_if_connected(principal)
+            .await?
+            .ok_or_else(|| Error::Internal("no forge identity is connected".to_string()))
+    }
+
+    /// [`Self::refresh_primary_identity`], with `Ok(None)` when no forge
+    /// qualifies (none is connected, or the `identity.provider` forge is
+    /// not): nothing to refresh and nothing to retry. An unreachable forge
+    /// or a timeout is an error.
+    pub(crate) async fn refresh_primary_identity_if_connected(
+        &self,
+        principal: Principal,
+    ) -> Result<Option<Principal>> {
         let generation = self.identity_rekey_generation.load(Ordering::SeqCst);
         self.refresh_primary_identity_at(principal, generation)
             .await
@@ -1260,23 +1273,26 @@ impl Services {
         &self,
         principal: Principal,
         generation: u64,
-    ) -> Result<Principal> {
+    ) -> Result<Option<Principal>> {
         let setting = self.identity_provider_setting();
-        let fetched = tokio::time::timeout(
+        let Some(fetched) = tokio::time::timeout(
             IDENTITY_REFRESH_TIMEOUT,
             self.resolve_identity_forge(principal.identity_key().as_ref()),
         )
         .await
         .map_err(|_| Error::Internal("identity refresh timed out".to_string()))??
-        .ok_or_else(|| Error::Internal("no forge identity is connected".to_string()))?;
+        else {
+            return Ok(None);
+        };
         let _transition = self.identity_transition.lock().await;
         self.check_rekey_current(generation, setting.as_deref())?;
         let current = self.store.get_principal(&principal.id).await?;
         if current.identity_key().is_some() && current.identity_key() != fetched.identity {
-            return Ok(current);
+            return Ok(Some(current));
         }
         self.apply_primary_forge_identity_locked(principal, &fetched)
             .await
+            .map(Some)
     }
 
     /// Whether a re-key that started at `generation`, when the setting read
@@ -1326,12 +1342,6 @@ impl Services {
         }
     }
 
-    /// The github.com account the daemon's GitHub credential resolves to,
-    /// `None` when GitHub is not connected (or unreachable).
-    pub(crate) async fn github_identity(&self) -> Option<ForgeUser> {
-        self.github_link().await.connected()
-    }
-
     /// The bound GitLab instance (`sourceControl.gitlab.host`) when it
     /// parses.
     #[expect(
@@ -1369,28 +1379,36 @@ impl Services {
         }
     }
 
-    /// The account the daemon's GitLab credential for the bound instance
-    /// resolves to; `None` when GitLab is not connected (or unreachable).
-    pub(crate) async fn gitlab_identity(&self) -> Option<ForgeUser> {
-        self.gitlab_link().await.connected()
-    }
-
     /// Which connected forge account the primary identity comes from right
     /// now, per [`choose_identity`] over the `identity.provider` setting and
     /// the live connectivity of both forges (`current` is the cached
     /// identity, the tie-breaker when both are connected and nothing is
-    /// set). `None` when none qualifies.
+    /// set). `None` when none qualifies; an error when none does and a
+    /// forge it asked was unreachable (an outage, not a missing connection).
     pub(crate) async fn resolve_identity_forge(
         &self,
         current: Option<&PrincipalIdentity>,
     ) -> Result<Option<ForgeUser>> {
         let setting = self.identity_provider_setting();
         let (github, gitlab) = match setting.as_deref() {
-            Some("github") => (self.github_identity().await, None),
-            Some("gitlab") => (None, self.gitlab_identity().await),
-            _ => tokio::join!(self.github_identity(), self.gitlab_identity()),
+            Some("github") => (self.github_link().await, ForgeLink::NotConnected),
+            Some("gitlab") => (ForgeLink::NotConnected, self.gitlab_link().await),
+            _ => tokio::join!(self.github_link(), self.gitlab_link()),
         };
-        Ok(choose_identity(setting.as_deref(), github, gitlab, current))
+        let unreachable =
+            matches!(github, ForgeLink::Unreachable) || matches!(gitlab, ForgeLink::Unreachable);
+        let chosen = choose_identity(
+            setting.as_deref(),
+            github.connected(),
+            gitlab.connected(),
+            current,
+        );
+        if chosen.is_none() && unreachable {
+            return Err(Error::Internal(
+                "the forge identity is unreachable".to_string(),
+            ));
+        }
+        Ok(chosen)
     }
 
     /// How many identity re-keys `on_settings_applied` started in this
@@ -2399,20 +2417,16 @@ mod tests {
     }
 
     /// A rejected credential: the typed `GET /user` probe is rejected as
-    /// `NotConnected` (`check_auth` is not consulted), the run fails (the
-    /// runner retries it) and the row stays unlinked.
+    /// `NotConnected` (`check_auth` is not consulted), the run succeeds with
+    /// nothing to retry, and the row stays unlinked.
     #[intent_test_macros::daemon_test]
-    async fn the_refresh_job_fails_and_leaves_primary_unlinked_without_github_auth() {
+    async fn the_refresh_job_leaves_primary_unlinked_without_github_auth() {
         let sc = Arc::new(StubForge::unauthenticated());
         let (_tmp, services, _ws) = unlinked_primary_fixture(sc.clone()).await;
 
-        let failed = boot(&services).await.expect_err("the run fails");
-        assert!(
-            failed
-                .to_string()
-                .contains("no forge identity is connected"),
-            "{failed}"
-        );
+        boot(&services)
+            .await
+            .expect("a credential that is not connected is nothing to retry");
         assert_eq!(sc.get_user_calls.load(Ordering::SeqCst), 1);
         assert_eq!(sc.check_auth_calls.load(Ordering::SeqCst), 0);
         let primary = services

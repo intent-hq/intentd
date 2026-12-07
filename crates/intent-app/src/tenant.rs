@@ -404,7 +404,7 @@ pub fn start_background(
 ///   daily by default): backend upkeep, as the boot sweep it replaces was,
 ///   so node mode runs it too.
 /// - The primary identity refresh ([`PrimaryIdentityRefreshJob`], one-shot,
-///   seeded at each start when a GitHub credential resolves, revived when
+///   seeded at each start when a forge credential (GitHub, or GitLab for the bound instance) resolves, revived when
 ///   dead): backend upkeep, as the startup call it replaces was, so node
 ///   mode runs it too.
 /// - The token-usage scan ([`TokenUsageScanJob`], every 300 s by default;

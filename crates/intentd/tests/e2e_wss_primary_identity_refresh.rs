@@ -3,7 +3,8 @@
 //! GitHub connection is served with `login: null` by `workspace.members.list`
 //! until something calls `principal.me`. The daemon refreshes the identity
 //! at each start, as the one-shot job `identity.primary-refresh` its job
-//! runner seeds when a GitHub credential resolves.
+//! runner seeds when a forge credential (GitHub, or GitLab for the bound
+//! instance) resolves.
 //!
 //! Boots a real `intentd serve` whose GitHub API host is pointed at a local
 //! mock (`INTENTD_GITHUB_API_BASE_URI`) that counts `GET /user` hits and the
@@ -731,12 +732,12 @@ async fn startup_refresh_is_a_no_op_without_github_auth_over_wss() {
         .expect("read the identity refresh job");
     assert!(
         job.is_none(),
-        "a daemon without a GitHub connection seeds no identity refresh: {job:?}"
+        "a daemon without a forge credential seeds no identity refresh: {job:?}"
     );
     store.close().await;
 }
 
-/// The job the daemon seeds at each start when its GitHub credential
+/// The job the daemon seeds at each start when a forge credential
 /// resolves.
 const IDENTITY_REFRESH_JOB: &str = "identity.primary-refresh";
 
