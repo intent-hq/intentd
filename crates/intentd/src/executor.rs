@@ -218,6 +218,10 @@ pub(crate) struct ExecutorService {
     platform: AgentPlatform,
     make_checkouts: MakeCheckouts,
     backends: Mutex<HashMap<ExecutorCredentialId, Backend>>,
+    /// Legacy work bases that startup migration could not durably persist into
+    /// `<root>/legacy-work-bases` (e.g. temporarily read-only/full metadata dir),
+    /// keyed by credential id so `open_backend` and `remove_storage` retain them.
+    retained_legacy_bases: Mutex<HashMap<ExecutorCredentialId, Vec<PathBuf>>>,
     accepted: mpsc::UnboundedSender<(ExecutorCredential, NodeConnection)>,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     refresher: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -273,6 +277,7 @@ impl ExecutorService {
             platform,
             make_checkouts,
             backends: Mutex::new(HashMap::new()),
+            retained_legacy_bases: Mutex::new(HashMap::new()),
             accepted: tx,
             worker: Mutex::new(None),
             refresher: Mutex::new(None),
@@ -492,11 +497,17 @@ impl ExecutorService {
         let root = base.join(&credential.0);
         let id = credential.0.clone();
         let work_base = self.deps.work_base.clone();
+        let retained_legacy = lock(&self.retained_legacy_bases)
+            .get(credential)
+            .cloned()
+            .unwrap_or_default();
         let storage = Arc::new(
             tokio::task::spawn_blocking(move || {
                 let socket = storage::git_socket_path(&base, &id, &storage::runtime_base())?;
                 Ok::<_, anyhow::Error>(
-                    Storage::open(&root, Some(socket))?.with_work_base_resolver(work_base),
+                    Storage::open(&root, Some(socket))?
+                        .with_work_base_resolver(work_base)
+                        .with_retained_legacy_bases(&retained_legacy),
                 )
             })
             .await??,
@@ -691,6 +702,10 @@ impl ExecutorService {
         let root = (forget && storage::valid_id(&credential.0))
             .then(|| self.deps.data_dir.join(EXECUTOR_DIR).join(&credential.0));
         let work_base = (self.deps.work_base)().ok().flatten();
+        let retained_legacy = lock(&self.retained_legacy_bases)
+            .get(credential)
+            .cloned()
+            .unwrap_or_default();
         #[cfg(test)]
         if backend.is_some() {
             let pause = lock(&self.revoke_pause).take();
@@ -711,7 +726,7 @@ impl ExecutorService {
                 stop_backend(backend).await;
             }
             if let Some(root) = root {
-                remove_storage(root, work_base).await;
+                remove_storage(root, work_base, retained_legacy).await;
             }
         }));
     }
@@ -743,8 +758,17 @@ impl ExecutorService {
             if active.contains(&id) || lock(&self.backends).contains_key(&id) {
                 continue;
             }
+            let retained_legacy = lock(&self.retained_legacy_bases)
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
             tracing::info!("executor: removing a revoked credential's storage");
-            remove_storage(base.join(name), (self.deps.work_base)().ok().flatten()).await;
+            remove_storage(
+                base.join(name),
+                (self.deps.work_base)().ok().flatten(),
+                retained_legacy,
+            )
+            .await;
         }
     }
 }
@@ -752,9 +776,17 @@ impl ExecutorService {
 /// Remove a revoked credential's storage root. Its agents' homes go
 /// first; when one stays, the root (with the records naming them) stays
 /// too, for the next purge.
-async fn remove_storage(root: PathBuf, work_base: Option<PathBuf>) {
+async fn remove_storage(
+    root: PathBuf,
+    work_base: Option<PathBuf>,
+    retained_legacy_bases: Vec<PathBuf>,
+) {
     let removed = tokio::task::spawn_blocking(move || {
-        if !storage::remove_agent_homes(&root, work_base.as_deref()) {
+        if !storage::remove_agent_homes_with_retained(
+            &root,
+            work_base.as_deref(),
+            &retained_legacy_bases,
+        ) {
             return Err(std::io::Error::other(
                 "an agent's home could not be removed",
             ));
@@ -1815,9 +1847,10 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
             .filter(|h| h.is_absolute())
             .map(|h| h.join(".intentd").join("w"));
         let boot_base = (service.deps.work_base)().ok().flatten();
-        let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(unpersisted) = tokio::task::spawn_blocking(move || {
+            let mut unpersisted: HashMap<ExecutorCredentialId, Vec<PathBuf>> = HashMap::new();
             let Ok(entries) = std::fs::read_dir(&executor_dir) else {
-                return;
+                return unpersisted;
             };
             let mut bases: Vec<PathBuf> = Vec::new();
             if let Some(base) = default_base {
@@ -1839,12 +1872,26 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
                     continue;
                 }
                 let root = entry.path();
+                let cred_id = ExecutorCredentialId::from(name);
                 for base in &bases {
-                    storage::migrate_legacy_homes_in_base(&root, base);
+                    if storage::migrate_legacy_homes_in_base(&root, base)
+                        == storage::LegacyMigration::RetentionFailed
+                    {
+                        unpersisted
+                            .entry(cred_id.clone())
+                            .or_default()
+                            .push(base.clone());
+                    }
                 }
             }
+            unpersisted
         })
-        .await;
+        .await
+        {
+            if !unpersisted.is_empty() {
+                *lock(&service.retained_legacy_bases) = unpersisted;
+            }
+        }
     }
     parts.slot.install(service.clone());
     parts.services.attach_executor_liveness(parts.slot.clone());

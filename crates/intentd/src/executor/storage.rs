@@ -306,14 +306,35 @@ fn read_legacy_work_bases(root: &Path) -> Vec<PathBuf> {
     bases
 }
 
+/// Outcome of migrating pre-pointer workspace homes under one work base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LegacyMigration {
+    /// Every legacy home in this base is pointer-tracked (or none exist) and
+    /// the base is no longer retained.
+    Complete,
+    /// At least one legacy home could not be migrated, and the base was
+    /// durably recorded in `<root>/legacy-work-bases`.
+    Retained,
+    /// Migration was incomplete AND writing `<root>/legacy-work-bases` also
+    /// failed (for example, `<root>` is read-only or full). Callers must
+    /// retain the base in memory and refuse allocating replacement homes in a
+    /// different base until durable tracking succeeds.
+    RetentionFailed,
+}
+
 /// Atomically persist `bases` to `<root>/legacy-work-bases`, or remove the
 /// file when empty.
-fn write_legacy_work_bases(root: &Path, bases: &[PathBuf]) {
+fn write_legacy_work_bases(root: &Path, bases: &[PathBuf]) -> anyhow::Result<()> {
     use std::os::unix::ffi::OsStrExt as _;
     let file = root.join(LEGACY_WORK_BASES);
     if bases.is_empty() {
-        let _ = std::fs::remove_file(&file);
-        return;
+        match std::fs::remove_file(&file) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("remove {}", file.display()));
+            }
+        }
     }
     let mut body = Vec::new();
     for base in bases {
@@ -324,37 +345,46 @@ fn write_legacy_work_bases(root: &Path, bases: &[PathBuf]) {
         body.push(b'\n');
     }
     if body.is_empty() {
-        let _ = std::fs::remove_file(&file);
-        return;
+        match std::fs::remove_file(&file) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("remove {}", file.display()));
+            }
+        }
     }
     let scratch = root.join("legacy-work-bases.tmp");
-    if std::fs::write(&scratch, &body)
-        .and_then(|()| std::fs::rename(&scratch, &file))
-        .is_err()
-    {
+    let written = std::fs::write(&scratch, &body).and_then(|()| std::fs::rename(&scratch, &file));
+    if let Err(e) = written {
         let _ = std::fs::remove_file(&scratch);
+        return Err(e).with_context(|| format!("persist {}", file.display()));
     }
+    Ok(())
 }
 
-fn retain_legacy_work_base(root: &Path, base: &Path) {
-    if !is_plain_absolute(base) {
-        return;
-    }
+fn retain_legacy_work_base(root: &Path, base: &Path) -> anyhow::Result<()> {
+    ensure!(
+        is_plain_absolute(base),
+        "legacy work base {} must be a plain absolute path",
+        base.display()
+    );
     let mut bases = read_legacy_work_bases(root);
     let owned = base.to_path_buf();
     if !bases.contains(&owned) {
         bases.push(owned);
-        write_legacy_work_bases(root, &bases);
+        write_legacy_work_bases(root, &bases)?;
     }
+    Ok(())
 }
 
-fn forget_legacy_work_base(root: &Path, base: &Path) {
+fn forget_legacy_work_base(root: &Path, base: &Path) -> anyhow::Result<()> {
     let mut bases = read_legacy_work_bases(root);
     let before = bases.len();
     bases.retain(|b| b != base);
     if bases.len() != before {
-        write_legacy_work_bases(root, &bases);
+        write_legacy_work_bases(root, &bases)?;
     }
+    Ok(())
 }
 
 /// Migrate pre-pointer workspace homes under `<base>/<tag>/homes/<homeId>` into
@@ -363,16 +393,17 @@ fn forget_legacy_work_base(root: &Path, base: &Path) {
 ///
 /// If reading `<base>/<tag>/homes` fails (other than `NotFound`) or any legacy
 /// home fails to receive its pointer, `base` is persisted in
-/// `<root>/legacy-work-bases` so lookup, removal, and revocation cleanup retain
-/// it across `workDir` switches and restarts until migration succeeds.
-pub(super) fn migrate_legacy_homes_in_base(root: &Path, base: &Path) -> bool {
+/// `<root>/legacy-work-bases` (`Retained`). If persisting that fallback record
+/// also fails, returns `RetentionFailed` so callers keep `base` in memory and
+/// refuse switching/allocating in another base until tracking succeeds.
+pub(super) fn migrate_legacy_homes_in_base(root: &Path, base: &Path) -> LegacyMigration {
     let tag = credential_tag(root);
     let legacy_homes = base.join(&tag).join(HOMES);
     let entries = match std::fs::read_dir(&legacy_homes) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            forget_legacy_work_base(root, base);
-            return true;
+            let _ = forget_legacy_work_base(root, base);
+            return LegacyMigration::Complete;
         }
         Err(error) => {
             tracing::warn!(
@@ -380,8 +411,17 @@ pub(super) fn migrate_legacy_homes_in_base(root: &Path, base: &Path) -> bool {
                 %error,
                 "executor: could not read legacy workspace homes; retaining old work base"
             );
-            retain_legacy_work_base(root, base);
-            return false;
+            return match retain_legacy_work_base(root, base) {
+                Ok(()) => LegacyMigration::Retained,
+                Err(retain_err) => {
+                    tracing::warn!(
+                        path = %root.display(),
+                        error = %retain_err,
+                        "executor: could not persist retained legacy work base"
+                    );
+                    LegacyMigration::RetentionFailed
+                }
+            };
         }
     };
     let mut complete = true;
@@ -418,11 +458,21 @@ pub(super) fn migrate_legacy_homes_in_base(root: &Path, base: &Path) -> bool {
         }
     }
     if complete {
-        forget_legacy_work_base(root, base);
+        let _ = forget_legacy_work_base(root, base);
+        LegacyMigration::Complete
     } else {
-        retain_legacy_work_base(root, base);
+        match retain_legacy_work_base(root, base) {
+            Ok(()) => LegacyMigration::Retained,
+            Err(retain_err) => {
+                tracing::warn!(
+                    path = %root.display(),
+                    error = %retain_err,
+                    "executor: could not persist retained legacy work base"
+                );
+                LegacyMigration::RetentionFailed
+            }
+        }
     }
-    complete
 }
 
 /// Whether `dir` is a real directory whose workspace-home owner file names
@@ -505,10 +555,20 @@ fn remove_dir(dir: &Path) -> anyhow::Result<()> {
 
 /// Remove the homes of the credential whose root is `root`, before the
 /// root itself goes (a revoked credential's purge): those its agent and
-/// workspace-home records name (across any previous `workDir`), then its
-/// current work dir under `work_base`. False when one stays, so the caller
-/// keeps the root (and its records) for a later retry.
+/// workspace-home records name (across any previous `workDir`), any retained
+/// legacy work bases (both persisted and in-memory), then its current work dir
+/// under `work_base`. False when one stays, so the caller keeps the root (and
+/// its records) for a later retry.
+#[cfg(test)]
 pub(super) fn remove_agent_homes(root: &Path, work_base: Option<&Path>) -> bool {
+    remove_agent_homes_with_retained(root, work_base, &[])
+}
+
+pub(super) fn remove_agent_homes_with_retained(
+    root: &Path,
+    work_base: Option<&Path>,
+    extra_legacy_bases: &[PathBuf],
+) -> bool {
     let tag = credential_tag(root);
     let mut removed = true;
     let mut fail = |error: anyhow::Error| {
@@ -546,7 +606,13 @@ pub(super) fn remove_agent_homes(root: &Path, work_base: Option<&Path>) -> bool 
             }
         }
     }
-    for base in read_legacy_work_bases(root) {
+    let mut legacy_bases = read_legacy_work_bases(root);
+    for base in extra_legacy_bases {
+        if is_plain_absolute(base) && !legacy_bases.contains(base) {
+            legacy_bases.push(base.clone());
+        }
+    }
+    for base in legacy_bases {
         if let Err(error) = remove_dir(&base.join(&tag)) {
             fail(error);
         }
@@ -592,6 +658,11 @@ pub(super) struct Storage {
     work_base: Option<WorkBaseResolver>,
     /// Held while a home is looked up, made or removed.
     homes: std::sync::Mutex<()>,
+    /// Legacy work bases whose migration failed AND could not yet be durably
+    /// persisted to `<root>/legacy-work-bases` (e.g. read-only/full `<root>`).
+    /// Kept in memory so lookup/cleanup never loses them and `home_dir` refuses
+    /// allocating replacements in a new base until durable tracking succeeds.
+    unpersisted_legacy_bases: std::sync::Mutex<Vec<PathBuf>>,
     _lock: nix::fcntl::Flock<File>,
 }
 
@@ -651,6 +722,7 @@ impl Storage {
             git_socket: git_socket.unwrap_or_else(|| root.join(GIT_SOCKET)),
             work_base: None,
             homes: std::sync::Mutex::default(),
+            unpersisted_legacy_bases: std::sync::Mutex::default(),
             _lock: lock,
         })
     }
@@ -676,29 +748,80 @@ impl Storage {
         self
     }
 
+    /// Seed any legacy work bases that startup migration could not durably
+    /// persist to `<root>/legacy-work-bases` so this open storage retains them.
+    pub(super) fn with_retained_legacy_bases(self, bases: &[PathBuf]) -> Self {
+        {
+            let mut held = self
+                .unpersisted_legacy_bases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for base in bases {
+                if is_plain_absolute(base) && !held.contains(base) {
+                    held.push(base.clone());
+                }
+            }
+        }
+        self.migrate_legacy_homes();
+        self
+    }
+
+    fn record_migration_outcome(&self, base: &Path, outcome: LegacyMigration) {
+        let mut held = self
+            .unpersisted_legacy_bases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match outcome {
+            LegacyMigration::Complete | LegacyMigration::Retained => {
+                held.retain(|b| b != base);
+            }
+            LegacyMigration::RetentionFailed => {
+                if is_plain_absolute(base) && !held.iter().any(|b| b == base) {
+                    held.push(base.to_path_buf());
+                }
+            }
+        }
+    }
+
+    fn all_retained_legacy_bases(&self) -> Vec<PathBuf> {
+        let mut bases = read_legacy_work_bases(&self.root);
+        let held = self
+            .unpersisted_legacy_bases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for base in held.iter() {
+            if !bases.contains(base) {
+                bases.push(base.clone());
+            }
+        }
+        bases
+    }
+
     /// Migrate any untouched pre-pointer workspace homes in retained old bases
     /// and the currently configured work base into `<root>/homes/<homeId>/home`
     /// pointer records.
     fn migrate_legacy_homes(&self) {
         let _homes = self.lock_homes();
-        for base in read_legacy_work_bases(&self.root) {
-            migrate_legacy_homes_in_base(&self.root, &base);
+        for base in self.all_retained_legacy_bases() {
+            let outcome = migrate_legacy_homes_in_base(&self.root, &base);
+            self.record_migration_outcome(&base, outcome);
         }
         if let Some(base) = self.work_base.as_ref().and_then(|r| r().ok().flatten()) {
-            migrate_legacy_homes_in_base(&self.root, &base);
+            let outcome = migrate_legacy_homes_in_base(&self.root, &base);
+            self.record_migration_outcome(&base, outcome);
         }
     }
 
     /// All `<base>/<tag>` work directories that may still hold unmigrated
     /// legacy workspace homes: the current work base plus any retained bases
-    /// whose earlier migration was incomplete.
+    /// (persisted or in-memory) whose earlier migration was incomplete.
     fn legacy_work_dirs(&self) -> Vec<PathBuf> {
         let tag = credential_tag(&self.root);
         let mut dirs = Vec::new();
         if let Some(work) = self.current_work_best_effort() {
             dirs.push(work);
         }
-        for base in read_legacy_work_bases(&self.root) {
+        for base in self.all_retained_legacy_bases() {
             let dir = base.join(&tag);
             if !dirs.contains(&dir) {
                 dirs.push(dir);
@@ -965,10 +1088,16 @@ impl Storage {
             "workspace id is not a safe path component"
         );
         let _homes = self.lock_homes();
-        // Retry any previously incomplete legacy-home migrations before
-        // deciding whether `home_id` already exists on disk.
-        for base in read_legacy_work_bases(&self.root) {
-            migrate_legacy_homes_in_base(&self.root, &base);
+        // Retry any previously incomplete legacy-home migrations (both
+        // persisted and in-memory) before deciding whether `home_id` already
+        // exists on disk.
+        let mut unpersisted_retention_failure: Option<PathBuf> = None;
+        for base in self.all_retained_legacy_bases() {
+            let outcome = migrate_legacy_homes_in_base(&self.root, &base);
+            self.record_migration_outcome(&base, outcome);
+            if outcome == LegacyMigration::RetentionFailed {
+                unpersisted_retention_failure = Some(base);
+            }
         }
         let record = self.home_record_dir(home_id);
         if let Some(existing) = self.find_workspace_home(home_id) {
@@ -984,11 +1113,19 @@ impl Storage {
             }
             return Ok(existing);
         }
+        if let Some(base) = unpersisted_retention_failure {
+            anyhow::bail!(
+                "legacy workspace homes in {} could not be migrated or durably retained in {}; \
+                 refusing to allocate a new home until metadata storage is writable",
+                base.display(),
+                self.root.display()
+            );
+        }
         // If any retained old work base is unreadable, we cannot prove
         // `home_id` is not already there: refuse to allocate a duplicate in a
         // new work base until the old base is readable/migrated.
         let tag = credential_tag(&self.root);
-        for base in read_legacy_work_bases(&self.root) {
+        for base in self.all_retained_legacy_bases() {
             let legacy_homes = base.join(&tag).join(HOMES);
             if let Err(error) = std::fs::read_dir(&legacy_homes) {
                 if error.kind() != std::io::ErrorKind::NotFound {
@@ -1132,8 +1269,9 @@ impl Storage {
                 }
             }
         }
-        for base in read_legacy_work_bases(&self.root) {
-            migrate_legacy_homes_in_base(&self.root, &base);
+        for base in self.all_retained_legacy_bases() {
+            let outcome = migrate_legacy_homes_in_base(&self.root, &base);
+            self.record_migration_outcome(&base, outcome);
         }
         remove_dir(&record)
     }
@@ -1844,7 +1982,7 @@ mod tests {
         no_access.set_mode(0o000);
         std::fs::set_permissions(&legacy_homes_dir, no_access).unwrap();
 
-        assert!(!migrate_legacy_homes_in_base(&root, &work_a));
+        assert!(migrate_legacy_homes_in_base(&root, &work_a) == LegacyMigration::Retained);
         assert!(root.join(LEGACY_WORK_BASES).is_file());
         assert!(
             storage
@@ -1863,6 +2001,80 @@ mod tests {
         std::fs::set_permissions(&legacy_homes_dir, restored).unwrap();
         assert!(remove_agent_homes(&root, Some(&work_b)));
         assert!(!work_dir(&work_a, "node").exists());
+    }
+
+    #[test]
+    fn failed_pointer_and_retention_persistence_recovers_after_root_writable_and_base_switch() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("node");
+        let work_a = parent.path().join("w-a");
+        let work_b = parent.path().join("w-b");
+        let legacy_home = work_dir(&work_a, "node").join(HOMES).join("h-meta");
+        private_dirs(&legacy_home.join(WORK));
+        std::fs::write(legacy_home.join(HOME_WORKSPACE), "ws-meta").unwrap();
+
+        let storage = Storage::open(&root, None).unwrap();
+        // Make `<root>` read-only so BOTH pointer persistence (`<root>/homes/...`)
+        // AND fallback retention persistence (`<root>/legacy-work-bases`) fail.
+        let mut ro_root = std::fs::metadata(&root).unwrap().permissions();
+        ro_root.set_mode(0o500);
+        std::fs::set_permissions(&root, ro_root).unwrap();
+
+        let active = Arc::new(std::sync::Mutex::new(Some(work_a.clone())));
+        let resolver: WorkBaseResolver = {
+            let active = active.clone();
+            Arc::new(move || Ok(active.lock().unwrap().clone()))
+        };
+        let storage = storage.with_work_base_resolver(resolver);
+
+        // Neither pointer nor durable retention file could be written yet.
+        assert!(!root.join(LEGACY_WORK_BASES).exists());
+        assert!(!root.join(HOMES).join("h-meta").exists());
+
+        // Switch work_base live to work_b while `<root>` is still read-only.
+        *active.lock().unwrap() = Some(work_b.clone());
+
+        let hid = HomeId::from("h-meta");
+        let wid = WorkspaceId::from("ws-meta");
+        assert_eq!(
+            storage.existing_home_worktree(&hid),
+            Some(legacy_home.join(WORK)),
+            "in-memory retained base keeps legacy home discoverable even when durable retention failed"
+        );
+        assert_eq!(storage.home_ids(), vec![(hid.clone(), Some(wid.clone()))]);
+        // Allocating a new home in work_b is refused until durable tracking succeeds.
+        assert!(
+            storage
+                .home_dir(&WorkspaceId::from("ws-new"), &HomeId::from("h-new"))
+                .is_err(),
+            "must refuse allocating in a new base while legacy base retention is unpersisted"
+        );
+        assert!(!work_dir(&work_b, "node").exists());
+
+        // Metadata storage recovers while resolver stays on work_b.
+        let mut writable_root = std::fs::metadata(&root).unwrap().permissions();
+        writable_root.set_mode(0o700);
+        std::fs::set_permissions(&root, writable_root).unwrap();
+
+        // Retried migration promotes h-meta to a pointer in work_a; no duplicate in work_b.
+        assert_eq!(storage.home_dir(&wid, &hid).unwrap(), legacy_home);
+        assert!(root.join(HOMES).join("h-meta").join(HOME).is_file());
+        assert!(legacy_home.join(HOME_OWNER).is_file());
+        assert!(!work_dir(&work_b, "node")
+            .join(HOMES)
+            .join("h-meta")
+            .exists());
+
+        // Now a brand-new home safely allocates in work_b.
+        let h_new = storage
+            .home_dir(&WorkspaceId::from("ws-new"), &HomeId::from("h-new"))
+            .unwrap();
+        assert!(h_new.starts_with(&work_b));
+
+        // Cleanup removes h-meta from work_a while keeping h-new in work_b.
+        storage.remove_home(&hid).unwrap();
+        assert!(!legacy_home.exists());
+        assert!(h_new.is_dir());
     }
 
     #[test]
