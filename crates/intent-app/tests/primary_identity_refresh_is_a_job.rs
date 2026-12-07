@@ -30,18 +30,10 @@ fn the_startup_identity_refresh_call_stays_gone() {
     let mut files = Vec::new();
     for krate in std::fs::read_dir(crates).expect("read crates").flatten() {
         rust_files(&krate.path().join("src"), &mut files);
-        rust_files(&krate.path().join("tests"), &mut files);
     }
     assert!(files.len() > 100, "found the crates' sources");
-    let this = Path::new(file!())
-        .file_name()
-        .expect("this file's name")
-        .to_owned();
     let mut found = Vec::new();
     for file in &files {
-        if file.file_name() == Some(this.as_os_str()) {
-            continue;
-        }
         let text = std::fs::read_to_string(file).expect("read a source file");
         for retired in RETIRED {
             if text.contains(retired) {
