@@ -364,23 +364,16 @@ These shortcuts change the same Appearance preferences for all chats on this dev
 **Collapse tool activity** groups back-to-back tool calls and thinking steps into one
 expandable row. Starting with the desktop release that turns it on by default, it is
 on unless the user turned it off; a user who turned it off keeps it off.
-**Collapse intermediate output** is off by default. Turn it on for the condensed
-conversation: each finished turn's work sits behind a compact **Worked for** control
-above the agent's final reply. Turn it off for the full transcript, with every
-intermediate message, tool call, and reasoning step inline.
+**Collapse intermediate output** is off by default. Turn it on in **Settings → Appearance**
+or the chat pane's **More** menu for the condensed conversation: while the agent works, a
+**Working** row shows elapsed time and a live preview; finished work folds into one
+**Worked for** row above the final reply (for example **Worked for 3m 12s**; turns from
+an older daemon show **Worked** with no time), automatic updates collapse into one updates
+row, and chat search opens any collapsed row containing a match. Turn it off for the full
+transcript, with every intermediate message, tool call, and reasoning step inline. Apps
+without the setting show every step.
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/ChatAppearanceSettings.svelte; src/store/renderer/slices/user-preferences/user-preferences-slice.ts (collapseToolRuns, collapseIntermediateOutput defaults); src/lib/components/chat/ChatContentLane.svelte; src/features/layout/tab-types/AgentViewSettingsDropdown.svelte. Test-build behavior pending its frontend release. -->
-
-In test builds with **Collapse intermediate output**, the setting is in **Settings →
-Appearance** and the chat pane's **More** menu, and it is off by default. When on, a
-finished turn's work (tool calls, thinking, and the agent's notes between them) folds
-into one **Worked for** row above the final reply, for example **Worked for 3m 12s**.
-Click the row to show the work, and click again to fold it. Turns that are still
-running, were stopped, or end without a written reply stay expanded. Chat search opens
-the row when a match is inside it. The time comes from the daemon; turns from an older
-daemon show **Worked** with no time. Apps without the setting show every step.
-
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/ChatAppearanceSettings.svelte (collapse-intermediate-output); src/features/layout/tab-types/AgentViewSettingsDropdown.svelte; src/lib/components/chat/StreamingMessageContent.svelte (turn fold). Daemon: packages/intentd/crates/intent-services/src/agent_session.rs (turn_timing_metadata). Test-build behavior pending its frontend release. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/ChatAppearanceSettings.svelte (collapse-intermediate-output); src/store/renderer/slices/user-preferences/user-preferences-slice.ts (collapseToolRuns, collapseIntermediateOutput defaults); src/lib/components/chat/ChatContentLane.svelte; src/features/layout/tab-types/AgentViewSettingsDropdown.svelte; src/lib/components/chat/StreamingMessageContent.svelte (turn fold). Daemon: packages/intentd/crates/intent-services/src/agent_session.rs (turn_timing_metadata). -->
 
 When asked about **Collapse tool activity** on iOS, describe it as test-build
 behavior pending its mobile release. In an agent chat, use **More (…) → Collapse
