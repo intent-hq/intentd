@@ -1042,16 +1042,22 @@ An agent running on one of those machines uses that machine's skills (its
 them; to give it a skill, add the skill there. A **/name** it lacks still sends, with a
 notice in the chat.
 When the workspace has a setup script, it runs in the agent's own checkout on its machine
-before the agent starts. If it fails, the agent's chat shows **Setup script failed on
-<machine>** with the exit code or timeout and its output, and the agent starts anyway. The
-agent can run it again itself after fixing the cause (`ws.workspace.retrySetup()` runs the
-workspace's current setup script in the same checkout and reports the result). Pending
-frontend release (not in current builds): the card has **Retry setup**, which does the same
-once the agent's turn ends; the card then shows the new run and its output. A retry needs
+before the agent starts. While an agent starts on another machine or a cloud machine, a bar
+at the top of its chat shows **Starting on <machine>…** or **Starting cloud machine…** with
+the current step, and **Show output** opens the checkout and setup output in the bar. The
+bar stays hidden while the workspace's home banner already shows that machine starting. If
+setup fails, the bar shows **Setup script failed on <machine>** with the exit code or
+timeout, and the agent starts anyway; the X dismisses it. The agent can run the script
+again itself after fixing the cause (`ws.workspace.retrySetup()` runs the workspace's
+current setup script in the same checkout and reports the result). Owners (not members
+or guests) also get **Retry setup** in the bar, which does the same once the turn ends;
+the bar then shows **Running setup again on <machine>** and its output. A retry needs
 the agent to be running on its machine (send it a message first) and that machine to be up
-to date, and a sub-agent that works in its parent's checkout retries on the parent. Older
+to date, and a sub-agent that works in its parent's checkout retries on the parent. When
+an agent can't start, or its machine can't be reached or its access was revoked, the notice
+stays in the chat. Dismissing a failure with the X also hides its **Retry setup**. Older
 versions may differ.
-<!-- Sources: packages/intentd/crates/intentd/src/executor/setup.rs; packages/intentd/crates/intent-svc-remote/src/setup_retry.rs; packages/cloudlands-fe/src/features/remote-machines/AgentPlacementNotice.svelte. -->
+<!-- Sources: packages/intentd/crates/intentd/src/executor/setup.rs; packages/intentd/crates/intent-svc-remote/src/setup_retry.rs; packages/cloudlands-fe/src/features/remote-machines/{AgentStatusBar.svelte,AgentPlacementNotice.svelte}. -->
 For a GitHub workspace, a new checkout on a machine first downloads the repository's
 main branch straight from GitHub, so the backend sends only the commits it lacks. The
 setup output shows **Fetched from GitHub in Ns** and how much came from the backend. If
