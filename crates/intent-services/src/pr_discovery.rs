@@ -458,19 +458,19 @@ impl Discovery {
             // own demand and takes no tokens, but still waits out the pause.
             // Keep shared concurrency and the per-attempt authorization and
             // pause checks for both kinds of read.
-            let reserved = if force_after.is_none() {
+            let reservation = if force_after.is_none() {
                 let cost = if key.is_listing() {
                     crate::forge_budget::REPOSITORY_LIST_COST
                 } else {
                     crate::forge_budget::RECORD_READ_COST
                 };
                 match services.take_sweep_budget(cost).await {
-                    crate::forge_budget::SweepBudget::Granted => Some(cost),
+                    crate::forge_budget::SweepBudget::Granted(reservation) => Some(reservation),
                     crate::forge_budget::SweepBudget::Wait(_) => {
                         background_deferred = true;
                         return Err(unknown(BUDGET_DEFERRED));
                     }
-                    crate::forge_budget::SweepBudget::Paused(_) => {
+                    crate::forge_budget::SweepBudget::Paused => {
                         return Err(unknown(QUOTA_PAUSED));
                     }
                 }
@@ -480,13 +480,18 @@ impl Discovery {
                 }
                 None
             };
+            // An unused reservation (the semaphore closed, or the read was
+            // cancelled) is refunded when it drops.
             let Ok(_permit) = self.concurrent.acquire().await else {
-                if let Some(reserved) = reserved {
-                    services.settle_sweep_budget(reserved, 0).await;
-                }
                 return Err(unknown("PR refresh stopped"));
             };
-            let attempts = Arc::new(AtomicU64::new(0));
+            let reserved = reservation
+                .as_ref()
+                .map(crate::forge_budget::SweepReservation::reserved);
+            let attempts = reservation.as_ref().map_or_else(
+                || Arc::new(AtomicU64::new(0)),
+                crate::forge_budget::SweepReservation::attempts,
+            );
             let budget_denied = Arc::new(AtomicBool::new(false));
             let admission = {
                 let owner = services.clone();
@@ -560,10 +565,8 @@ impl Discovery {
                 Ok(Value::Oversized)
             })
             .await;
-            if let Some(reserved) = reserved {
-                services
-                    .settle_sweep_budget(reserved, attempts.load(Ordering::SeqCst))
-                    .await;
+            if let Some(reservation) = reservation {
+                reservation.settle().await;
             }
             // A refused retry can still return a real 429/500 response. Only
             // a terminal local denial may be bypassed by an explicit demand.

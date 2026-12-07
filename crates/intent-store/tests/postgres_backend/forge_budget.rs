@@ -549,16 +549,36 @@ parity_test!(
             Some(annotation(short.paused_until_ms)),
             "and keeps the newer pause's stamp"
         );
-        assert!(
-            !store
-                .clear_pr_monitor_pauses_if_forge_open(KEY)
+        assert_eq!(
+            store
+                .reconcile_pr_monitor_pauses_with_forge(KEY)
                 .await
                 .unwrap(),
-            "a boot clear keeps a pause in force"
+            Some(short.paused_until_ms),
+            "a reconcile keeps a pause in force"
         );
         assert_eq!(
             monitor_error(&store, &monitor).await,
             Some(annotation(short.paused_until_ms))
+        );
+        // A monitor write that read the lifted, later deadline before the
+        // shorter replacement pause opened.
+        store
+            .annotate_active_pr_monitors_pause(&annotation(long.paused_until_ms))
+            .await
+            .unwrap();
+        assert_eq!(
+            monitor_error(&store, &monitor).await,
+            Some(annotation(long.paused_until_ms))
+        );
+        other
+            .reconcile_pr_monitor_pauses_with_forge(KEY)
+            .await
+            .unwrap();
+        assert_eq!(
+            monitor_error(&store, &monitor).await,
+            Some(annotation(short.paused_until_ms)),
+            "a reconcile replaces a stale later deadline with the one in force"
         );
         let extended = store
             .pause_forge_budget(KEY, Duration::from_secs(300), true)
@@ -579,10 +599,13 @@ parity_test!(
             .annotate_active_pr_monitors_pause(&annotation(extended.paused_until_ms))
             .await
             .unwrap();
-        assert!(other
-            .clear_pr_monitor_pauses_if_forge_open(KEY)
-            .await
-            .unwrap());
+        assert_eq!(
+            other
+                .reconcile_pr_monitor_pauses_with_forge(KEY)
+                .await
+                .unwrap(),
+            None
+        );
         assert_eq!(monitor_error(&store, &monitor).await, None);
         // Another forge's pause does not touch the GitHub monitors.
         assert!(

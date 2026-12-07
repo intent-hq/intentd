@@ -3561,12 +3561,14 @@ impl Services {
     }
 
     /// A monitor write that carried the live pause annotation raced any
-    /// lift that landed after the read: the lift's clear ran before the
-    /// row existed (or was re-armed). Clearing again once no pause is in
-    /// force, under the budget row's lock, leaves no row naming a pause
-    /// the budget released; a pause still in force keeps it.
+    /// pause transition that landed after the read: its bulk write ran
+    /// before the row existed (or was re-armed), so the row can name a
+    /// lifted pause, or a deadline later than a shorter replacement pause
+    /// whose lift will spare it. Setting every annotation to the pause in
+    /// force, under the budget row's lock, leaves no row naming a pause the
+    /// budget does not hold.
     async fn reconcile_pause_after_monitor_write(&self) {
-        self.clear_pr_monitor_pauses_if_forge_open().await;
+        self.reconcile_pr_monitor_pauses().await;
     }
 
     /// Adopt an ORPHANED monitor for `agent_id` (intent-hq/intent#5079): the
@@ -4451,11 +4453,11 @@ impl Services {
                         // One poll's reads come out of the shared forge
                         // budget; the take also sees a pause another sweep
                         // or process opened while the lease was taken.
-                        match self
+                        let reservation = match self
                             .take_sweep_budget(crate::forge_budget::PR_MONITOR_POLL_COST)
                             .await
                         {
-                            crate::forge_budget::SweepBudget::Granted => {}
+                            crate::forge_budget::SweepBudget::Granted(reservation) => reservation,
                             crate::forge_budget::SweepBudget::Wait(wait) => {
                                 tracing::debug!(
                                     wait_secs = wait.as_secs(),
@@ -4464,11 +4466,11 @@ impl Services {
                                 budget_spent = true;
                                 return;
                             }
-                            crate::forge_budget::SweepBudget::Paused(_) => {
+                            crate::forge_budget::SweepBudget::Paused => {
                                 rate_limited = true;
                                 return;
                             }
-                        }
+                        };
                         let repo_ref = monitor.repo();
                         // Clear an observation mark before the fetch: a read that
                         // sees the PR move while this fetch is in flight marks it
@@ -4479,7 +4481,7 @@ impl Services {
                         // network timeouts: a fetch that pends indefinitely maps
                         // to an error (recorded as `lastError` below) instead of
                         // wedging the sweep for every other monitor.
-                        let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                        let attempts = reservation.attempts();
                         let admission: intent_sourcecontrol::request_budget::Admission = {
                             let attempts = attempts.clone();
                             let owner = self.clone();
@@ -4491,7 +4493,7 @@ impl Services {
                                 true
                             })
                         };
-                        let (read, _) =
+                        let (read, refused) =
                             intent_sourcecontrol::request_budget::with_admission_tracking(
                                 admission,
                                 tokio::time::timeout(
@@ -4507,11 +4509,19 @@ impl Services {
                                 ),
                             )
                             .await;
-                        self.settle_sweep_budget(
-                            crate::forge_budget::PR_MONITOR_POLL_COST,
-                            attempts.load(std::sync::atomic::Ordering::SeqCst),
-                        )
-                        .await;
+                        reservation.settle().await;
+                        // The admission check refused an attempt: a pause
+                        // this process saw opened mid-read. That is the
+                        // pause, not a forge failure — leave the row (and its
+                        // siblings) untouched, as for a pause seen before
+                        // the fetch, so the monitor stays due.
+                        if refused && !matches!(read, Ok(Ok(_))) {
+                            if observed {
+                                self.pr_monitor_feed.lock().unwrap().restore(key);
+                            }
+                            rate_limited = true;
+                            return;
+                        }
                         let fetched = match read {
                             Ok(Err(Error::RateLimited(detail))) => {
                                 self.pause_sweeps_for_rate_limit(&sc, &detail).await;
@@ -5268,11 +5278,11 @@ impl Services {
     /// lifted while no process could reach the rows, or written before the
     /// pause lived on the shared budget row. With no pause in force the
     /// stale annotations are cleared first
-    /// ([`Services::clear_pr_monitor_pauses_if_forge_open`]), so the
-    /// surfaces do not report a pause no process observes; a pause in force
-    /// (another process opened it, or it survived the restart) keeps them.
-    /// The check and the clear share the budget row's lock, so a pause
-    /// opening between the two keeps its fresh stamp.
+    /// ([`Services::reconcile_pr_monitor_pauses`]), so the surfaces do not
+    /// report a pause no process observes; a pause in force (another
+    /// process opened it, or it survived the restart) is stamped with its
+    /// deadline. The read and the write share the budget row's lock, so a
+    /// pause opening between the two keeps its fresh stamp.
     ///
     /// # Errors
     ///
@@ -5282,7 +5292,7 @@ impl Services {
     ///
     /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
     pub async fn rehydrate_pr_monitors(&self) -> Result<usize> {
-        self.clear_pr_monitor_pauses_if_forge_open().await;
+        self.reconcile_pr_monitor_pauses().await;
         let monitors = self.store.load_active_qualified_pr_monitors().await?;
         let mut resumed = 0;
         for record in monitors {
@@ -6921,11 +6931,10 @@ mod tests {
         let (db, root, a, _forge, ws, owner) = setup().await;
         let monitor = register(&a, &ws, &owner).await;
         let (b, forge_b) = second_process(&db, &root).await;
-        assert_eq!(
-            b.take_sweep_budget(1).await,
-            crate::forge_budget::SweepBudget::Granted,
-            "a new bucket is full"
-        );
+        match b.take_sweep_budget(1).await {
+            crate::forge_budget::SweepBudget::Granted(reservation) => reservation.settle().await,
+            other => panic!("a new bucket is full: {other:?}"),
+        }
         a.exhaust_forge_budget().await;
         assert!(matches!(
             b.take_sweep_budget(PR_MONITOR_REQUESTS_PER_POLL).await,
@@ -14590,6 +14599,67 @@ mod tests {
                 .unwrap()
                 .last_error,
             Some(pause_error)
+        );
+    }
+
+    /// A deferred registration reads pause T1; before its insert T1 is
+    /// lifted and a SHORTER T2 opens, so both bulk stamps miss the row and
+    /// it lands naming T1. The reconcile after the write replaces T1 with
+    /// T2, so T2's lift (which spares later deadlines) clears it.
+    #[tokio::test]
+    async fn a_registration_racing_a_lift_and_a_shorter_pause_takes_the_new_deadline() {
+        let (_db, _root, svc, forge, ws, owner) = setup().await;
+        let key = svc.sweep_forge_key();
+        let error_of = |svc: &Services, id: PrMonitorId| {
+            let svc = svc.clone();
+            async move { svc.store().get_pr_monitor(&id).await.unwrap().last_error }
+        };
+        let (m, _) = svc
+            .pr_monitor_register(&ws, &owner, "o", "r", 42)
+            .await
+            .expect("register");
+        forge.take_fetched_numbers();
+        let paused_until = |svc: &Services| {
+            let svc = svc.clone();
+            let key = key.clone();
+            async move {
+                svc.store()
+                    .forge_budget_status(&key)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .paused_until_ms
+                    .unwrap()
+            }
+        };
+        svc.pause_forge_budget_for(Duration::from_secs(1800), true)
+            .await;
+        let t1 = paused_until(&svc).await;
+        let stale = expected_pause_error(&svc).await;
+        assert!(svc.store().lift_forge_budget_pause(&key, t1).await.unwrap());
+        svc.pause_forge_budget_for(Duration::from_secs(300), true)
+            .await;
+        let t2 = paused_until(&svc).await;
+        assert!(t2 < t1, "the replacement pause is shorter");
+        let current = expected_pause_error(&svc).await;
+        // The registration's write, carrying the deadline it read first.
+        svc.store()
+            .annotate_active_pr_monitors_pause(&stale)
+            .await
+            .unwrap();
+        assert_eq!(error_of(&svc, m.monitor_id.clone()).await, Some(stale));
+
+        svc.reconcile_pause_after_monitor_write().await;
+        assert_eq!(
+            error_of(&svc, m.monitor_id.clone()).await,
+            Some(current),
+            "the row names the pause in force"
+        );
+        assert!(svc.store().lift_forge_budget_pause(&key, t2).await.unwrap());
+        assert_eq!(
+            error_of(&svc, m.monitor_id.clone()).await,
+            None,
+            "the replacement's lift clears it"
         );
     }
 

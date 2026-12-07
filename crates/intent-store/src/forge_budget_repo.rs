@@ -419,9 +419,12 @@ pub(crate) enum BudgetOp<'a> {
         policy: &'a ForgeBudgetPolicy,
         probe: &'a ForgeProbe,
     },
-    /// Answers whether no pause is in force; changes nothing. Its follow-up
-    /// strips every PR monitor pause annotation when the bucket is open.
-    ClearIfOpen,
+    /// Answers the pause deadline in force, if any, changing no budget
+    /// value (a missing row is still created empty, as by every op). Its
+    /// follow-up sets every PR monitor pause annotation to that deadline:
+    /// cleared when the bucket is open, else replaced (a stale later
+    /// deadline included) by the one in force.
+    Reconcile,
     /// Test seam: ends the pause as if its deadline passed, and/or forgets
     /// the probe and its claim.
     #[cfg(any(test, feature = "test-support"))]
@@ -434,7 +437,8 @@ pub(crate) enum BudgetOp<'a> {
 /// The PR monitors' pause annotation write that follows a transition in the
 /// same transaction, so the rows always match the row that holds the pause:
 /// a pause opened or extended stamps its deadline, a lift clears the
-/// deadline it lifted, and an open bucket clears every annotation. Holding
+/// deadline it lifted, and a reconcile sets every annotation to the pause in
+/// force (none when the bucket is open). Holding
 /// the row lock through the annotation write orders it against every other
 /// process's pause or lift (the process-local reconcile lock did this
 /// before, intent-hq/intentd#1945).
@@ -445,6 +449,11 @@ pub(crate) enum MonitorPauseSync {
     /// [`Store::clear_active_pr_monitors_pause`] with this lifted
     /// annotation (`None`: every annotation).
     Clear(Option<String>),
+    /// Every annotation becomes this one: a clear of every annotation, then
+    /// the stamp. Under the row lock the pause in force is authoritative, so
+    /// a row naming another deadline (an earlier one, or a later one from a
+    /// pause that was lifted and replaced by a shorter one) is stale.
+    Replace(String),
 }
 
 /// The pause deadline `until_ms` (Unix milliseconds) as RFC 3339 in whole
@@ -472,6 +481,8 @@ pub(crate) enum BudgetAnswer {
     Settled,
     Pause(ForgePauseChange),
     Flag(bool),
+    /// The pause deadline in force (Unix milliseconds), `None` when open.
+    InForce(Option<i64>),
 }
 
 impl BudgetOp<'_> {
@@ -504,8 +515,8 @@ impl BudgetOp<'_> {
                 rules::record_probe(row, policy, now, probe);
                 BudgetAnswer::Settled
             }
-            Self::ClearIfOpen => {
-                BudgetAnswer::Flag(row.paused_until_ms.is_none_or(|until| until <= now))
+            Self::Reconcile => {
+                BudgetAnswer::InForce(row.paused_until_ms.filter(|until| *until > now))
             }
             #[cfg(any(test, feature = "test-support"))]
             Self::Expire { pause, probe } => {
@@ -546,7 +557,10 @@ impl BudgetOp<'_> {
             (Self::Lift { expected_until_ms }, BudgetAnswer::Flag(true)) => Some(
                 MonitorPauseSync::Clear(Some(annotation(*expected_until_ms))),
             ),
-            (Self::ClearIfOpen, BudgetAnswer::Flag(true)) => Some(MonitorPauseSync::Clear(None)),
+            (Self::Reconcile, BudgetAnswer::InForce(None)) => Some(MonitorPauseSync::Clear(None)),
+            (Self::Reconcile, BudgetAnswer::InForce(Some(until_ms))) => {
+                Some(MonitorPauseSync::Replace(annotation(*until_ms)))
+            }
             _ => None,
         }
     }
@@ -741,19 +755,23 @@ impl Store {
         }
     }
 
-    /// Strips every PR monitor pause annotation when forge budget `key` has
-    /// no pause in force (a GitHub key; a restart may find rows naming a
-    /// pause that was lifted or never recorded). `true` when the bucket is
-    /// open. The check and the clear share the row lock, so a pause another
-    /// process opens meanwhile keeps its stamp.
+    /// Sets every active PR monitor's pause annotation to forge budget
+    /// `key`'s pause in force (a GitHub key): stripped when the bucket is
+    /// open, else replaced by the deadline in force — a restart may find
+    /// rows naming a pause that was lifted or never recorded, and a monitor
+    /// write may carry a deadline read before a lift and a shorter
+    /// replacement pause. Returns the deadline in force (Unix
+    /// milliseconds), `None` when open. The read and the write share the
+    /// row lock, so every other process's pause or lift lands before or
+    /// after both.
     ///
     /// # Errors
     ///
     /// As [`Store::take_forge_budget`].
-    pub async fn clear_pr_monitor_pauses_if_forge_open(&self, key: &str) -> Result<bool> {
-        match self.forge_budget_write(key, BudgetOp::ClearIfOpen).await? {
-            BudgetAnswer::Flag(open) => Ok(open),
-            _ => Err(unexpected("clear if open")),
+    pub async fn reconcile_pr_monitor_pauses_with_forge(&self, key: &str) -> Result<Option<i64>> {
+        match self.forge_budget_write(key, BudgetOp::Reconcile).await? {
+            BudgetAnswer::InForce(until_ms) => Ok(until_ms),
+            _ => Err(unexpected("reconcile monitor pauses")),
         }
     }
 

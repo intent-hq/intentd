@@ -1374,5 +1374,9 @@ pub(crate) async fn sync_monitor_pause_on(
     match sync {
         MonitorPauseSync::Stamp(pause) => annotate_pause_on(conn, tenant, pause).await,
         MonitorPauseSync::Clear(lifted) => clear_pause_on(conn, tenant, lifted.as_deref()).await,
+        MonitorPauseSync::Replace(pause) => {
+            let cleared = clear_pause_on(conn, tenant, None).await?;
+            Ok(cleared + annotate_pause_on(conn, tenant, pause).await?)
+        }
     }
 }

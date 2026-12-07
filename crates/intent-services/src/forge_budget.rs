@@ -24,7 +24,7 @@
 //!   ([`Services::maybe_lift_rate_limit_pause`]). The PR monitors' pause
 //!   annotation is written in the same transaction as the pause or lift.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -115,15 +115,71 @@ pub(crate) fn forge_budget_policy(rate_per_hour: u64, share_percent: u64) -> For
 }
 
 /// The answer to a background job's take ([`Services::take_sweep_budget`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum SweepBudget {
     /// The cost was reserved; settle it with the counted requests.
-    Granted,
+    Granted(SweepReservation),
     /// Too few tokens (or the budget is unavailable): make no forge call
     /// and come back after this long. Not a failure.
     Wait(Duration),
-    /// The rate-limit pause is in force for this much longer.
-    Paused(Duration),
+    /// The rate-limit pause is in force.
+    Paused,
+}
+
+/// A granted take: the run counts its HTTP attempts on [`Self::attempts`]
+/// and settles them ([`Self::settle`]). A reservation dropped unsettled (the
+/// run was cancelled) settles in the background with the attempts counted
+/// so far, as the in-memory budget's lease refunded on drop.
+pub(crate) struct SweepReservation {
+    services: Option<Box<Services>>,
+    reserved: u64,
+    attempts: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for SweepReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SweepReservation")
+            .field("reserved", &self.reserved)
+            .field("attempts", &self.attempts)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SweepReservation {
+    /// The reserved cost.
+    pub(crate) fn reserved(&self) -> u64 {
+        self.reserved
+    }
+
+    /// The counter the run's admission check increments per HTTP attempt.
+    pub(crate) fn attempts(&self) -> Arc<AtomicU64> {
+        self.attempts.clone()
+    }
+
+    /// Refunds or charges the difference between the reservation and the
+    /// counted attempts.
+    pub(crate) async fn settle(mut self) {
+        if let Some(services) = self.services.take() {
+            services
+                .settle_sweep_budget(self.reserved, self.attempts.load(Ordering::SeqCst))
+                .await;
+        }
+    }
+}
+
+impl Drop for SweepReservation {
+    fn drop(&mut self) {
+        let Some(services) = self.services.take() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let (reserved, used) = (self.reserved, self.attempts.load(Ordering::SeqCst));
+        drop(intent_core::spawn_daemon(async move {
+            services.settle_sweep_budget(reserved, used).await;
+        }));
+    }
 }
 
 fn now_ms() -> i64 {
@@ -161,9 +217,20 @@ impl Services {
         )
     }
 
+    /// Records a deadline a row-locked write answered (a take, pause or
+    /// lift): it may lower the copy.
     fn note_forge_pause(&self, paused_until_ms: Option<i64>) {
         self.forge_pause_seen
             .store(paused_until_ms.unwrap_or(0), Ordering::SeqCst);
+    }
+
+    /// Records a deadline a plain read saw: it only raises the copy, so a
+    /// read that started before a pause and returns after it cannot reopen
+    /// the per-attempt check. A lift elsewhere is seen at the next take.
+    fn note_forge_pause_read(&self, paused_until_ms: Option<i64>) {
+        if let Some(until) = paused_until_ms {
+            self.forge_pause_seen.fetch_max(until, Ordering::SeqCst);
+        }
     }
 
     /// Whether the last pause this process saw on the budget row is still
@@ -183,9 +250,12 @@ impl Services {
             .await
         {
             Ok(status) => {
-                self.note_forge_pause(status.and_then(|s| s.paused_until_ms));
+                self.note_forge_pause_read(status.and_then(|s| s.paused_until_ms));
                 status
             }
+            // Fail open: callers that only read the pause (a user refresh,
+            // the `pausedUntil` surfaces) go on; every background run still
+            // takes from the budget first, and a failed take defers it.
             Err(error) => {
                 tracing::debug!(%error, "forge budget: reading the pause failed");
                 None
@@ -230,8 +300,9 @@ impl Services {
     }
 
     /// Takes `cost` tokens from the sweep budget before a background forge
-    /// run. A store failure answers [`SweepBudget::Wait`]: without the
-    /// budget no background call is made.
+    /// run. A store failure answers
+    /// [`SweepBudget::Wait`] (fail closed): without the budget no
+    /// background call is made.
     pub(crate) async fn take_sweep_budget(&self, cost: u64) -> SweepBudget {
         let policy = self.forge_budget_policy();
         match self
@@ -241,7 +312,11 @@ impl Services {
         {
             Ok(ForgeGrant::Granted { .. }) => {
                 self.note_forge_pause(None);
-                SweepBudget::Granted
+                SweepBudget::Granted(SweepReservation {
+                    services: Some(Box::new(self.clone())),
+                    reserved: cost,
+                    attempts: Arc::new(AtomicU64::new(0)),
+                })
             }
             Ok(ForgeGrant::Wait(wait)) => {
                 self.note_forge_pause(None);
@@ -251,7 +326,7 @@ impl Services {
                 self.note_forge_pause(Some(
                     now_ms().saturating_add(i64::try_from(left.as_millis()).unwrap_or(i64::MAX)),
                 ));
-                SweepBudget::Paused(left)
+                SweepBudget::Paused
             }
             Err(error) => {
                 tracing::debug!(%error, "forge budget: take failed; deferring the background call");
@@ -261,7 +336,7 @@ impl Services {
     }
 
     /// Settles a granted take once the run counted its HTTP attempts.
-    pub(crate) async fn settle_sweep_budget(&self, reserved: u64, used: u64) {
+    async fn settle_sweep_budget(&self, reserved: u64, used: u64) {
         let policy = self.forge_budget_policy();
         if let Err(error) = self
             .store
@@ -367,6 +442,13 @@ impl Services {
                     );
                 }
             }
+            // A request handle (a replica) cannot write the budget; the
+            // owner's own background calls hit the limit and pause it.
+            Err(error @ intent_core::Error::NotOwner(_)) => tracing::debug!(
+                %error,
+                detail,
+                "forge rate limit hit: this handle cannot record the pause"
+            ),
             Err(error) => tracing::warn!(
                 %error,
                 detail,
@@ -438,21 +520,30 @@ impl Services {
         }
     }
 
-    /// Strips the pause annotation from every active PR monitor when the
-    /// sweep budget has no pause in force — a restart can find rows naming
-    /// a pause that was lifted, or a deadline from before the budget kept
-    /// the pause. The check and the clear share the budget row's lock, so a
-    /// pause another process opens meanwhile keeps its stamp. Fail-soft: the
-    /// first successful poll after the deadline clears each row anyway.
-    pub(crate) async fn clear_pr_monitor_pauses_if_forge_open(&self) {
+    /// Sets every active PR monitor's pause annotation to the sweep budget's
+    /// pause in force: stripped when none is (a restart can find rows
+    /// naming a pause that was lifted, or a deadline from before the budget
+    /// kept the pause), else the deadline in force (a monitor write can
+    /// carry a deadline read before a lift and a shorter replacement
+    /// pause). The read and the write share the budget row's lock, so every
+    /// other process's pause or lift lands before or after both. Fail-soft:
+    /// the first successful poll after the deadline clears each row anyway.
+    pub(crate) async fn reconcile_pr_monitor_pauses(&self) {
         match self
             .store
-            .clear_pr_monitor_pauses_if_forge_open(&self.sweep_forge_key())
+            .reconcile_pr_monitor_pauses_with_forge(&self.sweep_forge_key())
             .await
         {
-            Ok(open) => tracing::debug!(
-                open,
-                "forge rate limit pause: boot reconcile of pr monitors"
+            Ok(until_ms) => {
+                self.note_forge_pause(until_ms);
+                tracing::debug!(
+                    paused = until_ms.is_some(),
+                    "forge rate limit pause: reconciled the pr monitors"
+                );
+            }
+            Err(error @ intent_core::Error::NotOwner(_)) => tracing::debug!(
+                %error,
+                "forge rate limit pause: this handle cannot reconcile the pr monitors"
             ),
             Err(error) => tracing::warn!(
                 %error,

@@ -994,28 +994,37 @@ pub(crate) async fn sqlite_sync_monitor_pause(
     sync: &crate::forge_budget_repo::MonitorPauseSync,
 ) -> Result<u64> {
     use crate::forge_budget_repo::MonitorPauseSync;
-    let res = match sync {
-        MonitorPauseSync::Stamp(pause) => {
-            sqlx::query(sqlx::AssertSqlSafe(
-                ANNOTATE_ACTIVE_PR_MONITORS_PAUSE_SQL.as_str(),
-            ))
-            .bind(pause)
-            .bind(PR_MONITOR_PAUSE_MARKER)
-            .execute(&mut *conn)
-            .await
-        }
-        MonitorPauseSync::Clear(lifted) => {
-            sqlx::query(sqlx::AssertSqlSafe(
-                CLEAR_ACTIVE_PR_MONITORS_PAUSE_SQL.as_str(),
-            ))
-            .bind(PR_MONITOR_PAUSE_MARKER)
-            .bind(lifted.as_deref())
-            .execute(&mut *conn)
-            .await
-        }
+    let (clear, stamp): (Option<Option<&str>>, Option<&str>) = match sync {
+        MonitorPauseSync::Stamp(pause) => (None, Some(pause)),
+        MonitorPauseSync::Clear(lifted) => (Some(lifted.as_deref()), None),
+        MonitorPauseSync::Replace(pause) => (Some(None), Some(pause)),
+    };
+    let failed =
+        |e: sqlx::Error| intent_core::Error::Internal(format!("sync pr monitor pause failed: {e}"));
+    let mut rows = 0;
+    if let Some(lifted) = clear {
+        rows += sqlx::query(sqlx::AssertSqlSafe(
+            CLEAR_ACTIVE_PR_MONITORS_PAUSE_SQL.as_str(),
+        ))
+        .bind(PR_MONITOR_PAUSE_MARKER)
+        .bind(lifted)
+        .execute(&mut *conn)
+        .await
+        .map_err(failed)?
+        .rows_affected();
     }
-    .map_err(|e| intent_core::Error::Internal(format!("sync pr monitor pause failed: {e}")))?;
-    Ok(res.rows_affected())
+    if let Some(pause) = stamp {
+        rows += sqlx::query(sqlx::AssertSqlSafe(
+            ANNOTATE_ACTIVE_PR_MONITORS_PAUSE_SQL.as_str(),
+        ))
+        .bind(pause)
+        .bind(PR_MONITOR_PAUSE_MARKER)
+        .execute(&mut *conn)
+        .await
+        .map_err(failed)?
+        .rows_affected();
+    }
+    Ok(rows)
 }
 
 /// The narrow projection of one non-cancelled monitor row consumed by the
