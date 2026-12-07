@@ -1945,7 +1945,20 @@ impl RuntimePort for RuntimeFeature {
     }
 
     fn command_script_activity(&self, svc: &Services) -> CommandScriptActivity {
-        script_ops::command_activity(&svc.runtime().scripts, &svc.runtime().script_locks)
+        let local =
+            script_ops::command_activity(&svc.runtime().scripts, &svc.runtime().script_locks);
+        let Some(machine) = svc
+            .runtime()
+            .machine_runs
+            .get()
+            .map(script_ops::machine_runs::MachineRuns::command_activity)
+        else {
+            return local;
+        };
+        CommandScriptActivity {
+            in_flight: local.in_flight + machine.in_flight,
+            last_settled_at: local.last_settled_at.max(machine.last_settled_at),
+        }
     }
 
     fn workspace_scripts_running(&self, svc: &Services, workspace_id: &WorkspaceId) -> bool {

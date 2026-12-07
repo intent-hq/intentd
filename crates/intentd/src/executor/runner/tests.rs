@@ -4130,3 +4130,299 @@ async fn quick_actions_end_on_cancel_and_on_link_loss() {
     assert_eq!(third.await.unwrap().outcome, OneShotOutcome::Cancelled);
     assert!(lock(&runner.inner.one_shots).is_empty());
 }
+
+/// intent-hq/intent#10942 + #10944: node-side worker state mirrors
+/// `Projection::ingest` invariants (session check, trimmed taskType, Codex
+/// shell-only, bounded seen tombstones so duplicate/post-terminal spawns never
+/// resurrect ended tasks) and `stop_worker` rejects unknown agents or stale
+/// generations.
+#[tokio::test]
+async fn node_runner_worker_state_tracks_running_tasks_and_rejects_stale_stop() {
+    let frame = |session_id: Option<&str>, update: Value, received_at_ms: u64| {
+        intent_acp::workers::WorkerFrame {
+            session_id: session_id.map(str::to_owned),
+            update,
+            received_at_ms,
+        }
+    };
+    let mut state = AgentWorkerState::default();
+    state.begin(
+        "claude-code".into(),
+        WorkerSessionInfo {
+            connection_generation: "gen-1".into(),
+            acp_session_id: "sess-1".into(),
+            adapter_name: Some("@agentclientprotocol/claude-agent-acp".into()),
+            adapter_version: Some("0.95.0".into()),
+            negotiated: true,
+        },
+        Weak::new(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    assert!(state.running.is_empty());
+
+    // Mismatched or missing sessionId is ignored.
+    state.note_frame(&frame(
+        Some("other-sess"),
+        serde_json::json!({
+            "sessionUpdate": "async_task_spawned",
+            "asyncTaskId": "wrong-sess",
+            "taskType": "shell",
+        }),
+        100,
+    ));
+    assert!(state.running.is_empty());
+
+    // Subagent and whitespace-only taskTypes never count as background workers.
+    state.note_frame(&frame(
+        Some("sess-1"),
+        serde_json::json!({
+            "sessionUpdate": "async_task_spawned",
+            "asyncTaskId": "sub-1",
+            "taskType": "agent",
+        }),
+        110,
+    ));
+    state.note_frame(&frame(
+        Some("sess-1"),
+        serde_json::json!({
+            "sessionUpdate": "async_task_spawned",
+            "asyncTaskId": "blank-1",
+            "taskType": "   ",
+        }),
+        120,
+    ));
+    assert!(state.running.is_empty());
+
+    state.note_frame(&frame(
+        Some("sess-1"),
+        serde_json::json!({
+            "sessionUpdate": "async_task_spawned",
+            "asyncTaskId": "bg-1",
+            "taskType": " shell ",
+        }),
+        200,
+    ));
+    assert_eq!(state.running.len(), 1);
+    assert_eq!(state.running[0].async_task_id, "bg-1");
+
+    state.note_frame(&frame(
+        Some("sess-1"),
+        serde_json::json!({
+            "sessionUpdate": "async_task_state_update",
+            "asyncTaskId": "bg-1",
+            "state": "completed",
+        }),
+        300,
+    ));
+    assert!(state.running.is_empty());
+
+    // Duplicate/reordered spawn after terminal update must NOT resurrect bg-1.
+    state.note_frame(&frame(
+        Some("sess-1"),
+        serde_json::json!({
+            "sessionUpdate": "async_task_spawned",
+            "asyncTaskId": "bg-1",
+            "taskType": "shell",
+        }),
+        350,
+    ));
+    assert!(
+        state.running.is_empty(),
+        "tombstoned task must not be resurrected by duplicate spawn"
+    );
+
+    // Codex accepts only `shell` tasks.
+    state.begin(
+        "codex".into(),
+        WorkerSessionInfo {
+            connection_generation: "gen-2".into(),
+            acp_session_id: "sess-2".into(),
+            adapter_name: None,
+            adapter_version: None,
+            negotiated: true,
+        },
+        Weak::new(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    state.note_frame(&frame(
+        Some("sess-2"),
+        serde_json::json!({
+            "sessionUpdate": "async_task_spawned",
+            "asyncTaskId": "codex-mon",
+            "taskType": "monitor",
+        }),
+        400,
+    ));
+    assert!(state.running.is_empty());
+    state.note_frame(&frame(
+        Some("sess-2"),
+        serde_json::json!({
+            "sessionUpdate": "async_task_spawned",
+            "asyncTaskId": "codex-sh",
+            "taskType": "shell",
+        }),
+        410,
+    ));
+    assert_eq!(state.running.len(), 1);
+    state.clear();
+    assert!(state.running.is_empty());
+
+    let Some(h) = harness(1, &[]) else { return };
+    let request_id = intent_core::node_link::LinkId::new_v4();
+    let reply = h
+        .runner
+        .stop_worker(WorkerStop {
+            request_id,
+            agent_id: AgentId::from("missing"),
+            connection_generation: "gen-1".into(),
+            session_id: "sess-1".into(),
+            async_task_id: "bg-1".into(),
+        })
+        .await;
+    assert_eq!(reply.request_id, request_id);
+    assert!(!reply.stopped);
+    assert!(reply.error.is_some());
+}
+
+/// intent-hq/intent#10944: when a restarted backend connects with a new
+/// `headSession` after earlier `WorkerSession`/`WorkerEvent` records were
+/// already acknowledged, `adopt_head` reports restart and `reemit_agent_workers`
+/// appends `WorkerSession` plus only still-running `async_task_spawned` frames
+/// after the acked cursor so the new backend restores its projection.
+#[tokio::test]
+async fn reemit_agent_workers_restores_surviving_worker_state_after_backend_restart() {
+    let Some(h) = harness(1, &[]) else { return };
+    let id = "surviving-worker-agent";
+    let agent_id = AgentId::from(id);
+    assert!(h.runner.adopt_head(Some("backend-boot-1"), &[]));
+    assert!(!h.runner.adopt_head(Some("backend-boot-1"), &[]));
+
+    h.runner.launch(launch(id)).await;
+    wait_for(&h.runner, "started", |r| {
+        r.agent_id().is_some_and(|a| a.0 == id) && matches!(r.body, JournalBody::Started { .. })
+    })
+    .await;
+
+    // Populate live worker state on the surviving agent: one finished task and
+    // one still-running task.
+    {
+        let state = lock(&h.runner.inner.state);
+        let agent = state.agents.get(&agent_id).expect("live agent");
+        let mut w = lock(&agent.workers);
+        w.begin(
+            "claude-code".into(),
+            WorkerSessionInfo {
+                connection_generation: "gen-survive".into(),
+                acp_session_id: "sess-survive".into(),
+                adapter_name: Some("@agentclientprotocol/claude-agent-acp".into()),
+                adapter_version: Some("0.95.0".into()),
+                negotiated: true,
+            },
+            Weak::new(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        w.note_frame(&intent_acp::workers::WorkerFrame {
+            session_id: Some("sess-survive".into()),
+            update: serde_json::json!({
+                "sessionUpdate": "async_task_spawned",
+                "asyncTaskId": "bg-done",
+                "taskType": "shell",
+                "name": "finished cmd",
+                "canStop": true,
+            }),
+            received_at_ms: 1000,
+        });
+        w.note_frame(&intent_acp::workers::WorkerFrame {
+            session_id: Some("sess-survive".into()),
+            update: serde_json::json!({
+                "sessionUpdate": "async_task_state_update",
+                "asyncTaskId": "bg-done",
+                "state": "completed",
+            }),
+            received_at_ms: 1500,
+        });
+        w.note_frame(&intent_acp::workers::WorkerFrame {
+            session_id: Some("sess-survive".into()),
+            update: serde_json::json!({
+                "sessionUpdate": "async_task_spawned",
+                "asyncTaskId": "bg-live",
+                "taskType": "shell",
+                "name": "cargo test",
+                "canStop": true,
+            }),
+            received_at_ms: 2000,
+        });
+    }
+
+    // Record and acknowledge the original WorkerSession before the backend
+    // restarts so the journal cursor sits past it.
+    let orig_record = h
+        .runner
+        .append(JournalEntry {
+            owner: agent_id.clone().into(),
+            workspace_id: WorkspaceId::from("ws-1"),
+            turn_id: None,
+            recorded_at: intent_core::now_iso(),
+            body: JournalBody::WorkerSession {
+                connection_generation: "gen-survive".into(),
+                acp_session_id: "sess-survive".into(),
+                adapter_name: Some("@agentclientprotocol/claude-agent-acp".into()),
+                adapter_version: Some("0.95.0".into()),
+                negotiated: true,
+            },
+        })
+        .await
+        .expect("append initial worker session");
+    let orig_seq = orig_record.seq;
+    h.runner
+        .with_journal(move |journal| journal.acknowledge(orig_seq))
+        .await
+        .expect("acknowledge initial worker session");
+    assert!(
+        h.runner
+            .with_journal(move |journal| journal.records_after(orig_seq))
+            .await
+            .expect("records after ack")
+            .is_empty(),
+        "nothing pending before backend restart"
+    );
+
+    // Simulate backend restart with a new head_session claiming the surviving
+    // remote agent at cursor `orig_seq`.
+    assert!(h
+        .runner
+        .adopt_head(Some("backend-boot-2"), std::slice::from_ref(&agent_id)));
+    h.runner.reemit_agent_workers().await;
+
+    let replayed = h
+        .runner
+        .with_journal(move |journal| journal.records_after(orig_seq))
+        .await
+        .expect("records after restart re-emit");
+    assert_eq!(
+        replayed.len(),
+        2,
+        "must re-emit WorkerSession + only live bg-live spawn after acked cursor: {replayed:?}"
+    );
+    assert!(matches!(
+        &replayed[0].body,
+        JournalBody::WorkerSession {
+            connection_generation,
+            acp_session_id,
+            negotiated: true,
+            ..
+        } if connection_generation == "gen-survive" && acp_session_id == "sess-survive"
+    ));
+    assert!(matches!(
+        &replayed[1].body,
+        JournalBody::WorkerEvent {
+            connection_generation,
+            session_id: Some(sess),
+            update,
+            received_at_ms: 2000,
+        } if connection_generation == "gen-survive"
+            && sess == "sess-survive"
+            && update["asyncTaskId"] == "bg-live"
+    ));
+    let _ = h.runner.stop(&agent_id).wait().await;
+}

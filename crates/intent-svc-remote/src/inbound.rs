@@ -197,6 +197,77 @@ impl NodeInbound for ServicesInbound {
         )
     }
 
+    fn agent_worker_session<'a>(
+        &'a self,
+        link: Arc<dyn LinkView>,
+        agent_id: &'a AgentId,
+        connection_generation: String,
+        acp_session_id: String,
+        adapter_name: Option<String>,
+        adapter_version: Option<String>,
+        negotiated: bool,
+    ) -> BoxFuture<'a, ()> {
+        let services = self.services.clone();
+        let agent = agent_id.clone();
+        let stop_agent = agent_id.clone();
+        let stopper: intent_services::feature_api::RemoteWorkerStopper =
+            Arc::new(move |generation, session_id, async_task_id| {
+                let link = Arc::clone(&link);
+                let agent_id = stop_agent.clone();
+                Box::pin(async move {
+                    let stop = intent_core::node_link::WorkerStop {
+                        request_id: intent_core::node_link::LinkId::new_v4(),
+                        agent_id,
+                        connection_generation: generation,
+                        session_id,
+                        async_task_id,
+                    };
+                    let reply = link
+                        .worker_stop(stop, std::time::Duration::from_secs(30))
+                        .await?;
+                    if let Some(error) = reply.error {
+                        return Err(intent_core::Error::Internal(error));
+                    }
+                    Ok(reply.stopped)
+                })
+            });
+        Box::pin(async move {
+            services
+                .remote_worker_session(
+                    &agent,
+                    connection_generation,
+                    acp_session_id,
+                    adapter_name,
+                    adapter_version,
+                    negotiated,
+                    stopper,
+                )
+                .await;
+        })
+    }
+
+    fn agent_worker_event<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        connection_generation: &'a str,
+        session_id: Option<String>,
+        update: serde_json::Value,
+        received_at_ms: u64,
+    ) -> BoxFuture<'a, ()> {
+        self.services.remote_worker_event(
+            agent_id,
+            connection_generation,
+            session_id,
+            update,
+            received_at_ms,
+        );
+        Box::pin(async {})
+    }
+
+    fn agent_worker_exited(&self, agent_id: &AgentId) {
+        self.services.remote_worker_disconnect(agent_id);
+    }
+
     fn machine_became_orchestrator(&self, machine_id: String, refused_token: String) {
         crate::methods::forget_orchestrator(self.services.clone(), machine_id, refused_token);
     }

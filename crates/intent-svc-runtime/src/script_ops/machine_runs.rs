@@ -155,6 +155,21 @@ struct Ended {
     wake: Option<String>,
 }
 
+/// A machine-run monitor wake captured during graceful shutdown so the next
+/// startup can deliver it durably through `script_notification_job`
+/// (intent-hq/intent#10943).
+#[derive(Debug, Clone)]
+pub(crate) struct LostMonitorWake {
+    pub workspace_id: WorkspaceId,
+    pub agent_id: AgentId,
+    pub script_id: String,
+    pub run_id: String,
+    pub monitor_id: String,
+    pub metadata: Value,
+    pub body: String,
+    pub settled_at: String,
+}
+
 #[expect(
     clippy::struct_field_names,
     reason = "`last_run` is the wire `lastRun`"
@@ -187,11 +202,18 @@ struct Inner {
     restart_backoff: Duration,
     stop_wait: Duration,
     runs: Mutex<HashMap<RunPlace, Run>>,
+    /// When the most recent command-mode machine run settled, so a run that
+    /// starts and ends between two idle-update ticks still restarts the grace.
+    command_settled_at: Mutex<Option<std::time::Instant>>,
     /// Bumped whenever a run settles (exit, loss, stop).
     settled: watch::Sender<u64>,
     /// Agents whose final stop is under way: no new process starts for
     /// them until the machine acknowledges it.
     ending: Mutex<HashSet<AgentId>>,
+    /// Set under `runs` in [`MachineRuns::shutdown_all`] so concurrent
+    /// `start_run` / `monitor` / `respawn_now` calls cannot admit new runs or
+    /// monitors after shutdown drains the map.
+    shutting_down: std::sync::atomic::AtomicBool,
     /// Orders `scriptMonitor:*` publications: a monitor's terminal event
     /// never goes out before its `registered` one.
     publishing: tokio::sync::Mutex<()>,
@@ -283,8 +305,10 @@ impl MachineRuns {
                 stop_wait,
                 hooks: Mutex::new(hooks),
                 runs: Mutex::default(),
+                command_settled_at: Mutex::new(None),
                 settled: watch::channel(0).0,
                 ending: Mutex::default(),
+                shutting_down: std::sync::atomic::AtomicBool::new(false),
                 publishing: tokio::sync::Mutex::default(),
             }),
         }
@@ -409,6 +433,13 @@ impl MachineRuns {
         started_by: Option<ScriptStartedBy>,
         existing: bool,
     ) -> Result<ScriptRuntimeState> {
+        if self
+            .inner
+            .shutting_down
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(shutting_down_err());
+        }
         self.refuse_if_ending(place)?;
         if let Some(state) = self.state(place).filter(is_live) {
             return Ok(state);
@@ -417,6 +448,13 @@ impl MachineRuns {
         let spawn_id = new_id();
         let state = {
             let mut runs = lock(&self.inner.runs);
+            if self
+                .inner
+                .shutting_down
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(shutting_down_err());
+            }
             // A final stop may have begun while the link was looked up.
             if lock(&self.inner.ending).contains(&place.agent_id) {
                 return Err(agent_ending(place));
@@ -755,6 +793,24 @@ impl MachineRuns {
             .any(|run| run.node_id == node_id && is_live(&run.state))
     }
 
+    /// Command-mode machine-run activity for the sitter idle-update handshake
+    /// (intent-hq/intent#10942): live command runs (never services) and when
+    /// the most recent command run settled.
+    pub(crate) fn command_activity(&self) -> intent_services::CommandScriptActivity {
+        let in_flight = lock(&self.inner.runs)
+            .values()
+            .filter(|run| run.def.mode == ScriptMode::Command && is_live(&run.state))
+            .count();
+        intent_services::CommandScriptActivity {
+            in_flight,
+            last_settled_at: *lock(&self.inner.command_settled_at),
+        }
+    }
+
+    fn note_command_settled(&self) {
+        *lock(&self.inner.command_settled_at) = Some(std::time::Instant::now());
+    }
+
     /// Handle a script frame from machine `node_id`. A home run's frames
     /// are not machine runs: they go to the home runs on the connector.
     pub(crate) async fn on_frame(&self, node_id: &str, frame: LinkFrame) {
@@ -901,6 +957,7 @@ impl MachineRuns {
                 && error.is_none()
                 && run.def.mode == ScriptMode::Service
                 && run.fast_restarts < MAX_FAST_RESTARTS;
+            let was_live_command = run.def.mode == ScriptMode::Command && is_live(&run.state);
             if run.stopping {
                 run.stopping = false;
                 let cancelled = cancelled_wake(place, run, "the run was stopped");
@@ -913,6 +970,9 @@ impl MachineRuns {
                     ));
                 }
                 run.state = idle_after(&run.state);
+                if was_live_command {
+                    self.note_command_settled();
+                }
                 (false, cancelled)
             } else if restart {
                 run.fast_restarts += 1;
@@ -932,6 +992,9 @@ impl MachineRuns {
                 }
                 run.state.stopped_at = Some(now_iso());
                 run.state.pid = None;
+                if was_live_command {
+                    self.note_command_settled();
+                }
                 let outcome = if error
                     .as_deref()
                     .is_some_and(|e| e.starts_with("remote-script-lost"))
@@ -1010,6 +1073,13 @@ impl MachineRuns {
     async fn respawn_now(&self, place: &RunPlace) {
         let respawn = {
             let mut runs = lock(&self.inner.runs);
+            if self
+                .inner
+                .shutting_down
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
             let Some(run) = runs.get_mut(place) else {
                 return;
             };
@@ -1159,10 +1229,14 @@ impl MachineRuns {
     fn drop_runs(&self, which: impl Fn(&RunPlace) -> bool, reason: &str) -> Vec<(RunPlace, Ended)> {
         let mut runs = lock(&self.inner.runs);
         let places: Vec<RunPlace> = runs.keys().filter(|place| which(place)).cloned().collect();
-        places
+        let mut dropped_live_command = false;
+        let dropped: Vec<(RunPlace, Ended)> = places
             .into_iter()
             .filter_map(|place| {
                 let mut run = runs.remove(&place)?;
+                if run.def.mode == ScriptMode::Command && is_live(&run.state) {
+                    dropped_live_command = true;
+                }
                 let ended = run
                     .monitor
                     .take()
@@ -1170,7 +1244,11 @@ impl MachineRuns {
                     .unwrap_or_default();
                 Some((place, ended))
             })
-            .collect()
+            .collect();
+        if dropped_live_command {
+            self.note_command_settled();
+        }
+        dropped
     }
 
     /// Settle `spawn_id`'s process of `place` as lost with `reason` (a
@@ -1226,6 +1304,71 @@ impl MachineRuns {
         }
     }
 
+    /// Graceful daemon shutdown: stop every live machine run (best-effort)
+    /// and collect every active monitor's lost-run wake so the caller can
+    /// persist durable `script_notification_job` rows before the store closes
+    /// (intent-hq/intent#10943).
+    pub(crate) async fn shutdown_all(&self, reason: &str) -> (usize, Vec<LostMonitorWake>) {
+        let drained: Vec<(RunPlace, Run)> = {
+            let mut runs = lock(&self.inner.runs);
+            self.inner
+                .shutting_down
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let drained: Vec<(RunPlace, Run)> = runs.drain().collect();
+            if drained
+                .iter()
+                .any(|(_, run)| run.def.mode == ScriptMode::Command && is_live(&run.state))
+            {
+                self.note_command_settled();
+            }
+            drained
+        };
+        let mut live_stopped = 0usize;
+        let mut wakes = Vec::new();
+        for (place, mut run) in drained {
+            if is_live(&run.state) {
+                live_stopped += 1;
+                if let (Some(link), Some(spawn)) = (&run.link, &run.spawn_id) {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        (link.send)(stop_frame(&place, spawn)),
+                    )
+                    .await;
+                }
+            }
+            let Some(monitor) = run.monitor.take() else {
+                continue;
+            };
+            let monitor_id = monitor.id.clone();
+            let run_id = monitor
+                .run_id
+                .clone()
+                .or_else(|| run.state.run_id.clone())
+                .unwrap_or_default();
+            let ended = lost(&place, &run, &monitor, reason);
+            let (Some(row), Some(body)) = (ended.event, ended.wake) else {
+                continue;
+            };
+            let metadata = card_metadata(&row);
+            let settled_at = row["settledAt"]
+                .as_str()
+                .map_or_else(now_iso, str::to_owned);
+            self.publish_monitor(&place, row).await;
+            wakes.push(LostMonitorWake {
+                workspace_id: place.workspace_id,
+                agent_id: place.agent_id,
+                script_id: place.script_id,
+                run_id,
+                monitor_id,
+                metadata,
+                body,
+                settled_at,
+            });
+        }
+        self.bump();
+        (live_stopped, wakes)
+    }
+
     /// The definition changed or was removed: stop every live machine run
     /// of the script, settle each as cancelled with `reason`, and drop all
     /// its entries.
@@ -1242,10 +1385,17 @@ impl MachineRuns {
                 .filter(|p| &p.workspace_id == workspace_id && p.script_id == script_id)
                 .cloned()
                 .collect();
-            places
+            let removed: Vec<(RunPlace, Run)> = places
                 .into_iter()
                 .filter_map(|p| runs.remove(&p).map(|run| (p, run)))
-                .collect()
+                .collect();
+            if removed
+                .iter()
+                .any(|(_, run)| run.def.mode == ScriptMode::Command && is_live(&run.state))
+            {
+                self.note_command_settled();
+            }
+            removed
         };
         if removed.is_empty() {
             return;
@@ -1279,6 +1429,13 @@ impl MachineRuns {
         let lane = self.inner.publishing.lock().await;
         let registered = {
             let mut runs = lock(&self.inner.runs);
+            if self
+                .inner
+                .shutting_down
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(shutting_down_err());
+            }
             match Self::register(&mut runs, place, options)? {
                 Ok(registered) => registered,
                 Err(refused) => return Ok(refused),
@@ -1736,6 +1893,13 @@ fn agent_ending(place: &RunPlace) -> Error {
         "remote-script-agent-ending: agent {} is being stopped for good; its scripts cannot start",
         place.agent_id
     ))
+}
+
+fn shutting_down_err() -> Error {
+    Error::InvalidParams(
+        "remote-script-shutting-down: the daemon is shutting down; machine runs cannot start or be monitored"
+            .into(),
+    )
 }
 
 fn no_run(place: &RunPlace) -> Error {

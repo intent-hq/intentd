@@ -107,11 +107,27 @@ pub async fn handshake_within(
     provider: &ProviderConfig,
     initialize_timeout: Duration,
 ) -> AcpResult<HandshakeResult> {
+    handshake_within_with_workers(conn, provider, false, initialize_timeout).await
+}
+
+/// [`handshake_within`] with optional AIR `asyncTasks` capability request for
+/// §5.5b provider worker observations (used by remote executors on
+/// `nodeProtocol 26+`).
+///
+/// # Errors
+///
+/// Propagates errors from [`initialize`] and [`authenticate`].
+pub async fn handshake_within_with_workers(
+    conn: &Connection,
+    provider: &ProviderConfig,
+    agent_workers: bool,
+    initialize_timeout: Duration,
+) -> AcpResult<HandshakeResult> {
     let (initialize, _) = initialize_with_offers(
         conn,
         CallbackOffer::Disabled,
         ReviewMonitoringOffer::Disabled,
-        false,
+        agent_workers,
         initialize_timeout,
     )
     .await?;

@@ -96,12 +96,14 @@ fn the_daemon_to_daemon_link_speaks_protocols_7_to_16() {
     // 18 an orchestrator's quick actions on the machine, 19 workspace
     // homes, 20 run exit reasons, 21 the provider session `_meta`, 22 the
     // setup retry, 23 `forge` in a home, 24 the GitLab token and forge, 25
-    // delegated node invites; a protocol-7 peer still binds and runs agents.
-    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 25 });
+    // delegated node invites, 26 agent background workers; a protocol-7 peer
+    // still binds and runs agents.
+    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 26 });
     assert_eq!(SETUP_RETRY_PROTOCOL, 22);
     assert_eq!(HOME_FORGE_PROTOCOL, 23);
     assert_eq!(GITLAB_FORGE_PROTOCOL, 24);
     assert_eq!(NODE_INVITE_PROTOCOL, 25);
+    assert_eq!(AGENT_WORKERS_PROTOCOL, 26);
     assert_eq!(ONE_SHOT_PROTOCOL, 18);
     assert_eq!(SCRIPT_PROTOCOL, 8);
     assert_eq!(FINAL_STOP_PROTOCOL, 9);
@@ -391,6 +393,7 @@ fn executor_link_requests_golden() {
             "setupRetry",
             "skills",
             "stop",
+            "workerStop",
         ]
     );
     let mut sorted = EXECUTOR_LINK_REQUESTS.to_vec();
@@ -450,7 +453,8 @@ fn every_frame_is_classified_for_executors_consistently_with_the_list() {
             "setupRetryReply",
             "skillsReply",
             "stopAck",
-            "welcome"
+            "welcome",
+            "workerStopReply",
         ]
     );
 }
@@ -653,6 +657,41 @@ fn every_frame() -> Vec<LinkFrame> {
             started_at: None,
             error: Some(format!("{}: not running", setup_retry_codes::NOT_RUNNING)),
         }),
+        LinkFrame::WorkerStop(WorkerStop {
+            request_id,
+            agent_id: AgentId::from("a1"),
+            connection_generation: "gen-1".into(),
+            session_id: "sess-1".into(),
+            async_task_id: "task-1".into(),
+        }),
+        LinkFrame::WorkerStopReply(WorkerStopReply {
+            request_id,
+            stopped: true,
+            error: None,
+        }),
+        LinkFrame::Journal(record(
+            15,
+            JournalBody::WorkerSession {
+                connection_generation: "gen-1".into(),
+                acp_session_id: "sess-1".into(),
+                adapter_name: Some("@agentclientprotocol/claude-agent-acp".into()),
+                adapter_version: Some("0.95.0".into()),
+                negotiated: true,
+            },
+        )),
+        LinkFrame::Journal(record(
+            16,
+            JournalBody::WorkerEvent {
+                connection_generation: "gen-1".into(),
+                session_id: Some("sess-1".into()),
+                update: serde_json::json!({
+                    "sessionUpdate": "async_task_spawned",
+                    "asyncTaskId": "task-1",
+                    "taskType": "shell",
+                }),
+                received_at_ms: 1000,
+            },
+        )),
         LinkFrame::PushWip(PushWipRequest {
             request_id,
             agent_id: AgentId::from("a1"),
@@ -1154,10 +1193,10 @@ fn frames_are_routed_to_their_lane() {
             Control, Control, Control, Control, Control, Control, Control, Control, Control,
             Control, Journal, Journal, Journal, Journal, Journal, Rpc, Rpc, Rpc, Rpc, Control,
             Control, Script, Script, Script, Script, Script, Control, Control, Journal, Control,
+            Control, Control, Control, Journal, Journal, Control, Control, Control, Control,
+            Control, Control, Control, Control, Control, Script, Script, Script, Rpc, Rpc, Rpc,
             Control, Control, Control, Control, Control, Control, Control, Control, Control,
-            Control, Script, Script, Script, Rpc, Rpc, Rpc, Control, Control, Control, Control,
-            Control, Control, Control, Control, Control, Control, Control, Script, Script, Rpc,
-            Rpc, Rpc, Script,
+            Control, Control, Script, Script, Rpc, Rpc, Rpc, Script,
         ]
     );
 }
@@ -1698,7 +1737,20 @@ fn script_frames_need_protocol_8_skills_frames_12_and_push_frames_13() {
             frame,
             LinkFrame::SetupRetry(_) | LinkFrame::SetupRetryReply(_)
         );
-        let expected = if retry {
+        let worker = matches!(
+            frame,
+            LinkFrame::WorkerStop(_) | LinkFrame::WorkerStopReply(_)
+        ) || matches!(
+            frame,
+            LinkFrame::Journal(ref record)
+                if matches!(
+                    record.body,
+                    JournalBody::WorkerSession { .. } | JournalBody::WorkerEvent { .. }
+                )
+        );
+        let expected = if worker {
+            AGENT_WORKERS_PROTOCOL
+        } else if retry {
             SETUP_RETRY_PROTOCOL
         } else if home {
             HOMES_PROTOCOL

@@ -83,16 +83,17 @@ fn is_false(value: &bool) -> bool {
 /// a top-level agent in a home checkout ([`HOME_FORGE_PROTOCOL`]); 24
 /// adds the backend's GitLab token and a GitLab `forge`
 /// ([`GITLAB_FORGE_PROTOCOL`]); 25 adds delegated node invites
-/// ([`NODE_INVITE_PROTOCOL`]);
+/// ([`NODE_INVITE_PROTOCOL`]); 26 adds provider background worker forwarding
+/// ([`AGENT_WORKERS_PROTOCOL`]);
 /// each keeps everything the one before has. Neither 6 nor the single-node
 /// 5 ever shipped, and a protocol-6 peer cannot confirm a stop, so this
-/// build speaks 7 to 25: a backend never takes a stop as confirmed by a machine
+/// build speaks 7 to 26: a backend never takes a stop as confirmed by a machine
 /// that cannot acknowledge it. The
 /// prepared enrollment-based versions 2-4 in monorepo
 /// `docs/protocol/node-link.md` are a different protocol. Within a version,
 /// later additions are optional with defaults, so peers on different builds
 /// interoperate inside their common range.
-pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 25 };
+pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 26 };
 
 /// The first protocol with reads of an agent's checkout files for
 /// `ws.file.pull`: the [`LinkFrame::CheckoutRead`] /
@@ -165,6 +166,14 @@ pub const GITLAB_FORGE_PROTOCOL: u32 = 24;
 /// a runner for a short-lived single-use `intent://node` invite during machine
 /// transfer. The backend sends no `nodeInvite` on a link that negotiated less.
 pub const NODE_INVITE_PROTOCOL: u32 = 25;
+
+/// The first protocol where the machine forwards provider background-worker
+/// observations (§5.5b): [`JournalBody::WorkerSession`],
+/// [`JournalBody::WorkerEvent`], [`LinkFrame::WorkerStop`], and
+/// [`LinkFrame::WorkerStopReply`]. Below this version the machine requests no
+/// `asyncTasks` extension and sends neither journal body, and the backend
+/// sends no `workerStop`.
+pub const AGENT_WORKERS_PROTOCOL: u32 = 26;
 
 /// A home frame for a `homeId` the machine does not hold, or that is not in
 /// the bound hello's `leaseHomes`.
@@ -1307,6 +1316,7 @@ pub const EXECUTOR_LINK_REQUESTS: &[&str] = &[
     "setupRetry",
     "skills",
     "stop",
+    "workerStop",
 ];
 
 /// Largest encoded frame either side sends or accepts.
@@ -2914,6 +2924,32 @@ pub enum LinkChannel {
     Script,
 }
 
+/// Backend to machine (nodeProtocol 26): ask a remote agent's live provider
+/// connection to stop one background worker (`_session/async_task/stop`). The
+/// body is closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkerStop {
+    pub request_id: LinkId,
+    pub agent_id: AgentId,
+    pub connection_generation: String,
+    pub session_id: String,
+    pub async_task_id: String,
+}
+
+/// Machine to backend (nodeProtocol 26): the answer to a [`WorkerStop`].
+/// `error` is set when the generation no longer matches, the provider
+/// connection closed, or the provider returned a JSON-RPC/transport error.
+/// The body is closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkerStopReply {
+    pub request_id: LinkId,
+    pub stopped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// One frame on the control/journal/RPC connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -3077,6 +3113,10 @@ pub enum LinkFrame {
     NodeInvite(NodeInviteRequest),
     /// Machine to backend (nodeProtocol 25): the answer to a `nodeInvite`.
     NodeInviteReply(NodeInviteReply),
+    /// Backend to machine (nodeProtocol 26): stop one provider background worker.
+    WorkerStop(WorkerStop),
+    /// Machine to backend (nodeProtocol 26): the answer to a `workerStop`.
+    WorkerStopReply(WorkerStopReply),
 }
 
 /// A chunk of an agent's or (nodeProtocol 19) a home's checkout progress
@@ -3252,6 +3292,8 @@ impl LinkFrame {
             | Self::SetupRetryReply(_)
             | Self::NodeInvite(_)
             | Self::NodeInviteReply(_)
+            | Self::WorkerStop(_)
+            | Self::WorkerStopReply(_)
             // Input first: typing works while output floods.
             | Self::PtyOpen(_)
             | Self::PtyInput(_)
@@ -3319,6 +3361,15 @@ impl LinkFrame {
                         .is_some_and(|of| of.home().is_some()) =>
             {
                 HOME_FORGE_PROTOCOL
+            }
+            Self::WorkerStop(_) | Self::WorkerStopReply(_) => AGENT_WORKERS_PROTOCOL,
+            Self::Journal(record)
+                if matches!(
+                    record.body,
+                    JournalBody::WorkerSession { .. } | JournalBody::WorkerEvent { .. }
+                ) =>
+            {
+                AGENT_WORKERS_PROTOCOL
             }
             Self::NodeInvite(_) | Self::NodeInviteReply(_) => NODE_INVITE_PROTOCOL,
             Self::SetupRetry(_) | Self::SetupRetryReply(_) => SETUP_RETRY_PROTOCOL,
@@ -3432,7 +3483,8 @@ impl LinkFrame {
             | Self::HomeCall(_)
             | Self::HomeCallCancel(_)
             | Self::SetupRetry(_)
-            | Self::NodeInvite(_) => true,
+            | Self::NodeInvite(_)
+            | Self::WorkerStop(_) => true,
             Self::Welcome(_)
             | Self::Journal(_)
             | Self::ReplayComplete { .. }
@@ -3458,7 +3510,8 @@ impl LinkFrame {
             | Self::HomeCallReply(_)
             | Self::HomeEvents(_)
             | Self::SetupRetryReply(_)
-            | Self::NodeInviteReply(_) => false,
+            | Self::NodeInviteReply(_)
+            | Self::WorkerStopReply(_) => false,
         }
     }
 
@@ -3706,6 +3759,27 @@ pub enum JournalBody {
         wip: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rewritten: Option<String>,
+    },
+    /// nodeProtocol 26: the remote agent's provider session initialized and
+    /// bound its ACP session for §5.5b background-worker observation.
+    #[serde(rename_all = "camelCase")]
+    WorkerSession {
+        connection_generation: String,
+        acp_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adapter_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adapter_version: Option<String>,
+        negotiated: bool,
+    },
+    /// nodeProtocol 26: one diverted provider worker frame (§5.5b).
+    #[serde(rename_all = "camelCase")]
+    WorkerEvent {
+        connection_generation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        update: Value,
+        received_at_ms: u64,
     },
 }
 

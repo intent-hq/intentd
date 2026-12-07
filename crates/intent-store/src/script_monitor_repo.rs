@@ -57,6 +57,44 @@ impl Store {
         dispatch!(self, backend => backend.settle_script_monitor(row).await)
     }
 
+    /// Persist a durable script-monitor wake job for an in-memory monitor
+    /// settled during graceful shutdown (e.g. a remote agent's machine run,
+    /// intent-hq/intent#10943). Guarded by an active non-retired agent and
+    /// non-archived workspace; duplicate `monitor_id`s are ignored.
+    /// # Errors
+    /// Returns database errors.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors script_notification_job columns directly"
+    )]
+    pub async fn insert_script_notification_job(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        script_id: &str,
+        run_id: &str,
+        monitor_id: &str,
+        metadata: &serde_json::Value,
+        body: &str,
+        created_at: &str,
+    ) -> Result<bool> {
+        dispatch!(
+            self,
+            backend => backend
+                .insert_script_notification_job(
+                    workspace_id,
+                    agent_id,
+                    script_id,
+                    run_id,
+                    monitor_id,
+                    metadata,
+                    body,
+                    created_at,
+                )
+                .await
+        )
+    }
+
     /// Reserve a guarded cancellation before touching the owned process.
     /// # Errors
     /// Returns database failures.
@@ -311,6 +349,43 @@ impl crate::SqliteStore {
         }
         tx.commit().await.map_err(db)?;
         Ok(deleted == 1)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors script_notification_job columns directly"
+    )]
+    pub async fn insert_script_notification_job(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        script_id: &str,
+        run_id: &str,
+        monitor_id: &str,
+        metadata: &serde_json::Value,
+        body: &str,
+        created_at: &str,
+    ) -> Result<bool> {
+        let inserted = sqlx::query(
+            "INSERT INTO script_notification_job(wake_id,workspace_id,agent_id,script_id,run_id,metadata,body,phase,created_at) \
+             SELECT ?,a.workspace_id,a.id,?,?,?,?,'pending',? \
+             FROM agent_session a JOIN workspace w ON w.id=a.workspace_id \
+             WHERE a.id=? AND a.workspace_id=? AND a.retired_at IS NULL AND w.archived=0 \
+             ON CONFLICT(wake_id) DO NOTHING",
+        )
+        .bind(format!("script-monitor:{monitor_id}"))
+        .bind(script_id)
+        .bind(run_id)
+        .bind(metadata.to_string())
+        .bind(body)
+        .bind(created_at)
+        .bind(agent_id.as_str())
+        .bind(workspace_id.as_str())
+        .execute(self.write_pool())
+        .await
+        .map_err(db)?
+        .rows_affected();
+        Ok(inserted == 1)
     }
 
     pub async fn script_monitor_cancel_intent(

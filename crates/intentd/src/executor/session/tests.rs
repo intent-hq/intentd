@@ -556,3 +556,48 @@ async fn setup_retry_frames_of_a_replaced_session_start_nothing() {
         "{reply:?}"
     );
 }
+
+/// intent-hq/intent#10944: a replaced or closed link's `workerStop` frame is
+/// dropped without stopping or replying; the current link's `workerStop` is
+/// admitted and answered.
+#[tokio::test]
+async fn worker_stop_frames_of_a_replaced_session_stop_nothing() {
+    use intent_core::node_link::{LinkId, WorkerStop};
+    let h = harness();
+    let old = binding(1, "lease-1");
+    let new = binding(2, "lease-2");
+    assert_eq!(
+        adopt(&h.runner, &old, NodeCounter(0), OPEN).await,
+        Adopted::Ready
+    );
+    assert_eq!(
+        adopt(&h.runner, &new, NodeCounter(0), OPEN).await,
+        Adopted::Ready
+    );
+    let stop = || WorkerStop {
+        request_id: LinkId::new_v4(),
+        agent_id: AgentId::from("a1"),
+        connection_generation: "gen-1".into(),
+        session_id: "sess-1".into(),
+        async_task_id: "bg-1".into(),
+    };
+    assert!(
+        apply_worker_stop(&h.runner, &old, OPEN, stop())
+            .await
+            .is_none(),
+        "replaced link must drop workerStop"
+    );
+    assert!(
+        apply_worker_stop(&h.runner, &new, || true, stop())
+            .await
+            .is_none(),
+        "closed link must drop workerStop"
+    );
+    let Some(LinkFrame::WorkerStopReply(reply)) =
+        apply_worker_stop(&h.runner, &new, OPEN, stop()).await
+    else {
+        panic!("the current session answers");
+    };
+    assert!(!reply.stopped);
+    assert!(reply.error.is_some(), "{reply:?}");
+}

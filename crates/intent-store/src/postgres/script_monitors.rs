@@ -171,6 +171,49 @@ impl PgStore {
         Ok(deleted == 1)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors script_notification_job columns directly"
+    )]
+    pub async fn insert_script_notification_job(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        script_id: &str,
+        run_id: &str,
+        monitor_id: &str,
+        metadata: &serde_json::Value,
+        body: &str,
+        created_at: &str,
+    ) -> Result<bool> {
+        let mut tx = self.begin_write().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO script_notification_job \
+             (tenant_id, wake_id, workspace_id, agent_id, script_id, run_id, metadata, body, \
+              phase, created_at) \
+             SELECT $1, $2, a.workspace_id, a.id, $3, $4, $5, $6, 'pending', $7 \
+             FROM agent_session a JOIN workspace w ON w.tenant_id = $1 AND w.id = a.workspace_id \
+             WHERE a.tenant_id = $1 AND a.id = $8 AND a.workspace_id = $9 \
+               AND a.retired_at IS NULL AND w.archived = 0 \
+             ON CONFLICT (tenant_id, wake_id) DO NOTHING",
+        )
+        .bind(self.tenant())
+        .bind(wake_key(monitor_id))
+        .bind(script_id)
+        .bind(run_id)
+        .bind(metadata.to_string())
+        .bind(body)
+        .bind(created_at)
+        .bind(agent_id.as_str())
+        .bind(workspace_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(inserted == 1)
+    }
+
     pub async fn script_monitor_cancel_intent(
         &self,
         ws: &WorkspaceId,
