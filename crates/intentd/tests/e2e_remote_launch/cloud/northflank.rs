@@ -47,6 +47,9 @@ const DISK_NOTICE: &str = "stopped and started again from its disk";
 /// test's own ids for `user`, so the home is already owned.
 const ID_SHIM: &str = "#!/bin/sh\nif [ \"$#\" -eq 2 ] && [ \"$2\" = user ]; then exec /usr/bin/id \"$1\"; fi\nexec /usr/bin/id \"$@\"\n";
 /// `setpriv` drops nothing here: it runs the command after `--`.
+/// GNU `stat -c %u:%g PATH` (the setup script targets Linux images) on top of
+/// macOS's BSD stat.
+const BSD_STAT_SHIM: &str = "#!/bin/sh\nif [ \"$1\" = -c ] && [ \"$2\" = %u:%g ]; then exec /usr/bin/stat -f %u:%g \"$3\"; fi\nexec /usr/bin/stat \"$@\"\n";
 const SETPRIV_SHIM: &str = "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in --) shift; break ;; *) shift ;; esac\ndone\nexec \"$@\"\n";
 
 /// One fake service's container: its volume (the container's home folder),
@@ -119,11 +122,15 @@ impl FakeNorthflank {
         std::fs::create_dir_all(&root).unwrap();
         let shim_dir = scratch.path().join("nf-bin");
         std::fs::create_dir_all(&shim_dir).unwrap();
-        for (name, body) in [
+        let mut shims = vec![
             ("setsid", SETSID_SHIM),
             ("id", ID_SHIM),
             ("setpriv", SETPRIV_SHIM),
-        ] {
+        ];
+        if cfg!(target_os = "macos") {
+            shims.push(("stat", BSD_STAT_SHIM));
+        }
+        for (name, body) in shims {
             let shim = shim_dir.join(name);
             std::fs::write(&shim, body).unwrap();
             std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755))

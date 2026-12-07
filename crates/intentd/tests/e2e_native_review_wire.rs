@@ -339,6 +339,8 @@ struct Harness {
     root: PathBuf,
     workspace: WorkspaceId,
     registered: WorkspaceGitRootId,
+    // Read only by the HTTPS push test, which macOS skips.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     guest: PrincipalId,
     port: u16,
     cfg: Arc<ClientConfig>,
@@ -1018,6 +1020,7 @@ threading.Thread(target=git.serve_forever,daemon=True).start();api.serve_forever
 fn execute_query(h: &Harness, p: &Value, action: &str) -> Value {
     json!({"workspaceId":h.workspace,"action":action,"review":{"operationId":p["reviewOperation"]["operationId"],"root":p["reviewOperation"]["root"]},"commitMessage":"native owned commit","prTitle":"native owned ready MR","prBody":"body"})
 }
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn reconcile_query(h: &Harness, p: &Value) -> Value {
     json!({"workspaceId":h.workspace,"root":p["reviewOperation"]["root"],"operationId":p["reviewOperation"]["operationId"]})
 }

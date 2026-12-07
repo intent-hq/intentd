@@ -1431,13 +1431,17 @@ async fn readiness_ends_at_the_first_poll_that_sees_a_running_container() {
     );
 }
 
+/// GNU `stat -c %u:%g PATH` on top of macOS's BSD stat.
+#[cfg(unix)]
+const BSD_STAT_SHIM: &str =
+    "#!/bin/sh\n[ \"$1\" = -c ] && [ \"$2\" = %u:%g ] && exec /usr/bin/stat -f %u:%g \"$3\"\nexit 2\n";
+
 /// Run the setup-then-run script as root would, against `home`, with fake
 /// `id` (answering `uid:gid`, or failing when `None`), a `chown` that only
 /// logs its arguments and, when `setpriv`, a `setpriv` that logs its
 /// options and runs the command after `--`. The command prints `ran` and
 /// the uid it was given.
-// The setup script runs in Linux images and uses GNU `stat -c`.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn run_setup(
     home: &std::path::Path,
     owner: Option<(u32, u32)>,
@@ -1458,6 +1462,10 @@ fn run_setup(
     if setpriv {
         shimmed.push(("setpriv", drop));
     }
+    // The script targets Linux images (GNU `stat -c`); BSD stat spells it `-f`.
+    if cfg!(target_os = "macos") {
+        shimmed.push(("stat", BSD_STAT_SHIM.into()));
+    }
     for (name, body) in shimmed {
         let path = shims.path().join(name);
         std::fs::write(&path, body).unwrap();
@@ -1466,6 +1474,9 @@ fn run_setup(
     }
     // Only the shims and the tools the script needs: no real setpriv.
     for tool in ["stat", "env", "echo"] {
+        if shims.path().join(tool).exists() {
+            continue;
+        }
         let found = ["/usr/bin", "/bin"]
             .iter()
             .map(|dir| std::path::Path::new(dir).join(tool))
@@ -1492,7 +1503,7 @@ fn run_setup(
     (output, std::fs::read_to_string(&log).unwrap_or_default())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn the_setup_hands_the_home_over_only_when_the_owner_differs_then_drops_to_the_user() {
     use std::os::unix::fs::MetadataExt as _;
