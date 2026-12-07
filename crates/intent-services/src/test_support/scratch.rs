@@ -8,6 +8,12 @@
 //! `SQLite` files *inside* the returned dir (`dir.path().join("x.db")`) so the
 //! `-wal` / `-shm` sidecars are swept too.
 
+/// `root` with symlinks resolved, so tests see the same paths the daemon
+/// canonicalizes (macOS temp roots sit under the `/var` and `/tmp` symlinks).
+fn canonical_root(root: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
 fn keep_tmp() -> bool {
     std::env::var_os("INTENTD_TEST_KEEP_TMP").is_some_and(|v| !v.is_empty())
 }
@@ -19,7 +25,7 @@ fn keep_tmp() -> bool {
 pub fn test_tempdir(prefix: &str) -> tempfile::TempDir {
     let mut dir = tempfile::Builder::new()
         .prefix(prefix)
-        .tempdir()
+        .tempdir_in(canonical_root(&std::env::temp_dir()))
         .expect("create test tempdir");
     if keep_tmp() {
         dir.disable_cleanup(true);
@@ -36,7 +42,7 @@ pub fn test_tempdir(prefix: &str) -> tempfile::TempDir {
 pub fn test_tempdir_in(base: &str, prefix: &str) -> tempfile::TempDir {
     let mut dir = tempfile::Builder::new()
         .prefix(prefix)
-        .tempdir_in(base)
+        .tempdir_in(canonical_root(std::path::Path::new(base)))
         .expect("create test tempdir");
     if keep_tmp() {
         dir.disable_cleanup(true);
