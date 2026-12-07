@@ -33,7 +33,8 @@
 //! job fence fired or the drain began). A run the runner drops cannot cut a
 //! started purge short, and once the flip committed the rest of the purge
 //! no longer guards the job lease, so every workspace ends either retired
-//! (folder removed) or untouched.
+//! (folder removed) or untouched. Unlike the old loop, which was aborted, a
+//! purge in flight is finished at shutdown (the writer tasks drain).
 
 use std::time::Duration;
 

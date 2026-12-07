@@ -337,9 +337,19 @@ impl Services {
         }
         let retired_at = now_iso();
         let ws = {
-            let flipped = self
-                .store
-                .retire_workspace_if_archived(&id, &retired_at)
+            // The flip guards the archive fence's lease (as archive's flip
+            // does) on top of the caller's: a holder whose fence lease
+            // lapsed (another process may have unarchived and re-archived
+            // the workspace since) flips nothing. The steps after it guard
+            // neither (`finish_retire`).
+            crate::lifecycle_fence::park(
+                crate::lifecycle_fence::steps::RETIRE_WORKSPACE_BEFORE_FLIP,
+                id.as_str(),
+            )
+            .await;
+            fence.check()?;
+            let flipped = fence
+                .guard_writes(self.store.retire_workspace_if_archived(&id, &retired_at))
                 .await?;
             let ws = self.store.get_workspace(&id).await?;
             if !flipped && !ws.is_retired() {

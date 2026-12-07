@@ -29,6 +29,9 @@ pub mod steps {
     /// `workspace.archive`, under the archive-fence lease, right before the
     /// Archived flip commits (key: workspace id).
     pub const ARCHIVE_BEFORE_COMMIT: &str = "workspace-archive/before-commit";
+    /// `workspace.retire` (and the automatic purge), under the archive-fence
+    /// lease, right before the Retired flip commits (key: workspace id).
+    pub const RETIRE_WORKSPACE_BEFORE_FLIP: &str = "workspace-retire/before-flip";
     /// `workspace.retire` (and the automatic purge), right after the Retired
     /// flip committed, before the folder and the agents go (key: workspace
     /// id).
