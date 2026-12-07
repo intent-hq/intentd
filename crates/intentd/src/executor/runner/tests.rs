@@ -1887,8 +1887,13 @@ async fn node_runner_without_a_profile_keeps_the_node_login_environment() {
     };
     h.runner.launch(launch("a1")).await;
     let env = agent_env(&h.storage, "a1").await;
+    // TMPDIR / TMP / TEMP are the agent's own temp folder (set on every Mac).
     for (key, value) in std::env::vars() {
-        if key != "PATH" && !key.starts_with("NODE_") && key != RUN_MARKER_ENV {
+        if key != "PATH"
+            && !key.starts_with("NODE_")
+            && key != RUN_MARKER_ENV
+            && !["TMPDIR", "TMP", "TEMP"].contains(&key.as_str())
+        {
             assert_eq!(
                 env.get(&key).and_then(Value::as_str),
                 Some(value.as_str()),
