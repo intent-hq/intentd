@@ -2949,6 +2949,40 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `agent.compact` (PROTOCOL §5.5 "Resume cost"): compact the agent's
+    /// context with its adapter's `compact` command as a bare prompt turn,
+    /// then deliver `then_message` (the wire `thenMessage` object) as an
+    /// ordinary user message. Returns `{ success: true, compactionId }`.
+    fn agent_compact(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        agent_id: AgentId,
+        then_message: Option<serde_json::Value>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id, then_message);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_compact not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `agent.handOff` (PROTOCOL §5.5 "Resume cost"): continue the source
+    /// agent's work in a new top-level agent, move its PR monitors, watches
+    /// and task assignment there, and retire it. `params` is the wire params
+    /// object (`fromAgentId`, `message`, …).
+    fn agent_hand_off(
+        &self,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = params;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_hand_off not implemented".to_string(),
+            ))
+        })
+    }
+
     /// A recognized `/goal` command sent through `agent.sendMessage` /
     /// `agent.queueMessage` with `interpretCommands: true` (PROTOCOL §5.5
     /// "Conversation goal"); `statement` is the parsed, untrimmed-safe

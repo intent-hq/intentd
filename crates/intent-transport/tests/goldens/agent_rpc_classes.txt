@@ -13,6 +13,7 @@ mutating accept-changes.release
 mutating agent.appendMessage
 mutating agent.cancelDelete
 mutating agent.cancelSubscriptions
+forbidden-to-agent agent.compact
 mutating agent.completeOnce
 mutating agent.create
 mutating agent.delegate
@@ -31,6 +32,7 @@ read agent.getQueue
 read agent.getSession
 read agent.getSessionStats
 read agent.getSubscriptions
+forbidden-to-agent agent.handOff
 mutating agent.importSession
 mutating agent.importableSessions.list
 read agent.list

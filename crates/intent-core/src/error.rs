@@ -109,6 +109,12 @@ pub enum Error {
     #[error("{message}")]
     SecretRequest { code: &'static str, message: String },
 
+    /// `agent.compact` refused the compaction (§5.5 "Resume cost"):
+    /// `no_compact_command` or `agent_busy`. Surfaces as `-32602` with
+    /// `error.data = { code }`.
+    #[error("invalid params: {message}")]
+    AgentCompact { code: &'static str, message: String },
+
     /// `priority: "steer"` reached a busy agent whose live provider session
     /// cannot take a steer (PROTOCOL §5.5 "Steering a running turn").
     /// Surfaces as `-32602` with `error.data = { code: "steer-unsupported",
@@ -1004,6 +1010,7 @@ impl Error {
             | Error::PlainFolderInvalidParams(_)
             | Error::PlainFolderPathRejected(_)
             | Error::SecretRequest { .. }
+            | Error::AgentCompact { .. }
             | Error::SteerUnsupported { .. }
             | Error::RepoNameTaken(_)
             | Error::ConversationGoal(_)

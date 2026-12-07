@@ -54,6 +54,7 @@ pub const ROUTER_METHODS: &[&str] = &[
     "agent.appendMessage",
     "agent.cancelDelete",
     "agent.cancelSubscriptions",
+    "agent.compact",
     "agent.completeOnce",
     "agent.create",
     "agent.delegate",
@@ -72,6 +73,7 @@ pub const ROUTER_METHODS: &[&str] = &[
     "agent.getSession",
     "agent.getSessionStats",
     "agent.getSubscriptions",
+    "agent.handOff",
     "agent.importSession",
     "agent.importableSessions.list",
     "agent.list",
@@ -693,6 +695,7 @@ pub(crate) const REVERSE_METHODS: &[&str] = &[
 pub const COLLABORATOR_METHODS: &[(&str, &str)] = &[
     ("agent.appendMessage", "Steer: appends a row to a workspace agent conversation; the caller's principal is stamped on user rows and, for a collaborator member, a user row's content carries the sender preamble (other roles byte-identical). Workspace-scoped, no host reach."),
     ("agent.cancelSubscriptions", "Steer: cancels an agent's own event subscriptions / delegation groups. Agent-scoped bookkeeping, no host reach."),
+    ("agent.compact", "Steer: compacts an agent's context, then sends an optional message; same callers as agent.sendMessage. Writes a compaction notice row."),
     ("agent.create", "Manager: creates agents with workspace-scoped configuration; services check the durable role and reject protected overrides."),
     ("agent.dismissQuestions", "Steer: dismisses an agent's pending structured questions. Agent-scoped state only."),
     ("agent.editAndRegenerate", "Steer: edits a user message and regenerates from it; the edited content carries the collaborator sender preamble. Conversation write, workspace-scoped."),
@@ -706,6 +709,7 @@ pub const COLLABORATOR_METHODS: &[(&str, &str)] = &[
     ("agent.getSession", "Read: an agent's ACP session summary. Agent-scoped."),
     ("agent.getSessionStats", "Read: token/turn counters for one agent. Usage read."),
     ("agent.getSubscriptions", "Read: an agent's active event subscriptions. Agent-scoped."),
+    ("agent.handOff", "Steer: creates a successor agent with a first message, moves PR monitors, watches and task to it, and retires the source. Agent lifecycle."),
     ("agent.list", "Read: agents of a workspace. Membership-filtered in the service layer."),
     ("agent.listActive", "Read: active agents across visible workspaces. Membership-filtered in the service layer."),
     ("agent.listInterrupted", "Read: agents interrupted by a daemon restart. Membership-filtered in the service layer."),
@@ -1194,8 +1198,16 @@ pub(crate) fn member_may_call(method: &str) -> bool {
 /// agent tools.
 pub const AGENT_FORBIDDEN_METHODS: &[(&str, &str)] = &[
     (
+        "agent.compact",
+        "Compaction is the user's resume-cost choice; agents cannot compact an agent.",
+    ),
+    (
         "agent.dismissQuestions",
         "Answers the user's pending question cards.",
+    ),
+    (
+        "agent.handOff",
+        "Handing off is the user's resume-cost choice; an agent cannot hand off itself or another agent.",
     ),
     ("agent.resolveProposal", "Answers an approval card."),
     (
@@ -1691,6 +1703,7 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     mutation("agent.appendMessage", "Appends a conversation row."),
     mutation("agent.cancelDelete", "Cancels a pending agent deletion."),
     mutation("agent.cancelSubscriptions", "Cancels an agent's event subscriptions."),
+    mutation("agent.compact", "Compacts an agent's context, then sends a message."),
     mutation("agent.completeOnce", "One-shot model completion; spends tokens."),
     mutation("agent.create", "Creates an agent."),
     mutation("agent.delegate", "Creates and starts a delegated agent."),
@@ -1709,6 +1722,7 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     bounded("agent.getSession", "One ACP session summary."),
     bounded("agent.getSessionStats", "Token and turn counters."),
     bounded("agent.getSubscriptions", "One agent's event subscriptions."),
+    mutation("agent.handOff", "Creates a successor agent and retires the source."),
     mutation("agent.importSession", "Imports a provider session as a new agent with its history."),
     mutation("agent.importableSessions.list", "Starts each provider's adapter to list its sessions (side effect); page capped at 200."),
     bounded("agent.list", "Agents of one workspace."),

@@ -14,6 +14,7 @@ accept-changes.release guest=refused member=allowed chat=none
 agent.appendMessage guest=allowed member=allowed chat=user-write
 agent.cancelDelete guest=refused member=allowed chat=none
 agent.cancelSubscriptions guest=allowed member=allowed chat=none
+agent.compact guest=allowed member=allowed chat=user-write
 agent.completeOnce guest=refused member=allowed chat=none
 agent.create guest=allowed member=allowed chat=user-write
 agent.delegate guest=refused member=allowed chat=none
@@ -32,6 +33,7 @@ agent.getQueue guest=allowed member=allowed chat=none
 agent.getSession guest=allowed member=allowed chat=none
 agent.getSessionStats guest=allowed member=allowed chat=none
 agent.getSubscriptions guest=allowed member=allowed chat=none
+agent.handOff guest=allowed member=allowed chat=user-write
 agent.importSession guest=refused member=refused chat=none
 agent.importableSessions.list guest=refused member=refused chat=none
 agent.list guest=allowed member=allowed chat=none

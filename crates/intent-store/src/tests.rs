@@ -28,6 +28,7 @@ mod workspace_label;
 mod workspace_plain_folder;
 mod workspace_retired;
 
+mod context_usage;
 mod derived_index;
 mod message_search_id;
 mod metadata_key_json;
@@ -38,6 +39,7 @@ mod note_write_lock;
 mod pull_request_workspace;
 mod sandbox_removal;
 mod session_prompt_table;
+mod system_notice;
 mod workspace_pr_settled;
 mod write_acquire_retry;
 
@@ -6877,6 +6879,29 @@ async fn script_was_running_marker_set_clear_and_reset_semantics() {
         .await
         .expect("list")
         .is_empty());
+}
+
+/// `delete_idempotent` drops only the named key, so a later put under it
+/// records afresh; deleting a missing key is a no-op.
+#[tokio::test]
+async fn idempotency_delete_drops_only_the_named_key() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    for (ws, key) in [("ws-1", "k1"), ("ws-1", "k2"), ("ws-2", "k1")] {
+        store
+            .put_idempotent(ws, key, "agent.handOff", "{}")
+            .await
+            .unwrap();
+    }
+    store.delete_idempotent("ws-1", "k1").await.unwrap();
+    assert!(store.get_idempotent("ws-1", "k1").await.unwrap().is_none());
+    assert!(store.get_idempotent("ws-1", "k2").await.unwrap().is_some());
+    assert!(store.get_idempotent("ws-2", "k1").await.unwrap().is_some());
+    store.delete_idempotent("ws-1", "k1").await.unwrap();
+    assert!(store
+        .put_idempotent("ws-1", "k1", "agent.handOff", "{\"again\":1}")
+        .await
+        .unwrap());
 }
 
 #[tokio::test]

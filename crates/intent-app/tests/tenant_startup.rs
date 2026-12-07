@@ -58,8 +58,8 @@ async fn admitted_loops_run_until_stopped() {
     assert_eq!(background.loops_running(), tenant::LOOPS);
     assert_eq!(
         (tenant::LOOPS, tenant::TENANT_LOOPS),
-        (11, 12),
-        "the auto-archive sweep runs as a job, not a loop"
+        (12, 13),
+        "the auto-archive sweep runs as a job, not a loop; idle auto-compaction is a loop"
     );
     background.stop_loops().await;
     assert_eq!(background.loops_running(), 0);

@@ -541,7 +541,7 @@ fn domain_to_rpc(e: Error) -> RpcErr {
             message: e.to_string(),
             data: goal_error.data(),
         },
-        ref e @ Error::SecretRequest { code, .. } => RpcErr {
+        ref e @ (Error::SecretRequest { code, .. } | Error::AgentCompact { code, .. }) => RpcErr {
             code: e.code(),
             message: e.to_string(),
             data: Some(json!({ "code": code })),
@@ -3803,6 +3803,37 @@ async fn agent_methods(
                 Some(_) => return Err(invalid_params("goal must be a string or null")),
             };
             api.agent_set_goal(opt_workspace_id(params), agent_id, goal)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "agent.compact" => {
+            let agent_id = require_agent_id(params)?;
+            // `thenMessage` is an ordinary user send: the caller-supplied
+            // metadata is cleaned like the `agent.sendMessage` front door's.
+            let then_message = match params.get("thenMessage") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(then)) => {
+                    let metadata = strip_sender_attribution(then.get("messageMetadata").cloned());
+                    let metadata = merge_user_app_message_id(then, metadata)?;
+                    let mut then = then.clone();
+                    then.remove("userAppMessageId");
+                    match metadata {
+                        Some(metadata) => then.insert("messageMetadata".into(), metadata),
+                        None => then.remove("messageMetadata"),
+                    };
+                    Some(Value::Object(then))
+                }
+                Some(_) => return Err(invalid_params("thenMessage must be an object")),
+            };
+            api.agent_compact(opt_workspace_id(params), agent_id, then_message)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "agent.handOff" => {
+            if let Some(message) = intent_core::placement::misplaced_member(params) {
+                return Err(invalid_params(message));
+            }
+            api.agent_hand_off(Value::Object(params.clone()))
                 .await
                 .map_err(domain_to_rpc)
         }

@@ -92,6 +92,7 @@ impl crate::SqliteStore {
                 created_at, updated_at
             ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(group_id) DO UPDATE SET
+                parent_agent_id = excluded.parent_agent_id,
                 expected_agent_ids = excluded.expected_agent_ids,
                 completed_agent_ids = excluded.completed_agent_ids,
                 deleted_agent_ids = excluded.deleted_agent_ids,

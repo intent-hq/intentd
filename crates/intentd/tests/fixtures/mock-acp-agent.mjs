@@ -1143,6 +1143,21 @@ async function handlePrompt(id, params) {
   for (const update of rawUpdates) {
     note('session/update', { sessionId: SESSION_ID, update });
   }
+  // Rule-level prompt failure after the canned updates: `rpcErrorAfterUpdates`
+  // (a JSON-RPC error object) answers `session/prompt` with it, modelling an
+  // adapter whose `/compact` fails mid-turn (intent-hq/intent#10787).
+  if (active.rpcErrorAfterUpdates && typeof active.rpcErrorAfterUpdates === 'object') {
+    log(`failing session/prompt after raw updates with ${active.rpcErrorAfterUpdates.code}`);
+    return send({ jsonrpc: '2.0', id, error: active.rpcErrorAfterUpdates });
+  }
+  // Rule-level park: `parkUntilCancel: true` leaves this prompt pending after
+  // the canned updates until a `session/cancel` resolves it as cancelled
+  // (an `agent.stop` during `/compact`, intent-hq/intent#10787).
+  if (active.parkUntilCancel === true) {
+    log('parking session/prompt until session/cancel');
+    pendingPromptIds.push(id);
+    return;
+  }
 
   // Emit text response. `omitResponse: true` on the active behavior/rule
   // suppresses it entirely — a turn with NO session/update traffic that still
@@ -1255,6 +1270,11 @@ async function handlePrompt(id, params) {
   if (active.promptMeta && typeof active.promptMeta === 'object') {
     payload._meta = active.promptMeta;
   }
+  // `usageAfterResult` ({ used, size }): one `usage_update` written right
+  // after the prompt response, as antigravity reports a compaction's smaller
+  // context (intent-hq/intent#10787).
+  const usageAfterResult = active.usageAfterResult && typeof active.usageAfterResult === 'object'
+    ? active.usageAfterResult : null;
   // Test-owned barrier after real output but before completing the first
   // prompt, so WSS tests can admit and edit queued input without a timing race.
   const resultGate = process.env.MOCK_AGENT_PROMPT_RESULT_GATE_FILE;
@@ -1268,6 +1288,30 @@ async function handlePrompt(id, params) {
     fs.writeFileSync(checkpointFile, JSON.stringify(checkpointContext));
   }
   result(id, payload);
+  if (usageAfterResult) {
+    note('session/update', {
+      sessionId: SESSION_ID,
+      update: { sessionUpdate: 'usage_update', ...usageAfterResult },
+    });
+  }
+  // `exitAfterResult: true`: the process exits right after answering, so the
+  // agent's next turn must start (or resume) a provider session first
+  // (an `agent.compact` on an agent with no live session, intent#10787).
+  if (active.exitAfterResult === true) {
+    log('exiting after the prompt result');
+    setTimeout(() => process.exit(0), 100);
+  }
+}
+
+// `availableCommands` (an array of ACP command objects): announce them with
+// `available_commands_update` right after `session/new` / `session/load`
+// answers, as claude-agent-acp does (intent-hq/intent#10787).
+function announceCommands(behavior) {
+  if (!Array.isArray(behavior.availableCommands)) return;
+  note('session/update', {
+    sessionId: SESSION_ID,
+    update: { sessionUpdate: 'available_commands_update', availableCommands: behavior.availableCommands },
+  });
 }
 
 // Attempt-counting for deterministic failure modes. Reads/writes a counter file
@@ -1517,7 +1561,8 @@ async function dispatch(msg) {
       sessionFromLoad = false;
       checkpointContext = [];
       logSessionCall('session/new', SESSION_ID, msg.params && msg.params._meta, msg.params && msg.params.cwd);
-      return result(msg.id, { sessionId: SESSION_ID, ...sessionConfigOptions(behavior) });
+      result(msg.id, { sessionId: SESSION_ID, ...sessionConfigOptions(behavior) });
+      return announceCommands(behavior);
     }
     case 'session/load':
       if (behavior.modelSelection) {

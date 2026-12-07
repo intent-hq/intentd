@@ -106,6 +106,8 @@ impl OriginalTurn {
     }
 }
 
+pub(crate) mod auto_compact;
+pub(crate) mod compaction;
 mod monitor_wake;
 mod repository_origin;
 mod steer;
@@ -738,6 +740,9 @@ pub struct TurnOptions {
     /// `Error::LeaseLost` and writes nothing. [`AgentManager::send_message`]
     /// takes it out of the options, so no worker or requeue carries it.
     pub(crate) delivery_claim: Option<DeliveryClaim>,
+    /// Set only on an `agent.compact` turn (intent-hq/intent#10787): the
+    /// bare `/compact` prompt, with no envelope, user row or completion.
+    pub(crate) compaction: Option<Arc<compaction::CompactionTurn>>,
 }
 
 /// A delivery claim shared with the wake send it guards; see
@@ -5685,10 +5690,15 @@ impl AgentManager {
                 {
                     let mut guard = notes.lock().await;
                     let (guard_mut, ws) = (&mut guard, &session_record.workspace_id);
-                    boxed_await(move || {
+                    let compact = boxed_await(move || {
                         Services::drain_replay_notifications(guard_mut, agent_id, Some(ws))
                     })
                     .await;
+                    if let Some(compactable) = compact {
+                        self.services
+                            .record_compact_command(agent_id, compactable)
+                            .await;
+                    }
                 }
                 boxed_await(|| {
                     Self::maybe_bypass_permissions(
@@ -6800,6 +6810,15 @@ impl AgentManager {
         content: &str,
         options: &TurnOptions,
     ) -> Result<Vec<ContentBlock>> {
+        // A compaction is the bare command (intent-hq/intent#10787): CLIs run
+        // `/compact` only when it leads the prompt, so no envelope layer
+        // (role reminder, goal, context, snapshot, setup notice, first-turn
+        // or replay prepend) is added, and none of the one-shot prepend flags
+        // is consumed — the next real turn still delivers them.
+        if options.compaction.is_some() {
+            self.active_delivery_groups.lock().unwrap().remove(agent_id);
+            return Ok(text_prompt(content));
+        }
         // Combined interrupt delivery (monorepo#1014): the preempted
         // message's text precedes the interrupt message's own content.
         // For legacy prepends when the ACP session was recreated, history
@@ -8222,7 +8241,14 @@ impl AgentManager {
         // channel lock is released when its task drops, so this cannot deadlock.
         {
             let mut guard = notes.lock().await;
-            Services::drain_replay_notifications(&mut guard, agent_id, workspace_id.as_ref()).await;
+            if let Some(compactable) =
+                Services::drain_replay_notifications(&mut guard, agent_id, workspace_id.as_ref())
+                    .await
+            {
+                self.services
+                    .record_compact_command(agent_id, compactable)
+                    .await;
+            }
         }
         // Mark the process idle (reapable) but keep its handle so it survives
         // for a follow-up resume. Flip BEFORE the slot release so the release
@@ -11973,6 +11999,14 @@ impl AgentManager {
         // context occupancy is recorded in-memory and any cost is persisted
         // cost-only (§5.23) — no turn, no busy slot, no phantom stream events
         // — instead of being dropped.
+        // The adapter's command list (intent-hq/intent#10787) opens no turn.
+        if let Some(compactable) = intent_acp::session::advertised_compact_command(&first) {
+            drop(guard);
+            self.services
+                .record_compact_command(agent_id, compactable)
+                .await;
+            return true;
+        }
         match intent_acp::session::map_notification(&first) {
             // A thought chunk materializes a `thinking` block just like a
             // message chunk materializes a `text` one, so it opens a turn on
@@ -11994,7 +12028,8 @@ impl AgentManager {
                 // Context occupancy (intent-hq/intent#3797): latest-wins
                 // in-memory record, never a token-tally input.
                 self.services
-                    .record_context_usage(agent_id, usage.used, usage.size);
+                    .record_context_usage(agent_id, usage.used, usage.size)
+                    .await;
                 if let Some(cost) = usage.cost {
                     self.services
                         .persist_cost_only_ordered(
@@ -16932,7 +16967,20 @@ async fn run_message_worker(
     // than starting a new one (an idle-timeout warning turn, a truncation
     // nudge, a stale or requeued redelivery): no timed return home there.
     let mut continuation_turn = false;
+    // A compaction turn (intent-hq/intent#10787) is only ever the worker's
+    // first turn. The guard settles it as cancelled if the worker is aborted
+    // before the turn ends; every other exit settles it explicitly.
+    let mut compaction_guard = options.compaction.as_ref().map(|turn| {
+        tracing::debug!(agent = %agent_id, compaction = %turn.id, "compaction turn starting");
+        compaction::CompactionGuard::new(&mgr.services, &agent_id)
+    });
+    // Whether the worker's latest turn was a compaction: a compaction-only
+    // worker (`agent.compact` with no `thenMessage`, every auto-compaction)
+    // gives the user nothing new to read, so it raises no Unread mark at the
+    // end (PROTOCOL §5.5). A later real turn from the drain clears it.
+    let mut last_turn_was_compaction: bool;
     'outer: loop {
+        last_turn_was_compaction = options.compaction.is_some();
         mgr.track_discussion_turn(&agent_id, &options);
         if crate::discussion_activity::is_discussion(options.message_metadata.as_ref()) {
             let turn = options.turn_id.as_deref().expect("discussion turn id");
@@ -17113,20 +17161,30 @@ async fn run_message_worker(
                 // automatic/system message must never dismiss a request the
                 // user has not seen. Fail closed on a session-load error
                 // (leave the request pending).
-                let clear_attention = options.origin.is_user()
-                    || match boxed_await(|| mgr.services.store.get_agent_session_summary(&agent_id))
+                // A compaction is not a delivery: it retires nothing, and
+                // shutdown does not resume it as an interrupted turn.
+                if options.compaction.is_some() {
+                    mgr.mark_turn_settled_if_slot_held(&agent_id);
+                } else {
+                    mgr.services.apply_then_hints(&agent_id, &mut options);
+                }
+                let clear_attention = options.compaction.is_none()
+                    && (options.origin.is_user()
+                        || match boxed_await(|| {
+                            mgr.services.store.get_agent_session_summary(&agent_id)
+                        })
                         .await
-                    {
-                        Ok(s) => s.parent_agent_id.is_some() || s.is_background,
-                        Err(e) => {
-                            tracing::warn!(
-                                agent = %agent_id,
-                                error = %e,
-                                "attention-clear gate: session lookup failed; leaving request pending"
-                            );
-                            false
-                        }
-                    };
+                        {
+                            Ok(s) => s.parent_agent_id.is_some() || s.is_background,
+                            Err(e) => {
+                                tracing::warn!(
+                                    agent = %agent_id,
+                                    error = %e,
+                                    "attention-clear gate: session lookup failed; leaving request pending"
+                                );
+                                false
+                            }
+                        });
                 if clear_attention {
                     boxed_await(|| {
                         mgr.clear_attention_request_if_present(&agent_id, &workspace_id)
@@ -17215,8 +17273,8 @@ async fn run_message_worker(
                 // be redriven. Taken before EVERY attempt, so the redrive is
                 // one-shot and an old mark cannot excuse a later
                 // provider-initiated cancel.
-                let stale_cancel = mgr.take_stale_cancel(&agent_id);
-                match boxed_await(|| {
+                let stale_cancel = mgr.take_stale_cancel(&agent_id) && options.compaction.is_none();
+                let turn_result = boxed_await(|| {
                     mgr.run_turn_owned_with(
                         &agent_id,
                         &workspace_id,
@@ -17227,9 +17285,25 @@ async fn run_message_worker(
                         stale_cancel,
                     )
                 })
-                .await
-                {
-                    Ok(stop_reason) => {
+                .await;
+                // A compaction turn settles its notice and falls through to
+                // the end-of-turn drain, which delivers its `thenMessage`
+                // (intent-hq/intent#10787): no completion, retry or requeue.
+                let turn_result = if options.compaction.take().is_some() {
+                    boxed_await(|| {
+                        compaction::finish_compaction_turn(&mgr, &agent_id, &turn_result)
+                    })
+                    .await;
+                    if let Some(mut guard) = compaction_guard.take() {
+                        guard.disarm();
+                    }
+                    None
+                } else {
+                    Some(turn_result)
+                };
+                match turn_result {
+                    None => {}
+                    Some(Ok(stop_reason)) => {
                         // The provider accepted the prompt: an imported
                         // session's one-time handoff block was delivered.
                         boxed_await(|| mgr.clear_import_handoff(&agent_id)).await;
@@ -17364,7 +17438,7 @@ async fn run_message_worker(
                             continue 'outer;
                         }
                     }
-                    Err(e) => {
+                    Some(Err(e)) => {
                         if spurious_cancel_error(&e) {
                             // Stale daemon cancel (see
                             // `PROMPT_SPURIOUS_CANCEL_PREFIX`): the daemon
@@ -17522,7 +17596,7 @@ async fn run_message_worker(
                                         let mut guard = notes.lock().await;
                                         let (guard_mut, agent, ws) =
                                             (&mut guard, &agent_id, &workspace_id);
-                                        boxed_await(move || {
+                                        let compact = boxed_await(move || {
                                             Services::drain_replay_notifications(
                                                 guard_mut,
                                                 agent,
@@ -17530,6 +17604,11 @@ async fn run_message_worker(
                                             )
                                         })
                                         .await;
+                                        if let Some(compactable) = compact {
+                                            mgr.services
+                                                .record_compact_command(&agent_id, compactable)
+                                                .await;
+                                        }
                                     }
                                 } else {
                                     boxed_await(|| mgr.kill_child_only(&agent_id)).await;
@@ -17875,23 +17954,38 @@ async fn run_message_worker(
                         tracing::warn!(agent = %agent_id, error = %e, "agent spawn failed after all retries");
                     }
                 }
-                boxed_await(|| {
-                    handle_terminal_spawn_failure(
-                        &mgr,
-                        &agent_id,
-                        &workspace_id,
-                        &content,
-                        &options,
-                        user_persisted,
-                        &e,
-                    )
-                })
-                .await;
-                // Release the in-flight slot without overwriting the Error status
-                // that handle_terminal_spawn_failure just persisted. This allows
-                // a future message (or agent.retry) to restart the worker.
-                mgr.release_in_flight_slot(&agent_id, admission);
-                break 'outer;
+                // A compaction that cannot start fails its notice and falls
+                // through to the drain: its `thenMessage` then takes the
+                // ordinary spawn-failure path (intent-hq/intent#10787).
+                if options.compaction.take().is_some() {
+                    boxed_await(|| mgr.kill_child_only(&agent_id)).await;
+                    boxed_await(|| {
+                        mgr.services
+                            .finish_compaction(&agent_id, compaction::TurnEnd::Failed)
+                    })
+                    .await;
+                    if let Some(mut guard) = compaction_guard.take() {
+                        guard.disarm();
+                    }
+                } else {
+                    boxed_await(|| {
+                        handle_terminal_spawn_failure(
+                            &mgr,
+                            &agent_id,
+                            &workspace_id,
+                            &content,
+                            &options,
+                            user_persisted,
+                            &e,
+                        )
+                    })
+                    .await;
+                    // Release the in-flight slot without overwriting the Error status
+                    // that handle_terminal_spawn_failure just persisted. This allows
+                    // a future message (or agent.retry) to restart the worker.
+                    mgr.release_in_flight_slot(&agent_id, admission);
+                    break 'outer;
+                }
             }
         }
         // Archived-workspace gate (intent-hq/monorepo#2513): the archive
@@ -18436,7 +18530,9 @@ async fn run_message_worker(
     // but only for TOP-LEVEL FOREGROUND agents (monorepo#1781): a delegated
     // child or background agent's completion is surfaced to its
     // parent/coordinator, not the user.
-    if boxed_await(|| should_raise_turn_end_unread(&mgr.services, &agent_id)).await {
+    if !last_turn_was_compaction
+        && boxed_await(|| should_raise_turn_end_unread(&mgr.services, &agent_id)).await
+    {
         if let Err(e) = boxed_await(|| {
             mgr.services
                 .raise_attention(&workspace_id, WorkspaceAttention::Unread)

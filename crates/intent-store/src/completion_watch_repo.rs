@@ -349,6 +349,23 @@ impl Store {
     ) -> Result<()> {
         dispatch!(self, backend => backend.update_completion_watch_parent(id, parent_agent_name, parent_workspace_id).await)
     }
+
+    /// Move every persisted completion watch of `from` to `to` in one
+    /// transaction (`agent.handOff`, intent-hq/intent#10787): the watches it
+    /// holds (parent side, renamed to `to_name`) and the watches on it
+    /// (child side). Returns how many rows moved.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn transfer_completion_watches(
+        &self,
+        from: &AgentId,
+        to: &AgentId,
+        to_name: &str,
+    ) -> Result<u64> {
+        dispatch!(self, backend => backend.transfer_completion_watches(from, to, to_name).await)
+    }
 }
 
 impl crate::SqliteStore {
@@ -600,6 +617,39 @@ impl crate::SqliteStore {
             .await
             .map_err(|e| Error::Internal(format!("ungroup completion_watch failed: {e}")))?;
         Ok(())
+    }
+
+    pub async fn transfer_completion_watches(
+        &self,
+        from: &AgentId,
+        to: &AgentId,
+        to_name: &str,
+    ) -> Result<u64> {
+        let fail =
+            |e: sqlx::Error| Error::Internal(format!("transfer completion watches failed: {e}"));
+        let mut tx = self.write_pool().begin().await.map_err(fail)?;
+        let parents = sqlx::query(
+            "UPDATE completion_watch SET parent_agent_id = ?1, parent_agent_name = ?2 \
+             WHERE parent_agent_id = ?3",
+        )
+        .bind(&to.0)
+        .bind(to_name)
+        .bind(&from.0)
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?
+        .rows_affected();
+        let children = sqlx::query(
+            "UPDATE completion_watch SET child_agent_id = ?1 WHERE child_agent_id = ?2",
+        )
+        .bind(&to.0)
+        .bind(&from.0)
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?
+        .rows_affected();
+        tx.commit().await.map_err(fail)?;
+        Ok(parents + children)
     }
 
     pub async fn update_completion_watch_parent(
