@@ -534,11 +534,15 @@ fn git_workspace_is_clean(ws_dir: &Path) -> Result<bool> {
 }
 
 fn strip_git_suffix(name: &str) -> &str {
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".git") {
-        &name[..name.len() - 4]
-    } else {
-        name
+    if let Some(split) = name.len().checked_sub(4) {
+        if name
+            .get(split..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".git"))
+        {
+            return &name[..split];
+        }
     }
+    name
 }
 
 fn workspace_display_title(ws: &Workspace) -> Option<String> {
@@ -2579,5 +2583,43 @@ impl Services {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_git_remote_repository, strip_git_suffix};
+
+    #[test]
+    fn strip_git_suffix_handles_unicode_names_without_panicking() {
+        assert_eq!(strip_git_suffix("日本語"), "日本語");
+        assert_eq!(strip_git_suffix("日本語.git"), "日本語");
+        assert_eq!(strip_git_suffix("日本語.GIT"), "日本語");
+        assert_eq!(strip_git_suffix("café"), "café");
+        assert_eq!(strip_git_suffix("café.git"), "café");
+        assert_eq!(strip_git_suffix("🚀✨"), "🚀✨");
+        assert_eq!(strip_git_suffix("🚀✨.Git"), "🚀✨");
+        assert_eq!(strip_git_suffix(".git"), "");
+        assert_eq!(strip_git_suffix("a"), "a");
+    }
+
+    #[test]
+    fn format_git_remote_repository_handles_unicode_remotes() {
+        assert_eq!(
+            format_git_remote_repository("https://github.com/acme/日本語.git").as_deref(),
+            Some("acme/日本語")
+        );
+        assert_eq!(
+            format_git_remote_repository("https://github.com/acme/日本語").as_deref(),
+            Some("acme/日本語")
+        );
+        assert_eq!(
+            format_git_remote_repository("/srv/repos/café").as_deref(),
+            Some("café")
+        );
+        assert_eq!(
+            format_git_remote_repository("/srv/repos/café.GIT").as_deref(),
+            Some("café")
+        );
     }
 }

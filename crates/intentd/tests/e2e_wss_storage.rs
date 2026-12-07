@@ -364,6 +364,14 @@ async fn e2e_wss_storage_scan_rate_and_safe_delete() {
     std::fs::write(orphan_target.join("out.bin"), vec![0x44; 128 * 1024])
         .expect("write orphan target");
 
+    // 2f. Orphaned local-only checkout with a multi-byte Unicode directory name (no .git suffix).
+    let unicode_repo = workspaces_root.join("orphan-unicode-ws").join("日本語");
+    git_init_commit(&unicode_repo);
+    let unicode_target = unicode_repo.join("target");
+    std::fs::create_dir_all(&unicode_target).expect("mkdir unicode target");
+    std::fs::write(unicode_target.join("out.bin"), vec![0x55; 128 * 1024])
+        .expect("write unicode target");
+
     // 3. Active workspace touched right now (must be completely protected)
     let active_id = WorkspaceId::from("active-recent-ws");
     let active_repo = workspaces_root.join(active_id.as_str()).join("repo");
@@ -573,6 +581,17 @@ async fn e2e_wss_storage_scan_rate_and_safe_delete() {
         .expect("orphaned workspace target/ should be listed");
     assert!(orphan_target_item["workspaceTitle"].is_null());
     assert_eq!(orphan_target_item["repository"], "acme/orphan-app");
+
+    let unicode_target_item = items
+        .iter()
+        .find(|i| {
+            i["category"] == "build_artifact"
+                && i["path"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("orphan-unicode-ws"))
+        })
+        .expect("orphaned Unicode workspace target/ should be listed");
+    assert_eq!(unicode_target_item["repository"], "日本語");
 
     // Ensure tracked build/ and active workspace target/ are NOT in the list.
     assert!(
