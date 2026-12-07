@@ -96,6 +96,12 @@ impl NodeInbound for ServicesInbound {
             .is_some_and(|feature| feature.has_pending_node_resumes(machine_id))
     }
 
+    fn clear_pending_node_resumes_for_machine(&self, machine_id: &str) {
+        if let Some(feature) = self.services.remote_feature() {
+            feature.clear_pending_node_resumes_for_machine(machine_id);
+        }
+    }
+
     fn node_after_bind(&self, link: Arc<dyn LinkView>) {
         let svc = self.services.clone();
         let machine_id = link.machine_id();

@@ -106,8 +106,14 @@ pub trait NodeInbound: Send + Sync + 'static {
         false
     }
 
-    /// A link to the machine behind `link` bound: resume any remote agents
-    /// interrupted by its prior shutdown.
+    /// Drop any pending node-restart resumes tracked for `machine_id` (e.g.
+    /// after credential revocation or orchestrator transition).
+    fn clear_pending_node_resumes_for_machine(&self, machine_id: &str) {
+        let _ = machine_id;
+    }
+
+    /// A link to the machine behind `link` finished replay after binding:
+    /// resume any remote agents interrupted by its prior shutdown.
     fn node_after_bind(&self, link: Arc<dyn LinkView>) {
         let _ = link;
     }

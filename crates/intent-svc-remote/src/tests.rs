@@ -4611,4 +4611,56 @@ mod home_stops {
         feature.clear_pending_node_resume(&agent_id);
         node.shutdown();
     }
+
+    /// A fresh `RemoteNode::launch` attaches its sink before `link_within`
+    /// resolves. When the link binds and sends `ReplayComplete` with
+    /// `runningAgents: []`, the freshly launched runtime must NOT be killed by
+    /// orphan detection.
+    #[tokio::test]
+    async fn fresh_launch_attached_before_link_binds_survives_replay_complete() {
+        let backend = Backend::new().await;
+        let mut machine = backend.machine().await;
+        let node = backend.expose(&mut machine).await;
+        let repo = tempfile::tempdir().unwrap();
+        workspace_at(&backend, repo.path()).await;
+
+        let agent_id = AgentId::from("agent-fresh-cold-launch");
+        let launch_task = tokio::spawn({
+            let node = node.clone();
+            let agent_id = agent_id.clone();
+            async move { node.launch(super::stop_acks::launch_of(&agent_id)).await }
+        });
+
+        let mut link = machine.accept().await;
+        // Send ReplayComplete with `running_agents: []` right as the cold
+        // launch is waiting to send `Launch` on this newly published link.
+        link.replay_complete(0).await;
+
+        let runtime = tokio::time::timeout(wait(), launch_task)
+            .await
+            .expect("cold launch finishes")
+            .unwrap()
+            .expect("cold launch succeeds");
+
+        let launched = link
+            .expect(|frame| match frame {
+                LinkFrame::Launch(cmd) if cmd.agent_id == agent_id => Some(()),
+                _ => None,
+            })
+            .await;
+        assert_eq!(launched, ());
+        // Allow any ReplayComplete processing to settle, then confirm the fresh
+        // launch was not killed as an orphan.
+        link.journal(super::note(1, &agent_id, "alive")).await;
+        link.acked(1).await;
+        assert!(
+            runtime.is_running(),
+            "fresh launch attached before bind must survive ReplayComplete"
+        );
+        assert!(
+            node.take_shutdown_exit_generation(&agent_id).is_none(),
+            "fresh launch must not record a shutdown exit generation"
+        );
+        node.shutdown();
+    }
 }

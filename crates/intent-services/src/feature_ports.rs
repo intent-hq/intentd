@@ -2044,6 +2044,17 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
     fn clear_node_restart_interrupted(&self, svc: &Services, agent_id: &AgentId) {
         let _ = (svc, agent_id);
     }
+
+    /// Remove `agent_id` from `machine_id`'s pending node-restart resume set
+    /// without disturbing another machine's tracking if the agent moved.
+    fn clear_node_restart_interrupted_on_machine(
+        &self,
+        svc: &Services,
+        machine_id: &str,
+        agent_id: &AgentId,
+    ) {
+        let _ = (svc, machine_id, agent_id);
+    }
 }
 
 /// The reason an orchestrator's quick action is unavailable when its list

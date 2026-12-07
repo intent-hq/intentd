@@ -855,6 +855,7 @@ impl Shared {
             None => None,
         };
         self.agents.close(agent_id);
+        lock(&self.shutdown_exit_generations).remove(agent_id);
         let (stop_id, durable) = match recorded {
             Some(stop_id) => (stop_id, true),
             None => (StopId::new_v4(), false),
@@ -1492,6 +1493,7 @@ impl Shared {
     /// is still out, its answer settles the mark instead: a resend answered
     /// `not-running` owes no exit record (intent-hq/intent#9238).
     pub fn launching(&self, agent_id: &AgentId) {
+        lock(&self.shutdown_exit_generations).remove(agent_id);
         if self.stop_queued(agent_id) || lock(&self.stop_exits).contains_key(agent_id) {
             return;
         }
@@ -2095,7 +2097,11 @@ impl RemoteNode {
             return true;
         }
         let running = lock(&self.shared.status).running_agents.clone();
-        if !claim(&self.shared, &running).await {
+        let link_gen = self
+            .shared
+            .current_link()
+            .map_or(0, |link| link.binding().generation.0);
+        if !claim(&self.shared, &running, link_gen).await {
             return false;
         }
         self.shared
@@ -2683,6 +2689,7 @@ impl RemoteNode {
         // On the link it actually goes out on, after any rebind above.
         let session_prompt = command.fit_session_meta(link.protocol());
         link.send(&LinkFrame::Launch(Box::new(command))).await?;
+        runtime.mark_launched(link.binding().generation.0);
         if session_prompt {
             runtime.set_session_prompt();
         }
@@ -3098,6 +3105,9 @@ async fn run(
                     if ended > 0 {
                         tracing::info!(machine = %target.id, ended, "remote machine: revoked; its agents ended");
                     }
+                    if let Some(inbound) = &shared.inbound {
+                        inbound.clear_pending_node_resumes_for_machine(&target.id);
+                    }
                 }
                 // Only an exposed machine can become an orchestrator.
                 if matches!(failure, ConnectFailure::Orchestrator) && target.gate.is_none() {
@@ -3108,6 +3118,7 @@ async fn run(
                         target.name
                     ));
                     if let Some(inbound) = &shared.inbound {
+                        inbound.clear_pending_node_resumes_for_machine(&target.id);
                         inbound.machine_became_orchestrator(
                             target.id.clone(),
                             target.token.expose().to_owned(),
@@ -3199,9 +3210,15 @@ async fn run(
             // The survivors cannot be told apart, so this link is not served:
             // their journal records would have no runtime to go to, yet be
             // acknowledged.
-            (!claim(&shared, &welcome.running_agents).await).then_some(
-                "could not tell which of this backend's agents still run there (its agent records could not be read); nothing was received",
+            (!claim(
+                &shared,
+                &welcome.running_agents,
+                link.binding().generation.0,
             )
+            .await)
+                .then_some(
+                    "could not tell which of this backend's agents still run there (its agent records could not be read); nothing was received",
+                )
         };
         if let Some(refusal) = refusal {
             // Close it and bind again (with backoff); nothing was
@@ -3271,11 +3288,15 @@ async fn run(
         if let Some(hook) = &shared.tuning.before_publish.0 {
             hook(&shared);
         }
+        let link_gen = link.binding().generation.0;
         let pre_bind_missing: Vec<(AgentId, Arc<crate::agents::AgentSink>)> = shared
             .agents
             .live_sinks()
             .into_iter()
-            .filter(|(id, _)| !welcome.running_agents.contains(id))
+            .filter(|(id, sink)| {
+                let launched_gen = sink.launched_generation();
+                launched_gen != 0 && launched_gen < link_gen && !welcome.running_agents.contains(id)
+            })
             .collect();
         shared.link.send_replace(Some(link.clone()));
         // The same check as after the dial, once the link is published: a
@@ -3318,9 +3339,6 @@ async fn run(
             if let Some(inbound) = shared.inbound() {
                 inbound.homes_after_bind(shared.clone());
             }
-        }
-        if let Some(inbound) = shared.inbound() {
-            inbound.node_after_bind(shared.clone());
         }
         shared.terminals.after_bind(&link);
         tracing::info!(
@@ -3464,7 +3482,17 @@ async fn serve(
                         let seq = record.seq;
                         let link_gen = link.binding().generation.0;
                         let replaying = ingest.is_replaying();
-                        let is_exit = matches!(record.body, JournalBody::Exited { .. });
+                        let is_exit = matches!(
+                            &record.body,
+                            JournalBody::Exited { .. }
+                        ) || matches!(
+                            &record.body,
+                            JournalBody::TurnEnded { error: Some(err), .. }
+                                if err
+                                    .strip_prefix("node-agent-not-running: ")
+                                    .unwrap_or(err)
+                                    .starts_with(intent_core::node_link::NODE_SHUTTING_DOWN_CODE)
+                        );
                         match ingest.accept(seq) {
                             Step::Ingest => {
                                 ingest_record(shared, record, link_gen, replaying).await;
@@ -3509,6 +3537,9 @@ async fn serve(
                             }
                         }
                         acks.flush(lease, link, ingest.ingested()).await;
+                        if let Some(inbound) = shared.inbound() {
+                            inbound.node_after_bind(shared.clone());
+                        }
                     }
                     LinkEvent::Frame(LinkFrame::CapabilitiesReply { capabilities }) => {
                         shared.capabilities(&capabilities);
@@ -3708,7 +3739,7 @@ pub async fn has_live_records(store: &Store, lease_id: &str) -> Result<bool> {
 /// Returns whether the claim succeeded: `false` when this lease's agent
 /// records could not be read, so nothing was claimed. Claims take turns
 /// (`claim_lock`), so a retried claim never attaches an agent twice.
-async fn claim(shared: &Arc<Shared>, running_agents: &[AgentId]) -> bool {
+async fn claim(shared: &Arc<Shared>, running_agents: &[AgentId], link_generation: u64) -> bool {
     let _claiming = shared.claim_lock.lock().await;
     if running_agents.is_empty() {
         return true;
@@ -3781,12 +3812,17 @@ async fn claim(shared: &Arc<Shared>, running_agents: &[AgentId]) -> bool {
         // process's exit then ends (intent-hq/intent#8457).
         if !shared.agents.is_attached(agent_id) && !shared.stop_queued(agent_id) {
             let sink = shared.agents.attach(agent_id, record.workspace_id.clone());
+            sink.mark_launched(link_generation);
             let runtime = Arc::new(RemoteAgentRuntime::new(
                 agent_id.clone(),
                 sink,
                 shared.clone(),
             ));
             lock(&shared.parked).insert(agent_id.clone(), runtime);
+        } else if shared.agents.is_attached(agent_id) {
+            shared
+                .agents
+                .mark_launched_if_unset(agent_id, link_generation);
         }
     }
     true
@@ -3888,7 +3924,9 @@ async fn ingest_record(
             link_generation
         };
         lock(&shared.lost_processes).insert(agent_id.clone());
-        shared.record_shutdown_exit(&agent_id, gen);
+        if shared.agents.is_attached(&agent_id) {
+            shared.record_shutdown_exit(&agent_id, gen);
+        }
     }
     shared.agents.deliver(&agent_id, record);
     shared.stop_exit_ingested(exited);

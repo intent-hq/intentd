@@ -4191,3 +4191,42 @@ async fn node_runner_loads_recorded_session_on_same_node_relaunch() {
         .await
         .unwrap();
 }
+
+/// Returning to a node from another machine (`new_machine: Some(...)`) must not
+/// load the node's stale `provider-session.json` from an earlier run.
+#[tokio::test]
+async fn node_runner_skips_recorded_session_on_new_machine_launch() {
+    let sessions = tempfile::tempdir().unwrap();
+    let dir = sessions.path().to_string_lossy().into_owned();
+    let Some(h) = harness(1, &["--sessions", &dir]) else {
+        return;
+    };
+    let a1 = AgentId::from("a1");
+    h.runner.launch(launch("a1")).await;
+    h.runner
+        .prompt(&a1, "t1".into(), text("remember pears"))
+        .await;
+    wait_for(&h.runner, "first turn end", turn_ended("a1", "t1")).await;
+    tokio::time::timeout(wait(), h.runner.stop(&a1).wait())
+        .await
+        .unwrap();
+
+    let mut migrated = launch("a1");
+    migrated.new_machine = Some(intent_core::node_link::MachineName("Node A".into()));
+    h.runner.launch(migrated).await;
+    h.runner
+        .prompt(&a1, "t2".into(), text("recall pears"))
+        .await;
+    let all = wait_for(&h.runner, "migrated turn end", turn_ended("a1", "t2")).await;
+    assert!(
+        all.iter().any(|r| {
+            r.turn_id.as_deref() == Some("t2")
+                && matches!(&r.body, JournalBody::Notification { notification }
+                    if notification.to_string().contains("recall pears: no"))
+        }),
+        "new_machine launch must not reload stale recorded session: {all:#?}"
+    );
+    tokio::time::timeout(wait(), h.runner.stop(&a1).wait())
+        .await
+        .unwrap();
+}

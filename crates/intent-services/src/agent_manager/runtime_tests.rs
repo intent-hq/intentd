@@ -1649,3 +1649,116 @@ async fn mid_turn_node_shutting_down_preserves_partial_and_resumes_on_reconnect(
         "system_suspend row must stay pending"
     );
 }
+
+#[tokio::test]
+async fn node_shutting_down_keeps_queued_messages_parked_and_excluded_from_startup_resume() {
+    let ws = WorkspaceId::from("ws-node-restart-queued");
+    let id = AgentId::from("agent-node-restart-queued");
+    let fake = FakeRuntime::new();
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager_in_mode(port, &id, &ws, true).await;
+
+    let local_ws = WorkspaceId::from("ws-local-restart");
+    let local_id = AgentId::from("agent-local-restart");
+    seed_agent(&mgr, &local_ws, &local_id).await;
+
+    // Seed a normal local daemon_shutdown interrupted row alongside our remote agent.
+    mgr.services
+        .store
+        .insert_interrupted_agent_with_reason(&local_id, &local_ws, "active", &now_iso(), None)
+        .await
+        .unwrap();
+
+    // Fail the first turn mid-stream with `node-shutting-down`.
+    fake.stream_before_quota(
+        &super::super::remote_session_id(&id),
+        "partial before node update",
+        None,
+    );
+    *fake.exited.lock().unwrap() = Some("node-shutting-down: the node is shutting down".to_owned());
+
+    // Park an unrelated follow-up message in the agent's queue BEFORE the turn ends.
+    let (queued_entry, _) = mgr.services.enqueue_message(
+        &id,
+        "unrelated follow-up while node is down".to_owned(),
+        None,
+        None,
+        None,
+        None,
+        false,
+        intent_core::MessageOrigin::User,
+    );
+
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "work before update".into(),
+        None,
+        super::super::TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    fake.wait_prompts(1).await;
+    wait_idle(&mgr, &id).await;
+
+    // The parked follow-up must NOT have drained into the down node, and the
+    // agent must not enter Error status.
+    assert_eq!(
+        fake.prompts.lock().unwrap().len(),
+        1,
+        "queued follow-up must stay parked while node_restart is pending"
+    );
+    assert_ne!(
+        mgr.services
+            .store
+            .get_agent_session_status(&id)
+            .await
+            .unwrap(),
+        AgentStatus::Error
+    );
+    assert!(
+        mgr.services.is_message_queued(&id, &queued_entry.id),
+        "follow-up must remain queued"
+    );
+
+    // `prepare_startup_resume` must exclude `node_restart` rows while keeping
+    // ordinary local `daemon_shutdown` rows.
+    let startup = mgr.services.prepare_startup_resume().await.unwrap();
+    assert!(
+        !startup.ids().contains(&id),
+        "prepare_startup_resume must exclude node_restart rows: {:?}",
+        startup.ids()
+    );
+    assert!(
+        startup.ids().contains(&local_id),
+        "prepare_startup_resume must keep ordinary interrupted rows: {:?}",
+        startup.ids()
+    );
+
+    // Once the node reconnects, auto-resume delivers the continuation first and
+    // then drains the parked follow-up message.
+    *fake.exited.lock().unwrap() = None;
+    fake.alive.store(true, Ordering::SeqCst);
+    assert_eq!(
+        mgr.services.resume_node_interrupted_agents("node-1").await,
+        1
+    );
+    fake.finish.add_permits(2);
+    fake.wait_prompts(3).await;
+    wait_idle(&mgr, &id).await;
+
+    let prompts = fake.prompts.lock().unwrap();
+    let second = serde_json::to_string(&prompts[1].1).unwrap();
+    let third = serde_json::to_string(&prompts[2].1).unwrap();
+    assert!(
+        second.contains("due to a harness shutdown and restart"),
+        "continuation must run before parked follow-up: {second}"
+    );
+    assert!(
+        third.contains("unrelated follow-up while node is down"),
+        "parked follow-up must drain after continuation: {third}"
+    );
+}

@@ -75,6 +75,12 @@ impl RemoteAgentRuntime {
         }
     }
 
+    /// Record the link generation on which `Launch` was sent so reconnect
+    /// orphan detection ignores fresh launches that have not yet been sent.
+    pub(crate) fn mark_launched(&self, generation: u64) {
+        self.sink.mark_launched(generation);
+    }
+
     /// The launch carries the agent's instructions in the provider session.
     pub fn set_session_prompt(&self) {
         self.session_prompt.store(true, Ordering::SeqCst);

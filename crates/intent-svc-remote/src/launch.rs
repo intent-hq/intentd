@@ -2004,6 +2004,17 @@ impl RemoteLaunchPort for RemoteLaunch {
             feature.clear_pending_node_resume(agent_id);
         }
     }
+
+    fn clear_node_restart_interrupted_on_machine(
+        &self,
+        svc: &Services,
+        machine_id: &str,
+        agent_id: &AgentId,
+    ) {
+        if let Some(feature) = svc.remote_feature() {
+            feature.clear_pending_node_resume_on_machine(machine_id, agent_id);
+        }
+    }
 }
 
 /// Session metadata key: whether the agent's current run on its machine got

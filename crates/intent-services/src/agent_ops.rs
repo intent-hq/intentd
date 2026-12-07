@@ -24078,11 +24078,17 @@ impl Services {
     /// Returns a store error if the candidate query fails; no reservations are
     /// installed in that case, so manual recovery remains available.
     pub async fn prepare_startup_resume(&self) -> Result<StartupResumeCandidates> {
+        // `node_restart` rows wait for their execution node to reconnect via
+        // `resume_exposed_machines` + `node_after_bind`; claiming them at head
+        // startup while the node is offline would fail them into Error.
         let ids: Vec<_> = self
             .store
             .list_interrupted_agents()
             .await?
             .into_iter()
+            .filter(|row| {
+                row.reason.as_deref() != Some(crate::agent_session::NODE_RESTART_INTERRUPTED_REASON)
+            })
             .map(|row| row.agent_id)
             .collect();
         self.startup_resume_candidates
@@ -24287,6 +24293,8 @@ impl Services {
                     .map(|record| record.node_id),
             };
             if placed_node.as_deref() != Some(machine_id) {
+                self.feature_remote_launch_port()
+                    .clear_node_restart_interrupted_on_machine(self, machine_id, &agent_id);
                 continue;
             }
             if session.retired_at.is_some()
@@ -24297,6 +24305,18 @@ impl Services {
             {
                 self.feature_remote_launch_port()
                     .clear_node_restart_interrupted(self, &agent_id);
+                continue;
+            }
+            if self
+                .store
+                .get_workspace(&interrupted.workspace_id)
+                .await
+                .is_ok_and(|ws| {
+                    ws.is_retired() || ws.status == intent_core::WorkspaceStatus::Archived
+                })
+            {
+                self.feature_remote_launch_port()
+                    .clear_node_restart_interrupted_on_machine(self, machine_id, &agent_id);
                 continue;
             }
             if let Some(reason) = self.unattended_resume_hold(&agent_id).await {

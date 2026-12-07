@@ -1875,9 +1875,14 @@ impl Runner {
             worktree: Mutex::new(None),
             tmp: Mutex::new(None),
             notice: Mutex::new(None),
-            new_machine: new_machine.map(|machine| machine.0),
+            new_machine: new_machine.as_ref().map(|machine| machine.0.clone()),
             resumed_from_disk,
-            load_recorded: std::sync::atomic::AtomicBool::new(true),
+            load_recorded: std::sync::atomic::AtomicBool::new(
+                new_machine.is_none()
+                    && session_meta
+                        .as_ref()
+                        .is_none_or(|meta| meta.load.is_some() || meta.new.is_none()),
+            ),
             session_meta: session_meta.unwrap_or_default(),
             skills_catalog: Mutex::new(None),
             wip: self.push_lock(checkout_of.as_ref().unwrap_or(&agent_id)),
@@ -4162,14 +4167,15 @@ impl Runner {
         }
     }
 
-    /// Record a journal sequence acknowledged by the bound backend.
-    pub(super) fn note_acked(&self, seq: NodeCounter) {
+    /// Synchronize the in-memory acknowledged sequence from the journal
+    /// (handles both monotonic ACKs and `use_lease` sequence resets).
+    pub(super) fn sync_acked(&self, seq: NodeCounter) {
         self.inner.acked.send_if_modified(|current| {
-            if seq > *current {
+            if seq == *current {
+                false
+            } else {
                 *current = seq;
                 true
-            } else {
-                false
             }
         });
     }
@@ -4178,10 +4184,14 @@ impl Runner {
     /// record appended so far (used during shutdown so `node-shutting-down`
     /// exits reach head before the link closes).
     pub(super) async fn wait_acked(&self, bound: Duration) {
-        let Ok(target) = self.with_journal(|journal| Ok(journal.last_seq())).await else {
+        let Ok((target, current)) = self
+            .with_journal(|journal| Ok((journal.last_seq(), journal.acked_seq())))
+            .await
+        else {
             return;
         };
-        if target.0 == 0 {
+        self.sync_acked(current);
+        if target.0 == 0 || current >= target {
             return;
         }
         let mut acked = self.inner.acked.subscribe();

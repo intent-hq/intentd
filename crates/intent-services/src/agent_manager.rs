@@ -17339,6 +17339,8 @@ async fn run_message_worker(
                 // A compaction turn settles its notice and falls through to
                 // the end-of-turn drain, which delivers its `thenMessage`
                 // (intent-hq/intent#10787): no completion, retry or requeue.
+                let compaction_node_restart = options.compaction.is_some()
+                    && matches!(&turn_result, Err(e) if node_restart_interrupt_error(e));
                 let turn_result = if options.compaction.take().is_some() {
                     boxed_await(|| {
                         compaction::finish_compaction_turn(&mgr, &agent_id, &turn_result)
@@ -17351,6 +17353,40 @@ async fn run_message_worker(
                 } else {
                     Some(turn_result)
                 };
+                if compaction_node_restart {
+                    let still_pending =
+                        boxed_await(|| mgr.services.store.get_interrupted_agent(&agent_id))
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|row| {
+                                row.reason.as_deref()
+                                    == Some(crate::agent_session::NODE_RESTART_INTERRUPTED_REASON)
+                            });
+                    if still_pending {
+                        mgr.clear_worker(&agent_id);
+                        boxed_await(|| mgr.end_turn(&agent_id, admission)).await;
+                        let resolved_in_window =
+                            boxed_await(|| mgr.services.store.get_interrupted_agent(&agent_id))
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_none_or(|row| {
+                                    row.reason.as_deref()
+                                        != Some(
+                                            crate::agent_session::NODE_RESTART_INTERRUPTED_REASON,
+                                        )
+                                });
+                        if resolved_in_window {
+                            boxed_await(|| {
+                                mgr.clone()
+                                    .try_drain_queue(agent_id.clone(), workspace_id.clone())
+                            })
+                            .await;
+                        }
+                        return;
+                    }
+                }
                 match turn_result {
                     None => {}
                     Some(Ok(stop_reason)) => {
@@ -17819,16 +17855,53 @@ async fn run_message_worker(
                             // already enrolled the turn as interrupted and
                             // emitted the interrupted `agent:stream:end`.
                             // Suppress terminal failure and silent redrive,
-                            // drop the dead runtime handle, and fall through to
-                            // the shared end-of-turn drain so any continuation
-                            // parked by a fast reconnect is delivered on a
-                            // fresh runtime.
+                            // drop the dead runtime handle, and leave queued
+                            // messages parked while the `node_restart` row is
+                            // still pending so we never drain them into the
+                            // down node (or ahead of the reconnect resume).
                             tracing::info!(
                                 agent = %agent_id,
                                 error = %e,
                                 "turn interrupted by node shutdown — enrolled for reconnect resume, suppressing terminal failure"
                             );
                             boxed_await(|| mgr.kill_child_only(&agent_id)).await;
+                            let still_pending =
+                                boxed_await(|| mgr.services.store.get_interrupted_agent(&agent_id))
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|row| {
+                                        row.reason.as_deref()
+                                    == Some(crate::agent_session::NODE_RESTART_INTERRUPTED_REASON)
+                                    });
+                            if still_pending {
+                                mgr.clear_worker(&agent_id);
+                                boxed_await(|| mgr.end_turn(&agent_id, admission)).await;
+                                // Close the fast-reconnect window: if reconnect
+                                // resolved the row between the check above and
+                                // `end_turn`, kick the queue now so nothing is
+                                // stranded.
+                                let resolved_in_window = boxed_await(|| {
+                                    mgr.services.store.get_interrupted_agent(&agent_id)
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_none_or(|row| {
+                                    row.reason.as_deref()
+                                        != Some(
+                                            crate::agent_session::NODE_RESTART_INTERRUPTED_REASON,
+                                        )
+                                });
+                                if resolved_in_window {
+                                    boxed_await(|| {
+                                        mgr.clone()
+                                            .try_drain_queue(agent_id.clone(), workspace_id.clone())
+                                    })
+                                    .await;
+                                }
+                                return;
+                            }
                         } else if suspend_interrupt_error(&e) {
                             // Sleep-induced interruption (Task C):
                             // `run_prompt_turn` already enrolled the turn as
