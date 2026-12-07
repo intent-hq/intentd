@@ -165,6 +165,13 @@ impl Continuity {
     }
 }
 
+/// A worker the provider still reports running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunningWorker {
+    pub async_task_id: String,
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct Row {
     async_task_id: String,
@@ -445,6 +452,30 @@ impl Projection {
             && self.rows.iter().any(|r| r.provider_state == "running")
     }
 
+    /// The task ids of the running workers this generation vouches for
+    /// (the rows [`Projection::has_running_workers`] counts).
+    pub(crate) fn running_worker_ids(&self) -> Vec<String> {
+        self.running_workers()
+            .into_iter()
+            .map(|w| w.async_task_id)
+            .collect()
+    }
+
+    /// The running workers this generation vouches for, with their names.
+    pub(crate) fn running_workers(&self) -> Vec<RunningWorker> {
+        if !(self.supported() && self.continuity == Continuity::Continuous) {
+            return Vec::new();
+        }
+        self.rows
+            .iter()
+            .filter(|r| r.provider_state == "running")
+            .map(|r| RunningWorker {
+                async_task_id: r.async_task_id.clone(),
+                name: r.name.clone(),
+            })
+            .collect()
+    }
+
     /// The complete `WorkerSnapshot` (§5.5b).
     pub(crate) fn snapshot(&mut self, now: u64) -> Value {
         let as_of = self.clock(now);
@@ -713,6 +744,29 @@ impl AgentWorkers {
         self.lock()
             .get(agent_id)
             .is_some_and(|e| e.projection.has_running_workers())
+    }
+
+    /// The running worker task ids of the agent's current generation
+    /// ([`Projection::running_worker_ids`]); empty without a generation.
+    pub(crate) fn running_worker_ids(&self, agent_id: &AgentId) -> Vec<String> {
+        self.lock()
+            .get(agent_id)
+            .map(|e| e.projection.running_worker_ids())
+            .unwrap_or_default()
+    }
+
+    /// The agent's current generation and the running workers it vouches
+    /// for ([`Projection::running_workers`]); `None` without a generation.
+    pub(crate) fn running_workers(
+        &self,
+        agent_id: &AgentId,
+    ) -> Option<(String, Vec<RunningWorker>)> {
+        let entries = self.lock();
+        let projection = &entries.get(agent_id)?.projection;
+        Some((
+            projection.generation()?.to_owned(),
+            projection.running_workers(),
+        ))
     }
 
     /// Whether any agent of `workspace_id` has a current generation that

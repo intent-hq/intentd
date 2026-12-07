@@ -55,6 +55,11 @@ pub mod agent_ops {
     };
 }
 
+/// The effective provider enablement rule.
+pub mod provider_enablement {
+    pub use crate::provider_enablement::ProviderEnablement;
+}
+
 /// The agent manager and its teardown fence.
 pub mod agent_manager {
     pub use crate::agent_manager::{AgentManager, TeardownFence};
@@ -325,6 +330,14 @@ impl Services {
         &self.desktop
     }
 
+    /// A shared handle on the desktop runtime, for an after-commit hand-off
+    /// that bumps a workspace's desktop assignment ([`crate::tx_events`]).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn feature_desktop_handle(&self) -> Arc<crate::desktop::Runtime> {
+        Arc::clone(&self.desktop)
+    }
+
     /// The reverse dispatcher to connected clients, when one is attached.
     #[doc(hidden)]
     #[must_use]
@@ -351,6 +364,40 @@ impl Services {
     #[must_use]
     pub fn feature_secrets(&self) -> &crate::settings::AsyncSecretStore {
         &self.secrets
+    }
+
+    /// The repo cache root new workspaces hydrate from: `.repo-cache` under
+    /// the workspaces parent `workspace.create` resolves now (the same
+    /// startup-pin and `workspace.worktreesLocation` precedence).
+    ///
+    /// # Errors
+    ///
+    /// A configured `workspace.worktreesLocation` that is not absolute or
+    /// cannot be created.
+    #[doc(hidden)]
+    pub fn feature_repo_cache_root(&self) -> intent_core::Result<std::path::PathBuf> {
+        let pinned = self
+            .settings_registry
+            .as_deref()
+            .and_then(|r| r.origin("workspaces.root"))
+            == Some(crate::SettingOrigin::Flag);
+        let location = crate::settings::worktrees_location(&self.effective_settings());
+        let parent =
+            crate::resolve_workspaces_parent(self.workspaces_root.clone(), pinned, &location)?;
+        Ok(intent_git::repo_cache::cache_root_for(&parent))
+    }
+
+    /// The GitHub token to offer git for a network operation against `url`
+    /// (`None` for a non-GitHub or non-HTTPS URL, or when none resolves).
+    /// Never logged.
+    #[doc(hidden)]
+    pub async fn feature_git_token_for_url(&self, url: &str) -> Option<String> {
+        crate::github_git_token_for_url(
+            self.settings_registry.as_deref(),
+            url,
+            self.secret_source(),
+        )
+        .await
     }
 
     /// The configured source-control provider, if any.
@@ -524,7 +571,8 @@ impl Services {
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn set_models_catalog_for_test(&mut self, cache: Arc<ModelCatalogCache>) {
-        self.models_catalog = cache;
+        self.models_catalog =
+            intent_core::request_scope::ProcessLocal::renew(&self.models_catalog, cache);
     }
 }
 
@@ -546,7 +594,13 @@ mod unit_tests {
         let tmp = TempDb::new();
         let bare = services(&tmp).await;
         assert!(bare.feature_assets_root().is_none());
-        assert!(bare.feature_workspaces_root().is_none());
+        let scratch_root = bare
+            .feature_workspaces_root()
+            .expect("an isolated Services owns a scratch workspaces root");
+        assert!(
+            scratch_root.parent().is_some_and(std::path::Path::is_dir),
+            "the scratch root lives in the isolated instance's own dir"
+        );
         assert!(bare.feature_event_bus().is_none());
         assert!(!bare.feature_store_tasks().is_closed());
         assert!(bare.feature_script_monitor_lane().try_lock().is_ok());

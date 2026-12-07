@@ -398,6 +398,20 @@ pub struct Workspace {
     /// `skipWorktree`. Omitted (not `false`) on every other workspace.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain_folder: bool,
+    /// Declared "work is done" flag (§5.1 `Workspace.workDone`): stands in
+    /// for the all-tasks-complete `complete` rung of `displayStatus` while
+    /// the workspace has no counted tasks. Written by `workspace.update
+    /// { workDone }` and by every agent `setStatusMessage` (`true` only with
+    /// `done: true`); clearing `statusMessage` clears it. Omitted (not
+    /// `false`) while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_done: bool,
+    /// Workspace lineage (§5.1 "Workspace lineage"): the workspace this one
+    /// started from. Set only by `workspace.create { parentWorkspaceId }`
+    /// and never changed. May name a deleted workspace; readers treat an id
+    /// naming no visible workspace as no parent. Omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_workspace_id: Option<WorkspaceId>,
     /// Derived, read-only; never persisted (§9.9).
     pub activity: WorkspaceActivity,
     pub attention: WorkspaceAttention,
@@ -764,6 +778,7 @@ pub const WORKSPACE_LIST_ROW_KEYS: &[&str] = &[
     "label",
     "autoArchiveDisabled",
     "plainFolder",
+    "workDone",
     "activity",
     "attention",
     "createdAt",
@@ -1094,13 +1109,12 @@ pub struct TokenUsageTotals {
     pub cost: Option<UsageCost>,
 }
 
-/// Context-window occupancy of a live ACP session (PROTOCOL §5.5), from the
-/// latest `usage_update` notification's required `used`/`size` fields
+/// Context-window occupancy of an agent's ACP session (PROTOCOL §5.5), from
+/// the latest `usage_update` notification's required `used`/`size` fields
 /// (intent-hq/intent#3797). Point-in-time occupancy (input + cache tokens vs.
 /// the model's context window) — a UI signal, never a token-tally input.
-/// Latest-wins per live session, held in-memory only: a daemon restart or an
-/// ACP session recreate drops it and the field disappears until the next
-/// report.
+/// Latest-wins and persisted (intent-hq/intent#10787): it survives a daemon
+/// restart and is cleared on delete and on a fresh-context session recreate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextUsage {
@@ -1110,6 +1124,14 @@ pub struct ContextUsage {
     pub size: u64,
     /// RFC-3339 timestamp of the report this snapshot came from.
     pub updated_at: String,
+    /// RFC-3339 time the provider's prompt cache expires: `updated_at` plus
+    /// [`Self::cache_lifetime_ms`] (intent-hq/intent#10787). Set by the
+    /// service projection; omitted when not computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_expires_at: Option<String>,
+    /// The prompt-cache lifetime used for [`Self::cache_expires_at`], in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_lifetime_ms: Option<u64>,
 }
 
 // serde's `skip_serializing_if` requires a `fn(&T) -> bool` signature.
@@ -1326,6 +1348,9 @@ pub struct RepoScript {
     pub env: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_start: Option<bool>,
+    /// Unknown/extra keys preserved on round-trip to avoid dropping fields other tools add.
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// Per-repository configuration stored in `.intent/config.json` in a repo root.
@@ -1355,6 +1380,12 @@ pub struct RepoConfig {
     /// Script to run when archiving/cleaning up a workspace (runs before worktree removal).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive_script: Option<String>,
+
+    /// Command run in a fresh clone of the daemon's cached copy of this repo
+    /// (download deps, a baseline build) before the clone replaces the cache,
+    /// so copy-on-write workspace checkouts start with those files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_warm_script: Option<String>,
 
     /// Shared script definitions for this repo (bootstrap workspace scripts from config).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1589,6 +1620,11 @@ pub struct WorkspaceCreate {
     /// options or a path the folder cannot live at. `false` / absent keeps
     /// the legacy behavior exactly.
     pub plain_folder: Option<bool>,
+    /// Workspace lineage (§5.1 "Workspace lineage"): the parent workspace.
+    /// The service validates it before any side effect
+    /// (`parent-workspace-not-found`) and persists it on the row. A wire
+    /// `null` reads as absent.
+    pub parent_workspace_id: Option<String>,
     /// Client-supplied correlation id (PROTOCOL §5.1): when present, every
     /// `git:clone:progress` / `git:clone:done` frame this create emits echoes
     /// it as `data.progressId`, and provisioning paths that stream nothing
@@ -1617,6 +1653,18 @@ pub struct WorkspaceCreate {
     /// [`Self::origin`] (such callers clear it to be safe).
     #[serde(rename = "origin")]
     pub origin_request: Option<WorkspaceCreateOriginRequest>,
+}
+
+/// Params of `github.repos.create` (§5.27 "Creating repositories"). The
+/// router validates `owner` / `name` as GitHub slugs before any forge request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubRepoCreate {
+    pub owner: String,
+    pub name: String,
+    /// Absent → `true`.
+    pub private: bool,
+    /// Passed through only when non-blank.
+    pub description: Option<String>,
 }
 
 /// Provenance of a `workspace.create` (see [`WorkspaceCreate::origin`]),
@@ -1810,6 +1858,17 @@ pub struct WorkspaceUpdate {
         deserialize_with = "deserialize_present_field"
     )]
     pub auto_archive_disabled: Option<bool>,
+    /// Declared "work is done" flag (§5.1 `Workspace.workDone`): `true` /
+    /// `false` set it, missing leaves it untouched; an explicit `null` is a
+    /// deserialize error (`-32602`). A call that clears `statusMessage`
+    /// also clears it unless it sets `workDone: true`. Collaborator-editable
+    /// with the rest of the card metadata.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_field"
+    )]
+    pub work_done: Option<bool>,
     /// `Workspace.plainFolder` is create-only (§5.1 "Plain-folder
     /// workspaces"): any `plainFolder` key on an update fails
     /// deserialization (`-32602`, `error.data.code = "invalid-params"`), so
@@ -1821,6 +1880,14 @@ pub struct WorkspaceUpdate {
         deserialize_with = "reject_plain_folder_update"
     )]
     pub plain_folder: Option<serde::de::IgnoredAny>,
+    /// `Workspace.parentWorkspaceId` is create-only (§5.1 "Workspace
+    /// lineage"); rejected like `plainFolder`.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "reject_parent_workspace_update"
+    )]
+    pub parent_workspace_id: Option<serde::de::IgnoredAny>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1905,6 +1972,19 @@ where
 {
     Err(serde::de::Error::custom(
         "plainFolder is set only by workspace.create and cannot be changed",
+    ))
+}
+
+/// `workspace.update` never writes `parentWorkspaceId` (§5.1): reject the
+/// key whatever its value.
+fn reject_parent_workspace_update<'de, D>(
+    _deserializer: D,
+) -> std::result::Result<Option<serde::de::IgnoredAny>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Err(serde::de::Error::custom(
+        "parentWorkspaceId is set only by workspace.create and cannot be changed",
     ))
 }
 
@@ -2379,8 +2459,8 @@ pub struct NoteSetContentResult {
     pub rev: i64,
 }
 
-/// Result of `note.updateMetadata`. Either a normal title/tags update or a
-/// `skipped` response (spec title cannot be modified).
+/// Result of `note.updateMetadata`. `skipped`/`reason` are no longer set; they
+/// stay on the wire shape because older daemons skipped spec renames with them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteUpdateMetadataResult {
@@ -2442,6 +2522,8 @@ pub struct ReadAssetResult {
     pub mime_type: String,
     pub data: String,
     pub size_kb: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_name: Option<String>,
 }
 
 /// MIME types accepted by `note.saveAsset`, paired with their persisted file
@@ -3866,7 +3948,21 @@ pub const AGENT_LIST_NAME_CAP_BYTES: usize = 128;
 /// paging `agent.list` — separate protocol decisions. The response-level
 /// frame fit ([`fit_agent_list_frame`]) is the non-protocol half of that:
 /// it lowers the preview cap per response when the row count demands it.
-pub const AGENT_LIST_ROW_BUDGET_BYTES: usize = 7 * 1024 + 512;
+/// The user-set conversation `goal` (PROTOCOL §5.5 "Conversation goal",
+/// 1–1,000 characters, never truncated) then joined the row so the chat
+/// header and goal strip render from the list without opening each agent.
+/// The worst-case row carries a goal of 1,000 four-byte characters (the
+/// widest printable UTF-8, ≈ 4,010 B serialized): a measured ≈ 11,000 B
+/// worst case, and the budget rose to 11.5 KiB (≈ 7% margin). Only agents
+/// with a goal carry it and typical goals are a sentence or two (an ASCII
+/// goal at the cap adds ≈ 1,010 B). A goal built from control characters
+/// (escaped as 6-byte `\u00XX`) could exceed this; that is not realistic
+/// input, and `agent.list` pages still stop at their 480,000-byte budget.
+/// Its `goalSetBy` attribution (a principal id plus two profile names, each
+/// capped at [`crate::conversation_goal::SET_BY_NAME_CAP_BYTES`], control
+/// characters stripped) adds at most ≈ 600 B and is included in the measured
+/// worst case.
+pub const AGENT_LIST_ROW_BUDGET_BYTES: usize = 11 * 1024 + 512;
 
 /// Response-level byte budget for the serialized `agent.list` rows array
 /// (intent-hq/intent#5531, fourth recurrence of the oversize frame): the
@@ -4006,6 +4102,7 @@ pub const AGENT_LIST_ROW_KEYS: &[&str] = &[
     "waitingOnPrMonitors",
     "turnInFlight",
     "lastStreamActivityAt",
+    "steerable",
     "contextUsage",
     "createdAt",
     "updatedAt",
@@ -4029,6 +4126,8 @@ pub const AGENT_LIST_ROW_KEYS: &[&str] = &[
     "pinned",
     "permissionPolicy",
     "effectivePermissionPolicy",
+    "goal",
+    "goalSetBy",
     "harnessVersion",
     "nodeId",
     "nodeName",
@@ -4195,7 +4294,7 @@ pub fn lift_from_principal_id(metadata: Option<&serde_json::Value>) -> Option<Pr
 /// doctrine text or feature defaults change materially; existing sessions keep their stamped version
 /// for life (no upgrade/migration path). Pre-feature rows backfill to "1.0"
 /// (migration 0096).
-pub const CURRENT_HARNESS_VERSION: &str = "3.14";
+pub const CURRENT_HARNESS_VERSION: &str = "3.22";
 
 /// A harness experiment while it is built: registered and admitted
 /// like a released one, but stamped only through the eval-only override
@@ -4240,7 +4339,7 @@ const fn version_is_newer(a: &str, b: &str) -> bool {
 /// malformed or unknown stamps are never admitted.
 pub const REPOSITORY_GUIDANCE_HARNESS_VERSIONS: &[&str] = &[
     "3.0", "3.1", "3.2", "3.3", "3.4", "3.5", "3.6", "3.7", "3.8", "3.9", "3.10", "3.11", "3.12",
-    "3.13", "3.14",
+    "3.13", "3.14", "3.15", "3.16", "3.17", "3.18", "3.19", "3.20", "3.21", "3.22",
 ];
 
 /// Harness versions that receive monitor-style repository guidance and the
@@ -4248,6 +4347,7 @@ pub const REPOSITORY_GUIDANCE_HARNESS_VERSIONS: &[&str] = &[
 /// of [`REPOSITORY_GUIDANCE_HARNESS_VERSIONS`] (checked at compile time).
 pub const REPOSITORY_MONITOR_GUIDANCE_HARNESS_VERSIONS: &[&str] = &[
     "3.2", "3.3", "3.4", "3.5", "3.6", "3.7", "3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14",
+    "3.15", "3.16", "3.17", "3.18", "3.19", "3.20", "3.21", "3.22",
 ];
 
 const fn const_str_eq(a: &str, b: &str) -> bool {
@@ -4469,6 +4569,16 @@ pub const PROPOSAL_CREATED_WORKSPACES_KEY: &str = "proposalCreatedWorkspaces";
 pub const PROPOSAL_OUTCOME_APPLIED: &str = "applied";
 /// See [`PROPOSAL_OUTCOME_APPLIED`].
 pub const PROPOSAL_OUTCOME_DISMISSED: &str = "dismissed";
+
+/// Metadata key under which answered secret requests are persisted on the
+/// `agent_session.metadata` JSON (PROTOCOL §5.56): a
+/// `requestId -> "provided" | "declined"` map written when the user answers
+/// a card. Holds outcomes only, never a value. Lets every client settle the
+/// card across reloads and daemon restarts without finding the notice row.
+/// Bounded: the writer evicts the oldest entries past its retention cap. No
+/// schema migration — the map rides the existing free-form `metadata`
+/// column. Read back by [`AgentSession::secret_request_resolutions`].
+pub const SECRET_REQUEST_RESOLUTIONS_KEY: &str = "secretRequestResolutions";
 
 /// Metadata key under which the per-conversation seen marker is persisted on
 /// the `agent_session.metadata` JSON (PROTOCOL §5.5): the id of the newest
@@ -4777,6 +4887,20 @@ pub struct AgentSession {
     /// writes never revert it. Applied when the agent's process next starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_policy: Option<String>,
+    /// User-set conversation goal (PROTOCOL §5.5 "Conversation goal"):
+    /// 1–[`crate::conversation_goal::MAX_CHARS`] characters, `None` when
+    /// unset (and then omitted from the wire form). Written only by the
+    /// store's narrow goal writer behind `/goal` and `agent.setGoal`; a user preference like [`Self::pinned`], so it never
+    /// advances `updated_at` and ordinary full-row session writes never
+    /// revert it. Rendered into every outbound turn prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    /// Who wrote [`Self::goal`] (PROTOCOL §5.5 "Conversation goal" →
+    /// "Attribution"); `None` when no goal is set, when the writer was not a
+    /// known principal, or for a goal written before the field existed.
+    /// Written only together with `goal` by the same narrow goal writer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_set_by: Option<crate::conversation_goal::GoalSetBy>,
     /// Harness version this session was stamped with at creation
     /// (intent-hq/monorepo#2459). Immutable for the session's life — a daemon
     /// upgrade never changes it, and there is no upgrade/migration/pinning
@@ -4850,6 +4974,8 @@ impl Default for AgentSession {
             notifications_muted: false,
             pinned: false,
             permission_policy: None,
+            goal: None,
+            goal_set_by: None,
             harness_version: CURRENT_HARNESS_VERSION.to_string(),
             harness_features: None,
             created_at: String::new(),
@@ -4973,6 +5099,28 @@ impl AgentSession {
                             && outcome.as_str().is_some_and(|o| {
                                 o == PROPOSAL_OUTCOME_APPLIED || o == PROPOSAL_OUTCOME_DISMISSED
                             })
+                    })
+                    .map(|(id, outcome)| (id.clone(), outcome.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The answered secret requests persisted under
+    /// [`SECRET_REQUEST_RESOLUTIONS_KEY`]: a
+    /// `requestId -> "provided" | "declined"` map. Entries with an empty id
+    /// or any other outcome are skipped, so seeded metadata cannot read as
+    /// authoritative. Absent key or a non-object value reads as empty.
+    pub fn secret_request_resolutions(&self) -> serde_json::Map<String, serde_json::Value> {
+        self.metadata
+            .as_ref()
+            .and_then(|m| m.get(SECRET_REQUEST_RESOLUTIONS_KEY))
+            .and_then(serde_json::Value::as_object)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|(id, outcome)| {
+                        !id.is_empty() && matches!(outcome.as_str(), Some("provided" | "declined"))
                     })
                     .map(|(id, outcome)| (id.clone(), outcome.clone()))
                     .collect()
@@ -5136,6 +5284,12 @@ pub struct AgentMetadata {
     /// created workspace from an applied card with it. Omitted when empty.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub proposal_created_workspaces: serde_json::Map<String, serde_json::Value>,
+    /// Answered secret requests (PROTOCOL §5.56): a
+    /// `requestId -> "provided" | "declined"` map, mirroring
+    /// [`AgentSession::secret_request_resolutions`]. Clients settle secret
+    /// cards from it. Detail-only. Omitted when empty.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub secret_request_resolutions: serde_json::Map<String, serde_json::Value>,
     /// Per-conversation seen marker (PROTOCOL §5.5): the id of the newest
     /// transcript message the user has seen, advanced monotonically by
     /// `agent.markSeen`. Clients position the "New messages" divider right
@@ -5269,14 +5423,25 @@ pub struct AgentLite {
     pub turn_in_flight: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_stream_activity_at: Option<String>,
+    /// Agent steer (PROTOCOL §5.5 "Steering a running turn"): `true` while
+    /// the agent's live provider session can take a `priority: "steer"`
+    /// message. Stays `false` in [`AgentLite::from_session`] (no runtime
+    /// context) and is overlaid by the service projection.
+    #[serde(default)]
+    pub steerable: bool,
     /// Context-window occupancy from the latest ACP `usage_update`
-    /// (intent-hq/intent#3797, additive): `{ used, size, updatedAt }` —
-    /// latest-wins per live session, in-memory only (a daemon restart drops
-    /// it). Omitted when no live report exists. Stays `None` in
-    /// [`AgentLite::from_session`] (no runtime context) and is overlaid by
-    /// the service projection.
+    /// (intent-hq/intent#3797, additive): `{ used, size, updatedAt,
+    /// cacheExpiresAt?, cacheLifetimeMs? }` — latest-wins, persisted
+    /// (intent-hq/intent#10787). Omitted when no report exists. Stays `None`
+    /// in [`AgentLite::from_session`] and is overlaid by the service
+    /// projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_usage: Option<ContextUsage>,
+    /// The agent's adapter advertised a `compact` command in its latest ACP
+    /// `available_commands_update` (intent-hq/intent#10787, additive).
+    /// Omitted when `false`; overlaid by the service projection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compactable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<SessionStats>,
     pub created_at: String,
@@ -5410,6 +5575,15 @@ pub struct AgentLite {
     /// `remoteAgents.permission`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_permission_policy: Option<String>,
+    /// User-set conversation goal; mirrors [`AgentSession::goal`]. Omitted
+    /// when unset: support is advertised by `conversationGoal: 1`, not by
+    /// this key's presence (PROTOCOL §5.5 "Conversation goal").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    /// Who wrote [`Self::goal`]; mirrors [`AgentSession::goal_set_by`].
+    /// Omitted when absent (PROTOCOL §5.5 "Conversation goal" → "Attribution").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_set_by: Option<crate::conversation_goal::GoalSetBy>,
     /// Harness version the session was stamped with at creation; mirrors
     /// [`AgentSession::harness_version`] (intent-hq/monorepo#2459).
     #[serde(default = "default_harness_version")]
@@ -5479,6 +5653,7 @@ impl AgentLite {
         let pending_proposals = session.pending_proposals();
         let proposal_resolutions = session.proposal_resolutions();
         let proposal_created_workspaces = session.proposal_created_workspaces();
+        let secret_request_resolutions = session.secret_request_resolutions();
         let last_seen_message_id = session.last_seen_message_id().map(str::to_string);
         let is_initial_agent = session.is_initial_agent().then_some(true);
         let sponsor_agent_id = session.sponsor_agent_id().map(str::to_string);
@@ -5503,6 +5678,7 @@ impl AgentLite {
             pending_proposals,
             proposal_resolutions,
             proposal_created_workspaces,
+            secret_request_resolutions,
             last_seen_message_id,
             is_initial_agent,
             sponsor_agent_id,
@@ -5535,8 +5711,10 @@ impl AgentLite {
             waiting_on_pr_monitors: Vec::new(),
             waiting_on_script_monitors: Vec::new(),
             turn_in_flight: false,
+            steerable: false,
             last_stream_activity_at: None,
             context_usage: None,
+            compactable: false,
             stats: session.stats,
             last_activity: Some(session.updated_at.clone()),
             created_at: session.created_at,
@@ -5563,6 +5741,8 @@ impl AgentLite {
             pinned: session.pinned,
             permission_policy: session.permission_policy,
             effective_permission_policy: None,
+            goal: session.goal,
+            goal_set_by: session.goal_set_by,
             harness_version: session.harness_version,
             harness_features: session.harness_features,
             node_id: remote
@@ -5603,7 +5783,8 @@ impl AgentLite {
     /// that only the open-agent (detail) UI reads — `harnessFeatures`,
     /// `effortLevels`, `contextReferences`, `fileBlocks`, `stats`, the
     /// placed agent's `leaseId`, `metadata.pendingProposals`,
-    /// `metadata.proposalResolutions`, `metadata.proposalCreatedWorkspaces` — so an
+    /// `metadata.proposalResolutions`, `metadata.proposalCreatedWorkspaces`,
+    /// `metadata.secretRequestResolutions` — so an
     /// `agent.list` row carries only what list contexts render. Every one of
     /// these is presence-detected on the wire (`skip_serializing_if`), so a
     /// stripped row simply omits the key (absent, never `null`). `agent.list`
@@ -5633,6 +5814,7 @@ impl AgentLite {
         self.metadata.pending_proposals.clear();
         self.metadata.proposal_resolutions.clear();
         self.metadata.proposal_created_workspaces.clear();
+        self.metadata.secret_request_resolutions.clear();
     }
 
     /// List-path preview capping (list-payload cost contract, extending
@@ -5832,6 +6014,9 @@ pub struct AgentCreateExtra {
     /// today's local launch. `null` is rejected rather than read as omitted.
     #[serde(deserialize_with = "crate::placement::present")]
     pub placement: Option<crate::placement::AgentPlacement>,
+    /// `isolated: true` (nodes.md "Isolated sub-agents"): the agent gets its
+    /// own checkout and is never placed in a shared one.
+    pub isolated: Option<bool>,
     /// Internal override for the created session's `nameExplicitlySet` flag.
     /// Not accepted from the wire (`#[serde(skip)]`): `agent_delegate_op`
     /// sets `Some(false)` so a delegated child keeps its task-derived name
@@ -5887,6 +6072,10 @@ pub struct AgentDelegateInput {
     /// rejected rather than read as omitted.
     #[serde(deserialize_with = "crate::placement::present")]
     pub placement: Option<crate::placement::AgentPlacement>,
+    /// `isolated: true` (nodes.md "Isolated sub-agents"): the delegated child gets its
+    /// own checkout and is never placed in a shared one. The
+    /// default of every batch task (an entry's own wins).
+    pub isolated: Option<bool>,
     /// Batch form (PROTOCOL §5.5): a list of tasks to classify and start
     /// together — each entry either a bare task-note id or a
     /// [`BatchTaskEntry::Options`] object carrying per-task
@@ -5962,6 +6151,9 @@ pub struct BatchTaskOptions {
     /// is rejected rather than read as omitted.
     #[serde(default, deserialize_with = "crate::placement::present")]
     pub placement: Option<crate::placement::AgentPlacement>,
+    /// This task's `isolated`, replacing the call's default.
+    #[serde(default)]
+    pub isolated: Option<bool>,
 }
 
 /// Optional `create.*` payload on [`AgentWakeOrCreateInput`] — the fields the
@@ -5993,6 +6185,8 @@ pub struct AgentWakeCreateOptions {
     /// created; an existing assigned agent keeps where it runs.
     #[serde(deserialize_with = "crate::placement::present")]
     pub placement: Option<crate::placement::AgentPlacement>,
+    /// `isolated`, used only when a new agent is created.
+    pub isolated: Option<bool>,
 }
 
 /// Wire input for `agent.wakeOrCreate` (PROTOCOL §5.5, widened by C1d-10a).
@@ -6226,6 +6420,63 @@ pub enum ScriptRunOutcome {
     Interrupted,
 }
 
+/// Who started a script run (`startedBy` on the run's runtime state and
+/// `lastRun`). Omitted when unknown: legacy rows and daemon-initiated runs
+/// (boot restore, `autoStart`). An automatic service restart keeps the
+/// logical run's value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ScriptStartedBy {
+    Agent {
+        #[serde(rename = "agentId")]
+        agent_id: AgentId,
+    },
+    User,
+}
+
+impl ScriptStartedBy {
+    /// The run starter for `caller`: an agent session or a user client.
+    /// The daemon and executor links start nothing on anyone's behalf.
+    #[must_use]
+    pub fn from_caller(caller: Option<&crate::caller::Caller>) -> Option<Self> {
+        use crate::caller::Caller;
+        match caller? {
+            Caller::Agent { agent_id } => Some(Self::Agent {
+                agent_id: agent_id.clone(),
+            }),
+            Caller::Wire { .. } => Some(Self::User),
+            Caller::Daemon | Caller::Executor { .. } | Caller::App(_) => None,
+        }
+    }
+
+    /// [`Self::from_caller`] for the request bound to the current task.
+    #[must_use]
+    pub fn current() -> Option<Self> {
+        Self::from_caller(crate::caller::current_caller().as_ref())
+    }
+}
+
+/// Why a script run, `host.exec` call or terminal ended, when the daemon
+/// knows more than the exit code (intent-hq/intent#9809). Additive wire
+/// field `exitReason`; omitted when no reason is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExitReason {
+    /// The workload memory limit killed a process of the run and the run
+    /// did not succeed.
+    MemoryLimit,
+}
+
+impl ExitReason {
+    /// The `error` text shown for this reason.
+    #[must_use]
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::MemoryLimit => "killed: workload memory limit",
+        }
+    }
+}
+
 /// Compact durable result; full PTY output remains transient.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -6240,6 +6491,11 @@ pub struct ScriptLastRun {
     pub stopped_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<ScriptStartedBy>,
+    /// Why the run ended, when known (intent-hq/intent#9809).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_reason: Option<ExitReason>,
 }
 
 /// Runtime status of a script process (ported from the TS `ScriptStatus`,
@@ -6292,6 +6548,13 @@ pub struct ScriptRuntimeState {
     /// PROTOCOL §5.8); cleared once the script is started or stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previously_running: Option<bool>,
+    /// Who started the current (or latest) run; see [`ScriptStartedBy`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<ScriptStartedBy>,
+    /// Why the process exited, when known (intent-hq/intent#9809); cleared
+    /// on the next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_reason: Option<ExitReason>,
 }
 
 impl Default for ScriptRuntimeState {
@@ -6307,6 +6570,8 @@ impl Default for ScriptRuntimeState {
             error: None,
             detected_url: None,
             previously_running: None,
+            started_by: None,
+            exit_reason: None,
         }
     }
 }
@@ -6384,6 +6649,8 @@ pub enum HookState {
     /// A run signalled dispatch; the owner was woken and the hook terminated.
     Dispatched,
     /// Evicted after a throw/timeout; the owner was woken with the reason.
+    /// A run that failed because the daemon was shutting down is not evicted:
+    /// it is rescheduled and runs again after the restart.
     Evicted,
     /// Cancelled by the owner or from the FE.
     Cancelled,
@@ -7043,6 +7310,9 @@ pub struct BrowserTabSize {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserTab {
+    /// Native navigation only; once set, this tab never migrates or gains automation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub navigation_only: bool,
     pub tab_id: String,
     pub workspace_id: WorkspaceId,
     pub host_client_id: ClientId,
@@ -7076,6 +7346,9 @@ impl BrowserTab {
         input: &BrowserTabInput,
     ) -> serde_json::Map<String, serde_json::Value> {
         let mut changes = serde_json::Map::new();
+        if input.navigation_only && !self.navigation_only {
+            changes.insert("navigationOnly".into(), true.into());
+        }
         if self.workspace_id != input.workspace_id {
             changes.insert(
                 "workspaceId".to_string(),
@@ -7131,6 +7404,7 @@ impl BrowserTab {
     /// daemon-owned host / timestamps untouched.
     pub fn apply_input(&mut self, input: BrowserTabInput) {
         let BrowserTabInput {
+            navigation_only,
             tab_id: _,
             workspace_id,
             url,
@@ -7142,6 +7416,7 @@ impl BrowserTab {
             emulated_size,
             displayed,
         } = input;
+        self.navigation_only |= navigation_only;
         self.workspace_id = workspace_id;
         self.url = url;
         self.requested_url = requested_url;
@@ -7161,6 +7436,9 @@ impl BrowserTab {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserTabInput {
+    /// Native navigation only; once set, this tab never migrates or gains automation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub navigation_only: bool,
     pub tab_id: String,
     pub workspace_id: WorkspaceId,
     pub url: String,
@@ -8890,6 +9168,7 @@ mod tests {
                 Some(m)
             },
             auto_start: Some(true),
+            extra: BTreeMap::new(),
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["name"], "dev");
@@ -8911,6 +9190,7 @@ mod tests {
             cwd: None,
             env: None,
             auto_start: None,
+            extra: BTreeMap::new(),
         };
         let v = serde_json::to_value(&bare).unwrap();
         assert_eq!(v.get("category"), None);
@@ -8933,6 +9213,7 @@ mod tests {
             instructions: Some("Use TypeScript strict mode".to_string()),
             run_script: Some("npm run dev".to_string()),
             archive_script: Some("docker compose down".to_string()),
+            cache_warm_script: Some("make warm-cache".to_string()),
             scripts: Some(vec![RepoScript {
                 name: "build".to_string(),
                 command: "npm run build".to_string(),
@@ -8941,6 +9222,7 @@ mod tests {
                 cwd: None,
                 env: None,
                 auto_start: None,
+                extra: BTreeMap::new(),
             }]),
             extra: {
                 let mut m = BTreeMap::new();
@@ -8954,6 +9236,7 @@ mod tests {
         assert_eq!(v["instructions"], "Use TypeScript strict mode");
         assert_eq!(v["runScript"], "npm run dev");
         assert_eq!(v["archiveScript"], "docker compose down");
+        assert_eq!(v["cacheWarmScript"], "make warm-cache");
         assert_eq!(v["scripts"][0]["name"], "build");
         assert_eq!(v["scripts"][0]["mode"], "command");
         assert_eq!(v["customKey"], "customValue");

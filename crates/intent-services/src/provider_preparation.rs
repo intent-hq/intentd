@@ -176,7 +176,10 @@ impl Preparation {
 fn eligible(provider: &ProviderConfig, settings: &SettingsFile) -> bool {
     PROVIDERS.contains(&provider.id)
         && provider.npx_only_package.is_some()
-        && !crate::agent_ops::provider_is_disabled(provider.id, settings.providers.enabled.as_ref())
+        && !crate::agent_ops::provider_is_disabled(
+            provider.id,
+            crate::provider_enablement::ProviderEnablement::of(settings),
+        )
         && intent_providers::gated_reason(provider).is_none()
         && !(provider.npx_only_honors_path_override
             && intent_providers::resolve_npx_only_override(
@@ -400,7 +403,8 @@ impl Drop for ChildGroup {
         let held = self.held.take();
         let pid = self.pid;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
+            // caller-binding: allow — reaps a child process from Drop; never reaches a capability gate
+            intent_core::caller::spawn_detached_on(&runtime, async move {
                 crate::acp_adapter::reap_child(&mut child, pid).await;
                 drop(held);
             });

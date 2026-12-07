@@ -18,11 +18,12 @@ use crate::error::{Error, Result};
 use crate::model::{
     AuthStatus, Branch, BranchRules, CheckRun, CheckState, Comment, CommentAnchor, Issue,
     IssueQuery, MergeGroupFailedCheck, MergeMethod, MergeOptions, MergeOutcome, MergeQueueEntry,
-    MergeQueueRemoval, MergeRequirementSignals, Mergeability, NewPullRequest, Page, PageParams,
-    PrAncestry, PrAncestryIdentity, PrInvolvement, PrObservation, PrPatch, PrQuery, PrState,
-    PullRequest, PullRequestFile, PullRequestFilesPage, PullRequestReview, RateLimitStatus, Repo,
-    RepoRef, Review, ReviewComment, ReviewDecision, ReviewThread, ReviewThreadComment,
-    ReviewThreadTally, ReviewVerdict, RollupCheck, RollupCheckKind, ScCapabilities, UserIdentity,
+    MergeQueueRemoval, MergeRequirementSignals, Mergeability, NewPullRequest, NewRepo, OpenPrFiles,
+    OpenPrFilesListing, Page, PageParams, PrAncestry, PrAncestryIdentity, PrInvolvement,
+    PrObservation, PrPatch, PrQuery, PrState, PullRequest, PullRequestFile, PullRequestFilesPage,
+    PullRequestReview, RateLimitStatus, Repo, RepoOwner, RepoOwnerKind, RepoRef, Review,
+    ReviewComment, ReviewDecision, ReviewThread, ReviewThreadComment, ReviewThreadTally,
+    ReviewVerdict, RollupCheck, RollupCheckKind, ScCapabilities, UserIdentity,
 };
 use crate::SourceControl;
 
@@ -413,6 +414,12 @@ fn rest_per_page(limit: u8) -> u64 {
 /// same count heuristic the prior single-page branch listing used (a final
 /// exactly-full page costs one extra empty fetch; GitHub's `Link` header is not
 /// surfaced by octocrab's generic `get`).
+/// `GET /user/orgs` page size for `github.repos.owners`.
+const OWNER_ORG_PAGE_SIZE: usize = 100;
+/// Safety bound on `GET /user/orgs` pages (1,000 organizations), which keeps
+/// the `github.repos.owners` reply under the read payload budget.
+const OWNER_ORG_MAX_PAGES: usize = 10;
+
 fn rest_next_cursor(page: u64, fetched: usize, per_page: u64) -> Option<String> {
     if per_page > 0 && fetched as u64 == per_page {
         Some((page + 1).to_string())
@@ -1280,6 +1287,60 @@ fn without_merge_queue_selections(query: &str) -> String {
         .replace(MERGE_QUEUE_TIMELINE_SELECTION, "")
 }
 
+/// One page of a repository's open PRs with their changed paths, for the
+/// overlapping-PR report: at most 100 PRs (most recently updated first) and
+/// 100 files each, 10,100 nodes and one point of the GraphQL quota.
+const OPEN_PR_FILES_QUERY: &str = r"
+query ListOpenPrFiles($owner: String!, $repo: String!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}) {
+      totalCount
+      nodes { number title url baseRefName changedFiles files(first:100) { nodes { path } } }
+    }
+  }
+}";
+
+/// Map [`OPEN_PR_FILES_QUERY`]'s `pullRequests` connection.
+fn parse_open_pr_files(connection: &Value) -> Result<OpenPrFilesListing> {
+    let invalid = |what: &str| Error::Decode(format!("open PR listing: {what}"));
+    let nodes = connection
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("missing nodes"))?;
+    let total = connection
+        .get("totalCount")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid("missing totalCount"))?;
+    let mut prs = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let text = |key: &str| node.get(key).and_then(Value::as_str).map(str::to_string);
+        let number = node
+            .get("number")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid("PR without a number"))?;
+        let files: Vec<String> = node
+            .pointer("/files/nodes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.get("path").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let changed = node.get("changedFiles").and_then(Value::as_u64);
+        prs.push(OpenPrFiles {
+            number,
+            title: text("title").unwrap_or_default(),
+            url: text("url").unwrap_or_default(),
+            base_branch: text("baseRefName").ok_or_else(|| invalid("PR without a base"))?,
+            files_complete: changed.is_some_and(|c| c <= files.len() as u64),
+            files,
+        });
+    }
+    Ok(OpenPrFilesListing {
+        complete: total <= prs.len() as u64,
+        prs,
+    })
+}
+
 /// The PR monitor's folded per-poll read ([`SourceControl::pr_observation`]):
 /// [`MERGE_REQUIREMENTS_QUERY`]'s selections plus the [`PullRequest`]
 /// fields, the last window of reviews, the review-thread tally and the
@@ -2081,6 +2142,75 @@ impl SourceControl for GitHubSourceControl {
         map_repo(v)
     }
 
+    async fn list_repo_owners(&self) -> Result<Vec<RepoOwner>> {
+        let user = self.get_user().await?;
+        let mut owners = vec![RepoOwner {
+            login: user.login,
+            kind: RepoOwnerKind::User,
+            avatar_url: user.avatar_url,
+        }];
+        for page_no in 1..=OWNER_ORG_MAX_PAGES {
+            let params: Vec<(&str, String)> = vec![
+                ("per_page", OWNER_ORG_PAGE_SIZE.to_string()),
+                ("page", page_no.to_string()),
+            ];
+            let v: Value = self.client().get("/user/orgs", Some(&params)).await?;
+            let items: Vec<Value> = serde_json::from_value(v)?;
+            let fetched = items.len();
+            for item in items {
+                let org: dto::UserFull = serde_json::from_value(item)?;
+                if let Some(login) = org.login.filter(|l| !l.is_empty()) {
+                    owners.push(RepoOwner {
+                        login,
+                        kind: RepoOwnerKind::Organization,
+                        avatar_url: org.avatar_url,
+                    });
+                }
+            }
+            if fetched < OWNER_ORG_PAGE_SIZE {
+                break;
+            }
+        }
+        Ok(owners)
+    }
+
+    async fn create_repo(&self, input: NewRepo) -> Result<Repo> {
+        let mut body = json!({
+            "name": input.name,
+            "private": input.private,
+            "auto_init": true,
+        });
+        if let Some(description) = input
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            body["description"] = json!(description);
+        }
+        let login = self.get_user().await?.login;
+        // The authenticated account uses `POST /user/repos`; any other owner
+        // is an organization (`POST /orgs/{owner}/repos`).
+        let route = if RepoRef::new(&input.owner, &input.name) == RepoRef::new(&login, &input.name)
+        {
+            "/user/repos".to_string()
+        } else {
+            format!("/orgs/{}/repos", input.owner)
+        };
+        match self.client().post::<_, Value>(route, Some(&body)).await {
+            Ok(v) => map_repo(v),
+            // Only a `422` may mean "taken", and only when the repository
+            // can then be read; GitHub's error text is never parsed.
+            Err(octocrab::Error::GitHub { ref source, .. })
+                if source.status_code.as_u16() == 422
+                    && self.get_repo(&input.owner, &input.name).await.is_ok() =>
+            {
+                Err(Error::NameTaken(format!("{}/{}", input.owner, input.name)))
+            }
+            Err(e) => Err(Error::from(e)),
+        }
+    }
+
     async fn list_remote_branches(
         &self,
         owner: &str,
@@ -2182,9 +2312,10 @@ impl SourceControl for GitHubSourceControl {
             // queries through `/search/issues` (parity with the FE
             // `searchGitHubPullRequests`).
             let state = match query.state {
+                Some(PrState::Open) => "open",
                 Some(PrState::Closed) => "closed",
                 Some(PrState::Merged) => "merged",
-                _ => "open",
+                None => "all",
             };
             let scope = search_scope(repo, &query.extra_repos);
             let items = self
@@ -2543,6 +2674,31 @@ impl SourceControl for GitHubSourceControl {
             Ok(map_branch_rules(&v))
         })
         .await
+    }
+
+    async fn open_pr_files(
+        &self,
+        repo: &RepoRef,
+    ) -> Result<Option<std::sync::Arc<OpenPrFilesListing>>> {
+        let listing = crate::open_pr_files_cache::read(self.cache_scope.clone(), repo, async {
+            let payload = json!({
+                "query": OPEN_PR_FILES_QUERY,
+                "variables": { "owner": repo.owner, "repo": repo.name },
+            });
+            let data = graphql_data(
+                self.graphql_accounted_as(&payload, crate::traffic::Operation::Discovery)
+                    .await?,
+            )?;
+            let connection = data
+                .pointer("/repository/pullRequests")
+                .filter(|c| !c.is_null())
+                .ok_or_else(|| {
+                    Error::NotFound(format!("repository {}/{}", repo.owner, repo.name))
+                })?;
+            Ok(std::sync::Arc::new(parse_open_pr_files(connection)?))
+        })
+        .await?;
+        Ok(Some(listing))
     }
 
     async fn pr_observation(&self, repo: &RepoRef, number: u64) -> Result<Option<PrObservation>> {

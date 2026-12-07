@@ -33,6 +33,7 @@ fn provider(id: &str, status: ProviderStatus, models: &[&str]) -> ProviderCapabi
         visible: true,
         status,
         models: models.iter().map(|m| (*m).to_owned()).collect(),
+        model_labels: std::collections::BTreeMap::new(),
         models_stale: false,
     }
 }
@@ -43,6 +44,7 @@ fn report(
     providers: Vec<ProviderCapability>,
 ) -> MachineCapabilities {
     MachineCapabilities {
+        resources: None,
         platform,
         intentd_version: "0.11.87".into(),
         capacity: MachineCapacity {
@@ -50,6 +52,8 @@ fn report(
             agent_cap: 4,
             charged_memory_bytes: 0,
             memory_budget_bytes: None,
+            reclaimable_agents: 0,
+            host_memory_short: None,
         },
         providers,
         disabled_providers: vec![],
@@ -70,7 +74,7 @@ fn machine(id: &str, caps: Option<MachineCapabilities>) -> ExposedMachine {
         platform: caps.as_ref().map(|c| c.platform),
         observed_at: caps.as_ref().map(|c| c.observed_at.clone()),
         capabilities: caps,
-        state: RemoteMachineState::Disconnected,
+        state: RemoteMachineState::Standby,
         added_at: "2026-10-01T00:00:00Z".into(),
         last_connected_at: None,
         node_protocol: None,
@@ -430,6 +434,7 @@ async fn model_unavailable_without_a_model_names_the_provider_status() {
 /// the machine.
 fn report_disabling(providers: Vec<ProviderCapability>, disabled: &[&str]) -> MachineCapabilities {
     MachineCapabilities {
+        resources: None,
         disabled_providers: disabled.iter().map(|id| (*id).to_owned()).collect(),
         ..report(MAC, FRESH, providers)
     }
@@ -601,11 +606,58 @@ async fn no_capacity_names_the_limit_of_one_full_machine() {
     assert_eq!(data["retryable"], true);
 }
 
+/// A machine at a limit that reports idle local agents takes them back
+/// before it refuses, so it stays a candidate.
+#[tokio::test]
+async fn a_full_machine_with_idle_local_agents_stays_a_candidate() {
+    let mut count = report(MAC, FRESH, claude(&["opus"]));
+    count.capacity.running_agents = 4;
+    count.capacity.reclaimable_agents = 1;
+    let mut memory = report(MAC, FRESH, claude(&["opus"]));
+    memory.capacity.charged_memory_bytes = 8 << 30;
+    memory.capacity.memory_budget_bytes = Some(8 << 30);
+    memory.capacity.host_memory_short = Some(true);
+    memory.capacity.reclaimable_agents = 2;
+    let fake = Fake::new(vec![
+        machine("count", Some(count)),
+        machine("memory", Some(memory)),
+    ]);
+    let chosen = select(&fake, request(&remote(), Some("opus")))
+        .await
+        .unwrap();
+    assert_eq!(chosen, ["count", "memory"]);
+}
+
+/// Over the memory budget, a machine whose host still has headroom admits
+/// (the budget only denies when the host is short), so it stays a
+/// candidate. An older machine that omits the fact is refused as before.
+#[tokio::test]
+async fn an_over_budget_machine_with_host_headroom_stays_a_candidate() {
+    let over = |short: Option<bool>| {
+        let mut caps = report(MAC, FRESH, claude(&["opus"]));
+        caps.capacity.running_agents = 1;
+        caps.capacity.charged_memory_bytes = 47 << 30;
+        caps.capacity.memory_budget_bytes = Some(40 << 30);
+        caps.capacity.host_memory_short = short;
+        caps
+    };
+    let fake = Fake::new(vec![
+        machine("headroom", Some(over(Some(false)))),
+        machine("short", Some(over(Some(true)))),
+        machine("older", Some(over(None))),
+    ]);
+    let chosen = select(&fake, request(&remote(), Some("opus")))
+        .await
+        .unwrap();
+    assert_eq!(chosen, ["headroom"]);
+}
+
 #[tokio::test]
 async fn no_capacity_lists_each_full_machine_and_its_limit() {
     let mut count = report(MAC, FRESH, claude(&["opus"]));
     count.capacity.running_agents = 4;
     let mut memory = report(MAC, FRESH, claude(&["opus"]));
+    memory.capacity.running_agents = 1;
     memory.capacity.charged_memory_bytes = 8 << 30;
     memory.capacity.memory_budget_bytes = Some(8 << 30);
     let fake = Fake::new(vec![
@@ -1099,6 +1151,11 @@ fn stable_help_lists_identity_only_in_the_users_order() {
     assert!(reference.contains(
         "\n  ws.agent.machineModels(nodeId?, { provider?, model? }?) → { machines }  // Experimental."
     ));
+    assert!(
+        reference.contains("`standby` (ready on demand"),
+        "{reference}"
+    );
+    assert!(!reference.contains("`disconnected`"), "{reference}");
     assert!(reference.contains("To run an agent on one, pass `placement"));
     assert!(reference.contains("`ws.agent.setModel` can switch it"));
     assert_eq!(reference.lines().last(), Some(REMOTE_LONG_COMMANDS_HINT));
@@ -1108,7 +1165,11 @@ fn stable_help_lists_identity_only_in_the_users_order() {
             "2026-10-30",
             "signed-in",
             "opus",
-            "connected",
+            // A machine line's live state; the lookup's doc line names the
+            // state values, so the bare word may appear.
+            ", connected",
+            ", unreachable",
+            "needs an Intent update",
             "last seen",
             "d-gone",
         ] {
@@ -1676,4 +1737,70 @@ fn help_lists_machines_and_cloud_entries_in_the_saved_order() {
         only_cloud.contains("1. \"E2B\" (cloudMachineId `e2b`"),
         "{only_cloud}"
     );
+}
+
+/// Harness 3.16: the prompt text says the backend places agents by the
+/// user's machine strategy, `ws.help("agent")` still shows each machine's
+/// load, and the lookup's
+/// line documents `load` and `local`. The identity list is unchanged and
+/// the text still carries no live facts.
+#[test]
+fn load_aware_help_points_at_each_machines_load() {
+    let mut mac = machine(
+        "d-mac",
+        Some(report(
+            MAC,
+            FRESH,
+            vec![provider("claude-code", ProviderStatus::SignedIn, &["opus"])],
+        )),
+    );
+    mac.name = "Mac mini".into();
+    let rows = [mac];
+    let inputs = PlacementHelpInputs::new(&rows, &|_| false);
+    let text = load_aware_machines_help(&inputs).unwrap();
+    assert_eq!(
+        text,
+        "Remote placement (experimental): machines exposed to this backend:\n\
+         Listed in the user's order of preference. You need not pick one: the backend places agents by the user's machine strategy.\n\
+         1. \"Mac mini\" (nodeId `d-mac`, macos/aarch64)\n\
+         Before you choose a machine, provider or model for a remote agent, confirm it with `ws.agent.machineModels(nodeId?, { provider?, model? }?)`: each machine's state, sign-in status, full model list and load. How to place one: `ws.help(\"agent\")`.\n\
+         On a remote machine, run anything over 30 s with `ws.script.start`; shell background jobs never wake you."
+    );
+    let stable = stable_machines_help(&inputs).unwrap();
+    assert!(
+        text.len() <= stable.len(),
+        "3.16's prompt text stays within 3.15's length (context budget)"
+    );
+    assert_eq!(
+        text.lines().nth(2),
+        stable.lines().nth(2),
+        "the identity list is 3.15's"
+    );
+
+    let reference = load_aware_machines_reference(&inputs).unwrap();
+    assert!(reference.starts_with(&format!(
+        "Remote placement (experimental): machines exposed to this backend:\n{LOAD_PREFERENCE_LINE}\n1. \"Mac mini\""
+    )));
+    for doc in [
+        "→ { machines, local? }  // Experimental.",
+        "`standby` (ready on demand",
+        "`load: { runningAgents, agentCap, cpuPercent?, memoryUsedBytes?, memoryTotalBytes?, loadAveragePercent? }`",
+        "`runningAgents` (this backend's agents there)",
+        "`local` is this backend's host in the same shape, counting every agent it runs",
+        "the whole host's CPU use",
+        "has no `load`",
+        "the backend places agents itself",
+    ] {
+        assert!(reference.contains(doc), "{doc} missing: {reference}");
+    }
+    assert!(!reference.contains("`disconnected`"), "{reference}");
+    assert!(reference.contains("To run an agent on one, pass `placement"));
+    assert_eq!(reference.lines().last(), Some(REMOTE_LONG_COMMANDS_HINT));
+    for live in [FRESH, "2026-10-30", "signed-in", "opus", "last seen"] {
+        assert!(!text.contains(live), "{live} in {text}");
+        assert!(!reference.contains(live), "{live} in {reference}");
+    }
+    let empty = PlacementHelpInputs::new(&[], &|_| false);
+    assert_eq!(load_aware_machines_help(&empty), None);
+    assert_eq!(load_aware_machines_reference(&empty), None);
 }

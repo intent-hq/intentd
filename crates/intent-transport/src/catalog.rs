@@ -22,7 +22,7 @@ use std::sync::OnceLock;
 #[cfg(test)]
 mod node_mode_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// JSON-RPC error code for a request the bound principal may not make:
 /// a non-administrator calling a method outside [`COLLABORATOR_METHODS`],
@@ -35,7 +35,7 @@ pub const FORBIDDEN_ERROR_MESSAGE: &str = "Forbidden";
 
 /// Router methods (canonical, dispatched via `router::dispatch`).
 ///
-/// These are the 315 canonical methods routed through the per-namespace dispatch matches in
+/// These are the 334 canonical methods routed through the per-namespace dispatch matches in
 /// `router.rs` (aliases are listed separately in `METHOD_ALIASES`; the dispatch
 /// arms match both canonical and alias spellings). Every method here is guaranteed
 /// to return `-32601 Method not found` when the method name is unknown, or a domain
@@ -54,6 +54,7 @@ pub const ROUTER_METHODS: &[&str] = &[
     "agent.appendMessage",
     "agent.cancelDelete",
     "agent.cancelSubscriptions",
+    "agent.compact",
     "agent.completeOnce",
     "agent.create",
     "agent.delegate",
@@ -72,6 +73,7 @@ pub const ROUTER_METHODS: &[&str] = &[
     "agent.getSession",
     "agent.getSessionStats",
     "agent.getSubscriptions",
+    "agent.handOff",
     "agent.importSession",
     "agent.importableSessions.list",
     "agent.list",
@@ -88,14 +90,18 @@ pub const ROUTER_METHODS: &[&str] = &[
     "agent.reportToParent",
     "agent.resolveInterrupted",
     "agent.resolveProposal",
+    "agent.resolveRpcProposal",
     "agent.respondPermission",
     "agent.restore",
     "agent.retire",
     "agent.retry",
+    "agent.retrySetup",
+    "agent.rpcMethods",
     "agent.sendMessage",
     "agent.sendQueuedMessageNow",
     "agent.sendQueuedMessagesNow",
     "agent.sendToTask",
+    "agent.setGoal",
     "agent.setModel",
     "agent.stop",
     "agent.subscribe",
@@ -105,6 +111,41 @@ pub const ROUTER_METHODS: &[&str] = &[
     "agent.wakeOrCreate",
     "agent.workers.list",
     "agent.workers.stop",
+    "app.approve",
+    "app.audit.list",
+    "app.complete",
+    "app.exec.run",
+    "app.fs.delete",
+    "app.fs.list",
+    "app.fs.mkdir",
+    "app.fs.read",
+    "app.fs.stat",
+    "app.fs.write",
+    "app.get",
+    "app.install",
+    "app.list",
+    "app.models.list",
+    "app.network.fetch",
+    "app.notify",
+    "app.pendingPermissions",
+    "app.readBundle",
+    "app.respondPermission",
+    "app.revoke",
+    "app.secrets.dismiss",
+    "app.secrets.forget",
+    "app.secrets.list",
+    "app.secrets.provide",
+    "app.secrets.request",
+    "app.session.close",
+    "app.session.grantPath",
+    "app.session.open",
+    "app.storage.delete",
+    "app.storage.get",
+    "app.storage.list",
+    "app.storage.set",
+    "app.uninstall",
+    "app.workspaces.get",
+    "app.workspaces.list",
     "client.list",
     "cloudMachines.configure",
     "cloudMachines.kill",
@@ -216,8 +257,10 @@ pub const ROUTER_METHODS: &[&str] = &[
     "github.relatedRepos.list",
     "github.replyReviewComment",
     "github.repoConfig.get",
+    "github.repos.create",
     "github.repos.get",
     "github.repos.list",
+    "github.repos.owners",
     "github.repos.search",
     "github.resolveThread",
     "github.revoke",
@@ -238,6 +281,7 @@ pub const ROUTER_METHODS: &[&str] = &[
     "identity.getUser",
     "identity.revoke",
     "identity.select",
+    "input.autocomplete",
     "linear.authStatus",
     "linear.createIssue",
     "linear.getIssue",
@@ -299,6 +343,11 @@ pub const ROUTER_METHODS: &[&str] = &[
     "principal.list",
     "principal.me",
     "principal.revokeSelf",
+    "providers.authFlow.cancel",
+    "providers.authFlow.deliverCallback",
+    "providers.authFlow.start",
+    "providers.authFlow.status",
+    "providers.authFlow.submitCode",
     "providers.catalog",
     "providers.profiles.create",
     "providers.profiles.delete",
@@ -321,6 +370,7 @@ pub const ROUTER_METHODS: &[&str] = &[
     "remoteMachines.refresh",
     "remoteMachines.remove",
     "remoteMachines.setOrder",
+    "remoteMachines.setStrategy",
     "repo.list",
     "repo.remove",
     "repo.warmCache",
@@ -375,6 +425,8 @@ pub const ROUTER_METHODS: &[&str] = &[
     "sourceControl.cancelAuth",
     "sourceControl.checkout.branches",
     "sourceControl.checkout.capture",
+    "sourceControl.checkout.createProject",
+    "sourceControl.checkout.namespaces",
     "sourceControl.checkout.project",
     "sourceControl.checkout.projects",
     "sourceControl.checkout.release",
@@ -403,6 +455,10 @@ pub const ROUTER_METHODS: &[&str] = &[
     "specialist.list",
     "stats.getRateHistory",
     "stats.getUsage",
+    "storage.delete",
+    "storage.runCleanup",
+    "storage.scan",
+    "storage.status",
     "system.capabilities",
     "task.assignAgent",
     "task.convertBlocks",
@@ -430,6 +486,9 @@ pub const ROUTER_METHODS: &[&str] = &[
     "unsloth.stop",
     "voice.getWorkspaceVocabulary",
     "voice.transcribe",
+    "voice.whisperModels.delete",
+    "voice.whisperModels.download",
+    "voice.whisperModels.list",
     "workspace.archive",
     "workspace.cancelDelete",
     "workspace.cleanup",
@@ -507,7 +566,7 @@ pub(crate) fn canonical_method(method: &str) -> &str {
 
 /// Fast-path methods (intercepted before `router::dispatch`).
 ///
-/// These 55 methods are handled by dedicated fast-path modules (`events.rs`,
+/// These 56 methods are handled by dedicated fast-path modules (`events.rs`,
 /// `client.rs`, `drafts.rs`, `browser.rs`, `host.rs`, `control.rs`,
 /// `pairing.rs`, `server.rs`, `invite.rs`, `presence.rs`) before reaching the main router. They share the same JSON-RPC
 /// envelope validation but are dispatched earlier in the connection task for
@@ -516,6 +575,8 @@ pub(crate) fn canonical_method(method: &str) -> &str {
 #[cfg(test)]
 pub(crate) const FASTPATH_METHODS: &[&str] = &[
     "agent.workers.subscribe",
+    "app.session.attach",
+    "backends.report",
     "browser.closeTab",
     "browser.exec",
     "browser.listTabs",
@@ -594,6 +655,7 @@ pub(crate) const NOTIFICATIONS: &[&str] = &[
 /// echoes the client's result back to the original caller.
 #[cfg(test)]
 pub(crate) const REVERSE_METHODS: &[&str] = &[
+    "backends.relayCall",
     "browser.exec",
     "desktop.control",
     "host.openExternal",
@@ -627,13 +689,15 @@ pub(crate) const REVERSE_METHODS: &[&str] = &[
 /// PR-monitor deletion, and `agent.replaceMessages` — it persists
 /// client-supplied user rows verbatim, so a non-owner could forge
 /// `fromPrincipalId` attribution; collaborators keep
-/// `agent.editAndRegenerate` for the edit flow. The golden test in
-/// `catalog/tests.rs` freezes the refused remainder so a new method must be
-/// classified explicitly. Manager-only creation and saved-script operations
+/// `agent.editAndRegenerate` for the edit flow. The golden
+/// `tests/goldens/method_access.txt` freezes every method's guest class, so a
+/// new method shows up refused in review and an allowlist change shows up as
+/// a changed row. Manager-only creation and saved-script operations
 /// are admitted here and checked against current workspace roles in services.
 pub const COLLABORATOR_METHODS: &[(&str, &str)] = &[
     ("agent.appendMessage", "Steer: appends a row to a workspace agent conversation; the caller's principal is stamped on user rows and, for a collaborator member, a user row's content carries the sender preamble (other roles byte-identical). Workspace-scoped, no host reach."),
     ("agent.cancelSubscriptions", "Steer: cancels an agent's own event subscriptions / delegation groups. Agent-scoped bookkeeping, no host reach."),
+    ("agent.compact", "Steer: compacts an agent's context, then sends an optional message; same callers as agent.sendMessage. Writes a compaction notice row."),
     ("agent.create", "Manager: creates agents with workspace-scoped configuration; services check the durable role and reject protected overrides."),
     ("agent.dismissQuestions", "Steer: dismisses an agent's pending structured questions. Agent-scoped state only."),
     ("agent.editAndRegenerate", "Steer: edits a user message and regenerates from it; the edited content carries the collaborator sender preamble. Conversation write, workspace-scoped."),
@@ -647,6 +711,7 @@ pub const COLLABORATOR_METHODS: &[(&str, &str)] = &[
     ("agent.getSession", "Read: an agent's ACP session summary. Agent-scoped."),
     ("agent.getSessionStats", "Read: token/turn counters for one agent. Usage read."),
     ("agent.getSubscriptions", "Read: an agent's active event subscriptions. Agent-scoped."),
+    ("agent.handOff", "Steer: creates a successor agent with a first message, moves PR monitors, watches and task to it, and retires the source. Agent lifecycle."),
     ("agent.list", "Read: agents of a workspace. Membership-filtered in the service layer."),
     ("agent.listActive", "Read: active agents across visible workspaces. Membership-filtered in the service layer."),
     ("agent.listInterrupted", "Read: agents interrupted by a daemon restart. Membership-filtered in the service layer."),
@@ -665,6 +730,7 @@ pub const COLLABORATOR_METHODS: &[(&str, &str)] = &[
     ("agent.sendQueuedMessageNow", "Steer: promotes a queued message. Queue write, agent-scoped."),
     ("agent.sendQueuedMessagesNow", "Steer: sends a visible ready queue snapshot as one batch. Queue write, agent-scoped."),
     ("agent.sendToTask", "Steer: messages the agent assigned to a task note. Same as sendMessage, sender preamble included."),
+    ("agent.setGoal", "Steer: sets or removes an agent's conversation goal; same callers as agent.sendMessage. Writes a notice row stamped with the caller's principal."),
     ("agent.setModel", "Steer: switches an agent's model among the catalog (decided: allowed). No credential access."),
     ("agent.stop", "Steer: stops an agent turn (decided: allowed)."),
     ("agent.subscribe", "Client boot: subscribes to an agent's events (fast path when no eventTypes). Delivery is narrowed by the collaborator event allowlist."),
@@ -822,6 +888,8 @@ pub const COLLABORATOR_METHODS: &[(&str, &str)] = &[
     ("skill.list", "Client boot: available skills for the composer. Names and descriptions only."),
     ("sourceControl.checkout.branches", "Original native socket and durable target-host Owner/Member; original connection, project, credential and private-cache authority through final delivery."),
     ("sourceControl.checkout.capture", "Pre-workspace acquisition: original native socket and current durable target-host Owner/Member, never guest collaboration authority."),
+    ("sourceControl.checkout.createProject", "Original native socket and durable target-host Owner/Member; one project create in a namespace under the original connection and credential; the created project joins the capture."),
+    ("sourceControl.checkout.namespaces", "Original native socket and durable target-host Owner/Member; original connection and search-scoped bounded cursor."),
     ("sourceControl.checkout.project", "Original native socket and durable target-host Owner/Member; exact configured instance and target project under original credential continuity."),
     ("sourceControl.checkout.projects", "Original native socket and durable target-host Owner/Member; original connection and search-scoped bounded cursor."),
     ("sourceControl.checkout.release", "Original-socket release only; cannot retire another connection's checkout lease."),
@@ -897,6 +965,74 @@ pub(crate) fn collaborator_may_call(method: &str) -> bool {
         .contains(canonical_method(method))
 }
 
+/// Intent apps (PROTOCOL §5.60, Labs) — the default-deny allowlist of an
+/// app connection at approved level 1 ("Default"). The same inbound
+/// chokepoint as [`COLLABORATOR_METHODS`] applies it, before every classify
+/// and dispatch path; an app connection is never checked against the
+/// collaborator list. Exact names: no alias canonicalisation. Frozen by the
+/// golden in `catalog/tests.rs`.
+pub const APP_LEVEL1_METHODS: &[&str] = &[
+    "app.storage.delete",
+    "app.storage.get",
+    "app.storage.list",
+    "app.storage.set",
+    "principal.me",
+];
+
+/// Level 2 ("App features"): level 1 plus notifications, model calls and
+/// workspace read. The service layer checks the `notifications` / `models` /
+/// `workspaceRead` feature grants.
+pub const APP_LEVEL2_METHODS: &[&str] = &[
+    "app.complete",
+    "app.models.list",
+    "app.notify",
+    "app.storage.delete",
+    "app.storage.get",
+    "app.storage.list",
+    "app.storage.set",
+    "app.workspaces.get",
+    "app.workspaces.list",
+    "principal.me",
+];
+
+/// Level 3 ("Full access", M3): level 2 plus the privileged methods. Each
+/// also needs its feature and its granted scope, checked by the service.
+pub const APP_LEVEL3_METHODS: &[&str] = &[
+    "app.complete",
+    "app.exec.run",
+    "app.fs.delete",
+    "app.fs.list",
+    "app.fs.mkdir",
+    "app.fs.read",
+    "app.fs.stat",
+    "app.fs.write",
+    "app.models.list",
+    "app.network.fetch",
+    "app.notify",
+    "app.secrets.list",
+    "app.secrets.request",
+    "app.storage.delete",
+    "app.storage.get",
+    "app.storage.list",
+    "app.storage.set",
+    "app.workspaces.get",
+    "app.workspaces.list",
+    "principal.me",
+];
+
+/// Whether an app connection bound at `level` may call `method`. Exact
+/// match on the raw wire name; any other level (none exist) refuses all.
+#[must_use]
+pub(crate) fn app_may_call(level: u8, method: &str) -> bool {
+    let list = match level {
+        1 => APP_LEVEL1_METHODS,
+        2 => APP_LEVEL2_METHODS,
+        3 => APP_LEVEL3_METHODS,
+        _ => return false,
+    };
+    list.contains(&method)
+}
+
 /// Additional workspace management and shared execution methods for current host
 /// members. Host/account administration and collaboration credentials stay excluded.
 /// Services still validate the referenced workspace, resource and actor; fast paths
@@ -956,8 +1092,10 @@ pub(crate) const MEMBER_METHODS: &[&str] = &[
     "github.relatedRepos.list",
     "github.replyReviewComment",
     "github.repoConfig.get",
+    "github.repos.create",
     "github.repos.get",
     "github.repos.list",
+    "github.repos.owners",
     "github.repos.search",
     "github.resolveThread",
     "github.unresolveThread",
@@ -967,6 +1105,7 @@ pub(crate) const MEMBER_METHODS: &[&str] = &[
     "host.executionContext",
     "host.providerAuthStatus",
     "host.providerDiscovery",
+    "input.autocomplete",
     "linear.createIssue",
     "linear.getIssue",
     "linear.listIssues",
@@ -1011,6 +1150,9 @@ pub(crate) const MEMBER_METHODS: &[&str] = &[
     "terminal.write",
     "voice.getWorkspaceVocabulary",
     "voice.transcribe",
+    "voice.whisperModels.delete",
+    "voice.whisperModels.download",
+    "voice.whisperModels.list",
     "workspace.archive",
     "workspace.cancelDelete",
     "workspace.cleanup",
@@ -1049,6 +1191,263 @@ pub(crate) const MEMBER_METHODS: &[&str] = &[
 pub(crate) fn member_may_call(method: &str) -> bool {
     collaborator_may_call(method) || MEMBER_METHODS.contains(&canonical_method(method))
 }
+
+/// Methods the Assistant's generic `ws.rpc` path refuses even with the
+/// user's approval (`-32003`, `data.code: "forbidden-to-agent"`). Each entry
+/// is `(canonical method, reason)`. The golden
+/// `tests/goldens/agent_rpc_classes.txt` freezes every method's agent class,
+/// so a new method is classified explicitly.
+///
+/// Rules: credential and access administration; anything that answers a
+/// prompt, approval, permission or secret request (the Assistant must never
+/// approve its own actions); anything that changes agent features, approval
+/// or safety settings; owner-only transport surfaces that have their own
+/// agent tools.
+pub const AGENT_FORBIDDEN_METHODS: &[(&str, &str)] = &[
+    (
+        "agent.compact",
+        "Compaction is the user's resume-cost choice; agents cannot compact an agent.",
+    ),
+    (
+        "agent.dismissQuestions",
+        "Answers the user's pending question cards.",
+    ),
+    (
+        "agent.handOff",
+        "Handing off is the user's resume-cost choice; an agent cannot hand off itself or another agent.",
+    ),
+    ("agent.resolveProposal", "Answers an approval card."),
+    (
+        "agent.resolveRpcProposal",
+        "Approves the Assistant's own held calls.",
+    ),
+    ("agent.respondPermission", "Answers a permission prompt."),
+    (
+        "agent.setGoal",
+        "The conversation goal is the user's; one agent cannot set another agent's goal.",
+    ),
+    (
+        "backends.report",
+        "Only owner apps report their own backends.",
+    ),
+    (
+        "browser.closeTab",
+        "Owner browser surface; agents use ws.browser.",
+    ),
+    (
+        "browser.exec",
+        "Owner browser surface; agents use ws.browser.",
+    ),
+    (
+        "browser.listTabs",
+        "Owner browser surface; agents use ws.browser.",
+    ),
+    (
+        "browser.navigateTab",
+        "Owner browser surface; agents use ws.browser.",
+    ),
+    (
+        "browser.removeTab",
+        "Owner browser surface; agents use ws.browser.",
+    ),
+    (
+        "browser.syncTabs",
+        "Owner browser surface; agents use ws.browser.",
+    ),
+    (
+        "browser.upsertTab",
+        "Owner browser surface; agents use ws.browser.",
+    ),
+    ("cloudMachines.configure", "Stores a provider API key."),
+    (
+        "desktop.getState",
+        "Owner desktop-control surface; agents use ws.desktop.",
+    ),
+    (
+        "desktop.respondPermission",
+        "Answers a desktop-control consent prompt.",
+    ),
+    (
+        "desktop.revoke",
+        "Owner desktop-control surface; agents use ws.desktop.",
+    ),
+    ("desktop.setPermission", "Grants desktop-control consent."),
+    (
+        "executor.invite.create",
+        "Mints a node invite (access administration).",
+    ),
+    ("executor.mint", "Mints an executor credential."),
+    ("executor.revoke", "Revokes an executor credential."),
+    ("github.cancelAuth", "Drives a forge sign-in flow."),
+    ("github.connect", "Connects a forge credential."),
+    (
+        "github.identityProof.create",
+        "Creates a forge identity proof.",
+    ),
+    (
+        "github.identityProof.delete",
+        "Deletes a forge identity proof.",
+    ),
+    (
+        "github.repos.create",
+        "Creating a repository is a host owner's action (repo-create-owner-only).",
+    ),
+    (
+        "github.repos.owners",
+        "Repository creation is a host owner's action (repo-create-owner-only).",
+    ),
+    ("github.revoke", "Revokes a forge credential."),
+    ("host.exec", "Owner shell surface; agents use ws.host."),
+    (
+        "host.execStream",
+        "Owner shell surface; agents use ws.host.",
+    ),
+    (
+        "host.execStream.cancel",
+        "Owner shell surface; agents use ws.host.",
+    ),
+    (
+        "host.execStream.write",
+        "Owner shell surface; agents use ws.host.",
+    ),
+    (
+        "host.invite.create",
+        "Mints a host invite (access administration).",
+    ),
+    (
+        "host.invite.list",
+        "Returns live invite links (access credentials).",
+    ),
+    (
+        "host.invite.revoke",
+        "Revokes a host invite (access administration).",
+    ),
+    (
+        "host.members.remove",
+        "Removes a host member (access administration).",
+    ),
+    ("identity.cancelAuth", "Drives a sign-in flow."),
+    ("identity.connect", "Connects an account credential."),
+    ("identity.revoke", "Revokes an account credential."),
+    ("identity.select", "Switches the account credential."),
+    ("mcp.oauth.delete", "Deletes stored MCP OAuth credentials."),
+    ("mcp.oauth.get", "Reads stored MCP OAuth credentials."),
+    ("mcp.oauth.list", "Lists stored MCP OAuth credentials."),
+    ("mcp.oauth.set", "Writes stored MCP OAuth credentials."),
+    ("pairing.getInfo", "Returns pairing credentials."),
+    ("pairing.getSelfInfo", "Returns pairing credentials."),
+    ("principal.revokeSelf", "Revokes a principal credential."),
+    (
+        "providers.authFlow.cancel",
+        "Drives a provider sign-in flow.",
+    ),
+    (
+        "providers.authFlow.deliverCallback",
+        "Delivers a provider OAuth callback.",
+    ),
+    (
+        "providers.authFlow.start",
+        "Drives a provider sign-in flow.",
+    ),
+    (
+        "providers.authFlow.status",
+        "Reads provider sign-in flow state.",
+    ),
+    (
+        "providers.authFlow.submitCode",
+        "Submits a provider sign-in verification code.",
+    ),
+    ("providers.profiles.create", "Stores provider credentials."),
+    ("providers.profiles.update", "Stores provider credentials."),
+    ("push.createLink", "Mints a push credential."),
+    ("push.revokeLink", "Revokes a push credential."),
+    ("remoteMachines.add", "Stores a remote machine credential."),
+    ("remoteMachines.claim", "Redeems a remote machine invite."),
+    ("secret.dismiss", "Answers a secret request."),
+    ("secret.forget", "Deletes a stored secret."),
+    (
+        "secret.provide",
+        "Answers a secret request with a secret value.",
+    ),
+    ("server.pairingInfo", "Returns pairing credentials."),
+    ("server.rotateToken", "Rotates the access token."),
+    (
+        "settings.reset",
+        "Changes agent features, approval or safety settings.",
+    ),
+    (
+        "settings.update",
+        "Changes agent features, approval or safety settings.",
+    ),
+    ("sourceControl.cancelAuth", "Drives a forge sign-in flow."),
+    (
+        "sourceControl.connect",
+        "Connects a forge credential (a PAT would ride the card).",
+    ),
+    (
+        "sourceControl.gitlab.childGit.set",
+        "Changes which credential child git uses.",
+    ),
+    (
+        "sourceControl.identityProof.create",
+        "Creates a forge identity proof.",
+    ),
+    (
+        "sourceControl.identityProof.delete",
+        "Deletes a forge identity proof.",
+    ),
+    ("sourceControl.revoke", "Revokes a forge credential."),
+    ("system.gitCredential", "Returns a git credential."),
+    (
+        "terminal.write",
+        "Raw terminal input; agents use ws.terminal.",
+    ),
+    (
+        "workspace.invite.create",
+        "Mints a workspace invite (access administration).",
+    ),
+    (
+        "workspace.invite.list",
+        "Returns live invite links (access credentials).",
+    ),
+    (
+        "workspace.invite.revoke",
+        "Revokes a workspace invite (access administration).",
+    ),
+    (
+        "workspace.members.add",
+        "Adds a workspace member (access administration).",
+    ),
+    (
+        "workspace.members.remove",
+        "Removes a workspace member (access administration).",
+    ),
+    (
+        "workspace.members.setRole",
+        "Changes a member role (access administration).",
+    ),
+];
+
+/// Connection-stateful methods the agent path cannot serve (`-32601`,
+/// `data.code: "unsupported-on-agent-path"`), on top of every
+/// [`PayloadClass::Subscription`] method and every `*.subscribe` /
+/// `*.unsubscribe` channel. Each entry is `(canonical method, reason)`.
+pub const AGENT_UNSUPPORTED_METHODS: &[(&str, &str)] = &[
+    (
+        "app.session.attach",
+        "Binds an app connection (first request only).",
+    ),
+    ("client.hello", "Binds a client connection."),
+    ("drafts.clear", "Needs a client.hello binding."),
+    ("drafts.get", "Needs a client.hello binding."),
+    ("drafts.set", "Needs a client.hello binding."),
+    ("invite.accept", "Unauthenticated invite endpoint only."),
+    ("invite.challenge", "Unauthenticated invite endpoint only."),
+    ("invite.inspect", "Unauthenticated invite endpoint only."),
+    ("invite.prove", "Unauthenticated invite endpoint only."),
+    ("note.presence.update", "Connection presence lease."),
+    ("presence.update", "Connection presence lease."),
+];
 
 /// The reported `daemonMode` (`client.hello` `server.daemonMode`, the
 /// `host.status` and `pairing.getInfo` results): the running process's mode,
@@ -1311,6 +1710,7 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     mutation("agent.appendMessage", "Appends a conversation row."),
     mutation("agent.cancelDelete", "Cancels a pending agent deletion."),
     mutation("agent.cancelSubscriptions", "Cancels an agent's event subscriptions."),
+    mutation("agent.compact", "Compacts an agent's context, then sends a message."),
     mutation("agent.completeOnce", "One-shot model completion; spends tokens."),
     mutation("agent.create", "Creates an agent."),
     mutation("agent.delegate", "Creates and starts a delegated agent."),
@@ -1329,6 +1729,7 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     bounded("agent.getSession", "One ACP session summary."),
     bounded("agent.getSessionStats", "Token and turn counters."),
     bounded("agent.getSubscriptions", "One agent's event subscriptions."),
+    mutation("agent.handOff", "Creates a successor agent and retires the source."),
     mutation("agent.importSession", "Imports a provider session as a new agent with its history."),
     mutation("agent.importableSessions.list", "Starts each provider's adapter to list its sessions (side effect); page capped at 200."),
     bounded("agent.list", "Agents of one workspace."),
@@ -1345,14 +1746,18 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     mutation("agent.reportToParent", "Posts a report to the parent agent."),
     mutation("agent.resolveInterrupted", "Resumes or dismisses an interrupted agent."),
     mutation("agent.resolveProposal", "Applies or rejects an agent proposal."),
+    mutation("agent.resolveRpcProposal", "Approves (runs) or rejects the Assistant's held daemon calls."),
     mutation("agent.respondPermission", "Answers a permission prompt."),
     mutation("agent.restore", "Restores a retired agent."),
     mutation("agent.retire", "Retires an agent."),
     mutation("agent.retry", "Retries a failed turn."),
+    mutation("agent.retrySetup", "Runs a remote agent's failed setup again."),
+    bounded("agent.rpcMethods", "This daemon's agent classes for the Assistant's ws.rpc."),
     mutation("agent.sendMessage", "Sends a message and starts a turn."),
     mutation("agent.sendQueuedMessageNow", "Promotes a queued message."),
     mutation("agent.sendQueuedMessagesNow", "Sends the queue as one batch."),
     mutation("agent.sendToTask", "Messages a task's agent."),
+    mutation("agent.setGoal", "Sets or removes the conversation goal."),
     mutation("agent.setModel", "Switches the agent model."),
     mutation("agent.stop", "Stops the running turn."),
     subscription("agent.subscribe", "Registers an agent event or collection subscription; the seq-0 snapshot is listed in SNAPSHOT_CHANNELS."),
@@ -1363,6 +1768,43 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     bounded("agent.workers.list", "Background workers of one agent."),
     mutation("agent.workers.stop", "Stops a background worker."),
     subscription("agent.workers.subscribe", "Registers a worker subscription; the seq-0 snapshot is listed in SNAPSHOT_CHANNELS."),
+    mutation("app.approve", "Approves an app for its installed bundle hash."),
+    bounded("app.audit.list", "One page of an app's audit rows (at most 500, each with a summary of at most 1024 chars)."),
+    mutation("app.complete", "App one-shot model completion; spends tokens."),
+    mutation("app.exec.run", "Runs one command for an app (M3); stdout and stderr are capped at 1 MiB each."),
+    mutation("app.fs.delete", "Deletes a path inside an app's granted roots."),
+    bounded("app.fs.list", "One page of a directory listing (at most 1000 entries)."),
+    mutation("app.fs.mkdir", "Creates a directory inside an app's granted roots."),
+    bulk("app.fs.read", Some("length"), 16 * 1024 * 1024, "One file range for an app, at most 16 MiB before base64."),
+    bounded("app.fs.stat", "One path's metadata."),
+    mutation("app.fs.write", "Writes a file inside an app's granted roots (at most 16 MiB)."),
+    bounded("app.get", "One installed app record."),
+    mutation("app.install", "Installs or replaces an app bundle in the library."),
+    bounded("app.list", "The installed app records."),
+    bounded("app.models.list", "The one-shot providers and their cached models, for an app."),
+    mutation("app.network.fetch", "One HTTP request for an app (M3) in its granted origins; the body is capped at 16 MiB."),
+    mutation("app.notify", "Validates and rate-limits an app notification."),
+    bounded("app.pendingPermissions", "The open app permission prompts (at most 2 per app)."),
+    bulk("app.readBundle", None, 16 * 1024 * 1024, "One installed bundle file, whole (at most 16 MiB before base64)."),
+    mutation("app.respondPermission", "Answers an app permission prompt."),
+    mutation("app.revoke", "Revokes an app approval and ends its session."),
+    mutation("app.secrets.dismiss", "Ends a pending app secret request without a value."),
+    mutation("app.secrets.forget", "Drops provided app secret values."),
+    bounded("app.secrets.list", "The granted secret names of an app (at most 16), never a value."),
+    mutation("app.secrets.provide", "Stores an app secret value in memory."),
+    mutation("app.secrets.request", "Asks the user for an app secret value."),
+    mutation("app.session.attach", "Narrows a fresh connection to an app principal."),
+    mutation("app.session.close", "Ends an app session."),
+    mutation("app.session.grantPath", "Adds a session-only path grant for an app."),
+    mutation("app.session.open", "Opens an app session and mints its token."),
+    mutation("app.storage.delete", "Deletes one app storage key."),
+    bounded("app.storage.get", "One app storage value (at most 256 KiB)."),
+    bounded("app.storage.list", "One page of app storage keys (at most 1000 of 256 bytes)."),
+    mutation("app.storage.set", "Writes one app storage key."),
+    mutation("app.uninstall", "Removes an app, its files and its storage."),
+    bounded("app.workspaces.get", "Read-only metadata of one workspace, for an app."),
+    bounded("app.workspaces.list", "One page of read-only workspace metadata, for an app (at most 200)."),
+    mutation("backends.report", "An owner app reports the backends it holds credentials for (no tokens)."),
     mutation("browser.closeTab", "Closes a tab."),
     mutation("browser.exec", "Reverse RPC that drives the client browser."),
     bounded("browser.listTabs", "Browser tab registry."),
@@ -1488,8 +1930,10 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     proxy("github.relatedRepos.list", None, "Fork and upstream of one repository. Single object, no page."),
     mutation("github.replyReviewComment", "Replies to a review comment."),
     proxy("github.repoConfig.get", None, "Repository config file at a ref. Single object, no page."),
+    mutation("github.repos.create", "Creates a GitHub repository with an initial commit."),
     proxy("github.repos.get", None, "One repository. Single object, no page."),
     proxy("github.repos.list", Some("limit"), "Accessible repositories. One GitHub page."),
+    proxy("github.repos.owners", None, "The user and its organizations, at most 10 GitHub pages."),
     proxy("github.repos.search", Some("limit"), "Repository search results. One GitHub page."),
     mutation("github.resolveThread", "Resolves a review thread."),
     mutation("github.revoke", "Revokes the GitHub token."),
@@ -1533,6 +1977,7 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     bounded("identity.getUser", "The selected identity."),
     mutation("identity.revoke", "Revokes an identity."),
     mutation("identity.select", "Selects the active identity."),
+    mutation("input.autocomplete", "Draft continuation from a model; spends tokens."),
     mutation("invite.accept", "Accepts an invite."),
     mutation("invite.challenge", "Issues an invite challenge."),
     bounded("invite.inspect", "One invite preview."),
@@ -1602,6 +2047,17 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     bounded("principal.list", "Known principals."),
     bounded("principal.me", "The calling principal."),
     mutation("principal.revokeSelf", "Revokes the caller's own access."),
+    mutation("providers.authFlow.cancel", "Cancels a provider sign-in flow."),
+    mutation(
+        "providers.authFlow.deliverCallback",
+        "Delivers a provider OAuth callback.",
+    ),
+    mutation("providers.authFlow.start", "Starts a provider sign-in flow."),
+    bounded("providers.authFlow.status", "Active provider sign-in flow."),
+    mutation(
+        "providers.authFlow.submitCode",
+        "Submits a provider sign-in code.",
+    ),
     bounded("providers.catalog", "Provider catalog."),
     mutation("providers.profiles.create", "Writes provider profiles."),
     mutation("providers.profiles.delete", "Writes provider profiles."),
@@ -1624,6 +2080,7 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     mutation("remoteMachines.refresh", "Dials a machine and refreshes its capabilities report."),
     mutation("remoteMachines.remove", "Removes an exposed machine."),
     mutation("remoteMachines.setOrder", "Saves the user's order of the places agents run."),
+    mutation("remoteMachines.setStrategy", "Saves whether agents start in the user's order or on the least busy place."),
     bounded("repo.list", "Known repositories."),
     mutation("repo.remove", "Removes a repository."),
     mutation("repo.warmCache", "Warms a repository cache."),
@@ -1680,6 +2137,8 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     mutation("sourceControl.cancelAuth", "Cancels a forge sign-in."),
     proxy("sourceControl.checkout.branches", Some("limit"), "Forge branches. One forge page."),
     mutation("sourceControl.checkout.capture", "Leases a checkout read session."),
+    mutation("sourceControl.checkout.createProject", "Creates a GitLab project with an initial commit."),
+    proxy("sourceControl.checkout.namespaces", Some("limit"), "Forge namespaces. One forge page."),
     proxy("sourceControl.checkout.project", None, "One forge project. Single object, no page."),
     proxy("sourceControl.checkout.projects", Some("limit"), "Forge projects. One forge page."),
     mutation("sourceControl.checkout.release", "Releases a checkout read session."),
@@ -1708,6 +2167,10 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     bounded("specialist.list", "Specialist catalog."),
     bounded("stats.getRateHistory", "Rate-limit history."),
     bounded("stats.getUsage", "Usage counters."),
+    mutation("storage.delete", "Deletes prioritized storage items."),
+    mutation("storage.runCleanup", "Runs proactive storage cleanup."),
+    mutation("storage.scan", "Triggers a background storage scan."),
+    bounded("storage.status", "Disk space history and reclaimable storage inventory."),
     bounded("system.capabilities", "Daemon capability flags."),
     bounded("system.gitCredential", "One scoped git credential for the helper."),
     mutation("system.requestUpdate", "Requests a daemon update."),
@@ -1737,9 +2200,12 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     mutation("terminal.resize", "Resizes a terminal."),
     mutation("terminal.write", "Writes terminal input."),
     bounded("unsloth.status", "Local model server status."),
-    mutation("unsloth.stop", "Stops the local model server."),
+    mutation("unsloth.stop", "Stops local model servers, or one model's server."),
     bounded("voice.getWorkspaceVocabulary", "Workspace vocabulary hints."),
     mutation("voice.transcribe", "Transcribes audio with a model; spends tokens."),
+    mutation("voice.whisperModels.delete", "Deletes a local Whisper model file."),
+    mutation("voice.whisperModels.download", "Starts a local Whisper model download."),
+    bounded("voice.whisperModels.list", "The fixed local Whisper model catalog with download state."),
     mutation("workspace.archive", "Archives a workspace."),
     mutation("workspace.cancelDelete", "Cancels a workspace deletion."),
     mutation("workspace.cleanup", "Cleans up workspace files."),

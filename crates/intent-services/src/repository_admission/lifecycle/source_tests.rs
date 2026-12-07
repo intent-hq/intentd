@@ -330,7 +330,7 @@ async fn subscriptions_exist_before_the_real_worktree_wait() {
     let registry = registry(f).await;
     let original = owner(f, false).await;
     let physical = FixtureOriginOwner::new(&registry, original.caller().clone()).unwrap();
-    let locks = services.worktree_locks.clone();
+    let locks = (*services.worktree_locks).clone();
     let path = f.path.clone();
     let (started, ready) = oneshot::channel();
     let (release, released) = oneshot::channel();
@@ -550,7 +550,7 @@ async fn cancelling_lock_wait_and_unknown_owner_ticket_cannot_leak_authority() {
     let registry = registry(f).await;
     let original = owner(f, false).await;
     let physical = FixtureOriginOwner::new(&registry, original.caller().clone()).unwrap();
-    let locks = services.worktree_locks.clone();
+    let locks = (*services.worktree_locks).clone();
     let path = f.path.clone();
     let (started, ready) = oneshot::channel();
     let (release, released) = oneshot::channel();
@@ -1228,7 +1228,7 @@ mod precise_registered_tests {
     async fn precise_registered_subscription_precedes_actual_worktree_wait() {
         let f = RegisteredFixture::new().await;
         let scope = McpRequestContext::capture(&f.context);
-        let locks = f.services.worktree_locks.clone();
+        let locks = (*f.services.worktree_locks).clone();
         let path = f.f.path.clone();
         let (entered, entry) = oneshot::channel();
         let (release, released) = oneshot::channel();

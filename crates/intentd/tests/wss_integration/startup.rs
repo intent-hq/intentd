@@ -137,6 +137,10 @@ fn launch_with_handshake(dir: &Path, gate: &Path, advertised: bool) -> (GuardedC
             .env("INTENTD_TAILCAT_BIN", dir.join("tailcat-fixture"))
             .env("INTENTD_TEST_PROXY_PORT", proxy_port.trim());
     }
+    let step_gate = dir.join("step-gate");
+    if step_gate.exists() {
+        command.env("INTENTD_TEST_PREPARING_STEP_GATE", step_gate);
+    }
     let service_gate = dir.join("service-gate");
     if service_gate.exists() {
         command.env("INTENTD_TEST_SETTINGS_WS_START_GATE", service_gate);
@@ -943,4 +947,119 @@ async fn sigusr2_during_preparation_is_retained_until_ready_and_stop_wins() {
             }
         }
     }
+}
+
+/// A database one migration behind this build, with a WAL its last run never
+/// checkpointed: the next startup must replay that WAL and then migrate.
+/// Assumes the newest embedded migration is an ordinary up migration that
+/// applies on top of the others.
+async fn leftover_wal_one_migration_behind(dir: &Path) {
+    let source = dir.join("source");
+    std::fs::create_dir(&source).unwrap();
+    let db = source.join("intentd.db");
+    let embedded = intent_store::embedded_migrator();
+    let last = embedded.iter().map(|m| m.version).max().unwrap();
+    let behind = sqlx::migrate::Migrator::with_migrations(
+        embedded
+            .iter()
+            .filter(|m| m.version != last)
+            .cloned()
+            .collect(),
+    );
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&db)
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+        )
+        .await
+        .unwrap();
+    sqlx::query("PRAGMA wal_autocheckpoint = 0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    behind.run(&pool).await.unwrap();
+    // Copy while the pool is open: closing it would checkpoint the WAL away.
+    for suffix in ["", "-wal"] {
+        std::fs::copy(
+            source.join(format!("intentd.db{suffix}")),
+            dir.join(format!("intentd.db{suffix}")),
+        )
+        .unwrap();
+    }
+    assert!(std::fs::metadata(dir.join("intentd.db-wal")).unwrap().len() > 0);
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn named_preparing_steps_are_reported_while_they_run() {
+    let dir = common::test_tempdir_in("/tmp", "startup-steps-");
+    leftover_wal_one_migration_behind(dir.path()).await;
+    let gate_path = dir.path().join("gate");
+    let listener = UnixListener::bind(&gate_path).unwrap();
+    let steps = UnixListener::bind(dir.path().join("step-gate")).unwrap();
+    let (mut child, port) = launch(dir.path(), &gate_path);
+    let mut preparation = barrier(&listener, b'p').await;
+    let mut ws = connect_ws(port, startup_client_config(dir.path())).await;
+    let before = call(&mut ws, "system.startupStatus", json!({})).await;
+    assert_eq!(before["result"]["phase"], "preparing");
+    assert!(before["result"].get("preparingStep").is_none(), "{before}");
+    preparation.write_u8(b'c').await.unwrap();
+
+    let socket = dir.path().join("intentd.sock");
+    for (stage, name) in [(b'r', "recoveringDatabase"), (b'm', "migratingDatabase")] {
+        let mut step = barrier(&steps, stage).await;
+        let status = call(&mut ws, "system.startupStatus", json!({})).await;
+        let result = &status["result"];
+        assert_eq!(result["phase"], "preparing", "{status}");
+        assert_eq!(result["preparingStep"], name, "{status}");
+        assert!(result.get("progress").is_none(), "{status}");
+        assert!(result.get("estimatedRemainingMs").is_none(), "{status}");
+        assert!(
+            result["progressAgeMs"].as_u64().unwrap() <= result["phaseElapsedMs"].as_u64().unwrap()
+        );
+        let rejected = call(&mut ws, "workspace.list", json!({})).await;
+        assert_eq!(
+            rejected["error"]["data"]["startup"]["preparingStep"], name,
+            "{rejected}"
+        );
+        assert_eq!(
+            uds_call(&socket, "system.startupStatus").await["result"]["preparingStep"],
+            name
+        );
+        step.write_u8(b'c').await.unwrap();
+    }
+
+    // Ready handoff retires the bootstrap seat.
+    timeout(common::daemon_startup_timeout(), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(Some(frame)))) => {
+                    assert_eq!(frame.reason, "Startup complete; reconnect");
+                    break;
+                }
+                Some(Ok(Message::Ping(data))) => ws.send(Message::Pong(data)).await.unwrap(),
+                other => panic!("handoff closes bootstrap seat: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("daemon becomes ready after the named steps");
+    let ready = uds_call(&socket, "system.startupStatus").await;
+    assert_eq!(ready["result"]["phase"], "ready", "{ready}");
+    assert!(ready["result"].get("preparingStep").is_none(), "{ready}");
+    let log = std::fs::read_to_string(dir.path().join("startup.log")).unwrap();
+    assert!(log.contains("replayed the leftover SQLite WAL"), "{log}");
+    assert!(
+        log.contains("finished applying database migrations"),
+        "{log}"
+    );
+    child.signal(nix::sys::signal::Signal::SIGTERM).unwrap();
+    assert!(child
+        .wait_with_timeout(intentd_test_support::test_timeout(Duration::from_secs(20)))
+        .unwrap()
+        .unwrap()
+        .success());
 }

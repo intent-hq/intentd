@@ -276,7 +276,7 @@ async fn queue_merge_retry_metadata_preserves_answers_and_authenticates_each_con
         host_role: HostRole::Member,
     };
     let stamped = with_caller(caller, async {
-        crate::principal_ops::stamp_principal_attribution(Some(supplied.clone()))
+        crate::principal_ops::stamp_principal_attribution_for_test(Some(supplied.clone()))
             .unwrap()
             .unwrap()
     })
@@ -306,7 +306,7 @@ async fn queue_merge_retry_metadata_preserves_answers_and_authenticates_each_con
     assert!(stamped[MERGED_MESSAGE_METADATA_KEY][2].is_null());
     for malformed in [json!({}), json!(["bad"]), json!([1]), json!(null)] {
         assert!(
-            crate::principal_ops::stamp_principal_attribution(Some(json!({
+            crate::principal_ops::stamp_principal_attribution_for_test(Some(json!({
                 "mergedMessageMetadata":malformed
             })))
             .is_err()
@@ -1020,7 +1020,7 @@ async fn submission_correlation_projects_aliases_and_live_merge_target() {
 async fn submission_correlation_strips_forged_metadata_at_all_ingress() {
     let forged = json!({"submissionIds":["victim"],"recoverySources":[{"messageId":"victim"}],
         "mergedMessageMetadata":[{"submissionIds":["victim"],"recoverySources":[{}]}]});
-    let stamped = crate::principal_ops::stamp_principal_attribution(Some(forged.clone()))
+    let stamped = crate::principal_ops::stamp_principal_attribution_for_test(Some(forged.clone()))
         .unwrap()
         .unwrap();
     assert!(stamped.get("submissionIds").is_none());
@@ -1227,4 +1227,65 @@ async fn queue_attachments_and_prepend_attachments_are_merge_barriers() {
             assert!(!entries[0].can_merge_pending(&entries[1]));
         }
     }
+}
+
+/// A secret notice (PROTOCOL §5.56) is stamped with the answering user's
+/// principal, but it is never merged with that user's queued text: merged,
+/// one row's metadata hides the other's (the notice, or the user's words).
+#[tokio::test]
+async fn queue_merge_keeps_secret_notices_separate() {
+    let (_tmp, svc, ws) = setup().await;
+    let agent = create_agent(&svc, &ws, "Merge").await;
+    let notice = |id: &str, kind: &str| {
+        svc.enqueue_message_with_id(
+            &agent,
+            Some(id.into()),
+            "User declined the secret.".into(),
+            None,
+            None,
+            Some(json!({
+                "type": kind,
+                "source": "system",
+                "requestId": format!("sec-{id}"),
+                "name": "KEY",
+                "fromPrincipalId": "a",
+            })),
+            None,
+            false,
+            MessageOrigin::User,
+        )
+        .0
+    };
+    let typed = enqueue(&svc, &agent, "typed", "a", "get rid of the card");
+    let declined = notice("declined", "secret_declined");
+    assert_ne!(declined.id, typed.id);
+    let provided = notice("provided", "secret_provided");
+    assert_ne!(provided.id, declined.id);
+    let after = enqueue(&svc, &agent, "after", "a", "thanks");
+    assert_ne!(after.id, provided.id);
+    let queue = svc.queue_snapshot(&agent);
+    assert_eq!(queue.len(), 4, "{queue:?}");
+    assert_eq!(queue[0]["content"], "get rid of the card");
+    assert_eq!(queue[3]["content"], "thanks");
+
+    let other = create_agent(&svc, &ws, "NoticeFirst").await;
+    let first = svc
+        .enqueue_message_with_id(
+            &other,
+            Some("n1".into()),
+            "User declined the secret.".into(),
+            None,
+            None,
+            Some(json!({
+                "type": "secret_declined", "source": "system",
+                "requestId": "sec-n1", "name": "KEY", "fromPrincipalId": "a",
+            })),
+            None,
+            false,
+            MessageOrigin::User,
+        )
+        .0;
+    let typed = enqueue(&svc, &other, "typed-after", "a", "and another thing");
+    assert_ne!(typed.id, first.id, "typed text never joins a queued notice");
+    assert_eq!(svc.queue_snapshot(&other).len(), 2);
 }

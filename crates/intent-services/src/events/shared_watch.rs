@@ -1290,6 +1290,7 @@ fn spawn_registrar(
     let tx = Arc::new(tx);
     #[cfg(target_os = "linux")]
     let feedback = Arc::downgrade(&tx);
+    // request-scope: allow — the file-watcher OS thread, started once per process, never from a request
     std::thread::spawn(move || {
         let demux_sinks = Arc::clone(&sinks);
         let make = move || {

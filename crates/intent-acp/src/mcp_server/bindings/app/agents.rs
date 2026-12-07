@@ -12,7 +12,9 @@ use std::sync::Arc;
 use intent_core::{AgentId, AgentLite, AgentStatus, Workspace, WorkspaceApi, WorkspaceId};
 use serde_json::{json, Value};
 
-use crate::mcp_server::bindings::{map_err, opt_bool, opt_i64, opt_str, strip_agent_hidden_fields};
+use crate::mcp_server::bindings::{
+    agent_links, map_err, opt_bool, opt_i64, opt_str, strip_agent_hidden_fields,
+};
 
 pub(crate) const PRELUDE: &str = r"
     globalThis.ws = globalThis.ws || {};
@@ -185,6 +187,7 @@ async fn list(api: &Arc<dyn WorkspaceApi>, args: &Value) -> Result<Value, String
 
             // Build thread info (metadata-only, no transcript)
             let task_note_id = agent.metadata.task_note_id.as_ref().map(|id| id.0.clone());
+            let (link, markdown_link) = agent_links(ws.id.as_str(), agent.id.as_str(), &agent.name);
             threads.push(json!({
                 "workspaceId": ws.id.0,
                 "workspaceTitle": &ws.title,
@@ -197,6 +200,8 @@ async fn list(api: &Arc<dyn WorkspaceApi>, args: &Value) -> Result<Value, String
                 "createdAt": agent.created_at,
                 "updatedAt": agent.updated_at,
                 "lastActivity": agent.last_activity,
+                "link": link,
+                "markdownLink": markdown_link,
             }));
         }
     }
@@ -278,7 +283,7 @@ async fn read_conversation(api: &Arc<dyn WorkspaceApi>, args: &Value) -> Result<
 }
 
 /// Read an already-resolved target; each namespace validates its own scope first.
-pub(super) async fn read_conversation_for_agent(
+pub(crate) async fn read_conversation_for_agent(
     api: &Arc<dyn WorkspaceApi>,
     workspace: &Workspace,
     agent: &AgentLite,
@@ -830,8 +835,10 @@ mod tests {
             waiting_on_pr_monitors: vec![],
             waiting_on_script_monitors: vec![],
             turn_in_flight: false,
+            steerable: false,
             last_stream_activity_at: None,
             context_usage: None,
+            compactable: false,
             stats: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
@@ -856,6 +863,8 @@ mod tests {
             pinned: false,
             effective_permission_policy: None,
             permission_policy: None,
+            goal: None,
+            goal_set_by: None,
             metadata: AgentMetadata {
                 attention_request_reason_truncated: false,
                 completion_report_truncated: false,
@@ -874,6 +883,7 @@ mod tests {
                 pending_proposals: Vec::new(),
                 proposal_resolutions: serde_json::Map::new(),
                 proposal_created_workspaces: serde_json::Map::new(),
+                secret_request_resolutions: serde_json::Map::new(),
                 last_seen_message_id: None,
                 is_initial_agent: None,
                 sponsor_agent_id: None,
@@ -980,6 +990,16 @@ mod tests {
         assert_eq!(result.get("returned").unwrap().as_u64().unwrap(), 50); // default limit
         let threads = result.get("threads").unwrap().as_array().unwrap();
         assert_eq!(threads.len(), 50);
+        let first_id = threads[0]["agentId"].as_str().unwrap();
+        let first_name = threads[0]["agentName"].as_str().unwrap();
+        assert_eq!(
+            threads[0]["link"],
+            format!("intent://local/ws-1/agent/{first_id}")
+        );
+        assert_eq!(
+            threads[0]["markdownLink"],
+            format!("[{first_name}](intent://local/ws-1/agent/{first_id})")
+        );
     }
 
     #[tokio::test]

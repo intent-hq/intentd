@@ -25,10 +25,12 @@ fn disable_node_compile_cache() {
 pub mod adapter_cli;
 pub mod antigravity;
 pub mod args;
+pub mod cache_lifetime;
 pub mod checkpoint;
 pub mod config;
 pub mod cursor;
 pub mod discover;
+pub mod dsh;
 pub mod installed_cli;
 pub mod models;
 /// Shared Codex/Claude CLI fixtures; compiled only for test builds.
@@ -40,16 +42,24 @@ pub use args::{
     build_provider_args, build_provider_env, build_provider_env_for_spawn,
     build_provider_env_with_unsloth, enhanced_path, ArgInputs, UnslothEndpoint, UnslothModelLimit,
 };
+pub use cache_lifetime::{
+    auto_compact_eligible, cache_lifetime, AUTO_COMPACT_MIN_LIFETIME, MOCK_LONG_CACHE_MODEL,
+};
+pub use config::npx_install_args;
 pub use config::{
     all_provider_ids, auth_error_message, base_provider_id, find_provider,
     find_provider_or_legacy_alias, first_provider_id, is_provider_authentication_error,
-    legacy_aliases_for_provider, login_command, provider_config, split_profile_ref,
-    AllowAlwaysScope, InjectionMechanism, ProviderConfig, ToolRemovalStyle, ACP_PROVIDERS,
-    AUGGIE_CLI_MIN_VERSION, AUGGIE_CLI_REQUIREMENT, CLAUDE_AGENT_ACP_NODE_REQUIREMENT,
-    CLAUDE_AGENT_ACP_NPX_PACKAGE, CLAUDE_AGENT_ACP_VERSION, CODEX_ACP_NPX_PACKAGE,
-    CODEX_ACP_PREREQUISITE_ERROR, CODEX_INITIAL_AGENT_MODE_ENV, CODEX_SUBAGENT_POLICY_CONFIG,
-    CURSOR_SUBAGENT_PROMPT_NOTE, NPX_MIN_NPM_VERSION, NPX_NPM_REQUIREMENT, PI_ACP_NPX_PACKAGE,
-    PI_CLI_MIN_VERSION, PI_CLI_REQUIREMENT, PROFILE_BASE_PROVIDERS, PROFILE_REF_SEPARATOR,
+    legacy_aliases_for_provider, login_command, profile_account_dir_keys, profile_credential_keys,
+    profile_spec, provider_config, split_profile_ref, AllowAlwaysScope, ApiKeyHome,
+    InjectionMechanism, ProfileSpec, ProviderConfig, ToolRemovalStyle, ACP_PROVIDERS,
+    AUGGIE_CLI_MIN_VERSION, AUGGIE_CLI_REQUIREMENT, AUGGIE_NPX_PACKAGE,
+    CLAUDE_AGENT_ACP_NODE_REQUIREMENT, CLAUDE_AGENT_ACP_NPX_PACKAGE, CLAUDE_AGENT_ACP_VERSION,
+    CODEX_ACP_NPX_PACKAGE, CODEX_ACP_PREREQUISITE_ERROR, CODEX_API_KEY_AUTH_REQUEST,
+    CODEX_INITIAL_AGENT_MODE_ENV, CODEX_SUBAGENT_POLICY_CONFIG, CURSOR_CREDENTIAL_STORE_ENV,
+    CURSOR_SUBAGENT_PROMPT_NOTE, DROID_NPX_PACKAGE, GROK_NPX_PACKAGE, NPM_ALLOW_SCRIPTS_ARG,
+    NPM_INSTALL_ARGS, NPX_MIN_NPM_VERSION, NPX_NPM_REQUIREMENT, OPENCODE_NPX_PACKAGE,
+    PI_ACP_NPX_PACKAGE, PI_CLI_MIN_VERSION, PI_CLI_REQUIREMENT, PROFILE_BASE_PROVIDERS,
+    PROFILE_REF_SEPARATOR,
 };
 #[cfg(test)]
 pub(crate) use config::{
@@ -68,8 +78,8 @@ pub(crate) use models::{
 };
 pub use models::{parse_grok_models_command_output, GrokModel};
 pub use version_gate::{
-    auggie_cli_gate, auggie_gate_reason, npx_gate, pi_cli_gate, pi_gate_reason, stale_npx_reason,
-    PiCliGate, PiCliProbe,
+    auggie_cli_gate, auggie_gate_reason, cli_version_gate, npx_gate, pi_cli_gate, pi_gate_reason,
+    stale_npx_reason, CliVersionGate, PiCliGate, PiCliProbe,
 };
 
 #[cfg(test)]

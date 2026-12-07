@@ -42,7 +42,8 @@ enum Spawn {
 const HOST: &str = "crates/intent-transport/src/host.rs";
 
 const MODELS: Gate = Gate::Fn("agent_ops.rs", "models_list_op");
-const COMPLETE: Gate = Gate::Fn("complete_ops.rs", "agent_complete_once_op");
+// The shared route of `agent.completeOnce` and `app.complete` (§5.60).
+const COMPLETE: Gate = Gate::Fn("complete_ops.rs", "complete_once_on_route");
 const MACHINE: Gate = Gate::Fn("complete_ops/remote.rs", "machine_one_shot");
 const ENHANCE: Gate = Gate::Fn("enhance_ops.rs", "agent_enhance_prompt_op");
 const SCRATCH: Gate = Gate::Fn("agent_manager/scratch_adapter.rs", "open_scratch_adapter");
@@ -69,7 +70,10 @@ const SITES: &[(&str, Spawn)] = &[
         "acp_adapter.rs",
         Spawn::Provider(&[COMPLETE, MACHINE, SCRATCH, MODELS]),
     ),
-    ("agent_ops.rs", Spawn::Provider(&[MODELS])),
+    (
+        "app_ops/exec.rs",
+        Spawn::Other("an approved app's own command (app.exec.run)"),
+    ),
     (
         "agy_cli.rs",
         Spawn::Provider(&[DISCOVERY, REPORT, STATUSES]),
@@ -93,6 +97,10 @@ const SITES: &[(&str, Spawn)] = &[
     (
         "cursor_cli.rs",
         Spawn::Provider(&[DISCOVERY, REPORT, STATUSES]),
+    ),
+    (
+        "dsh_cli.rs",
+        Spawn::Provider(&[DISCOVERY, REPORT, STATUSES, MODELS, SPAWN]),
     ),
     ("enhance_ops.rs", Spawn::Provider(&[ENHANCE, MACHINE])),
     (
@@ -119,7 +127,7 @@ const SITES: &[(&str, Spawn)] = &[
     ),
     ("provider_auth.rs", Spawn::Provider(&[AUTH, PROFILE_AUTH])),
     ("provider_cli.rs", Spawn::Provider(&[DISCOVERY])),
-    ("provider_models/mod.rs", Spawn::Provider(&[MODELS])),
+    ("provider_cli_launch.rs", Spawn::Provider(&[MODELS, AUTH])),
     (
         "provider_version.rs",
         Spawn::Provider(&[DISCOVERY, REPORT, STATUSES]),
@@ -132,6 +140,10 @@ const SITES: &[(&str, Spawn)] = &[
     (
         "session_import.rs",
         Spawn::Other("git rev-parse of a listed session's folder"),
+    ),
+    (
+        "storage_guard.rs",
+        Spawn::Other("read-only git ls-files/status/rev-list safety checks before storage cleanup"),
     ),
     ("unsloth_server.rs", Spawn::Provider(&[SPAWN])),
 ];

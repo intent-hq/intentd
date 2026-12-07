@@ -106,6 +106,22 @@ impl GitlabCheckoutConnection {
         self.with_projects(&projects, None, false, action)
     }
 
+    /// Whether `project`'s only refusal for this connection's current
+    /// credential was a `404` (§5.53: a name check answers `not-found`).
+    pub(crate) fn project_known_missing(&self, project: &str) -> bool {
+        self.selected(None)
+            .is_ok_and(|selected| self.original.checkout_project_missing(&selected, project))
+    }
+
+    /// After the forge confirmed creating `project` with this connection's
+    /// current credential, lift that project's 404 record (a name check).
+    pub(crate) fn confirm_created_project(&self, project: &str) -> Result<()> {
+        let selected = self.selected(None).map_err(crate::pr_ops::map_sc_err)?;
+        self.original
+            .confirm_created_checkout_project(&selected, project);
+        Ok(())
+    }
+
     pub(crate) fn instance_base_url(&self) -> &str {
         self.original.descriptor().instance().as_str()
     }
@@ -351,10 +367,16 @@ impl GitlabResponseReceipt for CheckoutReceipt {
     fn observe(&self, response: GitlabResponseObservation) {
         self.original
             .observe_checkout_response(&self.stamp, response);
-        if matches!(response.status, 403 | 404) {
-            if let Some(project) = &self.project {
-                self.original
-                    .reject_checkout_project(&self.selected, project);
+        if let Some(project) = &self.project {
+            match response.status {
+                403 => self
+                    .original
+                    .reject_checkout_project(&self.selected, project),
+                // May be a path that does not exist yet (§5.53 name check).
+                404 => self
+                    .original
+                    .reject_missing_checkout_project(&self.selected, project),
+                _ => {}
             }
         }
     }

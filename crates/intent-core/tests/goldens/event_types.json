@@ -45,6 +45,13 @@
     "agent:user-message:sent",
     "agent:woken-by-subscription",
     "agent:workers-changed",
+    "app:approval-changed",
+    "app:installed",
+    "app:permission-request",
+    "app:permission-resolved",
+    "app:removed",
+    "app:secret-requested",
+    "app:secrets-changed",
     "app:ui-highlight",
     "app:ui-navigate",
     "app:workspace-open",
@@ -124,6 +131,7 @@
     "prMonitor:registered",
     "presence:changed",
     "principal:identity-changed",
+    "providers:auth-flow-changed",
     "providers:profiles-changed",
     "remoteLinkTraffic:records",
     "remoteMachine:changed",
@@ -142,6 +150,8 @@
     "sourceControl:auth-changed",
     "spec:updated",
     "specialists:changed",
+    "storage:cleanup-completed",
+    "storage:updated",
     "task:agent-linked",
     "task:agent-unlinked",
     "task:created",
@@ -229,6 +239,7 @@
         "statusMessage",
         "tags",
         "title",
+        "workDone",
         "worktreePath"
       ]
     }

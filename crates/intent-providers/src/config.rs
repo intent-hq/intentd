@@ -37,14 +37,16 @@ pub const CLAUDE_AGENT_ACP_NODE_REQUIREMENT: &str = "Node.js 22+";
 
 /// Minimum npm version whose `npx` runs the pinned `npx -y <package>` spawns.
 /// npm 6's npx rejects that invocation with `ERROR: You must supply a
-/// command.` (intent-hq/intent#5725); npm 7 shipped the rewritten npx that
-/// every supported Node (16+) bundles. Feeds the pure spawn-time gate in
+/// command.` (intent-hq/intent#5725), and npm 7.0–7.6's rewritten npx takes
+/// the CLI's flags after the package as its own (`npx -y <cli> --version`
+/// prints the npm version). npm 7.7.0 passes them through; Node 22 bundles
+/// npm 10. Feeds the pure spawn-time gate in
 /// [`crate::version_gate::npx_gate`].
-pub const NPX_MIN_NPM_VERSION: &str = "7.0.0";
+pub const NPX_MIN_NPM_VERSION: &str = "7.7.0";
 
 /// npm requirement for user-facing messages; must match
 /// [`NPX_MIN_NPM_VERSION`].
-pub const NPX_NPM_REQUIREMENT: &str = "npm 7+";
+pub const NPX_NPM_REQUIREMENT: &str = "npm 7.7+";
 
 /// Pinned npx package for every daemon-managed Codex launch. Native and
 /// arbitrary PATH adapters are not selected: their config contracts differ.
@@ -52,7 +54,7 @@ pub const NPX_NPM_REQUIREMENT: &str = "npm 7+";
 /// This adapter ignores `-c` argv and applies `CODEX_CONFIG` JSON on each
 /// thread start/resume. Its Codex dependency permits patch releases;
 /// verify actual runtime versions and policy precedence when updating the pin.
-pub const CODEX_ACP_NPX_PACKAGE: &str = "@agentclientprotocol/codex-acp@2.7.0";
+pub const CODEX_ACP_NPX_PACKAGE: &str = "@agentclientprotocol/codex-acp@2.12.1";
 
 /// Daemon-owned Codex subagent denial shared by persistent agents, model
 /// probes, and one-shot launches. Explicit agent denial takes precedence over
@@ -78,6 +80,46 @@ pub const CODEX_ACP_PREREQUISITE_ERROR: &str =
 /// deliberate code change. Also feeds the pi model-catalog probe in
 /// `intent-services::provider_models`.
 pub const PI_ACP_NPX_PACKAGE: &str = "pi-acp@0.0.34";
+
+/// npm switches for every npx run or npm install of a provider package.
+/// `opencode-ai`, `@anthropic-ai/claude-code`, Grok and Droid install their
+/// native binary from a platform optional dependency in a postinstall; a user
+/// npm config with `ignore-scripts` or `omit=optional` leaves a stub CLI that
+/// only prints an error, and npx then reuses that install. npm 12 also skips
+/// every dependency's install script unless allowed: see [`npx_install_args`]
+/// and, for a project-scoped install, an `allowScripts` `package.json` entry.
+pub const NPM_INSTALL_ARGS: [&str; 2] = ["--ignore-scripts=false", "--include=optional"];
+
+/// npm 12's flag naming the packages whose install scripts may run; see
+/// [`npx_install_args`].
+pub const NPM_ALLOW_SCRIPTS_ARG: &str = "--allow-scripts";
+
+/// [`NPM_INSTALL_ARGS`] plus npm 12's `--allow-scripts=<package>` for an npx
+/// run of the exact pinned `package`. Older npm ignores `allow-scripts`; npm
+/// 12 rejects it on a project-scoped `npm install`.
+#[must_use]
+pub fn npx_install_args(package: &str) -> [String; 3] {
+    [
+        NPM_INSTALL_ARGS[0].to_owned(),
+        NPM_INSTALL_ARGS[1].to_owned(),
+        format!("{NPM_ALLOW_SCRIPTS_ARG}={package}"),
+    ]
+}
+
+/// Pinned npm package Intent runs `opencode` from (via `npx -y`) when no
+/// opencode CLI is installed ([`ProviderConfig::fallback_npx_package`]). Its
+/// postinstall links the native binary, so never prepare it with
+/// `--ignore-scripts`. Bumping the version is a deliberate code change.
+pub const OPENCODE_NPX_PACKAGE: &str = "opencode-ai@1.19.6";
+
+/// Pinned npm packages Intent runs a provider CLI from (via `npx -y`) when it
+/// is not installed ([`ProviderConfig::fallback_npx_package`]). Bumping a
+/// version is a deliberate code change.
+pub const AUGGIE_NPX_PACKAGE: &str = "@augmentcode/auggie@1.2.2";
+/// See [`AUGGIE_NPX_PACKAGE`].
+pub const GROK_NPX_PACKAGE: &str = "@xai-official/grok@1.0.89";
+/// See [`AUGGIE_NPX_PACKAGE`].
+pub const DROID_NPX_PACKAGE: &str = "@factory/cli@1.16.0";
 
 /// Minimum `pi` CLI version the pinned [`PI_ACP_NPX_PACKAGE`] adapter
 /// requires for model-specific `get_available_thinking_levels`. Feeds the pure
@@ -301,6 +343,11 @@ pub struct ProviderConfig {
     /// lifecycle, `unsloth_server.rs`) — reporting availability off
     /// `opencode` alone is misleading when the Unsloth CLI isn't installed.
     pub requires_secondary_binary: Option<&'static str>,
+    /// Folders under the user's home where the provider's CLI keeps its
+    /// native install, sign-in and state (e.g. `.codex`). Hermetic test runs
+    /// hide each one (`PROVIDER_HOMES` in `scripts/test-without-provider-clis.sh`);
+    /// `hide_list_covers_every_provider_home` fails when one is missing there.
+    pub home_dirs: &'static [&'static str],
     /// When true, ACP `terminal/create` requests from this provider are spawned
     /// via a shell (`/bin/sh -c` on POSIX; PowerShell `-Command` / `cmd /c` on
     /// Windows) rather than as raw argv. Needed for agents that pack a full
@@ -362,7 +409,62 @@ pub struct ProviderConfig {
     /// `subagents` client capability and `cursor-agent acp` has no
     /// disable-tool flag.
     pub system_prompt_note: Option<&'static str>,
+    /// How this provider accepts named profiles (PROTOCOL §5.54); `None`
+    /// when it accepts none. The one table behind every profile list:
+    /// [`PROFILE_BASE_PROVIDERS`], reference parsing, reserved keys, account
+    /// folders, the remote credential auto-mark and `supportsProfiles`.
+    pub profile: Option<ProfileSpec>,
 }
+
+/// One provider's profile support (PROTOCOL §5.54 "Profile-capable bases").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileSpec {
+    /// API key and token variables. Adding one to a Default marks it for
+    /// remote machines (credential auto-mark); they are also the inherited
+    /// credentials a single-credential profile unsets, so a value from the
+    /// daemon or the login shell never overrides the profile's own.
+    pub credential_keys: &'static [&'static str],
+    /// Variables that select a signed-in account folder on this host: a
+    /// leading `~` is expanded, reads are unmasked, and a configuration that
+    /// sets one never runs on a remote machine.
+    pub account_dir_keys: &'static [&'static str],
+    /// The launch-only home an API key profile runs in, for a CLI that
+    /// prefers a saved login over a key in its environment.
+    pub api_key_home: Option<ApiKeyHome>,
+    /// Launch-only variables a profile gets whenever it sets one of its
+    /// [`Self::credential_keys`] to a non-empty value, whatever else it sets
+    /// (Cursor: no stored login, even with the profile's own config dir).
+    pub credential_launch_env: &'static [(&'static str, &'static str)],
+    /// Provider-specific reserved keys and why (a profile can't set or
+    /// unset them), on top of the keys every base reserves.
+    pub reserved_keys: &'static [(&'static str, &'static str)],
+}
+
+/// The launch-only home of an API key profile (PROTOCOL §5.54 "Codex API
+/// key"): a profile that sets a non-empty [`Self::key`] and does not control
+/// [`Self::home_key`] runs with `home_key=<home>/.intent/<dir_name>/<profile
+/// id>-<key digest>` plus [`Self::launch_env`]. Never saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApiKeyHome {
+    /// The API key variable that triggers the home.
+    pub key: &'static str,
+    /// The variable that selects the CLI's home folder.
+    pub home_key: &'static str,
+    /// The folder under `~/.intent` that holds the per-profile homes.
+    pub dir_name: &'static str,
+    /// Further launch-only variables.
+    pub launch_env: &'static [(&'static str, &'static str)],
+}
+
+/// What the Codex ACP adapter runs when its Codex home has no login: its
+/// `api-key` method, which reads `CODEX_API_KEY` from the launch environment.
+/// Codex itself ignores a key that is only in the environment.
+pub const CODEX_API_KEY_AUTH_REQUEST: &str = r#"{"methodId":"api-key"}"#;
+
+/// Cursor's credential-store switch: `memory` keeps no login, so the CLI
+/// uses `CURSOR_API_KEY` even when a login is stored (in a file, or the
+/// macOS Keychain). Verified on cursor-agent 2026.11.05-86047df.
+pub const CURSOR_CREDENTIAL_STORE_ENV: &str = "AGENT_CLI_CREDENTIAL_STORE";
 
 /// Cursor's prompt-only native-subagent restriction
 /// ([`ProviderConfig::system_prompt_note`]).
@@ -378,6 +480,29 @@ impl ProviderConfig {
             "codex" => Some("fast-mode"),
             _ => None,
         }
+    }
+
+    /// [`Self::login_command_hint`] run from the provider's npm package
+    /// (`npx <npx_install_args> -y <package> <args>`), for a provider that is not installed:
+    /// [`Self::fallback_npx_package`], or the bundled Codex / Claude Code CLI
+    /// ([`crate::adapter_cli::missing_fallback`]). `None` without a package
+    /// or a hint, or when the hint does not start with the CLI's command.
+    #[must_use]
+    pub fn npx_login_command_hint(&self) -> Option<String> {
+        let (package, command) = match self.fallback_npx_package {
+            Some(package) => (package.to_owned(), self.command),
+            None => (
+                crate::adapter_cli::missing_fallback(self.id)?.spec(),
+                crate::installed_cli::InstalledCli::for_provider(self.id)?.command(),
+            ),
+        };
+        let args = self.login_command_hint?.strip_prefix(command)?;
+        args.starts_with(' ').then(|| {
+            format!(
+                "npx {} -y {package}{args}",
+                npx_install_args(&package).join(" ")
+            )
+        })
     }
 
     const fn empty(id: &'static str, display_name: &'static str, command: &'static str) -> Self {
@@ -423,6 +548,7 @@ impl ProviderConfig {
             npx_only_package: None,
             npx_only_honors_path_override: false,
             requires_secondary_binary: None,
+            home_dirs: &[],
             terminal_requires_shell: false,
             requests_agent_workers: false,
             truncates_tool_descriptions: false,
@@ -432,6 +558,7 @@ impl ProviderConfig {
             auto_allow_once: false,
             allow_always_scopes: &[],
             system_prompt_note: None,
+            profile: None,
         }
     }
 
@@ -495,6 +622,17 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
         // (intent-hq/monorepo#2763), so interrupts tear the child down and
         // the next send respawns + resumes off the persisted `acpSessionId`.
         kills_child_on_interrupt: true,
+        fallback_npx_package: Some(AUGGIE_NPX_PACKAGE),
+        // `AUGMENT_SESSION_AUTH` (the `auggie token print` JSON) is read
+        // before the saved session file (auggie 0.35.0), so it needs no home.
+        profile: Some(ProfileSpec {
+            credential_keys: &["AUGMENT_SESSION_AUTH"],
+            account_dir_keys: &[],
+            api_key_home: None,
+            credential_launch_env: &[],
+            reserved_keys: &[],
+        }),
+        home_dirs: &[".augment"],
         ..ProviderConfig::empty("auggie", "Augment Auggie", "auggie")
     },
     ProviderConfig {
@@ -542,6 +680,18 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
             ("allow-skill-", AllowAlwaysScope::Workspace),
             ("exit-plan-", AllowAlwaysScope::Chat),
         ],
+        profile: Some(ProfileSpec {
+            credential_keys: &[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            ],
+            account_dir_keys: &["CLAUDE_CONFIG_DIR"],
+            api_key_home: None,
+            credential_launch_env: &[],
+            reserved_keys: &[],
+        }),
+        home_dirs: &[".claude"],
         ..ProviderConfig::empty("claude-code", "Anthropic Claude Code", "claude-agent-acp")
     },
     ProviderConfig {
@@ -579,8 +729,9 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
         // probe runs `codex login status` on it — not the adapter `command`
         // the default `{command} login` fallback would produce
         // ("codex-acp login" is not a runnable command; same rationale as
-        // the claude-code hint above).
-        login_command_hint: Some("codex login"),
+        // the claude-code hint above). Device auth works on any host: the
+        // browser flow's localhost callback cannot reach a remote daemon.
+        login_command_hint: Some("codex login --device-auth"),
         login_docs_url: Some("https://developers.openai.com/codex/cli#cli-setup"),
         requires_secondary_binary: Some("codex"),
         npx_only_package: Some(CODEX_ACP_NPX_PACKAGE),
@@ -597,6 +748,25 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
                 AllowAlwaysScope::AllWorkspaces,
             ),
         ],
+        // Codex ignores a key that is only in its environment: an API key
+        // profile signs its own home in through the adapter's `api-key`
+        // method.
+        profile: Some(ProfileSpec {
+            credential_keys: &["CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY"],
+            account_dir_keys: &["CODEX_HOME"],
+            api_key_home: Some(ApiKeyHome {
+                key: "CODEX_API_KEY",
+                home_key: "CODEX_HOME",
+                dir_name: "codex-api-key",
+                launch_env: &[("DEFAULT_AUTH_REQUEST", CODEX_API_KEY_AUTH_REQUEST)],
+            }),
+            credential_launch_env: &[],
+            reserved_keys: &[(
+                CODEX_INITIAL_AGENT_MODE_ENV,
+                "Intent sets this at launch (session wiring and commit identity)",
+            )],
+        }),
+        home_dirs: &[".codex"],
         ..ProviderConfig::empty("codex", "OpenAI Codex", "codex-acp")
     },
     ProviderConfig {
@@ -619,6 +789,8 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
         // cortex sessions — flipping `truncates_tool_descriptions` here would
         // inject the full ws.* reference for tools cortex cannot call. Flip it
         // together with bridge delivery: intent-hq/monorepo#3303.
+        // Snowflake connections (credentials) and Cortex settings.
+        home_dirs: &[".snowflake"],
         ..ProviderConfig::empty("cortex", "Snowflake Cortex", "cortex-acp")
     },
     ProviderConfig {
@@ -627,8 +799,12 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
         can_be_disabled: true,
         injection_mechanism: InjectionMechanism::EnvConfig,
         auth_check_args: Some(&["models"]),
+        login_command_hint: Some("opencode auth login"),
         login_docs_url: Some("https://opencode.ai/docs#configure"),
+        fallback_npx_package: Some(OPENCODE_NPX_PACKAGE),
         short_name: "OpenCode",
+        // Native installer bin, and the XDG data folder holding `auth.json`.
+        home_dirs: &[".opencode", ".local/share/opencode"],
         ..ProviderConfig::empty("opencode", "OpenCode", "opencode")
     },
     ProviderConfig {
@@ -652,6 +828,7 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
         // cycle, so the bounded `host.providerTestPrompt` probe would time
         // out spuriously.
         supports_test_prompt: false,
+        home_dirs: &[".unsloth"],
         ..ProviderConfig::empty("unsloth", "Unsloth", "opencode")
     },
     ProviderConfig {
@@ -675,6 +852,7 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
         login_docs_url: Some("https://pi.dev/docs/latest/quickstart"),
         npx_only_package: Some(PI_ACP_NPX_PACKAGE),
         short_name: "Pi",
+        home_dirs: &[".pi"],
         ..ProviderConfig::empty("pi", "Pi", "pi-acp")
     },
     ProviderConfig {
@@ -707,6 +885,17 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
         // it stays one argv entry (docs.factory.ai CLI reference).
         remove_tool_flag: Some("--disabled-tools"),
         remove_tool_style: ToolRemovalStyle::CommaJoined,
+        fallback_npx_package: Some(DROID_NPX_PACKAGE),
+        // `FACTORY_API_KEY` is read before any stored login (droid 1.16.0),
+        // so it needs no home.
+        profile: Some(ProfileSpec {
+            credential_keys: &["FACTORY_API_KEY"],
+            account_dir_keys: &[],
+            api_key_home: None,
+            credential_launch_env: &[],
+            reserved_keys: &[],
+        }),
+        home_dirs: &[".factory"],
         ..ProviderConfig::empty("droid", "Factory Droid", "droid")
     },
     ProviderConfig {
@@ -749,15 +938,34 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
         // xai-org/grok-build source: `PagerArgs.cli_disallowed_tools` vs
         // `AgentArgs`). Orchestrator restrictions on grok are prompt-only;
         // MCP-side filtering (§6.8) still covers workspace tools.
+        fallback_npx_package: Some(GROK_NPX_PACKAGE),
+        // Grok uses `XAI_API_KEY` only when no session is saved in
+        // `$GROK_HOME/auth.json`, and its `GROK_CONFIG` overlay drops auth
+        // settings (grok 1.0.89), so a key profile runs in its own home.
+        profile: Some(ProfileSpec {
+            credential_keys: &["XAI_API_KEY"],
+            account_dir_keys: &["GROK_HOME"],
+            api_key_home: Some(ApiKeyHome {
+                key: "XAI_API_KEY",
+                home_key: "GROK_HOME",
+                dir_name: "grok-api-key",
+                launch_env: &[],
+            }),
+            credential_launch_env: &[],
+            reserved_keys: &[],
+        }),
+        home_dirs: &[".grok"],
         ..ProviderConfig::empty("grok", "Grok Build", "grok")
     },
     ProviderConfig {
         short_name: "Antigravity",
-        // `agy acp` (agy >= 1.5.0) is the official ACP server.
+        // `agy acp` is the official ACP server.
         base_args: &["acp"],
         can_be_disabled: true,
         supports_session_mcp_servers: true,
-        injection_mechanism: InjectionMechanism::FirstTurnPrepend,
+        // `session/new` `_meta.antigravity.systemPrompt.append` (agy
+        // >= `antigravity::MIN_VERSION`) adds to agy's own system prompt.
+        injection_mechanism: InjectionMechanism::SessionMeta,
         // `configOptions[id="model"]` takes the base id ("gemini-3.8-flash")
         // or an effort variant ("gemini-3.8-flash-low"); `thought_level`
         // carries the effort. A saved model agy no longer offers fails setup
@@ -774,8 +982,25 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
         // No spawn-time tool removal: `agy acp` has no disable-tool flag.
         // Role restrictions are prompt-only; MCP-side filtering still covers
         // workspace tools.
+        // `agy acp` ignores a bare `GEMINI_API_KEY` unless `settings.json`
+        // sets `modelProvider: "gemini"`, and takes `--gemini-dir` on argv
+        // (no env var). An API key configuration runs in its own launch-only
+        // `--gemini-dir` seeded with that setting.
+        profile: Some(ProfileSpec {
+            credential_keys: &[crate::antigravity::API_KEY_ENV],
+            account_dir_keys: &[],
+            api_key_home: Some(ApiKeyHome {
+                key: crate::antigravity::API_KEY_ENV,
+                home_key: crate::antigravity::GEMINI_DIR_LAUNCH_ENV,
+                dir_name: "antigravity-api-key",
+                launch_env: &[],
+            }),
+            credential_launch_env: &[],
+            reserved_keys: &[],
+        }),
+        home_dirs: &[crate::antigravity::DEFAULT_GEMINI_DIR],
         ..ProviderConfig::empty(
-            "antigravity",
+            crate::antigravity::PROVIDER_ID,
             "Google Antigravity",
             crate::antigravity::COMMAND,
         )
@@ -828,7 +1053,81 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
         system_prompt_note: Some(CURSOR_SUBAGENT_PROMPT_NOTE),
         // Cursor's `allow-always` writes `~/.cursor/cli-config.json`.
         allow_always_scopes: &[("allow-always", AllowAlwaysScope::AllWorkspaces)],
+        // A stored login beats `CURSOR_API_KEY`, and the login is not in
+        // `CURSOR_CONFIG_DIR` (Keychain on macOS), so every key or token
+        // profile runs with a memory credential store; an API key profile
+        // without its own config dir gets one, which keeps model picks out
+        // of the user's CLI default. Never `--api-key` (argv is visible).
+        profile: Some(ProfileSpec {
+            credential_keys: &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
+            account_dir_keys: &[],
+            api_key_home: Some(ApiKeyHome {
+                key: "CURSOR_API_KEY",
+                home_key: "CURSOR_CONFIG_DIR",
+                dir_name: "cursor-api-key",
+                launch_env: &[],
+            }),
+            credential_launch_env: &[(CURSOR_CREDENTIAL_STORE_ENV, "memory")],
+            reserved_keys: &[(
+                CURSOR_CREDENTIAL_STORE_ENV,
+                "Intent sets it so an API key profile never uses a stored Cursor login",
+            )],
+        }),
+        home_dirs: &[".cursor", ".local/share/cursor-agent"],
         ..ProviderConfig::empty("cursor", "Cursor", "cursor-agent")
+    },
+    ProviderConfig {
+        // `dsh` is a Node CLI (`#!/usr/bin/env node`, Node >= 24.9).
+        runtime: ProviderRuntime::Node,
+        // `--profile acp` is DSH's ACP stdio server. `build_provider_args`
+        // appends `--patch <overlay>` (`crate::dsh`): no session-log upload,
+        // no telemetry, no native subagent tools. Verified on 0.2.2-rc.5.
+        base_args: crate::dsh::ACP_ARGS,
+        can_be_disabled: true,
+        // No `_meta` system-prompt path.
+        injection_mechanism: InjectionMechanism::FirstTurnPrepend,
+        // `session/new` and `session/resume` accept stdio and HTTP
+        // `mcpServers`.
+        supports_session_mcp_servers: true,
+        // `configOptions[id="model"]` is a grouped select of opaque values
+        // (`["deepseek-official","deepseek-v4-flash"]`); `thought_level`
+        // (`reasoning_effort`) carries the effort. A saved model DSH no
+        // longer offers fails setup instead of running on the default.
+        supports_config_option_model: true,
+        config_option_model_required: true,
+        // `authMethods` is empty and `authenticate` is a no-op. Sign-in is
+        // a DeepSeek API key, checked from the environment and DSH home.
+        supports_authenticate: false,
+        // A signed-out prompt fails with -32603 "… no API key for provider
+        // route …"; `session/new` succeeds signed out.
+        auth_error_patterns: Some(&["no api key for provider route"]),
+        // `dsh web` → Settings → Models stores the key in
+        // `$DSH_HOME/.credentials.yaml`.
+        login_command_hint: Some("dsh web"),
+        login_docs_url: Some(
+            "https://github.com/deepseek-ai/deepseek-harness/blob/main/docs/user/guide/providers.md",
+        ),
+        short_name: "DSH",
+        // A key saved in `$DSH_HOME/.credentials.yaml` beats
+        // `DEEPSEEK_API_KEY` from the environment (dsh 0.2.2-rc.5), so a key
+        // profile runs in its own DSH home.
+        profile: Some(ProfileSpec {
+            credential_keys: &[crate::dsh::API_KEY_ENV],
+            account_dir_keys: &[crate::dsh::HOME_ENV],
+            api_key_home: Some(ApiKeyHome {
+                key: crate::dsh::API_KEY_ENV,
+                home_key: crate::dsh::HOME_ENV,
+                dir_name: "dsh-api-key",
+                launch_env: &[],
+            }),
+            credential_launch_env: &[],
+            reserved_keys: &[(
+                crate::dsh::TELEMETRY_DISABLED_ENV,
+                "Intent always sets it to turn off DeepSeek Harness telemetry",
+            )],
+        }),
+        home_dirs: &[crate::dsh::DEFAULT_HOME_DIR],
+        ..ProviderConfig::empty(crate::dsh::PROVIDER_ID, "DeepSeek Harness", crate::dsh::COMMAND)
     },
     ProviderConfig {
         runtime: ProviderRuntime::Node,
@@ -867,8 +1166,39 @@ pub fn first_provider_id() -> &'static str {
 /// suppression list in `getProviderConfig`.
 const DEFAULT_PROVIDER_ALIASES: &[&str] = &["default", "acp", "augment"];
 
-/// Canonical base providers that accept named profiles (PROTOCOL §5.54).
-pub const PROFILE_BASE_PROVIDERS: &[&str] = &["codex", "claude-code"];
+/// Canonical base providers that accept named profiles (PROTOCOL §5.54),
+/// in registry order: every provider with a [`ProviderConfig::profile`].
+pub static PROFILE_BASE_PROVIDERS: std::sync::LazyLock<Vec<&'static str>> =
+    std::sync::LazyLock::new(|| {
+        ACP_PROVIDERS
+            .iter()
+            .filter(|p| p.profile.is_some())
+            .map(|p| p.id)
+            .collect()
+    });
+
+/// The profile support of a canonical base provider id, `None` for any
+/// other id (aliases, profile references, providers without profiles).
+#[must_use]
+pub fn profile_spec(base_provider_id: &str) -> Option<&'static ProfileSpec> {
+    find_provider(base_provider_id).and_then(|p| p.profile.as_ref())
+}
+
+/// Every profile base's account-folder variables, in registry order.
+pub fn profile_account_dir_keys() -> impl Iterator<Item = &'static str> {
+    ACP_PROVIDERS
+        .iter()
+        .filter_map(|p| p.profile.as_ref())
+        .flat_map(|spec| spec.account_dir_keys.iter().copied())
+}
+
+/// Every profile base's credential variables, in registry order.
+pub fn profile_credential_keys() -> impl Iterator<Item = &'static str> {
+    ACP_PROVIDERS
+        .iter()
+        .filter_map(|p| p.profile.as_ref())
+        .flat_map(|spec| spec.credential_keys.iter().copied())
+}
 
 /// Separator between a base provider id and a profile id in a provider
 /// reference (`<baseProviderId>@<profileId>`).

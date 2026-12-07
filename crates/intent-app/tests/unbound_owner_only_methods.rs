@@ -5,7 +5,8 @@
 //! [`intent_app::compose`]; intent-transport must not depend on a feature crate.
 //!
 //! Every owner-only **router** method — `ROUTER_METHODS \ COLLABORATOR_METHODS`,
-//! the service-layer half of [`COLLABORATOR_REFUSED_METHODS`] — dispatched
+//! the service-layer half of the `guest=refused` rows in intent-transport's
+//! `tests/goldens/method_access.txt` — dispatched
 //! through the real router into a real `Services` with **no caller bound**
 //! must answer `-32003 Forbidden` from the capability gate — never a
 //! successful early return ahead of a gate (the `agent.respondPermission`
@@ -21,9 +22,10 @@
 //! The table below is params-only: it supplies the minimal *valid* arguments
 //! so each arm gets past `-32602` parsing and reaches the service method
 //! (the fixture workspace exists, so a lookup ordered before the gate still
-//! ends at the gate). It is derived from the catalog, so a new owner-only
-//! router method fails here until it is given a row — and then fails again
-//! until its service method is gated or it is named in
+//! ends at the gate). The swept methods come from the catalog; one without a
+//! row is called with `{}`, so a new owner-only router method needs a row only
+//! when `{}` does not reach its gate (the sweep then reports `-32602`). It
+//! fails until its service method is gated or it is named in
 //! [`UNGATED_AT_SERVICE_LAYER`] on purpose.
 //!
 //! The remaining refused methods — the connection-task fast paths (`host.*`,
@@ -86,6 +88,9 @@ const UNGATED_AT_SERVICE_LAYER: &[(&str, &str)] = &[
     // No gate: daemon-wide per-agent memory read; no-manager early
     // return `{ sampledAt: null, totalBytes: null, agents: [] }`.
     ("agent.memoryUsage", "ok"),
+    // No gate: static method catalog with agent-path classes; no
+    // workspace or agent data.
+    ("agent.rpcMethods", "ok"),
     // No gate: process-wide stack sampler.
     ("debug.sampleStacks", "ok"),
     // No gate: no-manager early return `{ running: false }`.
@@ -198,9 +203,77 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
             json!({ "workspaceId": ws, "agentId": "a1", "proposalId": "p1", "outcome": "reject" }),
         ),
         (
+            "agent.resolveRpcProposal",
+            json!({ "workspaceId": ws, "agentId": "a1", "proposalId": "p1", "decision": "reject" }),
+        ),
+        (
+            "agent.retrySetup",
+            json!({ "workspaceId": ws, "agentId": "a1" }),
+        ),
+        ("agent.rpcMethods", json!({})),
+        (
             "agent.wakeOrCreate",
             json!({ "workspaceId": ws, "taskNoteId": "t1", "contextMessage": "c" }),
         ),
+        (
+            "app.approve",
+            json!({ "appId": "a1", "bundleHash": "sha256:00", "level": 1, "features": [] }),
+        ),
+        ("app.audit.list", json!({ "appId": "a1" })),
+        ("app.complete", json!({ "prompt": "p" })),
+        ("app.exec.run", json!({ "command": "true" })),
+        ("app.fs.delete", json!({ "path": "/tmp/x" })),
+        ("app.fs.list", json!({ "path": "/tmp" })),
+        ("app.fs.mkdir", json!({ "path": "/tmp/x" })),
+        ("app.fs.read", json!({ "path": "/tmp/x" })),
+        ("app.fs.stat", json!({ "path": "/tmp/x" })),
+        (
+            "app.fs.write",
+            json!({ "path": "/tmp/x", "contentBase64": "" }),
+        ),
+        ("app.get", json!({ "appId": "a1" })),
+        ("app.install", json!({ "workspaceId": ws, "path": "." })),
+        ("app.list", json!({})),
+        ("app.models.list", json!({})),
+        (
+            "app.network.fetch",
+            json!({ "url": "https://example.com/" }),
+        ),
+        ("app.notify", json!({ "title": "t" })),
+        ("app.pendingPermissions", json!({})),
+        (
+            "app.readBundle",
+            json!({ "appId": "a1", "path": "index.html" }),
+        ),
+        (
+            "app.respondPermission",
+            json!({ "requestId": "aperm_1", "outcome": { "outcome": "cancelled" } }),
+        ),
+        ("app.revoke", json!({ "appId": "a1" })),
+        (
+            "app.secrets.dismiss",
+            json!({ "appId": "a1", "requestId": "asreq_1" }),
+        ),
+        ("app.secrets.forget", json!({ "appId": "a1" })),
+        ("app.secrets.list", json!({})),
+        (
+            "app.secrets.provide",
+            json!({ "appId": "a1", "name": "T", "value": "v" }),
+        ),
+        ("app.secrets.request", json!({ "name": "T" })),
+        ("app.session.close", json!({ "sessionId": "as_1" })),
+        (
+            "app.session.grantPath",
+            json!({ "sessionId": "as_1", "path": "/tmp", "access": "read" }),
+        ),
+        ("app.session.open", json!({ "appId": "a1" })),
+        ("app.storage.delete", json!({ "key": "k" })),
+        ("app.storage.get", json!({ "key": "k" })),
+        ("app.storage.list", json!({})),
+        ("app.storage.set", json!({ "key": "k", "value": 1 })),
+        ("app.uninstall", json!({ "appId": "a1" })),
+        ("app.workspaces.get", json!({ "workspaceId": ws })),
+        ("app.workspaces.list", json!({})),
         ("debug.sampleStacks", json!({ "durationMs": 1 })),
         (
             "desktop.getState",
@@ -274,8 +347,10 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
             json!({ "owner": "o", "repo": "r", "number": 1, "commentId": 1, "body": "b" }),
         ),
         ("github.repoConfig.get", gh.clone()),
+        ("github.repos.create", json!({ "owner": "o", "name": "n" })),
         ("github.repos.get", gh.clone()),
         ("github.repos.list", json!({})),
+        ("github.repos.owners", json!({})),
         ("github.repos.search", json!({ "query": "q" })),
         ("github.resolveThread", json!({ "threadId": "t" })),
         ("github.revoke", json!({})),
@@ -378,6 +453,10 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
         ("remoteMachines.refresh", json!({ "machineId": "m-1" })),
         ("remoteMachines.remove", json!({ "machineId": "m-1" })),
         ("remoteMachines.setOrder", json!({ "order": [] })),
+        (
+            "remoteMachines.setStrategy",
+            json!({ "strategy": "leastBusy" }),
+        ),
         ("repo.list", json!({})),
         ("repo.remove", json!({ "path": dir })),
         (
@@ -416,6 +495,20 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
         (
             "scriptMonitor.cancelRun",
             json!({ "workspaceId": ws, "monitorId": "m1" }),
+        ),
+        ("providers.authFlow.cancel", json!({})),
+        (
+            "providers.authFlow.deliverCallback",
+            json!({ "flowId": "f1", "query": "code=c&state=s" }),
+        ),
+        (
+            "providers.authFlow.start",
+            json!({ "providerId": "claude-code", "mode": "authLogin" }),
+        ),
+        ("providers.authFlow.status", json!({})),
+        (
+            "providers.authFlow.submitCode",
+            json!({ "flowId": "f1", "code": "c#s" }),
         ),
         (
             "providers.profiles.create",
@@ -459,6 +552,10 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
             "identity.select",
             json!({"provider":"github", "externalUserId":"1"}),
         ),
+        (
+            "input.autocomplete",
+            json!({ "text": "Fix the ", "context": "" }),
+        ),
         ("sourceControl.authStatus", json!({ "provider": "github" })),
         ("sourceControl.cancelAuth", json!({ "provider": "github" })),
         ("sourceControl.connect", json!({ "provider": "github" })),
@@ -501,8 +598,18 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
         ("terminal.write", json!({ "terminalId": "t1", "data": "" })),
         ("unsloth.status", json!({})),
         ("unsloth.stop", json!({})),
+        (
+            "storage.delete",
+            json!({ "itemIds": ["st-0000000000000000"] }),
+        ),
+        ("storage.runCleanup", json!({ "dryRun": true })),
+        ("storage.scan", json!({})),
+        ("storage.status", json!({})),
         ("voice.getWorkspaceVocabulary", json!({ "workspaceId": ws })),
         ("voice.transcribe", json!({ "audio": "AAAA" })),
+        ("voice.whisperModels.delete", json!({ "model": "tiny" })),
+        ("voice.whisperModels.download", json!({ "model": "tiny" })),
+        ("voice.whisperModels.list", json!({})),
         ("workspace.archive", json!({ "workspaceId": ws })),
         ("workspace.cancelDelete", json!({ "workspaceId": ws })),
         ("workspace.cleanup", json!({ "workspaceId": ws })),
@@ -649,28 +756,22 @@ async fn every_owner_only_router_method_is_forbidden_unbound() {
     let table: BTreeMap<&str, Value> = minimal_params(&f).into_iter().collect();
     let universe = owner_only_router_methods();
 
-    // The table and the derived universe must match exactly, so a new
-    // owner-only router method cannot escape the sweep.
-    let missing: Vec<&str> = universe
-        .iter()
-        .copied()
-        .filter(|m| !table.contains_key(m))
-        .collect();
     let stale: Vec<&str> = table
         .keys()
         .copied()
         .filter(|m| !universe.contains(m))
         .collect();
     assert!(
-        missing.is_empty() && stale.is_empty(),
-        "owner-only router table drift — add a minimal-params row for each new \
-         method (missing: {missing:?}); drop rows for methods no longer owner-only \
-         or no longer routed (stale: {stale:?})"
+        stale.is_empty(),
+        "drop minimal-params rows for methods no longer owner-only or no longer \
+         routed: {stale:?}"
     );
 
+    let empty = json!({});
     let mut ungated: Vec<(String, String)> = Vec::new();
     for method in &universe {
-        let outcome = dispatch_unbound(&f.services, method, &table[method]).await;
+        let params = table.get(method).unwrap_or(&empty);
+        let outcome = dispatch_unbound(&f.services, method, params).await;
         if outcome != "-32003" {
             ungated.push(((*method).to_string(), outcome));
         }
@@ -708,6 +809,17 @@ async fn every_owner_only_router_method_is_forbidden_unbound() {
         );
         for (m, o) in &ungated {
             let _ = writeln!(msg, "    (\"{m}\", \"{o}\"),");
+        }
+        let rowless: Vec<&str> = ungated
+            .iter()
+            .filter(|(m, o)| o == "-32602" && !table.contains_key(m.as_str()))
+            .map(|(m, _)| m.as_str())
+            .collect();
+        if !rowless.is_empty() {
+            let _ = writeln!(
+                msg,
+                "Called with `{{}}` for want of a row, add a minimal_params row for: {rowless:?}"
+            );
         }
         panic!("{msg}");
     }

@@ -12,8 +12,9 @@
 //! script; the backend's supervisor does, with a new `spawnId`.
 //!
 //! Processes belong to the link binding that started them: when that link
-//! ends, or its agent is stopped, they are killed, so no script outlives
-//! its link.
+//! ends they are killed, so no script outlives its link. They also end
+//! with their agent's final stop (or its checkout owner's, or its home's),
+//! but not with a plain stop, which ends only the provider.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -25,7 +26,7 @@ use intent_core::node_link::{
 };
 use intent_core::nodes::NodeCounter;
 use intent_core::AgentId;
-use intent_pty::{OutputSink, PtyHost, PtyId, SpawnSpec};
+use intent_pty::{ExitWait, OutputSink, PtyHost, PtyId, SpawnSpec};
 use intent_services::feature_api::shell::{
     default_shell, saved_script_env_overlay, scrubbed_env_vars_except, shell_args,
 };
@@ -41,17 +42,15 @@ const NOT_RUNNING: &str = "node-script-not-running";
 /// to the backend, which keeps the run's log; this only backs the PTY.
 const SCROLLBACK_BYTES: usize = 64 * 1024;
 
-/// How long the reaper waits for the terminal's output to end after the
-/// process group is reaped.
-const OUTPUT_EOF_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// Slack on top of the teardown and reap timings in [`reap_wait`].
 const REAP_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// [`reap_wait`] outside tests, as a constant so the machine's shutdown
 /// budget can be checked at compile time.
 pub(super) const REAP_WAIT: std::time::Duration = std::time::Duration::from_secs(
-    intent_pty::TERM_GRACE.as_secs() * 2 + OUTPUT_EOF_WAIT.as_secs() + REAP_MARGIN.as_secs(),
+    intent_pty::TERM_GRACE.as_secs() * 2
+        + intent_pty::OUTPUT_EOF_WAIT.as_secs()
+        + REAP_MARGIN.as_secs(),
 );
 
 /// Longest a stop waits for the processes it kills to be reaped: the kill's
@@ -104,6 +103,9 @@ type Key = (CheckoutOwner, String, String);
 struct Process {
     pty_id: PtyId,
     generation: NodeCounter,
+    /// A command run counts as work for the idle update; a service never
+    /// does, as locally.
+    mode: intent_core::ScriptMode,
     /// Turns true once its reaper has seen the process exit and recorded
     /// it, however the kill was started (`scriptStop`, the binding's end or
     /// the agent's stop). A closed channel counts as exited.
@@ -171,6 +173,7 @@ fn exited(key: &Key, exit_code: Option<i32>, error: Option<String>) -> LinkFrame
         spawn_id: key.2.clone(),
         exit_code,
         error,
+        exit_reason: None,
     })
 }
 
@@ -273,6 +276,10 @@ impl ScriptProcesses {
         spec.env_remove = scrubbed_env_vars_except(&spec.env);
         spec.cwd = Some(cwd);
         spec.listed = false;
+        spec.workload = Some(intent_core::workload::Workload::new(
+            intent_core::workload::WorkloadKind::Script,
+            format!("remote script {}", spec.scope),
+        ));
         spec.scrollback_bytes = SCROLLBACK_BYTES;
         let (sink, stream) = output_sink(link.clone(), &key);
         spec.output_sink = Some(sink);
@@ -289,6 +296,7 @@ impl ScriptProcesses {
             Process {
                 pty_id,
                 generation,
+                mode: command.mode,
                 reaped,
             },
         );
@@ -330,15 +338,12 @@ impl ScriptProcesses {
             !lock(&PANIC_REAPS).contains(&key.0),
             "test: the reaper panicked"
         );
-        let exit = self.pty.wait(pty_id).await;
-        // A descendant can outlive the direct child and keep the terminal
-        // open: reap the group first, as a local saved script does, so the
-        // output can reach EOF and no process outlives the run.
-        self.pty.reap_group_stragglers(pty_id).await;
-        // Let the reader deliver the last output before the exit, bounded:
-        // a copy of the terminal that survives the reap must not hold up
-        // the exit report.
-        let _ = tokio::time::timeout(OUTPUT_EOF_WAIT, self.pty.wait_output_eof(pty_id)).await;
+        // The output sink has the last output before the exit is reported.
+        let exit = self
+            .pty
+            .wait_exit(pty_id, ExitWait::SCRIPT, None)
+            .await
+            .exit;
         // Release the session and reap any group member it left behind.
         self.pty.kill(pty_id).await;
         {
@@ -353,11 +358,20 @@ impl ScriptProcesses {
         // Output loss is always reported, and before the exit.
         finish_output(&link, &stream).await;
         let frame = match exit {
-            Ok(exit) if exit.observed => exited(
-                &key,
-                Some(i32::try_from(exit.exit_code).unwrap_or(-1)),
-                None,
-            ),
+            Some(exit) if exit.observed => {
+                let mut frame = exited(
+                    &key,
+                    Some(i32::try_from(exit.exit_code).unwrap_or(-1)),
+                    None,
+                );
+                // Dropped by the link when the backend predates protocol 20.
+                if let LinkFrame::ScriptExited(exited) = &mut frame {
+                    exited.exit_reason = exit
+                        .memory_limit
+                        .then_some(intent_core::ExitReason::MemoryLimit);
+                }
+                frame
+            }
             _ => exited(&key, Some(-1), Some("exit status unobservable".to_owned())),
         };
         let _ = link.send(&frame).await;
@@ -448,6 +462,16 @@ impl ScriptProcesses {
             return;
         }
         Self::wait_reaped(waits).await;
+    }
+
+    /// How many command runs are recorded as running (each until its
+    /// reaper has recorded its exit): the idle update counts them as work.
+    /// Service runs never count, as local ones do not.
+    pub(super) fn commands_running(&self) -> usize {
+        lock(&self.running)
+            .values()
+            .filter(|process| process.mode == intent_core::ScriptMode::Command)
+            .count()
     }
 
     /// Whether `process` is still recorded as running (until its reaper

@@ -250,6 +250,28 @@ fn cortex_gets_no_meta() {
 }
 
 #[test]
+fn antigravity_appends_prompt_on_session_new_only() {
+    let meta = build_session_meta(
+        "antigravity",
+        Some("  Test prompt \n"),
+        Some("Builder"),
+        false,
+    )
+    .expect("session/new gets _meta");
+    assert_eq!(
+        serde_json::Value::Object(meta),
+        serde_json::json!({ "antigravity": { "systemPrompt": { "append": "Test prompt" } } })
+    );
+    assert!(
+        build_session_meta("antigravity", Some("Test prompt"), None, false).is_none(),
+        "agy keeps the append on session/load"
+    );
+    for blank in [None, Some(""), Some("  ")] {
+        assert!(build_session_meta("antigravity", blank, Some("Builder"), false).is_none());
+    }
+}
+
+#[test]
 fn mock_gets_no_meta() {
     let meta = build_session_meta("mock", Some("Test prompt"), Some("Builder"), false);
     assert!(

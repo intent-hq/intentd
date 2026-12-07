@@ -22,15 +22,17 @@ use intent_core::ansi::strip_ansi;
 use intent_core::events::{SCRIPT_CHANGED, SCRIPT_OUTPUT, SCRIPT_STATE};
 use intent_core::{
     now_iso, Error, Result, Script, ScriptCreateParams, ScriptMode, ScriptRuntimeState,
-    ScriptStatus, WorkspaceId,
+    ScriptStartedBy, ScriptStatus, WorkspaceId,
 };
-use intent_pty::{OutputSink, PtyExit, PtyHost, PtyId, SpawnSpec};
+use intent_pty::{
+    ExitWait, OutputChunk, OutputSink, PtyExit, PtyHost, PtyId, SpawnSpec, TailOutput,
+};
 use intent_services::feature_api::pagination::{
     tail_within_json_bytes, OUTPUT_TAIL_MAX_JSON_BYTES,
 };
 use intent_store::{NewEvent, Store};
 use serde_json::{json, Value};
-use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::MissedTickBehavior;
 
@@ -65,10 +67,6 @@ const AUTO_RESTART_MAX_RETRIES: u32 = 5;
 pub(crate) const AUTO_START_MONITOR_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 /// How often the streamer polls for a natural process exit (mirrors `terminal_ops`).
 const EXIT_POLL: Duration = Duration::from_millis(25);
-/// Cap on output chunks drained after the exit poll has ended a run: the
-/// queue holds at most the fan-out capacity of already-produced chunks, so
-/// anything past this is a straggler still writing to the held slave.
-const EXIT_DRAIN_MAX_CHUNKS: usize = 4096;
 /// `exitCode` sentinel written whenever a run ends without an observable
 /// status: the terminal state is total — `exited` always carries a code — and
 /// `-1` (impossible for a real process) marks the code as unknown; `error`
@@ -112,6 +110,15 @@ const FULL_PAGE_MAX_BYTES: usize = 480_000;
 /// when one oversized row is fitted on its own.
 const LIST_ENVELOPE_RESERVE: usize = 1024;
 
+/// Where one PTY's output sits in its run's log: PTY byte `n` is run stream
+/// position `base + n` (the sink logs exactly the bytes the PTY fans out).
+#[derive(Debug, Clone)]
+struct OutputCursor {
+    pty: PtyId,
+    run: String,
+    base: u64,
+}
+
 /// In-memory bookkeeping for one managed script (definition + runtime + the live
 /// PTY + supervisor task). Held in the shared registry on [`Services`].
 ///
@@ -121,6 +128,8 @@ pub(crate) struct ManagedScript {
     state: ScriptRuntimeState,
     pty_id: Option<PtyId>,
     monitor_attempt: Option<PtyId>,
+    /// Stream position of the run log where `monitor_attempt`'s output starts.
+    output_cursor: Option<OutputCursor>,
     stopped_by_user: bool,
     supervisor: Option<tokio::task::JoinHandle<()>>,
     /// Identity stamp assigned at every registry insertion and admitted run:
@@ -225,9 +234,9 @@ pub(crate) struct ScriptLocks {
     workspaces: Arc<Mutex<HashMap<WorkspaceId, Arc<AsyncMutex<()>>>>>,
     definitions: Arc<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
     publications: Arc<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
-    /// Workspaces being deleted: launch admission, service auto-restart and
-    /// output logs are refused until the deletion finishes or fails.
-    closing: Arc<Mutex<HashSet<WorkspaceId>>>,
+    /// Workspaces being deleted or cleaned: launch admission, service
+    /// auto-restart and output logs are refused while any guard holds a count.
+    closing: Arc<Mutex<HashMap<WorkspaceId, usize>>>,
     /// Per-workspace `script.create` admission: creates hold it shared from
     /// before their retired/closing check until their definition is
     /// committed; [`ScriptManager::close_workspace`] takes it exclusively
@@ -247,10 +256,26 @@ pub(crate) struct ScriptLocks {
     pub(crate) monitor_dispatched: Arc<tokio::sync::Notify>,
 }
 
+/// Who asked for a start: a client, the boot restore of a was-running
+/// script, or an `autoStart` trigger. Daemon starts launch only in an
+/// active workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartKind {
+    Client,
+    Restore,
+    AutoStart,
+}
+
 impl ScriptLocks {
-    /// Whether `workspace_id` is being deleted.
+    /// Whether `workspace_id` is currently closed to new script launches.
     pub(crate) fn is_closing(&self, workspace_id: &WorkspaceId) -> bool {
-        self.closing.lock().unwrap().contains(workspace_id)
+        self.closing
+            .lock()
+            .unwrap()
+            .get(workspace_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
     }
 
     fn create_admission(&self, workspace_id: &WorkspaceId) -> Arc<tokio::sync::RwLock<()>> {
@@ -263,11 +288,14 @@ impl ScriptLocks {
     }
 
     fn set_closing(&self, workspace_id: &WorkspaceId, closing: bool) {
-        let mut set = self.closing.lock().unwrap();
+        let mut counts = self.closing.lock().unwrap();
         if closing {
-            set.insert(workspace_id.clone());
-        } else {
-            set.remove(workspace_id);
+            *counts.entry(workspace_id.clone()).or_insert(0) += 1;
+        } else if let Some(count) = counts.get_mut(workspace_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(workspace_id);
+            }
         }
     }
 
@@ -422,12 +450,14 @@ impl Drop for RunReservation {
             {
                 if m.state.status == ScriptStatus::Running {
                     let run_id = m.state.run_id.clone();
+                    let started_by = m.state.started_by.take();
                     m.state = if m.stopped_by_user {
                         ScriptRuntimeState::default()
                     } else {
                         self.prev.clone()
                     };
                     m.state.run_id = run_id;
+                    m.state.started_by = started_by;
                 }
                 if !m.running_at_shutdown
                     && !m.stopped_by_user
@@ -441,6 +471,8 @@ impl Drop for RunReservation {
                         started_at: None,
                         stopped_at: now_iso(),
                         error: Some("script.run caller cancelled before launch".into()),
+                        started_by: m.state.started_by.clone(),
+                        exit_reason: None,
                     });
                     settle = true;
                 }
@@ -543,8 +575,14 @@ impl ScriptManager {
     }
 
     /// Open the run's on-disk log with the cap read live from settings, and
-    /// wrap it as a PTY output sink (written on the PTY reader thread).
-    async fn open_output_sink(&self, ws: &WorkspaceId, id: &str, run: &str) -> Option<OutputSink> {
+    /// wrap it as a PTY output sink (written on the PTY reader thread). Also
+    /// returns the run's stream position where the sink starts.
+    async fn open_output_sink(
+        &self,
+        ws: &WorkspaceId,
+        id: &str,
+        run: &str,
+    ) -> Option<(OutputSink, u64)> {
         if self.locks.is_closing(ws) {
             return None;
         }
@@ -558,7 +596,8 @@ impl ScriptManager {
             .await
             .inspect_err(|error| tracing::warn!(%error, "script output log open failed"))
             .ok()?;
-        Some(OutputSink::new(move |bytes| writer.append(bytes)))
+        let base = writer.end();
+        Some((OutputSink::new(move |bytes| writer.append(bytes)), base))
     }
 
     /// Release an exited script PTY session (its buffers and fds). The output
@@ -868,8 +907,7 @@ impl ScriptManager {
         let _guard = lock.lock().await;
         self.require_launch_open_locked(&workspace_id).await?;
         if let Some(park) = &self.parks.create_admitted {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         if scoped
             && self
@@ -962,6 +1000,9 @@ impl ScriptManager {
             updated_at,
             remote_author,
         };
+        if let Some(value) = self.update_auto_start_only(&workspace_id, &def).await? {
+            return Ok(value);
+        }
         if self
             .scripts
             .lock()
@@ -1028,6 +1069,7 @@ impl ScriptManager {
                 state: ScriptRuntimeState::default(),
                 pty_id: None,
                 monitor_attempt: None,
+                output_cursor: None,
                 stopped_by_user: false,
                 supervisor: None,
                 generation: next_generation(),
@@ -1049,13 +1091,67 @@ impl ScriptManager {
         Ok(serde_json::to_value(def).unwrap_or_else(|_| json!({})))
     }
 
+    /// An upsert that changes only `autoStart` updates the definition in
+    /// place, so a live run, its marker and its last run are kept. `None`
+    /// when anything else changed (the caller replaces the definition).
+    /// Caller holds the definition lock.
+    async fn update_auto_start_only(
+        &self,
+        workspace_id: &WorkspaceId,
+        def: &Script,
+    ) -> Result<Option<Value>> {
+        // Spellings of "unset" (empty env, empty or "." cwd) do not count as a change.
+        fn launch_shape(def: &Script) -> Script {
+            Script {
+                auto_start: None,
+                updated_at: None,
+                last_run: None,
+                env: def.env.clone().filter(|env| !env.is_empty()),
+                cwd: def.cwd.clone().filter(|cwd| !cwd.is_empty() && cwd != "."),
+                ..def.clone()
+            }
+        }
+        let key = (workspace_id.clone(), def.id.clone());
+        let only_auto_start = self.scripts.lock().unwrap().get(&key).is_some_and(|old| {
+            old.def.auto_start != def.auto_start
+                && old.def.archived_at.is_none()
+                && launch_shape(def) == launch_shape(&old.def)
+        });
+        if !only_auto_start {
+            return Ok(None);
+        }
+        let updated_at = def.updated_at.clone().unwrap_or_else(now_iso);
+        if !self
+            .store
+            .set_script_auto_start(workspace_id.as_str(), &def.id, def.auto_start, &updated_at)
+            .await?
+        {
+            return Ok(None);
+        }
+        let publication = self.locks.publication_lock(&def.id);
+        let _publishing = publication.lock().await;
+        let value = {
+            let mut scripts = self.scripts.lock().unwrap();
+            let Some(m) = scripts.get_mut(&key) else {
+                return Ok(None);
+            };
+            m.def.auto_start = def.auto_start;
+            m.def.updated_at = Some(updated_at);
+            serde_json::to_value(&m.def).unwrap_or_else(|_| json!({}))
+        };
+        self.emit_changed_locked(workspace_id, &def.id, "updated")
+            .await;
+        Ok(Some(value))
+    }
+
     /// Boot-time hydration: load every persisted definition into the runtime
     /// registry with a fresh idle state (runtime state is never persisted,
     /// except the stored-on-write `was_running` marker — the script was
-    /// running when the previous daemon process stopped). A marked service
-    /// starts automatically only when `auto_start` is enabled; otherwise it
-    /// stays `idle` with `previouslyRunning: true` (the restore-tab
-    /// affordance). A failed automatic launch retains that idle marker.
+    /// running when the previous daemon process stopped). In an unarchived
+    /// workspace, a marked service starts again automatically, whatever its
+    /// `auto_start`; a failed launch leaves it `idle` with
+    /// `previouslyRunning: true` (the restore-tab affordance). A saved
+    /// `auto_start` service starts too, even when it was not running.
     /// A marked command-mode script hydrates as a terminal
     /// `exited` with [`EXIT_CODE_UNOBSERVABLE`] and
     /// [`LOST_AT_DAEMON_STOP_ERROR`] — its run is gone and nothing can be
@@ -1118,12 +1214,13 @@ impl ScriptManager {
                 loaded += 1;
                 let marked = was_running.contains(&(def.workspace_id.clone(), def.id.clone()));
                 let lost = marked && def.mode == ScriptMode::Command;
-                if marked
-                    && def.mode == ScriptMode::Service
-                    && def.auto_start == Some(true)
+                if def.mode == ScriptMode::Service
                     && def.archived_at.is_none()
+                    && (marked
+                        || (def.auto_start == Some(true)
+                            && def.purpose == intent_core::ScriptPurpose::Saved))
                 {
-                    restore.push(key.clone());
+                    restore.push((key.clone(), marked));
                 }
                 let mut state = if lost {
                     ScriptRuntimeState {
@@ -1138,12 +1235,16 @@ impl ScriptManager {
                         ..Default::default()
                     }
                 };
-                state.run_id = latest.map(|(run, _)| run);
+                if let Some((run, result)) = latest {
+                    state.run_id = Some(run);
+                    state.started_by = result.and_then(|r| r.started_by);
+                }
                 ManagedScript {
                     def,
                     state,
                     pty_id: None,
                     monitor_attempt: None,
+                    output_cursor: None,
                     stopped_by_user: false,
                     supervisor: None,
                     generation: next_generation(),
@@ -1164,9 +1265,29 @@ impl ScriptManager {
         // Only newly hydrated entries are eligible. Launch through the normal
         // supervisor after releasing the registry lock; one failure must not
         // prevent other services (or the daemon itself) from starting.
-        for (ws, id) in restore {
-            if let Err(error) = self.start_with_restore(&ws, &id, true).await {
-                tracing::warn!(workspace = %ws, script = %id, %error, "restore auto-start script failed");
+        // (archived, runs on a home) per workspace. A home's autoStart scripts
+        // start when its checkout is set up, never at orchestrator boot.
+        let mut workspaces: HashMap<WorkspaceId, (bool, bool)> = HashMap::new();
+        for ((ws, id), marked) in restore {
+            let (archived, on_home) = if let Some(known) = workspaces.get(&ws) {
+                *known
+            } else {
+                let archived = match self.store.get_workspace(&ws).await {
+                    Ok(workspace) => workspace.archived,
+                    Err(error) => {
+                        tracing::warn!(workspace = %ws, %error, "boot start: workspace lookup failed; skipping its services");
+                        true
+                    }
+                };
+                let on_home = self.runs_on_home(&ws).await.unwrap_or(true);
+                workspaces.insert(ws.clone(), (archived, on_home));
+                (archived, on_home)
+            };
+            if archived || (on_home && !marked) {
+                continue;
+            }
+            if let Err(error) = self.start_as(&ws, &id, StartKind::Restore).await {
+                tracing::warn!(workspace = %ws, script = %id, %error, "boot start of service failed");
             }
         }
         Ok(loaded)
@@ -1211,6 +1332,7 @@ impl ScriptManager {
                     state.stopped_at = Some(result.stopped_at);
                 }
                 state.error = result.error;
+                state.started_by = result.started_by;
             }
         }
         self.scripts.lock().unwrap().insert(
@@ -1220,6 +1342,7 @@ impl ScriptManager {
                 state,
                 pty_id: None,
                 monitor_attempt: None,
+                output_cursor: None,
                 stopped_by_user: false,
                 supervisor: None,
                 generation: next_generation(),
@@ -1270,6 +1393,8 @@ impl ScriptManager {
                 started_at,
                 stopped_at: now_iso(),
                 error: Some(LOST_AT_DAEMON_STOP_ERROR.into()),
+                started_by: None,
+                exit_reason: None,
             };
             self.store
                 .settle_script_run(workspace_id, script_id, run_id, &result, false)
@@ -1313,6 +1438,7 @@ impl ScriptManager {
                 },
                 pty_id: None,
                 monitor_attempt: None,
+                output_cursor: None,
                 stopped_by_user: false,
                 supervisor: None,
                 generation: next_generation(),
@@ -1647,46 +1773,73 @@ impl ScriptManager {
                                     remote_author: None,
                                 })
                                 .collect();
+                            // Register the whole set at once: a list that
+                            // skips the bootstrap lock (the autoStart kick runs
+                            // one alongside a client's first list) must never
+                            // see a partial set. Each new id's locks are held
+                            // from before the commit until its `created` event
+                            // is out, so no hydrate or ensure_known registers
+                            // one of them alone in between.
+                            let ids: Vec<String> = scripts.iter().map(|s| s.id.clone()).collect();
+                            let mut held = Vec::with_capacity(ids.len() * 2);
+                            for id in &ids {
+                                held.push(self.locks.definition_lock(id).lock_owned().await);
+                                held.push(self.locks.publication_lock(id).lock_owned().await);
+                            }
                             // Persist in one batched upsert — one INSERT per
                             // script here tripped the per-dispatch statement
                             // budget (intent-hq/monorepo#1778) — then register.
                             if let Some(park) = &self.parks.bootstrap_persist {
-                                park.entered.notify_one();
-                                park.release.notified().await;
+                                park.pause().await;
                             }
                             let scripts =
                                 if self.store.bootstrap_scripts(workspace_id, &scripts).await? {
                                     scripts
                                 } else {
+                                    held.clear();
                                     Vec::new()
                                 };
-                            for script in scripts {
-                                let id = script.id.clone();
-                                let lock = self.locks.definition_lock(&id);
-                                let _guard = lock.lock().await;
-                                let publication = self.locks.publication_lock(&id);
-                                let _publishing = publication.lock().await;
-                                self.scripts.lock().unwrap().insert(
-                                    (workspace_id.clone(), script.id.clone()),
-                                    ManagedScript {
-                                        def: script,
-                                        state: ScriptRuntimeState::default(),
-                                        pty_id: None,
-                                        monitor_attempt: None,
-                                        stopped_by_user: false,
-                                        supervisor: None,
-                                        generation: next_generation(),
-                                        lost_at_daemon_stop: false,
-                                        running_at_shutdown: false,
-                                        run_reserved: None,
-                                        run_id: None,
-                                        run_generation: None,
-                                        cancellation: None,
-                                        pending_result: None,
-                                    },
-                                );
-                                self.emit_changed_locked(workspace_id, &id, "created").await;
+                            {
+                                let mut registry = self.scripts.lock().unwrap();
+                                for script in scripts {
+                                    let key = (workspace_id.clone(), script.id.clone());
+                                    debug_assert!(
+                                        !registry.contains_key(&key),
+                                        "a bootstrapped script was registered before its bootstrap"
+                                    );
+                                    registry
+                                        .entry(key)
+                                        .or_insert_with(|| ManagedScript {
+                                            def: script,
+                                            state: ScriptRuntimeState::default(),
+                                            pty_id: None,
+                                            monitor_attempt: None,
+                                            output_cursor: None,
+                                            stopped_by_user: false,
+                                            supervisor: None,
+                                            generation: next_generation(),
+                                            lost_at_daemon_stop: false,
+                                            running_at_shutdown: false,
+                                            run_reserved: None,
+                                            run_id: None,
+                                            run_generation: None,
+                                            cancellation: None,
+                                            pending_result: None,
+                                        });
+                                }
                             }
+                            for (index, id) in ids.iter().enumerate() {
+                                self.emit_changed_locked(workspace_id, id, "created").await;
+                                if let Some(park) = self
+                                    .parks
+                                    .bootstrap_registered
+                                    .as_ref()
+                                    .filter(|_| index == 0)
+                                {
+                                    park.pause().await;
+                                }
+                            }
+                            drop(held);
                             if !serialize {
                                 return Ok(Value::Null);
                             }
@@ -1860,6 +2013,149 @@ impl ScriptManager {
         // Wait out every `script.create` admitted before the mark: its new
         // id is committed and registered before the snapshot below.
         drop(self.locks.create_admission(workspace_id).write().await);
+        closing.unsettled = self
+            .stop_live_scripts(workspace_id, "cancelled by workspace deletion", false)
+            .await;
+        if let Some(park) = &self.parks.workspace_closed {
+            park.pause().await;
+        }
+        closing
+    }
+
+    /// Whether `workspace_id` has any live or admitted script (command,
+    /// service, or remote machine run).
+    pub(crate) fn workspace_has_live_scripts(&self, workspace_id: &WorkspaceId) -> bool {
+        let local_live = self
+            .scripts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|((ws, _), m)| ws == workspace_id && self.entry_is_live_or_admitted(m));
+        if local_live {
+            return true;
+        }
+        self.machine_runs()
+            .is_some_and(|runs| !runs.live_in(workspace_id).is_empty())
+    }
+
+    /// Coordinate with script-start admission before deleting artifacts inside
+    /// `workspace_id`: sets the closing mark to block new launches, drains any
+    /// in-flight `script.create` / `script.start` admission under per-script
+    /// definition locks, and checks whether any script is live or admitted.
+    /// Returns `None` (and releases the mark without stopping anything) if any
+    /// script is live; returns `Some(guard)` otherwise so launches stay blocked
+    /// until `guard` is dropped.
+    pub(crate) async fn try_guard_no_running_scripts(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Option<WorkspaceClosing> {
+        self.locks.set_closing(workspace_id, true);
+        let closing = WorkspaceClosing {
+            locks: self.locks.clone(),
+            workspace_id: workspace_id.clone(),
+            unsettled: Vec::new(),
+        };
+        drop(self.locks.create_admission(workspace_id).write().await);
+        let ids: Vec<String> = self
+            .scripts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .filter(|(ws, _)| ws == workspace_id)
+            .map(|(_, id)| id.clone())
+            .collect();
+        for id in ids {
+            let lock = self.locks.definition_lock(&id);
+            let _guard = lock.lock().await;
+            let live = self
+                .scripts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(workspace_id.clone(), id))
+                .is_some_and(|m| self.entry_is_live_or_admitted(m));
+            if live {
+                drop(closing);
+                return None;
+            }
+        }
+        if self
+            .machine_runs()
+            .is_some_and(|runs| !runs.live_in(workspace_id).is_empty())
+        {
+            drop(closing);
+            return None;
+        }
+        Some(closing)
+    }
+
+    /// The workspace was archived: stop every running script with
+    /// `script.stop` semantics (scripts.md "autoStart"), so nothing keeps
+    /// running and no was-running marker survives for boot to restore.
+    /// Remote agents' machine runs are stopped too.
+    pub(crate) async fn stop_for_archive(&self, workspace_id: &WorkspaceId) {
+        let unsettled = self
+            .stop_live_scripts(workspace_id, "cancelled by workspace archive", true)
+            .await;
+        if !unsettled.is_empty() {
+            tracing::warn!(workspace = %workspace_id, ?unsettled, "scripts still live after workspace archive");
+        }
+        self.stop_machine_runs_while_archived(workspace_id).await;
+    }
+
+    /// Stop each live machine run of `workspace_id` as the app's
+    /// `script.stop({ remoteAgentId })` does, while the row is still
+    /// archived. The stops run at once, so an unreachable machine delays the
+    /// archive by one bounded stop wait, not one per run.
+    async fn stop_machine_runs_while_archived(&self, workspace_id: &WorkspaceId) {
+        let Some(runs) = self.machine_runs() else {
+            return;
+        };
+        let stops: Vec<_> = runs
+            .live_in(workspace_id)
+            .into_iter()
+            .map(|place| {
+                let (runs, store) = (runs.clone(), self.store.clone());
+                intent_core::caller::spawn_with_current_caller(async move {
+                    let archived = store
+                        .get_workspace(&place.workspace_id)
+                        .await
+                        .is_ok_and(|row| row.archived);
+                    if !archived {
+                        return;
+                    }
+                    if let Err(e) = runs
+                        .stop_live(&place, "cancelled by workspace archive")
+                        .await
+                    {
+                        tracing::warn!(
+                            workspace = %place.workspace_id,
+                            script = %place.script_id,
+                            agent = %place.agent_id,
+                            error = %e,
+                            "machine run stop failed on workspace archive"
+                        );
+                    }
+                })
+            })
+            .collect();
+        for stop in stops {
+            if let Err(e) = stop.await {
+                tracing::warn!(workspace = %workspace_id, error = %e, "machine run stop task failed on workspace archive");
+            }
+        }
+    }
+
+    /// Stop each live or admitted script of `workspace_id` under its
+    /// definition lock; returns the ids still live or admitted after the
+    /// stop. With `while_archived` the loop ends once the row is no longer
+    /// archived, so an unarchive that wins the race keeps its scripts.
+    /// Best-effort: a failed stop is logged and the rest still stop.
+    async fn stop_live_scripts(
+        &self,
+        workspace_id: &WorkspaceId,
+        reason: &'static str,
+        while_archived: bool,
+    ) -> Vec<String> {
         let ids: Vec<String> = self
             .scripts
             .lock()
@@ -1868,41 +2164,42 @@ impl ScriptManager {
             .filter(|(ws, _)| ws == workspace_id)
             .map(|(_, id)| id.clone())
             .collect();
+        let mut unsettled = Vec::new();
         for id in ids {
             let lock = self.locks.definition_lock(&id);
             let _guard = lock.lock().await;
-            let running = self
-                .scripts
-                .lock()
-                .unwrap()
-                .get(&(workspace_id.clone(), id.clone()))
-                .is_some_and(|m| self.entry_is_live_or_admitted(m));
-            if !running {
+            let live = |mgr: &Self| {
+                mgr.scripts
+                    .lock()
+                    .unwrap()
+                    .get(&(workspace_id.clone(), id.clone()))
+                    .is_some_and(|m| mgr.entry_is_live_or_admitted(m))
+            };
+            if !live(self) {
                 continue;
             }
+            if while_archived
+                && !self
+                    .store
+                    .get_workspace(workspace_id)
+                    .await
+                    .is_ok_and(|row| row.archived)
+            {
+                break;
+            }
             if let Err(e) = self
-                .stop_inner_reason(workspace_id, &id, true, "cancelled by workspace deletion")
+                .stop_inner_reason(workspace_id, &id, true, reason)
                 .await
             {
-                tracing::warn!(workspace = %workspace_id, script = %id, error = %e, "script stop during workspace delete failed");
+                tracing::warn!(workspace = %workspace_id, script = %id, error = %e, reason, "workspace script stop failed");
             }
             // Still under this script's lock: a failed stop, or a result
             // that could not be persisted, leaves it live or admitted.
-            if self
-                .scripts
-                .lock()
-                .unwrap()
-                .get(&(workspace_id.clone(), id.clone()))
-                .is_some_and(|m| self.entry_is_live_or_admitted(m))
-            {
-                closing.unsettled.push(id);
+            if live(self) {
+                unsettled.push(id);
             }
         }
-        if let Some(park) = &self.parks.workspace_closed {
-            park.entered.notify_one();
-            park.release.notified().await;
-        }
-        closing
+        unsettled
     }
 
     /// `script.status`: the script's runtime state. Scoped to `workspace_id`.
@@ -1964,7 +2261,7 @@ impl ScriptManager {
             let Some(tail) = store.tail(&ws, &id, &run, line_count)? else {
                 return Ok(Value::String("No output yet.".to_string()));
             };
-            if tail.text.trim().is_empty() {
+            if !tail.has_output {
                 return Ok(Value::String("No output yet.".to_string()));
             }
             Ok(Value::String(format_output_tail(
@@ -1975,6 +2272,64 @@ impl ScriptManager {
         })
         .await
         .map_err(|e| Error::Internal(format!("script output read failed: {e}")))?
+    }
+
+    /// `script.output` with `cursor: true` (§5.8 output cursors): the latest
+    /// run's newest `max_lines` log lines (default 100) as base64 raw bytes,
+    /// cut to the serve window, with their stream positions.
+    pub(crate) async fn output_cursor(
+        &self,
+        workspace_id: &WorkspaceId,
+        script_id: &str,
+        max_lines: Option<i64>,
+    ) -> Result<Value> {
+        let run = {
+            let guard = self.scripts.lock().unwrap();
+            let m = guard
+                .get(&(workspace_id.clone(), script_id.to_string()))
+                .ok_or_else(|| Error::NotFound(format!("script {script_id}")))?;
+            m.state.run_id.clone()
+        };
+        let boot = self.pty.daemon_boot_id().to_owned();
+        let Some(run) = run else {
+            return Ok(json!({
+                "runId": null, "daemonBootId": boot, "data": "",
+                "startOffset": "0", "endOffset": "0", "logStartOffset": "0", "totalLines": 0,
+            }));
+        };
+        let store = self.output_store.clone();
+        let (ws, id, run_id) = (
+            workspace_id.as_str().to_owned(),
+            script_id.to_owned(),
+            run.clone(),
+        );
+        let line_count = clamp_line_count(max_lines, 100);
+        let tail = tokio::task::spawn_blocking(move || {
+            store.cursor_tail(&ws, &id, &run_id, line_count, OUTPUT_CURSOR_MAX_BYTES)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("script output read failed: {e}")))??;
+        let (data, start, end, log_start, total_lines) = tail.map_or_else(
+            || (String::new(), 0, 0, 0, 0),
+            |t| {
+                (
+                    base64::engine::general_purpose::STANDARD.encode(&t.bytes),
+                    t.start,
+                    t.end,
+                    t.log_start,
+                    t.total_lines,
+                )
+            },
+        );
+        Ok(json!({
+            "runId": run,
+            "daemonBootId": boot,
+            "data": data,
+            "startOffset": start.to_string(),
+            "endOffset": end.to_string(),
+            "logStartOffset": log_start.to_string(),
+            "totalLines": total_lines,
+        }))
     }
 
     /// The trailing [`RUN_RESULT_OUTPUT_BYTES`] of one run's log as text.
@@ -2011,8 +2366,23 @@ impl ScriptManager {
     /// happen synchronously, before replying, so status observes `starting`.
     /// The supervisor publishes `starting` before the first running/exit state.
     pub(crate) async fn start(&self, workspace_id: &WorkspaceId, script_id: &str) -> Result<Value> {
-        self.start_with_restore(workspace_id, script_id, false)
+        self.start_as(workspace_id, script_id, StartKind::Client)
             .await
+    }
+
+    /// A daemon-initiated `autoStart` start (scripts.md "autoStart"): as
+    /// [`Self::start`], but nothing launches unless the workspace is still
+    /// active when the script's definition lock is held. `None` when it
+    /// did not launch for that reason.
+    pub(crate) async fn start_auto(
+        &self,
+        workspace_id: &WorkspaceId,
+        script_id: &str,
+    ) -> Result<Option<Value>> {
+        let reply = self
+            .start_as(workspace_id, script_id, StartKind::AutoStart)
+            .await?;
+        Ok((!reply.is_null()).then_some(reply))
     }
 
     fn start_reply(&self, ws: &WorkspaceId, id: &str) -> Value {
@@ -2025,14 +2395,16 @@ impl ScriptManager {
         reply
     }
 
-    async fn start_with_restore(
+    async fn start_as(
         &self,
         workspace_id: &WorkspaceId,
         script_id: &str,
-        restoring: bool,
+        kind: StartKind,
     ) -> Result<Value> {
         self.ensure_known(workspace_id, script_id).await?;
-        if self.is_live(workspace_id, script_id)? {
+        // A daemon start never trusts a lock-free "live" reading: an archive
+        // stop may hold the lock and end that run, so it re-checks under it.
+        if kind == StartKind::Client && self.is_live(workspace_id, script_id)? {
             return Ok(self.start_reply(workspace_id, script_id));
         }
         // A home run's machine is dialed first: an unreachable home fails
@@ -2041,7 +2413,7 @@ impl ScriptManager {
         let mgr = self.clone();
         let ws = workspace_id.clone();
         let id = script_id.to_owned();
-        self.spawn_admission(async move { mgr.start_owned(&ws, &id, restoring).await })
+        self.spawn_admission(async move { mgr.start_owned(&ws, &id, kind).await })
             .await
             .map_err(|e| Error::Internal(format!("script start admission failed: {e}")))?
     }
@@ -2050,21 +2422,55 @@ impl ScriptManager {
         &self,
         workspace_id: &WorkspaceId,
         script_id: &str,
-        restoring: bool,
+        kind: StartKind,
     ) -> Result<Value> {
         self.signal_admission_wait();
         let lock = self.locks.definition_lock(script_id);
         let _guard = lock.lock().await;
         self.require_admission(workspace_id, script_id).await?;
         self.require_launch_open_locked(workspace_id).await?;
+        // Under the definition lock an archive's stop also takes: a daemon
+        // start either launches before the archive commits (and the archive
+        // then stops it) or sees the archived row and launches nothing.
+        if kind != StartKind::Client {
+            if let Some(svc) = &self.owner_services {
+                if !svc.workspace_accepts_auto_start(workspace_id).await? {
+                    return Ok(Value::Null);
+                }
+            }
+        }
         if self.is_live(workspace_id, script_id)? {
             return Ok(self.start_reply(workspace_id, script_id));
         }
+        // Decide before admission: a skipped boot start must leave no admitted run.
+        if kind == StartKind::Restore
+            && !self
+                .scripts
+                .lock()
+                .unwrap()
+                .get(&(workspace_id.clone(), script_id.to_owned()))
+                .is_some_and(Self::boot_start_eligible)
+        {
+            return Ok(json!({ "ok": true, "scriptId": script_id }));
+        }
         self.finish_previous_locked(workspace_id, script_id).await;
-        self.prepare_launch(workspace_id, script_id).await?;
+        // Boot restore and `autoStart` are the daemon's own starts.
+        let started_by = (kind == StartKind::Client)
+            .then(ScriptStartedBy::current)
+            .flatten();
+        self.prepare_launch(workspace_id, script_id, started_by)
+            .await?;
         let publication = self.locks.publication_lock(script_id);
         let _publishing = publication.lock().await;
-        self.start_inner(workspace_id, script_id, restoring)
+        self.start_inner(workspace_id, script_id, kind == StartKind::Restore)
+    }
+
+    /// A stop, upsert, autoStart toggle-off or archive racing boot hydration
+    /// must not be undone by the boot start.
+    fn boot_start_eligible(m: &ManagedScript) -> bool {
+        !m.stopped_by_user
+            && m.def.archived_at.is_none()
+            && (m.state.previously_running == Some(true) || m.def.auto_start == Some(true))
     }
 
     fn start_inner(
@@ -2078,8 +2484,7 @@ impl ScriptManager {
         let m = guard
             .get_mut(&key)
             .ok_or_else(|| Error::NotFound(format!("script {script_id}")))?;
-        // A stop/upsert racing boot hydration must not be undone by restoration.
-        if restoring && (m.stopped_by_user || m.state.previously_running != Some(true)) {
+        if restoring && !Self::boot_start_eligible(m) {
             return Ok(json!({ "ok": true, "scriptId": script_id }));
         }
         if matches!(
@@ -2104,6 +2509,7 @@ impl ScriptManager {
             m.state.pid = None;
             m.state.started_at = None;
             m.state.exit_code = None;
+            m.state.exit_reason = None;
             m.state.stopped_at = None;
             m.state.error = None;
             m.state.detected_url = None;
@@ -2251,6 +2657,7 @@ impl ScriptManager {
                 if m.state.status == ScriptStatus::Running && m.state.pid.is_none() {
                     m.state = ScriptRuntimeState {
                         run_id: m.state.run_id.clone(),
+                        started_by: m.state.started_by.clone(),
                         ..Default::default()
                     };
                 }
@@ -2269,6 +2676,7 @@ impl ScriptManager {
                         if std::mem::take(&mut m.lost_at_daemon_stop) {
                             m.state = ScriptRuntimeState {
                                 run_id: m.state.run_id.clone(),
+                                started_by: m.state.started_by.clone(),
                                 ..Default::default()
                             };
                             dismissed = true;
@@ -2459,7 +2867,8 @@ impl ScriptManager {
         // Admission survives teardown, but its predecessor cannot report an
         // outcome for the successor token while shutdown is draining it.
         self.stop_inner(workspace_id, script_id, true).await?;
-        self.prepare_restart(workspace_id, script_id).await?;
+        self.prepare_restart(workspace_id, script_id, ScriptStartedBy::current())
+            .await?;
         let publication = self.locks.publication_lock(script_id);
         let _publishing = publication.lock().await;
         let state = {
@@ -2580,6 +2989,7 @@ impl ScriptManager {
             m.state.status = ScriptStatus::Running;
             m.state.pid = None;
             m.state.exit_code = None;
+            m.state.exit_reason = None;
             m.state.error = None;
             m.state.started_at = None;
             m.state.stopped_at = None;
@@ -2608,7 +3018,10 @@ impl ScriptManager {
         let (ready, receive) = tokio::sync::oneshot::channel();
         self.spawn_admission(async move {
             let _admission = admission;
-            let result = match mgr.prepare_launch(&ws, &id).await {
+            let result = match mgr
+                .prepare_launch(&ws, &id, ScriptStartedBy::current())
+                .await
+            {
                 Ok(()) => Ok(reservation),
                 Err(error) => Err(error),
             };
@@ -2691,12 +3104,9 @@ impl ScriptManager {
                 mgr.run_one(&ws_task, &sid, generation, pty_id, false).await;
                 false
             };
-            // Group-keyed liveness (monorepo#1300): before the
-            // exit is recorded, reap group members that outlived the shell
-            // (a descendant trapping TERM+HUP) so `exited` means the whole
-            // group is gone. No-op after the timeout kill (session gone) or
-            // when the group is already empty.
-            mgr.pty.reap_group_stragglers(pty_id).await;
+            // Group-keyed liveness (monorepo#1300): `run_one`'s
+            // `wait_exit` (or the timeout kill) has ended every group member
+            // that outlived the shell, so `exited` means the whole group is gone.
             let exit = mgr.pty.try_exit(pty_id).ok().flatten();
             mgr.mark_exited(&ws_task, &sid, generation, exit.clone(), timed_out)
                 .await;
@@ -2784,8 +3194,7 @@ impl ScriptManager {
             // Test seam (monorepo#1180): park here so a test can drive a
             // concurrent teardown while the fresh PTY is not yet recorded.
             if let Some(park) = &self.parks.supervise {
-                park.entered.notify_one();
-                park.release.notified().await;
+                park.pause().await;
             }
             let started = Instant::now();
             // `refuse_if_stopped`: a stop/stop-all that flagged the script
@@ -2807,12 +3216,11 @@ impl ScriptManager {
             // run_one captures leader exit before output/straggler teardown;
             // TERM grace must not inflate a quick exit past the floor.
             let ran_for = ended_at.saturating_duration_since(started);
-            // Group-keyed liveness (monorepo#1300): reap group
-            // members that outlived the shell (a descendant trapping
-            // TERM+HUP) before the exit is recorded, so `exited` means the
-            // whole group is gone — the script can never sit `running` (or
-            // flip to `exited`) while trapped survivors linger.
-            self.pty.reap_group_stragglers(pty_id).await;
+            // Group-keyed liveness (monorepo#1300): `run_one`'s `wait_exit`
+            // has ended every group member that outlived the shell (a
+            // descendant trapping TERM+HUP), so `exited` means the whole
+            // group is gone — the script can never sit `running` (or flip to
+            // `exited`) while trapped survivors linger.
             let Some((stopped_by_user, restart_count)) = self
                 .mark_exited(&ws, &script_id, generation, exit, false)
                 .await
@@ -2889,19 +3297,17 @@ impl ScriptManager {
     /// exit status once the child ends (polling like `terminal_ops`).
     ///
     /// Liveness backstop: each `EXIT_POLL` tick also ends the run when the
-    /// child is provably gone without an observable status — the host has
-    /// dropped the session, or the recorded pid no longer exists (`kill(pid,
-    /// 0)` → `ESRCH`; a zombie still answers, so an exited-but-unreaped child
-    /// never trips this). The caller then records the run with the
+    /// child is gone without an observable status — the host has dropped the
+    /// session, or latched an unobservable exit for a pid that no longer
+    /// exists. The caller then records the run with the
     /// [`EXIT_CODE_UNOBSERVABLE`] sentinel instead of sitting `running`
     /// until the daemon dies.
     ///
     /// The poll is a persistent interval, not a sleep re-armed per output
     /// chunk: a descendant that keeps the slave open and prints faster than
-    /// `EXIT_POLL` must not postpone the exit check (and the caller's group
-    /// reap) indefinitely. For the same reason the post-exit drain is bounded
-    /// by [`EXIT_DRAIN_MAX_CHUNKS`] — anything beyond it is a straggler still
-    /// producing, which the caller's `reap_group_stragglers` ends.
+    /// `EXIT_POLL` must not postpone the exit check indefinitely. Once it
+    /// ends, [`PtyHost::wait_exit`] ends the group's stragglers and hands
+    /// back the output still to come, bounded.
     async fn run_one(
         &self,
         ws: &WorkspaceId,
@@ -2913,13 +3319,12 @@ impl ScriptManager {
         let Ok(attachment) = self.pty.attach(pty_id) else {
             return (self.pty.try_exit(pty_id).ok().flatten(), Instant::now());
         };
-        let pid = self.pty.pid(pty_id);
         let mut live = attachment.live;
         let mut url_done = !detect_url;
         if !attachment.backlog.is_empty() {
             self.observe_monitor_chunk(ws, script_id, pty_id, &attachment.backlog)
                 .await;
-            self.emit_output_for(ws, script_id, generation, &attachment.backlog);
+            self.emit_output_for(ws, script_id, generation, pty_id, &attachment.backlog);
             if !url_done {
                 url_done = self
                     .try_detect_url(ws, script_id, generation, &attachment.backlog)
@@ -2932,35 +3337,14 @@ impl ScriptManager {
             tokio::select! {
                 biased;
                 _ = poll.tick() => {
-                    let ended = match self.pty.try_exit(pty_id) {
-                        Ok(Some(_)) | Err(_) => true,
-                        Ok(None) => pid.is_some_and(pid_gone),
-                    };
-                    if ended {
-                        let ended_at = Instant::now();
-                        self.pty.reap_group_stragglers(pty_id).await;
-                        let _=tokio::time::timeout(Duration::from_secs(2),self.pty.wait_output_eof(pty_id)).await;
-                        for _ in 0..EXIT_DRAIN_MAX_CHUNKS {
-                            match live.try_recv() {
-                                Ok(chunk) => {
-                                    self.observe_monitor_chunk(ws,script_id,pty_id,&chunk).await;
-                                    self.emit_output_for(ws, script_id, generation, &chunk);
-                                    if !url_done {
-                                        url_done =
-                                            self.try_detect_url(ws, script_id, generation, &chunk).await;
-                                    }
-                                }
-                                Err(TryRecvError::Lagged(_)) => {self.monitor_gap(ws,script_id,pty_id).await;},
-                                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
-                            }
-                        }
-                        break ended_at;
+                    if !matches!(self.pty.try_exit(pty_id), Ok(None)) {
+                        break Instant::now();
                     }
                 }
                 recv = live.recv() => match recv {
                     Ok(chunk) => {
                         self.observe_monitor_chunk(ws,script_id,pty_id,&chunk).await;
-                                    self.emit_output_for(ws, script_id, generation, &chunk);
+                        self.emit_output_for(ws, script_id, generation, pty_id, &chunk);
                         if !url_done {
                             url_done = self.try_detect_url(ws, script_id, generation, &chunk).await;
                         }
@@ -2970,6 +3354,23 @@ impl ScriptManager {
                 },
             }
         };
+        let tail = self
+            .pty
+            .wait_exit(pty_id, ExitWait::SCRIPT, Some(&mut live))
+            .await;
+        for item in tail.output {
+            match item {
+                TailOutput::Chunk(chunk) => {
+                    self.observe_monitor_chunk(ws, script_id, pty_id, &chunk)
+                        .await;
+                    self.emit_output_for(ws, script_id, generation, pty_id, &chunk);
+                    if !url_done {
+                        url_done = self.try_detect_url(ws, script_id, generation, &chunk).await;
+                    }
+                }
+                TailOutput::Lagged => self.monitor_gap(ws, script_id, pty_id).await,
+            }
+        }
         if !live.is_empty() {
             self.monitor_gap(ws, script_id, pty_id).await;
         }
@@ -2985,7 +3386,7 @@ impl ScriptManager {
         {
             tracing::warn!(%error,"monitor EOF failed");
         }
-        (self.pty.try_exit(pty_id).ok().flatten(), ended_at)
+        (tail.exit, ended_at)
     }
 
     /// Scan a chunk for the first local dev-server URL; on a first hit, latch it
@@ -3078,8 +3479,7 @@ impl ScriptManager {
         // Test seam (monorepo#4952): park here so a test can observe the
         // status while the marker write is still outstanding.
         if let Some(park) = &self.parks.mark_running_persist {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         let publication = self.locks.publication_lock(script_id);
         let _publishing = publication.lock().await;
@@ -3116,6 +3516,7 @@ impl ScriptManager {
                     m.state.pid = pid;
                     m.state.started_at = Some(started_at);
                     m.state.exit_code = None;
+                    m.state.exit_reason = None;
                     m.state.stopped_at = None;
                     m.state.error = None;
                     m.state.detected_url = None;
@@ -3174,17 +3575,24 @@ impl ScriptManager {
             m.state.status = ScriptStatus::Exited;
             let code = terminal_exit_code(exit.as_ref());
             m.state.exit_code = Some(code);
+            m.state.exit_reason = exit
+                .as_ref()
+                .filter(|e| e.memory_limit)
+                .map(|_| intent_core::ExitReason::MemoryLimit);
+            if let Some(reason) = m.state.exit_reason {
+                m.state.error = Some(reason.message().to_owned());
+            }
             if code == EXIT_CODE_UNOBSERVABLE {
-                // A home run (nodeProtocol 19) lost with its machine says
-                // why; one the user stopped ends on the machine, which
-                // reports no status for a released run, so it has no error.
+                // A run stopped by the user (`script.stop`, restart, remove,
+                // archive) tears down its PTY directly so no exit status is
+                // observed; do not stamp an unobservable-exit error on it.
                 let remote = m
                     .pty_id
                     .filter(|id| self.home_ptys.lock().unwrap().contains(id));
                 let lost = remote.and_then(|id| self.pty.remote_lost_reason(id));
                 m.state.error = match lost {
                     Some(lost) => Some(lost),
-                    None if remote.is_some() && m.stopped_by_user => None,
+                    None if m.stopped_by_user => None,
                     None => Some(EXIT_UNOBSERVABLE_ERROR.to_string()),
                 };
             }
@@ -3198,8 +3606,7 @@ impl ScriptManager {
             )
         };
         if let Some(park) = &self.parks.terminal_persist {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         let publication = self.locks.publication_lock(script_id);
         let _publishing = publication.lock().await;
@@ -3269,10 +3676,11 @@ impl ScriptManager {
                 return;
             };
             if restoring {
-                tracing::warn!(workspace = %ws, script = %script_id, error = %err, "restore auto-start script failed");
+                tracing::warn!(workspace = %ws, script = %script_id, error = %err, "restore previously running service failed");
                 m.state = ScriptRuntimeState {
                     previously_running: m.state.previously_running,
                     run_id: m.state.run_id.clone(),
+                    started_by: m.state.started_by.clone(),
                     ..Default::default()
                 };
             } else {
@@ -3296,8 +3704,7 @@ impl ScriptManager {
             std::mem::take(&mut m.lost_at_daemon_stop) || m.def.mode == ScriptMode::Command
         };
         if let Some(park) = &self.parks.terminal_persist {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         let publication = self.locks.publication_lock(script_id);
         let _publishing = publication.lock().await;
@@ -3323,26 +3730,53 @@ impl ScriptManager {
     /// supervisor task that broadcasts output, so state never overtakes
     /// previously-broadcast chunks; the `exited` transition in particular is
     /// emitted only after `run_one` has broadcast every chunk.
+    ///
+    /// Run-log output adds its `runId`, `daemonBootId` and half-open
+    /// `startOffset`/`endOffset` stream positions (decimal strings); notices
+    /// that are not in the log carry none of them (§5.8 output cursors).
     fn emit_output(&self, ws: &WorkspaceId, script_id: &str, bytes: &[u8]) {
-        let chunk = base64::engine::general_purpose::STANDARD.encode(bytes);
-        publish_event_transient(
-            self.bus.as_ref(),
-            &script_event(
-                ws,
-                SCRIPT_OUTPUT,
-                json!({ "scriptId": script_id, "chunk": chunk }),
-            ),
-        );
+        self.publish_output(ws, script_id, bytes, None);
     }
 
-    fn emit_output_for(&self, ws: &WorkspaceId, id: &str, generation: u64, bytes: &[u8]) {
-        let scripts = self.scripts.lock().unwrap();
-        if scripts
-            .get(&(ws.clone(), id.to_owned()))
-            .is_some_and(|m| m.generation == generation)
-        {
-            self.emit_output(ws, id, bytes);
+    fn publish_output(
+        &self,
+        ws: &WorkspaceId,
+        script_id: &str,
+        bytes: &[u8],
+        position: Option<(&str, u64)>,
+    ) {
+        let chunk = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let mut data = json!({ "scriptId": script_id, "chunk": chunk });
+        if let Some((run, start)) = position {
+            data["runId"] = json!(run);
+            data["daemonBootId"] = json!(self.pty.daemon_boot_id());
+            data["startOffset"] = json!(start.to_string());
+            data["endOffset"] = json!((start + bytes.len() as u64).to_string());
         }
+        publish_event_transient(self.bus.as_ref(), &script_event(ws, SCRIPT_OUTPUT, data));
+    }
+
+    fn emit_output_for(
+        &self,
+        ws: &WorkspaceId,
+        id: &str,
+        generation: u64,
+        pty: PtyId,
+        chunk: &OutputChunk,
+    ) {
+        let scripts = self.scripts.lock().unwrap();
+        let Some(m) = scripts
+            .get(&(ws.clone(), id.to_owned()))
+            .filter(|m| m.generation == generation)
+        else {
+            return;
+        };
+        let position = m
+            .output_cursor
+            .as_ref()
+            .filter(|c| c.pty == pty)
+            .map(|c| (c.run.as_str(), c.base + chunk.start_offset));
+        self.publish_output(ws, id, chunk, position);
     }
 
     /// Publish a self-sufficient `script:state` event (the runtime state plus the
@@ -3487,6 +3921,10 @@ impl ScriptManager {
         spec.env_remove = scrubbed_env_vars_except(&spec.env);
         spec.listed = false;
         spec.scrollback_bytes = SCRIPT_SCROLLBACK_BYTES;
+        spec.workload = Some(intent_core::workload::Workload::new(
+            intent_core::workload::WorkloadKind::Script,
+            format!("script {} in {ws}", def.id),
+        ));
         spec
     }
 }
@@ -3547,6 +3985,10 @@ fn output_tail_within_budget(text: &str) -> (&str, bool) {
     tail_within_json_bytes(text, OUTPUT_TAIL_MAX_JSON_BYTES)
 }
 
+/// Raw bytes a `cursor: true` `script.output` reply carries at most: the
+/// §5.13 serve window, whose base64 fits the 480,000-byte reply budget.
+const OUTPUT_CURSOR_MAX_BYTES: u64 = 359_424;
+
 /// `script.output`'s text: a line-count header, then the tail (already
 /// clamped to `line_count` lines) cut to the newest bytes within the budget.
 fn format_output_tail(tail: &str, total: usize, line_count: usize) -> String {
@@ -3589,7 +4031,7 @@ fn last_n_lines(text: &str, n: usize) -> String {
 /// Whether no process with `pid` exists any more: `kill(pid, 0)` → `ESRCH`.
 /// A zombie (exited, not yet reaped) still answers the probe, so only a fully
 /// gone pid counts; `EPERM` means the pid exists (possibly reused).
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn pid_gone(pid: u32) -> bool {
     use nix::sys::signal::kill;
     use nix::unistd::Pid;
@@ -3599,7 +4041,7 @@ fn pid_gone(pid: u32) -> bool {
     )
 }
 
-#[cfg(not(unix))]
+#[cfg(all(test, not(unix)))]
 fn pid_gone(_pid: u32) -> bool {
     false
 }
@@ -3737,6 +4179,19 @@ mod tests {
     /// Headroom between a `LIVENESS` expiry and nextest's kill so the failing
     /// wait's diagnostic and process teardown complete before the SIGKILL.
     const TEARDOWN_MARGIN: Duration = Duration::from_secs(30);
+    /// Reach and hold budget of [`script_park`], before the `test_timeout`
+    /// stretch: the 3x `make` stretch gives `LIVENESS` (150 s), the wait the
+    /// hand-rolled parks used, for a window a script process must reach first.
+    const SCRIPT_PARK_BASE: Duration = Duration::from_secs(50);
+
+    /// A script-manager park with `LIVENESS`-scale budgets.
+    fn script_park(name: &str) -> Arc<SupervisePark> {
+        Arc::new(
+            SupervisePark::unshared(name)
+                .with_reach_timeout(SCRIPT_PARK_BASE)
+                .with_hold_timeout(SCRIPT_PARK_BASE),
+        )
+    }
     /// Service command lifetime long enough that a service under test cannot
     /// exit (and auto-restart, killing its PTY) mid-assertion under load
     /// (monorepo#515). Outlives `LIVENESS` so a negative check bounded by it
@@ -3770,14 +4225,20 @@ mod tests {
 
     /// The test names of a nextest override filter that selects only an exact
     /// list of tests: `test(=a) | test(=b)`, optionally scoped as
-    /// `binary_id(=crate) & (…)`. `None` for any other shape, which might
-    /// select tests nobody named.
+    /// `binary_id(=crate) & (…)` or, for one test, `binary_id(=crate) &
+    /// test(=a)`. `None` for any other shape, which might select tests nobody
+    /// named.
     fn exact_override_test_names(filter: &str) -> Option<Vec<&str>> {
         let mut rest = filter.trim();
         if let Some(scoped) = rest.strip_prefix("binary_id(=") {
             let (_, tail) = scoped.split_once(')')?;
             let inner = tail.trim_start().strip_prefix('&')?.trim();
-            rest = inner.strip_prefix('(')?.strip_suffix(')')?.trim();
+            rest = match inner.strip_prefix('(') {
+                Some(group) => group.strip_suffix(')')?.trim(),
+                // `&` binds tighter than `|`, so later terms escape the scope.
+                None if inner.contains('|') => return None,
+                None => inner,
+            };
         }
         rest.split('|')
             .map(|term| {
@@ -3787,6 +4248,65 @@ mod tests {
             .collect()
     }
 
+    /// The binary ids of a nextest override filter that selects only whole,
+    /// exactly named binaries: `binary_id(=a) | binary_id(=b)`. `None` for any
+    /// other shape.
+    fn exact_override_binary_ids(filter: &str) -> Option<Vec<&str>> {
+        filter
+            .split('|')
+            .map(|term| {
+                let id = term.trim().strip_prefix("binary_id(=")?.strip_suffix(')')?;
+                (!id.is_empty() && !id.contains(['(', ')', '&', '|', '/', ' '])).then_some(id)
+            })
+            .collect()
+    }
+
+    /// Whether a `slow-timeout` override filter may select `script_ops` tests:
+    /// anything but an exact test-name list without `script_ops::` names or an
+    /// exact list of binaries outside this crate.
+    fn may_govern_script_ops(filter: &str) -> bool {
+        if let Some(names) = exact_override_test_names(filter) {
+            return names.iter().any(|name| name.starts_with("script_ops::"));
+        }
+        exact_override_binary_ids(filter).is_none_or(|ids| {
+            ids.iter().any(|id| {
+                *id == env!("CARGO_PKG_NAME")
+                    || id
+                        .strip_prefix(env!("CARGO_PKG_NAME"))
+                        .is_some_and(|rest| rest.starts_with("::"))
+            })
+        })
+    }
+
+    #[test]
+    fn only_exact_names_or_other_binaries_escape_the_script_ops_budget() {
+        for outside in [
+            "binary_id(=intent-store::postgres_backend)",
+            "binary_id(=intent-store::postgres_backend) | binary_id(=intent-app)",
+            "binary_id(=intent-services) & (test(=a::b) | test(=c))",
+            "binary_id(=intent-services) & test(=a::b)",
+            "binary_id(=intent-svc-runtime-extra)",
+        ] {
+            assert!(!may_govern_script_ops(outside), "{outside}");
+        }
+        for governing in [
+            "binary_id(=intent-svc-runtime)",
+            "binary_id(=intent-store::postgres_backend) | binary_id(=intent-svc-runtime)",
+            "binary_id(=intent-svc-runtime::integration)",
+            "binary_id(/intent-store/)",
+            "binary_id(=intent-store) & test(/x/)",
+            "binary_id(=intent-store) | test(=script_ops::x)",
+            "binary_id(=intent-svc-runtime) & test(=script_ops::x)",
+            "binary_id(=intent-svc-runtime) & (test(=script_ops::x))",
+            "binary_id(=intent-services) & test(=a) | test(=script_ops::x)",
+            "binary_id(=)",
+            "test(=script_ops::liveness)",
+            "package(intent-store)",
+        ] {
+            assert!(may_govern_script_ops(governing), "{governing}");
+        }
+    }
+
     #[test]
     fn exact_override_test_names_accepts_only_exact_name_lists() {
         assert_eq!(
@@ -3794,9 +4314,24 @@ mod tests {
             Some(vec!["a::b", "c"])
         );
         assert_eq!(exact_override_test_names("test(=a)"), Some(vec!["a"]));
+        for single in [
+            "binary_id(=intentd-test-support::hanging_fixture) & (test(=hanging_fixture))",
+            "binary_id(=intentd-test-support::hanging_fixture) & test(=hanging_fixture)",
+        ] {
+            assert_eq!(
+                exact_override_test_names(single),
+                Some(vec!["hanging_fixture"]),
+                "{single}"
+            );
+        }
         for broad in [
             "binary_id(=intent-services)",
             "binary_id(=intent-services) | test(=a)",
+            "binary_id(=intent-services) & test(=a) | test(=b)",
+            "binary_id(=intent-services) & test(=a) & test(=b)",
+            "binary_id(=intent-services) & test(/a/)",
+            "binary_id(=intent-services) & not test(=a)",
+            "binary_id(=intent-services) & test(=a))",
             "test(/script_ops::/)",
             "test(=a) | test(/b/)",
             "not test(=a)",
@@ -3812,8 +4347,9 @@ mod tests {
     /// before nextest's `slow-timeout` kill (`period × terminate-after`) from
     /// the real `.config/nextest.toml`, so the two numbers cannot drift apart
     /// silently. A `[[profile.default.overrides]]` entry may set `slow-timeout`
-    /// only for an exact list of named tests outside `script_ops` (see
-    /// [`exact_override_test_names`]), so the `[profile.default]` budget is the
+    /// only for an exact list of named tests outside `script_ops` or of
+    /// binaries outside this crate (see [`may_govern_script_ops`]), so the
+    /// `[profile.default]` budget is the
     /// one that applies here; any broader override fails loudly so the test can
     /// be taught which override governs this module.
     #[test]
@@ -3850,10 +4386,7 @@ mod tests {
             .unwrap_or_default();
         let governing: Vec<&String> = overrides_with_slow_timeout
             .iter()
-            .filter(|filter| {
-                exact_override_test_names(filter)
-                    .is_none_or(|names| names.iter().any(|name| name.starts_with("script_ops::")))
-            })
+            .filter(|filter| may_govern_script_ops(filter))
             .collect();
         assert!(
             governing.is_empty(),
@@ -4057,7 +4590,7 @@ mod tests {
         let mut def_env = std::collections::BTreeMap::new();
         def_env.insert("npm_config_prefix".to_string(), "/custom".to_string());
         let explicit_env = spawn_env_overlay(None, Some(&def_env));
-        assert!(scrubbed_env_vars_except(&explicit_env).is_empty());
+        assert_eq!(scrubbed_env_vars_except(&explicit_env), ["XPC_FLAGS"]);
 
         // The enhanced PATH overlay includes the essential system dirs + homebrew.
         let path = env
@@ -4950,7 +5483,7 @@ mod tests {
                 cwd: Some("web".into()),
                 env: Some(env),
                 category: Some("dev".into()),
-                auto_start: Some(true),
+                auto_start: Some(false),
                 ..Default::default()
             },
         )
@@ -4974,7 +5507,7 @@ mod tests {
         assert_eq!(entry["cwd"], "web");
         assert_eq!(entry["env"]["PORT"], "3000");
         assert_eq!(entry["category"], "dev");
-        assert_eq!(entry["autoStart"], true);
+        assert_eq!(entry["autoStart"], false);
         assert_eq!(
             entry["runtime"]["status"], "idle",
             "runtime state starts fresh, never persisted"
@@ -4988,7 +5521,140 @@ mod tests {
         assert_eq!(svc2.hydrate_scripts().await.expect("re-hydrate"), 0);
     }
 
-    /// Boot restores only auto-start services that were actually running;
+    /// An upsert that changes only `autoStart` keeps the live run: same
+    /// process, marker kept, definition updated. Any other change still
+    /// replaces the run.
+    #[intent_test_macros::daemon_test]
+    async fn autostart_only_upsert_keeps_running_service() {
+        let h = harness().await;
+        let mut sub = subscribe(&h);
+        let params = ScriptCreateParams {
+            name: "svc".into(),
+            command: SERVICE_CMD.into(),
+            mode: ScriptMode::Service,
+            ..Default::default()
+        };
+        let id = create(&h, params.clone()).await;
+        h.services
+            .script_start(h.ws.clone(), id.clone())
+            .await
+            .expect("start");
+        await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
+        let before = h
+            .services
+            .script_status(h.ws.clone(), id.clone())
+            .await
+            .unwrap();
+
+        let toggled = h
+            .services
+            .script_create(
+                h.ws.clone(),
+                ScriptCreateParams {
+                    auto_start: Some(true),
+                    script_id: Some(id.clone()),
+                    ..params.clone()
+                },
+            )
+            .await
+            .expect("toggle");
+        assert_eq!(toggled["autoStart"], true);
+        let after = h
+            .services
+            .script_status(h.ws.clone(), id.clone())
+            .await
+            .unwrap();
+        assert_eq!(after["status"], "running", "run kept: {after}");
+        assert_eq!(after["pid"], before["pid"], "same process: {after}");
+        let listed = h.services.script_list(h.ws.clone()).await.unwrap();
+        assert_eq!(listed["scripts"][0]["autoStart"], true, "{listed}");
+        let store = h.services.store().clone();
+        assert_eq!(
+            store.list_was_running_script_ids().await.unwrap(),
+            vec![(h.ws.to_string(), id.clone())],
+            "boot restore marker kept"
+        );
+        assert_eq!(
+            store
+                .get_script_in_workspace(&h.ws, &id)
+                .await
+                .unwrap()
+                .unwrap()
+                .auto_start,
+            Some(true),
+            "persisted"
+        );
+
+        h.services
+            .script_create(
+                h.ws.clone(),
+                ScriptCreateParams {
+                    command: format!("{SERVICE_CMD} # edited"),
+                    auto_start: Some(true),
+                    script_id: Some(id.clone()),
+                    ..params
+                },
+            )
+            .await
+            .expect("edit");
+        let edited = h
+            .services
+            .script_status(h.ws.clone(), id.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            edited["status"], "idle",
+            "command edit replaces the run: {edited}"
+        );
+    }
+
+    /// A boot start cancelled by a stop, toggle-off or archive that won the
+    /// race must not admit a run: a later manual start still launches.
+    #[intent_test_macros::daemon_test]
+    async fn cancelled_boot_start_does_not_block_a_manual_start() {
+        for cancel in ["stop", "toggle-off"] {
+            let h = harness().await;
+            let mut sub = subscribe(&h);
+            let id = create(
+                &h,
+                ScriptCreateParams {
+                    name: "svc".into(),
+                    command: SERVICE_CMD.into(),
+                    mode: ScriptMode::Service,
+                    auto_start: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mgr = h.services.script_manager();
+            {
+                let mut scripts = mgr.scripts.lock().unwrap();
+                let m = scripts.get_mut(&(h.ws.clone(), id.clone())).unwrap();
+                if cancel == "stop" {
+                    m.stopped_by_user = true;
+                } else {
+                    m.def.auto_start = Some(false);
+                }
+            }
+            mgr.start_as(&h.ws, &id, StartKind::Restore).await.unwrap();
+            let idle = mgr.status(&h.ws, &id).unwrap();
+            assert_eq!(
+                idle["status"], "idle",
+                "{cancel}: boot start skipped: {idle}"
+            );
+            h.services
+                .script_start(h.ws.clone(), id.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{cancel}: manual start refused: {e}"));
+            await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
+            h.services
+                .script_stop(h.ws.clone(), id)
+                .await
+                .expect("cleanup");
+        }
+    }
+
+    /// Boot restores services that were actually running;
     /// repeated hydration must not launch another supervisor or process.
     #[intent_test_macros::daemon_test]
     async fn hydrate_restores_running_autostart_service_once() {
@@ -5012,7 +5678,7 @@ mod tests {
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
         h.services.shutdown_pty_sessions().await;
 
-        let park = Arc::new(SupervisePark::default());
+        let park = script_park("script supervise");
         h.services =
             crate::test_runtime::with_runtime(Services::new_isolated(h.services.store().clone()))
                 .with_event_bus(h.bus.clone())
@@ -5028,9 +5694,7 @@ mod tests {
             starting["status"], "starting",
             "restore accepted: {starting}"
         );
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("restore reached spawn");
+        park.wait_reached().await;
         assert_eq!(
             h.services
                 .hydrate_scripts()
@@ -5038,7 +5702,7 @@ mod tests {
                 .expect("rehydrate launching"),
             0
         );
-        park.release.notify_one();
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
         let running = h
             .services
@@ -5091,7 +5755,6 @@ mod tests {
                     name: "auto-start".into(),
                     command: SERVICE_CMD.into(),
                     mode: ScriptMode::Service,
-                    auto_start: Some(true),
                     ..Default::default()
                 },
             )
@@ -5101,7 +5764,7 @@ mod tests {
                 .set_script_was_running(h.ws.as_str(), &id, restoring)
                 .await
                 .unwrap();
-            let park = Arc::new(SupervisePark::default());
+            let park = script_park("script mark running");
             h.services = crate::test_runtime::with_runtime(Services::new_isolated(store.clone()))
                 .with_event_bus(h.bus.clone())
                 .with_script_mark_running_park(park.clone());
@@ -5112,9 +5775,7 @@ mod tests {
                     .await
                     .expect("first start");
             }
-            tokio::time::timeout(LIVENESS, park.entered.notified())
-                .await
-                .expect("launch parked before marker write");
+            park.wait_reached().await;
             let state = h
                 .services
                 .script_status(h.ws.clone(), id.clone())
@@ -5168,7 +5829,7 @@ mod tests {
                     .unwrap()
                     .is_empty());
             }
-            park.release.notify_one();
+            park.release();
             tokio::time::timeout(LIVENESS, stop)
                 .await
                 .expect("stop settled");
@@ -5205,62 +5866,103 @@ mod tests {
         }
     }
 
+    /// `autoStart` means "run while the workspace is active": boot starts it
+    /// even after a user stop. A plain service the user stopped stays idle,
+    /// and an archived workspace starts nothing.
     #[intent_test_macros::daemon_test]
-    async fn hydrate_leaves_explicitly_stopped_autostart_service_idle() {
+    async fn hydrate_starts_autostart_services_in_active_workspaces() {
         let mut h = harness().await;
         let mut sub = subscribe(&h);
-        let id = create(
-            &h,
-            ScriptCreateParams {
-                name: "auto-start".into(),
-                command: SERVICE_CMD.into(),
-                mode: ScriptMode::Service,
-                auto_start: Some(true),
-                ..Default::default()
-            },
-        )
-        .await;
-        h.services
-            .script_start(h.ws.clone(), id.clone())
-            .await
-            .expect("start");
-        await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
-        h.services
-            .script_stop(h.ws.clone(), id.clone())
-            .await
-            .expect("user stop");
+        let mut ids = Vec::new();
+        for (name, auto_start) in [("auto-start", Some(true)), ("plain", None)] {
+            let id = create(
+                &h,
+                ScriptCreateParams {
+                    name: name.into(),
+                    command: SERVICE_CMD.into(),
+                    mode: ScriptMode::Service,
+                    auto_start,
+                    ..Default::default()
+                },
+            )
+            .await;
+            h.services
+                .script_start(h.ws.clone(), id.clone())
+                .await
+                .expect("start");
+            await_state(&mut sub, LIVENESS, |v| {
+                v["data"]["scriptId"] == id.as_str() && v["data"]["status"] == "running"
+            })
+            .await;
+            h.services
+                .script_stop(h.ws.clone(), id.clone())
+                .await
+                .expect("user stop");
+            ids.push(id);
+        }
+        let (auto_id, plain_id) = (ids[0].clone(), ids[1].clone());
         h.services.shutdown_pty_sessions().await;
-        assert!(h
-            .services
-            .store()
+        let store = h.services.store().clone();
+        assert!(store
             .list_was_running_script_ids()
             .await
             .unwrap()
             .is_empty());
-        h.services =
-            crate::test_runtime::with_runtime(Services::new_isolated(h.services.store().clone()));
-        assert_eq!(h.services.hydrate_scripts().await.expect("hydrate"), 1);
-        let state = h.services.script_status(h.ws.clone(), id).await.unwrap();
-        assert_eq!(state["status"], "idle", "user stop respected: {state}");
-        assert!(state.get("previouslyRunning").is_none(), "{state}");
+
+        h.services = crate::test_runtime::with_runtime(Services::new_isolated(store.clone()));
+        assert_eq!(h.services.hydrate_scripts().await.expect("hydrate"), 2);
+        let auto = h
+            .services
+            .script_status(h.ws.clone(), auto_id.clone())
+            .await
+            .unwrap();
+        assert!(
+            auto["status"] == "starting" || auto["status"] == "running",
+            "autoStart starts at boot: {auto}"
+        );
+        let plain = h
+            .services
+            .script_status(h.ws.clone(), plain_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(plain["status"], "idle", "user stop respected: {plain}");
+        assert!(plain.get("previouslyRunning").is_none(), "{plain}");
+        h.services
+            .script_stop(h.ws.clone(), auto_id.clone())
+            .await
+            .expect("stop autoStart");
+        h.services.shutdown_pty_sessions().await;
+
+        store
+            .archive_workspace_detaching_guests(&h.ws, &now_iso())
+            .await
+            .expect("archive");
+        h.services = crate::test_runtime::with_runtime(Services::new_isolated(store.clone()));
+        assert_eq!(h.services.hydrate_scripts().await.expect("hydrate"), 2);
+        let auto = h
+            .services
+            .script_status(h.ws.clone(), auto_id)
+            .await
+            .unwrap();
+        assert_eq!(auto["status"], "idle", "archived workspace: {auto}");
         assert!(
             h.services.pty().list_scope(h.ws.as_str()).is_empty(),
-            "no process launched"
+            "no process launched in an archived workspace"
         );
     }
 
+    /// The restore does not need `autoStart`; a failed one keeps the marker.
     #[intent_test_macros::daemon_test]
-    async fn hydrate_autostart_failure_preserves_idle_marker() {
+    async fn hydrate_restore_failure_preserves_idle_marker() {
         // Exercise both cwd validation and PTY spawn failure, before a process runs.
         for spawn_failure in [false, true] {
             let mut h = harness_with_worktree(true).await;
             let id = seed_legacy_script(
                 &h,
                 ScriptCreateParams {
-                    name: "auto-start".into(),
+                    name: "svc".into(),
                     command: SERVICE_CMD.into(),
                     mode: ScriptMode::Service,
-                    auto_start: Some(true),
                     cwd: (!spawn_failure).then(|| "../escape".into()),
                     ..Default::default()
                 },
@@ -5304,74 +6006,16 @@ mod tests {
         }
     }
 
-    /// A service running when the daemon dies hydrates as `idle` with
-    /// `previouslyRunning: true` (the stored-on-write `was_running` marker),
-    /// and the marker persists across repeated restarts until the script is
-    /// stopped.
-    #[intent_test_macros::daemon_test]
-    async fn service_running_at_daemon_death_hydrates_previously_running() {
-        let h = harness().await;
-        let mut sub = subscribe(&h);
-        let id = create_simple(&h, "svc", SERVICE_CMD, ScriptMode::Service).await;
-        h.services
-            .script_start(h.ws.clone(), id.clone())
-            .await
-            .expect("start");
-        await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
-
-        // Simulate a daemon death (no stop ran): a fresh Services over the
-        // same store hydrates the marker as `previouslyRunning: true`.
-        let store = h.services.store().clone();
-        let svc2 = crate::test_runtime::with_runtime(Services::new_isolated(store.clone()));
-        assert_eq!(svc2.hydrate_scripts().await.expect("hydrate"), 1);
-        let st = svc2
-            .script_status(h.ws.clone(), id.clone())
-            .await
-            .expect("status");
-        assert_eq!(st["status"], "idle");
-        assert_eq!(st["previouslyRunning"], true, "marker surfaced: {st}");
-
-        // The marker survives another restart untouched.
-        let svc3 = crate::test_runtime::with_runtime(Services::new_isolated(store.clone()));
-        assert_eq!(svc3.hydrate_scripts().await.expect("hydrate"), 1);
-        let st = svc3
-            .script_status(h.ws.clone(), id.clone())
-            .await
-            .expect("status");
-        assert_eq!(st["previouslyRunning"], true, "marker persists: {st}");
-
-        // A real stop (running process) durably clears it.
-        h.services
-            .script_stop(h.ws.clone(), id.clone())
-            .await
-            .expect("stop");
-        assert!(
-            store
-                .list_was_running_script_ids()
-                .await
-                .expect("list")
-                .is_empty(),
-            "stop clears the marker"
-        );
-        let svc4 = crate::test_runtime::with_runtime(Services::new_isolated(store.clone()));
-        assert_eq!(svc4.hydrate_scripts().await.expect("hydrate"), 1);
-        let st = svc4.script_status(h.ws.clone(), id).await.expect("status");
-        assert!(
-            st.get("previouslyRunning").is_none(),
-            "post-stop hydration carries no marker: {st}"
-        );
-    }
-
     /// Regression (monorepo#4952): the `was_running` marker must be durable
     /// before `script.status` can report `running`. Park `mark_running` in
     /// front of the marker write: while parked the status is not `running`
     /// and the marker is unset; once released both flip, and a fresh
     /// `Services` over the same store (a simulated daemon death right after a
-    /// client observed `running`) hydrates `previouslyRunning: true`.
+    /// client observed `running`) restores the service.
     #[intent_test_macros::daemon_test]
     async fn was_running_marker_is_durable_before_status_reports_running() {
         let h = harness().await;
-        let park = Arc::new(SupervisePark::default());
+        let park = script_park("script mark running");
         let services = h
             .services
             .clone()
@@ -5383,9 +6027,7 @@ mod tests {
             .script_start(h.ws.clone(), id.clone())
             .await
             .expect("start");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("mark_running entered the persist window");
+        park.wait_reached().await;
 
         let st = services
             .script_status(h.ws.clone(), id.clone())
@@ -5404,7 +6046,7 @@ mod tests {
             "marker not written yet"
         );
 
-        park.release.notify_one();
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
         let st = services
             .script_status(h.ws.clone(), id.clone())
@@ -5423,9 +6065,14 @@ mod tests {
             .script_status(h.ws.clone(), id.clone())
             .await
             .expect("status");
-        assert_eq!(st["status"], "idle");
-        assert_eq!(st["previouslyRunning"], true, "marker surfaced: {st}");
+        assert!(
+            st["status"] == "starting" || st["status"] == "running",
+            "marker restored the service: {st}"
+        );
 
+        svc2.script_stop(h.ws.clone(), id.clone())
+            .await
+            .expect("stop restored");
         services.script_stop(h.ws.clone(), id).await.expect("stop");
     }
 
@@ -5453,7 +6100,13 @@ mod tests {
             workspace_id: Some(h.ws.0.clone()),
             ..Default::default()
         });
+        // Refuse the boot restore so the script stays idle with its marker.
+        svc2.pty().kill_all_sync();
         assert_eq!(svc2.hydrate_scripts().await.expect("hydrate"), 1);
+        await_state(&mut sub2, LIVENESS, |v| {
+            v["data"]["status"] == "idle" && v["data"]["previouslyRunning"] == true
+        })
+        .await;
 
         // Dismiss: stop the hydrated (idle, not running) script.
         let v = svc2
@@ -5803,6 +6456,10 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(svc2.hydrate_scripts().await.expect("hydrate"), 1);
+        await_state(&mut sub2, LIVENESS, |v| {
+            v["data"]["status"] == "idle" && v["data"]["previouslyRunning"] == true
+        })
+        .await;
         svc2.script_start(h.ws.clone(), id.clone())
             .await
             .expect("start");
@@ -5812,8 +6469,16 @@ mod tests {
             vec![(h.ws.as_str().to_string(), id.clone())],
             "service semantics unchanged: the marker survives a launch failure"
         );
-        let svc3 = crate::test_runtime::with_runtime(Services::new_isolated(store.clone()));
+        let bus3 = EventBus::new(store.clone());
+        let svc3 = crate::test_runtime::with_runtime(Services::new_isolated(store.clone()))
+            .with_event_bus(bus3.clone());
+        let mut sub3 = bus3.subscribe(SubscriptionFilter {
+            event_types: vec!["script:*".to_string()],
+            workspace_id: Some(h.ws.0.clone()),
+            ..Default::default()
+        });
         assert_eq!(svc3.hydrate_scripts().await.expect("hydrate"), 1);
+        await_state(&mut sub3, LIVENESS, |v| v["data"]["status"] == "idle").await;
         let st = svc3.script_status(h.ws.clone(), id).await.expect("status");
         assert_eq!(st["status"], "idle", "{st}");
         assert_eq!(st["previouslyRunning"], true, "{st}");
@@ -5829,6 +6494,7 @@ mod tests {
             exit_code: 3,
             success: false,
             observed: true,
+            memory_limit: false,
         };
         assert_eq!(terminal_exit_code(Some(&observed)), 3);
         let unobserved = PtyExit::unobservable();
@@ -6266,7 +6932,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_start_launch_window_reports_starting() {
         let h = harness().await;
-        let park = Arc::new(SupervisePark::default());
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "svc", SERVICE_CMD, ScriptMode::Service).await;
@@ -6282,9 +6948,7 @@ mod tests {
         assert!(st["pid"].is_null(), "no pid before the spawn: {st}");
         let ev = await_state(&mut sub, LIVENESS, |v| v["data"]["status"] != "idle").await;
         assert_eq!(ev["data"]["status"], "starting", "first transition: {ev}");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("spawn parked");
+        park.wait_reached().await;
         let st = services
             .script_status(h.ws.clone(), id.clone())
             .await
@@ -6295,7 +6959,7 @@ mod tests {
             .await
             .expect("second start");
         assert_eq!(v["ok"], true);
-        park.release.notify_one();
+        park.release();
         let ev = await_state(&mut sub, LIVENESS, |v| v["data"]["status"] != "starting").await;
         assert_eq!(
             ev["data"]["status"], "running",
@@ -6450,16 +7114,14 @@ mod tests {
         assert_eq!(st["exitCode"], EXIT_CODE_UNOBSERVABLE, "{st}");
         assert!(st["error"].is_string(), "{st}");
 
-        let park = Arc::new(SupervisePark::default());
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let live = create_simple(&h, "live", SERVICE_CMD, ScriptMode::Service).await;
         services
             .script_start(h.ws.clone(), live.clone())
             .await
             .expect("start live");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("spawn parked");
+        park.wait_reached().await;
         let st = services
             .script_status(h.ws.clone(), live.clone())
             .await
@@ -6467,7 +7129,7 @@ mod tests {
         assert_eq!(st["status"], "starting", "{st}");
         assert!(!settled(&st), "starting is live, never settled: {st}");
         assert!(st["exitCode"].is_null(), "{st}");
-        park.release.notify_one();
+        park.release();
         await_state(&mut sub, LIVENESS, |v| {
             v["data"]["scriptId"] == live.as_str() && v["data"]["status"] == "running"
         })
@@ -6485,7 +7147,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_stop_during_launch_window_settles_idle() {
         let h = harness().await;
-        let park = Arc::new(SupervisePark::default());
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "svc", SERVICE_CMD, ScriptMode::Service).await;
@@ -6494,9 +7156,7 @@ mod tests {
             .await
             .expect("start");
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "starting").await;
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("spawn parked");
+        park.wait_reached().await;
         // `stop` awaits the (parked) supervisor, so it runs alongside the
         // release.
         let svc = services.clone();
@@ -6504,7 +7164,7 @@ mod tests {
         let sid = id.clone();
         let stop_task = intent_core::spawn_daemon(async move { svc.script_stop(ws, sid).await });
         tokio::task::yield_now().await;
-        park.release.notify_one();
+        park.release();
         tokio::time::timeout(LIVENESS, stop_task)
             .await
             .expect("stop settled")
@@ -6527,7 +7187,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_run_during_launch_window_hits_running_guard() {
         let h = harness().await;
-        let park = Arc::new(SupervisePark::default());
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "cmd", SERVICE_CMD, ScriptMode::Command).await;
@@ -6546,10 +7206,8 @@ mod tests {
                 .contains("already running"),
             "run inside the launch window: {v}"
         );
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("spawn parked");
-        park.release.notify_one();
+        park.wait_reached().await;
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
         services.script_stop(h.ws.clone(), id).await.expect("stop");
     }
@@ -6561,7 +7219,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_start_cancellation_cannot_strand_starting() {
         let h = harness().await;
-        let park = Arc::new(SupervisePark::default());
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "svc", SERVICE_CMD, ScriptMode::Service).await;
@@ -6580,10 +7238,8 @@ mod tests {
             .await
             .expect("status");
         assert_eq!(st["status"], "starting", "reserved: {st}");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("spawn parked");
-        park.release.notify_one();
+        park.wait_reached().await;
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
         services.script_stop(h.ws.clone(), id).await.expect("stop");
     }
@@ -6659,7 +7315,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_start_clears_stale_terminal_fields_with_starting() {
         let h = harness().await;
-        let park = Arc::new(SupervisePark::default());
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "cmd", "exit 3", ScriptMode::Command).await;
@@ -6707,10 +7363,8 @@ mod tests {
                 "stale `{field}` on the starting event: {ev}"
             );
         }
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("spawn parked");
-        park.release.notify_one();
+        park.wait_reached().await;
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "exited").await;
     }
@@ -6807,7 +7461,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_restart_gap_reports_restarting() {
         let h = harness().await;
-        let park = Arc::new(SupervisePark::default());
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "svc", SERVICE_CMD, ScriptMode::Service).await;
@@ -6815,10 +7469,8 @@ mod tests {
             .script_start(h.ws.clone(), id.clone())
             .await
             .expect("start");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("first spawn parked");
-        park.release.notify_one();
+        park.wait_reached().await;
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
 
         let v = services
@@ -6831,16 +7483,14 @@ mod tests {
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "restarting").await;
         // With the respawn parked pre-`mark_running`, a snapshot inside the
         // gap reads `restarting`.
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("respawn parked");
+        park.wait_reached().await;
         let st = services
             .script_status(h.ws.clone(), id.clone())
             .await
             .expect("status");
         assert_eq!(st["status"], "restarting");
         assert_eq!(st["restartCount"], 0, "restart() resets the counter");
-        park.release.notify_one();
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
         services.script_stop(h.ws.clone(), id).await.expect("stop");
     }
@@ -6857,7 +7507,7 @@ mod tests {
     async fn auto_restart_backoff_window_reports_restarting() {
         let mut h = harness().await;
         h.services = h.services.clone().with_script_too_fast_ms(0);
-        let park = Arc::new(SupervisePark::default());
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let flag = std::env::temp_dir().join(format!(
@@ -6874,10 +7524,8 @@ mod tests {
             .script_start(h.ws.clone(), id.clone())
             .await
             .expect("start");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("first spawn parked");
-        park.release.notify_one();
+        park.wait_reached().await;
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
 
         // The immediate exit commits an auto-restart: `exited` then
@@ -6888,16 +7536,14 @@ mod tests {
         assert_eq!(ev["data"]["restartCount"], 1);
         // With the respawn parked pre-`mark_running`, a snapshot inside the
         // backoff window reads `restarting`.
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("respawn parked");
+        park.wait_reached().await;
         let st = services
             .script_status(h.ws.clone(), id.clone())
             .await
             .expect("status");
         assert_eq!(st["status"], "restarting");
         assert_eq!(st["restartCount"], 1);
-        park.release.notify_one();
+        park.release();
         let ev = await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
         assert_eq!(ev["data"]["restartCount"], 1);
         services.script_stop(h.ws.clone(), id).await.expect("stop");
@@ -7404,7 +8050,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn shutdown_pty_sessions_in_mark_running_window_keeps_no_marker() {
         let mut h = harness().await;
-        let park = Arc::new(SupervisePark::default());
+        let park = script_park("script mark running");
         h.services = h
             .services
             .clone()
@@ -7416,9 +8062,7 @@ mod tests {
             .script_start(h.ws.clone(), id.clone())
             .await
             .expect("start");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("mark_running entered the persist window");
+        park.wait_reached().await;
         let straggler = await_straggler_pid(&pidfile.0).await;
         let _guard = KillOnDrop(straggler);
         let st = h
@@ -7452,7 +8096,7 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        park.release.notify_one();
+        park.release();
         let (scripts, _ptys) = sweep.await.expect("sweep task");
         assert_eq!(scripts, 1, "the starting service is stopped by the sweep");
         await_pid_dead(straggler, "TERM+HUP-trapping straggler").await;
@@ -7552,7 +8196,7 @@ mod tests {
     async fn stop_all_during_respawn_window_refuses_registration_and_reaps() {
         let mut h = harness().await;
         h.services = h.services.clone().with_script_too_fast_ms(0);
-        let park = Arc::new(SupervisePark::default());
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let flag = std::env::temp_dir().join(format!(
@@ -7577,16 +8221,12 @@ mod tests {
             .script_start(h.ws.clone(), id.clone())
             .await
             .expect("start");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("first spawn parked");
-        park.release.notify_one();
+        park.wait_reached().await;
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "restarting").await;
         // The respawn parks pre-`mark_running`: the replacement PTY exists
         // (its shell has written the pidfile) but is not yet registered.
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("respawn parked");
+        park.wait_reached().await;
         let fresh = read_pid(&pidfile).await;
         let _guard = KillOnDrop(fresh);
         assert!(
@@ -7601,7 +8241,7 @@ mod tests {
         let sweep_services = h.services.clone();
         let sweep = tokio::spawn(async move { sweep_services.shutdown_pty_sessions().await });
         tokio::time::sleep(Duration::from_millis(100)).await;
-        park.release.notify_one();
+        park.release();
         let (scripts, _ptys) = tokio::time::timeout(LIVENESS, sweep)
             .await
             .expect("shutdown sweep returned before deadline")
@@ -7912,6 +8552,8 @@ mod tests {
             started_at: Some(now_iso()),
             stopped_at: now_iso(),
             error: None,
+            started_by: None,
+            exit_reason: None,
         };
         {
             let mut scripts = mgr.scripts.lock().unwrap();
@@ -8129,7 +8771,7 @@ mod tests {
     /// Start a service through park-enabled services and hold `supervise()`
     /// inside the window after `pty.spawn`, before `mark_running`.
     async fn start_parked_service(h: &Harness) -> ParkedScript {
-        let park = Arc::new(SupervisePark::default());
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let pidfile = std::env::temp_dir().join(format!(
             "intentd-scriptops-pid-{}.txt",
@@ -8141,9 +8783,7 @@ mod tests {
             .script_start(h.ws.clone(), id.clone())
             .await
             .expect("start");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("supervise entered the pre-registration window");
+        park.wait_reached().await;
         let pid = read_pid(&pidfile).await;
         ParkedScript {
             services,
@@ -8238,7 +8878,7 @@ mod tests {
         let sid = p.id.clone();
         let rm = intent_core::spawn_daemon(async move { services.script_remove(ws, sid).await });
         await_entry_taken(&h, &p, &rm).await;
-        p.park.release.notify_one();
+        p.park.release();
         let res = tokio::time::timeout(LIVENESS, rm)
             .await
             .expect("remove returned before deadline")
@@ -8277,7 +8917,7 @@ mod tests {
                 .await
         });
         await_entry_taken(&h, &p, &up).await;
-        p.park.release.notify_one();
+        p.park.release();
         let v = tokio::time::timeout(LIVENESS, up)
             .await
             .expect("upsert returned before deadline")
@@ -8364,7 +9004,7 @@ mod tests {
         .await
         .expect("another script stays writable")
         .unwrap();
-        p.park.release.notify_one();
+        p.park.release();
         tokio::time::timeout(LIVENESS, first)
             .await
             .expect("first update finishes")
@@ -8509,7 +9149,7 @@ mod tests {
         })
         .await
         .expect("unrelated script mutations remain responsive");
-        p.park.release.notify_one();
+        p.park.release();
         tokio::time::timeout(LIVENESS, first)
             .await
             .expect("first mutation finishes")

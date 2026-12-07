@@ -10,8 +10,8 @@ static NEXT_WAIT_ID: AtomicU64 = AtomicU64::new(0);
 /// How often [`Barrier::sh_wait`] polls for the release file.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Base hold budget for [`Barrier::sh_wait`], stretched by
-/// [`test_timeout`](crate::test_timeout). Legitimate holds last seconds and
+/// Base hold budget for [`Barrier::sh_wait`], stretched (uncapped) by
+/// [`uncapped_test_timeout`](crate::uncapped_test_timeout). Legitimate holds last seconds and
 /// nextest kills a test at 180s, so a hold this long is always a leak.
 pub const DEFAULT_HOLD_DEADLINE: Duration = Duration::from_secs(120);
 
@@ -46,12 +46,13 @@ impl Barrier {
 
     /// A barrier whose release file is `<data_dir>/barrier-<name>`, holding
     /// for at most [`DEFAULT_HOLD_DEADLINE`] stretched by
-    /// [`test_timeout`](crate::test_timeout).
+    /// [`uncapped_test_timeout`](crate::uncapped_test_timeout).
     #[must_use]
     pub fn new(data_dir: &Path, name: &str) -> Self {
         Self {
             path: data_dir.join(format!("barrier-{name}")),
-            deadline: crate::test_timeout(DEFAULT_HOLD_DEADLINE),
+            // uncapped-budget: allow — a leak bound that must outlive the test (killed or not), not a wait
+            deadline: crate::uncapped_test_timeout(DEFAULT_HOLD_DEADLINE),
         }
     }
 

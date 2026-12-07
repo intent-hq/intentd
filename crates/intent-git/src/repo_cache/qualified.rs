@@ -51,6 +51,10 @@ pub struct QualifiedRepositoryCache {
     authority: Arc<dyn NativeCacheAuthority>,
 }
 
+/// Folder under the cache root that holds the qualified caches. Never an
+/// `<owner>/<repo>` slot (see [`super::upkeep::list_cache_slots`]).
+pub(crate) const QUALIFIED_DIR_NAME: &str = "qualified";
+
 fn unavailable() -> Error {
     Error::Internal("Qualified repository cache unavailable".into())
 }
@@ -96,7 +100,7 @@ impl QualifiedRepositoryCache {
         }
         Ok(Self {
             source,
-            path: cache_root.join("qualified").join(name),
+            path: cache_root.join(QUALIFIED_DIR_NAME).join(name),
             authority,
         })
     }

@@ -172,7 +172,7 @@ fn profile_refs_parse_only_canonical_qualified_forms() {
     );
     for bad in [
         "codex",
-        "auggie@p1",
+        "opencode@p1",
         "Codex@p1",
         "codex@P1",
         " codex@p1",
@@ -271,7 +271,7 @@ fn keys_intent_writes_at_launch_are_reserved_with_a_clear_reason() {
         "GIT_COMMITTER_NAME",
         "GIT_COMMITTER_EMAIL",
     ] {
-        for base in PROFILE_BASE_PROVIDERS {
+        for base in PROFILE_BASE_PROVIDERS.iter() {
             let reason = reserved_key_reason(key, base)
                 .unwrap_or_else(|| panic!("{key} must be reserved for {base}"));
             assert!(
@@ -318,7 +318,7 @@ fn every_key_written_at_launch_is_reserved() {
         )
         .collect();
     assert!(git_keys.iter().any(|k| k == "GIT_CONFIG_PARAMETERS"));
-    for base in PROFILE_BASE_PROVIDERS {
+    for base in PROFILE_BASE_PROVIDERS.iter() {
         let provider = intent_providers::find_provider(base).unwrap();
         let mut keys = git_keys.clone();
         for via_npx in [false, true] {
@@ -370,6 +370,40 @@ fn home_reservation_points_to_the_account_variable() {
         "npm_config_cache",
     ] {
         assert!(reserved_key_reason(key, "codex").is_none(), "{key}");
+    }
+}
+
+/// The profile spec drives the HOME hint and the provider's own reserved
+/// keys: Grok names its account folder, a base without one says so, and
+/// Cursor's credential-store switch is reserved for Cursor only.
+#[test]
+fn reserved_keys_follow_each_base_profile_spec() {
+    let grok = reserved_key_reason("HOME", "grok").unwrap();
+    assert!(grok.contains("GROK_HOME"), "{grok}");
+    for base in ["droid", "auggie", "cursor"] {
+        let reason = reserved_key_reason("HOME", base).unwrap();
+        assert!(
+            reason.contains("does not select an account"),
+            "{base}: {reason}"
+        );
+    }
+    let cursor = reserved_key_reason("agent_cli_credential_store", "cursor").unwrap();
+    assert!(cursor.contains("stored Cursor login"), "{cursor}");
+    for base in ["codex", "claude-code", "grok", "droid", "auggie"] {
+        assert!(
+            reserved_key_reason("AGENT_CLI_CREDENTIAL_STORE", base).is_none(),
+            "{base}"
+        );
+    }
+    for (base, key) in [
+        ("grok", "XAI_API_KEY"),
+        ("grok", "GROK_HOME"),
+        ("droid", "FACTORY_API_KEY"),
+        ("auggie", "AUGMENT_SESSION_AUTH"),
+        ("cursor", "CURSOR_API_KEY"),
+        ("cursor", "CURSOR_CONFIG_DIR"),
+    ] {
+        assert!(reserved_key_reason(key, base).is_none(), "{base} {key}");
     }
 }
 
@@ -514,7 +548,7 @@ async fn create_reports_every_field_error_and_writes_nothing() {
     let err = fx
         .svc
         .provider_profiles_create_impl(json!({
-            "baseProviderId": "auggie",
+            "baseProviderId": "opencode",
             "name": "default",
             "env": [
                 { "key": "PATH", "kind": "set", "value": "/x" },
@@ -691,12 +725,113 @@ async fn profiles_persist_across_restart_and_revision_resets() {
     assert_eq!(list["revision"], 0, "revision is process-local");
 }
 
+/// A downgraded daemon meets a newer daemon's profile for a base it does not
+/// know: it loads the rest, and every save writes that entry back unchanged.
+#[intent_test_macros::daemon_test]
+async fn unknown_base_profiles_are_kept_unloaded_and_written_back_unchanged() {
+    const CODEX: &str = r#"    {
+      "id": "pcodexwork0001",
+      "baseProvider": "codex",
+      "name": "Work",
+      "createdAt": "2026-01-01T00:00:00Z",
+      "updatedAt": "2026-01-01T00:00:00Z"
+    }"#;
+    const FUTURE: &str = r#"    {
+      "id": "pzorbit000001",
+      "baseProvider": "zorbit",
+      "name": "Work",
+      "createdAt": "2026-01-02T00:00:00Z",
+      "updatedAt": "2026-01-02T00:00:00Z",
+      "backup": true,
+      "futureField": {
+        "nested": [
+          1,
+          "two"
+        ]
+      }
+    }"#;
+    let fx = Fixture::new().await;
+    std::fs::write(
+        fx.profiles_file(),
+        format!(
+            "{{\n  \"version\": 1,\n  \"profiles\": [\n{CODEX},\n{FUTURE}\n  ],\n  \"pendingEnvCleanup\": [\n    \"pzorbit000001\"\n  ]\n}}"
+        ),
+    )
+    .unwrap();
+    // The newer daemon's journaled create landed its metadata: keep the secret.
+    SecretStore::store(&*fx.secrets, &env_account("pzorbit000001"), "{}").unwrap();
+    let choices_file = fx.data_dir().join(REMOTE_CHOICES_FILE);
+    std::fs::write(
+        &choices_file,
+        json!({ "version": 1, "profiles": { "pzorbit000001": false } }).to_string(),
+    )
+    .unwrap();
+    let future_choice = |path: &Path| -> Value {
+        let choices: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        choices["profiles"]["pzorbit000001"].clone()
+    };
+    let fx = fx.restart().await;
+    fx.svc.sweep_provider_profile_secrets().await;
+    fx.svc.migrate_remote_choices().await;
+    assert_eq!(
+        future_choice(&choices_file),
+        false,
+        "migration keeps the refusal"
+    );
+    assert!(
+        SecretStore::load(&*fx.secrets, &env_account("pzorbit000001"))
+            .unwrap()
+            .is_some()
+    );
+    let swept: Value =
+        serde_json::from_str(&std::fs::read_to_string(fx.profiles_file()).unwrap()).unwrap();
+    assert!(swept.get("pendingEnvCleanup").is_none(), "{swept}");
+
+    let list = fx.svc.provider_profiles_list_impl(None).await.unwrap();
+    let ids: Vec<&str> = list["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["pcodexwork0001"], "{list}");
+    assert!(!fx
+        .svc
+        .provider_profiles
+        .has_reference("zorbit@pzorbit000001"));
+
+    fx.create("codex", "Second", json!([])).await;
+    let written = std::fs::read_to_string(fx.profiles_file()).unwrap();
+    assert!(written.contains(CODEX), "{written}");
+    assert!(written.contains(FUTURE), "{written}");
+    assert_eq!(
+        future_choice(&choices_file),
+        false,
+        "a choice write keeps it"
+    );
+
+    let fx = fx.restart().await;
+    let list = fx.svc.provider_profiles_list_impl(None).await.unwrap();
+    assert_eq!(list["profiles"].as_array().unwrap().len(), 2, "{list}");
+    assert!(std::fs::read_to_string(fx.profiles_file())
+        .unwrap()
+        .contains(FUTURE));
+}
+
 #[intent_test_macros::daemon_test]
 async fn malformed_file_is_left_untouched_and_reported_unreadable() {
     for bad in [
         "{ not json".to_string(),
         json!({ "version": 2, "profiles": [] }).to_string(),
         json!({ "version": 1, "profiles": [{ "id": "BAD", "baseProvider": "codex", "name": "x", "createdAt": "", "updatedAt": "" }] }).to_string(),
+        json!({ "version": 1, "profiles": [{ "id": "BAD", "baseProvider": "zorbit" }] }).to_string(),
+        json!({ "version": 1, "profiles": [
+            { "id": "p1", "baseProvider": "codex", "name": "x", "createdAt": "", "updatedAt": "" },
+            { "id": "p1", "baseProvider": "zorbit" },
+        ] }).to_string(),
+        json!({ "version": 1, "profiles": [{ "baseProvider": "zorbit" }] }).to_string(),
+        json!({ "version": 1, "profiles": [{ "id": 7, "baseProvider": "zorbit" }] }).to_string(),
+        json!({ "version": 1, "profiles": ["pzorbit"] }).to_string(),
     ] {
         let fx = Fixture::new().await;
         std::fs::write(fx.profiles_file(), &bad).unwrap();
@@ -861,7 +996,7 @@ async fn settings_update_rejects_missing_profile_references_only_when_new_or_cha
         .unwrap_err();
     assert_eq!(err.code(), -32602);
     assert_eq!(data_code(&err), "provider-profile-not-found");
-    for bad in ["auggie@p1", "Codex@p1"] {
+    for bad in ["opencode@p1", "Codex@p1"] {
         let err = fx
             .svc
             .settings_update_checking_profiles(
@@ -995,26 +1130,17 @@ struct GatedSecrets {
 
 struct Gate {
     op: &'static str,
-    entered: tokio::sync::oneshot::Sender<()>,
-    release: std::sync::mpsc::Receiver<()>,
+    pause: Arc<intentd_test_support::PausePoint>,
 }
 
 impl GatedSecrets {
-    fn arm(
-        &self,
-        op: &'static str,
-    ) -> (
-        tokio::sync::oneshot::Receiver<()>,
-        std::sync::mpsc::Sender<()>,
-    ) {
-        let (entered, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release) = std::sync::mpsc::channel();
+    fn arm(&self, op: &'static str) -> Arc<intentd_test_support::PausePoint> {
+        let pause = intentd_test_support::PausePoint::new(format!("profile secret {op}"));
         *self.gate.lock().unwrap() = Some(Gate {
             op,
-            entered,
-            release,
+            pause: pause.clone(),
         });
-        (entered_rx, release_tx)
+        pause
     }
 
     fn pause(&self, op: &str, account: &str) {
@@ -1030,8 +1156,7 @@ impl GatedSecrets {
             }
         };
         if let Some(gate) = gate {
-            let _ = gate.entered.send(());
-            let _ = gate.release.recv();
+            gate.pause.pause_blocking();
         }
     }
 }
@@ -1052,21 +1177,24 @@ impl SecretStore for GatedSecrets {
 
 /// Install `gated` behind an async wrapper with a `write_timeout` budget.
 fn install_gated(fx: &mut Fixture, gated: &Arc<GatedSecrets>, write_timeout: Duration) {
-    fx.svc.secrets = Arc::new(crate::settings::AsyncSecretStore::with_timings(
-        gated.clone(),
-        Duration::from_secs(5),
-        write_timeout,
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-    ));
+    fx.svc.secrets = intent_core::request_scope::ProcessLocal::renew(
+        &fx.svc.secrets,
+        Arc::new(crate::settings::AsyncSecretStore::with_timings(
+            gated.clone(),
+            Duration::from_secs(5),
+            write_timeout,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )),
+    );
 }
 
 /// Release the parked write only after the caller's write budget expired.
-fn release_after_budget(release: std::sync::mpsc::Sender<()>) {
+fn release_after_budget(pause: Arc<intentd_test_support::PausePoint>) {
     std::thread::spawn(move || {
         // timing-guard: the regression needs the write to outlive its 50ms budget
         std::thread::sleep(Duration::from_millis(300));
-        let _ = release.send(());
+        pause.release();
     });
 }
 
@@ -1075,14 +1203,14 @@ async fn create_waits_for_a_slow_secret_write_instead_of_orphaning_it() {
     let mut fx = Fixture::new().await;
     let gated = Arc::new(GatedSecrets::default());
     install_gated(&mut fx, &gated, Duration::from_millis(50));
-    let (entered, release) = gated.arm("store");
+    let pause = gated.arm("store");
     let svc = fx.svc.clone();
-    let create = intent_core::spawn_daemon(async move {
+    let mut create = intent_core::spawn_daemon(async move {
         svc.provider_profiles_create_impl(json!({ "baseProviderId": "codex", "name": "Slow" }))
             .await
     });
-    entered.await.unwrap();
-    release_after_budget(release);
+    pause.reached(&mut create).await;
+    release_after_budget(pause);
     let created = create
         .await
         .unwrap()
@@ -1110,18 +1238,18 @@ async fn update_reports_a_slow_but_successful_env_write_honestly() {
         .await;
     let id = created["profile"]["id"].as_str().unwrap().to_string();
     let mut sub = fx.subscribe();
-    let (entered, release) = gated.arm("store");
+    let pause = gated.arm("store");
     let svc = fx.svc.clone();
     let update_id = id.clone();
-    let update = intent_core::spawn_daemon(async move {
+    let mut update = intent_core::spawn_daemon(async move {
         svc.provider_profiles_update_impl(
             update_id,
             json!({ "env": [{ "key": "B", "kind": "unset" }] }),
         )
         .await
     });
-    entered.await.unwrap();
-    release_after_budget(release);
+    pause.reached(&mut update).await;
+    release_after_budget(pause);
     let updated = update
         .await
         .unwrap()
@@ -1153,21 +1281,21 @@ async fn delete_prune_does_not_revert_a_concurrent_provider_defaults_write() {
 
     // Park the delete between its settings read and the prune, then let
     // another writer replace the map (dropping the profile key).
-    let (entered, release) = gated.arm("delete");
+    let pause = gated.arm("delete");
     let svc = fx.svc.clone();
     let delete_id = id.clone();
-    let delete =
+    let mut delete =
         intent_core::spawn_daemon(
             async move { svc.provider_profiles_delete_impl(delete_id).await },
         );
-    entered.await.unwrap();
+    pause.reached(&mut delete).await;
     fx.svc
         .settings_update_checking_profiles(json!([
             { "path": "model.providerDefaults", "value": { "claude-code": "s1" } },
         ]))
         .await
         .unwrap();
-    release.send(()).unwrap();
+    pause.release();
     delete.await.unwrap().unwrap();
     assert_eq!(
         fx.svc.effective_settings().model.provider_defaults,
@@ -1218,7 +1346,7 @@ fn entries_of(profile: &intent_acp::ProfileEnv) -> Vec<(String, Option<String>)>
 #[intent_test_macros::daemon_test]
 async fn bare_references_resolve_to_the_default_configuration() {
     let fx = Fixture::new().await;
-    for bare in ["codex", "claude-code", "auggie"] {
+    for bare in ["codex", "claude-code", "opencode"] {
         assert!(fx.svc.resolve_profile_env(bare).await.unwrap().is_none());
     }
 }
@@ -1300,7 +1428,7 @@ async fn saved_edits_change_the_resolved_fingerprint_and_values() {
 #[intent_test_macros::daemon_test]
 async fn missing_or_malformed_references_require_replacement_never_default() {
     let fx = Fixture::new().await;
-    for reference in ["codex@p0000000000000", "codex@", "codex@Bad", "auggie@p1"] {
+    for reference in ["codex@p0000000000000", "codex@", "codex@Bad", "opencode@p1"] {
         let err = fx.svc.resolve_profile_env(reference).await.unwrap_err();
         assert_eq!(
             data_code(&err),
@@ -1406,6 +1534,41 @@ fn account_dir_tilde_expands_only_bare_and_slash_forms_of_account_keys() {
         expand_account_dir("CODEX_HOME", "~/x", None),
         "~/x",
         "no home: literal"
+    );
+}
+
+#[test]
+fn daemon_home_from_falls_back_to_userprofile_when_home_unset_or_empty() {
+    use std::ffi::OsString;
+    assert_eq!(
+        daemon_home_from(|k| match k {
+            "HOME" => Some(OsString::from("/home/unix")),
+            "USERPROFILE" => Some(OsString::from(r"C:\Users\win")),
+            _ => None,
+        }),
+        Some(PathBuf::from("/home/unix"))
+    );
+    assert_eq!(
+        daemon_home_from(|k| match k {
+            "USERPROFILE" => Some(OsString::from(r"C:\Users\win")),
+            _ => None,
+        }),
+        Some(PathBuf::from(r"C:\Users\win"))
+    );
+    assert_eq!(
+        daemon_home_from(|k| match k {
+            "HOME" => Some(OsString::new()),
+            "USERPROFILE" => Some(OsString::from(r"C:\Users\win")),
+            _ => None,
+        }),
+        Some(PathBuf::from(r"C:\Users\win"))
+    );
+    assert_eq!(
+        daemon_home_from(|k| match k {
+            "HOME" | "USERPROFILE" => Some(OsString::new()),
+            _ => None,
+        }),
+        None
     );
 }
 
@@ -1658,7 +1821,7 @@ fn reorder_validation_requires_exactly_the_base_profiles() {
         order_codes(reorder_profiles(&saved, base, &owned(ids)).unwrap_err())
     };
     assert_eq!(
-        err("auggie", &[]),
+        err("opencode", &[]),
         [("baseProviderId".to_string(), "base-provider-unsupported")]
     );
     assert_eq!(

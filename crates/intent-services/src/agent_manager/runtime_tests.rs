@@ -17,16 +17,34 @@ struct FakeRuntime {
     updates: mpsc::UnboundedSender<IncomingNotification>,
     alive: AtomicBool,
     cancels: AtomicUsize,
+    /// The session each cancel targeted.
+    cancelled: Mutex<Vec<String>>,
     stops: AtomicUsize,
     responses: AtomicUsize,
     /// Prompts still to reject with a provider quota error, before output.
     quota_failures: AtomicUsize,
+    /// What a quota-rejected prompt streams before its error: assistant
+    /// text and, optionally, one completed tool call's command.
+    before_quota: Mutex<Option<(String, Option<String>)>>,
     /// When set, the node reported the agent exited before it started:
     /// every prompt fails before output, as the production runtime does.
     exited: Mutex<Option<String>>,
     /// Prompts still to end as stopped before output, the runtime then not
     /// alive: a final stop's close, as on a machine removal.
     final_stops: AtomicUsize,
+    /// The launch put the instructions in the provider session.
+    session_prompt: AtomicBool,
+    /// Prompts whose future is still alive (not returned, not dropped).
+    in_flight: AtomicUsize,
+}
+
+/// Counts a live prompt future; an aborted worker drops it.
+struct InFlightPrompt<'a>(&'a AtomicUsize);
+
+impl Drop for InFlightPrompt<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl FakeRuntime {
@@ -40,12 +58,42 @@ impl FakeRuntime {
             updates,
             alive: AtomicBool::new(true),
             cancels: AtomicUsize::new(0),
+            cancelled: Mutex::new(Vec::new()),
             stops: AtomicUsize::new(0),
             responses: AtomicUsize::new(0),
             quota_failures: AtomicUsize::new(0),
+            before_quota: Mutex::new(None),
             exited: Mutex::new(None),
             final_stops: AtomicUsize::new(0),
+            session_prompt: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
         })
+    }
+
+    fn stream_before_quota(&self, session_id: &str, text: &str, command: Option<&str>) {
+        let mut updates = Vec::new();
+        if let Some(command) = command {
+            updates.push(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "pre-quota-tool", "title": "Bash",
+                "kind": "execute", "status": "in_progress", "rawInput": {"command": command},
+            }));
+            updates.push(json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "pre-quota-tool",
+                "status": "completed", "rawOutput": format!("ran: {command}"),
+            }));
+        }
+        updates.push(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": text},
+        }));
+        for update in updates {
+            self.updates
+                .send(IncomingNotification {
+                    method: "session/update".into(),
+                    params: json!({"sessionId": session_id, "update": update}),
+                })
+                .unwrap();
+        }
     }
 
     async fn wait_prompts(&self, count: usize) {
@@ -69,6 +117,10 @@ impl AgentRuntime for FakeRuntime {
     type Error = AcpError;
     type Notifications = Notifications;
 
+    fn session_has_system_prompt(&self) -> bool {
+        self.session_prompt.load(Ordering::SeqCst)
+    }
+
     fn prompt<'a>(
         &'a self,
         session_id: &'a str,
@@ -76,6 +128,8 @@ impl AgentRuntime for FakeRuntime {
         _activity: &'a ActivityTracker,
     ) -> BoxFuture<'a, std::result::Result<PromptOutcome, AcpError>> {
         Box::pin(async move {
+            self.in_flight.fetch_add(1, Ordering::SeqCst);
+            let _in_flight = InFlightPrompt(&self.in_flight);
             self.prompts
                 .lock()
                 .unwrap()
@@ -91,6 +145,10 @@ impl AgentRuntime for FakeRuntime {
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
             {
+                let before = self.before_quota.lock().unwrap().clone();
+                if let Some((text, command)) = before {
+                    self.stream_before_quota(session_id, &text, command.as_deref());
+                }
                 self.entered.notify_one();
                 return Err(AcpError::Rpc(intent_acp::JsonRpcError {
                     code: -32603,
@@ -135,10 +193,11 @@ impl AgentRuntime for FakeRuntime {
 
     fn cancel<'a>(
         &'a self,
-        _session_id: &'a str,
+        session_id: &'a str,
     ) -> BoxFuture<'a, std::result::Result<(), AcpError>> {
         Box::pin(async move {
             self.cancels.fetch_add(1, Ordering::SeqCst);
+            self.cancelled.lock().unwrap().push(session_id.to_owned());
             Ok(())
         })
     }
@@ -209,6 +268,7 @@ async fn install_fake(mgr: &Arc<AgentManager>, id: &AgentId, ws: &WorkspaceId) -
             confirmed_effort: None,
             wake_gate: Arc::new(AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         },
     );
     mgr.registry.register(id.clone(), mgr.make_kill(id.clone()));
@@ -220,7 +280,7 @@ async fn wait_idle(mgr: &AgentManager, id: &AgentId) {
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         async {
-            while mgr.is_busy(id) || !mgr.workers.lock().unwrap().is_empty() {
+            while mgr.is_busy(id) || mgr.slots.has_workers() {
                 tokio::task::yield_now().await;
             }
         },
@@ -364,6 +424,127 @@ async fn fake_runtime_interrupt_permissions_and_stop_need_no_local_handle() {
     assert!(!fake.is_alive());
 }
 
+/// The cancel goes to the session bound on the live runtime handle, not to
+/// the `acpSessionId` the store holds.
+#[tokio::test]
+async fn an_interrupt_cancels_the_live_turns_session_not_the_stored_one() {
+    let script = mock_agent_script();
+    let _env = EnvGuard::set_all(&[("MOCK_AGENT_SCRIPT_PATH", &script)]);
+    let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
+    let ws = WorkspaceId::from("ws-fake-bound");
+    let id = AgentId::from("fake-bound");
+    let fake = install_fake(&mgr, &id, &ws).await;
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "cancel this".into(),
+        None,
+        super::super::TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    fake.wait_prompts(1).await;
+    mgr.bind_live_session_for_test(&id, "live-session");
+
+    assert!(mgr.interrupt(&id).await);
+    assert_eq!(
+        *fake.cancelled.lock().unwrap(),
+        ["live-session"],
+        "the cancel targets the handle's session, not the stored one"
+    );
+    assert!(
+        mgr.contains(&id),
+        "keep-alive interrupt retains the runtime"
+    );
+    assert!(fake.is_alive());
+    mgr.stop(&id).await;
+}
+
+/// A live runtime whose agent stores no `acpSessionId` (a remote agent) is
+/// still cancellable: an interrupt keeps it alive, and an interrupt-priority
+/// send preempts its turn instead of queueing behind it.
+#[tokio::test]
+async fn a_live_runtime_with_no_stored_session_is_interrupted_and_preempted() {
+    let ws = WorkspaceId::from("ws-remote-cancel");
+    let id = AgentId::from("agent-remote-cancel");
+    let fake = FakeRuntime::new();
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
+    // A provider without the kill-on-interrupt quirk, so the runtime is kept.
+    let mut session = mgr
+        .services
+        .store
+        .get_agent_session_with_transcript(&id)
+        .await
+        .unwrap();
+    session.provider = Some("claude-code".into());
+    mgr.services
+        .store
+        .update_agent_session(&ws, &session)
+        .await
+        .unwrap();
+    let send = |text: &str| {
+        mgr.send_message(
+            id.clone(),
+            ws.clone(),
+            text.into(),
+            None,
+            super::super::TurnOptions::default(),
+        )
+    };
+    send("first").await.unwrap();
+    fake.wait_prompts(1).await;
+    let stored = mgr
+        .services
+        .store
+        .get_agent_session_summary(&id)
+        .await
+        .unwrap();
+    assert_eq!(stored.acp_session_id, None, "no session id is stored");
+
+    assert!(mgr.interrupt(&id).await);
+    let remote_session = format!("remote:{id}");
+    assert_eq!(
+        fake.cancelled.lock().unwrap().as_slice(),
+        std::slice::from_ref(&remote_session)
+    );
+    assert!(
+        mgr.contains(&id),
+        "keep-alive interrupt retains the runtime"
+    );
+    assert!(fake.is_alive());
+    wait_idle(&mgr, &id).await;
+
+    send("second").await.unwrap();
+    fake.wait_prompts(2).await;
+    let preempting = mgr
+        .interrupt_send_message(
+            id.clone(),
+            ws.clone(),
+            "now".into(),
+            None,
+            super::super::TurnOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        preempting["queued"], false,
+        "the interrupt send preempts the turn: {preempting}"
+    );
+    assert_eq!(
+        *fake.cancelled.lock().unwrap(),
+        [remote_session.clone(), remote_session]
+    );
+    fake.wait_prompts(3).await;
+    fake.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+    mgr.stop(&id).await;
+}
+
 #[tokio::test]
 async fn fake_runtime_map_drop_stops_even_with_a_borrowed_runtime() {
     let (_tmp, mgr) = manager().await;
@@ -434,6 +615,15 @@ async fn remote_manager(
     id: &AgentId,
     ws: &WorkspaceId,
 ) -> (TempDb, Arc<AgentManager>) {
+    remote_manager_in_mode(port, id, ws, false).await
+}
+
+async fn remote_manager_in_mode(
+    port: Arc<RemoteRuntimes>,
+    id: &AgentId,
+    ws: &WorkspaceId,
+    orchestrator: bool,
+) -> (TempDb, Arc<AgentManager>) {
     let tmp = TempDb::new();
     let store = Store::open(&tmp.path).await.expect("open store");
     let bus = EventBus::new(store.clone());
@@ -442,6 +632,7 @@ async fn remote_manager(
         intent_core::FileSecretStore::with_path(tmp.path.with_extension("secrets.json")),
     )
     .with_event_bus(bus.clone())
+    .with_orchestrator_mode(orchestrator)
     .with_remote_launch_port(port);
     let sink: Arc<dyn EventSink> = Arc::new(BusEventSink::new(bus));
     let mgr = Arc::new(AgentManager::new(services, sink, 8));
@@ -743,7 +934,9 @@ async fn a_remote_run_never_starts_without_its_instructions() {
     });
     let (_tmp, mgr) = remote_manager(port.clone(), &id, &ws).await;
     let pool = mgr.services.store.write_pool();
-    sqlx::query("CREATE TRIGGER fail_system_prompt BEFORE UPDATE OF system_prompt ON agent_session BEGIN SELECT RAISE(FAIL, 'injected'); END")
+    // The prompt is stored in `agent_session_prompt` (0205): fail both a
+    // first write and a rewrite.
+    sqlx::raw_sql("CREATE TRIGGER fail_system_prompt BEFORE INSERT ON agent_session_prompt BEGIN SELECT RAISE(FAIL, 'injected'); END; CREATE TRIGGER fail_system_prompt_rewrite BEFORE UPDATE ON agent_session_prompt BEGIN SELECT RAISE(FAIL, 'injected'); END;")
         .execute(pool)
         .await
         .unwrap();
@@ -759,7 +952,7 @@ async fn a_remote_run_never_starts_without_its_instructions() {
     );
     assert!(!mgr.contains(&id));
 
-    sqlx::query("DROP TRIGGER fail_system_prompt")
+    sqlx::raw_sql("DROP TRIGGER fail_system_prompt; DROP TRIGGER fail_system_prompt_rewrite;")
         .execute(pool)
         .await
         .unwrap();
@@ -974,4 +1167,240 @@ async fn a_remote_agents_prompt_matches_what_its_machine_serves() {
         "a provider that reads the full tool description gets no copy: {full}"
     );
     assert!(!full.contains("<available_skills>"), "{full}");
+}
+
+/// The prompt a remote agent's spawn stores.
+async fn stored_remote_prompt(mgr: &AgentManager, id: &AgentId, ws: &WorkspaceId) -> String {
+    let store = &mgr.services.store;
+    let session = store.get_agent_session_with_transcript(id).await.unwrap();
+    mgr.prepare_remote_system_prompt(id, ws, &session)
+        .await
+        .unwrap();
+    store
+        .get_agent_session_with_transcript(id)
+        .await
+        .unwrap()
+        .system_prompt
+        .unwrap_or_default()
+}
+
+/// The app reads `intent://local/file/` links from the workspace's own
+/// checkout, which a remote agent's checkout never writes into
+/// (intent-hq/intent#10853): its instructions end with the notice, after
+/// the link and embed guidance it replaces.
+#[tokio::test]
+async fn a_remote_agent_is_told_its_files_do_not_reach_the_app() {
+    let ws = WorkspaceId::from("ws-remote-files");
+    let id = AgentId::from("agent-remote-files");
+    let port = Arc::new(RemoteRuntimes {
+        runtime: None,
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
+    let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
+    assert!(
+        prompt.ends_with(crate::agent_manager::REMOTE_FILES_NOTICE),
+        "{prompt}"
+    );
+}
+
+/// An Assistant chat on a machine works in its own directory, not a
+/// workspace checkout, so the notice does not describe it.
+#[tokio::test]
+async fn an_assistant_agent_on_a_machine_gets_no_remote_files_notice() {
+    let ws = WorkspaceId::chief();
+    let id = AgentId::from("agent-chief-files");
+    let port = Arc::new(RemoteRuntimes {
+        runtime: None,
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
+    let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
+    assert!(!prompt.is_empty());
+    assert!(
+        !prompt.contains(crate::agent_manager::REMOTE_FILES_NOTICE),
+        "{prompt}"
+    );
+}
+
+/// Only an agent in the checkout of the workspace's home, on the home's
+/// machine, skips the notice: the backend reads that checkout's files
+/// through home calls. The test matches the launch's, which runs after the
+/// prompt is stored.
+#[tokio::test]
+async fn only_an_agent_in_the_workspace_home_skips_the_remote_files_notice() {
+    let ws = WorkspaceId::from("ws-home-files");
+    let id = AgentId::from("agent-home-files");
+    let port = Arc::new(RemoteRuntimes {
+        runtime: None,
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager_in_mode(port, &id, &ws, true).await;
+    let store = &mgr.services.store;
+    let notice = crate::agent_manager::REMOTE_FILES_NOTICE;
+    let home_id = intent_core::HomeId::new();
+    let home = intent_core::WorkspaceHome {
+        home_id: home_id.clone(),
+        node_id: Some("node-1".into()),
+        cloud_machine_id: None,
+        name: "Mac".into(),
+        state: intent_core::HomeState::Attached,
+        since: now_iso(),
+        last_backup_at: None,
+        backup_warning: false,
+        setup: None,
+    };
+    store.set_workspace_home(&ws, &home).await.unwrap();
+
+    // Its own checkout on the home's machine.
+    let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
+    assert!(prompt.ends_with(notice), "{prompt}");
+
+    let mut view = remote_view();
+    view.home_checkout = Some(home_id);
+    store
+        .set_agent_session_metadata_key_json(
+            &ws,
+            &id,
+            intent_core::remote_launch::REMOTE_PLACEMENT_METADATA_KEY,
+            &serde_json::to_string(&view).unwrap(),
+            &now_iso(),
+        )
+        .await
+        .unwrap();
+    let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
+    assert!(!prompt.contains(notice), "{prompt}");
+
+    // The same home on another machine (a cloud home keeps its id across
+    // sandboxes): the launch leaves it for a checkout of its own.
+    let elsewhere = intent_core::WorkspaceHome {
+        node_id: Some("node-2".into()),
+        ..home.clone()
+    };
+    store.set_workspace_home(&ws, &elsewhere).await.unwrap();
+    let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
+    assert!(prompt.ends_with(notice), "{prompt}");
+
+    // A cloud home not yet on any machine.
+    let unlinked = intent_core::WorkspaceHome {
+        node_id: None,
+        cloud_machine_id: Some("machine-1".into()),
+        ..home.clone()
+    };
+    store.set_workspace_home(&ws, &unlinked).await.unwrap();
+    let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
+    assert!(prompt.ends_with(notice), "{prompt}");
+
+    // A home that has since moved.
+    let moved = intent_core::WorkspaceHome {
+        home_id: intent_core::HomeId::new(),
+        ..home
+    };
+    store.set_workspace_home(&ws, &moved).await.unwrap();
+    let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
+    assert!(prompt.ends_with(notice), "{prompt}");
+}
+
+/// A machine that put the instructions in the provider session
+/// (nodeProtocol 21) gets no first-prompt copy of them, as a local Claude
+/// Code session gets none; the first turn still asks for names.
+#[tokio::test]
+async fn a_remote_session_holding_the_instructions_gets_no_first_prompt_copy() {
+    let ws = WorkspaceId::from("ws-remote-session-prompt");
+    let id = AgentId::from("agent-remote-session-prompt");
+    let fake = FakeRuntime::new();
+    fake.session_prompt.store(true, Ordering::SeqCst);
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
+    let store = &mgr.services.store;
+    store
+        .set_agent_session_metadata_key(&ws, &id, "behaviorPrompt", "BEHAVIOR-MARKER", None, None)
+        .await
+        .unwrap();
+    let mut workspace = store.get_workspace(&ws).await.unwrap();
+    workspace.title = String::new();
+    store.update_workspace(&workspace).await.unwrap();
+
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "first".into(),
+        None,
+        super::super::TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    fake.wait_prompts(1).await;
+    fake.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+    let first = serde_json::to_string(&fake.prompts.lock().unwrap()[0].1).unwrap();
+    assert!(!first.contains("BEHAVIOR-MARKER"), "{first}");
+    assert!(first.contains("ws.workspace.setTitle"), "{first}");
+    let stored = store
+        .get_agent_session_with_transcript(&id)
+        .await
+        .unwrap()
+        .system_prompt;
+    assert!(
+        stored.is_some_and(|prompt| prompt.contains("BEHAVIOR-MARKER")),
+        "the machine's session gets the stored instructions"
+    );
+}
+
+/// A runner agent whose first turn failed before any output (a remote
+/// failover that could not start the backup) left an empty assistant row;
+/// its retry is still its first answered turn, so it is still asked to name
+/// itself and its untitled workspace. The transcript is the one recorded on
+/// an affected backend.
+#[tokio::test]
+async fn a_remote_agents_retry_after_an_empty_failed_turn_still_asks_for_names() {
+    let ws = WorkspaceId::from("ws-remote-naming");
+    let id = AgentId::from("agent-remote-naming");
+    let fake = FakeRuntime::new();
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
+    let store = &mgr.services.store;
+    let mut workspace = store.get_workspace(&ws).await.unwrap();
+    workspace.title = String::new();
+    store.update_workspace(&workspace).await.unwrap();
+    let mut session = store.get_agent_session_with_transcript(&id).await.unwrap();
+    session.name = "Agent".into();
+    session.name_explicitly_set = false;
+    store.update_agent_session(&ws, &session).await.unwrap();
+    let text = |t: &str| json!([{ "type": "text", "text": t }]);
+    for (role, content) in [
+        ("user", text("first")),
+        (
+            "system",
+            text("invalid params: remote-failover-unavailable: the backup couldn't start"),
+        ),
+        ("assistant", json!([])),
+    ] {
+        store
+            .append_agent_message(&id, role, &content, &now_iso())
+            .await
+            .unwrap();
+    }
+
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "try again?".into(),
+        None,
+        super::super::TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    fake.wait_prompts(1).await;
+    fake.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+    let first = serde_json::to_string(&fake.prompts.lock().unwrap()[0].1).unwrap();
+    assert!(first.contains("ws.workspace.setTitle"), "{first}");
+    assert!(first.contains("ws.workspace.setAgentName"), "{first}");
 }

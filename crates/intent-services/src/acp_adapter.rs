@@ -28,7 +28,7 @@ use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use intent_acp::spawn::{npm_workspace_selector_env_keys, NPX_NO_WORKSPACES_ARG};
+use intent_acp::spawn::{npm_workspace_selector_env_keys, LAUNCHD_XPC_FLAGS_ENV};
 #[cfg(unix)]
 use intent_acp::{descendant_pids, sweep_escaped_descendants};
 use intent_acp::{
@@ -47,11 +47,8 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 const OVERALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Per-request timeout for `initialize` for resolved binaries (FE: 4s).
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(4);
-/// `initialize` budget for npx-run adapters: a cold `npx -y <pkg>@<version>`
-/// downloads and installs the package before the adapter can answer, which
-/// routinely takes tens of seconds. A pinned-version bump must not guarantee
-/// a static-fallback cycle just because the cache is cold.
-const NPX_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(45);
+/// `initialize` budget for npx-run adapters: shared with remote node npx launches.
+const NPX_INITIALIZE_TIMEOUT: Duration = intent_acp::NPX_INITIALIZE_TIMEOUT;
 /// Overall setup cap for npx-run adapters, kept bounded but sized to cover
 /// the full per-stage sum (45s initialize + 20s session/new + 2s grace) so a
 /// cold install that eats the initialize budget cannot starve `session/new`
@@ -200,6 +197,10 @@ pub(crate) struct AcpAdapterCommand {
     /// npx-run adapters get the longer cold-install timeout budget and start
     /// in a neutral [`NpxLaunchDir`] rather than `cwd`.
     via_npx: bool,
+    /// A resolved binary whose cold start downloads its runtime (DeepSeek
+    /// Harness) gets the same extended budget as an npx cold install, so a
+    /// first `models.list` does not time out mid-download.
+    cold_start: bool,
     /// Parent of the per-launch [`NpxLaunchDir`]; `None` is the OS temp dir.
     npx_launch_root: Option<PathBuf>,
     /// Test-only widening of the `initialize` / `session/new` budgets (see
@@ -223,6 +224,22 @@ impl AcpAdapterCommand {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // A named profile of a provider without an installed context (Grok,
+        // Droid, Auggie, Cursor) applies its overlay here, with its launch-only
+        // API key home: above the inherited environment, below Intent's own
+        // wiring (`envs`), as on a session launch. Installed CLIs carry the
+        // profile in their prepared context instead.
+        if self.installed_cli.is_none() {
+            if let Some(profile) = &self.profile {
+                let overlay = crate::agent_manager::local_launch_overlay(profile);
+                overlay.apply_to_command(&mut command);
+                if let Some(gemini_dir) = overlay.antigravity_gemini_dir() {
+                    if !self.args.iter().any(|arg| arg == "--gemini-dir") {
+                        command.args(["--gemini-dir", gemini_dir]);
+                    }
+                }
+            }
+        }
         for (key, value) in &self.envs {
             command.env(key, value);
         }
@@ -239,12 +256,20 @@ impl AcpAdapterCommand {
                 command.env_remove(key);
             }
         }
+        // Strip macOS launchd's `XPC_FLAGS` so ephemeral adapter/npx probes
+        // never inherit it and fail DNS lookup with `ENOTFOUND`.
+        command.env_remove(LAUNCHD_XPC_FLAGS_ENV);
         #[cfg(unix)]
         command.process_group(0);
         // An ephemeral adapter chain (npx → adapter → provider CLI) competes
         // for CPU and disk like a session agent does, so it starts at the
         // same reduced priority and can never starve the daemon.
         intent_acp::AgentPriority::from_env().apply(&mut command);
+        intent_core::workload::Workload::new(
+            intent_core::workload::WorkloadKind::Adapter,
+            "adapter chain",
+        )
+        .apply_pinned(&mut command);
 
         command
     }
@@ -256,8 +281,12 @@ impl AcpAdapterCommand {
         if self.installed.is_some() {
             return Ok(self);
         }
-        let context =
-            crate::installed_cli::InstalledContext::discover_for(cli, self.profile.clone()).await?;
+        let context = crate::installed_cli::InstalledContext::discover_or_bundled(
+            cli,
+            self.profile.clone(),
+            true,
+        )
+        .await?;
         self.prepare_with_context(context).await
     }
 
@@ -268,12 +297,15 @@ impl AcpAdapterCommand {
         let cli = self
             .installed_cli
             .ok_or_else(|| DiscoveryError::other("catalog requires an installed CLI"))?;
-        let context =
-            crate::installed_cli::InstalledContext::discover_classified(cli, self.profile.clone())
-                .await?
-                .with_catalog_fingerprint()
-                .await
-                .map_err(DiscoveryError::other)?;
+        let context = crate::installed_cli::InstalledContext::discover_or_bundled(
+            cli,
+            self.profile.clone(),
+            false,
+        )
+        .await?
+        .with_catalog_fingerprint()
+        .await
+        .map_err(DiscoveryError::other)?;
         self.prepare_with_context(context)
             .await
             .map_err(DiscoveryError::other)
@@ -364,6 +396,17 @@ impl AcpAdapterCommand {
             .and_then(|p| p.context.key(&p.identity))
     }
 
+    /// A variable of the prepared installed-CLI launch environment (the
+    /// complete environment: the launch clears the inherited one).
+    pub(crate) fn installed_env_var(&self, key: &str) -> Option<OsString> {
+        let prepared = self.installed.as_ref()?;
+        prepared
+            .env
+            .iter()
+            .find(|(k, _)| k.as_os_str() == key)
+            .and_then(|(_, v)| v.clone())
+    }
+
     pub(crate) async fn installed_still_current(&self) -> bool {
         let Some(p) = self.installed.clone() else {
             return true;
@@ -385,7 +428,15 @@ impl AcpAdapterCommand {
 
     pub(crate) fn probe_session_meta(&self) -> Option<Value> {
         (self.installed_cli == Some(intent_providers::installed_cli::InstalledCli::Claude))
-            .then(|| crate::complete_ops::one_shot_session_shape("claude-code", "", None).1)
+            .then(|| {
+                crate::complete_ops::one_shot_session_shape(
+                    "claude-code",
+                    "",
+                    None,
+                    crate::one_shot_acp::OneShotTools::None,
+                )
+                .1
+            })
             .flatten()
     }
 
@@ -416,15 +467,12 @@ impl AcpAdapterCommand {
             installed: None,
             profile: None,
             program: npx,
-            args: vec![
-                NPX_NO_WORKSPACES_ARG.to_string(),
-                "-y".to_string(),
-                package.to_string(),
-            ],
+            args: intent_acp::spawn::npx_run_args(package),
             envs: Vec::new(),
             envs_removed: Vec::new(),
             cwd: None,
             via_npx: true,
+            cold_start: false,
             npx_launch_root: None,
             #[cfg(test)]
             setup_budget: None,
@@ -443,6 +491,7 @@ impl AcpAdapterCommand {
             envs_removed: Vec::new(),
             cwd: None,
             via_npx: false,
+            cold_start: false,
             npx_launch_root: None,
             #[cfg(test)]
             setup_budget: None,
@@ -453,6 +502,15 @@ impl AcpAdapterCommand {
     #[cfg(all(test, unix))]
     pub(crate) fn npx_launch_root(mut self, root: PathBuf) -> Self {
         self.npx_launch_root = Some(root);
+        self
+    }
+
+    /// Widen the setup budget to the npx cold-install budget for a resolved
+    /// binary whose first run downloads its runtime before the ACP server can
+    /// answer (DeepSeek Harness). Only the budget changes: an installed CLI
+    /// still runs directly, never through npx.
+    pub(crate) fn cold_start(mut self) -> Self {
+        self.cold_start = true;
         self
     }
 
@@ -543,9 +601,16 @@ impl AcpAdapterCommand {
         &self.envs_removed
     }
 
+    /// Whether this launch uses the extended cold-install budget: an npx run
+    /// (whose first invocation downloads the package) or a resolved binary
+    /// marked [`Self::cold_start`] (whose first run downloads its runtime).
+    fn extended_setup_budget(&self) -> bool {
+        self.via_npx || self.cold_start
+    }
+
     /// Per-request `initialize` budget for this launch.
     pub(crate) fn initialize_timeout(&self) -> Duration {
-        let base = if self.via_npx {
+        let base = if self.extended_setup_budget() {
             NPX_INITIALIZE_TIMEOUT
         } else {
             INITIALIZE_TIMEOUT
@@ -555,7 +620,7 @@ impl AcpAdapterCommand {
 
     /// Per-request `session/new` budget for this launch.
     pub(crate) fn session_new_timeout(&self) -> Duration {
-        let base = if self.via_npx {
+        let base = if self.extended_setup_budget() {
             NPX_SESSION_NEW_TIMEOUT
         } else {
             SESSION_NEW_TIMEOUT
@@ -567,7 +632,7 @@ impl AcpAdapterCommand {
     /// launch. The one-shot runner bounds its `session/prompt` phase
     /// separately with the caller's timeout.
     pub(crate) fn setup_timeout(&self) -> Duration {
-        let base = if self.via_npx {
+        let base = if self.extended_setup_budget() {
             NPX_OVERALL_TIMEOUT
         } else {
             OVERALL_TIMEOUT
@@ -681,13 +746,17 @@ impl AdapterChild {
             drop(slot);
             return None;
         };
-        Some(handle.spawn(async move {
-            reap_child(&mut child, spawn_pid).await;
-            launch_dir.remove();
-            drop(child);
-            drop(slot);
-            drop(preparation_guard);
-        }))
+        // caller-binding: allow — reaps a child process; never reaches a capability gate
+        Some(intent_core::caller::spawn_detached_on(
+            &handle,
+            async move {
+                reap_child(&mut child, spawn_pid).await;
+                launch_dir.remove();
+                drop(child);
+                drop(slot);
+                drop(preparation_guard);
+            },
+        ))
     }
 }
 
@@ -881,6 +950,13 @@ fn spawn_admitted_adapter(
     let mut command = cmd.command_in(&process_cwd);
     if let Some(installed) = &cmd.installed {
         installed.apply(&mut command);
+    }
+    if let Some(dir) = &npx_launch_dir {
+        intent_acp::spawn::apply_npx_env_preload(
+            command.as_std_mut(),
+            dir.path(),
+            cmd.installed.is_none(),
+        );
     }
 
     let mut child = command
@@ -1202,6 +1278,31 @@ mod setup_budget_tests {
         );
     }
 
+    /// A resolved binary whose cold start downloads its runtime keeps the
+    /// extended budget so a first `models.list` is not cut short mid-download,
+    /// while a plain binary keeps the short budget.
+    #[test]
+    fn cold_start_extends_a_resolved_binarys_budget() {
+        let cold = AcpAdapterCommand::binary(PathBuf::from("dsh"), Vec::new()).cold_start();
+        assert_eq!(
+            budgets(&cold),
+            [
+                Duration::from_secs(45),
+                Duration::from_secs(20),
+                Duration::from_secs(70)
+            ]
+        );
+        let plain = AcpAdapterCommand::binary(PathBuf::from("dsh"), Vec::new());
+        assert_eq!(
+            budgets(&plain),
+            [
+                Duration::from_secs(4),
+                Duration::from_secs(10),
+                Duration::from_secs(15)
+            ]
+        );
+    }
+
     /// The override widens both stages, and the overall cap covers their sum
     /// so it cannot cut a slow-but-healthy setup short.
     #[test]
@@ -1239,6 +1340,62 @@ mod setup_budget_tests {
 #[cfg(test)]
 mod slot_tests {
     use super::*;
+
+    /// Probes, test prompts and one-shots of a provider without an installed
+    /// context run a named profile's overlay: its keys set, its unsets
+    /// removed, and Intent's own wiring (`env`) still on top.
+    #[test]
+    fn profile_overlay_applies_to_adapters_without_an_installed_context() {
+        let profile = intent_acp::ProfileEnv::new(
+            "droid@work",
+            "f1",
+            vec![
+                ("FACTORY_API_KEY".into(), Some("fk-profile".into())),
+                ("FORCE_COLOR".into(), Some("1".into())),
+                ("HTTPS_PROXY".into(), None),
+            ],
+        );
+        let cmd = AcpAdapterCommand::binary(PathBuf::from("droid"), Vec::new())
+            .env("FORCE_COLOR", "0")
+            .with_profile(Some(Arc::new(profile)));
+        let command = cmd.command_in(&std::env::temp_dir());
+        let envs: std::collections::BTreeMap<_, _> = command
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_owned(), v.map(std::ffi::OsStr::to_owned)))
+            .collect();
+        let get = |key: &str| envs.get(std::ffi::OsStr::new(key)).cloned();
+        assert_eq!(get("FACTORY_API_KEY"), Some(Some("fk-profile".into())));
+        assert_eq!(get("FORCE_COLOR"), Some(Some("0".into())));
+        assert_eq!(get("HTTPS_PROXY"), Some(None));
+        let plain = AcpAdapterCommand::binary(PathBuf::from("droid"), Vec::new())
+            .command_in(&std::env::temp_dir());
+        assert!(!plain
+            .as_std()
+            .get_envs()
+            .any(|(k, _)| k == "FACTORY_API_KEY"));
+    }
+
+    #[test]
+    fn adapter_command_scrubs_launchd_xpc_flags() {
+        let npx_cmd = AcpAdapterCommand::npx(
+            PathBuf::from("/usr/local/bin/npx"),
+            intent_providers::CLAUDE_AGENT_ACP_NPX_PACKAGE,
+        )
+        .env(LAUNCHD_XPC_FLAGS_ENV, "0x2");
+        let built = npx_cmd.command_in(&std::env::temp_dir());
+        assert!(built
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == LAUNCHD_XPC_FLAGS_ENV && v.is_none()));
+
+        let bin_cmd = AcpAdapterCommand::binary(PathBuf::from("droid"), Vec::new())
+            .command_in(&std::env::temp_dir());
+        assert!(bin_cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == LAUNCHD_XPC_FLAGS_ENV && v.is_none()));
+    }
 
     /// The bound admits exactly `limit` holders at once; the next caller waits
     /// and is admitted the moment a permit drops (which, in the real runner,
@@ -1458,6 +1615,8 @@ mod reap_tests {
 pub(crate) mod npx_launch_tests {
     use super::*;
     use crate::test_support::test_tempdir;
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     /// A workspace fixture reproducing the intent-hq/intent#5738 failure mode:
@@ -1560,12 +1719,12 @@ exit 0
     }
 
     /// The launch dir holds exactly the private sentinel `package.json` that
-    /// makes it npm's nearest project root and nothing else.
+    /// makes it npm's nearest project root, and Intent's npm-env preload.
     pub(crate) fn assert_neutral_launch_dir(npx_cwd: &Path, entries: &[String]) {
         assert_eq!(
             entries,
-            ["package.json"],
-            "npx launch dir {} must hold only the sentinel manifest",
+            [intent_acp::spawn::NPX_ENV_PRELOAD_FILE, "package.json"],
+            "npx launch dir {} must hold only the sentinel manifest and the preload",
             npx_cwd.display()
         );
         let sentinel: Value =
@@ -1605,16 +1764,9 @@ exit 0
     fn npx_command_disables_workspace_root_adoption_ahead_of_the_package() {
         let cmd = AcpAdapterCommand::npx(PathBuf::from("/usr/bin/npx"), "codex-acp@1.2.3")
             .args(["--model".to_string(), "gpt".to_string()]);
-        assert_eq!(
-            cmd.args,
-            [
-                NPX_NO_WORKSPACES_ARG,
-                "-y",
-                "codex-acp@1.2.3",
-                "--model",
-                "gpt"
-            ]
-        );
+        let mut expected = intent_acp::spawn::npx_run_args("codex-acp@1.2.3");
+        expected.extend(["--model".to_owned(), "gpt".to_owned()]);
+        assert_eq!(cmd.args, expected);
         assert!(cmd.via_npx);
         let bin = AcpAdapterCommand::binary(PathBuf::from("/opt/codex-acp"), vec!["a".into()]);
         assert_eq!(bin.args, ["a"], "direct binaries take no npx switches");
@@ -1954,6 +2106,207 @@ exit 0
             launch_root.display()
         );
         spawned.child.reap().await;
+    }
+
+    /// Run the local package `bin` (body `bin_body`) through the REAL npm CLI
+    /// as an ephemeral npx adapter, with the user npm settings `user_npm` and
+    /// `NODE_OPTIONS=--max-old-space-size=4096`; assert the environment the
+    /// adapter writes to `$ADAPTER_REPORT` (`env` from a shell it starts, or
+    /// its own) holds exactly those npm settings — no other `npm_*`,
+    /// `INIT_CWD` or `NODE` variable npm sets for its run — and none of
+    /// Intent's npx variables, and return it. Offline, with private user/global npmrc and
+    /// cache; `None` without `npx`.
+    async fn real_npx_adapter_env(
+        test: &str,
+        bin_body: &str,
+        user_npm: &[(&str, &str)],
+    ) -> Option<BTreeMap<String, String>> {
+        let Some(npx) = intent_providers::resolve_on_path("npx") else {
+            eprintln!("skipping {test}: npx not on PATH");
+            return None;
+        };
+        let tmp = test_tempdir("intent-adapter-npx-real-env-");
+        let home = tmp.path().join("clean-home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("user.npmrc"), "").unwrap();
+        std::fs::write(home.join("global.npmrc"), "").unwrap();
+        let adapter = tmp.path().join("adapter");
+        std::fs::create_dir_all(&adapter).unwrap();
+        std::fs::write(
+            adapter.join("package.json"),
+            r#"{"name":"intentd-test-env-adapter","version":"1.0.0","bin":{"intentd-test-env-adapter":"cli"}}"#,
+        )
+        .unwrap();
+        std::fs::write(adapter.join("cli"), bin_body).unwrap();
+        let report = tmp.path().join("adapter-report");
+        // A user tool named like the adapter's bin, first on the launch PATH:
+        // npx must still run the pinned package's bin, never this one.
+        let user_bin = tmp.path().join("user bin");
+        std::fs::create_dir(&user_bin).unwrap();
+        let decoy = user_bin.join("intentd-test-env-adapter");
+        std::fs::write(&decoy, "#!/bin/sh\nexit 97\n").unwrap();
+        std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let launch_path = std::env::join_paths(
+            std::iter::once(user_bin.clone())
+                .chain(std::env::split_paths(&enhanced_path(Some(&npx)))),
+        )
+        .unwrap()
+        .into_string()
+        .unwrap();
+
+        let mut cmd = AcpAdapterCommand::npx(npx, adapter.to_str().unwrap())
+            .npx_launch_root(tmp.path().join("launch-root"))
+            .env("PATH", launch_path.as_str())
+            .env("ADAPTER_REPORT", report.as_os_str())
+            .env("DD_TRACE_ENABLED", "false")
+            .env("NODE_OPTIONS", "--max-old-space-size=4096")
+            .env("HOME", home.as_os_str());
+        let mut expected: BTreeMap<String, String> = [
+            ("npm_config_userconfig", home.join("user.npmrc")),
+            ("npm_config_globalconfig", home.join("global.npmrc")),
+            ("npm_config_cache", tmp.path().join("npm-cache")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_string_lossy().into_owned()))
+        .collect();
+        for (k, v) in [
+            ("npm_config_offline", "true"),
+            ("npm_config_update_notifier", "false"),
+            ("npm_config_loglevel", "error"),
+        ]
+        .into_iter()
+        .chain(user_npm.iter().copied())
+        {
+            expected.insert(k.to_owned(), v.to_owned());
+        }
+        let is_npm_var = |key: &str| {
+            key.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("npm_"))
+                || key == "INIT_CWD"
+                || key == "NODE"
+        };
+        for (key, _) in std::env::vars_os() {
+            let key = key.to_string_lossy().into_owned();
+            if is_npm_var(&key) && !expected.contains_key(&key) {
+                cmd = cmd.env_remove(key);
+            }
+        }
+        for (k, v) in &expected {
+            cmd = cmd.env(k.clone(), v);
+        }
+
+        let slots = AdapterSlots::new(1);
+        let mut spawned = spawn_adapter_in(&slots, &cmd, Duration::from_secs(5))
+            .await
+            .expect("spawn real npx");
+        let deadline = tokio::time::Instant::now()
+            + intentd_test_support::test_timeout(Duration::from_secs(120));
+        let shell_env = loop {
+            if let Ok(s) = std::fs::read_to_string(&report) {
+                break s;
+            }
+            if let Ok(Some(status)) = spawned.child.try_wait() {
+                panic!(
+                    "real npx exited {status:?} before the adapter reported; stderr: {:?}",
+                    spawned.conn.recent_stderr()
+                );
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "adapter never reported"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        spawned.child.reap().await;
+        let vars: BTreeMap<String, String> = shell_env
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        let npm_vars: BTreeMap<String, String> = vars
+            .iter()
+            .filter(|(k, _)| is_npm_var(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert_eq!(
+            npm_vars, expected,
+            "the adapter's shells see exactly the launch's npm variables, none of npx's"
+        );
+        assert!(
+            !vars.keys().any(|k| k.starts_with("INTENTD_NPX_")),
+            "Intent's npx plumbing leaked: {vars:?}"
+        );
+        // npm puts the package's bin folders, a node_modules/.bin for every
+        // ancestor of the launch dir and its node-gyp-bin ahead of PATH. The
+        // shell sees the launch PATH first; only the package's own bin
+        // folders (inside the npm cache) may follow it.
+        let path = vars.get("PATH").map_or("", String::as_str);
+        let rest = path.strip_prefix(launch_path.as_str()).unwrap_or_else(|| {
+            panic!("PATH must start with the launch PATH {launch_path:?}, got {path:?}")
+        });
+        let cache = tmp.path().join("npm-cache");
+        for dir in std::env::split_paths(rest).filter(|d| !d.as_os_str().is_empty()) {
+            assert!(
+                dir.starts_with(&cache),
+                "only the npx package's bin folders may follow the launch PATH, got {}",
+                dir.display()
+            );
+        }
+        Some(vars)
+    }
+
+    /// intent-hq/intentd#3840 against the REAL npm CLI: npm exports its own
+    /// settings (`npm_config_yes`, `npm_config_allow_scripts`, the npx project
+    /// root, every CLI flag) into the package it runs. A shell the npx-run
+    /// Node adapter starts must see exactly the npm settings the launch had —
+    /// including the user's `ignore-scripts=true` that npx ran with
+    /// `--ignore-scripts=false` — and the launch's `NODE_OPTIONS` without
+    /// Intent's preload.
+    #[tokio::test]
+    async fn real_npx_adapter_keeps_npx_settings_out_of_its_shells() {
+        let Some(vars) = real_npx_adapter_env(
+            "real-npx settings scrub regression",
+            "#!/usr/bin/env node\n\
+             const fs = require('fs');\n\
+             const out = require('child_process').execFileSync('sh', ['-c', 'env'], { encoding: 'utf8' });\n\
+             fs.writeFileSync(process.env.ADAPTER_REPORT + '.tmp', out);\n\
+             fs.renameSync(process.env.ADAPTER_REPORT + '.tmp', process.env.ADAPTER_REPORT);\n\
+             process.stdin.resume();\n",
+            &[("npm_config_ignore_scripts", "true")],
+        )
+        .await
+        else {
+            return;
+        };
+        assert_eq!(
+            vars.get("NODE_OPTIONS").map(String::as_str),
+            Some("--max-old-space-size=4096"),
+            "NODE_OPTIONS comes back without the preload"
+        );
+    }
+
+    /// The scrub cannot depend on the adapter being a Node program or on
+    /// `NODE_OPTIONS` reaching it: a shell-script bin gets a clean
+    /// environment too, and a user's npm `node-options` setting (which npm
+    /// puts in the adapter's `NODE_OPTIONS` in place of the launch's) is
+    /// honoured as npm intends.
+    #[tokio::test]
+    async fn real_npx_shell_adapter_with_npm_node_options_gets_no_npx_settings() {
+        let Some(vars) = real_npx_adapter_env(
+            "real-npx shell adapter settings scrub regression",
+            "#!/bin/sh\n\
+             env > \"$ADAPTER_REPORT.tmp\" && mv \"$ADAPTER_REPORT.tmp\" \"$ADAPTER_REPORT\"\n\
+             exec cat > /dev/null\n",
+            &[("npm_config_node_options", "--no-warnings")],
+        )
+        .await
+        else {
+            return;
+        };
+        assert_eq!(
+            vars.get("NODE_OPTIONS").map(String::as_str),
+            Some("--no-warnings"),
+            "npm's node-options setting reaches the adapter, without the preload"
+        );
     }
 
     /// Control: the selector scrub is npx-only — a resolved binary receives an

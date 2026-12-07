@@ -35,11 +35,23 @@ fn tried(refs: &[&str]) -> Vec<String> {
 #[test]
 fn default_fails_over_to_the_first_backup_of_its_base_in_saved_order() {
     assert_eq!(
-        next_backup("claude-code", &[], &saved(), None).as_deref(),
+        next_backup(
+            "claude-code",
+            &[],
+            &saved(),
+            crate::provider_enablement::ProviderEnablement::ALL_ON
+        )
+        .as_deref(),
         Some("claude-code@pb1")
     );
     assert_eq!(
-        next_backup("codex", &[], &saved(), None).as_deref(),
+        next_backup(
+            "codex",
+            &[],
+            &saved(),
+            crate::provider_enablement::ProviderEnablement::ALL_ON
+        )
+        .as_deref(),
         Some("codex@pcx1")
     );
 }
@@ -48,12 +60,24 @@ fn default_fails_over_to_the_first_backup_of_its_base_in_saved_order() {
 fn a_profile_fails_over_to_the_next_untried_backup_skipping_itself() {
     // The failed reference counts as tried even when the chain is empty.
     assert_eq!(
-        next_backup("claude-code@pb1", &[], &saved(), None).as_deref(),
+        next_backup(
+            "claude-code@pb1",
+            &[],
+            &saved(),
+            crate::provider_enablement::ProviderEnablement::ALL_ON
+        )
+        .as_deref(),
         Some("claude-code@pb2")
     );
     // A non-backup profile can be the current reference too.
     assert_eq!(
-        next_backup("claude-code@pwork", &[], &saved(), None).as_deref(),
+        next_backup(
+            "claude-code@pwork",
+            &[],
+            &saved(),
+            crate::provider_enablement::ProviderEnablement::ALL_ON
+        )
+        .as_deref(),
         Some("claude-code@pb1")
     );
 }
@@ -64,7 +88,12 @@ fn the_chain_walks_saved_order_and_ends_when_every_backup_was_tried() {
     let mut chain = tried(&["claude-code"]);
     let mut current = "claude-code".to_owned();
     let mut walked = Vec::new();
-    while let Some(next) = next_backup(&current, &chain, &profiles, None) {
+    while let Some(next) = next_backup(
+        &current,
+        &chain,
+        &profiles,
+        crate::provider_enablement::ProviderEnablement::ALL_ON,
+    ) {
         chain.push(next.clone());
         walked.push(next.clone());
         current = next;
@@ -82,7 +111,7 @@ fn an_earlier_backup_already_tried_this_turn_is_never_picked_again() {
             "claude-code@pb2",
             &tried(&["claude-code", "claude-code@pb1", "claude-code@pb2"]),
             &saved(),
-            None
+            crate::provider_enablement::ProviderEnablement::ALL_ON
         ),
         None
     );
@@ -94,29 +123,75 @@ fn no_backups_or_only_other_base_backups_is_a_no_op() {
         profile("claude-code", "pwork", false),
         profile("codex", "pcx1", true),
     ];
-    assert_eq!(next_backup("claude-code", &[], &none, None), None);
-    assert_eq!(next_backup("claude-code", &[], &[], None), None);
+    assert_eq!(
+        next_backup(
+            "claude-code",
+            &[],
+            &none,
+            crate::provider_enablement::ProviderEnablement::ALL_ON
+        ),
+        None
+    );
+    assert_eq!(
+        next_backup(
+            "claude-code",
+            &[],
+            &[],
+            crate::provider_enablement::ProviderEnablement::ALL_ON
+        ),
+        None
+    );
 }
 
 #[test]
 fn a_disabled_base_provider_has_no_backup() {
     let enabled = BTreeMap::from([("claude-code".to_owned(), false)]);
     assert_eq!(
-        next_backup("claude-code", &[], &saved(), Some(&enabled)),
+        next_backup(
+            "claude-code",
+            &[],
+            &saved(),
+            crate::provider_enablement::ProviderEnablement::saved_for_test(&enabled, None)
+        ),
         None
     );
-    // Disabling another base leaves this one untouched.
+    // Disabling another base leaves this one (the default) untouched.
     let enabled = BTreeMap::from([("codex".to_owned(), false)]);
     assert_eq!(
-        next_backup("claude-code", &[], &saved(), Some(&enabled)).as_deref(),
+        next_backup(
+            "claude-code",
+            &[],
+            &saved(),
+            crate::provider_enablement::ProviderEnablement::saved_for_test(
+                &enabled,
+                Some("claude-code")
+            )
+        )
+        .as_deref(),
         Some("claude-code@pb1")
     );
 }
 
 #[test]
 fn providers_without_profiles_and_malformed_references_never_fail_over() {
-    assert_eq!(next_backup("auggie", &[], &saved(), None), None);
-    assert_eq!(next_backup("mock@pb1", &[], &saved(), None), None);
+    assert_eq!(
+        next_backup(
+            "auggie",
+            &[],
+            &saved(),
+            crate::provider_enablement::ProviderEnablement::ALL_ON
+        ),
+        None
+    );
+    assert_eq!(
+        next_backup(
+            "mock@pb1",
+            &[],
+            &saved(),
+            crate::provider_enablement::ProviderEnablement::ALL_ON
+        ),
+        None
+    );
 }
 
 #[test]
@@ -503,7 +578,14 @@ fn the_rotation_includes_home_after_the_backups_and_wraps_around() {
     let profiles = saved();
     // Away on pb1 with home Default: pb2, then home.
     assert_eq!(
-        next_candidate("claude-code@pb1", Some("claude-code"), &[], &profiles, None).as_deref(),
+        next_candidate(
+            "claude-code@pb1",
+            Some("claude-code"),
+            &[],
+            &profiles,
+            crate::provider_enablement::ProviderEnablement::ALL_ON
+        )
+        .as_deref(),
         Some("claude-code@pb2")
     );
     assert_eq!(
@@ -512,7 +594,7 @@ fn the_rotation_includes_home_after_the_backups_and_wraps_around() {
             Some("claude-code"),
             &tried(&["claude-code@pb1"]),
             &profiles,
-            None
+            crate::provider_enablement::ProviderEnablement::ALL_ON
         )
         .as_deref(),
         Some("claude-code"),
@@ -520,7 +602,14 @@ fn the_rotation_includes_home_after_the_backups_and_wraps_around() {
     );
     // On home (a timed return rejected): wrap to the first backup.
     assert_eq!(
-        next_candidate("claude-code", Some("claude-code"), &[], &profiles, None).as_deref(),
+        next_candidate(
+            "claude-code",
+            Some("claude-code"),
+            &[],
+            &profiles,
+            crate::provider_enablement::ProviderEnablement::ALL_ON
+        )
+        .as_deref(),
         Some("claude-code@pb1")
     );
     // Away on pb2 with home pwork (not a backup): home, then wrap to pb1.
@@ -530,7 +619,7 @@ fn the_rotation_includes_home_after_the_backups_and_wraps_around() {
             Some("claude-code@pwork"),
             &[],
             &profiles,
-            None
+            crate::provider_enablement::ProviderEnablement::ALL_ON
         )
         .as_deref(),
         Some("claude-code@pwork")
@@ -541,7 +630,7 @@ fn the_rotation_includes_home_after_the_backups_and_wraps_around() {
             Some("claude-code@pwork"),
             &tried(&["claude-code@pwork"]),
             &profiles,
-            None
+            crate::provider_enablement::ProviderEnablement::ALL_ON
         )
         .as_deref(),
         Some("claude-code@pb1"),
@@ -555,7 +644,13 @@ fn the_rotation_with_home_is_bounded_per_message() {
     let mut chain = tried(&["claude-code@pb2"]);
     let mut current = "claude-code@pb2".to_owned();
     let mut walked = Vec::new();
-    while let Some(next) = next_candidate(&current, Some("claude-code"), &chain, &profiles, None) {
+    while let Some(next) = next_candidate(
+        &current,
+        Some("claude-code"),
+        &chain,
+        &profiles,
+        crate::provider_enablement::ProviderEnablement::ALL_ON,
+    ) {
         chain.push(next.clone());
         walked.push(next.clone());
         current = next;
@@ -573,7 +668,7 @@ fn a_removed_profile_home_or_another_base_home_is_skipped() {
             Some("claude-code@pgone"),
             &tried(&["claude-code@pb1"]),
             &profiles,
-            None
+            crate::provider_enablement::ProviderEnablement::ALL_ON
         ),
         None
     );
@@ -583,7 +678,7 @@ fn a_removed_profile_home_or_another_base_home_is_skipped() {
             Some("codex"),
             &tried(&["claude-code@pb1"]),
             &profiles,
-            None
+            crate::provider_enablement::ProviderEnablement::ALL_ON
         ),
         None
     );
@@ -601,19 +696,31 @@ fn home_is_the_only_candidate_when_no_backups_are_flagged() {
             Some("claude-code"),
             &[],
             &unflagged,
-            None
+            crate::provider_enablement::ProviderEnablement::ALL_ON
         )
         .as_deref(),
         Some("claude-code"),
         "away: home is still a candidate"
     );
     assert_eq!(
-        next_candidate("claude-code", Some("claude-code"), &[], &unflagged, None),
+        next_candidate(
+            "claude-code",
+            Some("claude-code"),
+            &[],
+            &unflagged,
+            crate::provider_enablement::ProviderEnablement::ALL_ON
+        ),
         None,
         "at home with no backups: terminal as today"
     );
     assert_eq!(
-        next_candidate("claude-code", None, &[], &unflagged, None),
+        next_candidate(
+            "claude-code",
+            None,
+            &[],
+            &unflagged,
+            crate::provider_enablement::ProviderEnablement::ALL_ON
+        ),
         None
     );
 }
@@ -629,7 +736,7 @@ fn the_rotation_prefers_candidates_the_shared_cache_does_not_mark() {
             &[],
             &tried(&["claude-code@pb1"]),
             &profiles,
-            None
+            crate::provider_enablement::ProviderEnablement::ALL_ON
         )
         .as_deref(),
         Some("claude-code@pb2")
@@ -642,7 +749,7 @@ fn the_rotation_prefers_candidates_the_shared_cache_does_not_mark() {
             &[],
             &tried(&["claude-code@pb2"]),
             &profiles,
-            None
+            crate::provider_enablement::ProviderEnablement::ALL_ON
         )
         .as_deref(),
         Some("claude-code")
@@ -654,7 +761,15 @@ fn every_candidate_marked_still_walks_the_rotation_in_order() {
     let profiles = saved();
     let marked = tried(&["claude-code", "claude-code@pb1", "claude-code@pb2"]);
     assert_eq!(
-        next_candidate_avoiding("claude-code", None, &[], &marked, &profiles, None).as_deref(),
+        next_candidate_avoiding(
+            "claude-code",
+            None,
+            &[],
+            &marked,
+            &profiles,
+            crate::provider_enablement::ProviderEnablement::ALL_ON
+        )
+        .as_deref(),
         Some("claude-code@pb1"),
         "a mark is advisory: the first untried candidate is still tried"
     );
@@ -665,7 +780,7 @@ fn every_candidate_marked_still_walks_the_rotation_in_order() {
             &tried(&["claude-code", "claude-code@pb1"]),
             &marked,
             &profiles,
-            None
+            crate::provider_enablement::ProviderEnablement::ALL_ON
         )
         .as_deref(),
         Some("claude-code@pb2")
@@ -677,7 +792,7 @@ fn every_candidate_marked_still_walks_the_rotation_in_order() {
             &tried(&["claude-code", "claude-code@pb1", "claude-code@pb2"]),
             &marked,
             &profiles,
-            None
+            crate::provider_enablement::ProviderEnablement::ALL_ON
         ),
         None,
         "each candidate still at most once per turn"
@@ -693,7 +808,7 @@ fn a_mark_on_another_base_never_matters() {
             &[],
             &tried(&["codex@pcx1", "codex"]),
             &saved(),
-            None
+            crate::provider_enablement::ProviderEnablement::ALL_ON
         )
         .as_deref(),
         Some("claude-code@pb1")
@@ -709,7 +824,7 @@ fn the_first_unmarked_candidate_skips_marked_ones_and_never_falls_back() {
             None,
             &tried(&["claude-code", "claude-code@pb1"]),
             &profiles,
-            None
+            crate::provider_enablement::ProviderEnablement::ALL_ON
         )
         .as_deref(),
         Some("claude-code@pb2")
@@ -722,7 +837,7 @@ fn the_first_unmarked_candidate_skips_marked_ones_and_never_falls_back() {
             Some("claude-code"),
             &tried(&["claude-code@pb1", "claude-code@pb2"]),
             &profiles,
-            None
+            crate::provider_enablement::ProviderEnablement::ALL_ON
         )
         .as_deref(),
         Some("claude-code")
@@ -734,14 +849,20 @@ fn the_first_unmarked_candidate_skips_marked_ones_and_never_falls_back() {
             None,
             &tried(&["claude-code", "claude-code@pb1", "claude-code@pb2"]),
             &profiles,
-            None
+            crate::provider_enablement::ProviderEnablement::ALL_ON
         ),
         None
     );
     // A disabled base has no candidate at all.
     let enabled = BTreeMap::from([("claude-code".to_owned(), false)]);
     assert_eq!(
-        first_unmarked_candidate("claude-code", None, &[], &profiles, Some(&enabled)),
+        first_unmarked_candidate(
+            "claude-code",
+            None,
+            &[],
+            &profiles,
+            crate::provider_enablement::ProviderEnablement::saved_for_test(&enabled, None)
+        ),
         None
     );
 }
@@ -898,4 +1019,82 @@ fn an_account_start_failure_still_suggests_signing_in() {
             "{text}"
         );
     }
+}
+
+fn row(role: &str, content: serde_json::Value) -> intent_core::AgentMessage {
+    intent_core::AgentMessage {
+        id: format!("m-{role}"),
+        agent_id: AgentId::from("agent-1"),
+        seq: 0,
+        role: role.to_owned(),
+        content,
+        metadata: None,
+        app_message_id: None,
+        author: None,
+        created_at: "2026-11-23T00:00:00Z".to_owned(),
+    }
+}
+
+fn text(role: &str, text: &str) -> intent_core::AgentMessage {
+    row(role, json!([{ "type": "text", "text": text }]))
+}
+
+/// A failed attempt counts as work unless every row it left after the
+/// user's message is a short provider limit notice (or empty).
+#[test]
+fn only_a_quota_notice_is_not_work() {
+    let notice = "You've hit your weekly limit \u{b7} resets Nov 25";
+    let user = text("user", "do it");
+    let did_work = |rows: &[intent_core::AgentMessage]| attempt_did_work(rows).unwrap();
+    assert!(!did_work(std::slice::from_ref(&user)), "no output");
+    assert!(!did_work(&[user.clone(), text("assistant", notice)]));
+    assert!(
+        !did_work(&[
+            text("assistant", "earlier work"),
+            user.clone(),
+            text("assistant", notice)
+        ]),
+        "rows before the user message are not this attempt's"
+    );
+    let many_hops: Vec<_> = std::iter::once(user.clone())
+        .chain((0..20).flat_map(|_| [text("assistant", notice), text("system", "switched")]))
+        .collect();
+    assert!(
+        !did_work(&many_hops),
+        "each hop's notice is read on its own"
+    );
+    assert!(did_work(&[
+        user.clone(),
+        text("assistant", "Turning it on now.")
+    ]));
+    assert!(
+        did_work(&[
+            user.clone(),
+            text("assistant", &format!("{} {notice}", "x".repeat(400)))
+        ]),
+        "a long reply that mentions a limit is work"
+    );
+    assert!(
+        did_work(&[
+            user.clone(),
+            row(
+                "assistant",
+                json!([{ "type": "tool_use", "id": "t1", "name": "Bash", "input": {} }])
+            ),
+            text("assistant", notice),
+        ]),
+        "a tool call is work"
+    );
+    assert!(
+        did_work(&[
+            user,
+            row("assistant", json!([{ "type": "thinking", "text": "hmm" }]))
+        ]),
+        "reasoning is work"
+    );
+    assert_eq!(
+        attempt_did_work(&[text("assistant", notice)]),
+        None,
+        "the attempt's start is not in view"
+    );
 }

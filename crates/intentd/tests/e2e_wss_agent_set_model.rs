@@ -540,16 +540,39 @@ async fn antigravity_runs_agy_acp_and_applies_the_stored_model_over_wss() {
             calls
                 .iter()
                 .filter(|call| call["method"] == "session/new")
-                .all(|call| call["argv"] == json!(["acp"])
-                    || call["argv"]
-                        == json!(["acp", "--app-data-dir", "antigravity-intent-probe"])),
-            "probes run in their own app data: {calls:?}"
+                .all(|call| {
+                    let argv = call["argv"].as_array().map(Vec::as_slice);
+                    matches!(argv, Some([a]) if a == "acp")
+                        || matches!(
+                            argv,
+                            Some([a, flag, dir])
+                                if a == "acp"
+                                    && flag == "--gemini-dir"
+                                    && dir
+                                        .as_str()
+                                        .is_some_and(|p| p.contains("intentd-antigravity-probe-"))
+                        )
+                }),
+            "probes run in an isolated ephemeral --gemini-dir: {calls:?}"
+        );
+        let agent_session = calls
+            .iter()
+            .find(|call| {
+                call["method"] == "session/new"
+                    && matches!(call["argv"].as_array().map(Vec::as_slice), Some([a]) if a == "acp")
+            })
+            .expect("the agent opens a session/new");
+        assert!(
+            agent_session["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+                .as_str()
+                .is_some_and(|append| !append.trim().is_empty()),
+            "instructions ride agy's systemPrompt.append: {agent_session}"
         );
         assert!(
-            prompts[0]["params"]["prompt"]
+            !prompts[0]["params"]["prompt"]
                 .to_string()
                 .contains("<system>"),
-            "first-turn instructions delivered"
+            "no first-turn <system> copy"
         );
         assert_eq!(
             calls.iter().any(|call| call["method"] == "session/load"),
@@ -565,6 +588,210 @@ async fn antigravity_runs_agy_acp_and_applies_the_stored_model_over_wss() {
         assert_eq!(agent["agent"]["provider"], "antigravity");
         assert_eq!(agent["agent"]["model"], "gemini-4-carbon");
     }
+}
+
+/// End-to-end Antigravity API key profile & Default key lifecycle over WSS:
+/// - `providers.catalog` advertises `supportsProfiles: true` for `antigravity`.
+/// - Creating an `antigravity` profile with `GEMINI_API_KEY` + `GOOGLE_GEMINI_BASE_URL`
+///   runs probes and agent launches with `--gemini-dir` seeded with
+///   `antigravity-cli/settings.json` (`{"modelProvider":"gemini"}`) and does not
+///   leak `INTENTD_ANTIGRAVITY_GEMINI_DIR`.
+/// - `host.providerTestPrompt` rejects a streamed `⚠ agent executor error: ... API key not valid`
+///   response with `reason: "auth-required"` and accepts a valid response.
+/// - Setting `GEMINI_API_KEY` on Antigravity Default (`providers.profiles.updateDefault`)
+///   also routes Default launches into `~/.intent/antigravity-api-key/default-<digest>`.
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_api_key_profile_and_default_use_isolated_gemini_dir_over_wss() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(script) = gate() else { return };
+    let node = intent_providers::resolve_on_path("node").unwrap();
+    let data_dir_guard = temp_data_dir();
+    let data_dir = data_dir_guard.path().to_path_buf();
+    let home_dir = data_dir.join("home");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    let env_log = data_dir.join("agy-launch.jsonl");
+    let wrapper = data_dir.join("agy");
+    std::fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 1.5.25; exit 0; fi
+gemini_dir=""
+for a in "$@"; do
+  if [ "$prev" = --gemini-dir ]; then gemini_dir="$a"; fi
+  prev="$a"
+done
+has_settings=false
+if [ -n "$gemini_dir" ] && grep -q '"modelProvider":"gemini"' "$gemini_dir/antigravity-cli/settings.json" 2>/dev/null; then
+  has_settings=true
+fi
+printf '{{"argv":"%s","geminiDir":"%s","hasSettings":%s,"apiKey":"%s","baseUrl":"%s","internalLeaked":"%s"}}\n' \
+  "$*" "$gemini_dir" "$has_settings" "${{GEMINI_API_KEY:-}}" "${{GOOGLE_GEMINI_BASE_URL:-}}" "${{INTENTD_ANTIGRAVITY_GEMINI_DIR:-}}" >> '{}'
+if [ "$GEMINI_API_KEY" = "AIzaSyBadKey123456789012345678901234" ]; then
+  export MOCK_AGENT_BEHAVIOR='{{"advertiseLoadSession":true,"response":"\n⚠ agent executor error: generating and executing: Error 400, Message: API key not valid. Please pass a valid API key., Status: INVALID_ARGUMENT"}}'
+fi
+exec '{}' '{}' "$@"
+"#,
+            env_log.display(),
+            node.display(),
+            script
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        data_dir.join("config.toml"),
+        format!(
+            "[providers.paths]\nantigravity = \"{}\"\n",
+            wrapper.display()
+        ),
+    )
+    .unwrap();
+    let behavior =
+        json!({"advertiseLoadSession":true,"response":"antigravity profile ok"}).to_string();
+    let catalog = json!({"models":{"currentModelId":"gemini-4-carbon-medium","availableModels":[
+        {"modelId":"gemini-4-carbon-medium","name":"Gemini 4 Carbon (Medium)"}
+    ]},"configOptions":[{"id":"model","category":"model","name":"Model","type":"select","currentValue":"gemini-4-carbon","options":[
+        {"value":"gemini-4-carbon","name":"Gemini 4 Carbon"}
+    ]},{"id":"thought_level","category":"thought_level","name":"Thinking Level","type":"select","currentValue":"medium","options":[
+        {"value":"medium","name":"Medium"}
+    ]}]})
+    .to_string();
+    let child = spawn_serve(
+        &data_dir,
+        "both",
+        &[
+            ("HOME", home_dir.to_str().unwrap()),
+            ("INTENTD_AUTH_TOKEN", TOKEN),
+            ("MOCK_AGENT_BEHAVIOR", &behavior),
+            ("MOCK_AGENT_SESSION_RESULT", &catalog),
+        ],
+    );
+    let _daemon = Daemon { child };
+    let socket = data_dir.join("intentd.sock");
+    assert!(await_uds(&socket).await, "daemon did not start");
+    let status = common::await_wss_status(&socket).await;
+    let port = u16::try_from(status["result"]["port"].as_u64().unwrap()).unwrap();
+    let cfg = client_config(status["result"]["fingerprint"].as_str().unwrap());
+    let mut rpc = connect_ws(port, cfg).await;
+
+    let providers_catalog = wss_rpc(&mut rpc, 1, "providers.catalog", json!({})).await;
+    let row = providers_catalog["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "antigravity")
+        .unwrap();
+    assert_eq!(row["supportsProfiles"], true);
+
+    // Bad key profile fails host.providerTestPrompt with auth-required.
+    let bad = wss_rpc(
+        &mut rpc,
+        2,
+        "providers.profiles.create",
+        json!({
+            "baseProviderId": "antigravity",
+            "name": "Bad Key",
+            "env": [{"key": "GEMINI_API_KEY", "kind": "set", "value": "AIzaSyBadKey123456789012345678901234"}]
+        }),
+    )
+    .await;
+    let bad_ref = bad["profile"]["providerRef"].as_str().unwrap().to_owned();
+    let bad_test = wss_rpc(
+        &mut rpc,
+        3,
+        "host.providerTestPrompt",
+        json!({"providerId": bad_ref}),
+    )
+    .await;
+    assert_eq!(bad_test["ok"], false, "{bad_test}");
+    assert_eq!(bad_test["reason"], "auth-required", "{bad_test}");
+
+    // Good key profile with custom endpoint passes auth, catalog, test prompt, and turn launch.
+    let good = wss_rpc(
+        &mut rpc,
+        4,
+        "providers.profiles.create",
+        json!({
+            "baseProviderId": "antigravity",
+            "name": "Work Gemini",
+            "env": [
+                {"key": "GEMINI_API_KEY", "kind": "set", "value": "AIzaSyGoodKey12345678901234567890123"},
+                {"key": "GOOGLE_GEMINI_BASE_URL", "kind": "set", "value": "https://gemini.work.invalid"}
+            ]
+        }),
+    )
+    .await;
+    let good_ref = good["profile"]["providerRef"].as_str().unwrap().to_owned();
+    let good_id = good["profile"]["id"].as_str().unwrap().to_owned();
+    let good_test = wss_rpc(
+        &mut rpc,
+        5,
+        "host.providerTestPrompt",
+        json!({"providerId": good_ref}),
+    )
+    .await;
+    assert_eq!(good_test["ok"], true, "{good_test}");
+
+    let models = wss_rpc(
+        &mut rpc,
+        6,
+        "models.list",
+        json!({"providerId": good_ref, "forceRefresh": true}),
+    )
+    .await;
+    assert_eq!(models["models"][0]["id"], "gemini-4-carbon", "{models}");
+    assert_eq!(models["models"][0]["provider"], good_ref, "{models}");
+
+    // Default with Set API key also runs in ~/.intent/antigravity-api-key/default-<digest>.
+    let _default_set = wss_rpc(
+        &mut rpc,
+        7,
+        "providers.profiles.updateDefault",
+        json!({
+            "baseProviderId": "antigravity",
+            "env": [{"key": "GEMINI_API_KEY", "kind": "set", "value": "AIzaSyDefaultKey1234567890123456789"}]
+        }),
+    )
+    .await;
+    let default_test = wss_rpc(
+        &mut rpc,
+        8,
+        "host.providerTestPrompt",
+        json!({"providerId": "antigravity"}),
+    )
+    .await;
+    assert_eq!(default_test["ok"], true, "{default_test}");
+
+    let launches: Vec<Value> = std::fs::read_to_string(&env_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        launches.iter().any(|l| {
+            l["apiKey"] == "AIzaSyGoodKey12345678901234567890123"
+                && l["baseUrl"] == "https://gemini.work.invalid"
+                && l["hasSettings"] == true
+                && l["internalLeaked"] == ""
+                && l["geminiDir"]
+                    .as_str()
+                    .is_some_and(|d| d.contains(&format!(".intent/antigravity-api-key/{good_id}-")))
+        }),
+        "expected profile launch with isolated gemini-dir and settings.json: {launches:?}"
+    );
+    assert!(
+        launches.iter().any(|l| {
+            l["apiKey"] == "AIzaSyDefaultKey1234567890123456789"
+                && l["hasSettings"] == true
+                && l["internalLeaked"] == ""
+                && l["geminiDir"]
+                    .as_str()
+                    .is_some_and(|d| d.contains(".intent/antigravity-api-key/default-"))
+        }),
+        "expected Default launch with isolated gemini-dir and settings.json: {launches:?}"
+    );
 }
 
 /// STAB-115: agent.setModel triggers respawn on next turn when provider child is live.

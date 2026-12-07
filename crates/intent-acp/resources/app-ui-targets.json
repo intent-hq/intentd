@@ -106,6 +106,20 @@
     "category": "settings"
   },
   {
+    "id": "storage",
+    "tab": "storage",
+    "scrollSelector": "#storage",
+    "highlightSelector": "[data-highlight-id=\"storage\"]",
+    "label": "Settings: Storage",
+    "route": "/settings?tab=storage#storage",
+    "description": "Disk usage monitoring, consumption rate, and prioritized cleanup.",
+    "hashAliases": [
+      "storage",
+      "disk-cleanup"
+    ],
+    "category": "settings"
+  },
+  {
     "id": "websocket-api",
     "tab": "mobile",
     "scrollSelector": "#websocket-api",
@@ -184,6 +198,32 @@
     "category": "settings"
   },
   {
+    "id": "voice",
+    "tab": "input",
+    "hashAliases": [
+      "voice"
+    ],
+    "scrollSelector": "#voice",
+    "highlightSelector": "[data-highlight-id=\"voice\"]",
+    "label": "Settings: Voice Dictation",
+    "route": "/settings?tab=input#voice",
+    "description": "Voice dictation: provider, API keys, Local Whisper models, language and vocabulary.",
+    "category": "settings"
+  },
+  {
+    "id": "autocomplete",
+    "tab": "input",
+    "hashAliases": [
+      "autocomplete"
+    ],
+    "scrollSelector": "#autocomplete",
+    "highlightSelector": "[data-highlight-id=\"autocomplete\"]",
+    "label": "Settings: Autocomplete",
+    "route": "/settings?tab=input#autocomplete",
+    "description": "Suggest as you type: service, model and API keys.",
+    "category": "settings"
+  },
+  {
     "id": "mcp-servers",
     "tab": "connections",
     "hashAliases": [
@@ -223,6 +263,19 @@
     "category": "settings"
   },
   {
+    "id": "cli-optimization",
+    "tab": "token-savings",
+    "hashAliases": [
+      "cli-optimization"
+    ],
+    "scrollSelector": "#cli-optimization",
+    "highlightSelector": "[data-highlight-id=\"cli-optimization\"]",
+    "label": "Settings: CLI Optimization",
+    "route": "/settings?tab=token-savings#cli-optimization",
+    "description": "RTK/CLI optimization settings.",
+    "category": "settings"
+  },
+  {
     "id": "workspace-api",
     "tab": "advanced",
     "hashAliases": [
@@ -233,6 +286,32 @@
     "label": "Settings: Tool Output & Retention",
     "route": "/settings?tab=advanced#workspace-api",
     "description": "Tool output size and retention settings.",
+    "category": "settings"
+  },
+  {
+    "id": "agent-backend",
+    "tab": "performance",
+    "hashAliases": [
+      "agent-backend"
+    ],
+    "scrollSelector": "#agent-backend",
+    "highlightSelector": "[data-highlight-id=\"agent-backend\"]",
+    "label": "Settings: Agent Backend",
+    "route": "/settings?tab=performance#agent-backend",
+    "description": "Agent backend settings.",
+    "category": "settings"
+  },
+  {
+    "id": "connection",
+    "tab": "advanced",
+    "hashAliases": [
+      "connection"
+    ],
+    "scrollSelector": "#connection",
+    "highlightSelector": "[data-highlight-id=\"connection\"]",
+    "label": "Settings: Connection",
+    "route": "/settings?tab=advanced#connection",
+    "description": "Daemon connection details.",
     "category": "settings"
   }
 ]

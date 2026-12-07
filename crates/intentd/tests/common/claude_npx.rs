@@ -3,10 +3,10 @@
 use std::path::{Path, PathBuf};
 
 pub fn in_subprocess(test_name: &str) -> bool {
+    use super::nested_run_timed_out;
     use intentd_test_support::GuardedChild;
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
-    use std::time::Duration;
 
     if std::env::var("INTENTD_CLAUDE_NPX_TEST").as_deref() == Ok(test_name) {
         return false;
@@ -33,10 +33,10 @@ pub fn in_subprocess(test_name: &str) -> bool {
         ("node", "#!/bin/sh\nexec \"$MOCK_CLAUDE_NODE\" \"$@\"\n".to_owned()),
         (
             "npx",
-            format!(
-                "#!/bin/sh\nif [ \"$#\" = 1 ] && [ \"$1\" = --version ]; then echo 10.9.2; exit 0; fi\n[ \"$#\" = 3 ] && [ \"$1\" = --workspaces=false ] && [ \"$2\" = -y ] && [ \"$3\" = '{}' ] || exit 92\n[ \"$CLAUDE_CODE_EXECUTABLE\" = \"$MOCK_CLAUDE_ROOT/bin/claude\" ] || exit 93\nprintf '%s\\n' \"$CLAUDE_CODE_EXECUTABLE\" >> \"$MOCK_CLAUDE_ROOT/adapter-calls\"\nIFS= read -r adapter < \"$MOCK_CLAUDE_ROOT/adapter-path\"\nexec \"$adapter\" \"$@\"\n",
-                intent_providers::CLAUDE_AGENT_ACP_NPX_PACKAGE
-            ),
+            intent_acp::fake_npx::FakeNpx::new(intent_providers::CLAUDE_AGENT_ACP_NPX_PACKAGE)
+                .version("10.9.2")
+                .then("[ \"$CLAUDE_CODE_EXECUTABLE\" = \"$MOCK_CLAUDE_ROOT/bin/claude\" ] || exit 93\nprintf '%s\\n' \"$CLAUDE_CODE_EXECUTABLE\" >> \"$MOCK_CLAUDE_ROOT/adapter-calls\"\nIFS= read -r adapter < \"$MOCK_CLAUDE_ROOT/adapter-path\"\nexec \"$adapter\" \"$@\"")
+                .script(),
         ),
         (
             "legacy-adapter",
@@ -66,9 +66,9 @@ pub fn in_subprocess(test_name: &str) -> bool {
     }
     let mut child = GuardedChild::spawn(&mut cmd).unwrap();
     let status = child
-        .wait_with_timeout(super::test_timeout(Duration::from_secs(180)))
+        .wait_with_timeout(intentd_test_support::TEST_BUDGET)
         .unwrap()
-        .expect("isolated Claude WSS test timed out");
+        .unwrap_or_else(|| nested_run_timed_out(test_name, &log_path));
     assert!(
         status.success(),
         "{test_name}: {}",

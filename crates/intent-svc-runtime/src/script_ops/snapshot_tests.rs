@@ -113,7 +113,7 @@ async fn script_snapshot_replacement_fences_captured_terminal_publication() {
             let h = harness().await;
             let id = one_off(&h, "true").await;
             let mut mgr = h.services.script_manager();
-            let park = Arc::new(SupervisePark::default());
+            let park = script_park("terminal persist");
             mgr.parks.terminal_persist = Some(park.clone());
             let generation = mgr
                 .scripts
@@ -134,9 +134,7 @@ async fn script_snapshot_replacement_fences_captured_terminal_publication() {
                     }
                 })
             };
-            tokio::time::timeout(LIVENESS, park.entered.notified())
-                .await
-                .unwrap();
+            park.wait_reached().await;
             let mut sub = subscribe(&h);
             if remove {
                 mgr.remove(&h.ws, &id).await.unwrap();
@@ -155,7 +153,7 @@ async fn script_snapshot_replacement_fences_captured_terminal_publication() {
             }
             let change =
                 await_script_change(&mut sub, if remove { "removed" } else { "updated" }).await;
-            park.release.notify_one();
+            park.release();
             tokio::time::timeout(LIVENESS, terminal)
                 .await
                 .unwrap()
@@ -183,7 +181,7 @@ async fn script_snapshot_detached_completion_cannot_clear_successor_marker() {
     let h = harness().await;
     let id = one_off(&h, "true").await;
     let mut mgr = h.services.script_manager();
-    let park = Arc::new(SupervisePark::default());
+    let park = script_park("terminal persist");
     mgr.parks.terminal_persist = Some(park.clone());
     let run = {
         let mgr = mgr.clone();
@@ -191,9 +189,7 @@ async fn script_snapshot_detached_completion_cannot_clear_successor_marker() {
         let id = id.clone();
         intent_core::spawn_daemon(async move { mgr.run(&ws, &id, None, Some(5)).await })
     };
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     let replacement = {
         let services = h.services.clone();
         let ws = h.ws.clone();
@@ -235,7 +231,7 @@ async fn script_snapshot_detached_completion_cannot_clear_successor_marker() {
         !replacement.is_finished(),
         "replacement waits for predecessor settlement"
     );
-    park.release.notify_one();
+    park.release();
     tokio::time::timeout(LIVENESS, replacement)
         .await
         .unwrap()

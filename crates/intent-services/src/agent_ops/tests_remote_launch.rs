@@ -190,7 +190,7 @@ async fn create(
         None,
         false,
         AgentCreateExtra {
-            provider: Some("auggie".into()),
+            provider: Some("opencode".into()),
             ..extra
         },
     )
@@ -234,11 +234,11 @@ async fn a_placed_create_persists_its_node_and_reports_what_it_starts_from() {
     assert_eq!(
         remote.needs.lock().unwrap().clone(),
         [RemoteLaunchNeeds {
-            provider: "auggie".into(),
+            provider: "opencode".into(),
             model: Some("sonnet4.5".into()),
             with_profile: false,
             sets_profile_env: false,
-            provider_ref: "auggie".into(),
+            provider_ref: "opencode".into(),
             inherited: false,
             machine_sign_in: false,
             profile_fallback: false,
@@ -611,6 +611,7 @@ async fn expose_node(svc: &Services, providers: Vec<intent_core::node_link::Prov
             credential_id: intent_core::ids::ExecutorCredentialId::from("cred-1".to_string()),
             platform: Some(platform),
             capabilities: Some(MachineCapabilities {
+                resources: None,
                 platform,
                 intentd_version: "0.11.87".into(),
                 capacity: MachineCapacity {
@@ -618,6 +619,8 @@ async fn expose_node(svc: &Services, providers: Vec<intent_core::node_link::Prov
                     agent_cap: 4,
                     charged_memory_bytes: 0,
                     memory_budget_bytes: None,
+                    reclaimable_agents: 0,
+                    host_memory_short: None,
                 },
                 providers,
                 disabled_providers: vec![],
@@ -625,7 +628,7 @@ async fn expose_node(svc: &Services, providers: Vec<intent_core::node_link::Prov
                 homes: None,
             }),
             observed_at: Some(observed_at),
-            state: intent_core::machines::RemoteMachineState::Disconnected,
+            state: intent_core::machines::RemoteMachineState::Standby,
             added_at: intent_core::now_iso(),
             last_connected_at: None,
             node_protocol: None,
@@ -645,6 +648,7 @@ fn offered(
         visible: true,
         status,
         models: models.iter().map(|m| (*m).to_owned()).collect(),
+        model_labels: std::collections::BTreeMap::new(),
         models_stale: false,
     }
 }
@@ -770,7 +774,7 @@ async fn a_remote_agent_switches_to_a_model_its_machine_offers() {
     expose_node(
         &svc,
         vec![offered(
-            "auggie",
+            "opencode",
             ProviderStatus::SignedIn,
             &["sonnet4.5", "opus4.5"],
         )],
@@ -786,7 +790,7 @@ async fn a_remote_agent_switches_to_a_model_its_machine_offers() {
         .await
         .unwrap();
     assert_eq!(session.model.as_deref(), Some("opus4.5"));
-    assert_eq!(session.provider.as_deref(), Some("auggie"));
+    assert_eq!(session.provider.as_deref(), Some("opencode"));
 }
 
 /// A model the agent's machine does not list, or a provider it cannot run,
@@ -800,7 +804,7 @@ async fn a_remote_agent_cannot_switch_to_what_its_machine_does_not_offer() {
     expose_node(
         &svc,
         vec![
-            offered("auggie", ProviderStatus::SignedIn, &["sonnet4.5"]),
+            offered("opencode", ProviderStatus::SignedIn, &["sonnet4.5"]),
             offered("claude-code", ProviderStatus::SignedOut, &["opus"]),
         ],
     )
@@ -834,7 +838,7 @@ async fn a_remote_agent_cannot_switch_to_what_its_machine_does_not_offer() {
         .await
         .unwrap();
     assert_eq!(session.model.as_deref(), Some("sonnet4.5"));
-    assert_eq!(session.provider.as_deref(), Some("auggie"));
+    assert_eq!(session.provider.as_deref(), Some("opencode"));
 }
 
 /// Switching to a profile: an account-folder profile is refused as not
@@ -848,7 +852,7 @@ async fn a_remote_agent_switches_only_to_a_remote_compatible_profile() {
     expose_node(
         &svc,
         vec![
-            offered("auggie", ProviderStatus::SignedIn, &["sonnet4.5"]),
+            offered("opencode", ProviderStatus::SignedIn, &["sonnet4.5"]),
             offered("codex", ProviderStatus::SignedOut, &["gpt-5"]),
         ],
     )
@@ -870,7 +874,7 @@ async fn a_remote_agent_switches_only_to_a_remote_compatible_profile() {
         .get_agent_session_with_transcript(&id)
         .await
         .unwrap();
-    assert_eq!(session.provider.as_deref(), Some("auggie"));
+    assert_eq!(session.provider.as_deref(), Some("opencode"));
 
     let api_key = daemon_profile(
         &svc,
@@ -951,7 +955,7 @@ async fn the_default_model_sentinel_requests_no_model() {
     let svc = svc.with_remote_launch_port(remote.clone());
     svc.admit_remote_agent(
         &ws,
-        "auggie",
+        "opencode",
         Some("default"),
         &placement(json!({"target": "remote"})),
         false,
@@ -1000,7 +1004,7 @@ async fn a_failed_parent_read_fails_the_sub_agent_instead_of_running_it_locally(
             None,
             false,
             AgentCreateExtra {
-                provider: Some("auggie".into()),
+                provider: Some("opencode".into()),
                 ..Default::default()
             },
         )
@@ -1471,7 +1475,7 @@ async fn spawn_under(
             None,
             false,
             AgentCreateExtra {
-                provider: Some("auggie".into()),
+                provider: Some("opencode".into()),
                 placement: placement_json.map(placement),
                 ..Default::default()
             },
@@ -1936,7 +1940,7 @@ async fn a_local_parents_unplaced_sub_agent_stays_local() {
             None,
             false,
             AgentCreateExtra {
-                provider: Some("auggie".into()),
+                provider: Some("opencode".into()),
                 ..Default::default()
             },
         )
@@ -2054,4 +2058,165 @@ async fn a_backend_failure_stops_the_walk() {
         .unwrap_err();
     assert!(matches!(error, Error::Internal(_)), "{error:?}");
     assert_eq!(agent_count(&svc).await, before);
+}
+
+/// A create made by `parent` through its `workspace_api`, with `placement`.
+async fn sub_agent(
+    svc: &Services,
+    ws: &WorkspaceId,
+    parent: &AgentId,
+    placement: Option<AgentPlacement>,
+) -> intent_core::Result<Value> {
+    let caller = intent_core::Caller::Agent {
+        agent_id: parent.clone(),
+    };
+    intent_core::with_caller(caller, async {
+        svc.agent_create_op(
+            ws.clone(),
+            Some("Child".into()),
+            Some("sonnet4.5".into()),
+            None,
+            Some(parent.clone()),
+            None,
+            false,
+            AgentCreateExtra {
+                provider: Some("opencode".into()),
+                placement,
+                ..Default::default()
+            },
+        )
+        .await
+    })
+    .await
+}
+
+/// An OS this host is not, for a constraint the backend cannot meet.
+fn other_os() -> &'static str {
+    if std::env::consts::OS == "macos" {
+        "linux"
+    } else {
+        "macos"
+    }
+}
+
+/// A remote parent's open sub-agent stays on the parent's machine while it
+/// can take it, even when the list ranks another machine first.
+#[tokio::test]
+async fn a_remote_parents_sub_agent_prefers_its_machine() {
+    let (_t, svc, ws) = setup().await;
+    let remote = ordered_remote(vec![machine_key("node-2")], None);
+    let svc = svc.with_remote_launch_port(remote.clone());
+    let parent = remote_agent(&svc, &ws).await;
+    let before = remote.admitted.lock().unwrap().len();
+    sub_agent(&svc, &ws, &parent, None).await.unwrap();
+    let admitted = remote.admitted.lock().unwrap()[before..].to_vec();
+    assert_eq!(admitted.len(), 1, "{admitted:?}");
+    assert_eq!(admitted[0].node_id.as_deref(), Some("node-1"));
+}
+
+/// When the parent's machine refuses, the open sub-agent walks the list in
+/// the strategy's order instead of failing.
+#[tokio::test]
+async fn a_remote_parents_sub_agent_falls_back_to_the_list() {
+    let (_t, svc, ws) = setup().await;
+    let remote = ordered_remote(vec![machine_key("node-2")], None);
+    let parent = remote_agent(&svc.clone().with_remote_launch_port(remote), &ws).await;
+    let refusing = ordered_remote(vec![machine_key("node-2")], Some("node-1"));
+    let svc = svc.with_remote_launch_port(refusing.clone());
+    sub_agent(&svc, &ws, &parent, None).await.unwrap();
+    let admitted = refusing.admitted.lock().unwrap().clone();
+    assert_eq!(admitted.len(), 1, "{admitted:?}");
+    assert_eq!(admitted[0].node_id.as_deref(), Some("node-2"));
+}
+
+/// With nowhere else to go, the parent's machine's refusal comes back with
+/// the hint naming it, and nothing is created.
+#[tokio::test]
+async fn a_remote_parents_sub_agent_with_nowhere_to_go_gets_its_machines_refusal() {
+    let (_t, svc, ws) = setup().await;
+    let remote = ordered_remote(vec![machine_key("node-2")], None);
+    let parent = remote_agent(&svc.clone().with_remote_launch_port(remote), &ws).await;
+    let refusing = ordered_remote(vec![machine_key("node-1")], Some("node-1"));
+    let svc = svc.with_remote_launch_port(refusing);
+    let before = agent_count(&svc).await;
+    let error = sub_agent(&svc, &ws, &parent, None).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::PlacementUnavailable(_)),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("because its parent runs there"),
+        "{error}"
+    );
+    assert_eq!(agent_count(&svc).await, before);
+}
+
+/// A local parent's sub-agent that asks for another platform walks the list
+/// (passing over "This computer"); one that asks for this host's platform
+/// stays here.
+#[tokio::test]
+async fn a_local_parents_sub_agent_for_another_platform_walks_the_list() {
+    use intent_core::machine_order::MachineOrderKey;
+    let (_t, svc, ws) = setup().await;
+    let parent = create(&svc, &ws, AgentCreateExtra::default())
+        .await
+        .unwrap();
+    let parent = AgentId::from(parent["agent"]["id"].as_str().unwrap());
+    let remote = ordered_remote(vec![MachineOrderKey::Local, machine_key("node-1")], None);
+    let svc = svc.with_remote_launch_port(remote.clone());
+
+    let elsewhere = sub_agent(
+        &svc,
+        &ws,
+        &parent,
+        Some(placement(json!({ "os": other_os() }))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(elsewhere["agent"]["nodeId"], "node-1", "{elsewhere}");
+    let admitted = remote.admitted.lock().unwrap().clone();
+    assert_eq!(admitted.len(), 1, "{admitted:?}");
+    assert_eq!(admitted[0].node_id.as_deref(), Some("node-1"));
+    assert_eq!(
+        serde_json::to_value(admitted[0].os).unwrap(),
+        json!(other_os()),
+        "the constraint reaches admission"
+    );
+
+    let host_os = if other_os() == "linux" {
+        "macos"
+    } else {
+        "linux"
+    };
+    let here = sub_agent(
+        &svc,
+        &ws,
+        &parent,
+        Some(placement(json!({ "os": host_os }))),
+    )
+    .await
+    .unwrap();
+    assert!(here["agent"].get("nodeId").is_none(), "{here}");
+    assert_eq!(remote.admitted.lock().unwrap().len(), 1, "no new admission");
+}
+
+/// An explicit machine is honored as given, even for a remote parent.
+#[tokio::test]
+async fn an_explicit_machine_is_honored_for_a_sub_agent() {
+    let (_t, svc, ws) = setup().await;
+    let remote = ordered_remote(vec![machine_key("node-2")], None);
+    let svc = svc.with_remote_launch_port(remote.clone());
+    let parent = remote_agent(&svc, &ws).await;
+    let before = remote.admitted.lock().unwrap().len();
+    sub_agent(
+        &svc,
+        &ws,
+        &parent,
+        Some(placement(json!({ "target": "remote", "nodeId": "node-3" }))),
+    )
+    .await
+    .unwrap();
+    let admitted = remote.admitted.lock().unwrap()[before..].to_vec();
+    assert_eq!(admitted.len(), 1, "{admitted:?}");
+    assert_eq!(admitted[0].node_id.as_deref(), Some("node-3"));
 }

@@ -72,6 +72,8 @@ impl ScriptManager {
             } else {
                 m.state.error.clone()
             },
+            started_by: m.state.started_by.clone(),
+            exit_reason: m.state.exit_reason,
         });
     }
 
@@ -134,8 +136,7 @@ impl ScriptManager {
             notified.await;
         }
         if let Some(park) = &self.parks.settlement_ready {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         let publication = self.locks.publication_lock(id);
         let _publishing = publication.lock().await;
@@ -165,8 +166,7 @@ impl ScriptManager {
         {
             Ok(true) => {
                 if let Some(park) = &self.parks.settlement_committed {
-                    park.entered.notify_one();
-                    park.release.notified().await;
+                    park.pause().await;
                 }
                 let mut scripts = self.scripts.lock().unwrap();
                 if let Some(m) = scripts.get_mut(&key).filter(|m| m.generation == generation) {
@@ -233,6 +233,8 @@ impl ScriptManager {
                 started_at,
                 stopped_at: now_iso(),
                 error: Some(LOST_AT_DAEMON_STOP_ERROR.into()),
+                started_by: None,
+                exit_reason: None,
             };
             let recovered = match self
                 .store

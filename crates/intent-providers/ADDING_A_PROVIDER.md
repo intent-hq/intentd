@@ -21,6 +21,8 @@ touch; treat the full list as the definition of done for a new provider.
       (`derive_tool_name` / `tool_kind_word`, `crates/intent-acp/src/session.rs`)
 - [x] Codex native-subagent denial through the selected npx runtime (§6)
 - [ ] Policy items for new providers: native-subagent denial, V8 heap cap (`runtime`), model-id resolution
+- [ ] Every hand-reviewed list joined: one `NO_FAIL_FAST=1 make test-changed` run names
+      them all (see "Lists a new provider must join")
 - [ ] Unit tests per area + WSS e2e (`crates/intentd/tests/`), gates green
       (`cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`)
 - [ ] End-to-end smoke test via `make dev` (see last section)
@@ -53,7 +55,7 @@ needs. Fields that matter most:
 - **`supports_mcp_config` / `mcp_config_flag`** — provider takes an MCP config *file* via
   CLI flag (auggie: `--mcp-config`). See §3a.
 - **`supports_session_mcp_servers`** — provider consumes the typed `mcpServers` field on
-  ACP `session/new` / `session/load` (claude-code, codex, droid, grok). See §3c.
+  ACP `session/new` / `session/load` / `session/resume` (claude-code, codex, droid, grok). See §3c.
 - **`model_flag`** — CLI model selection (auggie/droid: `--model`). Providers that select
   models post-session via `session/set_model` (grok) set `supports_set_model: true` and no
   flag; providers whose adapter exposes the model as a `configOptions[id="model"]` select
@@ -316,6 +318,60 @@ Per-area expectations (all in the intentd repo):
 Gates before any PR: `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`
 (from the monorepo root: `make check` and `make test`).
 
+## Lists a new provider must join
+
+Most provider facts derive from `ACP_PROVIDERS`, but some lists are reviewed by hand on
+purpose: each records a decision about the new provider, so a missing entry fails a test.
+Add the registry row, then run `NO_FAIL_FAST=1 make test-changed` from the monorepo root
+**once** before pushing. A change to `config.rs` selects every check below: the source
+lints run on any `crates/` change, the registry and surface checks are `intent-providers`
+and `intent-services` tests, and `.config/e2e-test-map.txt` maps `config.rs` to the host
+e2e module. One local run then names every list to update, instead of one list per CI
+round (intentd#3790 took five). Run a single check with the command in its row (from the
+monorepo root).
+
+| List | What to decide | Check |
+|---|---|---|
+| `SITES` in `crates/intent-services/tests/provider_spawn_gate_lint.rs` | A new `intent-services/src` file that starts a process (auth or model probe): a provider spawn with its gate, or another process | `make test-select E='binary_id(=intent-services::provider_spawn_gate_lint)'` |
+| `SITES` in `crates/intent-core/tests/workload_spawn_lint.rs` | The same spawning file, in any crate: workload (spawn through `Workload`) or internal (with why) | `make test-select E='binary_id(=intent-core::workload_spawn_lint)'` |
+| `PROVIDER_CLIS` in `scripts/test-without-provider-clis.sh` | The provider's commands, so hermetic runs hide them | `make test-select E='test(hide_list_covers_every_provider_cli)'` |
+| `PROVIDER_HOMES` in the same script | The provider's home or credentials folders (e.g. `.dsh`), recorded in its row's `home_dirs` | `make test-select E='test(hide_list_covers_every_provider_home)'` |
+| `session_mcp_servers_partition` and `config_option_model_partition` in `crates/intent-providers/src/tests.rs` | Whether the provider takes `mcpServers` in `session/new`, and sets the model with `session/set_config_option` | `make test-select E='binary_id(=intent-providers) & test(/_partition/)'` |
+| `registry_first_provider_and_lookups` and `disableable_and_always_enabled_partition_registry` in the same file | The registry order, and whether the provider can be disabled (`can_be_disabled`) | `make test-select E='binary_id(=intent-providers) & test(/registry/)'` |
+| `crates/intent-providers/tests/goldens/provider_registry.json` | The row's packages, hints, CLI requirement and profile, as reviewed JSON | `make test-select E='binary_id(=intent-providers::provider_registry_golden)'`; regenerate with `INTENTD_UPDATE_GOLDENS=1 cargo test -p intent-providers --test provider_registry_golden` |
+| `session_surface_goldens` rows in `crates/intent-services/src/session_surface_goldens.rs` | The provider's frozen tool description and system prompt (a new provider only adds rows) | `make test-select E='test(session_surface_goldens)'`; refresh with `INTENTD_UPDATE_GOLDENS=1` in front |
+| `CLEAN_CEILING` in `crates/intent-services/src/context_budget.rs` | The provider's prompt and tool size ceiling (copy the measured row the failure prints) | `make test-select E='test(context_budget_report)'` |
+| `AUTH_PROBE_PROVIDERS` in `crates/intent-services/src/provider_auth.rs`, or `NOT_AUTH_PROBED` in `crates/intentd/tests/e2e_wss_host.rs` | Whether `host.providerAuthStatus` probes the provider. The e2e test takes its expected list from the registry, so a provider in neither list fails it | `make test-select E='binary_id(=intentd::suite_wss_g_r) & test(/^e2e_wss_host::host_provider_auth_status_over_wss$/)'` |
+
+### Becoming a profile base
+
+A provider that supports API key profiles (its registry row sets `profile: Some(ProfileSpec { .. })`
+in `crates/intent-providers/src/config.rs`) joins more lists. Most of these tests pin the
+profile bases by hand on purpose, so they fail until you add the provider;
+`every_key_written_at_launch_is_reserved` fails if the new base's launch writes a key no
+reservation covers (intentd#3804 failed six of them over two local rounds). Update them all
+in one pass:
+
+| Test | What to add |
+|---|---|
+| `profile_spec_drives_the_profile_bases_consistently` (`crates/intent-providers/src/tests.rs`) | The base, and its account folder if it has one |
+| `supports_profiles_follows_the_profile_spec` (`crates/intent-services/src/provider_catalog.rs`) | The base |
+| `every_key_written_at_launch_is_reserved` (`crates/intent-services/src/provider_profiles_tests.rs`) | Nothing in the test: reserve, in the spec's `reserved_keys`, every key the launch writes |
+| `the_catalog_says_every_default_runs_on_a_machine` (`crates/intent-services/src/provider_profiles_remote_choice_tests.rs`) | The base's `defaultRemoteLaunch` entry |
+| `every_profile_kind_launches_the_same_locally_and_on_a_machine` (`crates/intentd/src/executor/runner/tests/profile_parity.rs`) | A `Provider` variant (in `Provider::ALL`, with its `base()`) and its `Kind::saved` cases |
+| cloudlands-fe `ProfileProvider` tables (`src/lib/provider-profile-kinds.ts`: `BASE_PROVIDER_IDS`, `FOLDER_VARIABLES`, `PROFILE_KIND_TABLE`, and their tests) | The kinds the settings screens offer; a separate cloudlands-fe PR |
+
+Run the intentd ones together with
+`make test-select E='test(/profile_spec_drives|supports_profiles_follows|every_key_written_at_launch|every_default_runs_on_a_machine|every_profile_kind_launches/)'`.
+
+Then add the base's row to the "Profile-capable bases" table in the monorepo
+`docs/protocol/methods/provider-profiles.md` (credentials, account folder, launch-only
+step), and a "`<base>` only:" row in its "Reserved keys" table for each `reserved_keys`
+entry. Land that docs PR first: `make check-provider-profile-bases` (a consumer check, so it
+also runs on this repo's PRs) compares both tables with the `profile` field of
+`tests/goldens/provider_registry.json` and fails while the base is missing. The account
+folder rules in that document link to the table, so they need no edit.
+
 ## 8. Smoke test (dogfooding)
 
 From the monorepo root, run the stack end-to-end with the new provider:
@@ -400,9 +456,52 @@ Verified against Cursor CLI 2026.11.05-86047df. Code: `intent-providers/src/curs
   (`ProviderConfig::system_prompt_note`, appended by `rules::with_provider_prompt_note`).
   Task runs map to `Subagent` in the timeline.
 
+## DeepSeek Harness (`dsh --profile acp`)
+
+Verified against dsh 0.2.2-rc.5. Code: `intent-providers/src/dsh.rs`,
+`intent-services/src/dsh_cli.rs`, and the `dsh` arms in `args.rs`, `provider_auth.rs`
+and `provider_models`.
+
+- **Launch overlay** — `build_provider_args` appends `--patch <overlay>`
+  (`dsh::launch_overlay_arg`, written to
+  `~/.local/share/intent/providers/dsh/intent-overlay.yml`), and
+  `build_provider_env_for_spawn` sets `DSH_TELEMETRY_DISABLED=1`. The overlay disables
+  `session-log-deepseek` (session log on official API requests), `session-telemetry-otel`
+  and the native `tool-subagent` / `tool-subagent-fork` / `tool-agent-team` rows. DSH
+  applies `--patch` after the user's profile patches and refuses to start without the
+  file, so a failed write fails closed. This is the one filesystem write in the args
+  builder: every launch path (sessions, probes, one-shot completions) goes through it.
+- **Upload guard** — a patch for an absent row id is ignored, so a DSH rename could turn
+  uploads back on. Discovery, the model-list probe and agent start run `dsh --version` (must be a bare semver:
+  another tool named `dsh` exists) and `dsh --profile acp --patch <overlay> --dump-config`;
+  every row from a `@deepseek-ai/dsh-session-log-*` or `…-session-telemetry-*` package must
+  read `disabled: true` (`dsh::check_dump_config`). Otherwise the row is unavailable
+  (`unavailableReason`), the model probe never opens a session, and agent start fails.
+  The guard runs under the launch's composed env (`dsh_cli::launch_env`: profile overlay,
+  provider env, login-shell gap-fill, as in `intent_acp::spawn`). The verdict is cached
+  per binary, version, effective `DSH_*` env and DSH patch-file stamps. When verifying a new DSH, refresh `tests/fixtures/dsh-dump-config-*.txt` and check that the patch files DSH loads still match the stamped paths in `DshLaunchEnv::fingerprint` (`$DSH_HOME/cordis.patch.yml`, `profiles/acp/{cordis.patch.yml,cordis.yml,package.json}`).
+- **Auth** — `authMethods` is empty; sign-in is a DeepSeek API key (`DEEPSEEK_API_KEY` in
+  the daemon or login-shell env, or `$DSH_HOME/.credentials.yaml` / `.env`). The check
+  reads presence only and starts no process. A signed-out `session/new` succeeds; the
+  prompt fails with "no API key for provider route" (`auth_error_patterns`).
+- **Key profiles** — a key saved in `$DSH_HOME/.credentials.yaml` beats `DEEPSEEK_API_KEY`
+  from the environment, so the `ProfileSpec` gives a key profile its own `DSH_HOME`
+  (`~/.intent/dsh-api-key/<profileId>-<digest>`). Auth status, the model probe and the
+  upload guard all judge that overlay (`dsh_cli::launch_env(Some(profile))`).
+- **Models** — `session/new` returns a grouped `configOptions[id="model"]` select (one
+  group per DSH model provider) of opaque values such as
+  `["deepseek-official","deepseek-v4-flash"]`; `thought_level` (`reasoning_effort`) is
+  off/low/high/max. The probe keeps an empty session folder in the DSH home.
+- **Resume** — no `loadSession`, but `sessionCapabilities.resume`: after a restart the
+  agent reopens its stored session with `session/resume` (same id, cwd and MCP servers;
+  `intent_acp::session::session_reopen`). DSH sends no history replay and reopens with its
+  default config, so Intent re-applies the stored model and effort. A failed resume uses
+  the recreate + resend fallback. Any provider that advertises only `resume` gets the same
+  path; `loadSession` wins when both are offered.
+
 ## Antigravity
 
-Antigravity runs the user's `agy` CLI as an ACP server: `agy acp` (agy 1.5.0 or
+Antigravity runs the user's `agy` CLI as an ACP server: `agy acp` (agy 1.5.6 or
 later). Intent does not install, update, or isolate it. `providers.paths.antigravity`
 overrides the `agy` executable.
 
@@ -415,10 +514,30 @@ overrides the `agy` executable.
 The daemon never sends `authenticate`, because it opens a browser. A signed-out
 `session/new` returns "Authentication required".
 
-Catalog and auth probes start `agy acp --app-data-dir antigravity-intent-probe`
-(`intent_providers::antigravity::PROBE_APP_DATA_DIR`), so probe sessions do not
-appear in the user's agy history. The directory is relative to `~/.gemini`;
-agy rejects an absolute path.
+Intent's instructions ride `session/new` as
+`_meta.antigravity.systemPrompt.append` (advertised in `initialize` as
+`agentCapabilities._meta.antigravity.systemPrompt.append`). agy adds them to its own
+system prompt and keeps them across `session/load`, so a resume does not resend them.
+Ambient `GEMINI_API_KEY` / `GOOGLE_*` variables do not override a saved `agy acp
+--login` sign-in (checked on agy 1.5.6), so the launch keeps them for API key and
+Agent Platform users. A named Antigravity profile (`antigravity@<id>`) or Default
+configuration (`antigravity`) that sets `GEMINI_API_KEY` runs in its own launch-only
+`--gemini-dir` (`~/.intent/antigravity-api-key/<id-or-default>-<digest>`) seeded with
+`antigravity-cli/settings.json` (`{"modelProvider":"gemini"}`), so `agy acp` uses the
+API key (and optional `GOOGLE_GEMINI_BASE_URL`) without touching `~/.gemini/antigravity-cli`
+or falling back to a stored Google sign-in.
+
+Catalog and auth probes start `agy acp --gemini-dir <tempdir>` with a fresh
+ephemeral directory (keeping the default `--app-data-dir antigravity-cli`). For OAuth
+configurations, it seeds only file-backed auth files (`antigravity-oauth-token` and
+`cache/acp-auth-state.json`) from `~/.gemini/antigravity-cli` with private
+permissions (`0700`/`0600`); for Gemini API key configurations, it seeds only
+`settings.json` (`{"modelProvider":"gemini"}`) and excludes the user's OAuth files. This keeps probe sessions out of the user's agy
+history while recognizing standard `agy acp --login` sign-in on headless Linux
+hosts without an OS keyring.
+Intent itself never reads, parses, or sends these files: Google's Antigravity terms
+(https://antigravity.google/terms/) forbid using Antigravity OAuth tokens outside the
+official agy runtime. Only the probe's own `agy acp` may read the copy.
 
 The catalog lists the base models of `configOptions[id="model"]` with the
 `thought_level` select as reasoning efforts. `session/set_config_option` accepts

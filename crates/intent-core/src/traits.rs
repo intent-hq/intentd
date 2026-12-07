@@ -46,6 +46,11 @@ pub struct GitDiffPage {
     pub next_token: Option<String>,
 }
 
+/// `hook.schedule` param the `ws.hook.schedule` binding sets to the calling
+/// eval's remaining budget (ms, less a reply reserve): the first run is cut
+/// to it so the call cannot outlive its eval with nothing persisted.
+pub const HOOK_VALIDATION_BUDGET_PARAM: &str = "validationBudgetMs";
+
 /// The single shared service surface (§6.8, "one impl, two front doors"): the
 /// transport JSON-RPC router and the agent→BE MCP callback both dispatch to the
 /// same `WorkspaceApi`, so an agent calling `note.*`/`task.*`/`comment.*`/
@@ -73,12 +78,67 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async { None })
     }
 
+    /// Whether this daemon's watcher registry watches `id`'s checkout on its
+    /// own disk. An orchestrator answers `false` for a workspace homed on a
+    /// machine: the home watches it and relays its events. `true` by default.
+    fn watches_checkout_here(&self, id: WorkspaceId) -> BoxFuture<'_, bool> {
+        let _ = id;
+        Box::pin(async { true })
+    }
+
     /// Whether this daemon runs in node mode (`intentd serve --node` or
     /// `daemon.mode = "node"`): the transport then serves only
     /// `NODE_MODE_METHODS` and refuses everything else with `node-mode`.
     /// Fixed for the process lifetime; `false` by default.
     fn node_mode(&self) -> bool {
         false
+    }
+
+    /// Whether this `WorkspaceApi` serves its tenant as a replica (stage D,
+    /// orchestrator replica mode): another instance holds the tenant lease,
+    /// and this one runs none of the tenant's owner work. Fixed for the
+    /// tenant's lifetime; `false` by default.
+    fn is_replica(&self) -> bool {
+        false
+    }
+
+    /// On a replica, the instance that holds the tenant lease, as the
+    /// replica's lease watcher last read it; `None` once no live lease
+    /// exists, and always `None` off a replica.
+    fn replica_lease_holder(&self) -> Option<String> {
+        None
+    }
+
+    /// On a replica, the request-write scope to dispatch every call in
+    /// (`ScopeLog::for_replica`), whatever the method's label; `None` off a
+    /// replica, where only request-safe calls are scoped.
+    fn replica_scope(&self) -> Option<crate::request_scope::ScopeLog> {
+        None
+    }
+
+    /// On a replica, whether a connection admitted with a per-principal
+    /// credential (`token_hash`, bound to `principal_id`, admitted with host
+    /// role `admitted_role`) may still be served: the credential is still
+    /// active and the principal still has that host role. Reads only (unlike
+    /// admission's resolve-and-touch). The owner closes a revoked or removed
+    /// principal's connections through its in-process revocation feed, which
+    /// a replica does not receive, so the transport checks this on a replica
+    /// before each frame and on a timer, and closes the connection when it is
+    /// `false` (or the read fails). Any host-role change closes the
+    /// connection (the client reconnects with its new role), where the owner
+    /// re-reads the role in place. Only called on a replica.
+    fn replica_credential_current(
+        &self,
+        principal_id: crate::PrincipalId,
+        token_hash: String,
+        admitted_role: crate::HostRole,
+    ) -> BoxFuture<'_, Result<bool>> {
+        let _ = (principal_id, token_hash, admitted_role);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::replica_credential_current not implemented".to_string(),
+            ))
+        })
     }
 
     /// The running daemon's mode (`daemonMode` in `client.hello`,
@@ -96,6 +156,13 @@ pub trait WorkspaceApi: Send + Sync {
     /// the remote feature and node mode off.
     /// `false` by default.
     fn remote_machines_capability(&self) -> bool {
+        false
+    }
+
+    /// Whether hello advertises `localWhisper: 1`: this build carries the
+    /// in-process Whisper engine and the daemon is not an orchestrator
+    /// (tenants never run inference on the shared host). `false` by default.
+    fn local_whisper_capability(&self) -> bool {
         false
     }
 
@@ -171,6 +238,32 @@ pub trait WorkspaceApi: Send + Sync {
         Result<
             crate::repository_checkout::CheckoutResult<
                 crate::repository_checkout::CheckoutBranches,
+            >,
+        >,
+    > {
+        Box::pin(async { Err(Error::Forbidden("Repository checkout unavailable".into())) })
+    }
+    fn repository_checkout_namespaces(
+        &self,
+        _query: crate::repository_checkout::CheckoutNamespacesQuery,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            crate::repository_checkout::CheckoutResult<
+                crate::repository_checkout::CheckoutNamespaces,
+            >,
+        >,
+    > {
+        Box::pin(async { Err(Error::Forbidden("Repository checkout unavailable".into())) })
+    }
+    fn repository_checkout_create_project(
+        &self,
+        _query: crate::repository_checkout::CheckoutCreateProjectQuery,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            crate::repository_checkout::CheckoutResult<
+                crate::repository_checkout::CheckoutCreatedProject,
             >,
         >,
     > {
@@ -1531,7 +1624,7 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
-    /// `note.updateMetadata`: title/tags (spec title is skipped) (PROTOCOL §5.2).
+    /// `note.updateMetadata`: title/tags, including the spec title (PROTOCOL §5.2).
     /// `expected_version` gates the write on the current `rev` when `Some` (§5.6).
     ///
     /// `caller_agent_id` is accepted for uniformity with the other note-mutation
@@ -2439,6 +2532,14 @@ pub trait WorkspaceApi: Send + Sync {
         false
     }
 
+    /// Whether `agent_id`'s live provider session can take a steer
+    /// (PROTOCOL §5.5 "Steering a running turn"; the `steerable` field).
+    /// Synchronous (no I/O); default `false`.
+    fn agent_is_steerable(&self, agent_id: AgentId) -> bool {
+        let _ = agent_id;
+        false
+    }
+
     /// The daemon-owned runtime activity flags for `agent_id` as the object
     /// `{ isResponding, isWaitingOnTool, isWaitingForOtherAgents, waitingForAgentIds }`
     /// (PROTOCOL §5.5/§7.1): the BE-authoritative port of the FE agent-state
@@ -2515,6 +2616,22 @@ pub trait WorkspaceApi: Send + Sync {
     fn agent_placement_help(&self, workspace_id: WorkspaceId) -> BoxFuture<'_, Option<String>> {
         let _ = workspace_id;
         Box::pin(async { None })
+    }
+
+    /// `ws.help(topic)` for the bundled Assistant app guide: `"guide"`,
+    /// `"guide.<section>"` or `"guide <words>"`. `None` when `topic` is not
+    /// a guide topic or this API has no guide.
+    fn app_guide_help(&self, topic: &str) -> Option<std::result::Result<String, String>> {
+        let _ = topic;
+        None
+    }
+
+    /// Whether this agent's `ws.help("workspace")` documents
+    /// `ws.workspace.retrySetup()`: a remote agent on a machine whose link to
+    /// its backend has the setup retry. Only such an agent can use it, so
+    /// the call stays out of every session's tool description.
+    fn offers_setup_retry(&self) -> bool {
+        false
     }
 
     /// `ws.agent.machineModels` for agents in `workspace_id`: the backend's
@@ -2654,6 +2771,24 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `agent.sendQueuedMessageNow { mode: "steer" }` (PROTOCOL §5.5,
+    /// "Steering a running turn"): deliver the queued entry under the
+    /// `priority: "steer"` rules. A busy agent that cannot steer answers
+    /// `steer-unsupported` and the entry stays queued.
+    fn agent_steer_queued_message_now(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        message_id: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id, message_id);
+        Box::pin(async {
+            Err(Error::Unsupported(
+                "steering a queued message requires an agent manager".to_string(),
+            ))
+        })
+    }
+
     /// `agent.sendQueuedMessagesNow`: atomically select a nonempty set of
     /// visible, ready entries and deliver them in queue order as one turn.
     fn agent_send_queued_messages_now(
@@ -2721,6 +2856,148 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::agent_resolve_proposal not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `agent.resolveRpcProposal`: the owner approves (`decision:
+    /// "approve"`, the daemon runs the held calls in order) or rejects
+    /// (`"reject"`, nothing runs) an Assistant `rpc-call` proposal, then
+    /// resolves it like `agent.resolveProposal`.
+    fn agent_resolve_rpc_proposal(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        proposal_id: String,
+        decision: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id, proposal_id, decision);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_resolve_rpc_proposal not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `backends.report` from an owner app connection bound to `client_id`
+    /// (`device` is its machine name). Replaces that app's list.
+    fn backends_report(
+        &self,
+        client_id: crate::ClientId,
+        device: String,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (client_id, device, params);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::backends_report not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `ws.rpc.info()` / `ws.rpc.methods()` for the Assistant: `what` is
+    /// `"info"` or `"methods"`; `args` carries the binding's options.
+    fn agent_rpc_describe(
+        &self,
+        workspace_id: WorkspaceId,
+        what: String,
+        args: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, what, args);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_rpc_describe not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `ws.rpc.call()` / `ws.rpc.batch()` for the Assistant. A single read
+    /// runs now within `budget`; a mutating call or any batch is held for
+    /// the user's approval and answers `{ status: "pending-approval" }`
+    /// with an `rpc-call` proposal card.
+    fn agent_rpc_call(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: Option<AgentId>,
+        request: crate::agent_rpc::AgentRpcRequest,
+        budget: std::time::Duration,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id, request, budget);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_rpc_call not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `agent.setGoal` (PROTOCOL §5.5 "Conversation goal"): set, replace
+    /// or remove (`None` / empty) the agent's conversation goal. Returns
+    /// `{ action, goal, noticeMessageId? }`; a write persists one
+    /// `goal_command` notice row and emits `agent:updated { agentId, goal }`.
+    /// `workspace_id`, when given, must be the agent's workspace.
+    fn agent_set_goal(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        agent_id: AgentId,
+        goal: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id, goal);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_set_goal not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `agent.compact` (PROTOCOL §5.5 "Resume cost"): compact the agent's
+    /// context with its adapter's `compact` command as a bare prompt turn,
+    /// then deliver `then_message` (the wire `thenMessage` object) as an
+    /// ordinary user message. Returns `{ success: true, compactionId }`.
+    fn agent_compact(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        agent_id: AgentId,
+        then_message: Option<serde_json::Value>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id, then_message);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_compact not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `agent.handOff` (PROTOCOL §5.5 "Resume cost"): continue the source
+    /// agent's work in a new top-level agent, move its PR monitors, watches
+    /// and task assignment there, and retire it. `params` is the wire params
+    /// object (`fromAgentId`, `message`, …).
+    fn agent_hand_off(
+        &self,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = params;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_hand_off not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// A recognized `/goal` command sent through `agent.sendMessage` /
+    /// `agent.queueMessage` with `interpretCommands: true` (PROTOCOL §5.5
+    /// "Conversation goal"); `statement` is the parsed, untrimmed-safe
+    /// statement (empty shows the current goal). Returns the send result
+    /// `{ success: true, queued: false, command }`.
+    fn agent_goal_command(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        agent_id: AgentId,
+        statement: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id, statement);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_goal_command not implemented".to_string(),
             ))
         })
     }
@@ -2965,6 +3242,20 @@ pub trait WorkspaceApi: Send + Sync {
                 "WorkspaceApi::agent_stop not implemented".to_string(),
             ))
         })
+    }
+
+    /// `agent.retrySetup`: run a remote agent's failed setup script again in
+    /// its kept checkout (nodes.md "Retrying a remote agent's setup").
+    /// `{ agentId, setup }` once the machine has started it. Called as the
+    /// agent itself (its `ws.workspace.retrySetup()`), only for its own
+    /// checkout and without the turn rule.
+    fn agent_retry_setup(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id);
+        Box::pin(async { Err(Error::Unsupported("agent.retrySetup".into())) })
     }
 
     /// `agent.retry`: redrive a failed agent spawn — only valid when the agent
@@ -3456,6 +3747,38 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::agent_snapshot not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `ws.app.question.list` (MCP-only, PROTOCOL §5.5): the calling agent's
+    /// own pending structured questions — those queued earlier in the current
+    /// turn and those shown on the pending question message.
+    fn agent_question_list(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_question_list not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `ws.app.question.dismiss` (MCP-only, PROTOCOL §5.5): withdraw ALL of the
+    /// calling agent's pending structured questions, without the user-facing
+    /// questions-dismissed notice.
+    fn agent_question_dismiss(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_question_dismiss not implemented".to_string(),
             ))
         })
     }
@@ -5056,6 +5379,30 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `github.repos.owners` (`repoCreate: 1`): the accounts a new
+    /// repository can be created under → `{ owners: GithubRepoOwner[] }`.
+    fn github_repos_owners(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::github_repos_owners not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `github.repos.create` (`repoCreate: 1`): create `owner/name` with an
+    /// initial README commit → `{ repo: GithubRepo }`.
+    fn github_repos_create(
+        &self,
+        input: crate::GithubRepoCreate,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = input;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::github_repos_create not implemented".to_string(),
+            ))
+        })
+    }
+
     /// `github.repoConfig.get`: a remote repository's `.intent/config.json`
     /// fetched via the contents API (no clone) → `{ config, exists }`. A
     /// missing file yields `{ config: null, exists: false }`; a present but
@@ -5738,6 +6085,45 @@ pub trait WorkspaceApi: Send + Sync {
     /// fields are the cached GitHub identity (served offline); a wire caller
     /// resolves to its bound principal, agent and daemon callers to the
     /// primary principal. Fails when no caller is bound (fail-closed).
+    /// Intent apps (PROTOCOL §5.60, Labs): one entry point for every
+    /// router `app.*` method (library, approval, sessions and the
+    /// app-principal methods). The method name is the full wire name. The
+    /// implementation checks the caller per method; the transport has
+    /// already applied its connection-level allowlists.
+    fn app_call(
+        &self,
+        method: String,
+        params: serde_json::Map<String, serde_json::Value>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (method, params);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::app_call not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `app.session.attach` (PROTOCOL §5.60): resolve a session token to
+    /// its app principal. The transport binds the connection on success.
+    fn app_session_attach(
+        &self,
+        token: String,
+    ) -> BoxFuture<'_, Result<crate::apps::AppAttachment>> {
+        let _ = token;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::app_session_attach not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// End the app sessions an administrator connection opened, when that
+    /// connection closes (PROTOCOL §5.60 "Session end").
+    fn app_sessions_end(&self, session_ids: Vec<String>) -> BoxFuture<'_, ()> {
+        let _ = session_ids;
+        Box::pin(async {})
+    }
+
     fn principal_me(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async {
             Err(Error::Internal(
@@ -6962,6 +7348,24 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `input.autocomplete`: a short continuation of the user's composer
+    /// draft from the configured `autocomplete.*` service. `params` carries
+    /// `text` (the draft, 1..=2000 chars) and `context` (recent conversation,
+    /// 0..=4000 chars); returns `{ completion }`. Bad types or lengths →
+    /// `InvalidParams` (-32602). Every upstream or configuration failure is
+    /// soft: `{ completion: "" }`, never an error.
+    fn input_autocomplete(
+        &self,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = params;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::input_autocomplete not implemented".to_string(),
+            ))
+        })
+    }
+
     /// `voice.transcribe`: speech-to-text over a pluggable provider
     /// (`ElevenLabs` Scribe | `OpenAI`). `params` carries `audio` (required,
     /// base64), optional `mimeType`, `language`, `provider` override, and
@@ -6996,6 +7400,48 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::voice_get_workspace_vocabulary not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `voice.whisperModels.list` — the local Whisper catalog with each
+    /// model's download state, plus the selected `voice.whisper.model`:
+    /// `{ models: [{ id, sizeBytes, englishOnly, state, downloadedBytes,
+    /// error }], selected }`. Unsupported builds → `Internal` (-32603).
+    fn voice_whisper_models_list(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::voice_whisper_models_list not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `voice.whisperModels.download { model }` — start a background,
+    /// SHA-256-verified download (idempotent) → `{ state }`. An unknown
+    /// model → `InvalidParams` (-32602).
+    fn voice_whisper_models_download(
+        &self,
+        model: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = model;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::voice_whisper_models_download not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `voice.whisperModels.delete { model }` — cancel a running download
+    /// and remove the model file → `{ deleted }`. An unknown model →
+    /// `InvalidParams` (-32602).
+    fn voice_whisper_models_delete(
+        &self,
+        model: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = model;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::voice_whisper_models_delete not implemented".to_string(),
             ))
         })
     }
@@ -7275,6 +7721,81 @@ pub trait WorkspaceApi: Send + Sync {
     /// `providers.profiles.list` (PROTOCOL §5.54): `{ profiles, revision }`,
     /// optionally filtered by `baseProviderId`. Env values are masked.
     /// Administrator-only.
+    /// `providers.authFlow.start` (PROTOCOL §5.62): start a daemon-owned guided
+    /// provider CLI sign-in flow (`authLogin` or `setupToken`) inside a private
+    /// PTY; returns the initial `ProviderAuthFlowSnapshot` and emits
+    /// `providers:auth-flow-changed`.
+    fn provider_auth_flow_start(
+        &self,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = params;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::provider_auth_flow_start not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `providers.authFlow.status` (PROTOCOL §5.62): return the current (or
+    /// `flowId`-matched) `ProviderAuthFlowSnapshot` without secrets.
+    fn provider_auth_flow_status(
+        &self,
+        flow_id: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = flow_id;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::provider_auth_flow_status not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `providers.authFlow.submitCode` (PROTOCOL §5.62): submit a pasted
+    /// verification code or localhost callback URL to the active auth flow.
+    fn provider_auth_flow_submit_code(
+        &self,
+        flow_id: String,
+        code: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (flow_id, code);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::provider_auth_flow_submit_code not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `providers.authFlow.deliverCallback` (PROTOCOL §5.62): forward a
+    /// client-captured OAuth callback query string to the active flow's local
+    /// loopback listener on the daemon host.
+    fn provider_auth_flow_deliver_callback(
+        &self,
+        flow_id: String,
+        query: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (flow_id, query);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::provider_auth_flow_deliver_callback not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `providers.authFlow.cancel` (PROTOCOL §5.62): cooperatively cancel the
+    /// active auth flow (optionally scoped to `flowId`) and reap its PTY.
+    fn provider_auth_flow_cancel(
+        &self,
+        flow_id: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = flow_id;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::provider_auth_flow_cancel not implemented".to_string(),
+            ))
+        })
+    }
+
     fn provider_profiles_list(
         &self,
         base_provider_id: Option<String>,
@@ -7430,16 +7951,67 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
-    /// `unsloth.stop`: gracefully terminate the managed Unsloth server (and
-    /// its process tree) if one is running — `{ stopped: boolean }`.
-    /// `stopped: false` is a no-op result, not an error, when no server was
-    /// running. Safe to call while agents are attached; the daemon does not
-    /// block or warn — callers should check `unsloth.status`'s
-    /// `attachedAgentCount` first if a live-agent warning is desired.
-    fn unsloth_stop(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
+    /// `unsloth.stop`: gracefully terminate managed Unsloth servers (and
+    /// their process trees) — `{ stopped: boolean }`. With `repo_id`, only
+    /// the server for that model stops; without it, every server stops.
+    /// `stopped: false` is a no-op result, not an error, when no matching
+    /// server was running. Safe to call while agents are attached; the daemon
+    /// does not block or warn — callers should check `unsloth.status` first
+    /// if a live-agent warning is desired.
+    fn unsloth_stop(&self, repo_id: Option<String>) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = repo_id;
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::unsloth_stop not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `storage.status`: read-only snapshot of volume space, consumption rate,
+    /// downsampled disk-space history, cached prioritized reclaimable
+    /// inventory, and recent cleanup audit entries (§5.61).
+    fn storage_status(&self, range_hours: Option<u32>) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = range_hours;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::storage_status not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `storage.scan`: trigger a single-flight background scan of Intent-managed
+    /// directories using the parallel `gdu`-strategy walker (§5.61).
+    fn storage_scan(&self, force: bool) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = force;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::storage_scan not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `storage.delete`: delete one or more items from the cached prioritized
+    /// inventory by opaque id after re-verifying all safety guards (§5.61).
+    fn storage_delete(&self, item_ids: Vec<String>) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = item_ids;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::storage_delete not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `storage.runCleanup`: execute one immediate pass of the proactive
+    /// cleanup algorithm (or dry-run preview) (§5.61).
+    fn storage_run_cleanup(
+        &self,
+        dry_run: bool,
+        include_archived_workspaces: Option<bool>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (dry_run, include_archived_workspaces);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::storage_run_cleanup not implemented".to_string(),
             ))
         })
     }
@@ -8611,6 +9183,23 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `script.output` with `cursor: true`: the latest run's newest log bytes
+    /// (base64) with their stream positions (PROTOCOL §5.8 output cursors).
+    /// Workspace-scoped.
+    fn script_output_cursor(
+        &self,
+        workspace_id: WorkspaceId,
+        script_id: String,
+        max_lines: Option<i64>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, script_id, max_lines);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::script_output_cursor not implemented".to_string(),
+            ))
+        })
+    }
+
     /// `script.status`: the script's [`ScriptRuntimeState`](crate::model::ScriptRuntimeState)
     /// (PROTOCOL §5.8). Workspace-scoped.
     fn script_status(
@@ -8780,6 +9369,20 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `browser.listTabs { hosted: true }`: every open tab hosted by `host`
+    /// (the caller's hello-bound `clientId`) across the workspaces the caller
+    /// may read, oldest first (`createdAt`, then `tabId`). Rows in a
+    /// workspace the caller is not a member of are omitted, not an error.
+    /// Undecorated, like [`Self::browser_list_tabs`].
+    fn browser_list_hosted_tabs(&self, host: ClientId) -> BoxFuture<'_, Result<Vec<BrowserTab>>> {
+        let _ = host;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::browser_list_hosted_tabs not implemented".to_string(),
+            ))
+        })
+    }
+
     /// `browser.upsertTab` (host only): `host` becomes / stays the tab's
     /// host; a tab hosted by another client is `Error::InvalidParams`. Emits
     /// `browser:tab-opened` for a new row or `browser:tab-updated { changes }`
@@ -8938,6 +9541,27 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::file_write not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// Create a NEW file with bytes that need not be UTF-8 (an app
+    /// template's icon): the containment, guards and attribution of
+    /// [`Self::file_write`], returning `{ ok: true, path, size }` with `size`
+    /// the byte length. It never overwrites: an existing file or link at
+    /// `path` fails with `InvalidParams("file-exists: …")`. Workspace API
+    /// only (`ws.appLibrary.scaffold`); no router method.
+    fn file_create_bytes(
+        &self,
+        workspace_id: WorkspaceId,
+        path: String,
+        content: Vec<u8>,
+        caller_agent_id: Option<AgentId>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, path, content, caller_agent_id);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::file_create_bytes not implemented".to_string(),
             ))
         })
     }
@@ -9148,6 +9772,25 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `file.attachmentUpload.begin { purpose: "app-package" }`: open a
+    /// staged upload of an Intent app package (PROTOCOL §5.60 "Package
+    /// upload"). No workspace; administrator user only (an agent is
+    /// `forbidden` / `user-only`); `app.install { uploadId }` consumes it in
+    /// place of `commit`. Returns `{ uploadId, maxChunkBytes }`.
+    fn file_app_package_upload_begin(
+        &self,
+        file_name: String,
+        size_bytes: u64,
+        sha256: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (file_name, size_bytes, sha256);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::file_app_package_upload_begin not implemented".to_string(),
+            ))
+        })
+    }
+
     /// `file.attachmentUpload.chunk`: stage one seq-numbered base64 slice of
     /// the payload; retrying a seq is idempotent and chunks may arrive in
     /// any order (PROTOCOL §5.9). Returns `{ uploadId, seq, receivedBytes }`.
@@ -9281,6 +9924,32 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::file_pull not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// MCP `ws.file.publish` backing op: copy a regular file at `path` from
+    /// the calling agent's checkout (pulling via `checkoutRead` when the
+    /// caller is a remote agent) into the workspace's durable asset store,
+    /// returning `{ assetId, url, originalName, mimeType, size, markdownLink }`.
+    fn file_publish(
+        &self,
+        workspace_id: WorkspaceId,
+        caller_agent_id: Option<AgentId>,
+        path: String,
+        original_name: Option<String>,
+        mime_type: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (
+            workspace_id,
+            caller_agent_id,
+            path,
+            original_name,
+            mime_type,
+        );
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::file_publish not implemented".to_string(),
             ))
         })
     }
@@ -9433,6 +10102,67 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::app_workspaces_search not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// Workspace lineage for `ws.workspace.details()` (§5.1 "Workspace
+    /// lineage"): `{ parent: { id, title, status } | null, children: [...] }`
+    /// with only relatives the caller can see.
+    fn workspace_lineage(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = workspace_id;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::workspace_lineage not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// The `ws.crossWorkspace` lineage read gate (§5.11 "Lineage access"):
+    /// the target workspace when it is `workspace_id` itself or a direct
+    /// parent or child the caller can see, else `NotFound`.
+    fn cross_workspace_lineage_target(
+        &self,
+        workspace_id: WorkspaceId,
+        target_workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<Workspace>> {
+        let _ = (workspace_id, target_workspace_id);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::cross_workspace_lineage_target not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `ws.crossWorkspace.send` (agent binding only): an agent-origin
+    /// message from `caller_agent_id` to an agent in a direct lineage
+    /// relative of `workspace_id` (§5.11 "Lineage access").
+    #[expect(clippy::too_many_arguments)]
+    fn cross_workspace_send(
+        &self,
+        workspace_id: WorkspaceId,
+        caller_agent_id: AgentId,
+        target_workspace_id: WorkspaceId,
+        target_agent_id: AgentId,
+        message: String,
+        priority: Option<String>,
+        message_id: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (
+            workspace_id,
+            caller_agent_id,
+            target_workspace_id,
+            target_agent_id,
+            message,
+            priority,
+            message_id,
+        );
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::cross_workspace_send not implemented".to_string(),
             ))
         })
     }
@@ -9627,7 +10357,8 @@ pub trait WorkspaceApi: Send + Sync {
     /// `params` carries `{ name, code }` plus exactly one schedule kind —
     /// `delayMs` (fixed cadence), `cron` (recurring UTC expression), or
     /// `runAt` (one-shot RFC3339 fire time); `agent_id` is the owning
-    /// agent (the MCP caller). Returns the persisted hook on success.
+    /// agent (the MCP caller). The binding also sets
+    /// [`HOOK_VALIDATION_BUDGET_PARAM`]. Returns the persisted hook on success.
     fn hook_schedule(
         &self,
         workspace_id: WorkspaceId,
@@ -9976,12 +10707,26 @@ pub trait ContextEngine: Send + Sync {
     ) -> std::result::Result<RetrieveResult, ContextError>;
 }
 
+/// Whether every action can run on a navigation-only native browser.
+/// Unknown actions and empty batches never gain navigation eligibility.
+#[must_use]
+pub fn browser_navigation_actions(actions: &[serde_json::Value]) -> bool {
+    !actions.is_empty()
+        && actions.iter().all(|action| {
+            matches!(
+                action["action"].as_str(),
+                Some("openTab" | "showTab" | "focusTab" | "closeTab" | "navigate")
+            )
+        })
+}
+
 /// Which client an agent-initiated reverse RPC should be delivered to (REV-2).
 ///
 /// Resolution is performed by the [`AgentReverseDispatch`] implementation
 /// against its live, capability-eligible connections (a connection is
-/// eligible for `browser.exec` only when its `client.hello` advertised
-/// `capabilities.browserExec === true`, PROTOCOL §5.17):
+/// eligible for automation when its `client.hello` advertised
+/// `capabilities.browserExec === true`. Navigation-only batches can additionally
+/// use `browserNavigation === true` (PROTOCOL §5.17):
 ///
 /// - [`Client`](Self::Client) / [`Pinned`](Self::Pinned): the named logical
 ///   client's **newest** eligible connection; no such connection ⇒
@@ -10284,6 +11029,19 @@ pub trait AgentReverseDispatch: Send + Sync {
                 })
             }
         }
+    }
+
+    /// Resolve native navigation without widening automation eligibility.
+    /// Defaults prefer automation-capable clients; pins never fall back.
+    ///
+    /// # Errors
+    /// Returns the same offline errors as `resolve`.
+    fn resolve_navigation(
+        &self,
+        target: &ReverseTarget,
+        _workspace_id: &WorkspaceId,
+    ) -> std::result::Result<ResolvedClient, ReverseDispatchError> {
+        self.resolve(target)
     }
 
     /// Live hello'd connections grouped by `clientId` (the `client.list`

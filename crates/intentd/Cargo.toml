@@ -1,6 +1,6 @@
 [package]
 name = "intentd"
-version = "0.11.252"
+version = "0.11.370"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -54,9 +54,10 @@ intent-pty = { workspace = true }
 intent-js = { workspace = true, optional = true }
 qrcode = "0.14.1"
 image = { version = "0.25.6", default-features = false, features = ["png"] }
-sysinfo = { version = "0.39.6", default-features = false, features = ["system", "disk"] }
+sysinfo = { version = "0.40.3", default-features = false, features = ["system", "disk"] }
 # The executor names a deep data dir's git socket by a hash.
 sha2 = "0.11"
+reqwest = { workspace = true }
 
 [features]
 default = []
@@ -104,10 +105,16 @@ name = "e2e_wss_agent_lifecycle"
 name = "caller_binding_lint"
 
 [[test]]
+name = "live_store_write_lint"
+
+[[test]]
 name = "repo_cache_path_lint"
 
 [[test]]
 name = "serve_spawn_lint"
+
+[[test]]
+name = "shared_budget_lint"
 
 [[test]]
 name = "tmp_hygiene_lint"
@@ -161,14 +168,14 @@ required-features = ["repository-test-fixtures"]
 [dev-dependencies]
 # Portable source-lint utilities and Unix process guards; never a runtime dependency.
 intentd-test-support = { path = "../intentd-test-support" }
-# The shared fake Northflank and Agent37 APIs the cloud e2e suites serve.
-intent-nodes = { path = "../intent-nodes", features = ["northflank-fake", "agent37-fake"] }
+# The shared fake Northflank, Agent37 and Vercel APIs the cloud e2e suites serve.
+intent-nodes = { path = "../intent-nodes", features = ["northflank-fake", "agent37-fake", "vercel-fake"] }
 # Tests seed and inspect the SQLite store directly; shipped code reaches it
 # only through intent-store (intent-store/tests/sqlx_dependency_lint.rs).
 sqlx = { workspace = true }
 uuid = { workspace = true }
 intent-services = { workspace = true, features = ["repository-test-fixtures", "test-hooks"] }
-intent-acp = { workspace = true }
+intent-acp = { workspace = true, features = ["test-hooks"] }
 intent-providers = { workspace = true, features = ["test-support"] }
 intent-core = { workspace = true }
 # Tests seed and inspect SQLite through the test-only raw pools.

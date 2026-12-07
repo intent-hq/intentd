@@ -25,12 +25,14 @@
 //!   `direct` checkout, whose folder IS the repository: its branches exist
 //!   nowhere else. It does not read `workspace.localChanges`: a deep scan of
 //!   the whole workspace folder ([`intent_git::standalone_work`]) blocks on
-//!   uncommitted changes, a commit on `HEAD` or any local branch that no
-//!   remote ref reaches (a merged PR covering `HEAD` lifts the commits `HEAD`
-//!   reaches), a stash, or a linked worktree outside the folder — in every
-//!   repository the folder holds, nested and unregistered ones included —
-//!   and on any remote agent in the workspace (its machine pushes work refs
-//!   into the folder).
+//!   uncommitted changes, a commit on `HEAD` or any local ref that the
+//!   remotes do not hold — neither a remote-tracking ref nor a ref the remote
+//!   advertises (an HTTPS remote's branch or tag) reaches it; a merged PR covering
+//!   `HEAD` lifts the commits `HEAD` reaches — a stash, or a linked worktree outside the folder — in every
+//!   repository the folder holds, nested and unregistered ones included.
+//!   Remote agents push work refs into the folder too: retire drains them
+//!   first ([`Services::drain_remote_agents_for_purge`]), so the scan sees
+//!   what their machines saved.
 //!
 //! Under every rule a relevant root that could not be evaluated, or a row
 //! missing a field the rule needs, blocks, so the sweep retries on its next
@@ -54,10 +56,6 @@ pub(crate) enum LocalWorkRule {
     /// remote blocks, in every repository of the folder.
     PurgeStandalone,
 }
-
-/// The [`LocalWorkRule::PurgeStandalone`] blocker for a workspace with remote
-/// agents, whose machines push work refs into the folder.
-const REMOTE_AGENTS: &str = "remote agents that push into the folder";
 
 /// The blocker reported for unpushed commits under [`LocalWorkRule::Archive`].
 const UNPUSHED_COMMITS: &str = "unpushed commits";
@@ -213,28 +211,22 @@ impl Services {
         let Some(checkout) = crate::git_ops::worktree_path(ws) else {
             return Some("local changes could not be evaluated");
         };
-        // A remote agent pushes its work refs into the workspace's own
-        // repository — for a standalone checkout, this folder — and its
-        // machine may still push a last time, even after the agent was
-        // deleted (its final stop stays recorded until that push lands).
-        match self.store.workspace_has_remote_agent_work(&ws.id).await {
-            Ok(false) => {}
-            Ok(true) => {
-                tracing::info!(workspace = %ws.id, "purge: remote agents (or a pending final stop) push into the workspace folder; kept");
-                return Some(REMOTE_AGENTS);
-            }
-            Err(e) => {
-                tracing::warn!(workspace = %ws.id, error = %e, "purge: remote agent lookup failed; kept");
-                return Some("local changes could not be evaluated");
-            }
-        }
         let scan_root = checkout
             .parent()
             .filter(|p| p.file_name() == Some(std::ffi::OsStr::new(ws.id.as_str())))
             .map_or_else(|| checkout.clone(), Path::to_path_buf);
         let heads = self.merged_pr_heads(ws).await;
+        let registry = (*self.settings_registry).clone();
+        let secrets = self.secret_source();
+        let runtime = tokio::runtime::Handle::current();
         let scan = tokio::task::spawn_blocking(move || {
-            intent_git::standalone_work::standalone_work(&scan_root, &heads)
+            let github_token =
+                || runtime.block_on(crate::github_backend_token(registry.as_deref(), &secrets));
+            let remote = intent_git::standalone_work::RemoteLookup::new(
+                intent_git::standalone_work::RemoteRefCache::shared(),
+                &github_token,
+            );
+            intent_git::standalone_work::standalone_work(&scan_root, &heads, &remote)
         })
         .await;
         match scan {

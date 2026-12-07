@@ -400,7 +400,7 @@ async fn queued_permission_aba_is_checked_after_the_real_worktree_lock_wait() {
     let f = Fixture::new().await;
     let person = guest(&f).await;
     let services = Services::new_isolated(f.store.clone());
-    let locks = services.worktree_locks.clone();
+    let locks = (*services.worktree_locks).clone();
     let path = f.path.clone();
     let (ready_tx, ready_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
@@ -549,7 +549,9 @@ pub(super) async fn internal(caller: Caller) -> OriginalRepositoryCaller {
     let entry = match caller {
         Caller::Agent { .. } => RepositoryEntry::AgentCallback,
         Caller::Daemon => RepositoryEntry::DaemonTask,
-        Caller::Wire { .. } | Caller::Executor { .. } => panic!("internal fixture"),
+        Caller::Wire { .. } | Caller::Executor { .. } | Caller::App(_) => {
+            panic!("internal fixture")
+        }
     };
     with_caller(
         caller,

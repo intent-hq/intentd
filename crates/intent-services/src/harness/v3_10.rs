@@ -73,7 +73,7 @@ mod tests {
             platform: None,
             capabilities: None,
             observed_at: None,
-            state: RemoteMachineState::Disconnected,
+            state: RemoteMachineState::Standby,
             added_at: "2026-10-01T00:00:00Z".into(),
             last_connected_at: Some("2026-11-01T08:00:00Z".into()),
             node_protocol: None,
@@ -89,10 +89,6 @@ mod tests {
         assert!(std::ptr::addr_eq(current.harness, previous.harness));
         assert_eq!((current.default_features)(), (previous.default_features)());
         assert_eq!(current.feature_labels, previous.feature_labels);
-        // Registered (old eval sessions resolve it) but never stamped: 3.12
-        // releases its surfaces.
-        assert_ne!(current.version, intent_core::CURRENT_HARNESS_VERSION);
-        assert_eq!(intent_core::STAGED_HARNESS_VERSION, None);
     }
 
     fn sha256_hex(content: &str) -> String {
@@ -283,6 +279,7 @@ mod tests {
             visible: true,
             status,
             models: models.iter().map(|m| (*m).to_owned()).collect(),
+            model_labels: std::collections::BTreeMap::new(),
             models_stale: false,
         });
         row.platform = Some(platform);

@@ -498,9 +498,9 @@ async fn crud_mutations_emit_change_events_over_uds() {
     let ev = read_json(&mut sub_reader).await;
     let e = &ev["params"]["event"];
     assert_eq!(e["type"], "task:ready-tasks-changed");
-    // This fixture is a child of the ordinary spec note, so it is not a
-    // root in the task-only readiness tree.
-    assert_eq!(e["data"]["readyTaskIds"], json!([]));
+    // This fixture is a child of the ordinary spec note, so it is a root of the
+    // task-only readiness tree and remains ready while non-terminal.
+    assert_eq!(e["data"]["readyTaskIds"], json!([note_id.as_str()]));
     assert_eq!(e["data"]["triggeredBy"]["noteId"], note_id.as_str());
     assert_eq!(e["data"]["triggeredBy"]["previousStatus"], "not_started");
     assert_eq!(e["data"]["triggeredBy"]["newStatus"], "in_progress");
@@ -583,9 +583,9 @@ async fn crud_mutations_emit_change_events_over_uds() {
         json!({ "workspaceId": ws_id, "attention": "none" })
     );
 
-    // Deleting the task preserves the legacy tombstone and pushes removal
-    // plus authoritative zero counts. Its unchanged empty ready set emits
-    // no further event.
+    // Deleting the ready spec-child task preserves the legacy tombstone, pushes
+    // removal plus authoritative zero counts, and recomputes the ready set back
+    // to empty (`reason: "note-deleted"`).
     rpc(
         &mut rpc_write,
         &mut rpc_reader,
@@ -603,6 +603,14 @@ async fn crud_mutations_emit_change_events_over_uds() {
     );
     expect_task_projection(&mut sub_reader, &bus, &ws_id, &[&note_id]).await;
     expect_task_stats(&mut sub_reader, &bus, &ws_id, 0, 0).await;
+    let ev = read_json(&mut sub_reader).await;
+    let e = &ev["params"]["event"];
+    assert_eq!(e["type"], "task:ready-tasks-changed");
+    assert_eq!(e["data"]["readyTaskIds"], json!([]));
+    assert_eq!(
+        e["data"]["triggeredBy"],
+        json!({ "noteId": note_id.as_str(), "reason": "note-deleted" })
+    );
     expect_no_frame(&mut sub_reader).await;
 
     let _ = shutdown_tx.send(());

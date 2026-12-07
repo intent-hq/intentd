@@ -23,12 +23,14 @@ use sqlx::postgres::{PgConnection, PgRow};
 use sqlx::Row;
 
 use super::{db, PgStore};
+use crate::event_repo::{CommittedEvents, EventSeq, NewEvent};
 use crate::workspace_git_root_repo as roots;
 use crate::workspace_repo::{
     self as ws_repo, PullRequestLink, RepositoryWorkspaceDeleteDisposition,
     RepositoryWorkspaceDeleteOutcome, WorkspaceContentClock,
 };
 use crate::{enum_from_db, enum_to_db, tags_from_db, tags_to_db, AgentUsageRow};
+use intent_core::Event;
 
 /// The `workspace_id` children `SQLite` deletes explicitly after notes'
 /// comments, in its order; the others cascade from the workspace row.
@@ -58,6 +60,37 @@ where
 {
     row.try_get::<T, _>(name)
         .map_err(|e| Error::Internal(format!("column {name}: {e}")))
+}
+
+/// Settle the brackets of sessions a workspace delete removed that were
+/// created after it began.
+async fn settle_all(
+    tenant: &str,
+    brackets: Vec<crate::repository_lifecycle::LifecycleWrite>,
+) -> Result<()> {
+    for bracket in brackets {
+        super::purge::probe::late_settlement(tenant)?;
+        bracket.settle_after_retirement().await?;
+    }
+    Ok(())
+}
+
+/// A workspace's agent ids, in creation order.
+async fn workspace_agents(
+    tx: &mut super::WriteTx,
+    tenant: &str,
+    id: &WorkspaceId,
+) -> Result<Vec<AgentId>> {
+    let agents: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM agent_session WHERE tenant_id = $1 AND workspace_id = $2 \
+         ORDER BY row_seq",
+    )
+    .bind(tenant)
+    .bind(&id.0)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db)?;
+    Ok(agents.into_iter().map(AgentId).collect())
 }
 
 fn not_found(id: &WorkspaceId) -> Error {
@@ -125,6 +158,9 @@ fn map_workspace_row(row: &PgRow) -> Result<Workspace> {
         label: col(row, "label")?,
         auto_archive_disabled: col::<i64>(row, "auto_archive_disabled")? != 0,
         plain_folder: col::<i64>(row, "plain_folder")? != 0,
+        work_done: col::<i64>(row, "work_done")? != 0,
+        parent_workspace_id: col::<Option<String>>(row, "parent_workspace_id")?
+            .map(WorkspaceId::from_string),
         ..Default::default()
     })
 }
@@ -320,7 +356,7 @@ impl PgStore {
             "INSERT INTO workspace (tenant_id, {columns}, auto_commit_enabled) VALUES \
              ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
              $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, \
-             $34, $35, $36, $37, $38, $39, $40, $41)"
+             $34, $35, $36, $37, $38, $39, $40, $41, $42, $43)"
         );
         lifecycle.begin(&[crate::RepositoryLifecycleKey::Workspace(ws.id.clone())])?;
         let mut tx = self.begin_write().await?;
@@ -374,12 +410,25 @@ impl PgStore {
             .bind(&ws.label)
             .bind(i64::from(ws.auto_archive_disabled))
             .bind(i64::from(ws.plain_folder))
+            .bind(i64::from(ws.work_done))
+            .bind(ws.parent_workspace_id.as_ref().map(WorkspaceId::as_str))
             .bind(auto_commit.map(i64::from))
             .execute(&mut *tx)
             .await
             .map_err(|e| Error::Internal(format!("workspace insert failed: {e}")))?;
         tx.commit().await.map_err(db)?;
         lifecycle.settle_after_retirement().await
+    }
+
+    pub async fn list_workspace_children(&self, parent: &WorkspaceId) -> Result<Vec<Workspace>> {
+        let columns = ws_repo::WORKSPACE_COLUMNS;
+        let sql = format!(
+            "SELECT {columns} FROM workspace WHERE tenant_id = $1 AND parent_workspace_id = $2 \
+             AND id <> $3 AND substr(id, 1, 9) <> '__home__:' \
+             ORDER BY created_at COLLATE \"C\", row_seq"
+        );
+        self.workspace_rows(&sql, &[parent.0.as_str(), CHIEF_WORKSPACE_ID])
+            .await
     }
 
     pub async fn get_workspace(&self, id: &WorkspaceId) -> Result<Workspace> {
@@ -415,7 +464,7 @@ impl PgStore {
                AND (last_activity IS NULL OR sqlite_julianday(last_activity) IS NULL \
                OR sqlite_julianday(last_activity) < sqlite_julianday($30)) \
                THEN $30 ELSE last_activity END, \
-             token_usage = $31, setup_script = $32, checkout_mode = $33 \
+             token_usage = $31, setup_script = $32, checkout_mode = $33, work_done = $34 \
              WHERE tenant_id = $1 AND id = $2 RETURNING branch",
         )
         .bind(self.tenant())
@@ -451,6 +500,7 @@ impl PgStore {
         .bind(ws_repo::token_usage_to_db(ws)?)
         .bind(ws_repo::setup_script_to_db(ws)?)
         .bind(ws_repo::checkout_mode_to_db(ws)?)
+        .bind(i64::from(ws.work_done))
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| Error::Internal(format!("workspace update failed: {e}")))?;
@@ -748,7 +798,7 @@ impl PgStore {
         };
         // As on SQLite, a malformed stored snapshot decodes to None.
         let current: Option<TokenUsage> = stored.and_then(|s| serde_json::from_str(&s).ok());
-        let usage_rows = self.agent_usage_rows(&mut tx, workspace_id).await?;
+        let usage_rows = self.agent_usage_rows(&mut tx, workspace_id, None).await?;
         let Some(new_usage) = compute(&usage_rows, current.as_ref()) else {
             tx.commit().await.map_err(db)?;
             return Ok(None);
@@ -793,35 +843,54 @@ impl PgStore {
         }
     }
 
-    /// The `SQLite` deletion in one writer-locked transaction: no bounded
-    /// batches, so a failure leaves the workspace untouched.
+    /// The `SQLite` deletion as a bounded, resumable purge (see `purge`): a
+    /// short transaction records it, bounded batches drain the heavy child
+    /// tables, and one final transaction deletes the rest and the record.
     async fn delete_workspace_observed(
         &self,
         id: &WorkspaceId,
         disposition: &mut RepositoryWorkspaceDeleteDisposition,
         committed: Arc<AtomicBool>,
     ) -> Result<()> {
-        // Held through the commit, as on SQLite: no private desktop write of
-        // this workspace can start meanwhile.
-        let _desktop_deletion = self.desktop_writes.delete(id).await;
+        // This workspace's desktop gate, held through the final commit as on
+        // SQLite: none of its private desktop writes can start meanwhile,
+        // while other workspaces' proceed. The maintenance gate is taken only
+        // around the final transaction (see `DesktopWrites::delete_scope`).
+        // Both move into the purge task, so a cancelled caller does not
+        // release them early.
+        let desktop_scope = self.desktop_writes.delete_scope(id).await;
         let mut lifecycle = self.repository_lifecycle_write().await?;
         let mut tx = self.begin_write().await?;
         if !self.workspace_exists(&mut tx, id).await? {
+            // A record a stopped delete left has nothing more to do.
+            super::purge::clear_workspace_purges(&mut tx, self.tenant(), id).await?;
+            tx.commit().await.map_err(db)?;
             *disposition = RepositoryWorkspaceDeleteDisposition::NoEffect;
             return Err(not_found(id));
         }
-        let agents: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM agent_session WHERE tenant_id = $1 AND workspace_id = $2 \
-             ORDER BY row_seq",
+        // Another workspace's retry key naming one of this workspace's
+        // attachments blocks the final delete (the key's foreign key); fail
+        // now, before any batch, so the delete stays all-or-nothing.
+        let foreign_key: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM attachment_idempotency_keys k \
+             JOIN attachments a ON a.tenant_id = $1 AND a.id = k.attachment_id \
+             WHERE k.tenant_id = $1 AND a.workspace_id = $2 AND k.workspace_id <> $2)",
         )
         .bind(self.tenant())
         .bind(&id.0)
-        .fetch_all(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(db)?;
-        let agents: Vec<AgentId> = agents.into_iter().map(AgentId).collect();
+        if foreign_key {
+            return Err(Error::Internal(format!(
+                "delete workspace {id}: another workspace's attachment retry key \
+                 names one of its attachments"
+            )));
+        }
+        let agents = workspace_agents(&mut tx, self.tenant(), id).await?;
         // SQLite begins the workspace here and each agent in its own nested
-        // deletion; this one transaction owns all of them.
+        // deletion; this one bracket owns all of them (sessions created
+        // during the purge get their own, below).
         let keys: Vec<crate::RepositoryLifecycleKey> =
             std::iter::once(crate::RepositoryLifecycleKey::Workspace(id.clone()))
                 .chain(
@@ -832,19 +901,78 @@ impl PgStore {
                 )
                 .collect();
         lifecycle.begin(&keys)?;
-        // A started transaction finishes its commit and overlay eviction even
-        // if the caller is cancelled.
+        super::purge::record_purge(
+            &mut tx,
+            self.tenant(),
+            super::purge::PurgeKind::Workspace,
+            id,
+            None,
+        )
+        .await?;
+        tx.commit().await.map_err(db)?;
+        // As on SQLite, the bounded sweep does not hold lifecycle
+        // serialization; the bracket stays owned through completion.
+        lifecycle.release_serialization();
+        // A recorded purge finishes its batches, final commit and overlay
+        // eviction even if the caller is cancelled.
         let store = self.clone();
         let id = id.clone();
-        tokio::spawn(async move {
-            let result = store.delete_workspace_rows(tx, &id, &agents).await;
+        intent_core::caller::spawn_with_current_caller(async move {
+            let _desktop_scope = desktop_scope;
+            let mut late = Vec::new();
+            let result = store.finish_workspace_delete(&id, agents, &mut late).await;
+            // The final transaction committed: record it before settling the
+            // late sessions' brackets, whose failure is still returned
+            // (`Committed` with an error, like a failed main settlement).
             if result.is_ok() {
                 committed.store(true, Ordering::Release);
             }
+            let result = match result {
+                Ok(()) => settle_all(store.tenant(), late).await,
+                Err(e) => Err(e),
+            };
             lifecycle.finish(result).await
         })
         .await
         .map_err(|e| Error::Internal(format!("delete workspace task failed: {e}")))?
+    }
+
+    /// Drain, then run the final transaction. A session created since the
+    /// purge began gets its own lifecycle bracket (pushed to `late`, as
+    /// `SQLite`'s nested agent deletion would begin one) and its drain before
+    /// the final transaction deletes it.
+    async fn finish_workspace_delete(
+        &self,
+        id: &WorkspaceId,
+        mut known: Vec<AgentId>,
+        late: &mut Vec<crate::repository_lifecycle::LifecycleWrite>,
+    ) -> Result<()> {
+        self.purge_workspace_children(id, &known).await?;
+        loop {
+            let maintenance = self.desktop_writes.maintenance_read().await;
+            let mut tx = self.begin_write().await?;
+            let agents = workspace_agents(&mut tx, self.tenant(), id).await?;
+            let new: Vec<AgentId> = agents
+                .iter()
+                .filter(|a| !known.contains(a))
+                .cloned()
+                .collect();
+            if new.is_empty() {
+                let result = self.delete_workspace_rows(tx, id, &agents).await;
+                drop(maintenance);
+                return result;
+            }
+            tx.rollback().await.map_err(db)?;
+            drop(maintenance);
+            for agent in new {
+                let mut bracket = self.repository_lifecycle_write().await?;
+                bracket.begin(&[crate::RepositoryLifecycleKey::Agent(agent.clone())])?;
+                bracket.release_serialization();
+                late.push(bracket);
+                self.purge_agent_children(&agent).await?;
+                known.push(agent);
+            }
+        }
     }
 
     async fn delete_workspace_rows(
@@ -943,6 +1071,7 @@ impl PgStore {
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+        super::purge::clear_workspace_purges(&mut tx, tenant, id).await?;
         tx.commit().await.map_err(db)?;
         self.browser_tab_displayed
             .forget_all(tab_ids.iter().map(String::as_str));
@@ -1086,6 +1215,38 @@ impl PgStore {
             None,
         )
         .await
+    }
+
+    pub async fn set_workspace_browser_client_with_event(
+        &self,
+        id: &WorkspaceId,
+        client_id: Option<&ClientId>,
+        event: &NewEvent,
+        after_commit: std::sync::Arc<dyn CommittedEvents>,
+    ) -> Result<(Event, EventSeq)> {
+        let mut tx = self.begin_write().await?;
+        let updated = sqlx::query(
+            "UPDATE workspace SET browser_client_id = $3 WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(self.tenant())
+        .bind(&id.0)
+        .bind(client_id.map(|c| c.0.as_str()))
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected();
+        if updated == 0 {
+            // NotFound either way; a failed rollback only ends the
+            // transaction when the connection drops.
+            let _ = tx.rollback().await;
+            return Err(not_found(id));
+        }
+        tx.append_event(event).await?;
+        tx.commit_handing_off(after_commit)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Internal("browser pin: no appended event".into()))
     }
 
     pub async fn workspace_browser_client(&self, id: &WorkspaceId) -> Result<Option<ClientId>> {
@@ -1441,6 +1602,11 @@ impl PgStore {
         items: &[ContextItem],
     ) -> Result<Vec<ContextItem>> {
         let mut tx = self.begin_write().await?;
+        // Under the tenant writer lock: a delete another process committed
+        // first is seen here as `NotFound`, not a foreign-key failure.
+        if !self.workspace_exists(&mut tx, workspace_id).await? {
+            return Err(not_found(workspace_id));
+        }
         sqlx::query(
             "DELETE FROM workspace_context_item WHERE tenant_id = $1 AND workspace_id = $2",
         )
@@ -1499,6 +1665,10 @@ impl PgStore {
         let payload = serde_json::to_string(ui_context)
             .map_err(|e| Error::Internal(format!("encode ui context failed: {e}")))?;
         let mut tx = self.begin_write().await?;
+        // As for the context items: a workspace deleted first is `NotFound`.
+        if !self.workspace_exists(&mut tx, workspace_id).await? {
+            return Err(not_found(workspace_id));
+        }
         sqlx::query(
             "INSERT INTO workspace_ui_context (tenant_id, workspace_id, payload) \
              VALUES ($1, $2, $3) \
@@ -1738,24 +1908,24 @@ impl PgStore {
 
     pub async fn list_workspace_git_roots_with_prs(
         &self,
-        include_archived: bool,
+        workspace_ids: &[WorkspaceId],
     ) -> Result<Vec<WorkspaceGitRoot>> {
         let columns = roots::COLUMNS;
-        let sql = if include_archived {
-            format!(
-                "SELECT {columns} FROM workspace_git_root \
-                 WHERE tenant_id = $1 AND pull_requests IS NOT NULL \
-                 ORDER BY created_at COLLATE \"C\", row_seq"
-            )
-        } else {
-            format!(
-                "SELECT {columns} FROM workspace_git_root \
-                 WHERE tenant_id = $1 AND pull_requests IS NOT NULL AND workspace_id IN \
-                 (SELECT id FROM workspace WHERE tenant_id = $1 AND archived = 0) \
-                 ORDER BY created_at COLLATE \"C\", row_seq"
-            )
-        };
-        self.root_rows(&sql, &[]).await
+        let sql = format!(
+            "SELECT {columns} FROM workspace_git_root \
+             WHERE tenant_id = $1 AND pull_requests IS NOT NULL AND workspace_id = ANY($2) \
+             ORDER BY created_at COLLATE \"C\", row_seq"
+        );
+        let ids: Vec<&str> = workspace_ids.iter().map(|id| id.0.as_str()).collect();
+        let mut tx = self.begin().await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(self.tenant())
+            .bind(ids)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        rows.iter().map(map_root_row).collect()
     }
 
     pub async fn list_workspace_git_roots_referencing_pr_url(

@@ -1,0 +1,43 @@
+Upstream: https://codeberg.org/tazz4843/whisper-rs (sys/)
+Version: whisper-rs-sys 0.15.0 (whisper.cpp 1.8.3 sources bundled by the crate)
+Archive: https://static.crates.io/crates/whisper-rs-sys/whisper-rs-sys-0.15.0.crate
+Archive SHA256: 6986c0fe081241d391f09b9a071fbcbb59720c3563628c3c829057cf69f2a56f
+License: Unlicense (crate); whisper.cpp is MIT (whisper.cpp/LICENSE retained)
+
+Why this copy exists: local Whisper on the Windows (MSVC) daemon.
+The crate's bundled src/bindings.rs is generated for LP64 (64-bit `long`,
+unsigned enums). On MSVC `long` is 32-bit, so int64_t fields such as
+ggml_tensor::ne would be wrong. The crate only regenerates with bindgen when
+WHISPER_DONT_GENERATE_BINDINGS is unset, bindgen panics without libclang, and
+Cargo's [env] (which sets that variable for every other target) cannot unset
+it per target.
+
+Local changes:
+- build.rs copies src/bindings_x86_64_pc_windows_msvc.rs for the
+  x86_64-pc-windows-msvc target; every other target behaves as upstream.
+- build.rs sets the MSVC C runtime from Rust's crt-static target feature
+  (MultiThreaded /MT with it, MultiThreadedDLL /MD without) through
+  CMAKE_MSVC_RUNTIME_LIBRARY with CMP0091 NEW, matching cargo-dist's
+  static-CRT Windows release builds.
+- build.rs picks the Windows /utf-8 flag and advapi32 by the target, not the
+  build host (upstream used cfg!(target_os) in the build script).
+- src/bindings_x86_64_pc_windows_msvc.rs is new: bindgen 0.72.1 over
+  wrapper.h with the upstream builder options (edition 2021, Rust 1.88) plus
+  --target=x86_64-pc-windows-msvc -fms-compatibility -fms-extensions
+  -fms-compatibility-version=19.40 and the MSVC CRT + Windows SDK 10.0.26100
+  headers that cargo-xwin downloads (crt/include, sdk/include/{ucrt,shared,um}).
+  Its bindgen layout assertions fail the build if a struct layout is wrong.
+- src/lib.rs and build.rs allow their upstream warnings: a path dependency's
+  lints are not capped like a registry crate's.
+- Unused GPU backends are removed from whisper.cpp/ggml/src (cann, cuda,
+  hexagon, hip, musa, opencl, rpc, sycl, vulkan, webgpu, zdnn, zendnn); CMake
+  only adds a backend directory when its GGML_<backend> option is ON. The
+  crate's cuda/hipblas/vulkan/intel-sycl features therefore do not build here.
+  .cargo_vcs_info.json and Cargo.toml.orig are omitted.
+
+Other files are unchanged from the archive. The patch is declared in both the
+workspace Cargo.toml and .cargo/config.toml (see vendor/pprof/ORIGIN for why).
+To refresh: unpack the new crate here, reapply the changes above, regenerate
+the MSVC bindings, and run the Windows local-Whisper proof
+(scripts/local-whisper-proof.py). Remove this copy when upstream ships correct
+MSVC bindings.

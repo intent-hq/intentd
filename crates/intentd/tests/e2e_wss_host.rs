@@ -15,6 +15,7 @@
 use crate::common;
 
 use intentd_test_support::GuardedChild;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -221,7 +222,12 @@ where
 /// Boot a daemon with the WSS listener enabled and return the live handle + a pinned WSS
 /// client config plus the bound TCP port (discovered via UDS `system.status`).
 async fn boot() -> (Daemon, u16, Arc<ClientConfig>) {
-    let data_dir_guard = temp_data_dir();
+    boot_in(temp_data_dir()).await
+}
+
+/// [`boot`] on `data_dir_guard`; a test seeds it first through
+/// [`common::seed_then_start`].
+async fn boot_in(data_dir_guard: tempfile::TempDir) -> (Daemon, u16, Arc<ClientConfig>) {
     let data_dir = data_dir_guard.path().to_path_buf();
     let env: [(&str, &str); 1] = [("INTENTD_AUTH_TOKEN", TOKEN)];
     let child = spawn_serve(&data_dir, "both", &env);
@@ -455,6 +461,12 @@ async fn host_app_detection_services_over_wss() {
     }
 }
 
+/// Registered providers `host.providerAuthStatus` does not report: cortex
+/// (no auth probe is implemented for its adapter), unsloth (rides opencode's
+/// binary and sign-in, `primary_binary_provider_id`) and mock (the scripted
+/// test agent, nothing to sign in to).
+const NOT_AUTH_PROBED: &[&str] = &["cortex", "unsloth", "mock"];
+
 /// host.providerAuthStatus over the real WSS wire: full sweep, scoped call,
 /// and the unknown-provider invalid-params error (PROTOCOL §9).
 #[tokio::test]
@@ -462,7 +474,7 @@ async fn host_provider_auth_status_over_wss() {
     let (_daemon, port, cfg) = boot().await;
     let mut ws = connect_ws(port, cfg).await;
 
-    // Full sweep: every probe-able provider appears exactly once, in order,
+    // Full sweep: every probe-able provider appears exactly once,
     // with `authenticated: true | false | null`. On a host without providers
     // every entry short-circuits to null without probing; with providers
     // installed the parallel probes are bounded by their own budgets, so give
@@ -476,32 +488,29 @@ async fn host_provider_auth_status_over_wss() {
     )
     .await;
     let providers = result["providers"].as_array().expect("providers array");
-    let expected_ids = [
-        "auggie",
-        "claude-code",
-        "codex",
-        "opencode",
-        "droid",
-        "grok",
-        "pi",
-        "antigravity",
-        "cursor",
-    ];
-    assert_eq!(
-        providers.len(),
-        expected_ids.len(),
-        "one entry per probe-able provider: {result}"
-    );
-    for (entry, expected_id) in providers.iter().zip(expected_ids) {
-        assert_eq!(
-            entry["id"], expected_id,
-            "response order is fixed: {result}"
-        );
+    // The expected set comes from the provider registry, so adding a provider
+    // there cannot leave this test stale (intentd#3790 missed a hand-written
+    // copy here). A registered provider the daemon does not probe joins
+    // NOT_AUTH_PROBED instead, with why.
+    let expected_ids: BTreeSet<&str> = intent_providers::all_provider_ids()
+        .into_iter()
+        .filter(|id| !NOT_AUTH_PROBED.contains(id))
+        .collect();
+    let mut seen = BTreeSet::new();
+    for entry in providers {
+        let id = entry["id"].as_str().expect("provider id is a string");
+        assert!(seen.insert(id), "{id} appears more than once: {result}");
         assert!(
             entry["authenticated"].is_boolean() || entry["authenticated"].is_null(),
             "authenticated is true|false|null: {entry}"
         );
     }
+    assert_eq!(
+        seen, expected_ids,
+        "one entry per registered provider outside NOT_AUTH_PROBED. A new provider \
+         needs an auth probe in intent-services' AUTH_PROBE_PROVIDERS, or an entry in \
+         NOT_AUTH_PROBED here: {result}"
+    );
 
     // Scoped call: `providerId` narrows the sweep to one provider. This also
     // exercises the cache — the sweep above already probed (or skipped) grok,
@@ -816,13 +825,10 @@ async fn host_check_auggie_is_resolution_only_over_wss() {
     );
 }
 
-/// Seed one workspace with a filesystem root so `host.exec` can enforce the
-/// within-workspace containment guard on `cwd`. Returns `(workspace_id, root)`.
-async fn seed_workspace_with_path(data_dir: &Path, root: &Path) -> String {
+/// Insert one workspace with a filesystem root so `host.exec` can enforce
+/// the within-workspace containment guard on `cwd`. Returns its id.
+async fn insert_workspace_with_path(store: &intent_store::Store, root: &Path) -> String {
     use intent_core::{now_iso, Workspace, WorkspaceId};
-    use intent_store::Store;
-    let db_path = data_dir.join("intentd.db");
-    let store = Store::open(&db_path).await.expect("open store");
     let ws_id = WorkspaceId::new();
     let ts = now_iso();
     let ws = Workspace {
@@ -874,12 +880,18 @@ where
 /// host.exec: happy-path round-trip + timeout + cwd-outside-workspace rejection.
 #[tokio::test]
 async fn host_exec_over_wss() {
-    let (daemon, port, cfg) = boot().await;
     // Real filesystem root the daemon can `cd` into; a sibling temp dir the
     // guard removes when the test ends.
     let root_guard = common::test_tempdir("itd-wss-exec-root-");
     let root = root_guard.path().to_path_buf();
-    let ws_id = seed_workspace_with_path(&daemon.data_dir, &root).await;
+    let data_dir_guard = temp_data_dir();
+    let data_dir = data_dir_guard.path().to_path_buf();
+    let ((_daemon, port, cfg), ws_id) = common::seed_then_start(
+        &data_dir,
+        async |store, _| insert_workspace_with_path(store, &root).await,
+        async |ws_id| (boot_in(data_dir_guard).await, ws_id),
+    )
+    .await;
     let mut ws = connect_ws(port, cfg).await;
 
     // 1) Happy path — echo returns stdout + exitCode 0 without cwd validation.
@@ -1673,25 +1685,25 @@ async fn host_provider_discovery_over_wss() {
         "provider.hasNpxFallback must be boolean: {p0}"
     );
 
-    // Every provider carries a boolean npxOnly, npxPackage is present iff
-    // npxOnly is true, and claude-code specifically is npx-only with the
-    // pinned package spec.
+    // npxOnly mirrors the registry, and npxPackage is the registry's npx-only
+    // package, omitted when there is none. Which providers have packages is
+    // the intent-providers registry golden's fact. hasNpxFallback is not
+    // compared: a missing Codex/Claude CLI also sets it (bundled CLI via npx).
     for p in providers {
-        assert!(
-            p["npxOnly"].is_boolean(),
-            "provider.npxOnly must be boolean: {p}"
+        let id = p["id"].as_str().unwrap();
+        let npx_only_package = intent_providers::find_provider(id)
+            .unwrap_or_else(|| panic!("discovery row for an unregistered provider: {p}"))
+            .npx_only_package;
+        assert_eq!(
+            p["npxOnly"],
+            npx_only_package.is_some(),
+            "provider.npxOnly must mirror the registry: {p}"
         );
-        if p["npxOnly"] == true {
-            assert!(
-                p["npxPackage"].is_string(),
-                "npx-only providers must carry npxPackage: {p}"
-            );
-        } else {
-            assert!(
-                p.get("npxPackage").is_none(),
-                "non-npx-only providers must omit npxPackage: {p}"
-            );
-        }
+        assert_eq!(
+            p.get("npxPackage").and_then(Value::as_str),
+            npx_only_package,
+            "provider.npxPackage must be the registry package, or omitted: {p}"
+        );
         // Secondary-binary attribution (monorepo#991): the two fields are
         // present together or not at all, and an installed dual-binary
         // provider must have its secondary resolved.
@@ -1709,7 +1721,10 @@ async fn host_provider_discovery_over_wss() {
                 p["secondaryResolved"].is_boolean(),
                 "provider.secondaryResolved must be boolean: {p}"
             );
-            if p["installed"] == true {
+            // Codex / Claude Code run Intent's bundled CLI when theirs is
+            // missing, so only other dual-binary providers need it resolved.
+            let bundled_cli = matches!(p["id"].as_str(), Some("codex" | "claude-code"));
+            if p["installed"] == true && !bundled_cli {
                 assert_eq!(
                     p["secondaryResolved"], true,
                     "installed dual-binary providers must have the secondary resolved: {p}"
@@ -1766,19 +1781,6 @@ async fn host_provider_discovery_over_wss() {
         auggie.get("secondaryCommand").is_none() && auggie.get("secondaryResolved").is_none(),
         "single-binary providers must omit secondary-binary fields: {auggie}"
     );
-    let cc = providers
-        .iter()
-        .find(|p| p["id"] == "claude-code")
-        .expect("claude-code must be in the discovery payload");
-    assert_eq!(cc["npxOnly"], true, "claude-code must be npxOnly: {cc}");
-    assert_eq!(
-        cc["npxPackage"].as_str().unwrap(),
-        format!(
-            "@agentclientprotocol/claude-agent-acp@{}",
-            intent_providers::CLAUDE_AGENT_ACP_VERSION
-        ),
-        "claude-code npxPackage must be the pinned spec: {cc}"
-    );
     // Pi keeps its legacy CLI verdict. Other rows carry an optional check
     // only when their exact pinned adapter declares an underlying CLI minimum.
     // Installed version verdicts are host-dependent.
@@ -1801,6 +1803,15 @@ async fn host_provider_discovery_over_wss() {
             assert!(p.get("cliRequirement").is_none(), "{p}");
             if p.get("cliCommand").is_some() {
                 assert_eq!(p["cliCommand"], "cursor-agent", "{p}");
+            }
+            continue;
+        }
+        // DeepSeek Harness reports its CLI identity the same way when `dsh`
+        // resolves on the host.
+        if p["id"] == "dsh" {
+            assert!(p.get("cliRequirement").is_none(), "{p}");
+            if p.get("cliCommand").is_some() {
+                assert_eq!(p["cliCommand"], "dsh", "{p}");
             }
             continue;
         }

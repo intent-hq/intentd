@@ -26,13 +26,23 @@ impl LiveFixture {
     pub(crate) async fn new(http: &ReadServer) -> Self {
         Self::from_base(ActualRead::new(http).await).await
     }
-    pub(crate) async fn with_version(http: &ReadServer, version: &str) -> Self {
-        Self::from_base_with_version(ActualRead::new(http).await, version).await
-    }
     async fn from_base(base: ActualRead) -> Self {
-        Self::from_base_with_version(base, "3.0").await
+        let (session, physical, owner) = Self::bind_session(&base, "3.0").await;
+        Self {
+            base,
+            session,
+            physical,
+            owner,
+        }
     }
-    async fn from_base_with_version(base: ActualRead, version: &str) -> Self {
+    pub(crate) async fn bind_session(
+        base: &ActualRead,
+        version: &str,
+    ) -> (
+        AgentSession,
+        RepositoryPhysicalOwner,
+        Arc<RepositoryContextOwner>,
+    ) {
         let session: AgentSession = serde_json::from_value(json!({
             "id":AgentId::new(),"workspaceId":base.git.workspace.id,"name":"real-context",
             "status":"active","harnessVersion":version, "createdAt":"2026-09-28T00:00:00Z","updatedAt":"2026-09-28T00:00:00Z"
@@ -69,18 +79,20 @@ impl LiveFixture {
             &physical,
         )
         .unwrap();
-        Self {
-            base,
-            session,
-            physical,
-            owner,
-        }
+        (session, physical, owner)
     }
     pub(crate) fn server(&self) -> WorkspaceMcpServer {
-        WorkspaceMcpServer::new(self.base.api(), self.session.workspace_id.clone())
-            .with_caller_agent_id(Some(self.session.id.clone()))
-            .with_request_context(self.owner.mcp_context())
-            .with_repository_guidance(&self.session, self.owner.guidance_source())
+        Self::server_for(&self.base, &self.session, &self.owner)
+    }
+    pub(crate) fn server_for(
+        base: &ActualRead,
+        session: &AgentSession,
+        owner: &Arc<RepositoryContextOwner>,
+    ) -> WorkspaceMcpServer {
+        WorkspaceMcpServer::new(base.api(), session.workspace_id.clone())
+            .with_caller_agent_id(Some(session.id.clone()))
+            .with_request_context(owner.mcp_context())
+            .with_repository_guidance(session, owner.guidance_source())
     }
     pub(crate) async fn selection(&self, change: RepositorySelectionChange) {
         let store = &self.base.auth.service.store;
@@ -98,11 +110,17 @@ impl LiveFixture {
     pub(crate) async fn prompt_capture(
         &self,
     ) -> crate::repository_context_output::RepositoryPromptContext {
+        Self::prompt_capture_for(&self.session, &self.owner).await
+    }
+    pub(crate) async fn prompt_capture_for(
+        session: &AgentSession,
+        owner: &Arc<RepositoryContextOwner>,
+    ) -> crate::repository_context_output::RepositoryPromptContext {
         with_caller(
             Caller::Agent {
-                agent_id: self.session.id.clone(),
+                agent_id: session.id.clone(),
             },
-            async { self.owner.capture_prompt().unwrap() },
+            async { owner.capture_prompt().unwrap() },
         )
         .await
     }
@@ -112,16 +130,25 @@ impl LiveFixture {
         RepositoryPromptRequest,
         PreparedRepositoryOptional<Arc<PreparedContextFacts>>,
     ) {
+        Self::observe_for(&self.session, &self.owner).await
+    }
+    pub(crate) async fn observe_for(
+        session: &AgentSession,
+        owner: &Arc<RepositoryContextOwner>,
+    ) -> (
+        RepositoryPromptRequest,
+        PreparedRepositoryOptional<Arc<PreparedContextFacts>>,
+    ) {
         with_caller(
             Caller::Agent {
-                agent_id: self.session.id.clone(),
+                agent_id: session.id.clone(),
             },
             async {
-                let original = self.owner.callback.capture_prompt().unwrap();
+                let original = owner.callback.capture_prompt().unwrap();
                 let prepared = original
                     .run(Box::pin(async {
                         let scope = original.read().capture_optional()?;
-                        scope.run_optional(|local| self.owner.prepare(local))?.await
+                        scope.run_optional(|local| owner.prepare(local))?.await
                     }))
                     .unwrap()
                     .await
@@ -313,44 +340,22 @@ async fn live_context_original_allocation_epoch_invalidation_and_checked_overflo
 }
 
 /// Blocking fixture barrier retains the actual reader worker and worktree lock.
-pub(crate) struct BlockingHold {
-    entered: tokio::sync::Notify,
-    released: Mutex<bool>,
-    ready: std::sync::Condvar,
-}
+/// Once released it stays open: later probes pass without stopping.
+pub(crate) struct BlockingHold(intentd_test_support::PausePoint);
 impl BlockingHold {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            entered: tokio::sync::Notify::new(),
-            released: Mutex::new(false),
-            ready: std::sync::Condvar::new(),
-        })
+        Arc::new(Self(intentd_test_support::PausePoint::unshared(
+            "blocking fixture barrier",
+        )))
     }
     pub(crate) fn wait(&self) {
-        self.entered.notify_one();
-        let guard = self.released.lock().unwrap();
-        let (guard, timed) = self
-            .ready
-            .wait_timeout_while(
-                guard,
-                intentd_test_support::test_timeout(std::time::Duration::from_secs(30)),
-                |done| !*done,
-            )
-            .unwrap();
-        drop(guard);
-        assert!(!timed.timed_out(), "blocking fixture release deadline");
+        self.0.pause_blocking();
     }
     pub(crate) async fn reached(&self) {
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(std::time::Duration::from_secs(15)),
-            self.entered.notified(),
-        )
-        .await
-        .unwrap();
+        self.0.wait_reached().await;
     }
     pub(crate) fn release(&self) {
-        *self.released.lock().unwrap() = true;
-        self.ready.notify_all();
+        self.0.open();
     }
 }
 

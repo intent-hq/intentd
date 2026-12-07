@@ -66,7 +66,7 @@ async fn assert_local_read(services: &Services, workspace: &Workspace) {
 async fn construction_is_uninstalled_and_clones_install_the_same_original_registry() {
     let f = Fixture::new().await;
     let observer: Arc<dyn RepositoryLifecycleObserver> =
-        f.services.repository_lifecycle_registry.clone();
+        (*f.services.repository_lifecycle_registry).clone();
     assert!(!f
         .services
         .store()
@@ -322,7 +322,7 @@ mod read_owner {
         let services = Arc::new(f.services.clone());
         let original = Arc::downgrade(&services);
         let observer: Arc<dyn RepositoryLifecycleObserver> =
-            services.repository_lifecycle_registry.clone();
+            (*services.repository_lifecycle_registry).clone();
         assert!(matches!(
             RepositoryReadOwner::capture(services.clone()),
             Err(AdmissionError::Unavailable)

@@ -95,50 +95,342 @@ pub(crate) fn drop_submodule_internal_paths(
     (kept, dropped.into_iter().collect())
 }
 
-/// Refuse an explicit `git.agentCommit` `files` list that names a path
-/// strictly inside a registered submodule (monorepo#1714 follow-up): unlike
-/// the attribution-filtered fallback, an explicit request cannot be silently
-/// pruned — it fails with a message naming the offending path(s), the
-/// containing submodule, and advising the caller to commit from within the
-/// submodule repo instead. The gitlink path itself (a pin bump) is always
-/// allowed. Detection is delegated to `intent_git::submodule` (Task 1's
-/// helper) — no duplicate detection logic here. Matching happens on the
-/// repo-relative form of each entry so an in-worktree absolute path is
-/// refused exactly like its relative spelling. A no-op when the worktree
-/// cannot be opened as a repo or has no registered submodules (the caller's
-/// downstream commit call surfaces any real repo problem).
-pub(crate) fn reject_submodule_internal_files(worktree: &Path, files: &[String]) -> Result<()> {
-    let Ok(repo) = git2::Repository::open(worktree) else {
-        return Ok(());
-    };
-    let submodules = intent_git::submodule::submodule_paths(&repo)?;
-    if submodules.is_empty() {
-        return Ok(());
+fn canonicalize_lossy(path: &Path) -> PathBuf {
+    let cleaned: PathBuf = path
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+    if let Ok(canonical) = std::fs::canonicalize(&cleaned) {
+        return canonical;
     }
-    let ignore_case = intent_git::submodule::ignores_case(&repo);
-    let workdir = repo.workdir().map(Path::to_path_buf);
-    let mut by_submodule: std::collections::BTreeMap<&str, Vec<&str>> =
-        std::collections::BTreeMap::new();
-    for f in files {
-        let rel = intent_git::submodule::to_repo_relative(workdir.as_deref(), f, ignore_case);
-        if let Some(sm) =
-            intent_git::submodule::submodule_containing(&submodules, &rel, ignore_case)
-        {
-            by_submodule.entry(sm).or_default().push(f.as_str());
+    let mut tail = Vec::new();
+    let mut cur = cleaned.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    cleaned
+}
+
+fn ends_with_dir_marker(raw: &str) -> bool {
+    raw.ends_with('/')
+        || raw.ends_with('\\')
+        || raw.ends_with("/.")
+        || raw.ends_with("\\.")
+        || raw == "."
+}
+
+/// Resolve ancestor symlinks for an explicit `files` candidate while preserving
+/// a terminal symlink entry's own path (Git commits a symlink as a `120000`
+/// entry in the parent repo rather than dereferencing its destination).
+fn canonicalize_candidate(raw: &str, candidate_abs: &Path) -> PathBuf {
+    let cleaned: PathBuf = candidate_abs
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+    if !ends_with_dir_marker(raw)
+        && std::fs::symlink_metadata(&cleaned).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        if let (Some(parent), Some(name)) = (cleaned.parent(), cleaned.file_name()) {
+            return canonicalize_lossy(parent).join(name);
         }
     }
-    if by_submodule.is_empty() {
-        return Ok(());
-    }
-    let detail = by_submodule
-        .into_iter()
-        .map(|(sm, paths)| format!("{} (submodule '{sm}')", paths.join(", ")))
+    canonicalize_lossy(&cleaned)
+}
+
+struct RegisteredRootInfo<'a> {
+    root: &'a intent_core::WorkspaceGitRoot,
+    canon: PathBuf,
+    nested_rel: Option<PathBuf>,
+    depth: usize,
+}
+
+fn format_exact_git_root_error(matches: &[(&str, &intent_core::WorkspaceGitRoot)]) -> Error {
+    let detail = matches
+        .iter()
+        .map(|(raw, root)| format!("'{raw}' (gitRootId: '{}', path: '{}')", root.id, root.path))
         .collect::<Vec<_>>()
         .join("; ");
-    Err(Error::Internal(format!(
+    let next_step = if matches.len() == 1 {
+        let id = &matches[0].1.id;
+        format!(
+            "Pass `gitRootId: \"{id}\"` to `ws.git.commit` with `files` paths relative to that \
+             root instead."
+        )
+    } else {
+        "Pass each root's `gitRootId` to `ws.git.commit` with `files` paths relative to that \
+         root instead."
+            .to_string()
+    };
+    Error::Internal(format!(
+        "Cannot commit registered git root path(s) from the parent repository: {detail}. \
+         Committing a nested repository or submodule path from the parent only updates a \
+         submodule pointer and leaves changes inside that repository uncommitted. {next_step}"
+    ))
+}
+
+fn format_unregistered_submodule_error(matches: &[(&str, &str)]) -> Error {
+    let detail = matches
+        .iter()
+        .map(|(raw, sm)| format!("'{raw}' (submodule '{sm}')"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let register_hint = if matches.len() == 1 {
+        format!("`ws.git.registerRoot(\"{}\")`", matches[0].1)
+    } else {
+        "`ws.git.registerRoot(<path>)`".to_string()
+    };
+    Error::Internal(format!(
+        "Cannot commit submodule path(s) from the parent repository via explicit `files`: \
+         {detail}. Committing a submodule path from the parent only updates the submodule pointer \
+         and leaves uncommitted changes inside the submodule. To commit changes inside it, register \
+         it with {register_hint} and call `ws.git.commit` with its `gitRootId` and `files` paths \
+         relative to that root (or, if you intentionally want to update the submodule pointer in \
+         the parent repository, stage it and commit with `git` or a staged `userRequested: true` \
+         commit without `files`)."
+    ))
+}
+
+fn format_submodule_internal_error(
+    by_submodule: std::collections::BTreeMap<(&str, Option<&str>), Vec<&str>>,
+) -> Error {
+    let mut root_ids: Vec<&str> = Vec::new();
+    let detail = by_submodule
+        .into_iter()
+        .map(|((sm, root_id), paths)| match root_id {
+            Some(id) => {
+                if !root_ids.contains(&id) {
+                    root_ids.push(id);
+                }
+                format!("{} (submodule '{sm}', gitRootId: '{id}')", paths.join(", "))
+            }
+            None => format!("{} (submodule '{sm}')", paths.join(", ")),
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let suffix = match root_ids.as_slice() {
+        [] => ".".to_string(),
+        [id] => format!(
+            " — pass `gitRootId: \"{id}\"` to `ws.git.commit` with `files` paths relative to \
+             that root."
+        ),
+        _ => " — pass each root's `gitRootId` to `ws.git.commit` with `files` paths relative to \
+              that root."
+            .to_string(),
+    };
+    Error::Internal(format!(
         "Cannot commit path(s) inside a submodule from the superproject: {detail}. \
-         Commit these changes from within the submodule repo instead."
-    )))
+         Commit these changes from within the submodule repo instead{suffix}"
+    ))
+}
+
+fn format_nested_root_internal_error(
+    matches: &[(&str, &intent_core::WorkspaceGitRoot, PathBuf)],
+) -> Error {
+    let detail = matches
+        .iter()
+        .map(|(raw, root, _)| format!("{raw} (gitRootId: '{}', path: '{}')", root.id, root.path))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let next_step = if matches.len() == 1 {
+        let (_, root, rest) = &matches[0];
+        format!(
+            "Pass `gitRootId: \"{}\"` to `ws.git.commit` with `files` paths relative to that \
+             root instead (e.g. \"{}\").",
+            root.id,
+            rest.to_string_lossy()
+        )
+    } else {
+        "Pass each root's `gitRootId` to `ws.git.commit` with `files` paths relative to that \
+         root instead."
+            .to_string()
+    };
+    Error::Internal(format!(
+        "Cannot commit path(s) inside a registered git root from the parent repository: \
+         {detail}. {next_step}"
+    ))
+}
+
+/// Refuse an explicit `git.agentCommit` `files` list that names:
+/// 1. the exact path of another registered git root (including a registered
+///    submodule), which would otherwise commit a gitlink pointer move in the
+///    parent repository while leaving edits inside that root uncommitted;
+/// 2. an unregistered submodule gitlink path in the target repository;
+/// 3. a path strictly inside a registered submodule (monorepo#1714); or
+/// 4. a path strictly inside a non-submodule registered git root nested within
+///    the target worktree.
+///
+/// Paths strictly inside a sibling registered git root outside `worktree` are
+/// left to `find_git_root_containing`'s remediation hint so callers keep the
+/// pathspec-miss error plus `gitRootId` suggestion.
+pub(crate) fn reject_submodule_or_git_root_files(
+    worktree: &Path,
+    files: &[String],
+    registered_roots: &[intent_core::WorkspaceGitRoot],
+    target_git_root_id: Option<&intent_core::WorkspaceGitRootId>,
+) -> Result<()> {
+    let repo = git2::Repository::open(worktree).ok();
+    let submodules = match repo.as_ref() {
+        Some(r) => intent_git::submodule::submodule_paths(r)?,
+        None => std::collections::BTreeSet::new(),
+    };
+    let ignore_case = repo
+        .as_ref()
+        .is_some_and(intent_git::submodule::ignores_case);
+    let workdir = repo
+        .as_ref()
+        .and_then(|r| r.workdir().map(Path::to_path_buf))
+        .unwrap_or_else(|| worktree.to_path_buf());
+    let canon_worktree = canonicalize_lossy(&workdir);
+
+    let other_roots: Vec<RegisteredRootInfo<'_>> = registered_roots
+        .iter()
+        .filter(|root| target_git_root_id.is_none_or(|id| *id != root.id))
+        .filter_map(|root| {
+            let canon = canonicalize_lossy(Path::new(&root.path));
+            let rel = intent_git::submodule::strip_prefix_components(
+                &canon,
+                &canon_worktree,
+                ignore_case,
+            );
+            if rel.as_ref().is_some_and(|r| r.as_os_str().is_empty()) {
+                return None;
+            }
+            let depth = canon.components().count();
+            Some(RegisteredRootInfo {
+                root,
+                canon,
+                nested_rel: rel,
+                depth,
+            })
+        })
+        .collect();
+
+    if submodules.is_empty() && other_roots.is_empty() {
+        return Ok(());
+    }
+
+    let mut exact_roots: Vec<(&str, &intent_core::WorkspaceGitRoot)> = Vec::new();
+    let mut unregistered_submodules: Vec<(&str, &str)> = Vec::new();
+    let mut by_submodule: std::collections::BTreeMap<(&str, Option<&str>), Vec<&str>> =
+        std::collections::BTreeMap::new();
+    let mut nested_root_internals: Vec<(&str, &intent_core::WorkspaceGitRoot, PathBuf)> =
+        Vec::new();
+
+    for f in files {
+        let rel = intent_git::submodule::to_repo_relative(Some(&workdir), f, ignore_case);
+        let candidate_abs = if Path::new(f).is_absolute() {
+            PathBuf::from(f)
+        } else {
+            workdir.join(f)
+        };
+        let candidate_canon = canonicalize_candidate(f, &candidate_abs);
+        let canon_rel = intent_git::submodule::strip_prefix_components(
+            &candidate_canon,
+            &canon_worktree,
+            ignore_case,
+        )
+        .map(|p| p.to_string_lossy().into_owned());
+
+        if let Some(ri) = other_roots.iter().find(|ri| {
+            intent_git::submodule::strip_prefix_components(&candidate_canon, &ri.canon, ignore_case)
+                .is_some_and(|rest| rest.as_os_str().is_empty())
+                || ri.nested_rel.as_ref().is_some_and(|nr| {
+                    intent_git::submodule::strip_prefix_components(Path::new(&rel), nr, ignore_case)
+                        .is_some_and(|rest| rest.as_os_str().is_empty())
+                })
+        }) {
+            exact_roots.push((f.as_str(), ri.root));
+            continue;
+        }
+
+        let sm_exact = intent_git::submodule::submodule_exact(&submodules, &rel, ignore_case)
+            .or_else(|| {
+                canon_rel.as_deref().and_then(|cr| {
+                    intent_git::submodule::submodule_exact(&submodules, cr, ignore_case)
+                })
+            });
+        if let Some(sm) = sm_exact {
+            unregistered_submodules.push((f.as_str(), sm));
+            continue;
+        }
+
+        let sm_inside = intent_git::submodule::submodule_containing(&submodules, &rel, ignore_case)
+            .or_else(|| {
+                canon_rel.as_deref().and_then(|cr| {
+                    intent_git::submodule::submodule_containing(&submodules, cr, ignore_case)
+                })
+            });
+        if let Some(sm) = sm_inside {
+            let matched_root = other_roots
+                .iter()
+                .filter(|ri| {
+                    ri.nested_rel.is_some()
+                        && (intent_git::submodule::strip_prefix_components(
+                            &candidate_canon,
+                            &ri.canon,
+                            ignore_case,
+                        )
+                        .is_some()
+                            || ri.nested_rel.as_ref().is_some_and(|nr| {
+                                intent_git::submodule::strip_prefix_components(
+                                    Path::new(sm),
+                                    nr,
+                                    ignore_case,
+                                )
+                                .is_some_and(|rest| rest.as_os_str().is_empty())
+                            }))
+                })
+                .max_by_key(|ri| ri.depth)
+                .map(|ri| ri.root);
+            by_submodule
+                .entry((sm, matched_root.map(|r| r.id.as_str())))
+                .or_default()
+                .push(f.as_str());
+            continue;
+        }
+
+        if let Some((ri, rest)) = other_roots
+            .iter()
+            .filter(|ri| ri.nested_rel.is_some())
+            .filter_map(|ri| {
+                intent_git::submodule::strip_prefix_components(
+                    &candidate_canon,
+                    &ri.canon,
+                    ignore_case,
+                )
+                .filter(|rest| !rest.as_os_str().is_empty())
+                .map(|rest| (ri, rest))
+            })
+            .max_by_key(|(ri, _)| ri.depth)
+        {
+            nested_root_internals.push((f.as_str(), ri.root, rest));
+        }
+    }
+
+    if !exact_roots.is_empty() {
+        return Err(format_exact_git_root_error(&exact_roots));
+    }
+    if !unregistered_submodules.is_empty() {
+        return Err(format_unregistered_submodule_error(
+            &unregistered_submodules,
+        ));
+    }
+    if !by_submodule.is_empty() {
+        return Err(format_submodule_internal_error(by_submodule));
+    }
+    if !nested_root_internals.is_empty() {
+        return Err(format_nested_root_internal_error(&nested_root_internals));
+    }
+    Ok(())
 }
 
 /// Resolve a workspace's worktree path: the explicit `worktreePath`, else the

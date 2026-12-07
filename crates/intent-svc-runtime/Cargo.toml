@@ -1,6 +1,6 @@
 [package]
 name = "intent-svc-runtime"
-version = "0.11.252"
+version = "0.11.370"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -31,7 +31,6 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [target."cfg(unix)".dependencies]
-libc = { workspace = true }
 nix = { workspace = true, features = ["signal", "process", "fs"] }
 
 [dev-dependencies]

@@ -43,6 +43,7 @@ pub(crate) struct FakeRuntime {
     calls: Mutex<Vec<&'static str>>,
     monitor_completions: Mutex<HashSet<(AgentId, String)>>,
     monitor_workers: Mutex<HashMap<AgentId, String>>,
+    monitor_cancel_guards: Mutex<Vec<usize>>,
 }
 
 static UNAVAILABLE: UnavailableRuntime = UnavailableRuntime;
@@ -196,6 +197,11 @@ impl FakeRuntime {
     /// The port calls the fake answered, in order.
     pub(crate) fn calls(&self) -> Vec<&'static str> {
         self.calls.lock().unwrap().clone()
+    }
+
+    /// How many leases each script-monitor cancel's writes guarded, in order.
+    pub(crate) fn monitor_cancel_guards(&self) -> Vec<usize> {
+        self.monitor_cancel_guards.lock().unwrap().clone()
     }
 
     fn record(&self, call: &'static str) {
@@ -564,6 +570,10 @@ impl RuntimePort for FakeRuntime {
     ) -> BoxFuture<'a, Result<Vec<AgentId>>> {
         Box::pin(async move {
             self.record("cancel_script_monitors");
+            self.monitor_cancel_guards
+                .lock()
+                .unwrap()
+                .push(intent_store::LeaseWriteGuards::current().len());
             let store = svc.store();
             let owners = store
                 .script_notification_owners(workspace_id, agent_id)
@@ -616,7 +626,7 @@ impl RuntimePort for FakeRuntime {
         Box::pin(async move {
             let moved = svc
                 .store
-                .reassign_claimed_browser_tabs(workspace_id, new_host)
+                .reassign_claimed_browser_tabs_to_pin(workspace_id, new_host, None)
                 .await?;
             for (tab, _) in &moved {
                 svc.desktop.assignment_changed(&tab.workspace_id);
@@ -716,6 +726,7 @@ impl RuntimePort for FakeRuntime {
         fn script_stop<'a>(&'a self, svc: &'a Services, workspace_id: WorkspaceId, script_id: String) -> BoxFuture<'a, Result<serde_json::Value>>;
         fn script_restart<'a>(&'a self, svc: &'a Services, workspace_id: WorkspaceId, script_id: String) -> BoxFuture<'a, Result<serde_json::Value>>;
         fn script_output<'a>(&'a self, svc: &'a Services, workspace_id: WorkspaceId, script_id: String, max_lines: Option<i64>, paginate: Option<bool>, page_token: Option<String>) -> BoxFuture<'a, Result<serde_json::Value>>;
+        fn script_output_cursor<'a>(&'a self, svc: &'a Services, workspace_id: WorkspaceId, script_id: String, max_lines: Option<i64>) -> BoxFuture<'a, Result<serde_json::Value>>;
         fn script_status<'a>(&'a self, svc: &'a Services, workspace_id: WorkspaceId, script_id: String) -> BoxFuture<'a, Result<serde_json::Value>>;
         fn script_run<'a>(&'a self, svc: &'a Services, workspace_id: WorkspaceId, script_id: String, max_lines: Option<i64>, timeout_seconds: Option<i64>) -> BoxFuture<'a, Result<serde_json::Value>>;
         fn hook_schedule<'a>(&'a self, svc: &'a Services, workspace_id: WorkspaceId, agent_id: AgentId, params: serde_json::Value) -> BoxFuture<'a, Result<serde_json::Value>>;
@@ -732,6 +743,7 @@ impl RuntimePort for FakeRuntime {
         fn terminal_list<'a>(&'a self, svc: &'a Services, workspace_id: WorkspaceId) -> BoxFuture<'a, Result<serde_json::Value>>;
         fn terminal_read_output<'a>(&'a self, svc: &'a Services, workspace_id: WorkspaceId, terminal_id: String, max_lines: Option<i64>, paginate: Option<bool>, page_token: Option<String>) -> BoxFuture<'a, Result<serde_json::Value>>;
         fn browser_list_tabs<'a>(&'a self, svc: &'a Services, workspace_id: WorkspaceId) -> BoxFuture<'a, Result<Vec<BrowserTab>>>;
+        fn browser_list_hosted_tabs<'a>(&'a self, svc: &'a Services, host: ClientId) -> BoxFuture<'a, Result<Vec<BrowserTab>>>;
         fn browser_upsert_tab<'a>(&'a self, svc: &'a Services, host: ClientId, tab: BrowserTabInput) -> BoxFuture<'a, Result<BrowserTab>>;
         fn browser_remove_tab<'a>(&'a self, svc: &'a Services, host: ClientId, tab_id: String) -> BoxFuture<'a, Result<()>>;
         fn browser_sync_tabs<'a>(&'a self, svc: &'a Services, host: ClientId, tabs: Vec<BrowserTabInput>) -> BoxFuture<'a, Result<Vec<String>>>;
@@ -743,15 +755,17 @@ impl RuntimePort for FakeRuntime {
         fn run_archive_script(&self, svc: &Services, run: ArchiveScriptRun) -> BoxFuture<'static, ArchiveScriptOutcome>;
         fn script_monitor_lane<'a>(&'a self, svc: &'a Services) -> &'a tokio::sync::Mutex<()>;
         fn close_workspace_scripts<'a>(&'a self, svc: &'a Services, workspace_id: &'a WorkspaceId) -> BoxFuture<'a, Box<dyn ScriptsClosing>>;
+        fn try_guard_workspace_no_running_scripts<'a>(&'a self, svc: &'a Services, workspace_id: &'a WorkspaceId) -> BoxFuture<'a, Option<Box<dyn ScriptsClosing>>>;
         fn hydrate_scripts<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<usize>>;
         fn recover_imported_scripts<'a>(&'a self, svc: &'a Services, workspace_id: &'a WorkspaceId, script_ids: &'a [String]) -> BoxFuture<'a, ()>;
         fn rehydrate_hooks<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<usize>>;
         fn command_script_activity(&self, svc: &Services) -> CommandScriptActivity;
         fn workspace_scripts_running(&self, svc: &Services, workspace_id: &WorkspaceId) -> bool;
+        fn workspace_any_script_running(&self, svc: &Services, workspace_id: &WorkspaceId) -> bool;
         fn stop_all_scripts<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, (usize, usize)>;
         fn clear_hook_tasks(&self, svc: &Services);
         fn abort_workspace_hook_tasks<'a>(&'a self, svc: &'a Services, workspace_id: &'a WorkspaceId) -> BoxFuture<'a, ()>;
         fn delete_workspace_script_output<'a>(&'a self, svc: &'a Services, workspace_id: &'a WorkspaceId) -> BoxFuture<'a, bool>;
-        fn agent_terminal_host(&self, svc: &Services, terminal_requires_shell: bool, session_cwd: Option<PathBuf>) -> Arc<dyn intent_acp::TerminalHost>;
+        fn agent_terminal_host(&self, svc: &Services, agent_id: &AgentId, terminal_requires_shell: bool, session_cwd: Option<PathBuf>) -> Arc<dyn intent_acp::TerminalHost>;
     }
 }

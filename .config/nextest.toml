@@ -20,11 +20,16 @@
 # Corollary for test authors (monorepo#1562): an in-test deadline must expire
 # BEFORE that 180s kill, otherwise the run reports a bare "test timed out"
 # instead of the assertion naming the step that stalled. Budgets built from
-# `common::test_timeout` scale with INTENTD_TEST_TIMEOUT_MULTIPLIER (3 under
-# coverage), so a 60s base already reaches the kill window on its own — long
-# multi-step e2e tests should clamp every wait to a whole-test budget below 180s
-# (see `TEST_BUDGET` in `tests/e2e_wss_agent_watch.rs`) and split into
-# independent arms when the steps cannot fit.
+# `test_timeout` scale with INTENTD_TEST_TIMEOUT_MULTIPLIER (3 under coverage),
+# so a 60s base reaches the kill on its own. intentd-test-support caps them:
+# `test_timeout` (one wait, at most STEP_CEILING) and `TestBudget` (a
+# whole-test deadline, TEST_BUDGET); `uncapped_test_timeout` is the marked
+# opt-out for values that are not waits and raised-kill tests
+# (shared_budget_lint). Exception: postgres_backend's override below kills at
+# 120s = STEP_CEILING, so a capped wait there can still race its kill. NEXTEST_KILL there
+# must equal period × terminate-after below, and an override that kills sooner
+# must name exact non-intentd binaries (ceilings_match_the_nextest_kill). Split
+# a test into independent arms when its steps cannot fit.
 #
 # Test groups: Heavy daemon-spawning e2e binaries (delegation group persist,
 # interrupted agents resume, serve --resume-all) serialize among themselves
@@ -106,6 +111,17 @@ slow-timeout = { period = "90s", terminate-after = 2 }
 
 [test-groups]
 timing-serial = { max-threads = 1 }
+trybuild-serial = { max-threads = 1 }
+
+# trybuild-serial: intent-store's compile_fail cases share one trybuild project
+# directory. trybuild serializes them with an in-process mutex, which never
+# applies under nextest's process-per-test model, plus a lockfile that a waiter
+# takes over after 1.5s without a heartbeat. A holder stalled under llvm-cov
+# load loses it, two processes rewrite the project's Cargo.toml together, and
+# cargo reads it half-written (merge-queue run 44979683017).
+[[profile.default.overrides]]
+filter = 'binary_id(=intent-store::compile_fail)'
+test-group = 'trybuild-serial'
 
 [[profile.default.overrides]]
 filter = '(binary_id(=intentd::suite_wss_agents) & test(/^e2e_wss_delegation_group_persist::/)) | (binary_id(=intentd::suite_wss_g_r) & test(/^e2e_wss_interrupted_agents::/)) | (binary_id(=intentd::suite_wss_g_r) & test(/^e2e_wss_resolve_interrupted::/)) | (binary_id(=intentd::suite_wss_s_z) & test(/^e2e_wss_serve_resume_all::/)) | (binary_id(=intentd::suite_wss_g_r) & test(/^e2e_wss_pool_contention_stress::/)) | (binary_id(=intentd::suite_wss_g_r) & test(/^e2e_wss_mcp_servers::/)) | (binary_id(=intentd::suite_wss_g_r) & test(/^e2e_wss_mcp_oauth_refresh::/)) | binary_id(=intentd::e2e_pty_job_control)'
@@ -138,6 +154,31 @@ filter = 'binary_id(=intent-app::payload_budget) & (test(=payload_budget_sweep_c
 threads-required = 'num-test-threads'
 priority = 100
 slow-timeout = { period = "180s", terminate-after = 3 }
+
+# The Postgres store tests (intent-store --features postgres, binary
+# postgres_backend) each create and migrate a fresh database on a local server.
+# On a shared 8-thread run all 180 pass, the slowest in 38s (concurrency_handles
+# and pr_monitors, mostly waiting for database creation) and the bounded-delete
+# tests in about 25s. A test that blocks on a lock or a pool connection (a tenant
+# name shared between two tests once did) never finishes: terminate it after
+# 2 x 60s, about 3x the slowest test, instead of the 180s default. Plain
+# `cargo test` has no per-test limit, so run them under nextest (as CI's
+# store-postgres job does): INTENT_STORE_TEST_PG_URL=... cargo nextest run
+# -p intent-store --features postgres --test postgres_backend (once the
+# monorepo's FEATURES knob lands: make test-select FEATURES=intent-store/postgres
+# E='binary_id(=intent-store::postgres_backend)'). Scoped to the one binary by
+# exact id: script_ops' liveness guard accepts binary-wide slow-timeout
+# overrides only for binaries outside intent-svc-runtime.
+[[profile.default.overrides]]
+filter = 'binary_id(=intent-store::postgres_backend)'
+slow-timeout = { period = "60s", terminate-after = 2 }
+
+# intentd-test-support's hanging fixture hangs on purpose under
+# INTENTD_TEST_HANG_FIXTURE=1 (and passes at once otherwise), so a stress run
+# of it shows the TIMEOUT report of make test-stress within seconds.
+[[profile.default.overrides]]
+filter = 'binary_id(=intentd-test-support::hanging_fixture) & (test(=hanging_fixture))'
+slow-timeout = { period = "5s", terminate-after = 2 }
 
 # Long wall-clock tests (>= 20s under coverage): the installer's literal 60s
 # crash-window replay (66s), a hook scheduled at the 60s delayMs minimum (68s),

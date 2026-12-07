@@ -17,17 +17,29 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) fn relay_url() -> String {
     std::env::var(RELAY_URL_ENV)
         .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|url| {
-            url.starts_with("https://")
-                || ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-                    .iter()
-                    .any(|origin| {
-                        url.strip_prefix(origin)
-                            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
-                    })
-        })
+        .and_then(|s| parse_relay_url(&s))
         .unwrap_or_else(|| DEFAULT_RELAY_URL.to_string())
+}
+
+pub(crate) fn parse_relay_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() || parsed.path() != "/" {
+        return None;
+    }
+    let allowed = match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => match parsed.host()? {
+            url::Host::Ipv4(ip) => ip.is_loopback(),
+            url::Host::Ipv6(ip) => ip.is_loopback(),
+            url::Host::Domain(host) => host.eq_ignore_ascii_case("localhost"),
+        },
+        _ => false,
+    };
+    allowed.then(|| parsed.origin().ascii_serialization())
 }
 
 #[derive(Debug)]

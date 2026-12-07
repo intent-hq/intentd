@@ -1,7 +1,7 @@
 //! Detection and offline repair of derived search indexes
 //! (intent-hq/intent#8592).
 //!
-//! `note_fts` (0141) and `agent_message_fts` (0074) are contentless FTS5
+//! `note_fts` (0141) and `agent_message_fts` (0211) are contentless FTS5
 //! tables maintained by triggers on `note` / `agent_message`. When one is
 //! damaged, every write that fires its trigger fails with `(code: 267)`
 //! (`SQLITE_CORRUPT_VTAB`; "database disk image is malformed" before `SQLite`
@@ -118,7 +118,9 @@ impl IntegrityReport {
     }
 }
 
-/// Run `PRAGMA integrity_check` and attribute each problem. Read-only.
+/// Run `PRAGMA integrity_check` and attribute each problem. When it is clean,
+/// also check for drift between the message search tables and
+/// `agent_message`, which the pragma cannot see. Read-only.
 ///
 /// # Errors
 ///
@@ -129,21 +131,87 @@ pub async fn check_integrity(pool: &SqlitePool) -> Result<IntegrityReport> {
         .fetch_all(pool)
         .await
         .map_err(|e| Error::Internal(format!("integrity_check failed: {e}")))?;
-    if rows.len() == 1 && rows[0] == "ok" {
-        return Ok(IntegrityReport::default());
+    let mut problems = Vec::new();
+    if !(rows.len() == 1 && rows[0] == "ok") {
+        for message in problem_lines(&rows) {
+            let (table, repairable) = attribute(pool, &message).await;
+            problems.push(IntegrityProblem {
+                message,
+                table,
+                repairable,
+            });
+        }
     }
-    let lines = problem_lines(&rows);
-    let mut problems = Vec::with_capacity(lines.len());
-    for message in lines {
-        let (table, repairable) = attribute(pool, &message).await;
-        problems.push(IntegrityProblem {
-            message,
-            table,
-            repairable,
-        });
+    // Damaged pages can make the drift query fail too; keep the pragma's
+    // attribution alone then, and never let the drift check fail the report.
+    if problems.is_empty() {
+        match message_search_drift(pool).await {
+            Ok(drift) => problems.extend(drift),
+            Err(e) => problems.push(IntegrityProblem {
+                message: format!("message search drift check could not run: {e}"),
+                table: None,
+                repairable: None,
+            }),
+        }
     }
     Ok(IntegrityReport { problems })
 }
+
+/// Drift between `agent_message`, `agent_message_search_ctx` and
+/// `agent_message_fts`, which `integrity_check` cannot see. Since 0211 the
+/// search tables are keyed on an explicit `search_id`, so a renumbering copy
+/// or dump/restore no longer desyncs them (intent-hq/intent#10613); a copy
+/// or restore that brings back only some of these tables still does: the
+/// affected messages drop out of search, and stale rows give wrong hits until
+/// a new message takes their search id. A store
+/// not yet on 0211 is skipped: the migration rebuilds both tables.
+async fn message_search_drift(pool: &SqlitePool) -> Result<Option<IntegrityProblem>> {
+    let ctx_columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('agent_message_search_ctx')")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                Error::Internal(format!("message search consistency check failed: {e}"))
+            })?;
+    if !ctx_columns.iter().any(|c| c == "search_id") {
+        return Ok(None);
+    }
+    let (stale, missing, fts): (i64, i64, i64) = sqlx::query_as(SEARCH_ID_DRIFT_SQL)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| Error::Internal(format!("message search consistency check failed: {e}")))?;
+    if stale == 0 && missing == 0 && fts == 0 {
+        return Ok(None);
+    }
+    Ok(Some(IntegrityProblem {
+        message: format!(
+            "agent_message_search_ctx is out of step with agent_message ({stale} stale \
+             row(s), {missing} message(s) not indexed, {fts} full-text row(s) without a \
+             match); the search tables were likely copied or restored separately"
+        ),
+        table: Some("agent_message_search_ctx".to_string()),
+        repairable: Some(DerivedIndex::MessageSearch),
+    }))
+}
+
+/// Stale context rows, indexed messages without a context row, and
+/// full-text rows without a context row (or the reverse).
+const SEARCH_ID_DRIFT_SQL: &str = "SELECT \
+       (SELECT COUNT(*) FROM agent_message_search_ctx c \
+         WHERE NOT EXISTS (SELECT 1 FROM agent_message m \
+                            WHERE m.id = c.message_id \
+                              AND m.agent_id = c.agent_id AND m.role = c.role)), \
+       (SELECT COUNT(*) FROM agent_message m \
+         WHERE m.role IN ('user', 'assistant') \
+           AND EXISTS (SELECT 1 FROM agent_session s WHERE s.id = m.agent_id) \
+           AND NOT EXISTS (SELECT 1 FROM agent_message_search_ctx c \
+                            WHERE c.message_id = m.id)), \
+       (SELECT COUNT(*) FROM agent_message_fts f \
+         WHERE NOT EXISTS (SELECT 1 FROM agent_message_search_ctx c \
+                            WHERE c.search_id = f.rowid)) \
+       + (SELECT COUNT(*) FROM agent_message_search_ctx c \
+           WHERE NOT EXISTS (SELECT 1 FROM agent_message_fts f \
+                              WHERE f.rowid = c.search_id))";
 
 /// One problem per line. `SQLite` joins every B-tree error of a database
 /// into a single row separated by newlines, headed by

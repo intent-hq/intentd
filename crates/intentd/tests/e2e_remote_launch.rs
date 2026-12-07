@@ -34,27 +34,40 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::common;
 
 mod cloud;
+mod create_progress;
+mod created_pr;
 mod file_pull;
 mod first_agent_naming;
 mod forge_fetch;
 mod forge_push;
+mod forge_seed;
 mod forge_token;
+mod git_env;
 mod git_identity;
+mod gitlab_forge;
 mod home_calls;
 mod home_detached;
 mod home_events;
 mod home_exec;
+mod home_forge;
 mod home_move;
 mod home_roots;
 mod home_stops;
 mod homes;
+mod interrupt;
 mod machine_order;
+mod machine_strategy;
 mod node_invite;
 mod orchestrator;
 mod orchestrator_switch;
 mod push_on_commit;
+mod runner_load;
+mod script_archive;
 mod secrets;
+mod setup_retry;
 mod sub_agents;
+mod transfer_import;
+mod warm_checkout;
 
 const TOKEN: &str = "abababababababababababababababababababababababababababababababab";
 
@@ -84,8 +97,13 @@ fn agent_home(node_dir: &Path, credential_id: &str, agent_id: &str) -> PathBuf {
     home
 }
 
+// Every wait in this suite is scaled and capped below nextest's kill, so a
+// stuck step fails with its own message instead of a bare "timed out"
+// (intentd#3972). `shared_budget_lint` rejects an uncapped one.
+use intentd_test_support::test_timeout as step;
+
 fn wait() -> Duration {
-    common::test_timeout(Duration::from_secs(60))
+    step(Duration::from_secs(60))
 }
 
 #[derive(Debug)]
@@ -172,8 +190,12 @@ async fn rpc(ws: &mut common::TlsWs, id: i64, method: &str, params: Value) -> Va
     ws.send(Message::Text(frame.to_string().into()))
         .await
         .expect("send rpc frame");
+    // One deadline for the round trip: Pings must not extend it.
+    let deadline = tokio::time::Instant::now() + wait();
     loop {
-        let next = timeout(wait(), ws.next()).await.expect("rpc timed out");
+        let next = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .unwrap_or_else(|_| panic!("{method} got no reply"));
         match next {
             Some(Ok(Message::Text(text))) => {
                 let v: Value = serde_json::from_str(&text).expect("json frame");
@@ -367,16 +389,18 @@ async fn turn(
 }
 
 async fn seed_workspace(data_dir: &Path, repo: &Path) -> String {
-    seed_workspace_on(data_dir, repo, false).await
-}
-
-/// [`seed_workspace`]; with `worktree`, `repo` is the workspace's own
-/// worktree (so its setup script applies) instead of a shared checkout.
-async fn seed_workspace_on(data_dir: &Path, repo: &Path, worktree: bool) -> String {
-    use intent_core::{now_iso, Workspace, WorkspaceId};
     let store = intent_store::Store::open(&data_dir.join("intentd.db"))
         .await
         .expect("open store");
+    let ws = insert_workspace_on(&store, repo, false).await;
+    store.close().await;
+    ws
+}
+
+/// Insert a workspace on `repo`; with `worktree`, `repo` is the workspace's
+/// own worktree (so its setup script applies) instead of a shared checkout.
+async fn insert_workspace_on(store: &intent_store::Store, repo: &Path, worktree: bool) -> String {
+    use intent_core::{now_iso, Workspace, WorkspaceId};
     let ws = WorkspaceId::new();
     let ts = now_iso();
     store
@@ -1624,17 +1648,39 @@ async fn start_backend_with(
     start_backend_on(data_dir, repo, env, false).await
 }
 
-/// [`start_backend_with`]; see [`seed_workspace_on`] for `worktree`.
+/// [`start_backend_with`]; see [`insert_workspace_on`] for `worktree`.
 async fn start_backend_on(
     data_dir: &Path,
     repo: &Path,
     env: &[(&str, &str)],
     worktree: bool,
 ) -> (common::DaemonGuard, u16, Arc<ClientConfig>, String) {
+    start_backend_seeded(data_dir, repo, env, worktree, async |_, _| {}).await
+}
+
+/// [`start_backend_on`], running `seed` on the store with the seeded
+/// workspace's id before the backend starts ([`common::seed_then_start`]).
+async fn start_backend_seeded(
+    data_dir: &Path,
+    repo: &Path,
+    env: &[(&str, &str)],
+    worktree: bool,
+    seed: impl AsyncFnOnce(&intent_store::Store, &str),
+) -> (common::DaemonGuard, u16, Arc<ClientConfig>, String) {
     std::fs::create_dir_all(data_dir.join("workspaces")).unwrap();
-    let ws_id = seed_workspace_on(data_dir, repo, worktree).await;
-    let (guard, port, cfg) = serve_backend(data_dir, env).await;
-    (guard, port, cfg, ws_id)
+    common::seed_then_start(
+        data_dir,
+        async |store, _| {
+            let ws_id = insert_workspace_on(store, repo, worktree).await;
+            seed(store, &ws_id).await;
+            ws_id
+        },
+        async |ws_id| {
+            let (guard, port, cfg) = serve_backend(data_dir, env).await;
+            (guard, port, cfg, ws_id)
+        },
+    )
+    .await
 }
 
 /// Start the backend's `intentd serve` on `data_dir` (seeded or from an
@@ -2455,7 +2501,7 @@ async fn machine_shutdown_pushes_live_agents_work() {
     let daemon = machine.daemon.child_mut();
     daemon.signal(nix::sys::signal::Signal::SIGTERM).unwrap();
     daemon
-        .wait_with_timeout(common::test_timeout(Duration::from_secs(120)))
+        .wait_with_timeout(step(Duration::from_secs(120)))
         .unwrap()
         .expect("the machine's daemon exits gracefully");
 
@@ -2551,7 +2597,21 @@ async fn a_remote_agents_submodules_are_prepared_and_their_work_comes_back() {
             .collect()
     };
 
-    let (_head, port, cfg, ws_id) = start_backend(&scratch.path().join("head"), &repo).await;
+    // The workspace's git roots on the backend: the remote agent lists only
+    // its carried submodules, at their paths in its checkout, and not the
+    // repository outside it (intent-hq/intent#8692).
+    let head_dir = scratch.path().join("head");
+    let roots = [
+        repo.join("a"),
+        repo.join("a/b"),
+        repo.join("c"),
+        c_url.clone(),
+    ];
+    let (_head, port, cfg, ws_id) =
+        start_backend_seeded(&head_dir, &repo, &[], false, async |store, ws_id| {
+            seed_git_roots(store, ws_id, &roots).await;
+        })
+        .await;
     let mut rpc_ws = connect(port, cfg.clone()).await;
     let backend = ok(&mut rpc_ws, 1, "remoteMachines.backendInfo", json!({})).await;
     let backend_id = backend["backendId"].as_str().unwrap().to_owned();
@@ -2611,20 +2671,6 @@ async fn a_remote_agents_submodules_are_prepared_and_their_work_comes_back() {
         "backend only\n"
     );
 
-    // The workspace's git roots on the backend: the remote agent lists only
-    // its carried submodules, at their paths in its checkout, and not the
-    // repository outside it (intent-hq/intent#8692).
-    seed_git_roots(
-        &scratch.path().join("head"),
-        &ws_id,
-        &[
-            repo.join("a"),
-            repo.join("a/b"),
-            repo.join("c"),
-            c_url.clone(),
-        ],
-    )
-    .await;
     let listed = wsapi_turn(
         &mut rpc_ws,
         &mut events,
@@ -2699,11 +2745,8 @@ async fn a_remote_agents_submodules_are_prepared_and_their_work_comes_back() {
 }
 
 /// Register `paths` as `ws_id`'s secondary git roots in the backend's store.
-async fn seed_git_roots(data_dir: &Path, ws_id: &str, paths: &[std::path::PathBuf]) {
+async fn seed_git_roots(store: &intent_store::Store, ws_id: &str, paths: &[std::path::PathBuf]) {
     use intent_core::{now_iso, WorkspaceGitRoot, WorkspaceGitRootId, WorkspaceGitRootSource};
-    let store = intent_store::Store::open(&data_dir.join("intentd.db"))
-        .await
-        .expect("open store");
     let ts = now_iso();
     for path in paths {
         store

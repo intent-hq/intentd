@@ -65,7 +65,16 @@ pub(crate) async fn try_dispatch(
     args: &Value,
 ) -> Result<Option<Value>, String> {
     if let Some(rest) = method.strip_prefix("question.") {
-        return question::dispatch(turn_attachments, caller_agent_id, rest, args).map(Some);
+        return question::dispatch(
+            api,
+            workspace_id,
+            turn_attachments,
+            caller_agent_id,
+            rest,
+            args,
+        )
+        .await
+        .map(Some);
     }
     if let Some(rest) = method.strip_prefix("workspaces.") {
         return workspaces::dispatch(api, workspace_id, caller_agent_id, rest, args)

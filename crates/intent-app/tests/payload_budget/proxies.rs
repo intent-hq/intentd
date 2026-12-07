@@ -145,6 +145,25 @@ impl SourceControl for OversizedForge {
     async fn get_repo(&self, _owner: &str, _name: &str) -> ScResult<Repo> {
         Ok(repo(0))
     }
+    /// The largest `github.repos.owners` reply: the user plus the 1,000
+    /// organizations (10 pages of 100) the GitHub client reads at most, each
+    /// with a 39-character login and an avatar URL.
+    async fn list_repo_owners(&self) -> ScResult<Vec<intent_sourcecontrol::RepoOwner>> {
+        Ok((0..=1_000)
+            .map(|i| intent_sourcecontrol::RepoOwner {
+                login: format!("{:-<39}", format!("org-{i}")),
+                kind: if i == 0 {
+                    intent_sourcecontrol::RepoOwnerKind::User
+                } else {
+                    intent_sourcecontrol::RepoOwnerKind::Organization
+                },
+                avatar_url: Some(format!(
+                    "https://avatars.githubusercontent.com/u/{}?v=4",
+                    100_000_000 + i
+                )),
+            })
+            .collect())
+    }
     async fn list_remote_branches(
         &self,
         _owner: &str,

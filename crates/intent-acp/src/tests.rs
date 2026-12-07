@@ -820,15 +820,15 @@ async fn read_npx_report(report: &std::path::Path) -> (std::path::PathBuf, Vec<S
 }
 
 /// The launch dir holds exactly the private sentinel `package.json` that makes
-/// it npm's nearest project root and nothing else. (The sentinel alone does
+/// it npm's nearest project root, and Intent's npm-env preload. (The sentinel alone does
 /// not stop npm consulting an ancestor: `--workspaces=false` on the argv does
 /// — see `spawn_provider_real_npx_*`.)
 #[cfg(unix)]
 fn assert_neutral_launch_dir(npx_cwd: &std::path::Path, entries: &[String]) {
     assert_eq!(
         entries,
-        ["package.json"],
-        "npx launch dir {} must hold only the sentinel manifest",
+        [crate::spawn::NPX_ENV_PRELOAD_FILE, "package.json"],
+        "npx launch dir {} must hold only the sentinel manifest and the preload",
         npx_cwd.display()
     );
     let sentinel: serde_json::Value =
@@ -1991,6 +1991,55 @@ mod session_tests {
         assert_eq!(tc.input, json!({ "path": "src/lib.rs" }));
     }
 
+    /// Usage stats (§5.36): agents edit files with their own tools, so the
+    /// `diff` content they attach to the tool call is the only record of
+    /// the lines they changed. Context lines shared by old and new text do
+    /// not count; a create counts every new line; a delete every old line.
+    #[test]
+    fn maps_tool_call_diff_content_to_edit_lines() {
+        let lines = |frame: serde_json::Value| {
+            let update: SessionUpdate = serde_json::from_value(frame).unwrap();
+            let Some(MappedUpdate::ToolCall(tc)) = session::map_session_update(&update) else {
+                panic!("expected tool call");
+            };
+            tc.edit_lines.map(|l| (l.added, l.deleted))
+        };
+        assert_eq!(
+            lines(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "e", "title": "Edit", "kind": "edit",
+                "status": "pending",
+                "content": [{ "type": "diff", "path": "/w/a.rs",
+                              "oldText": "keep\nold one\nold two\ntail", "newText": "keep\nnew\ntail" }],
+            })),
+            Some((1, 2))
+        );
+        assert_eq!(
+            lines(json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "e",
+                "content": [
+                    { "type": "diff", "path": "/w/a.rs", "oldText": null, "newText": "a\nb\nc\n" },
+                    { "type": "diff", "path": "/w/b.rs", "oldText": "x\ny", "newText": "" },
+                    { "type": "content", "content": { "type": "text", "text": "ok" } },
+                ],
+            })),
+            Some((3, 2))
+        );
+        assert_eq!(
+            lines(json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "e", "status": "completed",
+                "content": [{ "type": "content", "content": { "type": "text", "text": "ok" } }],
+            })),
+            Some((0, 0)),
+            "content without a diff replaces the call's earlier diff"
+        );
+        assert_eq!(
+            lines(
+                json!({ "sessionUpdate": "tool_call_update", "toolCallId": "e", "status": "completed" })
+            ),
+            None
+        );
+    }
+
     #[test]
     fn maps_tool_call_update_completed_and_error() {
         let done = ToolCallUpdate::new(
@@ -2031,6 +2080,105 @@ mod session_tests {
             call.input["code"],
             "return await ws.workspace.getDetails();"
         );
+        // Antigravity 1.5.25 emits flat `rawInput` (with `toolSummary`) and
+        // `"Run mcp_<server>_<tool>"` titles, with or without `_meta`.
+        let agy_flat = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "mcp-flat-1",
+            "title": "Run mcp_workspace-mcp_workspace_api",
+            "kind": "other",
+            "status": "pending",
+            "rawInput": {
+                "code": "return await ws.workspace.details();",
+                "summary": "Read workspace details",
+                "toolSummary": "Workspace details"
+            }
+        });
+        let Some(MappedUpdate::ToolCall(flat_call)) =
+            session::map_session_update(&serde_json::from_value(agy_flat).unwrap())
+        else {
+            panic!("tool call expected")
+        };
+        assert_eq!(flat_call.tool_name, "workspace_api");
+        assert!(flat_call.name_authoritative);
+        assert_eq!(flat_call.input["summary"], "Read workspace details");
+
+        let agy_flat_with_meta = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "mcp-flat-meta-1",
+            "title": "Run mcp_workspace-mcp_workspace_api",
+            "kind": "other",
+            "status": "pending",
+            "rawInput": {
+                "code": "return await ws.workspace.details();",
+                "summary": "Read workspace details",
+                "toolSummary": "Workspace details"
+            },
+            "_meta": {
+                "is_mcp_tool_call": true,
+                "mcp": { "tool": "workspace_api", "server": "workspace-mcp" }
+            }
+        });
+        let Some(MappedUpdate::ToolCall(meta_call)) =
+            session::map_session_update(&serde_json::from_value(agy_flat_with_meta).unwrap())
+        else {
+            panic!("tool call expected")
+        };
+        assert_eq!(meta_call.tool_name, "workspace_api");
+        assert!(meta_call.name_authoritative);
+        assert_eq!(meta_call.input["summary"], "Read workspace details");
+
+        // A flat Antigravity 1.5.25+ MCP call carrying an object-valued
+        // `arguments` parameter alongside sibling parameters must preserve the
+        // complete flat input instead of treating it as the legacy envelope.
+        let agy_flat_with_arguments_param = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "mcp-flat-args-param-1",
+            "title": "Run mcp_custom_dispatch",
+            "kind": "other",
+            "status": "pending",
+            "rawInput": {
+                "arguments": { "flag": true },
+                "target": "prod",
+                "toolSummary": "Dispatch action"
+            },
+            "_meta": {
+                "is_mcp_tool_call": true,
+                "mcp": { "tool": "dispatch", "server": "custom" }
+            }
+        });
+        let Some(MappedUpdate::ToolCall(flat_args_call)) = session::map_session_update(
+            &serde_json::from_value(agy_flat_with_arguments_param).unwrap(),
+        ) else {
+            panic!("tool call expected")
+        };
+        assert_eq!(flat_args_call.tool_name, "custom_dispatch");
+        assert!(flat_args_call.name_authoritative);
+        assert_eq!(flat_args_call.input["arguments"], json!({ "flag": true }));
+        assert_eq!(flat_args_call.input["target"], "prod");
+        assert_eq!(flat_args_call.input["toolSummary"], "Dispatch action");
+
+        // A foreign Antigravity MCP tool whose arguments happen to look like
+        // workspace_api keeps its authoritative `{server}_{tool}` name.
+        let agy_foreign = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "mcp-foreign-1",
+            "title": "Run mcp_python_execute",
+            "kind": "other",
+            "status": "pending",
+            "rawInput": {
+                "code": "print(1)",
+                "summary": "Run script",
+                "toolSummary": "Python run"
+            }
+        });
+        let Some(MappedUpdate::ToolCall(foreign_call)) =
+            session::map_session_update(&serde_json::from_value(agy_foreign).unwrap())
+        else {
+            panic!("tool call expected")
+        };
+        assert_eq!(foreign_call.tool_name, "python_execute");
+        assert!(foreign_call.name_authoritative);
         let mut unrelated = frame;
         unrelated.as_object_mut().unwrap().remove("_meta");
         let Some(MappedUpdate::ToolCall(call)) =
@@ -2359,6 +2507,45 @@ mod session_tests {
             session::derive_tool_name("mcp__server__", None),
             "mcp__server__"
         );
+    }
+
+    #[test]
+    fn derive_tool_name_rewrites_antigravity_mcp_titles() {
+        // Antigravity titles MCP tools `Run mcp_<server>_<tool>` (or bare
+        // `mcp_<server>_<tool>` / `Running mcp_...` / permission `?` suffix).
+        for title in [
+            "Run mcp_workspace-mcp_workspace_api",
+            "Running mcp_workspace-mcp_workspace_api",
+            "Run mcp_workspace-mcp_workspace_api?",
+            "mcp_workspace-mcp_workspace_api",
+            "Run mcp__workspace-mcp__workspace_api",
+            "Run mcp.workspace-mcp.workspace_api",
+        ] {
+            assert_eq!(
+                session::derive_tool_name(title, None),
+                "workspace_api",
+                "title={title}"
+            );
+        }
+        assert_eq!(
+            session::derive_tool_name("Run mcp_github_list_issues", None),
+            "github_list_issues"
+        );
+        assert_eq!(
+            session::derive_tool_name("mcp_github_list_issues", None),
+            "github_list_issues"
+        );
+        // Prose titles and malformed single-segment `mcp_` tokens pass through.
+        for title in [
+            "Run mcp_workspace-mcp_workspace_api now",
+            "Call mcp_github_list_issues",
+            "mcp_server",
+            "mcp_server_",
+            "mcp__server",
+            "Run update_steps",
+        ] {
+            assert_eq!(session::derive_tool_name(title, None), title);
+        }
     }
 
     #[test]
@@ -3040,6 +3227,46 @@ mod session_tests {
                 cost: None,
             }))
         );
+    }
+
+    /// `available_commands_update` reports whether `compact` is advertised
+    /// (intent-hq/intent#10787): claude-code, codex, pi and antigravity list
+    /// it; cursor and opencode do not. Other notifications are `None`.
+    #[test]
+    fn advertised_compact_command_reads_the_command_list() {
+        let commands = |names: &[&str]| IncomingNotification {
+            method: "session/update".to_string(),
+            params: json!({
+                "sessionId": "s",
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": names
+                        .iter()
+                        .map(|n| json!({ "name": n, "description": "", "input": null }))
+                        .collect::<Vec<_>>(),
+                },
+            }),
+        };
+        assert_eq!(
+            session::advertised_compact_command(&commands(&["goal", "compact", "review"])),
+            Some(true)
+        );
+        assert_eq!(
+            session::advertised_compact_command(&commands(&["init", "review"])),
+            Some(false)
+        );
+        assert_eq!(
+            session::advertised_compact_command(&commands(&[])),
+            Some(false)
+        );
+        let usage = IncomingNotification {
+            method: "session/update".to_string(),
+            params: json!({
+                "sessionId": "s",
+                "update": { "sessionUpdate": "usage_update", "used": 1, "size": 2 },
+            }),
+        };
+        assert_eq!(session::advertised_compact_command(&usage), None);
     }
 }
 
@@ -4076,15 +4303,13 @@ mod client_served_tests {
         use std::future::Future;
 
         struct GatedSink {
-            entered: tokio::sync::Notify,
-            release: tokio::sync::Notify,
+            pause: Arc<intentd_test_support::PausePoint>,
             events: Mutex<Vec<SinkEvent>>,
         }
         impl EventSink for GatedSink {
             fn publish(&self, event: SinkEvent) -> BoxFuture<'_, ()> {
                 Box::pin(async move {
-                    self.entered.notify_one();
-                    self.release.notified().await;
+                    self.pause.pause().await;
                     self.events.lock().unwrap().push(event);
                 })
             }
@@ -4092,8 +4317,7 @@ mod client_served_tests {
 
         let root = temp_dir();
         let sink = Arc::new(GatedSink {
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
+            pause: intentd_test_support::PausePoint::new("file:changed publish"),
             events: Mutex::new(Vec::new()),
         });
         let handler = ClientRequestHandler::new(
@@ -4124,7 +4348,7 @@ mod client_served_tests {
         });
 
         // Wait until the handler is inside the (suspended) sink publish.
-        sink.entered.notified().await;
+        sink.pause.wait_reached().await;
         // Cooperative yields: let the connection's writer task flush anything
         // that was enqueued before the publish started.
         for _ in 0..8 {
@@ -4145,7 +4369,7 @@ mod client_served_tests {
         }
 
         // Release the publish; only now may the response go out.
-        sink.release.notify_one();
+        sink.pause.release();
         let _conn = serve.await.unwrap();
         let resp = read_frame(&mut reader).await;
         assert_eq!(resp["id"], json!(7));
@@ -7644,6 +7868,10 @@ mod workspace_api_tool_tests {
         assert_eq!(params["repositoryName"], "intentd");
         assert_eq!(params["baseRef"], "main");
         assert_eq!(params["baseRef"], create["branch"]);
+        assert_eq!(
+            params["parentWorkspaceId"], "amber-forest",
+            "applying the card records the proposer as the parent"
+        );
         assert_eq!(params["initialAgent"]["prompt"], create["initialPrompt"]);
         assert_eq!(params["initialAgent"]["specialist"], "implementor");
         assert_eq!(params["initialAgent"]["metadata"]["isInitialAgent"], true);
@@ -9048,6 +9276,7 @@ mod wsapi3_bindings_tests {
                     mime_type: mime_type.to_string(),
                     data: "AAAA".to_string(),
                     size_kb: 1,
+                    original_name: None,
                 })
             })
         }
@@ -9913,6 +10142,14 @@ mod wsapi3_bindings_tests {
         let arr = v.as_array().unwrap();
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["id"], json!("n-1"));
+        assert_eq!(
+            arr[0]["link"],
+            json!("intent://local/amber-forest/note/n-1")
+        );
+        assert!(arr[0]["markdownLink"]
+            .as_str()
+            .unwrap()
+            .ends_with("](intent://local/amber-forest/note/n-1)"));
 
         let resp = call(&srv, "return await ws.note.list('blue');").await;
         let arr = body(&resp);
@@ -9930,6 +10167,9 @@ mod wsapi3_bindings_tests {
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["lineNumber"], json!(3));
         assert_eq!(arr[0]["status"], json!("todo"));
+        // Plain checkbox without a linked task note gets no link fields.
+        assert!(arr[0].get("link").is_none());
+        assert!(arr[0].get("markdownLink").is_none());
     }
 
     #[tokio::test]
@@ -10204,6 +10444,15 @@ mod wsapi3_bindings_tests {
         )
         .await;
         assert_eq!(resp["result"]["isError"], json!(false));
+        let v = body(&resp);
+        assert_eq!(
+            v["link"],
+            json!("intent://local/amber-forest/task/prereq-1")
+        );
+        assert_eq!(
+            v["markdownLink"],
+            json!("[Prereq](intent://local/amber-forest/task/prereq-1)")
+        );
         let calls = api.create_prereq_calls.lock().unwrap();
         assert_eq!(calls[0].2.as_deref(), Some("body"));
         assert_eq!(calls[0].3.as_deref(), Some("not_started"));
@@ -10829,6 +11078,11 @@ mod wsapi6_bindings_tests {
         let v = body(&resp);
         assert!(v.is_array());
         assert_eq!(v[0]["id"], json!("n-1"));
+        assert_eq!(v[0]["link"], json!("intent://local/sibling-1/note/n-1"));
+        assert!(v[0]["markdownLink"]
+            .as_str()
+            .unwrap()
+            .ends_with("](intent://local/sibling-1/note/n-1)"));
         assert_eq!(
             *api.cross_list_notes_calls.lock().unwrap(),
             vec!["sibling-1".to_string()]
@@ -11427,6 +11681,13 @@ mod wsapi4_bindings_tests {
         /// (sendToTask guard-path tests). Unset → `get_my_task` errors, so
         /// the guard falls through as on a resolution failure.
         task_assignee: Mutex<Option<String>>,
+        /// Agents `agent_is_busy` / `agent_is_steerable` report (agent steer
+        /// default-priority tests).
+        busy_agents: Mutex<Vec<String>>,
+        steerable_agents: Mutex<Vec<String>>,
+        /// When set, the next `priority: "steer"` send fails with
+        /// `SteerUnsupported` (the steerable-then-stopped race).
+        steer_unsupported_once: Mutex<bool>,
         /// When set, overrides the `agent_send_message` result (delivery-shape tests).
         agent_send_result: Mutex<Option<Value>>,
         /// When set, overrides the `agent_send_to_task` result (delivery-shape tests).
@@ -11498,8 +11759,10 @@ mod wsapi4_bindings_tests {
             waiting_on_pr_monitors: vec![],
             waiting_on_script_monitors: vec![],
             turn_in_flight: false,
+            steerable: false,
             last_stream_activity_at: None,
             context_usage: None,
+            compactable: false,
             stats: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
@@ -11524,6 +11787,8 @@ mod wsapi4_bindings_tests {
             pinned: false,
             effective_permission_policy: None,
             permission_policy: None,
+            goal: None,
+            goal_set_by: None,
             metadata: AgentMetadata {
                 attention_request_reason_truncated: false,
                 completion_report_truncated: false,
@@ -11542,6 +11807,7 @@ mod wsapi4_bindings_tests {
                 pending_proposals: Vec::new(),
                 proposal_resolutions: serde_json::Map::new(),
                 proposal_created_workspaces: serde_json::Map::new(),
+                secret_request_resolutions: serde_json::Map::new(),
                 last_seen_message_id: None,
                 is_initial_agent: None,
                 sponsor_agent_id: None,
@@ -11551,6 +11817,22 @@ mod wsapi4_bindings_tests {
     }
 
     impl WorkspaceApi for FakeApi {
+        fn agent_is_busy(&self, agent_id: AgentId) -> bool {
+            self.busy_agents
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|a| a == agent_id.as_str())
+        }
+
+        fn agent_is_steerable(&self, agent_id: AgentId) -> bool {
+            self.steerable_agents
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|a| a == agent_id.as_str())
+        }
+
         // Pin the `workspaceApi.*` output knobs to the legacy behavior (plain
         // pretty JSON, no size limit) so this fixture keeps asserting raw JSON
         // bodies; the TOON/limit paths are covered by
@@ -11760,6 +12042,8 @@ mod wsapi4_bindings_tests {
             self.agent_send_message_ids.lock().unwrap().push(message_id);
             let hold = self.agent_send_hold.lock().unwrap().clone();
             let error = self.agent_send_error.lock().unwrap().clone();
+            let steer_refused = priority.as_deref() == Some("steer")
+                && std::mem::take(&mut *self.steer_unsupported_once.lock().unwrap());
             let result = self
                 .agent_send_result
                 .lock()
@@ -11781,6 +12065,11 @@ mod wsapi4_bindings_tests {
                 ));
                 self.call_order.lock().unwrap().push("send");
                 self.agent_send_landed.notify_one();
+                if steer_refused {
+                    return Err(Error::SteerUnsupported {
+                        agent_id: agent_id.as_str().to_string(),
+                    });
+                }
                 if let Some(e) = error {
                     return Err(Error::Internal(e));
                 }
@@ -12429,6 +12718,11 @@ mod wsapi4_bindings_tests {
         assert_eq!(resp["result"]["isError"], json!(false));
         let v = body(&resp);
         assert_eq!(v["id"], json!("a-42"));
+        assert_eq!(v["link"], json!("intent://local/amber-forest/agent/a-42"));
+        assert!(v["markdownLink"]
+            .as_str()
+            .unwrap()
+            .ends_with("](intent://local/amber-forest/agent/a-42)"));
         assert_eq!(api.agent_get_calls.lock().unwrap()[0], "a-42");
         // The status result carries the merged (empty) queue view.
         assert_eq!(v["queueLength"], json!(0));
@@ -13528,6 +13822,88 @@ mod wsapi4_bindings_tests {
         assert_eq!(calls[2].2.as_deref(), Some("interrupt"));
     }
 
+    /// Agent steer (PROTOCOL §5.5): an omitted priority steers a busy
+    /// steerable target and interrupts a busy target that cannot steer or
+    /// an idle one.
+    #[tokio::test]
+    async fn agent_send_default_steers_a_busy_steerable_target() {
+        let (srv, api) = server();
+        api.busy_agents
+            .lock()
+            .unwrap()
+            .extend(["a-1".to_string(), "a-2".to_string()]);
+        api.steerable_agents
+            .lock()
+            .unwrap()
+            .extend(["a-1".to_string(), "a-3".to_string()]);
+        for target in ["a-1", "a-2", "a-3"] {
+            let resp = call(
+                &srv,
+                &format!("return await ws.agent.send('{target}', 'hi');"),
+            )
+            .await;
+            assert_eq!(resp["result"]["isError"], json!(false), "{target}");
+        }
+        let resp = call(
+            &srv,
+            "return await ws.agent.send('a-1', 'hi', 'interrupt');",
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(false));
+        let resp = call(&srv, "return await ws.agent.send('a-2', 'hi', 'steer');").await;
+        assert_eq!(resp["result"]["isError"], json!(false));
+        let calls = api.agent_send_calls.lock().unwrap();
+        let priorities: Vec<_> = calls.iter().map(|c| c.2.as_deref()).collect();
+        assert_eq!(
+            priorities,
+            [
+                Some("steer"),
+                Some("interrupt"),
+                Some("interrupt"),
+                Some("interrupt"),
+                Some("steer"),
+            ]
+        );
+    }
+
+    /// A default steer that loses the race with the provider stopping is
+    /// retried once as an interrupt; an explicit steer surfaces the refusal.
+    #[tokio::test]
+    async fn agent_send_default_steer_falls_back_to_interrupt_when_refused() {
+        let (srv, api) = server();
+        api.busy_agents.lock().unwrap().push("a-1".to_string());
+        api.steerable_agents.lock().unwrap().push("a-1".to_string());
+        *api.steer_unsupported_once.lock().unwrap() = true;
+        let resp = call(&srv, "return await ws.agent.send('a-1', 'hi');").await;
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        {
+            let calls = api.agent_send_calls.lock().unwrap();
+            let priorities: Vec<_> = calls.iter().map(|c| c.2.as_deref()).collect();
+            assert_eq!(priorities, [Some("steer"), Some("interrupt")]);
+        }
+        *api.steer_unsupported_once.lock().unwrap() = true;
+        let resp = call(&srv, "return await ws.agent.send('a-1', 'hi', 'steer');").await;
+        assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+        assert!(text(&resp).contains("cannot be steered"), "{resp}");
+    }
+
+    /// `sendToTask` resolves the default against the task's assignee.
+    #[tokio::test]
+    async fn agent_send_to_task_default_steers_a_busy_steerable_assignee() {
+        let (srv, api) = server();
+        *api.task_assignee.lock().unwrap() = Some("a-1".to_string());
+        api.busy_agents.lock().unwrap().push("a-1".to_string());
+        api.steerable_agents.lock().unwrap().push("a-1".to_string());
+        let resp = call(&srv, "return await ws.agent.sendToTask('tn-1', 'hi');").await;
+        assert_eq!(resp["result"]["isError"], json!(false));
+        api.steerable_agents.lock().unwrap().clear();
+        let resp = call(&srv, "return await ws.agent.sendToTask('tn-1', 'hi');").await;
+        assert_eq!(resp["result"]["isError"], json!(false));
+        let calls = api.agent_send_to_task_calls.lock().unwrap();
+        assert_eq!(calls[0].2.as_deref(), Some("steer"));
+        assert_eq!(calls[1].2.as_deref(), Some("interrupt"));
+    }
+
     #[tokio::test]
     async fn agent_send_with_caller_registers_sub1_watch() {
         let (srv, api) = server_with_caller("caller-1");
@@ -13559,272 +13935,108 @@ mod wsapi4_bindings_tests {
         assert!(text(&resp).contains("message is required"));
     }
 
-    /// Agent-to-agent sends carry the `agent_message` sender-attribution
-    /// metadata (`fromAgentId` + `fromAgentName` resolved via `agent_get`).
+    /// The bindings pass explicit `messageMetadata` through untouched and
+    /// add no sender of their own: the service names the bound caller
+    /// (`attribute_turn_sender`, covered by intent-services
+    /// `sender_attribution_tests`), so a binding cannot attach half of it.
     #[tokio::test]
-    async fn agent_send_with_caller_tags_sender_metadata() {
-        let (srv, api) = server_with_caller("caller-1");
-        let resp = call(&srv, "return await ws.agent.send('a-1', 'hi');").await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_calls.lock().unwrap();
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "agent_message",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
+    async fn agent_sends_pass_explicit_metadata_through_untagged() {
+        for (caller, script, explicit) in [
+            (true, "return await ws.agent.send('a-1', 'hi');", None),
+            (
+                true,
+                "return await ws.agent.send('a-1', 'hi', null, { type: 'custom', fromAgentId: 'agent-victim' });",
+                Some(json!({ "type": "custom", "fromAgentId": "agent-victim" })),
+            ),
+            (false, "return await ws.agent.send('a-1', 'hi');", None),
+            (true, "return await ws.agent.create('child', 'go');", None),
+            (
+                true,
+                "return await ws.agent.create('child', 'go', { messageMetadata: { type: 'custom' } });",
+                Some(json!({ "type": "custom" })),
+            ),
+        ] {
+            let (srv, api) = if caller {
+                server_with_caller("caller-1")
+            } else {
+                server()
+            };
+            let resp = call(&srv, script).await;
+            assert_eq!(resp["result"]["isError"], json!(false), "{script}");
+            let calls = api.agent_send_calls.lock().unwrap();
+            assert_eq!(calls[0].3, explicit, "{script}");
+        }
+        for (caller, script, explicit) in [
+            (
+                true,
+                "return await ws.agent.sendToTask('tn-1', 'hi');",
+                None,
+            ),
+            (
+                true,
+                "return await ws.agent.sendToTask('tn-1', 'hi', null, { type: 'custom' });",
+                Some(json!({ "type": "custom" })),
+            ),
+            (
+                false,
+                "return await ws.agent.sendToTask('tn-1', 'hi');",
+                None,
+            ),
+        ] {
+            let (srv, api) = if caller {
+                server_with_caller("caller-1")
+            } else {
+                server()
+            };
+            let resp = call(&srv, script).await;
+            assert_eq!(resp["result"]["isError"], json!(false), "{script}");
+            let calls = api.agent_send_to_task_calls.lock().unwrap();
+            assert_eq!(calls[0].3, explicit, "{script}");
+        }
+        for (caller, script, explicit) in [
+            (
+                true,
+                "return await ws.agent.wakeOrCreate('tn-1', 'ctx');",
+                None,
+            ),
+            (
+                true,
+                "return await ws.agent.wakeOrCreate('tn-1', 'ctx', null, { type: 'custom' });",
+                Some(json!({ "type": "custom" })),
+            ),
+            (
+                false,
+                "return await ws.agent.wakeOrCreate('tn-1', 'ctx');",
+                None,
+            ),
+        ] {
+            let (srv, api) = if caller {
+                server_with_caller("caller-1")
+            } else {
+                server()
+            };
+            let resp = call(&srv, script).await;
+            assert_eq!(resp["result"]["isError"], json!(false), "{script}");
+            let calls = api.agent_wake_or_create_calls.lock().unwrap();
+            assert_eq!(calls[0].3, explicit, "{script}");
+        }
     }
 
-    /// The attribution schema stays stable when the caller name lookup fails:
-    /// `fromAgentName` is present but `null`, never omitted.
+    /// `wakeOrCreate` reads the caller once, for the depth guard; `runsOn`
+    /// reads the woken agent separately.
     #[tokio::test]
-    async fn agent_send_name_lookup_failure_keeps_null_from_agent_name() {
-        let (srv, api) = server_with_caller("caller-1");
-        *api.agent_get_error.lock().unwrap() = Some("agent not found".to_string());
-        let resp = call(&srv, "return await ws.agent.send('a-1', 'hi');").await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_calls.lock().unwrap();
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "agent_message",
-                "fromAgentId": "caller-1",
-                "fromAgentName": null,
-            }))
-        );
-    }
-
-    /// Caller-less (FE/RPC front door) sends stay untagged — human sends must
-    /// not grow an `agent_message` block.
-    #[tokio::test]
-    async fn agent_send_without_caller_has_no_sender_metadata() {
-        let (srv, api) = server();
-        let resp = call(&srv, "return await ws.agent.send('a-1', 'hi');").await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_calls.lock().unwrap();
-        assert_eq!(calls[0].3, None);
-    }
-
-    /// `sendToTask` threads the same sender-attribution metadata through the
-    /// new `agent_send_to_task` metadata parameter.
-    #[tokio::test]
-    async fn agent_send_to_task_with_caller_tags_sender_metadata() {
-        let (srv, api) = server_with_caller("caller-1");
-        let resp = call(&srv, "return await ws.agent.sendToTask('tn-1', 'hi');").await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_to_task_calls.lock().unwrap();
-        assert_eq!(calls[0].0, "tn-1");
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "agent_message",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
-    }
-
-    #[tokio::test]
-    async fn agent_send_to_task_without_caller_has_no_sender_metadata() {
-        let (srv, api) = server();
-        let resp = call(&srv, "return await ws.agent.sendToTask('tn-1', 'hi');").await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_to_task_calls.lock().unwrap();
-        assert_eq!(calls[0].3, None);
-    }
-
-    /// `create()`'s initial-message delivery to the child is also an
-    /// agent-originated send and carries the same attribution block.
-    #[tokio::test]
-    async fn agent_create_initial_message_tags_sender_metadata() {
-        let (srv, api) = server_with_caller("caller-1");
-        let resp = call(&srv, "return await ws.agent.create('child', 'go');").await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_calls.lock().unwrap();
-        assert_eq!(calls[0].0, "child-1");
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "agent_message",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
-    }
-
-    /// Explicit `messageMetadata` on `send` keeps its own fields, but the
-    /// attribution fields are daemon-stamped — the guard/ownership key
-    /// (`fromAgentId`) can be neither omitted nor spoofed by the caller.
-    #[tokio::test]
-    async fn agent_send_explicit_metadata_merged_with_stamped_attribution() {
-        let (srv, api) = server_with_caller("caller-1");
-        let resp = call(
-            &srv,
-            "return await ws.agent.send('a-1', 'hi', null, { type: 'custom', reason: 'x' });",
-        )
-        .await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_calls.lock().unwrap();
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "custom",
-                "reason": "x",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
-    }
-
-    /// A spoofed `fromAgentId` in explicit metadata is overwritten with the
-    /// real caller identity — attribution is daemon-stamped, never trusted.
-    #[tokio::test]
-    async fn agent_send_spoofed_from_agent_id_is_overwritten() {
-        let (srv, api) = server_with_caller("caller-1");
-        let resp = call(
-            &srv,
-            "return await ws.agent.send('a-1', 'hi', null, { fromAgentId: 'agent-victim', fromAgentName: 'Victim' });",
-        )
-        .await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_calls.lock().unwrap();
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
-    }
-
-    /// Explicit `messageMetadata` on `sendToTask` keeps its own fields with
-    /// the attribution fields daemon-stamped.
-    #[tokio::test]
-    async fn agent_send_to_task_explicit_metadata_merged_with_stamped_attribution() {
-        let (srv, api) = server_with_caller("caller-1");
-        let resp = call(
-            &srv,
-            "return await ws.agent.sendToTask('tn-1', 'hi', null, { type: 'custom' });",
-        )
-        .await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_to_task_calls.lock().unwrap();
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "custom",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
-    }
-
-    /// Explicit `messageMetadata` in `create()` opts keeps its own fields on
-    /// the kickoff delivery, with the attribution fields daemon-stamped.
-    #[tokio::test]
-    async fn agent_create_explicit_metadata_merged_with_stamped_attribution() {
-        let (srv, api) = server_with_caller("caller-1");
-        let resp = call(
-            &srv,
-            "return await ws.agent.create('child', 'go', { messageMetadata: { type: 'custom' } });",
-        )
-        .await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_calls.lock().unwrap();
-        assert_eq!(calls[0].0, "child-1");
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "custom",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
-    }
-
-    /// `wakeOrCreate`'s delivered context message is an agent-originated send
-    /// and must carry the same `agent_message` attribution block as `send` /
-    /// `sendToTask` (monorepo#1015). The caller name is reused from the
-    /// depth-guard lookup — no second `agent_get` round-trip.
-    #[tokio::test]
-    async fn agent_wake_or_create_with_caller_tags_sender_metadata() {
+    async fn agent_wake_or_create_reads_the_caller_once() {
         let (srv, api) = server_with_caller("caller-1");
         let resp = call(&srv, "return await ws.agent.wakeOrCreate('tn-1', 'ctx');").await;
         assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_wake_or_create_calls.lock().unwrap();
-        assert_eq!(calls[0].0, "tn-1");
-        assert_eq!(calls[0].1, "ctx");
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "agent_message",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
-        // One caller lookup (depth guard + attribution); `runsOn` reads the
-        // woken agent separately.
         assert_eq!(
             *api.agent_get_calls.lock().unwrap(),
             vec!["caller-1".to_string(), "agent-woken".to_string()]
         );
     }
 
-    /// Explicit `messageMetadata` on `wakeOrCreate` (new optional 4th arg)
-    /// keeps its own fields with the attribution fields daemon-stamped.
-    #[tokio::test]
-    async fn agent_wake_or_create_explicit_metadata_merged_with_stamped_attribution() {
-        let (srv, api) = server_with_caller("caller-1");
-        let resp = call(
-            &srv,
-            "return await ws.agent.wakeOrCreate('tn-1', 'ctx', null, { type: 'custom' });",
-        )
-        .await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_wake_or_create_calls.lock().unwrap();
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "custom",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
-    }
-
-    /// Caller-less (FE/RPC front door) wakes stay untagged.
-    #[tokio::test]
-    async fn agent_wake_or_create_without_caller_has_no_sender_metadata() {
-        let (srv, api) = server();
-        let resp = call(&srv, "return await ws.agent.wakeOrCreate('tn-1', 'ctx');").await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_wake_or_create_calls.lock().unwrap();
-        assert_eq!(calls[0].3, None);
-    }
-
-    /// The attribution schema stays stable when the depth-guard name lookup
-    /// fails: `fromAgentName` is present but `null`, never omitted.
-    #[tokio::test]
-    async fn agent_wake_or_create_name_lookup_failure_keeps_null_from_agent_name() {
-        let (srv, api) = server_with_caller("caller-1");
-        *api.agent_get_error.lock().unwrap() = Some("agent not found".to_string());
-        let resp = call(&srv, "return await ws.agent.wakeOrCreate('tn-1', 'ctx');").await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_wake_or_create_calls.lock().unwrap();
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "agent_message",
-                "fromAgentId": "caller-1",
-                "fromAgentName": null,
-            }))
-        );
-    }
-
     /// The three-arg `wakeOrCreate` form stays green: `model` still threads
-    /// through with the auto-tag applied.
+    /// through.
     #[tokio::test]
     async fn agent_wake_or_create_three_arg_form_threads_model() {
         let (srv, api) = server_with_caller("caller-1");
@@ -13836,7 +14048,6 @@ mod wsapi4_bindings_tests {
         assert_eq!(resp["result"]["isError"], json!(false));
         let calls = api.agent_wake_or_create_calls.lock().unwrap();
         assert_eq!(calls[0].2.as_deref(), Some("opus"));
-        assert_eq!(calls[0].3.as_ref().unwrap()["type"], json!("agent_message"));
     }
 
     /// `placement` reaches every create seam unchanged; `null` and invalid
@@ -14157,9 +14368,70 @@ mod wsapi4_bindings_tests {
         )
         .await;
         assert_eq!(resp["result"]["isError"], json!(false));
+        let v = body(&resp);
+        assert_eq!(
+            v["link"],
+            json!("intent://local/amber-forest/agent/child-1")
+        );
+        assert_eq!(
+            v["markdownLink"],
+            json!("[child](intent://local/amber-forest/agent/child-1)")
+        );
         let calls = api.agent_delegate_calls.lock().unwrap();
         assert_eq!(calls[0].0.as_deref(), Some("after_all"));
         assert_eq!(calls[0].1.as_deref(), Some("coord-1"));
+    }
+
+    #[tokio::test]
+    async fn agent_create_batch_delegate_wake_and_list_include_links() {
+        let (srv, _api) = server_with_caller("coord-1");
+
+        let created = body(&call(&srv, "return await ws.agent.create('Worker', 'do it');").await);
+        let created_id = created["agentId"].as_str().unwrap();
+        assert_eq!(
+            created["link"],
+            format!("intent://local/amber-forest/agent/{created_id}")
+        );
+        assert!(created["markdownLink"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!(
+                "](intent://local/amber-forest/agent/{created_id})"
+            )));
+
+        let batch = body(&call(&srv, "return await ws.agent.delegate({ tasks: ['t-1'] });").await);
+        assert!(batch.get("link").is_none());
+        assert_eq!(
+            batch["tasks"][0]["link"],
+            json!("intent://local/amber-forest/agent/child-1")
+        );
+        assert_eq!(
+            batch["tasks"][0]["markdownLink"],
+            json!("[Agent](intent://local/amber-forest/agent/child-1)")
+        );
+
+        let woken = body(&call(&srv, "return await ws.agent.wakeOrCreate('tn-1', 'go');").await);
+        assert_eq!(
+            woken["link"],
+            json!("intent://local/amber-forest/agent/agent-woken")
+        );
+        assert_eq!(
+            woken["markdownLink"],
+            json!("[Agent](intent://local/amber-forest/agent/agent-woken)")
+        );
+
+        let list = body(&call(&srv, "return await ws.agent.list();").await);
+        for row in list.as_array().unwrap() {
+            let id = row["id"].as_str().unwrap();
+            assert_eq!(
+                row["link"],
+                format!("intent://local/amber-forest/agent/{id}")
+            );
+            assert!(row["markdownLink"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("](intent://local/amber-forest/agent/{id})")));
+        }
     }
 
     #[tokio::test]
@@ -14463,20 +14735,13 @@ mod wsapi4_bindings_tests {
             "caller message follows the preamble"
         );
 
-        // Delivered kickoff == persisted `initialMessage` (parity), with the
-        // daemon-stamped sender attribution.
+        // Delivered kickoff == persisted `initialMessage` (parity); the
+        // service names the sender.
         let sends = api.agent_send_calls.lock().unwrap();
         assert_eq!(sends.len(), 1);
         assert_eq!(sends[0].0, "child-1");
         assert_eq!(sends[0].1, kickoff);
-        assert_eq!(
-            sends[0].3,
-            Some(json!({
-                "type": "agent_message",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
+        assert_eq!(sends[0].3, None);
 
         // Independence: no completion watch of any kind for the sponsor.
         assert_eq!(*api.agent_watch_completion_calls.lock().unwrap(), 0);
@@ -15285,8 +15550,10 @@ mod workspace_apply_proposal_tests {
             waiting_on_pr_monitors: vec![],
             waiting_on_script_monitors: vec![],
             turn_in_flight: true,
+            steerable: false,
             last_stream_activity_at: None,
             context_usage: None,
+            compactable: false,
             stats: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
@@ -15311,6 +15578,8 @@ mod workspace_apply_proposal_tests {
             pinned: false,
             effective_permission_policy: None,
             permission_policy: None,
+            goal: None,
+            goal_set_by: None,
             metadata: AgentMetadata {
                 attention_request_reason_truncated: false,
                 completion_report_truncated: false,
@@ -15329,6 +15598,7 @@ mod workspace_apply_proposal_tests {
                 pending_proposals: pending,
                 proposal_resolutions: resolutions,
                 proposal_created_workspaces: serde_json::Map::new(),
+                secret_request_resolutions: serde_json::Map::new(),
                 last_seen_message_id: None,
                 is_initial_agent: None,
                 sponsor_agent_id: None,
@@ -16781,6 +17051,7 @@ mod cursor_tool_mapping {
             output: None,
             status: "started",
             keeps_status: false,
+            edit_lines: None,
         };
         session::apply_cursor_tool_names(&mut call);
         assert_eq!(call.tool_name, "workspace_api");

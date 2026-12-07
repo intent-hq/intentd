@@ -4,6 +4,11 @@
 //! system prompt. Each row pins the bytes (length + SHA-256) of five
 //! variants joined: top-level, sub-agent, chief, top-level with remote
 //! placement text, and a plain folder with placement text (dropped there).
+//!
+//! Refresh every table here (together with context ceilings and the condensed
+//! budget) after an additive bound `ws.*` command or all-version fix with
+//! `make update-surface-goldens` (low-level:
+//! `INTENTD_UPDATE_GOLDENS=1 make test-select E='test(session_surface_goldens)'`).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -16,6 +21,7 @@ use intent_providers::ProviderConfig;
 use sha2::{Digest, Sha256};
 
 use crate::session_surfaces::SessionSurfaces;
+use crate::test_support::golden_rows::{self, Field};
 use crate::test_support::goldens::{seed_agent, setup};
 use crate::Services;
 
@@ -26,85 +32,92 @@ const FROZEN_VERSIONS: &[&str] = &["3.8", "3.9"];
 const FROZEN_SURFACES: &[(&str, usize, &str, usize, &str)] = &[
     (
         "auggie",
-        447_917,
-        "1cf3963626257b74f755d2af03756a77ed4b0e123b59a4585931be84444eb941",
+        477_137,
+        "b99a2c7db798e86e69ca85378323f296f9a55ae6bca754c01740922115177dc9",
         128_784,
         "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
     ),
     (
         "claude-code",
-        9_486,
-        "3493bceb2c12efa2442451acb19eb4523d1797d4acbc562f4d5142127e455ad9",
-        249_230,
-        "8d2aac95de65d9aabeb962cc6305f2bafd24f7c854c26edc94319b9e992c2531",
+        9_527,
+        "383f2f93e47a0c71d326b3e8e2c996b4ec153d5468109e1f77ba8e763b7e3f16",
+        256_111,
+        "c020329d883f5f4d3e10f08e4ca704cc998c5d3fa170b16c90921ba6599678d9",
     ),
     (
         "codex",
-        447_917,
-        "1cf3963626257b74f755d2af03756a77ed4b0e123b59a4585931be84444eb941",
+        477_137,
+        "b99a2c7db798e86e69ca85378323f296f9a55ae6bca754c01740922115177dc9",
         128_784,
         "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
     ),
     (
         "cortex",
-        447_917,
-        "1cf3963626257b74f755d2af03756a77ed4b0e123b59a4585931be84444eb941",
+        477_137,
+        "b99a2c7db798e86e69ca85378323f296f9a55ae6bca754c01740922115177dc9",
         128_784,
         "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
     ),
     (
         "opencode",
-        447_917,
-        "1cf3963626257b74f755d2af03756a77ed4b0e123b59a4585931be84444eb941",
+        477_137,
+        "b99a2c7db798e86e69ca85378323f296f9a55ae6bca754c01740922115177dc9",
         128_784,
         "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
     ),
     (
         "unsloth",
-        447_917,
-        "1cf3963626257b74f755d2af03756a77ed4b0e123b59a4585931be84444eb941",
+        477_137,
+        "b99a2c7db798e86e69ca85378323f296f9a55ae6bca754c01740922115177dc9",
         128_784,
         "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
     ),
     (
         "pi",
-        447_917,
-        "1cf3963626257b74f755d2af03756a77ed4b0e123b59a4585931be84444eb941",
+        477_137,
+        "b99a2c7db798e86e69ca85378323f296f9a55ae6bca754c01740922115177dc9",
         128_784,
         "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
     ),
     (
         "droid",
-        9_486,
-        "3493bceb2c12efa2442451acb19eb4523d1797d4acbc562f4d5142127e455ad9",
-        249_230,
-        "8d2aac95de65d9aabeb962cc6305f2bafd24f7c854c26edc94319b9e992c2531",
+        9_527,
+        "383f2f93e47a0c71d326b3e8e2c996b4ec153d5468109e1f77ba8e763b7e3f16",
+        256_111,
+        "c020329d883f5f4d3e10f08e4ca704cc998c5d3fa170b16c90921ba6599678d9",
     ),
     (
         "grok",
-        9_486,
-        "3493bceb2c12efa2442451acb19eb4523d1797d4acbc562f4d5142127e455ad9",
-        249_230,
-        "8d2aac95de65d9aabeb962cc6305f2bafd24f7c854c26edc94319b9e992c2531",
+        9_527,
+        "383f2f93e47a0c71d326b3e8e2c996b4ec153d5468109e1f77ba8e763b7e3f16",
+        256_111,
+        "c020329d883f5f4d3e10f08e4ca704cc998c5d3fa170b16c90921ba6599678d9",
     ),
     (
         "antigravity",
-        447_917,
-        "1cf3963626257b74f755d2af03756a77ed4b0e123b59a4585931be84444eb941",
+        477_137,
+        "b99a2c7db798e86e69ca85378323f296f9a55ae6bca754c01740922115177dc9",
         128_784,
         "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
     ),
     (
         "cursor",
-        447_917,
-        "1cf3963626257b74f755d2af03756a77ed4b0e123b59a4585931be84444eb941",
+        477_137,
+        "b99a2c7db798e86e69ca85378323f296f9a55ae6bca754c01740922115177dc9",
         129_924,
         "220273303306a122e130b914bd99d4067fa16d8536f3840210ce6d24576633b5",
     ),
     (
+        "dsh",
+        477_137,
+        "b99a2c7db798e86e69ca85378323f296f9a55ae6bca754c01740922115177dc9",
+        128_784,
+        "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
+    ),
+    (
         "mock",
-        447_917,
-        "1cf3963626257b74f755d2af03756a77ed4b0e123b59a4585931be84444eb941",
+        477_137,
+        "b99a2c7db798e86e69ca85378323f296f9a55ae6bca754c01740922115177dc9",
         128_784,
         "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
     ),
@@ -114,17 +127,62 @@ const RULES: &str = "# Repo rules\n\nKeep changes small.\n";
 const PLACEMENT: &str = "Remote placement (experimental): fixture machine list.\n";
 const SEPARATOR: &str = "\n\u{0}\n";
 
-/// `n` with `_` thousands separators, as the table spells it.
-fn grouped(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push('_');
-        }
-        out.push(digit);
+const SOURCE: &str = "src/session_surface_goldens.rs";
+const UPDATE_COMMAND: &str = "make update-surface-goldens";
+
+type Row<'a> = (&'a str, usize, &'a str, usize, &'a str);
+
+fn table_source<'a>(rows: impl IntoIterator<Item = Row<'a>>) -> String {
+    golden_rows::rows_source(rows.into_iter().map(|row| {
+        vec![
+            Field::Str(row.0),
+            Field::Count(row.1),
+            Field::Str(row.2),
+            Field::Count(row.3),
+            Field::Str(row.4),
+        ]
+    }))
+}
+
+/// Compares `actual` with `table`, or rewrites `table` under
+/// `INTENTD_UPDATE_GOLDENS=1`. On a difference, returns what differs: the
+/// ids whose row is missing or changed and the ids of stale rows, or else
+/// the row order (the table follows the provider registry) or a duplicate.
+fn check_table(
+    name: &str,
+    table: &[Row<'static>],
+    actual: &[(&str, usize, String, usize, String)],
+) -> Option<String> {
+    let actual: Vec<Row> = actual
+        .iter()
+        .map(|row| (row.0, row.1, row.2.as_str(), row.3, row.4.as_str()))
+        .collect();
+    let body = table_source(actual.iter().copied());
+    if golden_rows::updating() {
+        golden_rows::rewrite_table(SOURCE, name, &body);
+        return None;
     }
-    out
+    if body == table_source(table.iter().copied()) {
+        return None;
+    }
+    let changed: Vec<&str> = actual
+        .iter()
+        .filter(|row| table.iter().find(|r| r.0 == row.0) != Some(*row))
+        .map(|row| row.0)
+        .collect();
+    let stale: Vec<&str> = table
+        .iter()
+        .filter(|row| actual.iter().all(|r| r.0 != row.0))
+        .map(|row| row.0)
+        .collect();
+    let what = if changed.is_empty() && stale.is_empty() {
+        "rows out of provider order, or duplicated".to_owned()
+    } else {
+        format!("changed rows {changed:?}, stale rows {stale:?}")
+    };
+    // The measured table, so a deliberate change can be pasted from a CI
+    // log without a local test run.
+    Some(format!("{what}; measured {name} table:\n{body}\n"))
 }
 
 fn sha256_hex(text: &str) -> String {
@@ -134,6 +192,15 @@ fn sha256_hex(text: &str) -> String {
             let _ = write!(hex, "{byte:02x}");
             hex
         })
+}
+
+/// The features of a session created before secret requests turned on by
+/// default: its snapshot has no `secretRequests` key, which reads as off.
+fn frozen_session_features() -> AgentFeaturesSettings {
+    AgentFeaturesSettings {
+        secret_requests: false,
+        ..AgentFeaturesSettings::default()
+    }
 }
 
 /// One variant's `(tool description, system prompt)`, built the way a spawn
@@ -147,7 +214,7 @@ pub(crate) async fn variant(
     plain_folder: bool,
 ) -> (String, String) {
     let is_sub_agent = session.parent_agent_id.is_some();
-    let features = AgentFeaturesSettings::default();
+    let features = frozen_session_features();
     let surfaces = SessionSurfaces::new(session, provider);
     let api: Arc<dyn WorkspaceApi> = Arc::new(services.clone());
     let server = surfaces.configure(
@@ -208,7 +275,7 @@ pub(crate) fn workspace_api_surfaces_for(
         let api: Arc<dyn WorkspaceApi> = Arc::new(services.clone());
         let server = surfaces.configure(
             WorkspaceMcpServer::for_agent_type(api, session.workspace_id.clone(), "interactive")
-                .with_agent_features(AgentFeaturesSettings::default())
+                .with_agent_features(frozen_session_features())
                 .with_sub_agent(session.parent_agent_id.is_some())
                 .with_remote_placement_help(placement.map(str::to_owned))
                 .with_plain_folder(plain_folder),
@@ -224,8 +291,8 @@ pub(crate) fn workspace_api_surfaces_for(
 const V3_10_WORKSPACE_API: &[(&str, usize, &str, usize, &str)] = &[
     (
         "auggie",
-        53_682,
-        "ca772899fed8e6f67a35e32985d3b29ffd7986b6d9314971d49a71a693a626b0",
+        55_479,
+        "69c04b4e1ab9789ca0ed4ce44bd69fe3d376f8740733890339563a6c6c21e8aa",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
@@ -233,41 +300,41 @@ const V3_10_WORKSPACE_API: &[(&str, usize, &str, usize, &str)] = &[
         "claude-code",
         4_682,
         "7e0084a973e2675cb00e155af601296de3a1ac373611d5a9b8a7b77146f9a643",
-        49_912,
-        "8efa3e17cef27530073d1d0e39b243f7b62af2a93e24f22eb94032d1dccd5651",
+        51_709,
+        "81d8b5cd39cedabc8c24fec0ea1c68629bd5ec97b136f18279f2b4a86e5f4dec",
     ),
     (
         "codex",
-        53_682,
-        "ca772899fed8e6f67a35e32985d3b29ffd7986b6d9314971d49a71a693a626b0",
+        55_479,
+        "69c04b4e1ab9789ca0ed4ce44bd69fe3d376f8740733890339563a6c6c21e8aa",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
     (
         "cortex",
-        53_682,
-        "ca772899fed8e6f67a35e32985d3b29ffd7986b6d9314971d49a71a693a626b0",
+        55_479,
+        "69c04b4e1ab9789ca0ed4ce44bd69fe3d376f8740733890339563a6c6c21e8aa",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
     (
         "opencode",
-        53_682,
-        "ca772899fed8e6f67a35e32985d3b29ffd7986b6d9314971d49a71a693a626b0",
+        55_479,
+        "69c04b4e1ab9789ca0ed4ce44bd69fe3d376f8740733890339563a6c6c21e8aa",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
     (
         "unsloth",
-        53_682,
-        "ca772899fed8e6f67a35e32985d3b29ffd7986b6d9314971d49a71a693a626b0",
+        55_479,
+        "69c04b4e1ab9789ca0ed4ce44bd69fe3d376f8740733890339563a6c6c21e8aa",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
     (
         "pi",
-        53_682,
-        "ca772899fed8e6f67a35e32985d3b29ffd7986b6d9314971d49a71a693a626b0",
+        55_479,
+        "69c04b4e1ab9789ca0ed4ce44bd69fe3d376f8740733890339563a6c6c21e8aa",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
@@ -275,34 +342,41 @@ const V3_10_WORKSPACE_API: &[(&str, usize, &str, usize, &str)] = &[
         "droid",
         4_682,
         "7e0084a973e2675cb00e155af601296de3a1ac373611d5a9b8a7b77146f9a643",
-        49_912,
-        "8efa3e17cef27530073d1d0e39b243f7b62af2a93e24f22eb94032d1dccd5651",
+        51_709,
+        "81d8b5cd39cedabc8c24fec0ea1c68629bd5ec97b136f18279f2b4a86e5f4dec",
     ),
     (
         "grok",
         4_682,
         "7e0084a973e2675cb00e155af601296de3a1ac373611d5a9b8a7b77146f9a643",
-        49_912,
-        "8efa3e17cef27530073d1d0e39b243f7b62af2a93e24f22eb94032d1dccd5651",
+        51_709,
+        "81d8b5cd39cedabc8c24fec0ea1c68629bd5ec97b136f18279f2b4a86e5f4dec",
     ),
     (
         "antigravity",
-        53_682,
-        "ca772899fed8e6f67a35e32985d3b29ffd7986b6d9314971d49a71a693a626b0",
+        55_479,
+        "69c04b4e1ab9789ca0ed4ce44bd69fe3d376f8740733890339563a6c6c21e8aa",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
     (
         "cursor",
-        53_682,
-        "ca772899fed8e6f67a35e32985d3b29ffd7986b6d9314971d49a71a693a626b0",
+        55_479,
+        "69c04b4e1ab9789ca0ed4ce44bd69fe3d376f8740733890339563a6c6c21e8aa",
+        12,
+        "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
+    ),
+    (
+        "dsh",
+        55_479,
+        "69c04b4e1ab9789ca0ed4ce44bd69fe3d376f8740733890339563a6c6c21e8aa",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
     (
         "mock",
-        53_682,
-        "ca772899fed8e6f67a35e32985d3b29ffd7986b6d9314971d49a71a693a626b0",
+        55_479,
+        "69c04b4e1ab9789ca0ed4ce44bd69fe3d376f8740733890339563a6c6c21e8aa",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
@@ -315,7 +389,6 @@ const V3_10_WORKSPACE_API: &[(&str, usize, &str, usize, &str)] = &[
 async fn v3_10_workspace_api_surfaces() {
     let (_db, _dir, services, session) = fixture().await;
     let mut actual = Vec::new();
-    let mut mismatches = Vec::new();
     for provider in intent_providers::config::ACP_PROVIDERS {
         let (tool, reference) = workspace_api_surfaces_for(&services, &session, "3.10", provider);
         assert_eq!(
@@ -324,35 +397,39 @@ async fn v3_10_workspace_api_surfaces() {
             "{}: the reference lives in exactly one place",
             provider.id
         );
-        let row = (
+        actual.push((
             provider.id,
             tool.len(),
             sha256_hex(&tool),
             reference.len(),
             sha256_hex(&reference),
-        );
-        if V3_10_WORKSPACE_API.iter().find(|r| r.0 == provider.id)
-            != Some(&(row.0, row.1, row.2.as_str(), row.3, row.4.as_str()))
-        {
-            mismatches.push(provider.id);
-        }
-        actual.push(format!(
-            "    (\"{}\", {}, \"{}\", {}, \"{}\"),",
-            row.0,
-            grouped(row.1),
-            row.2,
-            grouped(row.3),
-            row.4
         ));
     }
-    assert!(
-        mismatches.is_empty() && V3_10_WORKSPACE_API.len() == actual.len(),
-        "harness 3.10 workspace_api surfaces changed for {mismatches:?}. 3.12 reuses these \
-         surfaces, so live sessions carry this text: change it only as a deliberate all-session fix \
-         or move the change to a new harness version, then paste the rows into \
-         `V3_10_WORKSPACE_API`:\n{}",
-        actual.join("\n")
-    );
+    if let Some(diff) = check_table("V3_10_WORKSPACE_API", V3_10_WORKSPACE_API, &actual) {
+        panic!(
+            "harness 3.10 workspace_api surfaces differ ({diff}). \
+             3.12+ reuses these surfaces, so live sessions carry this text. \
+             Wording/behavior changes to existing commands go in a new harness version \
+             (`make new-harness-version`); additive bound ws.* commands or all-session \
+             fixes refresh all surface goldens and budgets with:\n\
+             {UPDATE_COMMAND}"
+        );
+    }
+}
+
+/// Harness 3.21 changes only `ws.help("note")`: its tool description and
+/// system-prompt reference are 3.20's bytes for every provider.
+#[tokio::test]
+async fn v3_21_workspace_api_surfaces_match_3_20() {
+    let (_db, _dir, services, session) = fixture().await;
+    for provider in intent_providers::config::ACP_PROVIDERS {
+        assert_eq!(
+            workspace_api_surfaces_for(&services, &session, "3.21", provider),
+            workspace_api_surfaces_for(&services, &session, "3.20", provider),
+            "{}",
+            provider.id
+        );
+    }
 }
 
 /// Every variant's surfaces for `provider` with the session stamped
@@ -425,7 +502,6 @@ pub(crate) async fn fixture() -> (
 async fn frozen_sessions_keep_tool_description_and_system_prompt() {
     let (_db, dir, services, session) = fixture().await;
     let mut actual = Vec::new();
-    let mut mismatches = Vec::new();
     for provider in intent_providers::config::ACP_PROVIDERS {
         let mut rows = Vec::new();
         for version in FROZEN_VERSIONS {
@@ -444,43 +520,39 @@ async fn frozen_sessions_keep_tool_description_and_system_prompt() {
             provider.id
         );
         let (tool_len, tool_sha, prompt_len, prompt_sha) = rows.remove(0);
-        let expected = FROZEN_SURFACES.iter().find(|row| row.0 == provider.id);
-        if expected
-            != Some(&(
-                provider.id,
-                tool_len,
-                tool_sha.as_str(),
-                prompt_len,
-                prompt_sha.as_str(),
-            ))
-        {
-            mismatches.push(provider.id);
-        }
-        actual.push(format!(
-            "    (\"{}\", {}, \"{tool_sha}\", {}, \"{prompt_sha}\"),",
-            provider.id,
-            grouped(tool_len),
-            grouped(prompt_len)
-        ));
+        actual.push((provider.id, tool_len, tool_sha, prompt_len, prompt_sha));
     }
-    let registered: Vec<&str> = intent_providers::config::ACP_PROVIDERS
-        .iter()
-        .map(|provider| provider.id)
-        .collect();
-    let stale: Vec<&str> = FROZEN_SURFACES
-        .iter()
-        .map(|row| row.0)
-        .filter(|id| !registered.contains(id))
-        .collect();
-    assert!(
-        mismatches.is_empty() && stale.is_empty(),
-        "frozen surfaces changed for {mismatches:?} (stale rows {stale:?}). A new provider \
-         adds its row. A changed row means sessions on a frozen harness see new text: \
-         gate the change on a new harness version, or update the row for a deliberate \
-         fix to every version (rerun `make test-select \
-         E='test(frozen_sessions_keep)'` and paste the rows below). Actual:\n{}",
-        actual.join("\n")
-    );
+    if let Some(diff) = check_table("FROZEN_SURFACES", FROZEN_SURFACES, &actual) {
+        panic!(
+            "frozen surfaces differ ({diff}). A new provider adds its row. \
+             Wording/behavior changes to existing commands go in a new harness version \
+             (`make new-harness-version`); additive bound ws.* commands or all-session \
+             fixes refresh all surface goldens and budgets with:\n{UPDATE_COMMAND}"
+        );
+    }
+}
+
+/// The update command rewrites the tables in rustfmt's layout: rebuilding
+/// each table from its own rows leaves this file byte-identical. An update
+/// run rewrites the file under the compiled tables, so it skips this check.
+#[test]
+fn tables_regenerate_in_rustfmt_layout() {
+    if golden_rows::updating() {
+        return;
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(SOURCE);
+    let source = std::fs::read_to_string(path).expect("read this file");
+    for (name, table) in [
+        ("FROZEN_SURFACES", FROZEN_SURFACES),
+        ("V3_10_WORKSPACE_API", V3_10_WORKSPACE_API),
+    ] {
+        let body = table_source(table.iter().copied());
+        assert_eq!(
+            golden_rows::splice_table(&source, name, &body),
+            source,
+            "{name}"
+        );
+    }
 }
 
 /// The frozen versions keep the original builders for the surfaces the

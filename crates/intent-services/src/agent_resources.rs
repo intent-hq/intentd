@@ -107,6 +107,7 @@ macro_rules! for_each_agent_resource {
         PrMonitors.$method($svc, $arg).await;
         CompletionWatches.$method($svc, $arg).await;
         RuntimeMemory.$method($svc, $arg).await;
+        AgentTerminals.$method($svc, $arg).await;
         TempFolders.$method($svc, $arg).await;
     }};
 }
@@ -416,7 +417,10 @@ impl AgentResource for TempFolders {
         // Detach under the fence so an unarchive's keep runs after it, and
         // only while this archive is still current. The archive path
         // deletes the detached folders once its fence is released.
-        let _fence = svc.archive_fence.acquire(&sweep.workspace_id).await;
+        let _fence = svc
+            .archive_fence
+            .acquire_or_local(&sweep.workspace_id)
+            .await;
         let still_archived = match svc.store.get_workspace(&sweep.workspace_id).await {
             Ok(row) => row.archived && row.archived_at == sweep.archived_at,
             Err(e) => {
@@ -455,6 +459,46 @@ impl AgentResource for TempFolders {
     }
 }
 
+struct AgentTerminals;
+
+impl AgentResource for AgentTerminals {
+    async fn agent_deleted(&self, svc: &Services, agent: DeletedAgent<'_>) {
+        svc.pty()
+            .kill_scope(&crate::feature_ports::agent_terminal_scope(agent.agent_id))
+            .await;
+    }
+
+    async fn agent_retired(&self, svc: &Services, agent_id: &AgentId) {
+        svc.pty()
+            .kill_scope(&crate::feature_ports::agent_terminal_scope(agent_id))
+            .await;
+    }
+
+    async fn agent_restored(&self, _svc: &Services, _agent_id: &AgentId) {
+        // Restoring a retired agent does not resurrect killed PTYs.
+    }
+
+    async fn workspace_archived(&self, _svc: &Services, _sweep: &mut ArchiveSweep) {
+        // Archive leaves provider runtimes alive.
+    }
+
+    async fn workspace_unarchived(&self, _svc: &Services, _workspace_id: &WorkspaceId) {
+        // Nothing to reclaim on unarchive.
+    }
+
+    async fn workspace_retired(&self, _svc: &Services, _workspace_id: &WorkspaceId) {
+        // Workspace retirement stops agents via `stop_many`, which kills each agent's terminal scope.
+    }
+
+    async fn workspace_deleted(&self, svc: &Services, workspace: DeletedWorkspace<'_>) {
+        for agent_id in workspace.agent_ids {
+            svc.pty()
+                .kill_scope(&crate::feature_ports::agent_terminal_scope(agent_id))
+                .await;
+        }
+    }
+}
+
 impl Services {
     /// Drop `agent_ids`' in-memory runtime state (deleted agents). Recovers
     /// poisoned locks: delete is the last chance to unlink this state.
@@ -473,6 +517,7 @@ impl Services {
             self.clear_turn_silent_tail(agent_id);
             self.clear_truncation_redrives(agent_id);
             self.take_truncation_redrive(agent_id);
+            self.forget_background_job_reminders(agent_id);
             // A parked mid-turn attention raise.
             self.take_deferred_attention(agent_id);
             // Context occupancy (intent-hq/intent#3797).
@@ -486,10 +531,6 @@ impl Services {
             // Pending-question registries (monorepo#3179). In-flight marker
             // mutations keep their own Arc of the mutex.
             self.pending_question_mutation_locks.remove(agent_id);
-            self.dismissal_notices_sent
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(agent_id);
         }
     }
 }

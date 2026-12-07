@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use intent_acp::PermissionPolicy;
-use intent_core::node_link::{JournalBody, JournalRecord, LaunchCommand};
+use intent_core::node_link::{JournalBody, JournalRecord, LaunchCommand, LaunchLabels};
 use intent_core::{AgentId, WorkspaceId};
 use intent_nodes::journal::Journal;
 
@@ -31,6 +31,8 @@ impl SharedLimits for Unlimited {
             agent_cap: 1,
             charged_memory_bytes: 0,
             memory_budget_bytes: None,
+            reclaimable_agents: 0,
+            host_memory_short: None,
         }
     }
 }
@@ -86,11 +88,12 @@ fn binding(generation: u64, lease: &str) -> LeaseBinding {
 }
 
 fn launch(id: &str) -> LinkFrame {
-    LinkFrame::Launch(LaunchCommand {
+    LinkFrame::Launch(Box::new(LaunchCommand {
         agent_id: AgentId::from(id),
         workspace_id: WorkspaceId::from("ws-1"),
         provider: "codex".into(),
         model: None,
+        reasoning_effort: None,
         base_commit: "base".into(),
         repo_key: "repo".into(),
         profile_env: None,
@@ -103,12 +106,15 @@ fn launch(id: &str) -> LinkFrame {
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
         harness_version: None,
-        labels: Box::default(),
-    })
+        session_meta: None,
+        warm: None,
+        labels: LaunchLabels::default(),
+    }))
 }
 
 const OPEN: fn() -> bool = || false;
@@ -451,7 +457,7 @@ async fn secret_frames_hold_values_for_leased_agents_until_the_backend_restarts(
     // A restored agent keeps its id: its launch lets it hold secrets again.
     h.runner
         .launch(match launch("a1") {
-            LinkFrame::Launch(command) => command,
+            LinkFrame::Launch(command) => *command,
             _ => unreachable!(),
         })
         .await;
@@ -497,4 +503,55 @@ async fn forge_token_frames_of_a_replaced_session_change_nothing() {
 
     h.runner.adopt_head(None, &[]);
     assert_eq!(held(), None, "a hello without a session drops it");
+}
+
+/// nodeProtocol 22: a `setupRetry` an old session already received when a
+/// newer generation bound starts no retry and answers nothing; the current
+/// session's retry is answered.
+#[tokio::test]
+async fn setup_retry_frames_of_a_replaced_session_start_nothing() {
+    use intent_core::node_link::{
+        setup_retry_codes, LinkId, SetupCommand, SetupRetry, SetupRetryOutcome,
+    };
+    let h = harness();
+    let old = binding(1, "lease-1");
+    let new = binding(2, "lease-2");
+    assert_eq!(
+        adopt(&h.runner, &old, NodeCounter(0), OPEN).await,
+        Adopted::Ready
+    );
+    assert_eq!(
+        adopt(&h.runner, &new, NodeCounter(0), OPEN).await,
+        Adopted::Ready
+    );
+    let retry = || SetupRetry {
+        request_id: LinkId::new_v4(),
+        agent_id: AgentId::from("a1"),
+        setup: SetupCommand {
+            script: "true\n".into(),
+            branch_name: "feat/x".into(),
+            source_branch: "main".into(),
+            timeout_secs: None,
+        },
+    };
+    assert!(apply_setup_retry(&h.runner, &old, OPEN, retry())
+        .await
+        .is_none());
+    assert!(apply_setup_retry(&h.runner, &new, || true, retry())
+        .await
+        .is_none());
+    let Some(LinkFrame::SetupRetryReply(reply)) =
+        apply_setup_retry(&h.runner, &new, OPEN, retry()).await
+    else {
+        panic!("the current session answers");
+    };
+    assert_eq!(reply.outcome, SetupRetryOutcome::Refused, "{reply:?}");
+    assert!(
+        reply
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with(setup_retry_codes::NOT_RUNNING),
+        "{reply:?}"
+    );
 }

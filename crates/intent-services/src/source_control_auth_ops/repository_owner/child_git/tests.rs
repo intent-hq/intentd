@@ -313,7 +313,7 @@ async fn child_policy_restart_restores_only_actual_verified_matching_account() {
         let registry = Arc::new(crate::SettingsRegistry::load(f.registry.config_path()).unwrap());
         let service = crate::Services::new_repository_fixture(
             f.service.store().clone(),
-            f.service.gitlab_secret_store.clone(),
+            (*f.service.gitlab_secret_store).clone(),
             None,
         )
         .with_settings_registry(registry.clone());

@@ -361,11 +361,15 @@ fn availability_for_with_npx(
             }
         })
     };
+    // A missing Codex / Claude Code CLI does not block a launch: Intent then
+    // installs and runs its bundled copy (`adapter_cli::missing_fallback`).
+    // `secondary_binary.resolved` still reports the real CLI.
+    let bundled_cli = crate::adapter_cli::missing_fallback(provider.id).is_some();
     let installed = gated_off.is_none()
         && installed_with_secondary(
             resolved_path.is_some() || primary_override.is_some(),
             provider.requires_secondary_binary,
-            |_| secondary_binary.as_ref().is_some_and(|s| s.resolved),
+            |_| bundled_cli || secondary_binary.as_ref().is_some_and(|s| s.resolved),
         );
     ProviderAvailability {
         id: provider.id,
@@ -1433,72 +1437,45 @@ mod find_provider_binary_tests {
         assert_eq!(candidates.first(), Some(&explicit));
     }
 
+    /// Discovery carries each provider's registry packages, and an npx-only
+    /// provider is installed exactly when npx resolves (a missing Codex or
+    /// Claude CLI is replaced by Intent's bundled copy). Which providers are
+    /// npx-only is the registry golden's fact, not this test's.
     #[test]
-    fn discover_providers_reports_claude_code_as_npx_only() {
-        let providers = discover_providers();
-        let cc = providers.iter().find(|p| p.id == "claude-code").unwrap();
-        assert_eq!(
-            cc.npx_only_package,
-            Some(crate::config::CLAUDE_AGENT_ACP_NPX_PACKAGE),
-            "claude-code availability must carry the pinned npx package"
-        );
-        // Assert against the single discovery snapshot rather than re-resolving
-        // npx (no test mutates process-global PATH anymore — monorepo#628 —
-        // but the snapshot assertion stays robust regardless).
-        assert_eq!(
-            cc.installed,
-            cc.resolved_path.is_some() && cc.secondary_binary.as_ref().is_some_and(|s| s.resolved)
-        );
-        if let Some(path) = &cc.resolved_path {
-            assert!(path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("npx"));
-        }
-    }
-
-    #[test]
-    fn discover_providers_reports_pi_as_npx_only() {
-        let providers = discover_providers();
-        let pi = providers.iter().find(|p| p.id == "pi").unwrap();
-        assert_eq!(
-            pi.npx_only_package,
-            Some(crate::config::PI_ACP_NPX_PACKAGE),
-            "pi availability must carry the pinned npx package"
-        );
-        // Assert against the same discovery snapshot rather than re-resolving
-        // npx (see the claude-code test above; monorepo#628).
-        assert_eq!(pi.installed, pi.resolved_path.is_some());
-        if let Some(path) = &pi.resolved_path {
-            assert!(path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("npx"));
-        }
-    }
-
-    #[test]
-    fn discover_providers_reports_codex_as_npx_only() {
-        let providers = discover_providers();
-        let codex = providers.iter().find(|p| p.id == "codex").unwrap();
-        assert_eq!(
-            codex.npx_only_package,
-            Some(crate::config::CODEX_ACP_NPX_PACKAGE)
-        );
-        assert!(!codex.has_npx_fallback);
-        assert_eq!(
-            codex.installed,
-            codex.resolved_path.is_some()
-                && codex.secondary_binary.as_ref().is_some_and(|s| s.resolved)
-        );
-        if let Some(path) = &codex.resolved_path {
-            assert!(path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("npx"));
+    fn discover_providers_reports_registry_npx_packages() {
+        for availability in discover_providers() {
+            let config = crate::find_provider(availability.id).unwrap();
+            assert_eq!(
+                availability.npx_only_package, config.npx_only_package,
+                "{}",
+                availability.id
+            );
+            assert_eq!(
+                availability.has_npx_fallback,
+                config.fallback_npx_package.is_some(),
+                "{}",
+                availability.id
+            );
+            if availability.npx_only_package.is_none() || availability.gated_off.is_some() {
+                continue;
+            }
+            assert_eq!(
+                availability.installed,
+                availability.resolved_path.is_some(),
+                "{}",
+                availability.id
+            );
+            if let Some(path) = &availability.resolved_path {
+                assert!(
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("npx"),
+                    "{}: {}",
+                    availability.id,
+                    path.display()
+                );
+            }
         }
     }
 
@@ -1523,17 +1500,6 @@ mod find_provider_binary_tests {
                     "node={has_node}, npx={has_npx}: native adapter cannot replace prerequisites"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn discover_providers_non_npx_only_providers_unchanged() {
-        let providers = discover_providers();
-        for p in providers
-            .iter()
-            .filter(|p| !matches!(p.id, "claude-code" | "pi" | "codex"))
-        {
-            assert_eq!(p.npx_only_package, None, "{} must not be npx-only", p.id);
         }
     }
 
@@ -2157,10 +2123,16 @@ mod override_aware_discovery_tests {
                         &overrides,
                         &resolve_npx,
                     );
+                    // A missing Codex CLI is replaced by Intent's bundled copy,
+                    // so npx alone makes Codex runnable; `secondary` still
+                    // reports the real CLI.
                     assert_eq!(
-                        availability.installed,
-                        npx_present && native_present,
+                        availability.installed, npx_present,
                         "native={native_present}, npx={npx_present}, override={explicit_path:?}"
+                    );
+                    assert_eq!(
+                        availability.secondary_binary.as_ref().map(|s| s.resolved),
+                        Some(native_present)
                     );
                     assert_eq!(availability.resolved_path, resolve_npx());
                     assert_eq!(
@@ -2185,8 +2157,14 @@ mod override_aware_discovery_tests {
         make_executable(&adapter);
         let overrides = |key: &str| (key == "claude-code").then(|| adapter.display().to_string());
         let availability = availability_for(claude_code_config(), None, &|_, _| None, &overrides);
-        assert!(
-            !availability.installed,
+        assert_eq!(
+            availability.installed,
+            availability.resolved_path.is_some(),
+            "a legacy adapter override cannot flip installed (npx alone does)"
+        );
+        assert_eq!(
+            availability.secondary_binary.as_ref().map(|s| s.resolved),
+            Some(false),
             "legacy adapter override cannot supply the installed CLI"
         );
         assert_ne!(availability.resolved_path.as_ref(), Some(&adapter));
@@ -2197,14 +2175,14 @@ mod override_aware_discovery_tests {
     }
 
     /// An invalid claude-code override contributes nothing: `installed`
-    /// tracks npx auto-detection exactly as before.
+    /// tracks npx auto-detection (a missing CLI runs Intent's bundled copy).
     #[test]
     fn invalid_claude_code_override_does_not_flip_installed() {
         let dir = unique_temp_dir("override-claude-code-invalid");
         let missing = dir.path().join("missing");
         let overrides = |key: &str| (key == "claude-code").then(|| missing.display().to_string());
         let availability = availability_for(claude_code_config(), None, &|_, _| None, &overrides);
-        assert!(!availability.installed);
+        assert_eq!(availability.installed, availability.resolved_path.is_some());
     }
 
     /// monorepo#1065: with nothing auto-detected, valid overrides for both

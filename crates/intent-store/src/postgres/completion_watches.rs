@@ -13,6 +13,7 @@ use sqlx::Row;
 use super::{db, PgStore, WriteTx};
 use crate::completion_watch_repo::PersistedCompletionWatch;
 use crate::delegation_group_repo::PersistedDelegationGroup;
+use crate::lease_repo::Lease;
 use crate::stop_redelivery_repo::StopRedeliveryRow;
 
 const WATCH_COLUMNS: &str = "id, parent_workspace_id, child_workspace_id, parent_agent_id, \
@@ -93,11 +94,13 @@ impl PgStore {
         child_agent_id: &AgentId,
         completion_identity: Option<&str>,
         delivered_at: &str,
+        claim: &Lease,
     ) -> Result<()> {
-        let mut tx = self
-            .begin_write()
-            .await
-            .map_err(|e| Error::Internal(format!("retire completion_watch begin failed: {e}")))?;
+        // A process that lost the tenant gets `NotOwner` as it is. Owner
+        // work: it retires the claim's lease row, so a request handle is
+        // refused.
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        self.guard_lease(&mut tx, claim).await?;
         if let Some(identity) = completion_identity {
             sqlx::query(
                 "INSERT INTO completion_wake_delivery \
@@ -126,6 +129,7 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| Error::Internal(format!("retire completion_watch delete failed: {e}")))?;
+        self.retire_lease(&mut tx, claim).await?;
         tx.commit()
             .await
             .map_err(|e| Error::Internal(format!("retire completion_watch commit failed: {e}")))
@@ -135,12 +139,14 @@ impl PgStore {
         &self,
         group_id: &str,
         retain_children: &[AgentId],
+        claim: &Lease,
     ) -> Result<()> {
         let retained: Vec<&str> = retain_children.iter().map(|id| id.0.as_str()).collect();
-        let mut tx = self
-            .begin_write()
-            .await
-            .map_err(|e| Error::Internal(format!("settle delegation_group begin failed: {e}")))?;
+        // A process that lost the tenant gets `NotOwner` as it is. Owner
+        // work: it retires the claim's lease row, so a request handle is
+        // refused.
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        self.guard_lease(&mut tx, claim).await?;
         sqlx::query(
             "UPDATE completion_watch SET group_id = NULL \
              WHERE tenant_id = $1 AND group_id = $2 AND child_agent_id = ANY($3)",
@@ -173,13 +179,27 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| Error::Internal(format!("settle delegation_group delete failed: {e}")))?;
+        self.retire_lease(&mut tx, claim).await?;
         tx.commit()
             .await
             .map_err(|e| Error::Internal(format!("settle delegation_group commit failed: {e}")))
     }
 
     pub async fn upsert_completion_watch(&self, w: &PersistedCompletionWatch) -> Result<()> {
+        self.upsert_completion_watch_guarded(w, None).await
+    }
+
+    /// [`Self::upsert_completion_watch`], guarding `guard` (when given) in
+    /// the write transaction first: a lost lease writes nothing.
+    pub async fn upsert_completion_watch_guarded(
+        &self,
+        w: &PersistedCompletionWatch,
+        guard: Option<&Lease>,
+    ) -> Result<()> {
         let mut tx = self.begin_write().await?;
+        if let Some(lease) = guard {
+            self.guard_lease(&mut tx, lease).await?;
+        }
         sqlx::query(
             "INSERT INTO completion_watch (tenant_id, id, parent_workspace_id, \
              child_workspace_id, parent_agent_id, parent_agent_name, child_agent_id, group_id, \
@@ -209,6 +229,28 @@ impl PgStore {
         .await
         .map_err(|e| Error::Internal(format!("upsert completion_watch failed: {e}")))?;
         tx.commit().await.map_err(db)
+    }
+
+    pub async fn find_ungrouped_completion_watch(
+        &self,
+        parent_agent_id: &AgentId,
+        child_agent_id: &AgentId,
+    ) -> Result<Option<PersistedCompletionWatch>> {
+        let sql = format!(
+            "SELECT {WATCH_COLUMNS} FROM completion_watch WHERE tenant_id = $1 \
+             AND parent_agent_id = $2 AND child_agent_id = $3 AND group_id IS NULL \
+             ORDER BY created_at COLLATE \"C\", row_seq LIMIT 1"
+        );
+        let mut tx = self.begin().await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(self.tenant())
+            .bind(&parent_agent_id.0)
+            .bind(&child_agent_id.0)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| Error::Internal(format!("find completion watch: {e}")))?;
+        tx.commit().await.map_err(db)?;
+        row.as_ref().map(decode_watch_row).transpose()
     }
 
     pub async fn list_completion_watches(&self) -> Result<Vec<PersistedCompletionWatch>> {
@@ -304,6 +346,42 @@ impl PgStore {
         .await
     }
 
+    pub async fn transfer_completion_watches(
+        &self,
+        from: &AgentId,
+        to: &AgentId,
+        to_name: &str,
+    ) -> Result<u64> {
+        let fail =
+            |e: sqlx::Error| Error::Internal(format!("transfer completion watches failed: {e}"));
+        let mut tx = self.begin_write().await?;
+        let parents = sqlx::query(
+            "UPDATE completion_watch SET parent_agent_id = $2, parent_agent_name = $3 \
+             WHERE tenant_id = $1 AND parent_agent_id = $4",
+        )
+        .bind(self.tenant())
+        .bind(&to.0)
+        .bind(to_name)
+        .bind(&from.0)
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?
+        .rows_affected();
+        let children = sqlx::query(
+            "UPDATE completion_watch SET child_agent_id = $2 \
+             WHERE tenant_id = $1 AND child_agent_id = $3",
+        )
+        .bind(self.tenant())
+        .bind(&to.0)
+        .bind(&from.0)
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?
+        .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(parents + children)
+    }
+
     pub async fn update_completion_watch_parent(
         &self,
         id: &str,
@@ -336,6 +414,7 @@ impl PgStore {
              delivered, event_summaries, raw_events, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
              ON CONFLICT (tenant_id, group_id) DO UPDATE SET \
+             parent_agent_id = excluded.parent_agent_id, \
              expected_agent_ids = excluded.expected_agent_ids, \
              completed_agent_ids = excluded.completed_agent_ids, \
              deleted_agent_ids = excluded.deleted_agent_ids, \
@@ -487,5 +566,115 @@ impl PgStore {
                 created_at,
             })
             .collect())
+    }
+}
+
+/// Drops the idempotency reservations of every other process ($1 tenant,
+/// $2 process token; a reservation's token is `<process token>/<id>`), so a
+/// retry runs the operation again (batch G 2b).
+const CLEAR_FOREIGN_RESERVATIONS_SQL: &str = "DELETE FROM idempotency_key \
+     WHERE tenant_id = $1 AND result_json IS NULL \
+     AND claim_token NOT LIKE ($2 || '/%')";
+/// Drops the delete grace claims of every other process ($1 tenant, $2
+/// process token): their commits never finished, so the rows re-arm here.
+const CLEAR_FOREIGN_GRACE_CLAIMS_SQL: &str = "UPDATE delete_grace \
+     SET claim_epoch = NULL, claim_token = NULL \
+     WHERE tenant_id = $1 AND claim_token IS NOT NULL AND claim_token <> $2";
+/// Puts back the agent queue rows other processes claimed to deliver ($1
+/// tenant, $2 process token): their deliveries never finished, so the
+/// entries are queued again. Each agent whose rows came back gets a new
+/// queue version (write id $3), so a process holding an older view of the
+/// queue merges them in on its next write instead of overwriting them.
+const CLEAR_FOREIGN_QUEUE_CLAIMS_SQL: &str = "WITH cleared AS (UPDATE agent_queue \
+     SET claim_token = NULL, claim_expires_at = NULL \
+     WHERE tenant_id = $1 AND claim_token IS NOT NULL AND claim_token <> $2 \
+     RETURNING agent_id) \
+     UPDATE agent_queue_version SET version = version + 1, write_id = $3 \
+     WHERE tenant_id = $1 AND agent_id IN (SELECT agent_id FROM cleared)";
+
+impl PgStore {
+    /// On this process's first open of the tenant, drops the idempotency
+    /// reservations, delete grace claims and agent queue claims other
+    /// processes left (a crashed or stopped daemon): a process that opens
+    /// the tenant anew takes over their keyed operations, deletes and queue
+    /// deliveries, as a takeover's newer epoch does.
+    /// Without it a claim left at an unchanged epoch (a tenant never leased)
+    /// would block its row for good. Later opens in the same process share
+    /// its token and clear nothing. Delivery claims are leases and lapse by
+    /// their TTL instead (`completion_watch_repo.rs`).
+    ///
+    /// Assumption: only the unleased open (`open_postgres`) runs this, and
+    /// an unleased tenant is served by one process by design, so every
+    /// other token's claim belongs to a process that is gone. A leased open
+    /// (`open_postgres_owned`) never clears: there a live holder keeps its
+    /// claim until a takeover's newer epoch makes it stale.
+    pub(super) async fn clear_foreign_claims_once(&self) -> Result<()> {
+        if self
+            .tenant_state
+            .foreign_claims_cleared
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+        let cleared = async {
+            let mut tx = self.begin_write().await?;
+            for sql in [
+                CLEAR_FOREIGN_RESERVATIONS_SQL,
+                CLEAR_FOREIGN_GRACE_CLAIMS_SQL,
+            ] {
+                sqlx::query(sql)
+                    .bind(self.tenant())
+                    .bind(self.process_token())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| Error::Internal(format!("clear foreign claims failed: {e}")))?;
+            }
+            sqlx::query(CLEAR_FOREIGN_QUEUE_CLAIMS_SQL)
+                .bind(self.tenant())
+                .bind(self.process_token())
+                .bind(uuid::Uuid::new_v4().to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Internal(format!("clear foreign queue claims failed: {e}")))?;
+            tx.commit().await.map_err(db)
+        }
+        .await;
+        if cleared.is_err() {
+            // Let the next open try again.
+            self.tenant_state
+                .foreign_claims_cleared
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        cleared
+    }
+
+    /// This process's token for the rows it claims; see [`ProcessToken`].
+    pub(super) fn process_token(&self) -> &str {
+        self.process_token.as_str()
+    }
+}
+
+/// Names one process in the rows it claims (idempotency reservations,
+/// delete grace claims, and the `holder` of its leases): a random id made
+/// when the process first opens the tenant, shared by every store of the
+/// tenant in the process (`tenant_registry`). With a claim's epoch it tells
+/// this process's claim (re-entrant, releasable) from another's.
+#[derive(Clone)]
+pub(crate) struct ProcessToken(std::sync::Arc<str>);
+
+impl Default for ProcessToken {
+    fn default() -> Self {
+        Self(uuid::Uuid::new_v4().to_string().into())
+    }
+}
+
+impl ProcessToken {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
     }
 }

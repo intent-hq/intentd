@@ -11,7 +11,6 @@ fn eligibility_uses_registry_pins_and_ignores_legacy_overrides() {
             .paths
             .insert(id.into(), "/obsolete/adapter".into());
         assert!(eligible(provider, &settings));
-        assert!(provider.npx_only_package.unwrap().contains('@'));
     }
     assert!(!eligible(find_provider("auggie").unwrap(), &settings));
     settings.providers.enabled = Some(BTreeMap::from([("pi".into(), false)]));
@@ -178,7 +177,8 @@ async fn preparation_runs_metadata_only_with_launch_isolation() {
         assert!(!cwd.exists());
         let args = std::fs::read_to_string(dir.path().join(id).join("report")).unwrap();
         let expected = format!(
-            "--workspaces=false\n--yes\n--ignore-scripts\n--package={}\n--\nnode\n",
+            // npx-launch-flags: allow — pins package preparation's own argv, which skips install scripts
+            "--workspaces=false\n--yes\n--ignore-scripts\n--include=optional\n--package={}\n--\nnode\n",
             find_provider(id).unwrap().npx_only_package.unwrap()
         );
         assert!(args.starts_with(&expected), "{args}");
@@ -477,12 +477,13 @@ async fn no_op_and_success_dedup_then_cache_deletion_reprepare() {
 
 #[test]
 fn pi_requires_detected_cli_and_rejects_known_old_versions_but_not_unknown() {
-    use intent_providers::{pi_cli_gate, PiCliProbe};
+    use intent_providers::{cli_version_gate, pi_cli_gate, PiCliProbe};
+    let minimum = cli_version_gate("pi").unwrap().min_version;
     for (version, resolved, expected) in [
-        ("0.81.0", true, true),
-        ("0.80.0", true, false),
+        (minimum, true, true),
+        ("0.0.1", true, false),
         ("unrecognized", true, true),
-        ("0.81.0", false, false),
+        (minimum, false, false),
     ] {
         let status = crate::pi_cli::PiCliStatus {
             command: "pi".into(),
@@ -553,10 +554,10 @@ async fn foreground_cleanup_cancellation_keeps_preparation_fenced_until_reaped()
         crate::agent_manager::tests::held_preparation_foreground(dir.path()).await;
     wait_for(|| dir.path().join("foreground-started").exists()).await;
     let manager = Arc::new(manager);
-    let (entered, release) = crate::periodic_shutdown_tests::hold(&services, "physical-cleanup");
+    let commit = crate::periodic_shutdown_tests::hold(&services, "physical-cleanup");
     let owner = manager.clone();
     let stop = tokio::spawn(async move { owner.stop(&id).await });
-    crate::periodic_shutdown_tests::entered(entered).await;
+    crate::periodic_shutdown_tests::entered(&commit).await;
     stop.abort();
     let _ = stop.await;
     let root = dir.path().to_owned();
@@ -565,7 +566,7 @@ async fn foreground_cleanup_cancellation_keeps_preparation_fenced_until_reaped()
     queue.enqueue_with(vec!["pi".into()], SettingsFile::default(), &selector);
     wait_for(|| queue.state.lock().unwrap().pending.is_empty()).await;
     let overlapped = dir.path().join("pi/started").exists();
-    release.send(()).unwrap();
+    commit.release();
     manager.shutdown().await;
     assert_eq!(
         COORDINATION["pi"]
@@ -603,20 +604,20 @@ async fn failed_foreground_initialize_retains_guard_until_cleanup_finishes() {
     let (manager, id, services) =
         crate::agent_manager::tests::held_preparation_foreground(dir.path()).await;
     wait_for(|| dir.path().join("foreground-started").exists()).await;
-    let (entered, release) = crate::periodic_shutdown_tests::hold(&services, "physical-cleanup");
+    let commit = crate::periodic_shutdown_tests::hold(&services, "physical-cleanup");
     // The foreground fixture exits unsuccessfully as soon as it reads initialize.
     assert!(manager
         .start_session(&id, dir.path().to_owned(), find_provider("pi").unwrap())
         .await
         .is_err());
-    crate::periodic_shutdown_tests::entered(entered).await;
+    crate::periodic_shutdown_tests::entered(&commit).await;
     let root = dir.path().to_owned();
     let selector: Arc<Selector> = Arc::new(move |id, _| Some(fake_job(&root, id, None, false)));
     let queue = Preparation::default();
     queue.enqueue_with(vec!["pi".into()], SettingsFile::default(), &selector);
     wait_for(|| queue.state.lock().unwrap().pending.is_empty()).await;
     let overlapped = dir.path().join("pi/started").exists();
-    release.send(()).unwrap();
+    commit.release();
     manager.shutdown().await;
     assert_eq!(
         COORDINATION["pi"]

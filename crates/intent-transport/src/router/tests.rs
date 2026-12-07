@@ -748,6 +748,7 @@ impl WorkspaceApi for FakeApi {
                 mime_type: "image/png".to_string(),
                 data,
                 size_kb: 1,
+                original_name: None,
             })
         })
     }
@@ -2124,6 +2125,18 @@ impl WorkspaceApi for FakeApi {
                 "[1 lines]\nmaxLines={}",
                 max_lines.unwrap_or(-1)
             )))
+        })
+    }
+
+    fn script_output_cursor(
+        &self,
+        workspace_id: WorkspaceId,
+        script_id: String,
+        max_lines: Option<i64>,
+    ) -> BoxFuture<'_, Result<Value>> {
+        Box::pin(async move {
+            let _ = workspace_id;
+            Ok(serde_json::json!({ "scriptId": script_id, "maxLines": max_lines }))
         })
     }
 
@@ -3751,6 +3764,69 @@ fn workspace_retired_error_maps_to_machine_readable_code() {
     assert_eq!(
         rpc.message,
         "workspace.retire is not available in plain-folder workspaces"
+    );
+}
+
+/// A standalone checkout's retire refused for now (§5.1) surfaces as
+/// `-32602` with `error.data = { code: "retire-refused", reason, ... }` and
+/// the refusal sentence as the message, with no "invalid input" prefix.
+#[test]
+fn retire_refused_error_maps_to_machine_readable_code() {
+    let rpc = super::domain_to_rpc(Error::RetireRefused(Box::new(intent_core::RetireRefusal {
+        workspace_id: "ws-1".to_string(),
+        reason: intent_core::RetireRefusalReason::LocalWork {
+            work: intent_core::RetireLocalWork::Stash,
+        },
+    })));
+    assert_eq!(rpc.code, -32602);
+    assert_eq!(
+        rpc.data,
+        Some(
+            serde_json::json!({ "code": "retire-refused", "reason": "local-work", "work": "stash" })
+        )
+    );
+    assert_eq!(
+        rpc.message,
+        "workspace ws-1 cannot be retired: its folder is its own repository and still holds \
+         work no remote has (a stash); push or discard it first"
+    );
+
+    let rpc = super::domain_to_rpc(Error::RetireRefused(Box::new(intent_core::RetireRefusal {
+        workspace_id: "ws-1".to_string(),
+        reason: intent_core::RetireRefusalReason::RemoteAgents {
+            machines: vec![
+                intent_core::RetireRefusalMachine {
+                    machine_id: "m-1".into(),
+                    name: "Mac Studio".into(),
+                    online: false,
+                    agents: 2,
+                },
+                intent_core::RetireRefusalMachine {
+                    machine_id: "m-2".into(),
+                    name: "Build host".into(),
+                    online: true,
+                    agents: 1,
+                },
+            ],
+        },
+    })));
+    assert_eq!(rpc.code, -32602);
+    assert_eq!(
+        rpc.data,
+        Some(serde_json::json!({
+            "code": "retire-refused",
+            "reason": "remote-agents",
+            "machines": [
+                { "machineId": "m-1", "name": "Mac Studio", "online": false, "agents": 2 },
+                { "machineId": "m-2", "name": "Build host", "online": true, "agents": 1 },
+            ],
+        }))
+    );
+    assert_eq!(
+        rpc.message,
+        "workspace ws-1 cannot be retired yet: 2 remote agents on Mac Studio (offline), 1 remote \
+         agent on Build host have not confirmed saving their work into this folder. Retry once \
+         the machine is online, or remove the machine."
     );
 }
 
@@ -6972,6 +7048,31 @@ async fn script_lifecycle_and_run_dispatch() {
     assert!(out.starts_with('['), "header line present: {out:?}");
     assert!(out.contains("maxLines=10"), "maxLines threaded: {out:?}");
 
+    // `cursor: true` selects the positioned reply (`scriptOutputCursor: 1`).
+    let v = call(
+        r#"{"jsonrpc":"2.0","id":1,"method":"script.output","params":{"workspaceId":"ws-1","scriptId":"s-1","maxLines":10,"cursor":true}}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(v["result"]["scriptId"], serde_json::json!("s-1"));
+    assert_eq!(v["result"]["maxLines"], serde_json::json!(10));
+    // `cursor: false` keeps the bare string.
+    let v = call(
+        r#"{"jsonrpc":"2.0","id":1,"method":"script.output","params":{"workspaceId":"ws-1","scriptId":"s-1","cursor":false}}"#,
+    )
+    .await
+    .unwrap();
+    assert!(v["result"].is_string(), "{v:?}");
+    // The cursor form has no pages.
+    for extra in [r#""paginate":true"#, r#""nextToken":"t""#] {
+        let v = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"script.output","params":{{"workspaceId":"ws-1","scriptId":"s-1","cursor":true,{extra}}}}}"#
+        ))
+        .await
+        .unwrap();
+        assert_eq!(err_code(&v), -32602, "{extra}: {v:?}");
+    }
+
     // Missing scriptId → -32602.
     let v =
         call(r#"{"jsonrpc":"2.0","id":1,"method":"script.start","params":{"workspaceId":"ws-1"}}"#)
@@ -7456,33 +7557,31 @@ mod send_message_payload_forwarding {
         assert!(api.send.lock().unwrap().message_metadata.is_none());
     }
 
-    /// The sender-attribution fields (PROTOCOL §5.5) are reserved: they are
-    /// daemon-stamped by the MCP bindings for agent callers only, so the
-    /// user-origin RPC front door strips them — a wire caller must not be
-    /// able to forge an agent-origin send (the fields gate the A2A sender
-    /// header, the single-pending-message guard and `removeQueuedMessage`
-    /// ownership). Other metadata fields still pass through verbatim.
+    /// The daemon-only fields (`intent_core::daemon_only_metadata`, PROTOCOL
+    /// §5.5 and §5.17) are the daemon's to set, so this front door drops a
+    /// wire caller's copy of each: it must not forge an agent, a person or
+    /// another workspace as the sender. Other fields pass through verbatim.
     #[tokio::test]
-    async fn send_message_strips_reserved_attribution_fields() {
-        let api = RecordingApi::default();
-        let send = r#"{
-            "jsonrpc":"2.0","id":13,"method":"agent.sendMessage",
-            "params":{
-                "workspaceId":"ws-1","agentId":"agent-1","content":"hi",
-                "messageMetadata":{
-                    "fromAgentId":"agent-spoof",
-                    "fromAgentName":"Fake Coordinator",
-                    "source":"system"
-                }
-            }
-        }"#;
-        handle_message(&api, send).await.expect("send response");
-        let cap = api.send.lock().unwrap().clone();
-        assert_eq!(
-            cap.message_metadata,
-            Some(json!({"source": "system"})),
-            "attribution fields must be stripped, other fields preserved"
-        );
+    async fn send_message_strips_daemon_only_fields() {
+        use intent_core::daemon_only_metadata::{testing, MetadataSource};
+        for kind in intent_core::daemon_only_metadata::COMPOSED_SENDER_TYPES {
+            let api = RecordingApi::default();
+            let send = json!({
+                "jsonrpc": "2.0", "id": 13, "method": "agent.sendMessage",
+                "params": {
+                    "workspaceId": "ws-1", "agentId": "agent-1", "content": "hi",
+                    "messageMetadata": testing::forged(kind),
+                },
+            });
+            handle_message(&api, &send.to_string())
+                .await
+                .expect("send response");
+            let metadata = api.send.lock().unwrap().message_metadata.clone();
+            let metadata = metadata.expect("metadata");
+            let survivors = testing::survivors(&metadata, MetadataSource::Caller);
+            assert!(survivors.is_empty(), "{kind}: {survivors:?} in {metadata}");
+            assert_eq!(metadata, json!({ "keep": 1 }), "{kind}");
+        }
     }
 
     /// Only the daemon marks a machine-run script wake (`remoteAgentId` /

@@ -651,6 +651,7 @@ pub(crate) fn pr_snapshot(state: &str) -> crate::pr_monitor::PrMonitorSnapshot {
         title: "feat: add adapter".to_string(),
         url: "https://github.com/o/r/pull/42".to_string(),
         head_sha: Some("abcdef1234567890".to_string()),
+        head_ref: None,
         conversation_count: 2,
         review_comment_count: 1,
         requirements: merge_requirements(state, 0, 1),
@@ -670,6 +671,7 @@ pub(crate) fn pr_snapshot(state: &str) -> crate::pr_monitor::PrMonitorSnapshot {
         merge_state_status_last_known: None,
         has_conflicts_last_known: false,
         merge_blocked_reason_last_known: None,
+        overlapping_prs: None,
     }
 }
 
@@ -1266,7 +1268,9 @@ fn golden_setup_notice_bytes_and_envelope_slot() {
         setup_notice: Some("[System: setup]"),
         stdin_context: Some("ctx"),
         naming_nudge: None,
+        lineage_note: None,
         role_reminder: None,
+        conversation_goal: None,
         body: "hello",
     });
     assert_eq!(
@@ -1878,7 +1882,7 @@ fn golden_snapshot_full_field_serialization() {
         ],
         prs: Some(crate::agent_ops::AgentSnapshotPrs {
             draft: vec!["o/r#1".to_string()],
-            blocked: vec!["o/r#2".to_string()],
+            blocked: vec!["o/r#2 (conflicts, 2 unpushed)".to_string()],
             mergeable: vec!["o/r#3".to_string()],
             unknown: vec!["o/r#4".to_string()],
         }),
@@ -1897,7 +1901,7 @@ fn golden_snapshot_full_field_serialization() {
          \"unsettledSubAgents\":6,\"runningSubAgents\":6,\"numQuestionsAsked\":7,\
          \"prMonitors\":[\"intent-hq/intentd#7\",\
          \"intent-hq/monorepo#8 (changes pending)\"],\
-         \"prs\":{\"draft\":[\"o/r#1\"],\"blocked\":[\"o/r#2\"],\
+         \"prs\":{\"draft\":[\"o/r#1\"],\"blocked\":[\"o/r#2 (conflicts, 2 unpushed)\"],\
          \"mergeable\":[\"o/r#3\"],\"unknown\":[\"o/r#4\"]},\
          \"tasks\":{\"in_progress\":2,\"review_required\":1},\
          \"pendingAttention\":\"blocker\"}"

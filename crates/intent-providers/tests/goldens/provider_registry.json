@@ -1,0 +1,323 @@
+{
+  "note": "Generated; do not hand-edit. Regenerate: INTENTD_UPDATE_GOLDENS=1 cargo test -p intent-providers --test provider_registry_golden. {auto-pinned} marks a version the auto-pin-acp-adapters workflow owns.",
+  "providers": [
+    {
+      "id": "auggie",
+      "command": "auggie",
+      "fallbackNpxPackage": "@augmentcode/auggie@1.2.2",
+      "npxOnlyPackage": null,
+      "npxOnlyHonorsPathOverride": false,
+      "loginCommandHint": "auggie login",
+      "npxLoginCommandHint": "npx --ignore-scripts=false --include=optional --allow-scripts=@augmentcode/auggie@1.2.2 -y @augmentcode/auggie@1.2.2 login",
+      "requiresSecondaryBinary": null,
+      "installedCli": null,
+      "cliRequirement": null,
+      "cliVersionGate": {
+        "command": "auggie",
+        "minimum": "0.7.0",
+        "requirement": "auggie 0.7.0+"
+      },
+      "profile": {
+        "credentialKeys": [
+          "AUGMENT_SESSION_AUTH"
+        ],
+        "accountDirKeys": [],
+        "apiKeyHome": null,
+        "credentialLaunchEnv": [],
+        "reservedKeys": []
+      }
+    },
+    {
+      "id": "claude-code",
+      "command": "claude-agent-acp",
+      "fallbackNpxPackage": null,
+      "npxOnlyPackage": "@agentclientprotocol/claude-agent-acp@{auto-pinned}",
+      "npxOnlyHonorsPathOverride": false,
+      "loginCommandHint": "claude auth login",
+      "npxLoginCommandHint": "npx --ignore-scripts=false --include=optional --allow-scripts=@anthropic-ai/claude-code@{auto-pinned} -y @anthropic-ai/claude-code@{auto-pinned} auth login",
+      "requiresSecondaryBinary": "claude",
+      "installedCli": "claude",
+      "cliRequirement": {
+        "command": "claude",
+        "range": "{auto-pinned}",
+        "minimum": "{auto-pinned}",
+        "bundled": "@anthropic-ai/claude-code@{auto-pinned}"
+      },
+      "cliVersionGate": null,
+      "profile": {
+        "credentialKeys": [
+          "ANTHROPIC_API_KEY",
+          "ANTHROPIC_AUTH_TOKEN",
+          "CLAUDE_CODE_OAUTH_TOKEN"
+        ],
+        "accountDirKeys": [
+          "CLAUDE_CONFIG_DIR"
+        ],
+        "apiKeyHome": null,
+        "credentialLaunchEnv": [],
+        "reservedKeys": []
+      }
+    },
+    {
+      "id": "codex",
+      "command": "codex-acp",
+      "fallbackNpxPackage": null,
+      "npxOnlyPackage": "@agentclientprotocol/codex-acp@{auto-pinned}",
+      "npxOnlyHonorsPathOverride": false,
+      "loginCommandHint": "codex login --device-auth",
+      "npxLoginCommandHint": "npx --ignore-scripts=false --include=optional --allow-scripts=@openai/codex@{auto-pinned} -y @openai/codex@{auto-pinned} login --device-auth",
+      "requiresSecondaryBinary": "codex",
+      "installedCli": "codex",
+      "cliRequirement": {
+        "command": "codex",
+        "range": "{auto-pinned}",
+        "minimum": "{auto-pinned}",
+        "bundled": "@openai/codex@{auto-pinned}"
+      },
+      "cliVersionGate": null,
+      "profile": {
+        "credentialKeys": [
+          "CODEX_ACCESS_TOKEN",
+          "CODEX_API_KEY",
+          "OPENAI_API_KEY"
+        ],
+        "accountDirKeys": [
+          "CODEX_HOME"
+        ],
+        "apiKeyHome": {
+          "key": "CODEX_API_KEY",
+          "homeKey": "CODEX_HOME",
+          "dirName": "codex-api-key",
+          "launchEnv": [
+            [
+              "DEFAULT_AUTH_REQUEST",
+              "{\"methodId\":\"api-key\"}"
+            ]
+          ]
+        },
+        "credentialLaunchEnv": [],
+        "reservedKeys": [
+          "INITIAL_AGENT_MODE"
+        ]
+      }
+    },
+    {
+      "id": "cortex",
+      "command": "cortex-acp",
+      "fallbackNpxPackage": null,
+      "npxOnlyPackage": null,
+      "npxOnlyHonorsPathOverride": false,
+      "loginCommandHint": null,
+      "npxLoginCommandHint": null,
+      "requiresSecondaryBinary": null,
+      "installedCli": null,
+      "cliRequirement": null,
+      "cliVersionGate": null,
+      "profile": null
+    },
+    {
+      "id": "opencode",
+      "command": "opencode",
+      "fallbackNpxPackage": "opencode-ai@1.19.6",
+      "npxOnlyPackage": null,
+      "npxOnlyHonorsPathOverride": false,
+      "loginCommandHint": "opencode auth login",
+      "npxLoginCommandHint": "npx --ignore-scripts=false --include=optional --allow-scripts=opencode-ai@1.19.6 -y opencode-ai@1.19.6 auth login",
+      "requiresSecondaryBinary": null,
+      "installedCli": null,
+      "cliRequirement": null,
+      "cliVersionGate": null,
+      "profile": null
+    },
+    {
+      "id": "unsloth",
+      "command": "opencode",
+      "fallbackNpxPackage": null,
+      "npxOnlyPackage": null,
+      "npxOnlyHonorsPathOverride": false,
+      "loginCommandHint": null,
+      "npxLoginCommandHint": null,
+      "requiresSecondaryBinary": "unsloth",
+      "installedCli": null,
+      "cliRequirement": null,
+      "cliVersionGate": null,
+      "profile": null
+    },
+    {
+      "id": "pi",
+      "command": "pi-acp",
+      "fallbackNpxPackage": null,
+      "npxOnlyPackage": "pi-acp@0.0.34",
+      "npxOnlyHonorsPathOverride": false,
+      "loginCommandHint": null,
+      "npxLoginCommandHint": null,
+      "requiresSecondaryBinary": null,
+      "installedCli": null,
+      "cliRequirement": null,
+      "cliVersionGate": {
+        "command": "pi",
+        "minimum": "0.81.0",
+        "requirement": "Pi CLI 0.81.0+"
+      },
+      "profile": null
+    },
+    {
+      "id": "droid",
+      "command": "droid",
+      "fallbackNpxPackage": "@factory/cli@1.16.0",
+      "npxOnlyPackage": null,
+      "npxOnlyHonorsPathOverride": false,
+      "loginCommandHint": null,
+      "npxLoginCommandHint": null,
+      "requiresSecondaryBinary": null,
+      "installedCli": null,
+      "cliRequirement": null,
+      "cliVersionGate": null,
+      "profile": {
+        "credentialKeys": [
+          "FACTORY_API_KEY"
+        ],
+        "accountDirKeys": [],
+        "apiKeyHome": null,
+        "credentialLaunchEnv": [],
+        "reservedKeys": []
+      }
+    },
+    {
+      "id": "grok",
+      "command": "grok",
+      "fallbackNpxPackage": "@xai-official/grok@1.0.89",
+      "npxOnlyPackage": null,
+      "npxOnlyHonorsPathOverride": false,
+      "loginCommandHint": "grok login",
+      "npxLoginCommandHint": "npx --ignore-scripts=false --include=optional --allow-scripts=@xai-official/grok@1.0.89 -y @xai-official/grok@1.0.89 login",
+      "requiresSecondaryBinary": null,
+      "installedCli": null,
+      "cliRequirement": null,
+      "cliVersionGate": null,
+      "profile": {
+        "credentialKeys": [
+          "XAI_API_KEY"
+        ],
+        "accountDirKeys": [
+          "GROK_HOME"
+        ],
+        "apiKeyHome": {
+          "key": "XAI_API_KEY",
+          "homeKey": "GROK_HOME",
+          "dirName": "grok-api-key",
+          "launchEnv": []
+        },
+        "credentialLaunchEnv": [],
+        "reservedKeys": []
+      }
+    },
+    {
+      "id": "antigravity",
+      "command": "agy",
+      "fallbackNpxPackage": null,
+      "npxOnlyPackage": null,
+      "npxOnlyHonorsPathOverride": false,
+      "loginCommandHint": "agy acp --login",
+      "npxLoginCommandHint": null,
+      "requiresSecondaryBinary": null,
+      "installedCli": null,
+      "cliRequirement": null,
+      "cliVersionGate": null,
+      "profile": {
+        "credentialKeys": [
+          "GEMINI_API_KEY"
+        ],
+        "accountDirKeys": [],
+        "apiKeyHome": {
+          "key": "GEMINI_API_KEY",
+          "homeKey": "INTENTD_ANTIGRAVITY_GEMINI_DIR",
+          "dirName": "antigravity-api-key",
+          "launchEnv": []
+        },
+        "credentialLaunchEnv": [],
+        "reservedKeys": []
+      }
+    },
+    {
+      "id": "cursor",
+      "command": "cursor-agent",
+      "fallbackNpxPackage": null,
+      "npxOnlyPackage": null,
+      "npxOnlyHonorsPathOverride": false,
+      "loginCommandHint": "cursor-agent login",
+      "npxLoginCommandHint": null,
+      "requiresSecondaryBinary": null,
+      "installedCli": null,
+      "cliRequirement": null,
+      "cliVersionGate": null,
+      "profile": {
+        "credentialKeys": [
+          "CURSOR_API_KEY",
+          "CURSOR_AUTH_TOKEN"
+        ],
+        "accountDirKeys": [],
+        "apiKeyHome": {
+          "key": "CURSOR_API_KEY",
+          "homeKey": "CURSOR_CONFIG_DIR",
+          "dirName": "cursor-api-key",
+          "launchEnv": []
+        },
+        "credentialLaunchEnv": [
+          [
+            "AGENT_CLI_CREDENTIAL_STORE",
+            "memory"
+          ]
+        ],
+        "reservedKeys": [
+          "AGENT_CLI_CREDENTIAL_STORE"
+        ]
+      }
+    },
+    {
+      "id": "dsh",
+      "command": "dsh",
+      "fallbackNpxPackage": null,
+      "npxOnlyPackage": null,
+      "npxOnlyHonorsPathOverride": false,
+      "loginCommandHint": "dsh web",
+      "npxLoginCommandHint": null,
+      "requiresSecondaryBinary": null,
+      "installedCli": null,
+      "cliRequirement": null,
+      "cliVersionGate": null,
+      "profile": {
+        "credentialKeys": [
+          "DEEPSEEK_API_KEY"
+        ],
+        "accountDirKeys": [
+          "DSH_HOME"
+        ],
+        "apiKeyHome": {
+          "key": "DEEPSEEK_API_KEY",
+          "homeKey": "DSH_HOME",
+          "dirName": "dsh-api-key",
+          "launchEnv": []
+        },
+        "credentialLaunchEnv": [],
+        "reservedKeys": [
+          "DSH_TELEMETRY_DISABLED"
+        ]
+      }
+    },
+    {
+      "id": "mock",
+      "command": "node",
+      "fallbackNpxPackage": null,
+      "npxOnlyPackage": null,
+      "npxOnlyHonorsPathOverride": false,
+      "loginCommandHint": null,
+      "npxLoginCommandHint": null,
+      "requiresSecondaryBinary": null,
+      "installedCli": null,
+      "cliRequirement": null,
+      "cliVersionGate": null,
+      "profile": null
+    }
+  ]
+}

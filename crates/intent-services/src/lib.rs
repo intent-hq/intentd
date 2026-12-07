@@ -6,7 +6,7 @@
 //! implements the read-only `WorkspaceApi` surface (`workspace.list` /
 //! `note.list`) over `intent-store`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -24,6 +24,7 @@ use intent_core::events::{
     WORKSPACE_SETUP_COMPLETED, WORKSPACE_SETUP_STARTED, WORKSPACE_TOKEN_USAGE_CHANGED,
     WORKSPACE_UPDATED,
 };
+use intent_core::request_scope::ProcessLocal;
 use intent_core::{
     chief_workspace, iso_minutes_ago, now_epoch_ms, now_iso, parse_iso, ActorType,
     AgentDelegateInput, AgentId, AgentLite, AgentSession, AuthorType, BoxFuture, ClientHostInfo,
@@ -48,8 +49,11 @@ use intent_core::{
     WorkspaceStatus, WorkspaceTask, WorkspaceTaskStats, WorkspaceUpdate,
 };
 use intent_core::{AgentReverseDispatch, ReverseLiveClient};
-use intent_store::{EventQuery, NewEvent, Store};
+use intent_store::{EventQuery, IdempotencyReservation, NewEvent, Store};
 use stack_frame::boxed_await;
+
+use crate::principal_ops::{TurnSender, TurnTarget, TurnText};
+use crate::waiting_reasons::{WaitPolicy, WaitingClass, WaitingKind, WaitingProbe, WaitingReasons};
 
 pub use intent_core::{Error, Result, WorkspaceApi};
 
@@ -63,34 +67,61 @@ pub fn dispatch_diagnostic_owner() -> Option<std::process::ExitCode> {
 
 mod acp_adapter;
 mod agent_locks;
+mod agent_rpc;
+mod agent_rpc_backends;
+pub(crate) mod app_ops;
+mod remote_artifacts;
+#[cfg(windows)]
+mod win_thread;
+pub use agent_rpc::RPC_CALL_PROPOSAL_KIND;
 mod agent_manager;
 mod agent_ops;
 mod agent_resources;
 mod agent_session;
+mod agent_steer;
 mod agent_subscriptions;
 mod agent_wake;
 mod agent_workers;
 mod archive_script;
-mod auto_archive;
-mod auto_retire;
+pub mod auto_archive;
+pub mod auto_retire;
+mod autocomplete_ops;
+#[cfg(test)]
+mod autocomplete_service_tests;
 mod boot_settings_migrations;
+mod conversation_goal;
 mod executor_capabilities;
 mod executor_ops;
+pub(crate) mod hand_off;
+pub mod host_resources;
+mod import_placement;
 mod link_traffic_ops;
 pub mod lock_order;
-pub use lock_order::{OrderedGate, OrderedGuard};
+mod workspace_lineage;
+pub use lock_order::{OrderedGate, OrderedGuard, RetirementGate, RetirementGuard};
 mod node_invite_ops;
+mod orchestrator_create;
 mod plain_folder;
 mod remote_machine_ops;
 pub use remote_machine_ops::homes_unsupported;
 mod remote_skills;
 mod retire;
+#[cfg(test)]
+mod saved_credentials_tests;
 pub mod session_import;
 /// The §5.5b wire-ID rule, shared by the transport's request validation.
 pub use intent_acp::workers::is_wire_id;
 pub(crate) use retire::UnarchiveOutcome;
 mod agy_cli;
 mod assistant_context;
+
+/// `ws.help(topic)` for the bundled Assistant app guide (see
+/// [`intent_core::WorkspaceApi::app_guide_help`]); also served by a remote
+/// machine from its own copy.
+#[must_use]
+pub fn app_guide_help(topic: &str) -> Option<std::result::Result<String, String>> {
+    assistant_context::help(topic)
+}
 mod attachment_upload;
 mod auggie_cli;
 mod auto_commit;
@@ -99,8 +130,10 @@ mod bundled_cli;
 mod capability;
 #[doc(hidden)]
 pub mod checkout_transfer;
+mod claude_account_models;
 #[cfg(all(test, unix))]
 mod claude_adapter_contract;
+mod claude_auth_flow;
 mod clone_ops;
 pub mod codex_diagnostics;
 mod codex_session_title;
@@ -129,6 +162,7 @@ mod executor_link;
 pub mod feature_api;
 mod feature_ports;
 mod file_ops;
+mod forge_budget;
 mod git_diff_singleflight;
 mod git_ops;
 mod git_status_cache;
@@ -138,6 +172,13 @@ pub mod home_setup;
 pub mod host_exec;
 pub mod host_exec_stream;
 mod installed_cli;
+pub mod jobs;
+mod pending_delete_sweep;
+pub mod replica;
+pub mod self_fence;
+pub mod settings_store_follower;
+mod storage_guard;
+pub mod tx_events;
 mod workspace_mutations;
 
 mod github_ops;
@@ -228,7 +269,9 @@ mod agent_list_cache;
 mod automatic_pr_refresh;
 pub mod checkpoint;
 pub mod cursor_cli;
+pub mod dedupe_keys;
 mod direct_secret_ops;
+pub mod dsh_cli;
 mod fast_mode;
 mod harness;
 mod history_xml;
@@ -237,6 +280,7 @@ mod human_attribution_tests;
 mod image_dimensions;
 mod invite_ops;
 mod issue_cache;
+pub mod lifecycle_fence;
 mod line_attribution;
 mod linear_ops;
 mod local_work;
@@ -248,6 +292,8 @@ mod nested_repos;
 mod note_merge;
 pub mod note_ops;
 mod note_write;
+#[cfg(test)]
+mod npm_provider_smoke;
 mod npx_cli;
 #[expect(
     dead_code,
@@ -259,15 +305,20 @@ mod one_shot_acp;
 pub mod pagination;
 pub mod pi_cli;
 mod pr_discovery;
+mod pr_hints;
 mod pr_monitor;
 mod pr_ops;
+mod pr_overlap;
 pub mod presence;
+pub mod primary_identity_refresh;
 mod primitive_ops;
 mod principal_ops;
 mod profile_activation;
 pub mod provider_auth;
 pub(crate) mod provider_catalog;
 pub mod provider_cli;
+pub(crate) mod provider_cli_launch;
+mod provider_enablement;
 mod provider_images;
 pub mod provider_models;
 mod provider_preparation;
@@ -280,11 +331,16 @@ mod push_relay;
 mod quota_failover;
 mod rate_limit;
 pub mod repo_config;
+#[cfg(test)]
+mod request_role_inventory;
 pub mod retention;
 mod rtk;
 mod runtime_config;
+#[cfg(test)]
+mod sender_attribution_tests;
+mod work_leases;
 pub mod worktree_presence;
-pub use feature_ports::CommandScriptActivity;
+pub use feature_ports::{agent_terminal_scope, CommandScriptActivity};
 mod search_ops;
 pub mod secret_requests;
 mod sentry_ops;
@@ -301,7 +357,9 @@ pub mod tool_block;
 #[cfg(test)]
 mod truncated_read_guard_tests;
 mod unsloth_server;
+mod unsloth_switch;
 mod voice_ops;
+mod waiting_reasons;
 mod workspace_branch;
 mod workspace_check_cadence;
 mod workspace_status;
@@ -350,6 +408,7 @@ mod v3_10_goldens;
 pub use acp_adapter::{adapter_slot_limit, init_adapter_slots, live_adapters};
 pub use auto_archive::AutoArchiveReport;
 pub use auto_retire::AutoRetireReport;
+pub use autocomplete_ops::AutocompleteUpstream;
 pub use boot_settings_migrations::run_boot_settings_migrations;
 pub use config_watcher::{ConfigWatcher, PreparedReloadAdmission};
 pub(crate) use mcp_servers::McpHub;
@@ -360,9 +419,13 @@ pub use provider_profiles::{
 pub use settings::{
     agent_memory_budget_bytes, history_replay_tool_content_chars, host_total_memory_bytes,
     max_concurrent_adapters, max_concurrent_agents, report_to_parent_debounce_seconds,
-    tool_payload_retention_days, InMemorySecretStore, SecretStore,
+    tool_payload_retention_days, workload_memory_ceiling, InMemorySecretStore, SecretStore,
 };
-pub use settings_registry::{SettingOrigin, SettingsRegistry, SettingsSnapshot, WsApiPortPolicy};
+pub use settings_registry::{
+    resolve_runner_work_dir, try_runner_work_dir, RunnerWorkDirChangeGuard, SettingOrigin,
+    SettingsDocumentStore, SettingsRegistry, SettingsSnapshot, SettingsWrite, StoredSettings,
+    WsApiPortPolicy,
+};
 pub(crate) use settings_registry::{SettingsChanged, KNOWN_PATHS};
 
 /// Re-export the auggie discovery surface so the transport layer can reuse the
@@ -375,10 +438,10 @@ pub mod auggie_discovery {
 }
 
 pub use agent_manager::{
-    compute_process_cap, default_process_cap, recommended_memory_budget_bytes,
-    resolve_provider_launch, AgentManager, AgentMemorySnapshot, BusEventSink, ProcessRegistry,
-    ProcessSample, ProviderLaunchSpec, RemoteAgentMemory, RemoteAgentRoot, RemoteOwner,
-    TreeMemoryProbe, TreeSample,
+    apply_session_effort, apply_session_model, compute_process_cap, default_process_cap,
+    recommended_memory_budget_bytes, resolve_provider_launch, AgentManager, AgentMemorySnapshot,
+    BusEventSink, EffortBaseline, ProcessRegistry, ProcessSample, ProviderLaunchSpec,
+    RemoteAgentMemory, RemoteAgentRoot, RemoteOwner, TreeMemoryProbe, TreeSample,
 };
 // Re-export the suspend-overlap query trait (Task C) so the composition root
 // can implement it on the daemon's `SuspendTracker` and wire it via
@@ -386,6 +449,7 @@ pub use agent_manager::{
 pub use agent_ops::StartupResumeCandidates;
 pub use agent_session::SuspendOverlapQuery;
 pub use agent_subscriptions::StartupCompletionRecovery;
+pub use pending_delete_sweep::PendingDeleteSweep;
 // Re-export the permission types the composition root (`INTENTD_PERMISSION_POLICY`)
 // and the transport router (`agent.respondPermission` outcome parsing) need.
 // The individual watcher families are constructed only by `WatcherRegistry`
@@ -402,9 +466,9 @@ pub use note_write::persist_system_new_note;
 pub(crate) use note_write::{
     live_comment_ids, new_note_content, persist_merged_content, persist_new_note,
     persist_note_content, persist_note_content_new_version, persist_note_content_with_children,
-    reanchor_note_comments, resolve_note_version_author, system_version_author,
-    user_version_author, ContentWrite, ContentWritePolicy, MergedContentWrite, ReanchorPlan,
-    SET_CONTENT_MAX_ATTEMPTS,
+    reanchor_note_comments, resolve_note_version_author, retry_metadata_conflict,
+    system_version_author, user_version_author, ContentWrite, ContentWritePolicy,
+    MergedContentWrite, ReanchorPlan, SET_CONTENT_MAX_ATTEMPTS,
 };
 pub use pr_ops::PrRefreshOutcome;
 #[cfg(test)]
@@ -433,13 +497,79 @@ pub fn is_stale_in_flight_status(status: intent_core::AgentStatus) -> bool {
 /// intent-hq/monorepo#1468 follow-up): `deliver_completion_to_watches` parks
 /// between the `agent_waiting` probe and `mark_interim_skipped_idle` so a
 /// test can land a concurrent watch removal deterministically inside that
-/// window. Same shape as [`runtime_config::SupervisePark`].
+/// window. The bounded [`runtime_config::SupervisePark`] seam.
+pub type CompletionClassifyPark = runtime_config::SupervisePark;
+
+/// Test seams inside the identity transition: each parks the step right
+/// before its store write, after the service's own checks, so a test can
+/// commit another process's change in that window. Unset in production.
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Default)]
-pub struct CompletionClassifyPark {
-    /// Signaled by the parked delivery on entering the window.
-    pub entered: tokio::sync::Notify,
-    /// Held by the parked delivery inside the window until the test releases it.
-    pub release: tokio::sync::Notify,
+pub(crate) struct IdentityParks {
+    /// An invite mint, before its insert.
+    pub(crate) mint: OnceLock<Arc<intentd_test_support::PausePoint>>,
+    /// A primary identity apply, before its principal write.
+    pub(crate) write: OnceLock<Arc<intentd_test_support::PausePoint>>,
+}
+
+/// Write step ([`Services::park_write_step`]) that parks an unversioned note
+/// metadata write (task status, relations, assignees, title and tags) on its
+/// first attempt, so a test can commit another process's write of the same
+/// note in that window.
+const NOTE_METADATA_WRITE_STEP: &str = "note_metadata_write";
+
+/// Write step ([`Services::park_write_step`]) that parks an unversioned
+/// whole-row note write (`note.restoreVersion`, and the `note.update`
+/// content arm) on its first attempt, after its read and right before the
+/// store write.
+const NOTE_CONTENT_WRITE_STEP: &str = "note_content_write";
+
+/// Shared state of lease-guarded delivery (`Services::delivery_guards`).
+#[derive(Default)]
+pub(crate) struct DeliveryGuards {
+    /// Message ids being queued under a delivery claim right now
+    /// (`Services::enqueue_under_claim`): the queue insert reads it to mark
+    /// the new entry `write_pending` in the same critical section.
+    pub(crate) guarded_enqueues: Mutex<HashSet<String>>,
+    /// Test seam: parks a parent wake send after its stable-id probe and
+    /// right before the wake is written. Unset in production.
+    pub(crate) send_park: OnceLock<Arc<CompletionClassifyPark>>,
+    /// Test seam: parks a guarded enqueue between its in-memory insert and
+    /// its guarded write. Unset in production.
+    pub(crate) enqueue_park: OnceLock<Arc<CompletionClassifyPark>>,
+    /// Test seam: parks a strict watch registration between its lookups and
+    /// its guarded insert. Unset in production.
+    pub(crate) registration_park: OnceLock<Arc<CompletionClassifyPark>>,
+    /// Test seam: parks a poisoned-queue migration right before it takes
+    /// the persist gate. Unset in production.
+    pub(crate) migration_park: OnceLock<Arc<CompletionClassifyPark>>,
+    /// Test seams inside the identity transition (see [`IdentityParks`]).
+    /// Kept in this shared `Arc` rather than a `Services` field: every
+    /// future holding a `Services` clone grows with it, and the create
+    /// path's reduced-stack guard has no room for that.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) identity: IdentityParks,
+    /// Drain retries already made per agent after failed queue claim writes
+    /// (`Services::schedule_queue_claim_retry`); a successful claim clears
+    /// the agent's count.
+    pub(crate) queue_claim_retries: Mutex<HashMap<AgentId, u32>>,
+    /// Test seam: the first queue claim retry delay. Unset in production
+    /// (`agent_ops::QUEUE_CLAIM_RETRY_BASE`).
+    pub(crate) queue_claim_retry_base: OnceLock<std::time::Duration>,
+    /// Notified after each queue claim retry ran its drain.
+    pub(crate) queue_claim_retried: tokio::sync::Notify,
+    /// Test seam: parks a queue claim retry after its backoff, right before
+    /// its drain. Unset in production.
+    pub(crate) queue_claim_retry_park: OnceLock<Arc<CompletionClassifyPark>>,
+    /// On a shared store: entries popped to drain whose store claim is
+    /// still to come (the recovery-send redrive and the worker's raced pop
+    /// claim after the in-flight slot). This process's queue writes keep
+    /// them meanwhile, so the claim finds their rows. Lock order: after
+    /// `draining_queue_entries` and `agent_queues`.
+    pub(crate) unclaimed_pops: Mutex<HashMap<AgentId, HashSet<String>>>,
+    /// Of `unclaimed_pops`, entries a write of this process saw another
+    /// process remove or claim first: their late claim reports them lost.
+    pub(crate) lost_pops: Mutex<HashMap<AgentId, HashSet<String>>>,
 }
 
 /// Provenance retained when a synthetic completion has to defer again.
@@ -465,14 +595,13 @@ struct CompletionRetryAttempt {
 }
 
 /// Live state of the completion delivery passes over one child
-/// (intent-hq/intent#4367); see [`Services::claim_watch_delivery`]. Evicted
-/// when the last pass exits and no watch claim remains.
+/// (intent-hq/intent#4367): what overlapping passes share. Which pass
+/// delivers a watch is decided by the watch's delivery claim (a stored
+/// lease), not here. Evicted when the last pass exits.
 #[derive(Default)]
 struct ChildCompletionPasses {
     /// Passes currently inside `deliver_completion_to_watches_inner`.
     passes: usize,
-    /// Ungrouped watch ids whose terminal wake is in flight on some pass.
-    claimed_watches: HashSet<String>,
     /// The child's flipped-completion triggers, consumed from the store by
     /// exactly one pass and shared by every pass overlapping it. The store
     /// take is destructive, so without this a split snapshot (pass 1 claims
@@ -497,41 +626,23 @@ impl Drop for CompletionPassGuard<'_> {
     }
 }
 
-/// Ownership of one ungrouped watch's in-flight terminal delivery
-/// (intent-hq/intent#4367); see [`Services::claim_watch_delivery`]. Dropping
-/// the guard releases the claim on every exit of the delivering pass —
-/// delivered, retried, or unwound.
-struct WatchDeliveryClaim<'a> {
-    services: &'a Services,
-    child: AgentId,
-    watch_id: String,
-}
-
-impl Drop for WatchDeliveryClaim<'_> {
-    fn drop(&mut self) {
-        self.services
-            .release_watch_delivery(&self.child, &self.watch_id);
-    }
-}
-
 /// Test park for one pending-question marker mutation before it acquires the
 /// per-agent ordering lock. The target is `"set"` or `"clear"`; only the
 /// first matching call parks.
 pub(crate) struct PendingMarkerMutationPark {
     target: String,
     claimed: std::sync::atomic::AtomicBool,
-    pub(crate) entered: tokio::sync::Notify,
-    pub(crate) release: tokio::sync::Notify,
+    pub(crate) point: Arc<runtime_config::SupervisePark>,
 }
 
 impl PendingMarkerMutationPark {
     #[cfg(test)]
     pub(crate) fn new(target: impl Into<String>) -> Self {
+        let target = target.into();
         Self {
-            target: target.into(),
+            point: runtime_config::SupervisePark::new(format!("pending marker {target}")),
+            target,
             claimed: std::sync::atomic::AtomicBool::new(false),
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
         }
     }
 }
@@ -572,6 +683,9 @@ struct WorkspaceAggregateSnapshot {
     /// once the workspace's own PR copies are at hand
     /// ([`pr_monitor::fold_monitor_pr_signals`]).
     monitor_rows: HashMap<WorkspaceId, Vec<intent_core::PrMonitor>>,
+    /// Each workspace's non-cancelled monitors as PR-merge projections, from
+    /// the same read; handed to [`Services::merge_external_pull_requests`].
+    monitor_list_entries: HashMap<WorkspaceId, Vec<intent_store::PrMonitorListEntry>>,
     /// PRs persisted on each workspace's secondary git roots
     /// (`workspace_git_root.pull_requests`): the list's ONE bulk git-root
     /// read, fed to the displayStatus PR rungs during enrichment and then
@@ -585,6 +699,10 @@ struct WorkspaceAggregateSnapshot {
 /// `WorkspaceApi` so it can be handed to `intent-acp` as `Arc<dyn WorkspaceApi>`
 /// (§6.8) and dispatched to by the transport router.
 #[derive(Clone)]
+#[expect(
+    clippy::type_complexity,
+    reason = "process-local fields keep their full type inside ProcessLocal<..>, which the request role inventory reads"
+)]
 pub struct Services {
     store: Store,
     /// Root directory for note assets, laid out as `<root>/<workspaceId>/<assetId>`.
@@ -601,19 +719,31 @@ pub struct Services {
     /// batch window, and its running bus delivery task (monorepo#937). This
     /// is the service-style surface only; WS streaming is the separate
     /// `events.*` fast-path (§6).
-    event_subscriptions: Arc<Mutex<HashMap<String, event_subscriptions::EventSubscriptionEntry>>>,
+    event_subscriptions:
+        ProcessLocal<Arc<Mutex<HashMap<String, event_subscriptions::EventSubscriptionEntry>>>>,
     /// Shared event bus that CRUD mutations publish change events onto (§10).
     /// `None` until wired by the composition root; when unset, mutations persist
     /// as before but emit no events (keeps read-only/test wiring unchanged).
     event_bus: Option<EventBus>,
     /// Provider worker observations per live agent generation (§5.5b).
-    agent_workers: Arc<agent_workers::AgentWorkers>,
+    agent_workers: ProcessLocal<Arc<agent_workers::AgentWorkers>>,
+    /// Steer routes of live provider sessions (PROTOCOL §5.5, agent steer).
+    agent_steer: ProcessLocal<Arc<agent_steer::AgentSteer>>,
     /// Per-agent in-memory send queues backing `agent.queueMessage` /
     /// `agent.getQueue` (and the `agent.sendMessage` auto-queue fallback). The
     /// live-stream coupling (flipping `queued` while a turn is mid-flight) lands
     /// with the end-to-end orchestration flow; the queue surface itself is here.
-    agent_queues: Arc<Mutex<HashMap<AgentId, Vec<agent_ops::QueuedMessage>>>>,
-    queue_submission_order: Arc<AtomicU64>,
+    /// A cache of the stored `agent_queue` rows: when other processes share the
+    /// store (Postgres), writes merge with their changes and reads and drains
+    /// refresh from it first ([`agent_ops::Services::refresh_queue_from_store`]).
+    agent_queues: ProcessLocal<Arc<Mutex<HashMap<AgentId, Vec<agent_ops::QueuedMessage>>>>>,
+    /// Per agent, the stored queue version [`Self::agent_queues`] shows (at
+    /// least), on a store other processes share: noted under the persist
+    /// gate after each queue write or adoption, never before memory holds
+    /// the rows, so a published `agent:queue:updated` never labels older
+    /// rows with a newer `queueVersion`. Empty on `SQLite`.
+    queue_versions_shown: ProcessLocal<Arc<Mutex<HashMap<AgentId, u64>>>>,
+    queue_submission_order: ProcessLocal<Arc<AtomicU64>>,
     /// Entries a drain arm has popped from `agent_queues` but whose user rows
     /// are not yet persisted (PROTOCOL §6.5 drain ordering). Client-visible
     /// snapshots ([`agent_ops::Services::queue_snapshot`]) keep listing them
@@ -622,9 +752,10 @@ pub struct Services {
     /// never shows the entry gone before its row exists. Shutdown freezes and
     /// persists this overlay before dropping cancelled owners.
     /// Lock order: this mutex is taken BEFORE `agent_queues`, never after.
-    draining_queue_entries: Arc<Mutex<HashMap<AgentId, Vec<agent_ops::QueuedMessage>>>>,
+    draining_queue_entries:
+        ProcessLocal<Arc<Mutex<HashMap<AgentId, Vec<agent_ops::QueuedMessage>>>>>,
     /// Freeze popped payloads before cancelling their owners at shutdown.
-    draining_shutdown: Arc<std::sync::atomic::AtomicBool>,
+    draining_shutdown: ProcessLocal<Arc<std::sync::atomic::AtomicBool>>,
     /// Queue-entry id of an `agent.sendMessage` into an `Error` session that
     /// lost the in-flight slot to a worker still holding it
     /// (intent-hq/intent#4962). The documented recovery for an `Error`
@@ -648,41 +779,59 @@ pub struct Services {
     /// order: `draining_queue_entries` → `agent_queues` → this mutex, all
     /// nested inside the `AgentManager` `busy` lock when taken from the slot
     /// claim. Never persisted.
-    parked_recovery_sends: Arc<Mutex<HashMap<AgentId, String>>>,
+    parked_recovery_sends: ProcessLocal<Arc<Mutex<HashMap<AgentId, String>>>>,
     /// Serializes [`agent_ops`] queue write-through persists. Each persist
     /// snapshots the live queue *inside* this async lock, so the last write to
     /// the `agent_queue` table always reflects the newest in-memory state — an
     /// older snapshot can never overwrite a newer one out of mutation order.
-    agent_queue_persist_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Store refreshes and a drain's refresh-pop-claim step
+    /// ([`agent_ops::Services::claim_queue_pop`]) run under it too. Other
+    /// processes are ordered by the store (writer lock + queue version), not
+    /// by this lock.
+    agent_queue_persist_gate: ProcessLocal<Arc<tokio::sync::Mutex<()>>>,
+    /// The lease-guarded delivery's shared state: one field, so `Services`
+    /// (cloned into large futures such as `workspace.create`) stays small.
+    delivery_guards: ProcessLocal<Arc<DeliveryGuards>>,
     /// Serializes every `agent:queue:updated` publish
     /// ([`agent_ops::Services::publish_queue_event`]): the snapshot is read
     /// *inside* this async lock, immediately before the bus write, so a
     /// publisher that paused (on the persist gate, on a store await) can
     /// never emit a snapshot older than a mutation that completed before it
     /// published — no pre-enqueue snapshot omitting a newer draining entry,
-    /// no old overlay copy arriving after the settled shrink.
-    agent_queue_publish_gate: Arc<tokio::sync::Mutex<()>>,
-    /// Serializes `workspace.setBrowserClient` write + `workspace:updated`
-    /// publish so concurrent setters never emit deltas out of order relative
-    /// to the durable pin; the delta is read back from the committed row.
+    /// no old overlay copy arriving after the settled shrink. This orders
+    /// one process's publishes; across processes each snapshot carries the
+    /// stored queue version it shows (`queueVersion`, Postgres).
+    agent_queue_publish_gate: ProcessLocal<Arc<tokio::sync::Mutex<()>>>,
+    /// Serializes this process's `workspace.setBrowserClient` calls, so each
+    /// reply follows its own pin in commit order. The pin's
+    /// `workspace:updated` delta commits with the pin
+    /// (`Store::set_workspace_browser_client_with_event`), and the claimed
+    /// tabs move only while the setter's pin is still the stored one, read
+    /// in the move's transaction (`Store::reassign_claimed_browser_tabs_to_pin`),
+    /// which orders both across processes too.
     browser_client_pin_gate: Arc<tokio::sync::Mutex<()>>,
-    desktop: Arc<desktop::Runtime>,
-    /// Serializes each browser tab registry mutation (`browser.upsertTab` /
-    /// `removeTab` / `syncTabs`) together with the publication of its
-    /// `browser:tab-*` events. The store transaction alone orders the rows;
-    /// without this gate a `removeTab` could commit and publish `tab-closed`
-    /// between a `syncTabs` commit and that sync's per-row `tab-opened`,
-    /// leaving subscribers with a ghost tab the database no longer has.
-    browser_tab_gate: Arc<tokio::sync::Mutex<()>>,
+    desktop: ProcessLocal<Arc<desktop::Runtime>>,
+    /// Serializes this process's browser tab registry mutations
+    /// (`browser.upsertTab` / `removeTab` / `syncTabs`, claims, migrations),
+    /// so the checks each makes before its write see the previous one's
+    /// outcome. Each mutation's `browser:tab-*` events commit in its store
+    /// transaction ([`intent_store::TxEvents`]), which keeps the event log
+    /// in row order across processes: no `tab-closed` lands between a
+    /// `syncTabs` commit and that sync's `tab-opened`.
+    browser_tab_gate: ProcessLocal<Arc<tokio::sync::Mutex<()>>>,
     /// Per-target ordering of retirement cleanup and restore.
-    agent_retirement_gates: agent_ops::AgentRetirementGates,
+    agent_retirement_gates: ProcessLocal<agent_ops::AgentRetirementGates>,
     /// Per-entry debounce-hold release timers, keyed by queue-entry id: each
     /// held [`agent_ops::QueuedMessage`] gets a spawned sleeper that flushes
     /// the hold marker at `holdUntil` and kicks delivery. Release/retract
     /// aborts the entry's timer; rehydration re-arms timers for surviving
     /// holds. Shared across clones so the abort reaches the live task.
-    hold_release_timers: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
-    /// Per-agent ordering for pending-question marker writes plus their events.
+    hold_release_timers: ProcessLocal<Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>>,
+    /// Per-agent ordering of this process's pending-question, proposal and
+    /// secret-resolution metadata writes. Each write reads and writes the
+    /// session metadata with its `agent:updated` in one store transaction
+    /// (`Services::edit_agent_metadata_announced`), which keeps the writes
+    /// and their events in order across processes.
     pending_question_mutation_locks: agent_ops::PendingQuestionMutationLocks,
     /// Test-only deterministic park before a selected marker mutation.
     pending_marker_mutation_park: Option<Arc<PendingMarkerMutationPark>>,
@@ -690,7 +839,7 @@ pub struct Services {
     /// (PROTOCOL §5.24). The `stats` field on `AgentSession` is derived/not
     /// persisted, so this in-memory cache lets a refresh detect a change and push
     /// `agent:session-stats-changed` only when the rollup actually moved (§6.5).
-    session_stats_cache: Arc<Mutex<HashMap<AgentId, SessionStats>>>,
+    session_stats_cache: ProcessLocal<Arc<Mutex<HashMap<AgentId, SessionStats>>>>,
     /// The one `models.list` model cache (PROTOCOL §5.30): entries keyed by
     /// provider id + registry-derived version key, re-probed once aged (a
     /// probe runs on a cache miss, on an entry at or past the 24h staleness
@@ -702,7 +851,7 @@ pub struct Services {
     /// (`providerId`) and the legacy no-`providerId` auggie path resolve the
     /// same registered auggie source — same provider id, same version key —
     /// so the two can never diverge. Shared across clones.
-    models_catalog: Arc<model_catalog::ModelCatalogCache>,
+    models_catalog: ProcessLocal<Arc<model_catalog::ModelCatalogCache>>,
     /// Test-only override for the auggie binary the one-shot CLI RPCs
     /// (`agent.enhancePrompt` §5.31, `agent.completeOnce` §5.32) spawn.
     /// Production composition leaves this `None` and the ops resolve the CLI
@@ -737,12 +886,16 @@ pub struct Services {
     /// an entry is younger than the cool-down window the idle path skips
     /// generation up front and commits the fallback subject. In-memory only,
     /// shared across clones like the other registries.
-    auto_commit_cooldowns: Arc<Mutex<HashMap<WorkspaceId, std::time::Instant>>>,
+    auto_commit_cooldowns: ProcessLocal<Arc<Mutex<HashMap<WorkspaceId, std::time::Instant>>>>,
+    /// `workspace id \0 repository path` keys this lifecycle has queued for
+    /// the repository owner/name backfill. Per `Services`, not per process: a
+    /// tenant served again in the same orchestrator must probe again.
+    repository_backfills: ProcessLocal<Arc<Mutex<HashSet<String>>>>,
     /// Workspaces last observed with a missing checkout folder
     /// (intent-hq/intent#7183). Gates auto-commit and the tracked-changes
     /// sweep and is shared with the watcher registry's presence probe.
     /// In-memory only, shared across clones.
-    worktree_presence: worktree_presence::WorktreePresence,
+    worktree_presence: ProcessLocal<worktree_presence::WorktreePresence>,
     /// Per-workspace setup-stage state (§6.5 lifecycle) backing
     /// [`WorkspaceApi::workspace_setup_status`]: written at every
     /// `workspace:setup:started` / `workspace:setup:completed` publish site
@@ -750,13 +903,13 @@ pub struct Services {
     /// `pending` before the initial agent's first message is sent so a turn
     /// started at create time can observe it. In-memory only — a workspace
     /// absent from the map reads `unknown` — shared across clones.
-    workspace_setup_states: WorkspaceSetupStates,
+    workspace_setup_states: ProcessLocal<WorkspaceSetupStates>,
     /// How far each workspace home's opening has got on its machine
     /// (nodes.md "Opening the home"). In-memory only, shared across clones.
-    home_setups: home_setup::HomeSetups,
+    home_setups: ProcessLocal<home_setup::HomeSetups>,
     /// Per-workspace gates held while an `archiveScript` runs, so a delete or
     /// purge waits for it before removing the folder.
-    archive_script_gates: archive_script::ArchiveScriptGates,
+    archive_script_gates: ProcessLocal<archive_script::ArchiveScriptGates>,
     /// Daemon-global parent→child completion-watch registry (AS-2). One table
     /// for all workspaces: each watch/group carries its own workspace anchors
     /// (parent home + child workspace), so the same code path serves
@@ -765,29 +918,29 @@ pub struct Services {
     /// `immediate` over the MCP front door; the delivery worker (AS-3) and
     /// the `after_all` group fan-in (AS-4) consume it later. Shared across
     /// clones like the other in-memory registries.
-    agent_subscriptions: Arc<Mutex<agent_subscriptions::SubscriptionRegistry>>,
+    agent_subscriptions: ProcessLocal<Arc<Mutex<agent_subscriptions::SubscriptionRegistry>>>,
     /// Sender side of the delegation-group persistence lane: every write to
     /// the `delegation_group` table is enqueued here (under the registry
     /// lock) and executed by ONE worker task in enqueue order, so a
     /// best-effort upsert spawned at group create/enroll can never land after
     /// a later sweep/settlement delete and resurrect the row
     /// (intent-hq/intent#4460). Lazily spawned on first use.
-    group_persist_lane: Arc<OnceLock<agent_subscriptions::GroupPersistLane>>,
-    /// Serializes strict completion-only ask registration so a watch is
-    /// durably persisted before it becomes visible to completion delivery.
-    completion_watch_registration_gate: Arc<tokio::sync::Mutex<()>>,
+    group_persist_lane: ProcessLocal<Arc<OnceLock<agent_subscriptions::GroupPersistLane>>>,
     /// Cancellation and drain ownership for automatic agent delivery tasks.
-    delivery_tasks: Arc<delivery_tasks::DeliveryTasks>,
+    delivery_tasks: ProcessLocal<Arc<delivery_tasks::DeliveryTasks>>,
     /// Finite derived-state writers drained after request and agent producers.
-    store_tasks: Arc<delivery_tasks::DeliveryTasks>,
-    settings_tasks: Arc<delivery_tasks::DeliveryTasks>,
+    store_tasks: ProcessLocal<Arc<delivery_tasks::DeliveryTasks>>,
+    settings_tasks: ProcessLocal<Arc<delivery_tasks::DeliveryTasks>>,
     /// Set only inside a registered settings/primary-auth owner. Its finite
     /// primary-auth children may finish after root admission closes.
     primary_auth_admitted: bool,
-    terminal_tasks: Arc<delivery_tasks::DeliveryTasks>,
-    pending_delete_tasks: Arc<delivery_tasks::DeliveryTasks>,
-    host_exec_runtime: Arc<host_exec::HostExecRuntime>,
-    provider_preparation: Arc<provider_preparation::Preparation>,
+    terminal_tasks: ProcessLocal<Arc<delivery_tasks::DeliveryTasks>>,
+    /// Detached claim-to-spawn deliveries (intent-hq/intent#9927), joined by
+    /// the agent shutdown checkpoint before it snapshots queues and turns.
+    turn_start_tasks: ProcessLocal<Arc<delivery_tasks::DeliveryTasks>>,
+    pending_delete_tasks: ProcessLocal<Arc<delivery_tasks::DeliveryTasks>>,
+    host_exec_runtime: ProcessLocal<Arc<host_exec::HostExecRuntime>>,
+    provider_preparation: ProcessLocal<Arc<provider_preparation::Preparation>>,
     /// Child agent ids with an active terminal-delivery retry task, mapped
     /// to pending attempts and a schedule generation. Ownership is coalesced per CHILD, not per
     /// watch (intent-hq/intent#3728): one delivery pass processes ALL of the
@@ -797,12 +950,12 @@ pub struct Services {
     /// its stable message id without waiting for another event; scheduling
     /// while a task is live bumps the generation, which the task re-checks
     /// before exiting so a racing failure never loses its retry owner.
-    completion_delivery_retries: Arc<Mutex<HashMap<String, CompletionDeliveryRetry>>>,
+    completion_delivery_retries: ProcessLocal<Arc<Mutex<HashMap<String, CompletionDeliveryRetry>>>>,
     /// One bounded-backoff owner per child deferred by a pending script wake
     /// or an unreadable outbox. Generations prevent losing a racing deferral.
-    pending_completion_retries: Arc<Mutex<HashMap<AgentId, u64>>>,
+    pending_completion_retries: ProcessLocal<Arc<Mutex<HashMap<AgentId, u64>>>>,
     /// Delegation-group ids with an active aggregated-wake retry task.
-    completion_group_delivery_retries: Arc<Mutex<HashSet<String>>>,
+    completion_group_delivery_retries: ProcessLocal<Arc<Mutex<HashSet<String>>>>,
     /// Per-agent consecutive-identical-terminal-failure streak (monorepo#840):
     /// `agent_id → (last error text, consecutive count)`. Incremented by the
     /// terminal-failure handler when the same error text repeats back-to-back,
@@ -812,7 +965,7 @@ pub struct Services {
     /// even when the error text is not a recognized provider block. In-memory
     /// only — a daemon restart forgets the streak (the provider-block
     /// classifier still applies via the persisted `stop_reason`).
-    agent_failure_streaks: Arc<Mutex<HashMap<AgentId, (String, u32)>>>,
+    agent_failure_streaks: ProcessLocal<Arc<Mutex<HashMap<AgentId, (String, u32)>>>>,
     /// Handoff slot for a terminal error the streaming path already persisted
     /// (monorepo#2050): `agent_id → PersistedTerminalError`. When
     /// `run_prompt_turn` (or the worker's idle-timeout-cap branch) persists
@@ -825,7 +978,7 @@ pub struct Services {
     /// single-shot: the handler removes the slot as soon as it settles the
     /// failure, so a stale entry never bleeds into a later turn. In-memory only.
     pending_terminal_error:
-        Arc<Mutex<HashMap<AgentId, crate::agent_manager::PersistedTerminalError>>>,
+        ProcessLocal<Arc<Mutex<HashMap<AgentId, crate::agent_manager::PersistedTerminalError>>>>,
     /// Last `agent:failed` wake delivered per `(parent, child)` pair
     /// (monorepo#840): the error text of the most recent failure wake. A
     /// repeated child failure with an UNCHANGED error is suppressed (the
@@ -834,7 +987,7 @@ pub struct Services {
     /// Bounds duplicate failure fan-out when a poisoned child's turn is
     /// replayed. In-memory only, like the completion-watch registry's
     /// live delivery state.
-    failure_wake_dedup: Arc<Mutex<HashMap<(AgentId, AgentId), String>>>,
+    failure_wake_dedup: ProcessLocal<Arc<Mutex<HashMap<(AgentId, AgentId), String>>>>,
     /// Child agents whose most recent `agent:idle` was skipped as an interim
     /// idle for at least one ungrouped watch (monorepo#1280). The follow-up
     /// completion is normally guaranteed by the queue drain, but a retraction
@@ -844,7 +997,12 @@ pub struct Services {
     /// re-run watch delivery so the skipped watch still gets its completion
     /// wake. Cleared by any non-interim completion delivery. In-memory only,
     /// like the other live delivery state.
-    interim_skipped_idles: Arc<Mutex<HashSet<AgentId>>>,
+    ///
+    /// The value is the skipped idle's turn fields (its reply summary and
+    /// the other fields only a turn end knows), which the queue-retraction
+    /// rebuild stamps back. A re-mark without a live idle keeps them.
+    interim_skipped_idles:
+        ProcessLocal<Arc<Mutex<HashMap<AgentId, agent_session::IdleTurnFields>>>>,
     /// Subset of [`Self::interim_skipped_idles`] whose marker was recorded by
     /// a REGISTRATION-TIME hook/PR-monitor deferral (monorepo#2532 Gap B):
     /// the new watcher armed AFTER the child's persisted completion report,
@@ -855,7 +1013,7 @@ pub struct Services {
     /// settlement wake. Cleared with the marker (any take), and superseded by
     /// a live interim idle (the child ran a new turn, so the session report
     /// is current again). In-memory only, like the parent set.
-    stale_report_interim_skips: Arc<Mutex<HashSet<AgentId>>>,
+    stale_report_interim_skips: ProcessLocal<Arc<Mutex<HashSet<AgentId>>>>,
     /// Subset of [`Self::interim_skipped_idles`] whose LIVE `agent:idle` was
     /// hook-/PR-monitor-waiting and would have fired the monitoring-idle
     /// advisory, but was classified interim solely by the BUSY probe — the
@@ -871,27 +1029,21 @@ pub struct Services {
     /// never advise. Cleared with the marker (any take) and superseded by
     /// any re-mark that does not re-qualify. In-memory only, like the
     /// parent set.
-    advisory_pending_interim_skips: Arc<Mutex<HashSet<AgentId>>>,
-    /// Ungrouped completion watches whose terminal wake is being delivered
-    /// RIGHT NOW by some delivery pass (intent-hq/intent#4367). Two passes
-    /// can settle the same child concurrently — the completion-delivery
-    /// loop handling the live `agent:idle`, and the worker-exit
-    /// `redeliver_completion_after_queue_mutation` synthesizing the same
-    /// completion off a stale interim-skip marker — and each reads the
-    /// watch as still armed before either retires it. The stable wake id
-    /// does not close that window (a direct-send wake is not in the queue
-    /// and not yet persisted while its turn starts), so the parent received
-    /// two terminal wakes. The claim is taken before the "watch still
-    /// armed" check and released when the pass is done with the watch
-    /// (delivered + retired, or handed to the retry task); a pass that
-    /// finds the watch claimed skips it. The same entry shares the child's
-    /// consumed flipped-completion triggers between overlapping passes, so
-    /// a split snapshot never loses them (see [`ChildCompletionPasses`]).
-    /// In-memory only, like the other live delivery state.
-    completion_deliveries_in_flight: Arc<Mutex<HashMap<AgentId, ChildCompletionPasses>>>,
+    advisory_pending_interim_skips: ProcessLocal<Arc<Mutex<HashSet<AgentId>>>>,
+    /// The completion delivery passes in flight per child
+    /// (intent-hq/intent#4367) and what overlapping passes share: the
+    /// child's consumed flipped-completion triggers, so a split snapshot
+    /// never loses them (see [`ChildCompletionPasses`]). Not a gate: which
+    /// pass delivers an ungrouped watch is decided by the watch's delivery
+    /// claim, a stored lease that orders the passes of this process and of
+    /// every other process alike. In-memory only, like the other live
+    /// delivery state.
+    completion_deliveries_in_flight:
+        ProcessLocal<Arc<Mutex<HashMap<AgentId, ChildCompletionPasses>>>>,
     /// Process-local mirror of the persisted `advisory_wake_delivery`
     /// once-per-period markers: `(parent, child)` pairs whose monitoring-idle
-    /// advisory was delivered this waiting period (PR #1686 review). The
+    /// advisory was delivered this waiting period (PR #1686 review), with the
+    /// PRs those advisories covered. The
     /// persisted marker is written best-effort AFTER the durable wake, so a
     /// sustained store write failure would otherwise let every fresh idle
     /// re-advise (fail-open, unbounded wakes); this set is consulted
@@ -900,26 +1052,16 @@ pub struct Services {
     /// the same period boundaries as the marker (genuine settlement, turn
     /// start). In-memory only: after a restart only the persisted marker
     /// guards, so the accepted one-duplicate residual window remains.
-    advisory_wake_periods: Arc<Mutex<HashSet<(AgentId, AgentId)>>>,
-    /// Message ids whose questions-dismissed notice has already been claimed
-    /// per agent (`agent.dismissQuestions`, PROTOCOL §5.5). The persisted
-    /// dismissal marker is single-slot (most recent id only), so this set is
-    /// what makes the no-duplicate-notice guarantee hold across concurrent
-    /// dismissals of the same id (both read the marker before either writes)
-    /// and interleaved dismissals (A → B → A). In-memory only: after a
-    /// daemon restart only the single-slot marker guards, so a re-dismissal
-    /// of an OLDER id could re-notify — fail-soft, a duplicate advisory
-    /// notice at worst.
-    dismissal_notices_sent: Arc<Mutex<HashMap<AgentId, HashSet<String>>>>,
+    advisory_wake_periods: ProcessLocal<Arc<Mutex<AdvisedPrPeriods>>>,
     /// Agent-owned secrets and pending secret requests (PROTOCOL §5.56).
     /// Memory only: never persisted, so a restart drops every value.
-    secret_vault: Arc<secret_requests::SecretVault>,
+    secret_vault: ProcessLocal<Arc<secret_requests::SecretVault>>,
     /// Back-reference to the runtime [`AgentManager`] so the `agent.*` RPC
     /// handlers drive the real spawn/turn/MCP loop (§6.8). Held as a [`Weak`] to
     /// break the `AgentManager → Services` ownership cycle; the composition root
     /// keeps the strong `Arc<AgentManager>` for the daemon's lifetime. `None`
     /// until attached, so read-only/test wiring keeps the store-only behavior.
-    agent_manager: Arc<OnceLock<Weak<AgentManager>>>,
+    agent_manager: ProcessLocal<Arc<OnceLock<Weak<AgentManager>>>>,
     /// Active forge for the `pr.*` methods (§7). `None` until wired by the
     /// composition root or a test; when unset, the `pr.*` handlers build the
     /// provider from default settings (token from env / `gh` / keychain).
@@ -932,29 +1074,45 @@ pub struct Services {
     linear_engine: Option<Arc<dyn intent_linear::LinearEngine>>,
     /// Active Sentry engine for the `sentry.*` methods (§5.29). `None` until
     /// wired by the composition root or a test; when unset, the `sentry.*`
-    /// handlers build the engine from default settings (org/token from
-    /// `SENTRY_ORG` / `SENTRY_API_TOKEN` / keychain), surfacing a graceful
+    /// handlers build the engine per call from the saved Sentry account
+    /// (`accounts.sentry.organization` + the `accounts.sentry.token` secret),
+    /// else `SENTRY_ORG` / `SENTRY_API_TOKEN`, surfacing a graceful
     /// "not configured" `Internal` error when no pair is available.
     sentry_engine: Option<Arc<dyn intent_sentry::SentryEngine>>,
+    /// Sentry REST endpoint override for the settings-built engine. `None`
+    /// uses the public API; tests point it at a local mock via
+    /// [`Services::with_sentry_api_base_url`].
+    sentry_api_base_url: Option<String>,
     /// Active voice engine for `voice.transcribe`. `None` until wired by a
     /// test; when unset, the handler builds the provider engine per call from
     /// the `voice.provider` setting (key from the secrets store /
     /// `ELEVENLABS_API_KEY` / `OPENAI_API_KEY`), surfacing a graceful
     /// "not configured" `Internal` error when no key is available.
     voice_engine: Option<Arc<dyn intent_voice::VoiceEngine>>,
+    /// Upstream endpoints and timeout for `input.autocomplete`. Production
+    /// uses the Kilo Gateway / `OpenRouter` defaults; tests point it at a local
+    /// mock via [`Services::with_autocomplete_upstream`].
+    autocomplete_upstream: Arc<autocomplete_ops::AutocompleteUpstream>,
     /// Per-workspace auto-derived vocabulary cache (PROTOCOL §5.41, v4.6)
     /// backing the `voice.transcribe` workspace-vocabulary injection and
     /// `voice.getWorkspaceVocabulary`. Shared across clones so repeated calls
     /// hit the same content-hash cache.
-    workspace_vocabulary: Arc<workspace_vocabulary::WorkspaceVocabularyCache>,
+    workspace_vocabulary: ProcessLocal<Arc<workspace_vocabulary::WorkspaceVocabularyCache>>,
+    /// Local Whisper model files and in-flight downloads
+    /// (`voice.whisperModels.*`) plus the loaded model `voice.transcribe`
+    /// reuses. Shared across clones so progress and the cache are one.
+    whisper_models: ProcessLocal<Arc<intent_voice::whisper::WhisperModels>>,
     /// Per-worktree async locks (`withGitWorktreeLock` parity, §9.5) so the
     /// `accept-changes.execute` commit/push path never races concurrent agents
     /// or operations on the same worktree.
-    worktree_locks: intent_git::worktree::WorktreeLocks,
+    worktree_locks: ProcessLocal<intent_git::worktree::WorktreeLocks>,
     /// Root directory `workspace.create` provisions worktrees under
     /// (`<root>/<workspaceId>/<repo-slug>`). `None` resolves the default at
     /// call time: `$INTENTD_WORKSPACES_DIR`, else `~/intent/workspaces` (the
-    /// FE's `WorkspaceConfig.WORKSPACES_BASE`). Tests inject a temp dir.
+    /// FE's `WorkspaceConfig.WORKSPACES_BASE`). The test constructors
+    /// (`new_isolated`, `new_with_file_secrets`, `new_repository_fixture`)
+    /// set it to their owned scratch dir; `new` / `new_with_secret_file`
+    /// leave it `None`.
     workspaces_root: Option<PathBuf>,
     /// Wall-clock bound for the `workspace.create` base-refresh fetch.
     /// `None` keeps the production default (100 s); tests inject a short
@@ -967,24 +1125,24 @@ pub struct Services {
     /// Shared across clones so every handle observes the same slot.
     /// `workspace.create` never consults this flag; its cache ensure
     /// serializes on the per-repo cache lock inside `intent_git::repo_cache`.
-    warm_in_flight: Arc<Mutex<Option<(String, String)>>>,
+    warm_in_flight: ProcessLocal<Arc<Mutex<Option<(String, String)>>>>,
     /// Per-request cancellation registry for `search.*` (§14.3). Keyed by
     /// `requestId`, it lets `search.cancel` abort an in-flight search. Shares
     /// its inner map across clones so a cancel observed by any handle reaches
     /// the running walk.
-    search_cancels: intent_search::CancelRegistry,
+    search_cancels: ProcessLocal<intent_search::CancelRegistry>,
     /// Per-workspace count of in-flight agent sessions backing the **derived**
     /// `WorkspaceActivity` green dot (§9.9). Shared across clones so the
     /// [`AgentManager`] (which holds a [`Services`]) and the `WorkspaceApi`
     /// read door observe the same state. Never persisted: `AgentRunning` iff a
     /// workspace's count is non-zero. Transitions to/from zero emit
     /// `workspace:activity-changed`.
-    agent_activity: Arc<Mutex<HashMap<WorkspaceId, usize>>>,
+    agent_activity: ProcessLocal<Arc<Mutex<HashMap<WorkspaceId, usize>>>>,
     /// The unified PTY host backing `terminal.*` and the ACP `terminal/*`
     /// adapter (§12). Shared across clones so every service handle — and the
     /// [`AgentManager`] that builds the ACP terminal adapter — drives the same
     /// terminals.
-    pty: Arc<intent_pty::PtyHost>,
+    pty: ProcessLocal<Arc<intent_pty::PtyHost>>,
     /// Where on-disk per-run script output logs live (`<data_dir>/script-output`).
     /// The composition root points it at the daemon data dir; until then it
     /// uses a per-instance temp dir so unconfigured instances never share logs.
@@ -996,9 +1154,9 @@ pub struct Services {
     script_too_fast_ms: u128,
     /// Serves pieces of local agents' checkout files to `ws.file.pull`,
     /// packing folders under `<data_dir>/pulls`; made on first use.
-    pulls: Arc<std::sync::OnceLock<Arc<checkout_transfer::PieceSource>>>,
+    pulls: ProcessLocal<Arc<std::sync::OnceLock<Arc<checkout_transfer::PieceSource>>>>,
     /// Which caller opened each `ws.file.pull` transfer.
-    pull_transfers: Arc<checkout_transfer::PullTransfers>,
+    pull_transfers: ProcessLocal<Arc<checkout_transfer::PullTransfers>>,
     /// Test park seam (monorepo#1180) for the `script.*` supervisor
     /// pre-registration race window. `None` in production wiring; tests
     /// inject via the `#[cfg(test)]`-only `with_script_supervise_park`.
@@ -1015,6 +1173,16 @@ pub struct Services {
     hook_wake_park: Option<Arc<CompletionClassifyPark>>,
     #[cfg(any(test, feature = "test-hooks"))]
     hook_eval_park: Option<Arc<CompletionClassifyPark>>,
+    /// Test seam: parks `workspace.setBrowserClient` once its pin and delta
+    /// are written, before the rest of the call, so a test can run another
+    /// process's setter inside that window. `None` in production wiring.
+    #[cfg(any(test, feature = "test-hooks"))]
+    browser_pin_park: Option<Arc<CompletionClassifyPark>>,
+    /// Test seam: parks one named write-then-publish step
+    /// ([`Services::park_write_step`]) so a two-process test can run the
+    /// other process's write inside its window. `None` in production wiring.
+    #[cfg(any(test, feature = "test-hooks"))]
+    write_step_park: Option<(&'static str, Arc<intentd_test_support::PausePoint>)>,
     /// Test park seam (intent-hq/intent#4367) for the completion-delivery
     /// claim→send window: parks the ungrouped terminal delivery right after
     /// it claims the watch and before the durable send, so a concurrent
@@ -1067,7 +1235,7 @@ pub struct Services {
     task_update_projection_park: Option<Arc<runtime_config::SupervisePark>>,
     /// Per-workspace archive ↔ unarchive fence (see [`ArchiveFence`]);
     /// shared across [`Services`] clones.
-    archive_fence: Arc<ArchiveFence>,
+    archive_fence: ProcessLocal<Arc<ArchiveFence>>,
     /// Test park seam for the `workspace.archive` post-commit tail: parks
     /// the detached tail INSIDE the fenced window — after the guest sweep
     /// committed and its removal deltas went out, before the fence is
@@ -1098,29 +1266,33 @@ pub struct Services {
     /// Wrapped in an [`AsyncSecretStore`](settings::AsyncSecretStore) so every
     /// backing call runs on the blocking pool with a bounded timeout + single-
     /// flight cache, keeping the async runtime free if the backing store stalls.
-    secrets: Arc<settings::AsyncSecretStore>,
+    secrets: ProcessLocal<Arc<settings::AsyncSecretStore>>,
     /// Layered `config.toml` registry backing the TOML-backed subset of
     /// `settings.*` ([`KNOWN_PATHS`]). Wired by the composition root (and by
     /// tests that exercise the file-backed path); `None` keeps the legacy
     /// SQLite-only behavior for read-only/unit-test wiring. Shared across
     /// clones so every handle reads/writes the same file + snapshot.
-    settings_registry: Option<Arc<SettingsRegistry>>,
+    settings_registry: ProcessLocal<Option<Arc<SettingsRegistry>>>,
     /// Daemon-lifetime monotonic revision for the global settings surface.
     /// Incremented only after a mutation has committed successfully, then
     /// copied into both its response and `settings:changed` event.
-    settings_revision: Arc<AtomicU64>,
+    settings_revision: ProcessLocal<Arc<AtomicU64>>,
     /// Orders ordinary settings persistence, revision allocation and event
     /// publication against snapshots. Secret I/O uses per-setting gates and
     /// finishes before acquiring this gate to commit the ordinary subset.
-    settings_revision_gate: Arc<tokio::sync::RwLock<()>>,
-    settings_secret_gates: Arc<settings::SecretSettingsGates>,
+    settings_revision_gate: ProcessLocal<Arc<tokio::sync::RwLock<()>>>,
+    settings_secret_gates: ProcessLocal<Arc<settings::SecretSettingsGates>>,
     /// Named provider profile metadata (`<data_dir>/provider-profiles.json`),
     /// mutation lock and revision watermark (PROTOCOL §5.54). In-memory until
     /// the composition root calls [`Services::with_provider_profiles_dir`].
-    provider_profiles: Arc<provider_profiles::ProviderProfileStore>,
+    provider_profiles: ProcessLocal<Arc<provider_profiles::ProviderProfileStore>>,
+    /// Intent apps (PROTOCOL §5.60): library root, session table and rate
+    /// limits. A per-instance temp root until the composition root calls
+    /// [`Services::with_apps_dir`].
+    apps: ProcessLocal<Arc<app_ops::AppsState>>,
     /// Live profile processes and the settings fingerprint each started
     /// with (PROTOCOL §5.54 activation); in-memory, per daemon process.
-    profile_activation: Arc<profile_activation::ProfileActivation>,
+    profile_activation: ProcessLocal<Arc<profile_activation::ProfileActivation>>,
     /// Override for the **user** specialists directory (§18.2). `None` resolves
     /// to `~/.intent/specialists/`; tests inject a temp dir for hermetic
     /// 3-tier coverage.
@@ -1133,63 +1305,72 @@ pub struct Services {
     /// restarts stdio servers and runs the health monitor, pushing
     /// `mcp.servers:status-changed`. Shared across clones (and with the
     /// composition root, which spawns the monitor + reaps on shutdown).
-    mcp_hub: Arc<McpHub>,
+    mcp_hub: ProcessLocal<Arc<McpHub>>,
     /// Context engine backing `search.codebase` retrieval (§8). Defaults to the
     /// `auggie`-backed engine; `search.codebase` falls back to the ripgrep/symbol
     /// path when the engine is `Unavailable` (§8.3). Shared across clones.
-    context_engine: Arc<dyn intent_context::ContextEngine>,
+    context_engine: ProcessLocal<Arc<dyn intent_context::ContextEngine>>,
     /// Per-agent in-flight ("live") turn slots (CS-0 D5): the partial assistant
     /// message for an agent currently mid-`run_prompt_turn`, so a `chat.subscribe`
     /// arriving mid-turn can merge it into the seq-0 snapshot. Shared across
     /// clones so the [`AgentManager`]'s turn writer and the `WorkspaceApi` chat
     /// read door observe the same state; populated only while a turn streams.
-    live_turns: agent_session::LiveTurns,
+    live_turns: ProcessLocal<agent_session::LiveTurns>,
     /// Per-agent latest context-window occupancy from ACP `usage_update`
     /// (intent-hq/intent#3797): see [`agent_session::ContextUsages`]. Shared
     /// across clones so the notification writer and the `agent.get`/
     /// `agent.list` projection overlay observe the same state.
-    context_usages: agent_session::ContextUsages,
+    context_usages: ProcessLocal<agent_session::ContextUsages>,
     /// Per-agent chain of detached turn-end usage-bookkeeping tasks
     /// (monorepo#738): see [`agent_session::TurnBookkeeping`]. Shared across
     /// clones so consecutive turns of one agent chain onto the same handle.
-    turn_bookkeeping: agent_session::TurnBookkeeping,
+    turn_bookkeeping: ProcessLocal<agent_session::TurnBookkeeping>,
+    /// Set once this process has confirmed the usage-stats activity
+    /// tracked-since stamp exists (§5.36 `activityTrackedSince`), so the
+    /// recorders write it at most once per process.
+    usage_activity_stamped: ProcessLocal<Arc<std::sync::atomic::AtomicBool>>,
     /// Per-agent silent tail of the most recently ended turn
     /// (intent-hq/monorepo#2669): see [`agent_session::LastTurnSilentTails`].
     /// Shared across clones so the turn writer and the `agent.diagnostics`
     /// read door observe the same state.
-    last_turn_silent_tails: agent_session::LastTurnSilentTails,
+    last_turn_silent_tails: ProcessLocal<agent_session::LastTurnSilentTails>,
     /// Per-agent consecutive suspected-truncation auto-redrive counter
     /// (intent-hq/monorepo#2863): see [`agent_session::TruncationRedrives`].
     /// Shared across clones so consecutive turns of one agent accumulate the
     /// same stall-episode streak.
-    truncation_redrives: agent_session::TruncationRedrives,
+    truncation_redrives: ProcessLocal<agent_session::TruncationRedrives>,
     /// Per-agent quota failover chain of the user turn in flight
     /// (PROTOCOL §5.54 Backup failover): see
     /// [`quota_failover::QuotaFailoverChains`]. Shared across clones so the
     /// turn worker's arm and the failure seam's switch observe the same chain.
-    quota_failover_chains: quota_failover::QuotaFailoverChains,
+    quota_failover_chains: ProcessLocal<quota_failover::QuotaFailoverChains>,
     /// Continue-the-cut-short-turn replay marks (PROTOCOL §5.54): see
     /// [`quota_failover::QuotaFailoverReplays`].
-    quota_failover_replays: quota_failover::QuotaFailoverReplays,
+    quota_failover_replays: ProcessLocal<quota_failover::QuotaFailoverReplays>,
     /// Remote agents' quota switches awaiting their node's start
     /// (intent-hq/intent#8317).
-    pending_remote_failovers: quota_failover::PendingRemoteFailovers,
+    pending_remote_failovers: ProcessLocal<quota_failover::PendingRemoteFailovers>,
     /// Remote agents' accepted `agent.setModel` switches awaiting their
     /// next start, which relaunches them on their machine: see
     /// [`agent_ops::RemoteModelSwitches`].
-    remote_model_switches: agent_ops::RemoteModelSwitches,
+    remote_model_switches: ProcessLocal<agent_ops::RemoteModelSwitches>,
     /// Pending `provider_returned` announcements (PROTOCOL §5.54): see
     /// [`provider_return::ProviderReturnAnnouncements`].
-    provider_return_announcements: provider_return::ProviderReturnAnnouncements,
+    provider_return_announcements: ProcessLocal<provider_return::ProviderReturnAnnouncements>,
     /// Daemon-wide quota health per provider configuration (PROTOCOL §5.54):
     /// see [`provider_quota_cache::ProviderQuotaCache`].
-    provider_quota_cache: provider_quota_cache::ProviderQuotaCache,
+    provider_quota_cache: ProcessLocal<provider_quota_cache::ProviderQuotaCache>,
     /// One-shot truncation auto-redrive handoff flags
     /// (intent-hq/monorepo#2863): see
     /// [`agent_session::PendingTruncationRedrives`]. Shared across clones so
     /// the `run_prompt_turn` arm and the turn worker's take observe the same
     /// state.
-    pending_truncation_redrive: agent_session::PendingTruncationRedrives,
+    pending_truncation_redrive: ProcessLocal<agent_session::PendingTruncationRedrives>,
+    /// Unwatched background job reminders: see
+    /// [`agent_session::BackgroundJobReminders`]. Shared across clones so
+    /// the `run_prompt_turn` arm and the turn worker's take observe the same
+    /// state.
+    background_job_reminders: ProcessLocal<agent_session::BackgroundJobReminders>,
     /// Test-only override for [`WorkspaceApi::agent_is_busy`]: lets unit/UDS
     /// tests simulate an in-flight worker without spawning a real
     /// [`AgentManager`]. Production composition always attaches a manager and
@@ -1214,7 +1395,12 @@ pub struct Services {
     /// restart loses the queue — the persisted session fields then surface
     /// through the ordinary list/get reads). Shared across clones so the
     /// raising op and the turn worker observe the same map.
-    deferred_attention: Arc<Mutex<HashMap<AgentId, Vec<DeferredAttention>>>>,
+    deferred_attention: ProcessLocal<Arc<Mutex<HashMap<AgentId, Vec<DeferredAttention>>>>>,
+    /// Per-agent ordering of this process's attention raises, clears and
+    /// deferred surfacings, with [`Self::deferred_attention`]. Across
+    /// processes, each clear appends its `agent:updated` in its store
+    /// transaction and a surfacing appends its own only while its request
+    /// is still the stored one (`Store::surface_attention_request`).
     attention_mutation_gates: agent_ops::AttentionMutationGates,
     /// Per-note debouncers for `attribute_lines` recomputes (PROTOCOL §5.2.1,
     /// FE parity with `LineAttributionService.scheduleComputation`). Every
@@ -1224,7 +1410,7 @@ pub struct Services {
     /// `line-attribution:updated` emit. Shared across clones so every
     /// service handle observes the same in-flight timers.
     line_attribution_debouncers:
-        Arc<Mutex<HashMap<(WorkspaceId, NoteId), tokio::task::AbortHandle>>>,
+        ProcessLocal<Arc<Mutex<HashMap<(WorkspaceId, NoteId), tokio::task::AbortHandle>>>>,
     /// Per-workspace debouncers for `workspace:updated { lastActivity }` event
     /// emission (§10.1). Each write that can move derived `lastActivity`
     /// schedules a trailing-edge debounced emit; rapid bumps coalesce into one
@@ -1235,9 +1421,10 @@ pub struct Services {
     /// To prevent race conditions where an old task removes a newer handle, each
     /// entry stores a generation counter alongside the abort handle. Tasks only
     /// remove their own entry if the generation still matches.
-    last_activity_debouncers: Arc<Mutex<HashMap<WorkspaceId, (u64, tokio::task::AbortHandle)>>>,
+    last_activity_debouncers:
+        ProcessLocal<Arc<Mutex<HashMap<WorkspaceId, (u64, tokio::task::AbortHandle)>>>>,
     /// Generation counter for debounce tasks (incremented on each schedule).
-    last_activity_debounce_gen: Arc<Mutex<u64>>,
+    last_activity_debounce_gen: ProcessLocal<Arc<Mutex<u64>>>,
     /// Per-workspace debouncers for the busy→idle `workspace:activity-changed`
     /// event emission (§10.1). When `agent_activity_end` transitions a workspace
     /// count to zero, the idle flip is scheduled after a debounce window (~3s,
@@ -1253,27 +1440,28 @@ pub struct Services {
     /// Lock order when nested with `agent_activity`: `agent_activity` →
     /// `idle_debouncers` (`workspace_activity`, `agent_activity_end`). Never
     /// take `agent_activity` while holding this lock.
-    idle_debouncers: Arc<Mutex<HashMap<WorkspaceId, (u64, tokio::task::AbortHandle)>>>,
+    idle_debouncers:
+        ProcessLocal<Arc<Mutex<HashMap<WorkspaceId, (u64, tokio::task::AbortHandle)>>>>,
     /// Generation counter for idle debounce tasks (incremented on each schedule).
-    idle_debounce_gen: Arc<Mutex<u64>>,
+    idle_debounce_gen: ProcessLocal<Arc<Mutex<u64>>>,
     /// Last-observed derived `displayStatus` per workspace (PROTOCOL §6.5):
     /// the recompute-and-compare seam behind
     /// [`Services::maybe_emit_display_status_changed`]. See
     /// [`workspace_status::DisplayStatusCache`] — the map is private to the
     /// `workspace_status` module. Shared across clones so every service
     /// handle compares against the same last-emitted value.
-    last_display_statuses: Arc<workspace_status::DisplayStatusCache>,
+    last_display_statuses: ProcessLocal<Arc<workspace_status::DisplayStatusCache>>,
     /// Last-observed orthogonal `waiting` flag per workspace (PROTOCOL §5.1):
     /// the recompute-and-compare seam behind
     /// [`Services::maybe_emit_waiting_changed`]. See
     /// [`workspace_status::WaitingStatusCache`] — the map is private to the
     /// `workspace_status` module. Shared across clones so every service
     /// handle compares against the same last-emitted value.
-    last_waiting_statuses: Arc<workspace_status::WaitingStatusCache>,
+    last_waiting_statuses: ProcessLocal<Arc<workspace_status::WaitingStatusCache>>,
     /// `Workspace.scriptsRunning` recompute state (§5.1): the transition
     /// baseline, per-workspace ordering gates and test seam, behind one `Arc`
     /// to keep `Services` (and every future holding a clone) small.
-    scripts_running_state: Arc<workspace_status::ScriptsRunningState>,
+    scripts_running_state: ProcessLocal<Arc<workspace_status::ScriptsRunningState>>,
     /// REV-1 agent-initiated reverse-dispatch seam: when an agent calls
     /// `ws.browser.exec` via the MCP front door there is no ambient client
     /// connection to reverse-dispatch on, so [`WorkspaceApi::browser_exec`]
@@ -1291,6 +1479,13 @@ pub struct Services {
     /// Held as `Arc<OnceLock>` so the control can be attached after the `api`
     /// Arc is built (composition-root wiring, §5.12). Shared across clones.
     server_control: Arc<OnceLock<Arc<dyn intent_core::ServerControl>>>,
+    /// The Assistant's generic daemon RPC surface (`ws.rpc.*`), attached at
+    /// the composition root like `server_control`. Shared across clones.
+    agent_rpc: Arc<OnceLock<Arc<dyn intent_core::agent_rpc::AgentRpcSurface>>>,
+    /// Assistant `rpc-call` proposals held for the user's approval.
+    rpc_proposals: ProcessLocal<Arc<agent_rpc::RpcProposalRegistry>>,
+    /// Backends owner apps reported for the Assistant (`backends.report`).
+    backend_reports: ProcessLocal<Arc<agent_rpc_backends::BackendReports>>,
     /// Rebuilds an open invite's `intent://invite?…` link for
     /// `workspace.invite.list` (multiplayer w4). Attached after
     /// the `api` Arc like `server_control` (the transport owns the pairing
@@ -1301,14 +1496,18 @@ pub struct Services {
     /// When both are unchanged
     /// since the last scan, the workspace is skipped. A restart rescans once.
     /// Shared across clones so every scan tick observes the same watermark state.
-    token_usage_watermarks: Arc<Mutex<HashMap<WorkspaceId, (u64, u64)>>>,
+    token_usage_watermarks: ProcessLocal<Arc<Mutex<HashMap<WorkspaceId, (u64, u64)>>>>,
     /// The single in-flight (or last-terminal) GitHub device-flow slot backing
     /// `github.connect` / `github.cancelAuth` / `github.authStatus` (§5.27).
     /// At most one flow exists at a time; a `connect` while one is pending
     /// returns the same codes. Shared across clones so the background poll
     /// task and every RPC handle observe the same slot.
-    github_auth_flow: github_auth_ops::FlowState,
-    collaboration_auth: collaboration_auth_ops::AuthState,
+    github_auth_flow: ProcessLocal<github_auth_ops::FlowState>,
+    /// Daemon-owned guided provider CLI auth flow (`providers.authFlow.*`,
+    /// PROTOCOL §5.62). Holds its own private `PtyHost` so auth PTYs never
+    /// appear in `terminal.*`. Shared across clones.
+    provider_auth_flow: ProcessLocal<claude_auth_flow::ProviderAuthFlowState>,
+    collaboration_auth: ProcessLocal<collaboration_auth_ops::AuthState>,
     /// Test-only override for the GitHub login host the device flow talks to
     /// (`None` → `$INTENTD_GITHUB_LOGIN_BASE_URI` → `https://github.com`).
     /// Unit tests inject an invalid/mock URI so `github.connect` never
@@ -1317,73 +1516,76 @@ pub struct Services {
     /// The GitLab device-grant slot + unsupported-host memory backing the
     /// `sourceControl.*` auth methods for `provider: "gitlab"` (§5.27, v10.5).
     /// Shared across clones like [`Self::github_auth_flow`].
-    gitlab_auth: source_control_auth_ops::GitlabAuthStateHandle,
+    gitlab_auth: ProcessLocal<source_control_auth_ops::GitlabAuthStateHandle>,
     /// The file-backed secret store the GitLab engine persists its credential
     /// pair into (`sourceControl.gitlab.token` + refresh token + expiry).
     /// Production wiring uses the daemon default (`$INTENTD_SECRETS_FILE`);
     /// tests inject a scratch path.
-    gitlab_secret_store: intent_core::FileSecretStore,
-    /// Owns the scratch secrets directory of a [`Services::new_isolated`]
-    /// instance (removed when the last clone drops); `None` otherwise.
+    gitlab_secret_store: ProcessLocal<intent_core::FileSecretStore>,
+    /// Owns the scratch directory of a test-constructed instance
+    /// ([`Services::new_isolated`] keeps its secrets file there, and every
+    /// test constructor its default workspaces root); removed when the last
+    /// clone drops. `None` for production constructors.
     #[cfg(any(test, feature = "test-hooks", feature = "repository-test-fixtures"))]
-    isolated_secrets_dir: Option<Arc<tempfile::TempDir>>,
+    isolated_scratch_dir: Option<Arc<tempfile::TempDir>>,
     /// Serialises refresh / persist / delete of the GitLab credential pair
     /// (see [`source_control_auth_ops::GitlabCredentialGate`]). Shared across
     /// clones.
-    gitlab_credential_gate: source_control_auth_ops::GitlabCredentialGate,
+    gitlab_credential_gate: ProcessLocal<source_control_auth_ops::GitlabCredentialGate>,
     /// The one repository credential directory for this server incarnation.
     /// Clones share it; construction alone leaves the connection unverified.
-    repository_connection_directory: Arc<repository_credentials::RepositoryConnectionDirectory>,
+    repository_connection_directory:
+        ProcessLocal<Arc<repository_credentials::RepositoryConnectionDirectory>>,
     /// Shared identity of this server incarnation, allocated with its repository directory.
     daemon_boot_id: String,
     /// Exact ordinary API allocation; clones cannot bind replacement owners.
     repository_wire_owner: Arc<OnceLock<Weak<Services>>>,
-    repository_review_capacity: Arc<repository_native_wire::review::Capacity>,
-    repository_resource_capacity: Arc<repository_native_wire::resource::Capacity>,
-    repository_child_git_capacity: Arc<repository_native_wire::child_git::Capacity>,
-    repository_checkout_capacity: Arc<repository_native_wire::checkout::Capacity>,
-    repository_selection_capacity: Arc<repository_native_wire::selection::Capacity>,
+    repository_review_capacity: ProcessLocal<Arc<repository_native_wire::review::Capacity>>,
+    repository_resource_capacity: ProcessLocal<Arc<repository_native_wire::resource::Capacity>>,
+    repository_child_git_capacity: ProcessLocal<Arc<repository_native_wire::child_git::Capacity>>,
+    repository_checkout_capacity: ProcessLocal<Arc<repository_native_wire::checkout::Capacity>>,
+    repository_selection_capacity: ProcessLocal<Arc<repository_native_wire::selection::Capacity>>,
     /// Original invalidation owner for this Services instance. Clones share it;
     /// Store must accept this exact observer before it can be used.
     repository_lifecycle_registry:
-        Arc<repository_admission::lifecycle::RepositoryLifecycleRegistry>,
+        ProcessLocal<Arc<repository_admission::lifecycle::RepositoryLifecycleRegistry>>,
     /// When the primary principal's GitHub profile was last refreshed from
     /// `GET /user` on a `principal.me` read (multiplayer w1); shared across
     /// clones so the rate limit spans every RPC handle.
-    principal_identity_refreshed_at: principal_ops::IdentityRefreshState,
+    principal_identity_refreshed_at: ProcessLocal<principal_ops::IdentityRefreshState>,
     /// Serialises the primary identity's lock check + write against invite
     /// minting (multiplayer w4): see
     /// [`principal_ops::IdentityTransitionLock`]. Shared across clones.
-    identity_transition: principal_ops::IdentityTransitionLock,
+    identity_transition: ProcessLocal<principal_ops::IdentityTransitionLock>,
     /// Bumped by every `identity.provider` write; an in-flight re-key
     /// commits only when it still holds the current generation (see
     /// [`principal_ops::IdentityRekeyGeneration`]). Shared across clones.
-    identity_rekey_generation: principal_ops::IdentityRekeyGeneration,
-    /// Outstanding `invite.challenge` nonces awaiting their `invite.prove`
-    /// (gist identity proof), keyed by nonce; shared across clones.
-    invite_nonces: invite_ops::InviteNonceState,
-    /// Admission permits for those nonces (`MAX_OUTSTANDING_NONCES`).
-    invite_nonce_permits: invite_ops::InviteNoncePermits,
+    identity_rekey_generation: ProcessLocal<principal_ops::IdentityRekeyGeneration>,
     /// Live feed of principals whose credentials were just revoked
     /// (`principal.revokeSelf`), consumed by the transport to close their
     /// connections (multiplayer w4).
-    principal_revocations: invite_ops::PrincipalRevocations,
+    principal_revocations: ProcessLocal<invite_ops::PrincipalRevocations>,
     /// Push relay key, link bookkeeping and publisher wake-up.
-    push_relay: Arc<push_relay::PushRelay>,
+    push_relay: ProcessLocal<Arc<push_relay::PushRelay>>,
     /// Live feed of executor credentials just revoked, consumed by the
     /// transport to close their `/node/*` connections with `1008`.
-    executor_revocations: executor_link::ExecutorRevocations,
+    executor_revocations: ProcessLocal<executor_link::ExecutorRevocations>,
     /// Where the executor link can be dialed (`executor.mint`), attached by
     /// the composition root; the transport owns the listener.
     machine_routes: Arc<OnceLock<Arc<dyn intent_core::machines::MachineRoutesSource>>>,
     /// The owner's capture of executor-link traffic (`remoteLinkTraffic.*`),
     /// tapped by the backend's and the machine's links.
-    link_traffic: Arc<intent_core::link_traffic::LinkTraffic>,
+    link_traffic: ProcessLocal<Arc<intent_core::link_traffic::LinkTraffic>>,
     /// Live status of executor credentials (`executor.list`), attached by
     /// the executor link; unset reads every credential as disconnected.
     executor_liveness: Arc<OnceLock<Arc<dyn intent_core::machines::ExecutorLiveness>>>,
-    human_instruction_authority: Arc<tokio::sync::RwLock<()>>,
-    discussion_control_gates: Arc<agent_ops::AgentGates>,
+    human_instruction_authority: ProcessLocal<Arc<tokio::sync::RwLock<()>>>,
+    /// Per-agent ordering of this process's discussion stop / retry
+    /// controls and their in-memory queue edits. Their `discussion:activity`
+    /// events are transient and carry the row's activity `version`, bumped
+    /// in the control's own transaction: clients merge by version, so they
+    /// need no cross-process order.
+    discussion_control_gates: ProcessLocal<Arc<agent_ops::AgentGates>>,
     #[cfg(test)]
     invite_create_commit_pause: Arc<member_removal::MutationBarrier>,
     #[cfg(test)]
@@ -1396,23 +1598,33 @@ pub struct Services {
     member_removal_publication_pause: Arc<member_removal::MutationBarrier>,
     #[cfg(test)]
     queue_drain_commit_pause: Arc<member_removal::MutationBarrier>,
+    /// Parks `agent.queueMessage` and `agent.appendMessage` after their
+    /// member check, still under the read admission.
+    #[cfg(test)]
+    instruction_admitted_pause: Arc<member_removal::MutationBarrier>,
     /// Ephemeral workspace / note presence table (multiplayer w5), shared
     /// with the caret coalescer's trailing-flush tasks.
-    presence: Arc<presence::PresenceRegistry>,
+    presence: ProcessLocal<Arc<presence::PresenceRegistry>>,
     /// Test-only override for the GitHub API base the invite identity reads
     /// (`invite.prove`, the primary's `GET /user` refresh) talk to (`None` →
     /// `$INTENTD_GITHUB_API_BASE_URI` → api.github.com).
     github_api_base_uri: Option<String>,
+    /// Test-only override for the GitLab API origin every
+    /// `$INTENTD_GITLAB_API_BASE_URI` reader honors (`None` → that env →
+    /// the instance's own origin). The test constructors start it at
+    /// `ISOLATED_GITHUB_API_BASE_URI` so gitlab.com is never reached.
+    gitlab_api_base_uri: Option<String>,
     /// Per-workspace disk-usage cache backing the on-demand
     /// `workspace.diskUsage` method (§5.1) — never the list/get emit path:
     /// TTL'd stale-while-revalidate entries whose walks run detached on the
     /// blocking pool, so serving the method never blocks a call (first
     /// compute omits and backfills). Shared across clones.
-    disk_usage: Arc<disk_usage::DiskUsageCache>,
+    disk_usage: ProcessLocal<Arc<disk_usage::DiskUsageCache>>,
+    storage_guard: ProcessLocal<Arc<storage_guard::StorageGuard>>,
     /// Cached agent.list message projections per workspace. Invalidated on
     /// message append / session create+delete so focus-time list bursts hit
     /// memory instead of re-running the `SQLite` JSON window.
-    agent_list_cache: Arc<agent_list_cache::AgentListProjectionCache>,
+    agent_list_cache: ProcessLocal<Arc<agent_list_cache::AgentListProjectionCache>>,
     /// Turn-attachment registry (§7.1 deterministic attach): canonical
     /// MIME-typed resource payloads registered in-process by the per-agent
     /// MCP dispatch (keyed by a nonce embedded in the model-facing output),
@@ -1421,7 +1633,7 @@ pub struct Services {
     /// when the provider garbles the echo. Shared across clones (and with
     /// each agent's [`WorkspaceMcpServer`]) so registration and claim observe
     /// the same state.
-    turn_attachments: Arc<intent_core::TurnAttachmentRegistry>,
+    turn_attachments: ProcessLocal<Arc<intent_core::TurnAttachmentRegistry>>,
     #[cfg(test)]
     periodic_commit_hold: Arc<Mutex<Option<periodic_shutdown_tests::CommitHold>>>,
     /// Single-flight registry for in-flight `git.diffs` walks: concurrent
@@ -1429,12 +1641,12 @@ pub struct Services {
     /// identity coalesce onto one blocking-pool libgit2 walk and share its
     /// result; non-identical requests run independently. Shared across clones
     /// so every service handle observes the same in-flight set.
-    git_diffs_inflight: Arc<git_diff_singleflight::DiffSingleFlight>,
+    git_diffs_inflight: ProcessLocal<Arc<git_diff_singleflight::DiffSingleFlight>>,
     /// Per-workspace rate limiter for the `git.diffs` "slow worktree hunk
     /// walk" WARN: at most one WARN per workspace per 60s; further slow walks
     /// within the window log at DEBUG so a busy workspace cannot flood
     /// stderr. Shared across clones.
-    git_diffs_slow_warns: Arc<git_diff_singleflight::SlowWalkWarnLimiter>,
+    git_diffs_slow_warns: ProcessLocal<Arc<git_diff_singleflight::SlowWalkWarnLimiter>>,
     /// Test seam: when set, invoked on the blocking pool immediately before
     /// each underlying `git.diffs` walk (counting + parking for coalescing
     /// tests). Production wiring keeps `None`; tests inject via the
@@ -1448,7 +1660,7 @@ pub struct Services {
     /// [`intent_git::status::status`] scan that every concurrent caller shares;
     /// distinct worktrees never serialize. Shared across clones — and with the
     /// [`GitStatusRefresher`] — so every handle observes one cache.
-    git_status_cache: Arc<git_status_cache::GitStatusCache>,
+    git_status_cache: ProcessLocal<Arc<git_status_cache::GitStatusCache>>,
     /// Test seam: when set, invoked on the blocking pool immediately before
     /// each underlying working-tree status scan (counting + parking for
     /// coalescing tests). Production wiring keeps `None`; tests inject via the
@@ -1461,7 +1673,7 @@ pub struct Services {
     /// working-tree scan coalescing `git_status_cache` already provides.
     /// Coalescing only — no cache/TTL, so a call after the flight settles
     /// always runs a fresh build. Shared across clones.
-    ac_status_inflight: Arc<ac_status_singleflight::AcStatusSingleFlight>,
+    ac_status_inflight: ProcessLocal<Arc<ac_status_singleflight::AcStatusSingleFlight>>,
     /// Cap on concurrently active (scheduled/running) hooks per agent
     /// (`[hooks] maxPerAgent`, default 5). Wired from `Config` by the
     /// composition root via [`Services::with_hooks_max_per_agent`].
@@ -1474,6 +1686,10 @@ pub struct Services {
     /// ever starts here. Set once by [`Services::with_orchestrator_mode`]
     /// before any listener serves; node mode stays in `node_mode`.
     run_mode: intent_core::settings_file::DaemonMode,
+    /// Set when this tenant is served as a replica (stage D): another
+    /// instance holds the tenant lease. Set once by
+    /// [`Services::with_replica`] before any listener serves.
+    replica: Option<replica::ReplicaState>,
     /// Wall-clock budget for one hook script run (60 s in production). Tests
     /// compress it via the `#[cfg(test)]`-only `with_hook_eval_timeout` so
     /// timeout-eviction coverage completes in milliseconds.
@@ -1505,35 +1721,45 @@ pub struct Services {
     /// queue, so a newer wake replaces it instead of queueing behind it
     /// ([`pr_monitor::QueuedPrMonitorWake`]). In-memory only; shared across
     /// clones.
-    pr_monitor_queued_wakes: pr_monitor::PrMonitorQueuedWakes,
+    pr_monitor_queued_wakes: ProcessLocal<pr_monitor::PrMonitorQueuedWakes>,
     /// Monitors whose next poll must deliver without waiting out the debounce
     /// window (`ws.pr.monitor` restart catch-up). Populated by
     /// [`Services::rehydrate_pr_monitors`] and consumed by the first poll
     /// that acts on each entry; shared across clones.
-    pr_monitor_catch_up: pr_monitor::PrMonitorCatchUp,
+    pr_monitor_catch_up: ProcessLocal<pr_monitor::PrMonitorCatchUp>,
     /// What each monitored PR looked like at the monitor's last read, and
     /// which PRs another fresh read (workspace PR refresh, on-demand reads)
     /// has since seen move, so the sweep polls them at once instead of on
     /// its idle cadence ([`pr_monitor::ObservationFeed`]). Shared across
     /// clones.
-    pr_monitor_feed: Arc<Mutex<pr_monitor::ObservationFeed>>,
+    pr_monitor_feed: ProcessLocal<Arc<Mutex<pr_monitor::ObservationFeed>>>,
     /// Wakes the monitor loop for an immediate due-sweep when the feed marks
     /// a PR changed. Shared across clones.
-    pr_monitor_kick: Arc<tokio::sync::Notify>,
+    pr_monitor_kick: ProcessLocal<Arc<tokio::sync::Notify>>,
+    /// Wakes this process's job runner for a pass now, after a write made a
+    /// job due ([`Services::wake_job`], [`Services::pull_job_due`]). Another
+    /// process's runner sees the row within its `poll_max`. Shared across
+    /// clones.
+    job_wake: ProcessLocal<Arc<tokio::sync::Notify>>,
     /// The shared PR cache: every PR read's memory of its last full forge
     /// read (PR record, shared snapshot, change fingerprint), so the
     /// monitor sweep reuses the previous sub-fetches while the fingerprint
     /// is unchanged and the on-demand readers are served from the newest
     /// read within `prCache.maxAgeSeconds` (see [`pr_monitor::PrCache`]).
     /// In-memory only; shared across clones.
-    pr_cache: pr_monitor::PrCache,
-    automatic_pr_refresh: Arc<Mutex<automatic_pr_refresh::Admission>>,
-    pr_discovery: pr_discovery::Discovery,
+    pr_cache: ProcessLocal<pr_monitor::PrCache>,
+    automatic_pr_refresh: ProcessLocal<Arc<Mutex<automatic_pr_refresh::Admission>>>,
+    pr_discovery: ProcessLocal<pr_discovery::Discovery>,
+    /// Agent-created PRs being listed on their git root
+    /// ([`Services::spawn_link_created_prs`]), so a second report of one
+    /// joins its retry. In-memory only; shared across clones.
+    created_pr_retries:
+        ProcessLocal<Arc<Mutex<HashSet<(WorkspaceId, intent_sourcecontrol::RepoRef, u64)>>>>,
     /// The issue cache behind `github.issues.get`: each issue's last forge
     /// read, served within `prCache.maxAgeSeconds` like the PR cache and
     /// retained under the same unmonitored policy (see
     /// [`issue_cache::IssueCache`]). In-memory only; shared across clones.
-    issue_cache: issue_cache::IssueCache,
+    issue_cache: ProcessLocal<issue_cache::IssueCache>,
     /// Explicit override for how old a cached PR (or issue) read may be and
     /// still be served on demand (seconds). `None` — the production wiring
     /// — reads `prCache.maxAgeSeconds` live from the settings registry;
@@ -1565,7 +1791,7 @@ pub struct Services {
     /// The last cadence (effective per-PR poll interval, or a quota
     /// deferral) the monitor loop logged, so a cadence change is logged
     /// once — never per tick. Shared across clones.
-    pr_monitor_logged_interval: Arc<Mutex<Option<pr_monitor::LoggedCadence>>>,
+    pr_monitor_logged_interval: ProcessLocal<Arc<Mutex<Option<pr_monitor::LoggedCadence>>>>,
     /// Explicit override for the debounce quiet window (seconds) before a
     /// changed PR's consolidated wake is delivered. `None` — the production
     /// wiring — reads `prMonitor.debounceSeconds` live from the settings
@@ -1576,23 +1802,29 @@ pub struct Services {
     pr_monitors_max_per_agent: Option<u32>,
     /// Serialize quota admission through persistence per owner, including
     /// adoption; unrelated owners never wait on each other's forge reads.
-    pr_monitor_registration: Arc<KeyedInflight<AgentId>>,
+    pr_monitor_registration: ProcessLocal<Arc<KeyedInflight<AgentId>>>,
     /// Original qualified registration lifetimes, never rebuilt from stored IDs.
-    review_monitor_authorities: Arc<
-        Mutex<HashMap<intent_core::PrMonitorId, Arc<repository_read_source::MonitorAuthority>>>,
+    review_monitor_authorities: ProcessLocal<
+        Arc<
+            Mutex<HashMap<intent_core::PrMonitorId, Arc<repository_read_source::MonitorAuthority>>>,
+        >,
     >,
     /// GitLab's configured connection has an independent, non-overlapping poll lane.
-    review_monitor_poll_lane: Arc<tokio::sync::Mutex<()>>,
+    review_monitor_poll_lane: ProcessLocal<Arc<tokio::sync::Mutex<()>>>,
     /// The legacy PR-monitor sweep's lane: loop ticks wait for it, an
     /// `agent:idle` nudge skips while it is held, so the two never poll the
     /// same monitors concurrently.
-    legacy_pr_monitor_poll_lane: Arc<tokio::sync::Mutex<()>>,
+    legacy_pr_monitor_poll_lane: ProcessLocal<Arc<tokio::sync::Mutex<()>>>,
     /// Bounded controls consumed by the existing monitor loop, never a wake queue.
-    review_monitor_controls: Arc<
-        Mutex<Option<tokio::sync::mpsc::Sender<repository_native_wire::monitor::flush::Command>>>,
+    review_monitor_controls: ProcessLocal<
+        Arc<
+            Mutex<
+                Option<tokio::sync::mpsc::Sender<repository_native_wire::monitor::flush::Command>>,
+            >,
+        >,
     >,
     /// Current original deliveries; never reconstructed from persisted wake metadata.
-    review_monitor_deliveries: repository_read_source::MonitorDeliveries,
+    review_monitor_deliveries: ProcessLocal<repository_read_source::MonitorDeliveries>,
     /// Explicit fixture receipt for tests that exercise the real session launcher.
     /// Captured once by the original read owner; absent from production builds.
     #[cfg(test)]
@@ -1621,15 +1853,16 @@ pub struct Services {
     /// clones so the sweep loop and every other handle observe one pause.
     /// In-memory only — a daemon restart re-learns the limit on the first
     /// rate-limited call.
-    sweep_rate_limit: Arc<rate_limit::RateLimitGate>,
+    sweep_rate_limit: ProcessLocal<Arc<rate_limit::RateLimitGate>>,
     /// In-memory pending workspace deletions for the delete grace window
     /// (§5.1): `workspace.delete` with `undoDelayMs > 0` registers the timer
     /// here; `workspace.cancelDelete` removes it. Never persisted — a daemon
     /// restart drops every pending deletion. Shared across clones so every
     /// front door observes one set.
-    pending_workspace_deletes: delete_grace::OwnedPendingDeletes,
+    pending_workspace_deletes: ProcessLocal<delete_grace::OwnedPendingDeletes>,
     workspace_mutations: workspace_mutations::WorkspaceMutations,
-    startup_resume_candidates: Arc<Mutex<HashSet<AgentId>>>,
+    in_flight_workspace_ids: ProcessLocal<Arc<Mutex<HashSet<WorkspaceId>>>>,
+    startup_resume_candidates: ProcessLocal<Arc<Mutex<HashSet<AgentId>>>>,
     #[cfg(test)]
     interrupted_list_park: Option<Arc<runtime_config::SupervisePark>>,
     #[cfg(test)]
@@ -1645,10 +1878,10 @@ pub struct Services {
     /// so workspace and Agent key spaces never collide. Never persisted — a daemon restart drops
     /// every pending deletion. Shared across clones so every front door
     /// observes one set.
-    pending_agent_deletes: delete_grace::OwnedPendingDeletes,
+    pending_agent_deletes: ProcessLocal<delete_grace::OwnedPendingDeletes>,
     /// Coalesced safe-context invalidations and bounded provider verdicts.
-    execution_invalidation: Arc<tokio::sync::Notify>,
-    execution_readiness: Arc<Mutex<HashMap<String, Option<bool>>>>,
+    execution_invalidation: ProcessLocal<Arc<tokio::sync::Notify>>,
+    execution_readiness: ProcessLocal<Arc<Mutex<HashMap<String, Option<bool>>>>>,
     /// In-flight staged attachment uploads (`file.attachmentUpload.*`, keyed
     /// by `uploadId`): destination + declared size/sha + chunk cursor
     /// between `begin` and `commit`/`abort`. Shared across clones so chunks
@@ -1656,16 +1889,21 @@ pub struct Services {
     /// only — a daemon restart drops pending uploads (staging dirs are swept
     /// lazily by the next `begin`), and the client simply restarts the
     /// upload.
-    attachment_uploads: Arc<Mutex<HashMap<String, attachment_upload::AttachmentUploadSession>>>,
+    attachment_uploads:
+        ProcessLocal<Arc<Mutex<HashMap<String, attachment_upload::AttachmentUploadSession>>>>,
     /// Per-`(workspace, idempotencyKey)` in-flight guard for keyed attachment
     /// placements (intent-hq/intent#4691): a same-key caller racing the
     /// first placement waits on the key's lock and then replays the binding
     /// instead of racing it to the store (whose primary key is the last line
     /// of defence). Entries are dropped once no caller holds them.
-    attachment_idempotency_inflight: Arc<Mutex<attachment_upload::IdempotencyInflight>>,
+    attachment_idempotency_inflight:
+        ProcessLocal<Arc<Mutex<attachment_upload::IdempotencyInflight>>>,
     /// Per-`(workspace, idempotencyKey)` in-flight guard behind
     /// [`with_idempotency`]: same-key first-use callers serialize on the
     /// key so one runs the operation and the rest replay its stored result.
+    /// Cross-process: it only queues this process's callers in front of the
+    /// store reservation (`reserve_idempotency_key`), which orders every
+    /// process.
     idempotency_inflight: Arc<IdempotencyInflight>,
     /// Registered feature ports (see [`feature_ports`]); shared across
     /// clones.
@@ -1710,21 +1948,70 @@ pub(crate) const SWEEP_INTER_WORKSPACE_PAUSE: std::time::Duration =
 /// already bound — so it is deliberately not wrapped in this timeout.
 pub(crate) const PR_REFRESH_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The TTL of a completion-watch or delegation-group delivery claim. The
+/// holder renews it at half the TTL while it delivers, so it bounds only
+/// how long a crashed holder's claim keeps another process waiting.
+pub(crate) const DELIVERY_CLAIM_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The forge base every test constructor starts with — the GitHub API, the
+/// GitHub login (device flow) and the GitLab API origin: loopback port 0,
+/// which nothing can listen on, so an unmocked forge call fails locally.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-hooks", feature = "repository-test-fixtures"))]
+pub const ISOLATED_GITHUB_API_BASE_URI: &str = "http://127.0.0.1:0";
+
+/// A fresh scratch directory for one test-constructed [`Services`]
+/// ([`Services::isolated_for_tests`] owns it).
+///
+/// # Panics
+///
+/// When the directory cannot be created.
+#[cfg(any(test, feature = "test-hooks", feature = "repository-test-fixtures"))]
+fn isolated_scratch_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("intentd-test-services-")
+        .tempdir()
+        .expect("create isolated services scratch dir")
+}
+
 impl Services {
-    /// Wire the services surface over a persistence handle.
+    /// Wire the services surface over a persistence handle, keeping secrets in
+    /// the process-wide default file (`~/intent/.secrets.json` or
+    /// `INTENTD_SECRETS_FILE`): the desktop / `intentd` composition. This is
+    /// the one non-root `FileSecretStore::new()` the `secret_store_roots`
+    /// guard allows; every other reader takes the store from `Services`.
     #[must_use]
     pub fn new(store: Store) -> Self {
-        Self::new_with_repository_sources(store, intent_core::FileSecretStore::new(), None)
+        Self::new_with_secret_file(store, intent_core::FileSecretStore::new())
+    }
+
+    /// [`Services::new`] over an explicit secrets file — an orchestrator
+    /// tenant's own. Every secret this `Services` reads or writes (settings,
+    /// the GitHub/GitLab/Linear/voice token chains, the paired GitLab
+    /// credential source and its sibling stores) lives in `secrets`; the
+    /// process-wide default file is never constructed or migrated.
+    #[must_use]
+    pub fn new_with_secret_file(store: Store, secrets: intent_core::FileSecretStore) -> Self {
+        Self::new_with_repository_sources(store, secrets, None)
     }
 
     /// Test constructor: [`Services::new`] over a per-instance scratch
     /// secrets file instead of the home default, so a test can never read,
     /// write or migrate the developer's real `~/intent/.secrets.json` (or its
-    /// `.collaboration` sibling). The scratch dir lives until the last clone
-    /// drops. Use this in every test: under nextest the default constructor
-    /// only avoids the real home by falling back to one scratch store shared
-    /// by the whole test process (see [`intent_core::test_isolation`]), and
-    /// plain `cargo test` has no guard at all.
+    /// `.collaboration` sibling). The GitHub API, GitHub login and GitLab API
+    /// bases default to [`ISOLATED_GITHUB_API_BASE_URI`], so a test that
+    /// forgets [`Services::with_github_api_base_uri`],
+    /// [`Services::with_github_login_base_uri`] or
+    /// [`Services::with_gitlab_api_base_uri`] gets a local connection error
+    /// instead of reaching api.github.com, github.com or gitlab.com. The
+    /// workspaces root defaults to `<scratch>/workspaces`, never
+    /// `$INTENTD_WORKSPACES_DIR` or `~/intent/workspaces`: a test that needs
+    /// a given root passes it with [`Services::with_workspaces_root`]. The
+    /// scratch dir lives until the last clone drops. Use this in every test:
+    /// under nextest the default constructor only avoids the real home by
+    /// falling back to one scratch store shared by the whole test process
+    /// (see [`intent_core::test_isolation`]), and plain `cargo test` has no
+    /// guard at all.
     ///
     /// # Panics
     ///
@@ -1733,14 +2020,34 @@ impl Services {
     #[cfg(any(test, feature = "test-hooks", feature = "repository-test-fixtures"))]
     #[must_use]
     pub fn new_isolated(store: Store) -> Self {
-        let dir = tempfile::Builder::new()
-            .prefix("intentd-test-secrets-")
-            .tempdir()
-            .expect("create isolated secrets dir");
-        let secrets = intent_core::FileSecretStore::with_path(dir.path().join(".secrets.json"));
-        let mut services = Self::new_with_repository_sources(store, secrets, None);
-        services.isolated_secrets_dir = Some(Arc::new(dir));
-        services
+        let scratch = isolated_scratch_dir();
+        let secrets = intent_core::FileSecretStore::with_path(scratch.path().join(".secrets.json"));
+        Self::new_with_repository_sources(store, secrets, None).isolated_for_tests(scratch)
+    }
+
+    /// Every test constructor ends here: it takes ownership of `scratch`,
+    /// roots workspaces at `<scratch>/workspaces` (so no test `Services` can
+    /// resolve [`default_workspaces_root`] unless a caller passes that root
+    /// explicitly) and starts each forge base at
+    /// [`ISOLATED_GITHUB_API_BASE_URI`].
+    #[cfg(any(test, feature = "test-hooks", feature = "repository-test-fixtures"))]
+    fn isolated_for_tests(mut self, scratch: tempfile::TempDir) -> Self {
+        self.workspaces_root = Some(scratch.path().join("workspaces"));
+        self.isolated_scratch_dir = Some(Arc::new(scratch));
+        self.with_isolated_forge_bases()
+    }
+
+    /// Every test constructor starts each forge base at
+    /// [`ISOLATED_GITHUB_API_BASE_URI`]; the matching `with_*_base_uri`
+    /// builder replaces it with a mock. Explicit per-`Services` overrides win
+    /// over the `INTENTD_*` env seams, which only spawned daemons use.
+    #[cfg(any(test, feature = "test-hooks", feature = "repository-test-fixtures"))]
+    fn with_isolated_forge_bases(mut self) -> Self {
+        self.github_api_base_uri = Some(ISOLATED_GITHUB_API_BASE_URI.to_string());
+        self.github_login_base_uri = Some(ISOLATED_GITHUB_API_BASE_URI.to_string());
+        self.gitlab_api_base_uri = Some(ISOLATED_GITHUB_API_BASE_URI.to_string());
+        self.branches_ls_remote_base = Some(ISOLATED_GITHUB_API_BASE_URI.to_string());
+        self
     }
 
     /// Select the backing file before constructing any secret wrapper.
@@ -1750,6 +2057,7 @@ impl Services {
         file_secrets: intent_core::FileSecretStore,
     ) -> Self {
         Self::new_with_repository_sources(store, file_secrets, None)
+            .isolated_for_tests(isolated_scratch_dir())
     }
 
     /// Hidden test support: select disposable original sources before attachment.
@@ -1763,6 +2071,7 @@ impl Services {
         descriptor: Option<intent_sourcecontrol::GitlabDescriptor>,
     ) -> Self {
         Self::new_with_repository_sources(store, secrets, descriptor)
+            .isolated_for_tests(isolated_scratch_dir())
     }
 
     fn new_with_repository_sources(
@@ -1774,97 +2083,236 @@ impl Services {
         let pending_deletes = delete_grace::OwnedPendingDeletes::new(store.clone())
             .with_tasks(pending_delete_tasks.clone());
         let mcp_hub = Arc::new(McpHub::with_oauth_store(store.clone()));
+        let gitlab_credential_gate =
+            source_control_auth_ops::new_gitlab_credential_gate(store.clone());
         let daemon_boot_id = uuid::Uuid::new_v4().to_string();
         let profile_activation = Arc::new(profile_activation::ProfileActivation::default());
         let repository_connection_directory = Arc::new(
             repository_credentials::RepositoryConnectionDirectory::new(daemon_boot_id.clone()),
         );
+        let archive_fence = Arc::new(ArchiveFence::with_store(store.clone()));
+        let agent_retirement_gates = agent_ops::AgentRetirementGates::with_store(store.clone());
         let services = Self {
             store,
             assets_root: None,
             chief_cwd_root: None,
-            event_subscriptions: Arc::new(Mutex::new(HashMap::new())),
+            event_subscriptions: ProcessLocal::new(
+                "event_subscriptions",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
             event_bus: None,
-            agent_workers: Arc::new(agent_workers::AgentWorkers::default()),
-            agent_queues: Arc::new(Mutex::new(HashMap::new())),
-            queue_submission_order: Arc::new(AtomicU64::new(0)),
-            draining_queue_entries: Arc::new(Mutex::new(HashMap::new())),
-            draining_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            parked_recovery_sends: Arc::new(Mutex::new(HashMap::new())),
-            agent_queue_persist_gate: Arc::new(tokio::sync::Mutex::new(())),
-            agent_queue_publish_gate: Arc::new(tokio::sync::Mutex::new(())),
+            agent_workers: ProcessLocal::new(
+                "agent_workers",
+                Arc::new(agent_workers::AgentWorkers::default()),
+            ),
+            agent_steer: ProcessLocal::new(
+                "agent_steer",
+                Arc::new(agent_steer::AgentSteer::default()),
+            ),
+            agent_queues: ProcessLocal::new("agent_queues", Arc::new(Mutex::new(HashMap::new()))),
+            queue_versions_shown: ProcessLocal::new("queue_versions_shown", Arc::default()),
+            queue_submission_order: ProcessLocal::new(
+                "queue_submission_order",
+                Arc::new(AtomicU64::new(0)),
+            ),
+            draining_queue_entries: ProcessLocal::new(
+                "draining_queue_entries",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            draining_shutdown: ProcessLocal::new(
+                "draining_shutdown",
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ),
+            parked_recovery_sends: ProcessLocal::new(
+                "parked_recovery_sends",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            agent_queue_persist_gate: ProcessLocal::new(
+                "agent_queue_persist_gate",
+                Arc::new(tokio::sync::Mutex::new(())),
+            ),
+            delivery_guards: ProcessLocal::new("delivery_guards", Arc::default()),
+            agent_queue_publish_gate: ProcessLocal::new(
+                "agent_queue_publish_gate",
+                Arc::new(tokio::sync::Mutex::new(())),
+            ),
             browser_client_pin_gate: Arc::new(tokio::sync::Mutex::new(())),
-            desktop: Arc::new(desktop::Runtime::default()),
-            browser_tab_gate: Arc::new(tokio::sync::Mutex::new(())),
-            agent_retirement_gates: agent_ops::AgentRetirementGates::default(),
-            hold_release_timers: Arc::new(Mutex::new(HashMap::new())),
+            desktop: ProcessLocal::new("desktop", Arc::new(desktop::Runtime::default())),
+            browser_tab_gate: ProcessLocal::new(
+                "browser_tab_gate",
+                Arc::new(tokio::sync::Mutex::new(())),
+            ),
+            agent_retirement_gates: ProcessLocal::new(
+                "agent_retirement_gates",
+                agent_retirement_gates,
+            ),
+            hold_release_timers: ProcessLocal::new(
+                "hold_release_timers",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
             pending_question_mutation_locks: agent_ops::PendingQuestionMutationLocks::default(),
             pending_marker_mutation_park: None,
-            session_stats_cache: Arc::new(Mutex::new(HashMap::new())),
-            models_catalog: Arc::new(model_catalog::ModelCatalogCache::new(None)),
+            session_stats_cache: ProcessLocal::new(
+                "session_stats_cache",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            models_catalog: ProcessLocal::new(
+                "models_catalog",
+                Arc::new(model_catalog::ModelCatalogCache::new(None)),
+            ),
             auggie_bin: None,
             branches_ls_remote_base: None,
             one_shot_npx: None,
             auto_commit_timeout_ms: None,
             auto_commit_cooldown_ms: None,
-            auto_commit_cooldowns: Arc::new(Mutex::new(HashMap::new())),
-            worktree_presence: worktree_presence::WorktreePresence::default(),
-            workspace_setup_states: WorkspaceSetupStates::default(),
-            home_setups: home_setup::HomeSetups::default(),
-            archive_script_gates: archive_script::ArchiveScriptGates::default(),
-            agent_subscriptions: Arc::new(Mutex::new(
-                agent_subscriptions::SubscriptionRegistry::default(),
-            )),
-            group_persist_lane: Arc::new(OnceLock::new()),
-            completion_watch_registration_gate: Arc::new(tokio::sync::Mutex::new(())),
-            delivery_tasks: Arc::new(delivery_tasks::DeliveryTasks::default()),
-            store_tasks: Arc::new(delivery_tasks::DeliveryTasks::default()),
-            settings_tasks: Arc::new(delivery_tasks::DeliveryTasks::default()),
+            auto_commit_cooldowns: ProcessLocal::new(
+                "auto_commit_cooldowns",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            repository_backfills: ProcessLocal::new("repository_backfills", Arc::default()),
+            worktree_presence: ProcessLocal::new(
+                "worktree_presence",
+                worktree_presence::WorktreePresence::default(),
+            ),
+            workspace_setup_states: ProcessLocal::new(
+                "workspace_setup_states",
+                WorkspaceSetupStates::default(),
+            ),
+            home_setups: ProcessLocal::new("home_setups", home_setup::HomeSetups::default()),
+            archive_script_gates: ProcessLocal::new(
+                "archive_script_gates",
+                archive_script::ArchiveScriptGates::default(),
+            ),
+            agent_subscriptions: ProcessLocal::new(
+                "agent_subscriptions",
+                Arc::new(Mutex::new(
+                    agent_subscriptions::SubscriptionRegistry::default(),
+                )),
+            ),
+            group_persist_lane: ProcessLocal::new("group_persist_lane", Arc::new(OnceLock::new())),
+            delivery_tasks: ProcessLocal::new(
+                "delivery_tasks",
+                Arc::new(delivery_tasks::DeliveryTasks::default()),
+            ),
+            store_tasks: ProcessLocal::new(
+                "store_tasks",
+                Arc::new(delivery_tasks::DeliveryTasks::default()),
+            ),
+            settings_tasks: ProcessLocal::new(
+                "settings_tasks",
+                Arc::new(delivery_tasks::DeliveryTasks::default()),
+            ),
             primary_auth_admitted: false,
-            terminal_tasks: Arc::new(delivery_tasks::DeliveryTasks::default()),
-            pending_delete_tasks,
-            host_exec_runtime: Arc::default(),
-            provider_preparation: Arc::default(),
-            completion_delivery_retries: Arc::new(Mutex::new(HashMap::new())),
-            pending_completion_retries: Arc::new(Mutex::new(HashMap::new())),
-            completion_group_delivery_retries: Arc::new(Mutex::new(HashSet::new())),
-            agent_failure_streaks: Arc::new(Mutex::new(HashMap::new())),
-            pending_terminal_error: Arc::new(Mutex::new(HashMap::new())),
-            failure_wake_dedup: Arc::new(Mutex::new(HashMap::new())),
-            interim_skipped_idles: Arc::new(Mutex::new(HashSet::new())),
-            advisory_wake_periods: Arc::new(Mutex::new(HashSet::new())),
-            stale_report_interim_skips: Arc::new(Mutex::new(HashSet::new())),
-            advisory_pending_interim_skips: Arc::new(Mutex::new(HashSet::new())),
-            completion_deliveries_in_flight: Arc::new(Mutex::new(HashMap::new())),
-            dismissal_notices_sent: Arc::new(Mutex::new(HashMap::new())),
-            secret_vault: Arc::new(secret_requests::SecretVault::default()),
-            agent_manager: Arc::new(OnceLock::new()),
+            terminal_tasks: ProcessLocal::new(
+                "terminal_tasks",
+                Arc::new(delivery_tasks::DeliveryTasks::default()),
+            ),
+            turn_start_tasks: ProcessLocal::new(
+                "turn_start_tasks",
+                Arc::new(delivery_tasks::DeliveryTasks::default()),
+            ),
+            pending_delete_tasks: ProcessLocal::new("pending_delete_tasks", pending_delete_tasks),
+            host_exec_runtime: ProcessLocal::new("host_exec_runtime", Arc::default()),
+            provider_preparation: ProcessLocal::new("provider_preparation", Arc::default()),
+            completion_delivery_retries: ProcessLocal::new(
+                "completion_delivery_retries",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            pending_completion_retries: ProcessLocal::new(
+                "pending_completion_retries",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            completion_group_delivery_retries: ProcessLocal::new(
+                "completion_group_delivery_retries",
+                Arc::new(Mutex::new(HashSet::new())),
+            ),
+            agent_failure_streaks: ProcessLocal::new(
+                "agent_failure_streaks",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            pending_terminal_error: ProcessLocal::new(
+                "pending_terminal_error",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            failure_wake_dedup: ProcessLocal::new(
+                "failure_wake_dedup",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            interim_skipped_idles: ProcessLocal::new(
+                "interim_skipped_idles",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            advisory_wake_periods: ProcessLocal::new(
+                "advisory_wake_periods",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            stale_report_interim_skips: ProcessLocal::new(
+                "stale_report_interim_skips",
+                Arc::new(Mutex::new(HashSet::new())),
+            ),
+            advisory_pending_interim_skips: ProcessLocal::new(
+                "advisory_pending_interim_skips",
+                Arc::new(Mutex::new(HashSet::new())),
+            ),
+            completion_deliveries_in_flight: ProcessLocal::new(
+                "completion_deliveries_in_flight",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            secret_vault: ProcessLocal::new(
+                "secret_vault",
+                Arc::new(secret_requests::SecretVault::default()),
+            ),
+            agent_manager: ProcessLocal::new("agent_manager", Arc::new(OnceLock::new())),
             source_control: None,
             linear_engine: None,
             sentry_engine: None,
+            sentry_api_base_url: None,
             voice_engine: None,
-            workspace_vocabulary: Arc::new(workspace_vocabulary::WorkspaceVocabularyCache::new()),
-            worktree_locks: intent_git::worktree::WorktreeLocks::new(),
+            autocomplete_upstream: Arc::default(),
+            workspace_vocabulary: ProcessLocal::new(
+                "workspace_vocabulary",
+                Arc::new(workspace_vocabulary::WorkspaceVocabularyCache::new()),
+            ),
+            whisper_models: ProcessLocal::new(
+                "whisper_models",
+                Arc::new(intent_voice::whisper::WhisperModels::new(
+                    voice_ops::whisper_models_dir(),
+                )),
+            ),
+            worktree_locks: ProcessLocal::new(
+                "worktree_locks",
+                intent_git::worktree::WorktreeLocks::new(),
+            ),
             workspaces_root: None,
             base_refresh_timeout: None,
-            warm_in_flight: Arc::new(Mutex::new(None)),
-            search_cancels: intent_search::CancelRegistry::new(),
-            agent_activity: Arc::new(Mutex::new(HashMap::new())),
-            pty: Arc::new(intent_pty::PtyHost::new()),
+            warm_in_flight: ProcessLocal::new("warm_in_flight", Arc::new(Mutex::new(None))),
+            search_cancels: ProcessLocal::new(
+                "search_cancels",
+                intent_search::CancelRegistry::new(),
+            ),
+            agent_activity: ProcessLocal::new(
+                "agent_activity",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            pty: ProcessLocal::new("pty", Arc::new(intent_pty::PtyHost::new())),
             daemon_boot_id,
             script_output_config: runtime_config::ScriptOutputConfig {
                 data_dir: std::env::temp_dir().join(format!("intentd-{}", uuid::Uuid::new_v4())),
                 max_bytes_per_run: intent_core::config::DEFAULT_SCRIPT_OUTPUT_MAX_BYTES_PER_RUN,
             },
             script_too_fast_ms: runtime_config::TOO_FAST_MS,
-            pulls: Arc::new(std::sync::OnceLock::new()),
-            pull_transfers: Arc::default(),
+            pulls: ProcessLocal::new("pulls", Arc::new(std::sync::OnceLock::new())),
+            pull_transfers: ProcessLocal::new("pull_transfers", Arc::default()),
             script_parks: runtime_config::ScriptParks::default(),
             completion_classify_park: None,
             #[cfg(any(test, feature = "test-hooks"))]
             hook_wake_park: None,
             #[cfg(any(test, feature = "test-hooks"))]
             hook_eval_park: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            browser_pin_park: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            write_step_park: None,
             completion_claim_park: None,
             completion_flip_take_park: None,
             attention_write_park: None,
@@ -1872,73 +2320,213 @@ impl Services {
             fold_hit_park: None,
             wake_archived_park: None,
             task_update_projection_park: None,
-            archive_fence: Arc::new(ArchiveFence::default()),
+            archive_fence: ProcessLocal::new("archive_fence", archive_fence),
             archive_tail_park: None,
             archive_predrop_park: None,
             queue_mutation_gate_park: None,
-            secrets: Arc::new(settings::AsyncSecretStore::paired_gitlab(
-                gitlab_secret_store.clone(),
-            )),
-            settings_registry: None,
-            settings_revision: Arc::new(AtomicU64::new(0)),
-            settings_revision_gate: Arc::new(tokio::sync::RwLock::new(())),
-            settings_secret_gates: Arc::new(settings::SecretSettingsGates::default()),
-            provider_profiles: Arc::new(provider_profiles::ProviderProfileStore::in_memory()),
-            profile_activation: profile_activation.clone(),
+            secrets: ProcessLocal::new(
+                "secrets",
+                Arc::new(settings::AsyncSecretStore::paired_gitlab(
+                    gitlab_secret_store.clone(),
+                )),
+            ),
+            settings_registry: ProcessLocal::new("settings_registry", None),
+            settings_revision: ProcessLocal::new("settings_revision", Arc::new(AtomicU64::new(0))),
+            settings_revision_gate: ProcessLocal::new(
+                "settings_revision_gate",
+                Arc::new(tokio::sync::RwLock::new(())),
+            ),
+            settings_secret_gates: ProcessLocal::new(
+                "settings_secret_gates",
+                Arc::new(settings::SecretSettingsGates::default()),
+            ),
+            provider_profiles: ProcessLocal::new(
+                "provider_profiles",
+                Arc::new(provider_profiles::ProviderProfileStore::in_memory()),
+            ),
+            apps: ProcessLocal::new(
+                "apps",
+                Arc::new(app_ops::AppsState::new(app_ops::default_apps_root(), None)),
+            ),
+            profile_activation: ProcessLocal::new("profile_activation", profile_activation.clone()),
             specialists_user_dir: None,
             specialists_bundled_dir: None,
-            mcp_hub,
-            context_engine: Arc::new(intent_context::AuggieContextEngine::new()),
-            live_turns: Arc::new(Mutex::new(HashMap::new())),
-            context_usages: Arc::new(Mutex::new(HashMap::new())),
-            turn_bookkeeping: Arc::new(Mutex::new(HashMap::new())),
-            last_turn_silent_tails: Arc::new(Mutex::new(HashMap::new())),
-            truncation_redrives: Arc::new(Mutex::new(HashMap::new())),
-            quota_failover_chains: Arc::new(Mutex::new(HashMap::new())),
-            quota_failover_replays: Arc::new(Mutex::new(HashSet::new())),
-            pending_remote_failovers: Arc::new(Mutex::new(HashMap::new())),
-            remote_model_switches: Arc::new(Mutex::new(HashMap::new())),
-            provider_return_announcements: Arc::new(Mutex::new(HashSet::new())),
-            provider_quota_cache: provider_quota_cache::ProviderQuotaCache::new(profile_activation),
-            pending_truncation_redrive: Arc::new(Mutex::new(HashSet::new())),
+            mcp_hub: ProcessLocal::new("mcp_hub", mcp_hub),
+            context_engine: ProcessLocal::new(
+                "context_engine",
+                Arc::new(intent_context::AuggieContextEngine::new()),
+            ),
+            live_turns: ProcessLocal::new("live_turns", Arc::new(Mutex::new(HashMap::new()))),
+            context_usages: ProcessLocal::new(
+                "context_usages",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            turn_bookkeeping: ProcessLocal::new(
+                "turn_bookkeeping",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            usage_activity_stamped: ProcessLocal::new("usage_activity_stamped", Arc::default()),
+            last_turn_silent_tails: ProcessLocal::new(
+                "last_turn_silent_tails",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            truncation_redrives: ProcessLocal::new(
+                "truncation_redrives",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            quota_failover_chains: ProcessLocal::new(
+                "quota_failover_chains",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            quota_failover_replays: ProcessLocal::new(
+                "quota_failover_replays",
+                Arc::new(Mutex::new(HashSet::new())),
+            ),
+            pending_remote_failovers: ProcessLocal::new(
+                "pending_remote_failovers",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            remote_model_switches: ProcessLocal::new(
+                "remote_model_switches",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            provider_return_announcements: ProcessLocal::new(
+                "provider_return_announcements",
+                Arc::new(Mutex::new(HashSet::new())),
+            ),
+            provider_quota_cache: ProcessLocal::new(
+                "provider_quota_cache",
+                provider_quota_cache::ProviderQuotaCache::new(profile_activation),
+            ),
+            pending_truncation_redrive: ProcessLocal::new(
+                "pending_truncation_redrive",
+                Arc::new(Mutex::new(HashSet::new())),
+            ),
+            background_job_reminders: ProcessLocal::new(
+                "background_job_reminders",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
             test_busy: Arc::new(Mutex::new(HashSet::new())),
-            deferred_attention: Arc::new(Mutex::new(HashMap::new())),
+            deferred_attention: ProcessLocal::new(
+                "deferred_attention",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
             attention_mutation_gates: agent_ops::AttentionMutationGates::default(),
-            line_attribution_debouncers: Arc::new(Mutex::new(HashMap::new())),
-            last_activity_debouncers: Arc::new(Mutex::new(HashMap::new())),
-            last_activity_debounce_gen: Arc::new(Mutex::new(0)),
-            idle_debouncers: Arc::new(Mutex::new(HashMap::new())),
-            idle_debounce_gen: Arc::new(Mutex::new(0)),
-            last_display_statuses: Arc::new(workspace_status::DisplayStatusCache::default()),
-            last_waiting_statuses: Arc::new(workspace_status::WaitingStatusCache::default()),
-            scripts_running_state: Arc::new(workspace_status::ScriptsRunningState::default()),
+            line_attribution_debouncers: ProcessLocal::new(
+                "line_attribution_debouncers",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            last_activity_debouncers: ProcessLocal::new(
+                "last_activity_debouncers",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            last_activity_debounce_gen: ProcessLocal::new(
+                "last_activity_debounce_gen",
+                Arc::new(Mutex::new(0)),
+            ),
+            idle_debouncers: ProcessLocal::new(
+                "idle_debouncers",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            idle_debounce_gen: ProcessLocal::new("idle_debounce_gen", Arc::new(Mutex::new(0))),
+            last_display_statuses: ProcessLocal::accepted(
+                "display_status_cache",
+                Arc::new(workspace_status::DisplayStatusCache::default()),
+            ),
+            last_waiting_statuses: ProcessLocal::accepted(
+                "display_status_cache",
+                Arc::new(workspace_status::WaitingStatusCache::default()),
+            ),
+            scripts_running_state: ProcessLocal::accepted(
+                "display_status_cache",
+                Arc::new(workspace_status::ScriptsRunningState::default()),
+            ),
             reverse_dispatch: None,
             server_control: Arc::new(OnceLock::new()),
+            agent_rpc: Arc::new(OnceLock::new()),
+            rpc_proposals: ProcessLocal::new(
+                "rpc_proposals",
+                Arc::new(agent_rpc::RpcProposalRegistry::default()),
+            ),
+            backend_reports: ProcessLocal::new(
+                "backend_reports",
+                Arc::new(agent_rpc_backends::BackendReports::default()),
+            ),
             invite_links: Arc::new(OnceLock::new()),
-            token_usage_watermarks: Arc::new(Mutex::new(HashMap::new())),
-            github_auth_flow: Arc::new(tokio::sync::Mutex::new(None)),
-            collaboration_auth: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            token_usage_watermarks: ProcessLocal::new(
+                "token_usage_watermarks",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            github_auth_flow: ProcessLocal::new(
+                "github_auth_flow",
+                Arc::new(tokio::sync::Mutex::new(None)),
+            ),
+            provider_auth_flow: ProcessLocal::new(
+                "provider_auth_flow",
+                claude_auth_flow::ProviderAuthFlowState::new(),
+            ),
+            collaboration_auth: ProcessLocal::new(
+                "collaboration_auth",
+                Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ),
             github_login_base_uri: None,
-            gitlab_auth: source_control_auth_ops::new_gitlab_state(),
-            gitlab_secret_store,
+            gitlab_auth: ProcessLocal::new(
+                "gitlab_auth",
+                source_control_auth_ops::new_gitlab_state(),
+            ),
+            gitlab_secret_store: ProcessLocal::new("gitlab_secret_store", gitlab_secret_store),
             #[cfg(any(test, feature = "test-hooks", feature = "repository-test-fixtures"))]
-            isolated_secrets_dir: None,
-            gitlab_credential_gate: source_control_auth_ops::new_gitlab_credential_gate(),
-            repository_connection_directory,
-            repository_lifecycle_registry: Arc::default(),
+            isolated_scratch_dir: None,
+            gitlab_credential_gate: ProcessLocal::new(
+                "gitlab_credential_gate",
+                gitlab_credential_gate,
+            ),
+            repository_connection_directory: ProcessLocal::new(
+                "repository_connection_directory",
+                repository_connection_directory,
+            ),
+            repository_lifecycle_registry: ProcessLocal::new(
+                "repository_lifecycle_registry",
+                Arc::default(),
+            ),
             repository_wire_owner: Arc::default(),
-            repository_resource_capacity: Arc::default(),
-            repository_child_git_capacity: Arc::default(),
-            repository_checkout_capacity: Arc::default(),
-            repository_review_capacity: Arc::default(),
-            repository_selection_capacity: Arc::default(),
-            principal_identity_refreshed_at: Arc::new(tokio::sync::Mutex::new(None)),
-            identity_transition: Arc::new(tokio::sync::Mutex::new(())),
-            identity_rekey_generation: Arc::new(AtomicU64::new(0)),
-            invite_nonces: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            invite_nonce_permits: invite_ops::new_nonce_permits(),
-            human_instruction_authority: Arc::new(tokio::sync::RwLock::new(())),
-            discussion_control_gates: Arc::default(),
+            repository_resource_capacity: ProcessLocal::new(
+                "repository_resource_capacity",
+                Arc::default(),
+            ),
+            repository_child_git_capacity: ProcessLocal::new(
+                "repository_child_git_capacity",
+                Arc::default(),
+            ),
+            repository_checkout_capacity: ProcessLocal::new(
+                "repository_checkout_capacity",
+                Arc::default(),
+            ),
+            repository_review_capacity: ProcessLocal::new(
+                "repository_review_capacity",
+                Arc::default(),
+            ),
+            repository_selection_capacity: ProcessLocal::new(
+                "repository_selection_capacity",
+                Arc::default(),
+            ),
+            principal_identity_refreshed_at: ProcessLocal::new(
+                "principal_identity_refreshed_at",
+                Arc::new(tokio::sync::Mutex::new(None)),
+            ),
+            identity_transition: ProcessLocal::new(
+                "identity_transition",
+                Arc::new(tokio::sync::Mutex::new(())),
+            ),
+            identity_rekey_generation: ProcessLocal::new(
+                "identity_rekey_generation",
+                Arc::new(AtomicU64::new(0)),
+            ),
+            human_instruction_authority: ProcessLocal::new(
+                "human_instruction_authority",
+                Arc::new(tokio::sync::RwLock::new(())),
+            ),
+            discussion_control_gates: ProcessLocal::new("discussion_control_gates", Arc::default()),
             #[cfg(test)]
             invite_create_commit_pause: Arc::new(member_removal::MutationBarrier::default()),
             #[cfg(test)]
@@ -1951,72 +2539,143 @@ impl Services {
             member_removal_publication_pause: Arc::new(member_removal::MutationBarrier::default()),
             #[cfg(test)]
             queue_drain_commit_pause: Arc::new(member_removal::MutationBarrier::default()),
-            principal_revocations: tokio::sync::broadcast::channel(
-                invite_ops::REVOCATION_CHANNEL_CAPACITY,
-            )
-            .0,
-            push_relay: Arc::default(),
-            executor_revocations: tokio::sync::broadcast::channel(
-                invite_ops::REVOCATION_CHANNEL_CAPACITY,
-            )
-            .0,
+            #[cfg(test)]
+            instruction_admitted_pause: Arc::new(member_removal::MutationBarrier::default()),
+            principal_revocations: ProcessLocal::new(
+                "principal_revocations",
+                tokio::sync::broadcast::channel(invite_ops::REVOCATION_CHANNEL_CAPACITY).0,
+            ),
+            push_relay: ProcessLocal::new("push_relay", Arc::default()),
+            executor_revocations: ProcessLocal::new(
+                "executor_revocations",
+                tokio::sync::broadcast::channel(invite_ops::REVOCATION_CHANNEL_CAPACITY).0,
+            ),
             machine_routes: Arc::new(OnceLock::new()),
-            link_traffic: Arc::default(),
+            link_traffic: ProcessLocal::new("link_traffic", Arc::default()),
             executor_liveness: Arc::new(OnceLock::new()),
-            presence: Arc::new(presence::PresenceRegistry::default()),
+            presence: ProcessLocal::new(
+                "presence",
+                Arc::new(presence::PresenceRegistry::default()),
+            ),
             github_api_base_uri: None,
-            disk_usage: Arc::new(disk_usage::DiskUsageCache::new()),
-            agent_list_cache: Arc::new(agent_list_cache::AgentListProjectionCache::new()),
-            turn_attachments: Arc::new(intent_core::TurnAttachmentRegistry::new()),
+            gitlab_api_base_uri: None,
+            disk_usage: ProcessLocal::new(
+                "disk_usage",
+                Arc::new(disk_usage::DiskUsageCache::new()),
+            ),
+            storage_guard: ProcessLocal::new(
+                "storage_guard",
+                Arc::new(storage_guard::StorageGuard::new()),
+            ),
+            agent_list_cache: ProcessLocal::new(
+                "agent_list_cache",
+                Arc::new(agent_list_cache::AgentListProjectionCache::new()),
+            ),
+            turn_attachments: ProcessLocal::new(
+                "turn_attachments",
+                Arc::new(intent_core::TurnAttachmentRegistry::new()),
+            ),
             #[cfg(test)]
             periodic_commit_hold: Arc::default(),
-            git_diffs_inflight: Arc::new(git_diff_singleflight::DiffSingleFlight::default()),
-            git_diffs_slow_warns: Arc::new(git_diff_singleflight::SlowWalkWarnLimiter::default()),
+            git_diffs_inflight: ProcessLocal::new(
+                "git_diffs_inflight",
+                Arc::new(git_diff_singleflight::DiffSingleFlight::default()),
+            ),
+            git_diffs_slow_warns: ProcessLocal::new(
+                "git_diffs_slow_warns",
+                Arc::new(git_diff_singleflight::SlowWalkWarnLimiter::default()),
+            ),
             git_diffs_walk_probe: None,
-            git_status_cache: Arc::new(git_status_cache::GitStatusCache::new()),
+            git_status_cache: ProcessLocal::new(
+                "git_status_cache",
+                Arc::new(git_status_cache::GitStatusCache::new()),
+            ),
             git_status_scan_probe: None,
-            ac_status_inflight: Arc::new(ac_status_singleflight::AcStatusSingleFlight::default()),
+            ac_status_inflight: ProcessLocal::new(
+                "ac_status_inflight",
+                Arc::new(ac_status_singleflight::AcStatusSingleFlight::default()),
+            ),
             hooks_max_per_agent: intent_core::config::DEFAULT_HOOKS_MAX_PER_AGENT,
             node_mode: false,
             run_mode: intent_core::settings_file::DaemonMode::Regular,
+            replica: None,
             hook_eval_timeout: runtime_config::HOOK_EVAL_TIMEOUT,
             hook_clock_skew: None,
             hook_store_retry_base: runtime_config::HOOK_STORE_RETRY_BASE,
             #[cfg(any(test, feature = "test-hooks"))]
             hook_store_fault: None,
             suspend_tracker: None,
-            pr_monitor_queued_wakes: Arc::new(Mutex::new(HashMap::new())),
-            pr_monitor_catch_up: Arc::new(Mutex::new(HashMap::new())),
-            pr_monitor_feed: Arc::new(Mutex::new(pr_monitor::ObservationFeed::default())),
-            pr_monitor_kick: Arc::new(tokio::sync::Notify::new()),
-            pr_cache: Arc::new(Mutex::new(HashMap::new())),
-            automatic_pr_refresh: Arc::new(Mutex::new(automatic_pr_refresh::Admission::default())),
-            pr_discovery: pr_discovery::Discovery::default(),
-            issue_cache: Arc::new(Mutex::new(HashMap::new())),
+            pr_monitor_queued_wakes: ProcessLocal::new(
+                "pr_monitor_queued_wakes",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            pr_monitor_catch_up: ProcessLocal::new(
+                "pr_monitor_catch_up",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            pr_monitor_feed: ProcessLocal::new(
+                "pr_monitor_feed",
+                Arc::new(Mutex::new(pr_monitor::ObservationFeed::default())),
+            ),
+            pr_monitor_kick: ProcessLocal::new(
+                "pr_monitor_kick",
+                Arc::new(tokio::sync::Notify::new()),
+            ),
+            job_wake: ProcessLocal::new("job_wake", Arc::new(tokio::sync::Notify::new())),
+            pr_cache: ProcessLocal::new("pr_cache", Arc::new(Mutex::new(HashMap::new()))),
+            automatic_pr_refresh: ProcessLocal::new(
+                "automatic_pr_refresh",
+                Arc::new(Mutex::new(automatic_pr_refresh::Admission::default())),
+            ),
+            pr_discovery: ProcessLocal::new("pr_discovery", pr_discovery::Discovery::default()),
+            created_pr_retries: ProcessLocal::new("created_pr_retries", Arc::default()),
+            issue_cache: ProcessLocal::new("issue_cache", Arc::new(Mutex::new(HashMap::new()))),
             pr_cache_max_age_seconds: None,
             pr_read_park: None,
             pr_monitor_poll_seconds: None,
             pr_monitor_hourly_request_budget: None,
             pr_monitor_quota_share_percent: None,
-            pr_monitor_logged_interval: Arc::new(Mutex::new(None)),
+            pr_monitor_logged_interval: ProcessLocal::new(
+                "pr_monitor_logged_interval",
+                Arc::new(Mutex::new(None)),
+            ),
             pr_monitor_debounce_seconds: None,
             pr_monitors_max_per_agent: None,
-            pr_monitor_registration: Arc::default(),
-            review_monitor_authorities: Arc::default(),
-            review_monitor_poll_lane: Arc::default(),
-            legacy_pr_monitor_poll_lane: Arc::default(),
-            review_monitor_controls: Arc::default(),
-            review_monitor_deliveries: Arc::default(),
+            pr_monitor_registration: ProcessLocal::new("pr_monitor_registration", Arc::default()),
+            review_monitor_authorities: ProcessLocal::new(
+                "review_monitor_authorities",
+                Arc::default(),
+            ),
+            review_monitor_poll_lane: ProcessLocal::new("review_monitor_poll_lane", Arc::default()),
+            legacy_pr_monitor_poll_lane: ProcessLocal::new(
+                "legacy_pr_monitor_poll_lane",
+                Arc::default(),
+            ),
+            review_monitor_controls: ProcessLocal::new("review_monitor_controls", Arc::default()),
+            review_monitor_deliveries: ProcessLocal::new(
+                "review_monitor_deliveries",
+                Arc::default(),
+            ),
             #[cfg(test)]
             test_review_monitoring_recipient: false,
             #[cfg(test)]
             test_review_monitor_write_ready: Arc::new(Mutex::new(None)),
             pr_monitor_fetch_timeout: pr_monitor::PR_MONITOR_FETCH_TIMEOUT,
             pr_refresh_fetch_timeout: PR_REFRESH_FETCH_TIMEOUT,
-            sweep_rate_limit: Arc::new(rate_limit::RateLimitGate::default()),
-            pending_workspace_deletes: pending_deletes.clone(),
+            sweep_rate_limit: ProcessLocal::new(
+                "sweep_rate_limit",
+                Arc::new(rate_limit::RateLimitGate::default()),
+            ),
+            pending_workspace_deletes: ProcessLocal::new(
+                "pending_workspace_deletes",
+                pending_deletes.clone(),
+            ),
             workspace_mutations: workspace_mutations::WorkspaceMutations::default(),
-            startup_resume_candidates: Arc::default(),
+            in_flight_workspace_ids: ProcessLocal::new("in_flight_workspace_ids", Arc::default()),
+            startup_resume_candidates: ProcessLocal::new(
+                "startup_resume_candidates",
+                Arc::default(),
+            ),
             #[cfg(test)]
             interrupted_list_park: None,
             #[cfg(test)]
@@ -2025,11 +2684,23 @@ impl Services {
             workspace_delete_test_gate: tests::workspace_delete::DeleteGate::default(),
             #[cfg(all(test, unix))]
             pending_delete_test_gate: repository_pending_delete_tests::DeletionGates::default(),
-            pending_agent_deletes: pending_deletes,
-            execution_invalidation: Arc::new(tokio::sync::Notify::new()),
-            execution_readiness: Arc::new(Mutex::new(HashMap::new())),
-            attachment_uploads: Arc::new(Mutex::new(HashMap::new())),
-            attachment_idempotency_inflight: Arc::new(Mutex::new(HashMap::new())),
+            pending_agent_deletes: ProcessLocal::new("pending_agent_deletes", pending_deletes),
+            execution_invalidation: ProcessLocal::new(
+                "execution_invalidation",
+                Arc::new(tokio::sync::Notify::new()),
+            ),
+            execution_readiness: ProcessLocal::new(
+                "execution_readiness",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            attachment_uploads: ProcessLocal::new(
+                "attachment_uploads",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            attachment_idempotency_inflight: ProcessLocal::new(
+                "attachment_idempotency_inflight",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
             idempotency_inflight: Arc::new(IdempotencyInflight::default()),
             ports: feature_ports::FeaturePorts::default(),
             features: feature_ports::FeatureSet::default(),
@@ -2246,11 +2917,86 @@ impl Services {
         self.run_mode == intent_core::settings_file::DaemonMode::Orchestrator
     }
 
+    /// Serve this tenant as a replica ([`replica`]): another instance holds
+    /// its lease. Set by the orchestrator before any listener serves.
+    #[must_use]
+    pub fn with_replica(mut self, replica: replica::ReplicaState) -> Self {
+        self.replica = Some(replica);
+        self
+    }
+
+    /// Whether this tenant is served as a replica ([`replica`]).
+    #[must_use]
+    pub fn is_replica(&self) -> bool {
+        self.replica.is_some()
+    }
+
+    /// The replica's state; `None` off a replica.
+    #[must_use]
+    pub fn replica(&self) -> Option<&replica::ReplicaState> {
+        self.replica.as_ref()
+    }
+
+    /// The backstop of every owner starter (`starter` names it): on a
+    /// replica it counts the call, logs it at ERROR and returns `true`, and
+    /// the starter must then do nothing. `false` off a replica.
+    #[must_use]
+    pub fn refuse_owner_start(&self, starter: &'static str) -> bool {
+        match &self.replica {
+            Some(replica) => {
+                replica.refuse_start(starter);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Whether this daemon keeps its workspaces' files, terminals and
     /// scripts on homes (nodes.md "Workspace homes"): every orchestrator.
     #[must_use]
     pub fn workspace_homes(&self) -> bool {
         self.orchestrator_mode()
+    }
+
+    /// Whether `id`'s `autoStart` scripts may start now: the workspace is
+    /// not archived, retired, deleted or in a pending-delete grace window.
+    ///
+    /// # Errors
+    ///
+    /// The store's error reading the workspace.
+    #[doc(hidden)]
+    pub async fn workspace_accepts_auto_start(&self, id: &WorkspaceId) -> Result<bool> {
+        let ws = self.store.get_workspace(id).await?;
+        if ws.archived || ws.is_retired() || ws.status == WorkspaceStatus::Deleted {
+            return Ok(false);
+        }
+        let pending = self
+            .pending_workspace_deletes
+            .deadline(&delete_grace::PendingDeleteSubject::Workspace(id.clone()))?;
+        Ok(pending.is_none())
+    }
+
+    /// Start `id`'s saved `autoStart` scripts in the background (scripts.md
+    /// "autoStart"). `after_local_setup` skips a workspace whose home is on
+    /// a machine: that home starts them when its own setup finishes.
+    pub(crate) fn kick_auto_start(&self, id: &WorkspaceId, after_local_setup: bool) {
+        let this = self.clone();
+        let id = id.clone();
+        let _ = self.store_tasks.spawn_draining(async move {
+            if after_local_setup && this.workspace_homes() {
+                match this.store.get_workspace_home(&id).await {
+                    Ok(Some(home)) if home.node_id.is_some() || home.cloud_machine_id.is_some() => {
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(workspace = %id, %error, "autoStart: workspace home read failed");
+                        return;
+                    }
+                }
+            }
+            this.ports.runtime().start_auto_start(&this, id).await;
+        });
     }
 
     /// Whether this daemon may run agents on its own host: the "This
@@ -2272,21 +3018,37 @@ impl Services {
     /// On an orchestrator, refuse `what` for `agent_id` when it is a local
     /// agent (created before the switch): it can never start here
     /// (nodes.md "Orchestrator mode"). Checked at the front door, before any
-    /// queue or session write; remote agents and other daemons pass.
+    /// queue or session write; remote agents and other daemons pass. On every
+    /// daemon, a transferred agent whose import placement is still pending
+    /// is placed first.
     ///
     /// # Errors
     ///
     /// [`Error::OrchestratorMode`] for a local agent on an orchestrator; the
-    /// session read's error.
+    /// session read's error (an unknown agent only on an orchestrator); the
+    /// placement's error.
     pub async fn refuse_local_agent_in_orchestrator_mode(
         &self,
         agent_id: &AgentId,
         what: &str,
     ) -> Result<()> {
+        let mut session = match self.store.get_agent_session_summary(agent_id).await {
+            Ok(session) => session,
+            // An unknown agent passes on a daemon that runs agents itself, so
+            // the caller reports it in its own terms.
+            Err(Error::NotFound(_)) if self.may_spawn_provider_locally() => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        // A transferred agent that found no runner at import tries again,
+        // on every daemon: a regular one runs it here only after the walk.
+        if import_placement::placement_pending(session.metadata.as_ref()) {
+            self.place_imported_agent(&session.workspace_id, agent_id)
+                .await?;
+            session = self.store.get_agent_session_summary(agent_id).await?;
+        }
         if self.may_spawn_provider_locally() {
             return Ok(());
         }
-        let session = self.store.get_agent_session_summary(agent_id).await?;
         if intent_core::remote_launch::RemotePlacementView::from_metadata(session.metadata.as_ref())
             .is_none()
         {
@@ -2414,7 +3176,7 @@ impl Services {
     /// claims from.
     #[must_use]
     pub fn turn_attachments(&self) -> Arc<intent_core::TurnAttachmentRegistry> {
-        self.turn_attachments.clone()
+        (*self.turn_attachments).clone()
     }
 
     /// Override the GitHub login host the device flow talks to (§5.27 test
@@ -2426,13 +3188,32 @@ impl Services {
         self
     }
 
+    /// The store every leaf-crate secret reader (GitHub/GitLab token chains,
+    /// Linear, voice) loads from: this `Services`' own secrets, never the
+    /// process-wide default file, so orchestrator tenants stay isolated. In
+    /// orchestrator mode it also denies host-wide fallbacks (env vars, the
+    /// host `gh` login; [`intent_core::SecretStore::allows_host_credentials`]).
+    #[must_use]
+    pub fn secret_source(&self) -> intent_core::SharedSecretStore {
+        let store = self.secrets.backing_store();
+        if self.orchestrator_mode() {
+            Arc::new(intent_core::WithoutHostCredentials(store))
+        } else {
+            store
+        }
+    }
+
     /// Point the GitLab credential store at `store` (§5.27 test seam) so
     /// `sourceControl.connect { provider: "gitlab" }` never touches the real
-    /// `~/intent/.secrets.json`.
+    /// `~/intent/.secrets.json`. Test-only: it unpairs the GitLab source from
+    /// [`Self::secret_source`]; production picks the file up front with
+    /// [`Self::new_with_secret_file`].
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-hooks", feature = "repository-test-fixtures"))]
     #[must_use]
     pub fn with_gitlab_secret_store(mut self, store: intent_core::FileSecretStore) -> Self {
         self.retire_repository_before_source_override();
-        self.gitlab_secret_store = store;
+        self.gitlab_secret_store = ProcessLocal::renew(&self.gitlab_secret_store, store);
         self
     }
 
@@ -2440,7 +3221,7 @@ impl Services {
     pub(crate) fn repository_connection_directory(
         &self,
     ) -> Arc<repository_credentials::RepositoryConnectionDirectory> {
-        self.repository_connection_directory.clone()
+        (*self.repository_connection_directory).clone()
     }
 
     fn retire_repository_before_source_override(&self) {
@@ -2461,18 +3242,41 @@ impl Services {
         self
     }
 
+    /// Override the GitLab API origin wherever `$INTENTD_GITLAB_API_BASE_URI`
+    /// applies (test seam). Production wiring keeps `None` (env override →
+    /// the instance's own origin); a configured
+    /// `sourceControl.gitlab.apiBaseUrl` still wins.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-hooks", feature = "repository-test-fixtures"))]
+    #[must_use]
+    pub fn with_gitlab_api_base_uri(mut self, base_uri: impl Into<String>) -> Self {
+        self.gitlab_api_base_uri = Some(base_uri.into());
+        self
+    }
+
+    /// The GitLab API origin override: this `Services`' own, else
+    /// `$INTENTD_GITLAB_API_BASE_URI`. Blank values count as unset.
+    pub(crate) fn gitlab_api_base_override(&self) -> Option<String> {
+        self.gitlab_api_base_uri
+            .clone()
+            .or_else(|| std::env::var(source_control_auth_ops::GITLAB_API_BASE_URI_ENV).ok())
+            .filter(|s| !s.trim().is_empty())
+    }
+
     /// Override the context engine backing `search.codebase` (§8). The
     /// composition root keeps the `auggie`-backed default; tests inject a fake
     /// engine to exercise the engine-available and graceful-degradation paths
     /// (§8.3).
     #[must_use]
     pub fn with_context_engine(mut self, engine: Arc<dyn intent_context::ContextEngine>) -> Self {
-        self.context_engine = engine;
+        self.context_engine = ProcessLocal::renew(&self.context_engine, engine);
         self
     }
 
-    /// Override the [`SecretStore`] backing sensitive settings (§9.8). The
-    /// composition root keeps the file-backed default
+    /// Override the [`SecretStore`] backing sensitive settings (§9.8). This
+    /// does not move the GitLab credential source, which stays the file this
+    /// `Services` was built with ([`Self::new_with_secret_file`]): choose that
+    /// file per tenant too. The composition root keeps the file-backed default
     /// ([`intent_core::FileSecretStore`]); tests inject an in-memory store so
     /// they never read/write the real secrets file. The injected store
     /// is wrapped in an [`AsyncSecretStore`](settings::AsyncSecretStore) so the
@@ -2480,7 +3284,10 @@ impl Services {
     #[must_use]
     pub fn with_secret_store(mut self, secrets: Arc<dyn settings::SecretStore>) -> Self {
         self.retire_repository_before_source_override();
-        self.secrets = Arc::new(settings::AsyncSecretStore::new(secrets));
+        self.secrets = ProcessLocal::renew(
+            &self.secrets,
+            Arc::new(settings::AsyncSecretStore::new(secrets)),
+        );
         self
     }
 
@@ -2491,7 +3298,7 @@ impl Services {
     #[must_use]
     pub fn with_settings_registry(mut self, registry: Arc<SettingsRegistry>) -> Self {
         self.retire_repository_before_source_override();
-        self.settings_registry = Some(registry);
+        self.settings_registry = ProcessLocal::renew(&self.settings_registry, Some(registry));
         self
     }
 
@@ -2499,7 +3306,7 @@ impl Services {
     /// live-reload watcher use).
     #[must_use]
     pub fn settings_registry(&self) -> Option<Arc<SettingsRegistry>> {
-        self.settings_registry.clone()
+        (*self.settings_registry).clone()
     }
 
     /// The effective typed settings (defaults ⊕ `config.toml` ⊕ startup pins)
@@ -2917,6 +3724,108 @@ impl Services {
         Arc::clone(&self.settings_revision_gate)
     }
 
+    /// The active Sentry engine: the injected one, else one built from the
+    /// saved Sentry account (intent-hq/intent#9645). An unreadable saved token
+    /// is an error, so it never silently falls back to another identity.
+    async fn resolve_sentry_engine(&self) -> Result<Arc<dyn intent_sentry::SentryEngine>> {
+        if let Some(engine) = &self.sentry_engine {
+            return Ok(engine.clone());
+        }
+        sentry_ops::build_engine(
+            &self.saved_sentry_settings().await?,
+            self.secret_source().allows_host_credentials(),
+        )
+    }
+
+    /// The saved Sentry account as engine settings.
+    pub(crate) async fn saved_sentry_settings(&self) -> Result<intent_sentry::SentrySettings> {
+        let token = self
+            .secrets
+            .load(sentry_ops::TOKEN_SETTING_PATH)
+            .await
+            .map_err(|e| Error::Internal(format!("sentry: could not read the saved token: {e}")))?;
+        Ok(intent_sentry::SentrySettings {
+            organization: self
+                .setting_str(sentry_ops::ORGANIZATION_SETTING_PATH)
+                .await,
+            token,
+            api_base_url: self.sentry_api_base_url.clone(),
+        })
+    }
+
+    /// The saved, non-blank API key of an autocomplete service.
+    pub(crate) async fn saved_autocomplete_key(
+        &self,
+        service: intent_core::settings_file::AutocompleteService,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .secrets
+            .load(autocomplete_ops::key_path(service))
+            .await?
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty()))
+    }
+
+    /// A string-valued setting's effective value (`None` when unreadable).
+    async fn setting_str(&self, path: &str) -> Option<String> {
+        self.settings_service()
+            .get(path)
+            .await
+            .ok()
+            .and_then(|v| v.get("value").and_then(|s| s.as_str()).map(str::to_string))
+    }
+
+    /// The `input.autocomplete` completion for validated params: `""` when
+    /// autocomplete is off, `OpenRouter` has no key, or the upstream call fails.
+    async fn autocomplete_completion(&self, parsed: &autocomplete_ops::Params) -> String {
+        let enabled = self
+            .settings_service()
+            .get("autocomplete.enabled")
+            .await
+            .ok()
+            .and_then(|v| v.get("value").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
+        if !enabled {
+            return String::new();
+        }
+        let service = autocomplete_ops::parse_service(
+            self.setting_str("autocomplete.service").await.as_deref(),
+        );
+        let model =
+            autocomplete_ops::parse_model(self.setting_str("autocomplete.model").await.as_deref());
+        let Ok(api_key) = self.saved_autocomplete_key(service).await else {
+            // Never fall back to the keyless free tier for a user who saved a key.
+            tracing::debug!("input.autocomplete could not read the service API key");
+            return String::new();
+        };
+        let Some(model_id) = autocomplete_ops::resolve_model_id(service, model, api_key.is_some())
+        else {
+            tracing::debug!("input.autocomplete skipped: the service needs an API key");
+            return String::new();
+        };
+        let upstream = self.autocomplete_upstream.clone();
+        let url = match service {
+            intent_core::settings_file::AutocompleteService::Kilo => upstream.kilo_url.as_str(),
+            intent_core::settings_file::AutocompleteService::Openrouter => {
+                upstream.openrouter_url.as_str()
+            }
+        };
+        let reply = autocomplete_ops::request_completion(
+            autocomplete_ops::http_client(),
+            autocomplete_ops::UpstreamRequest {
+                url,
+                service,
+                api_key: api_key.as_deref(),
+                body: autocomplete_ops::build_body(&model_id, parsed),
+                timeout: upstream.timeout,
+            },
+        )
+        .await;
+        reply.map_or_else(String::new, |r| {
+            autocomplete_ops::clean_reply(&parsed.text, &parsed.context, &r)
+        })
+    }
+
     /// Effective `voice.workspaceVocabulary.maxTerms` cap (PROTOCOL §5.12,
     /// v4.6): the TOML-backed catalog entry via the settings service; a read
     /// failure or malformed value degrades to the default — never an error.
@@ -2930,10 +3839,40 @@ impl Services {
         workspace_vocabulary::parse_max_terms_value(value.as_ref())
     }
 
+    /// The `voice.whisper.model` setting; an unset or unreadable value is
+    /// the catalog default.
+    async fn voice_whisper_model(&self) -> String {
+        self.settings_service()
+            .get(voice_ops::WHISPER_MODEL_SETTING_PATH)
+            .await
+            .ok()
+            .and_then(|v| v.get("value").and_then(|s| s.as_str()).map(str::to_string))
+            .unwrap_or_else(|| intent_voice::whisper::DEFAULT_MODEL.to_string())
+    }
+
+    /// Local Whisper runs only where hello advertises `localWhisper`: a node
+    /// and an orchestrator refuse (tenants never run inference or store
+    /// models on the shared host), and a build without the engine is
+    /// `-32603`.
+    fn require_local_whisper(&self) -> Result<()> {
+        self.refuse_in_node_mode("local Whisper")?;
+        if self.orchestrator_mode() {
+            return Err(Error::OrchestratorMode(
+                "local Whisper is off: this backend does not run voice models".to_string(),
+            ));
+        }
+        if !intent_voice::whisper::BUILT {
+            return Err(voice_ops::map_voice_err(intent_voice::Error::Unsupported(
+                "this daemon was built without local Whisper".to_string(),
+            )));
+        }
+        Ok(())
+    }
+
     /// Borrow the shared PTY host (composition root / ACP terminal-adapter use).
     #[must_use]
     pub fn pty(&self) -> Arc<intent_pty::PtyHost> {
-        self.pty.clone()
+        (*self.pty).clone()
     }
 
     /// Test seam: raise the `script.*` too-fast-exit floor so the no-restart
@@ -3037,6 +3976,132 @@ impl Services {
         self
     }
 
+    /// Test seam: park a parent wake send between its idempotency probe and
+    /// the wake write, so a test can let the delivery claim lapse there.
+    /// Test seam: park a guarded enqueue between its in-memory insert and
+    /// its guarded queue write.
+    /// Test seam: park a strict watch registration between its lookups and
+    /// its guarded insert.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn with_watch_registration_park(self, park: Arc<CompletionClassifyPark>) -> Self {
+        let _ = self.delivery_guards.registration_park.set(park);
+        self
+    }
+
+    /// Test seam: park an invite mint right before its insert.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn with_invite_mint_park(self, park: Arc<intentd_test_support::PausePoint>) -> Self {
+        let _ = self.delivery_guards.identity.mint.set(park);
+        self
+    }
+
+    /// Test seam: park the first attempt of an unversioned note metadata
+    /// write right before its store write. It is the write step
+    /// `"note_metadata_write"` ([`Services::park_write_step`]): a plain
+    /// `Services` field, so a request-safe metadata write under the request
+    /// scope reaches no process-local gate through this seam.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn with_note_metadata_write_park(
+        self,
+        park: Arc<intentd_test_support::PausePoint>,
+    ) -> Self {
+        self.with_write_step_park(NOTE_METADATA_WRITE_STEP, park)
+    }
+
+    /// Test seam: park the first attempt of an unversioned whole-row note
+    /// write right before its store write (write step
+    /// `"note_content_write"`, a plain `Services` field like
+    /// [`Services::with_note_metadata_write_park`]).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn with_note_content_write_park(
+        self,
+        park: Arc<intentd_test_support::PausePoint>,
+    ) -> Self {
+        self.with_write_step_park(NOTE_CONTENT_WRITE_STEP, park)
+    }
+
+    /// Park an unversioned note metadata write's first attempt when the
+    /// test seam is armed; a no-op in production and on retries.
+    async fn park_note_metadata_write(&self, attempt: usize) {
+        if attempt == 1 {
+            self.park_write_step(NOTE_METADATA_WRITE_STEP).await;
+        }
+    }
+
+    /// Park an unversioned whole-row note write's first attempt when the
+    /// test seam is armed; a no-op in production and on retries.
+    async fn park_note_content_write(&self, attempt: usize) {
+        if attempt == 1 {
+            self.park_write_step(NOTE_CONTENT_WRITE_STEP).await;
+        }
+    }
+
+    /// Test seam: park a primary identity apply right before its write.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn with_identity_write_park(
+        self,
+        park: Arc<intentd_test_support::PausePoint>,
+    ) -> Self {
+        let _ = self.delivery_guards.identity.write.set(park);
+        self
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn with_guarded_enqueue_park(self, park: Arc<CompletionClassifyPark>) -> Self {
+        let _ = self.delivery_guards.enqueue_park.set(park);
+        self
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn with_browser_pin_park(mut self, park: Arc<CompletionClassifyPark>) -> Self {
+        self.browser_pin_park = Some(park);
+        self
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn with_write_step_park(
+        mut self,
+        step: &'static str,
+        park: Arc<intentd_test_support::PausePoint>,
+    ) -> Self {
+        self.write_step_park = Some((step, park));
+        self
+    }
+
+    /// Test seam: holds the caller at the write-then-publish step `step`
+    /// when a test parked it ([`Services::with_write_step_park`]); a no-op
+    /// otherwise and in production builds. Steps: `"browser_tab_upsert"`,
+    /// `"browser_pin_migrate"`, `"pending_questions_marker"`,
+    /// `"pending_proposals"`, `"attention_raise"`, `"queue_publish"`,
+    /// `"queue_adopt"` (a queue refresh between the store's read and the
+    /// adoption of the stored rows), [`NOTE_METADATA_WRITE_STEP`] (an
+    /// unversioned note metadata write's first attempt, after its read and
+    /// checks and right before the store write), [`NOTE_CONTENT_WRITE_STEP`]
+    /// (the same for an unversioned whole-row note write),
+    /// `"line_attribution_persist"` (a line-attribution recompute between its
+    /// note read and its write).
+    #[doc(hidden)]
+    #[cfg_attr(
+        not(any(test, feature = "test-hooks")),
+        expect(clippy::unused_async, reason = "awaits only under test-hooks")
+    )]
+    pub async fn park_write_step(&self, step: &'static str) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some((parked, park)) = &self.write_step_park {
+            if *parked == step {
+                park.pause().await;
+            }
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = step;
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn with_completion_send_park(self, park: Arc<CompletionClassifyPark>) -> Self {
+        let _ = self.delivery_guards.send_park.set(park);
+        self
+    }
+
     /// Test seam (intent-hq/intent#4367): park the delivery pass that
     /// consumed the child's flipped-completion triggers from the store
     /// between its take and the publish to the overlapping passes, so a
@@ -3134,8 +4199,7 @@ impl Services {
             return;
         }
         if let Some(park) = &self.task_update_projection_park {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
     }
 
@@ -3186,16 +4250,14 @@ impl Services {
         {
             return;
         }
-        park.entered.notify_waiters();
-        park.release.notified().await;
+        park.point.pause().await;
     }
 
     /// Park immediately before the scoped attention write when the test seam
     /// is armed (no-op in production wiring).
     async fn park_attention_write(&self) {
         if let Some(park) = &self.attention_write_park {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
     }
 
@@ -3203,8 +4265,7 @@ impl Services {
     /// (no-op in production wiring).
     async fn park_unread_settle_entry(&self) {
         if let Some(park) = &self.unread_settle_entry_park {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
     }
 
@@ -3212,8 +4273,7 @@ impl Services {
     /// is armed (no-op in production wiring).
     async fn park_fold_hit(&self) {
         if let Some(park) = &self.fold_hit_park {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
     }
 
@@ -3278,7 +4338,10 @@ impl Services {
     /// (expiry coverage advances the paused runtime clock past it).
     #[cfg(test)]
     pub(crate) fn with_git_status_cache_ttl(mut self, ttl: std::time::Duration) -> Self {
-        self.git_status_cache = Arc::new(git_status_cache::GitStatusCache::with_ttl(ttl));
+        self.git_status_cache = ProcessLocal::renew(
+            &self.git_status_cache,
+            Arc::new(git_status_cache::GitStatusCache::with_ttl(ttl)),
+        );
         self
     }
 
@@ -3287,7 +4350,7 @@ impl Services {
     /// auto-commit / sweep gates agree on one transition log.
     #[must_use]
     pub fn worktree_presence(&self) -> worktree_presence::WorktreePresence {
-        self.worktree_presence.clone()
+        (*self.worktree_presence).clone()
     }
 
     /// The shared event-invalidated working-tree status cache (monorepo#1648),
@@ -3473,16 +4536,60 @@ impl Services {
     /// `AgentRunning` until the debounce fires, ensuring list/get/update responses
     /// and the event stream agree on the derived state.
     pub(crate) fn workspace_activity(&self, workspace_id: &WorkspaceId) -> WorkspaceActivity {
-        let map = self.agent_activity.lock().unwrap();
+        // A replica runs no agents: its maps are empty, and reading them
+        // would only say idle. Its replies read the stored sessions instead
+        // ([`Services::reply_activity`]).
+        if self.is_replica() {
+            return WorkspaceActivity::Idle;
+        }
+        // A read replies make: accepted owner-local state for stage C
+        // (`request_scope`); writes to either map still trip.
+        let map = ProcessLocal::accepted_read(&self.agent_activity, "agent_activity")
+            .lock()
+            .unwrap();
         match map.get(workspace_id) {
             Some(count) if *count > 0 => WorkspaceActivity::AgentRunning,
             _ => {
                 // Check if there's a pending idle debounce (grace window).
-                if let Ok(debouncers) = self.idle_debouncers.lock() {
+                if let Ok(debouncers) =
+                    ProcessLocal::accepted_read(&self.idle_debouncers, "agent_activity").lock()
+                {
                     if debouncers.contains_key(workspace_id) {
                         return WorkspaceActivity::AgentRunning;
                     }
                 }
+                WorkspaceActivity::Idle
+            }
+        }
+    }
+
+    /// The [`WorkspaceActivity`] a reply carries. The owner reads its live
+    /// in-flight count ([`Services::workspace_activity`]). A replica runs no
+    /// agents, so it reads the session state the owner's agent runtime
+    /// stores at each turn's start (`active`, in flight) and end: the
+    /// workspace runs an agent while any session is in flight there. That
+    /// is coarser than the owner's answer: it has no idle grace window, and
+    /// it lags a turn's start or end by the store write. A failed read
+    /// replies `idle`, as the owner's empty map would.
+    pub(crate) async fn reply_activity(&self, workspace_id: &WorkspaceId) -> WorkspaceActivity {
+        if !self.is_replica() {
+            return self.workspace_activity(workspace_id);
+        }
+        match self.store.list_agent_session_summaries(workspace_id).await {
+            Ok(sessions)
+                if sessions
+                    .iter()
+                    .any(|session| session.is_active && session.status.is_running_turn()) =>
+            {
+                WorkspaceActivity::AgentRunning
+            }
+            Ok(_) => WorkspaceActivity::Idle,
+            Err(error) => {
+                tracing::warn!(
+                    workspace = %workspace_id,
+                    %error,
+                    "stored agent activity unavailable; replying idle"
+                );
                 WorkspaceActivity::Idle
             }
         }
@@ -3589,7 +4696,7 @@ impl Services {
 
         // Clone the state we'll need in the spawned task.
         let this = self.clone();
-        let debouncers = self.last_activity_debouncers.clone();
+        let debouncers = (*self.last_activity_debouncers).clone();
         let ws_id = workspace_id.clone();
 
         // Debounce window: production constant, overridable via env for tests.
@@ -3831,13 +4938,14 @@ impl Services {
     }
 
     /// Load every store-backed list aggregate in a constant number of
-    /// statements, then pre-fold the PR and legacy-question projections.
-    /// `include_archived` mirrors the list call's flag so the git-root PR
-    /// bulk read never pays for archived workspaces the list won't return.
+    /// statements, each scoped to `workspace_ids` (one page), then pre-fold
+    /// the PR and legacy-question projections. `pr_monitor_workspace_ids`
+    /// excludes retired workspaces so `workspace.list` / `workspace.subscribe`
+    /// never read `pr_monitor` rows for retired workspaces.
     async fn workspace_aggregate_snapshot(
         &self,
         workspace_ids: &[WorkspaceId],
-        include_archived: bool,
+        pr_monitor_workspace_ids: &[WorkspaceId],
     ) -> WorkspaceAggregateSnapshot {
         let (max_note_updated_at, task_stats, sessions, unread) = tokio::join!(
             self.store.max_note_updated_at_by_workspace(workspace_ids),
@@ -3851,11 +4959,10 @@ impl Services {
             self.store
                 .workspaces_with_active_hooks_or_script_monitors(workspace_ids),
             self.store
-                .list_display_status_pr_monitors_by_workspaces(workspace_ids),
+                .load_pr_monitor_reads_by_workspaces(pr_monitor_workspace_ids),
             self.store
                 .list_legacy_question_tail_candidates_by_workspace(workspace_ids),
-            self.store
-                .list_workspace_git_roots_with_prs(include_archived),
+            self.store.list_workspace_git_roots_with_prs(workspace_ids),
         );
 
         let task_stats = match task_stats {
@@ -3911,16 +5018,27 @@ impl Services {
         };
         let mut active_pr_monitors = HashSet::new();
         let mut monitor_rows: HashMap<WorkspaceId, Vec<intent_core::PrMonitor>> = HashMap::new();
-        if let Ok(monitors) = monitors {
-            for monitor in monitors {
-                if monitor.state == intent_core::PrMonitorState::Active {
-                    active_pr_monitors.insert(monitor.workspace_id.clone());
+        let mut monitor_list_entries: HashMap<WorkspaceId, Vec<intent_store::PrMonitorListEntry>> =
+            HashMap::new();
+        match monitors {
+            Ok(monitors) => {
+                for (workspace_id, reads) in monitors {
+                    if reads
+                        .display_rows
+                        .iter()
+                        .any(|m| m.state == intent_core::PrMonitorState::Active)
+                    {
+                        active_pr_monitors.insert(workspace_id.clone());
+                    }
+                    monitor_rows.insert(workspace_id.clone(), reads.display_rows);
+                    monitor_list_entries.insert(workspace_id, reads.list_entries);
                 }
-                monitor_rows
-                    .entry(monitor.workspace_id.clone())
-                    .or_default()
-                    .push(monitor);
             }
+            // Degrades to no monitor PRs rather than failing the list.
+            Err(error) => tracing::warn!(
+                %error,
+                "workspace.list: batch pr monitor read failed; rows derive without monitors"
+            ),
         }
         // A read failure degrades to no git-root PRs (the pre-fold
         // derivation) rather than failing the list.
@@ -4002,6 +5120,7 @@ impl Services {
             },
             active_pr_monitors,
             monitor_rows,
+            monitor_list_entries,
             git_root_prs,
             legacy_question_holds,
         }
@@ -4152,26 +5271,13 @@ impl Services {
     /// A row with nothing to merge is left untouched (a `None`
     /// stays omitted on the wire, and an empty git-root list contributes
     /// nothing rather than materializing `[]`); a store read failure
-    /// degrades to serving the base rows. `include_archived` mirrors the
-    /// list call's flag so the monitor bulk read never pays for archived
-    /// workspaces the list won't return.
-    pub(crate) async fn merge_external_pull_requests(
-        &self,
+    /// degrades to serving the base rows. Both inputs come from the page's
+    /// aggregate snapshot, scoped to the page's workspaces: no store reads.
+    pub(crate) fn merge_external_pull_requests(
         list: &mut [Workspace],
-        include_archived: bool,
         git_root_prs: HashMap<WorkspaceId, Vec<PullRequestInfo>>,
+        monitors: HashMap<WorkspaceId, Vec<intent_store::PrMonitorListEntry>>,
     ) {
-        let monitors = match self
-            .store
-            .load_non_cancelled_pr_monitor_list_entries(include_archived)
-            .await
-        {
-            Ok(monitors) => monitors,
-            Err(e) => {
-                tracing::warn!(error = %e, "workspace.list: pr monitor read failed; skipping");
-                Vec::new()
-            }
-        };
         if git_root_prs.is_empty() && monitors.is_empty() {
             return;
         }
@@ -4180,13 +5286,13 @@ impl Services {
         // priority. The snapshot never carries an empty git-root list, so no
         // entry here can flip an omitted workspace `pullRequests` into `[]`.
         let mut git_root_prs = git_root_prs;
-        let mut monitor_prs: HashMap<WorkspaceId, Vec<PullRequestInfo>> = HashMap::new();
-        for monitor in &monitors {
-            monitor_prs
-                .entry(monitor.workspace_id.clone())
-                .or_default()
-                .push(pr_monitor::pr_monitor_pr_info(monitor));
-        }
+        let mut monitor_prs: HashMap<WorkspaceId, Vec<PullRequestInfo>> = monitors
+            .into_iter()
+            .map(|(workspace_id, entries)| {
+                let prs = entries.iter().map(pr_monitor::pr_monitor_pr_info).collect();
+                (workspace_id, prs)
+            })
+            .collect();
         for ws in list.iter_mut() {
             let roots = git_root_prs.remove(&ws.id).unwrap_or_default();
             let monitored = monitor_prs.remove(&ws.id).unwrap_or_default();
@@ -4239,17 +5345,15 @@ impl Services {
     /// Spawn a background task to backfill `repository_owner` / `repository_name`
     /// for active workspaces with a local `repositoryPath` and missing owner/name.
     /// Non-blocking for the caller; each workspace is probed at most once per
-    /// daemon lifecycle (tracked in a static dedupe set). FE
+    /// `Services` lifecycle (`repository_backfills`). FE
     /// `performBackgroundEnrichment` parity (fills only missing fields, persists
     /// once, emits `workspace:updated`).
     fn spawn_repository_owner_backfill(&self, workspaces: &[Workspace]) {
-        use std::collections::HashSet;
-        use std::sync::Mutex;
-        static BACKFILLED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-
         let candidates = {
-            let mut guard = BACKFILLED.lock().unwrap();
-            let backfilled = guard.get_or_insert_with(HashSet::new);
+            let mut backfilled = self
+                .repository_backfills
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
 
             let mut candidates = Vec::new();
             for ws in workspaces {
@@ -4628,7 +5732,7 @@ impl Services {
 
         // Clone the state we'll need in the spawned task.
         let this = self.clone();
-        let debouncers = self.idle_debouncers.clone();
+        let debouncers = (*self.idle_debouncers).clone();
         let ws_id = workspace_id.clone();
 
         // Debounce window: production constant (~3s), overridable via env for tests.
@@ -4954,6 +6058,25 @@ impl Services {
         self
     }
 
+    /// Point the settings-built Sentry engine at another REST endpoint (tests
+    /// use a local mock server).
+    #[must_use]
+    pub fn with_sentry_api_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.sentry_api_base_url = Some(base_url.into());
+        self
+    }
+
+    /// Point `input.autocomplete` at other upstream endpoints (tests use a
+    /// local mock server and a short timeout).
+    #[must_use]
+    pub fn with_autocomplete_upstream(
+        mut self,
+        upstream: autocomplete_ops::AutocompleteUpstream,
+    ) -> Self {
+        self.autocomplete_upstream = Arc::new(upstream);
+        self
+    }
+
     /// Wire the active voice engine used by `voice.transcribe`. Tests inject
     /// a stub so the handler never touches the network; production leaves it
     /// unset and the handler builds the provider engine per call from the
@@ -4961,6 +6084,14 @@ impl Services {
     #[must_use]
     pub fn with_voice_engine(mut self, voice_engine: Arc<dyn intent_voice::VoiceEngine>) -> Self {
         self.voice_engine = Some(voice_engine);
+        self
+    }
+
+    /// Replace the local Whisper model store (tests point it at a temp dir
+    /// and a mock model host).
+    #[must_use]
+    pub fn with_whisper_models(mut self, models: intent_voice::whisper::WhisperModels) -> Self {
+        self.whisper_models = ProcessLocal::renew(&self.whisper_models, Arc::new(models));
         self
     }
 
@@ -5022,7 +6153,15 @@ impl Services {
     /// `displayStatus` stays `in_progress` until the requests actually
     /// surface.
     pub(crate) fn attention_surfacing_deferred(&self, agent_id: &AgentId) -> bool {
-        match self.deferred_attention.lock() {
+        // A replica parks no attention (it runs no agents): its derivation
+        // ignores deferred attention, a documented omission
+        // (`agent_attention`); the stored attention rows still count.
+        if self.is_replica() {
+            return false;
+        }
+        // A read the displayStatus derivation makes: accepted owner-local
+        // state for stage C (`request_scope`); writes still trip.
+        match ProcessLocal::accepted_read(&self.deferred_attention, "agent_attention").lock() {
             Ok(map) => map.contains_key(agent_id),
             Err(_) => false,
         }
@@ -5234,6 +6373,20 @@ impl Services {
         self
     }
 
+    /// Keep the Intent apps library under `<data_dir>/apps` (PROTOCOL
+    /// §5.60). Composition-root only — call before the surface is shared.
+    #[must_use]
+    pub fn with_apps_dir(mut self, data_dir: &Path) -> Self {
+        self.apps = ProcessLocal::renew(
+            &self.apps,
+            Arc::new(app_ops::AppsState::new(
+                app_ops::apps_root(data_dir),
+                Some(data_dir),
+            )),
+        );
+        self
+    }
+
     /// Load named provider profile metadata from
     /// `<data_dir>/provider-profiles.json` (PROTOCOL §5.54). A malformed file
     /// is left untouched and `providers.profiles.*` report it unreadable.
@@ -5241,7 +6394,10 @@ impl Services {
     /// then run [`Services::sweep_provider_profile_secrets`] once.
     #[must_use]
     pub fn with_provider_profiles_dir(mut self, data_dir: &Path) -> Self {
-        self.provider_profiles = Arc::new(provider_profiles::ProviderProfileStore::load(data_dir));
+        self.provider_profiles = ProcessLocal::renew(
+            &self.provider_profiles,
+            Arc::new(provider_profiles::ProviderProfileStore::load(data_dir)),
+        );
         self
     }
 
@@ -5250,9 +6406,12 @@ impl Services {
     /// Composition-root only — call before the surface is shared/cloned.
     #[must_use]
     pub fn with_models_cache_dir(mut self, dir: &Path) -> Self {
-        self.models_catalog = Arc::new(model_catalog::ModelCatalogCache::new(Some(
-            dir.join(model_catalog::MODELS_CACHE_FILE),
-        )));
+        self.models_catalog = ProcessLocal::renew(
+            &self.models_catalog,
+            Arc::new(model_catalog::ModelCatalogCache::new(Some(
+                dir.join(model_catalog::MODELS_CACHE_FILE),
+            ))),
+        );
         self
     }
 
@@ -5263,6 +6422,12 @@ impl Services {
     pub fn with_workspaces_root(mut self, root: PathBuf) -> Self {
         self.workspaces_root = Some(root);
         self
+    }
+
+    /// The root set with [`Self::with_workspaces_root`], if any.
+    #[must_use]
+    pub fn configured_workspaces_root(&self) -> Option<&Path> {
+        self.workspaces_root.as_deref()
     }
 
     /// Override the `workspace.create` base-refresh fetch bound (default
@@ -5343,7 +6508,7 @@ impl Services {
     /// owns a private map.
     #[must_use]
     pub fn with_workspace_setup_states(mut self, states: WorkspaceSetupStates) -> Self {
-        self.workspace_setup_states = states;
+        self.workspace_setup_states = ProcessLocal::renew(&self.workspace_setup_states, states);
         self
     }
 
@@ -5543,7 +6708,7 @@ impl Services {
     /// + reap external MCP servers on shutdown, §18.3).
     #[must_use]
     pub fn mcp_hub(&self) -> Arc<McpHub> {
-        self.mcp_hub.clone()
+        (*self.mcp_hub).clone()
     }
 
     /// Start every enabled, non-disabled external MCP server on daemon boot
@@ -5928,16 +7093,21 @@ impl Services {
             // local steps above have already done their work. A forge whose
             // quota is exhausted is treated the same for the remaining roots
             // — the local steps 1–3 above still ran (monorepo#2961).
-            let Some((sc, _permit)) = admitted else {
+            let Some((sc, permit)) = admitted else {
                 continue;
             };
             let root_id = root.id.clone();
             let root_repo = root.repo();
-            let refreshed = pr_discovery::automatically_refresh(
-                interval_secs,
-                self.refresh_git_root_pr(root, sc),
-            )
-            .await;
+            // `None`: another process is refreshing this root now.
+            let Some(refreshed) = permit
+                .run(pr_discovery::automatically_refresh(
+                    interval_secs,
+                    self.refresh_git_root_pr(root, sc),
+                ))
+                .await
+            else {
+                continue;
+            };
             match refreshed {
                 Err(Error::RateLimited(detail)) => {
                     intent_sourcecontrol::traffic::with_caller(
@@ -6240,13 +7410,17 @@ impl Services {
             .spawn_draining(pr_discovery::inherit_refresh(
                 intent_sourcecontrol::traffic::inherit_context(intent_core::with_caller(
                     caller,
-                    intent_core::caller::with_wire_credential(wire, async move {
-                        intent_sourcecontrol::traffic::with_caller(
-                            intent_sourcecontrol::traffic::Caller::GitRootRefresh,
-                            services.refresh_git_root_pr_accounted(root, &sc),
-                        )
-                        .await
-                    }),
+                    intent_core::caller::with_wire_credential(
+                        wire,
+                        // An automatic refresh's writes keep guarding its lease.
+                        intent_store::inherit_lease_write_guards(async move {
+                            intent_sourcecontrol::traffic::with_caller(
+                                intent_sourcecontrol::traffic::Caller::GitRootRefresh,
+                                services.refresh_git_root_pr_accounted(root, &sc),
+                            )
+                            .await
+                        }),
+                    ),
                 )),
             ))
             .ok_or_else(|| Error::Internal("PR refresh writers are shutting down".into()))?;
@@ -6483,6 +7657,219 @@ impl Services {
         Ok(outcome)
     }
 
+    /// Record the PRs an agent just opened ([`pr_ops::created_pr_refs`]) on
+    /// the workspace's git roots of the same repository, in the background.
+    /// A root is otherwise linked only by its live branch, which a runner
+    /// agent's submodule branch never reaches: the backend's copy stays
+    /// detached at its pin. A created PR is the only record of it, so a fetch
+    /// the quota gate or the forge defers is kept and retried after the
+    /// pause, at most [`CREATED_PR_RETRY_ATTEMPTS`] times. A PR already
+    /// pending here is not claimed twice: the later report joins that retry.
+    pub(crate) fn spawn_link_created_prs(
+        &self,
+        workspace_id: &WorkspaceId,
+        created: Vec<(intent_sourcecontrol::RepoRef, u64)>,
+    ) {
+        let claimed: Vec<_> = {
+            let mut pending = self.created_pr_retries.lock().unwrap();
+            created
+                .into_iter()
+                .filter(|(repo, n)| pending.insert((workspace_id.clone(), repo.clone(), *n)))
+                .collect()
+        };
+        if claimed.is_empty() {
+            return;
+        }
+        let services = self.clone();
+        let workspace_id = workspace_id.clone();
+        let pending = (*self.created_pr_retries).clone();
+        // The retry loop sleeps between attempts, so it is not a drained
+        // store task (shutdown would wait out every pause); each finite
+        // attempt is, and the loop stops once the store writers close.
+        intent_core::spawn_daemon(async move {
+            services
+                .link_created_prs_with_retry(&workspace_id, claimed.clone())
+                .await;
+            let mut pending = pending.lock().unwrap();
+            for (repo, n) in claimed {
+                pending.remove(&(workspace_id.clone(), repo, n));
+            }
+        });
+    }
+
+    async fn link_created_prs_with_retry(
+        &self,
+        workspace_id: &WorkspaceId,
+        mut pending: Vec<(intent_sourcecontrol::RepoRef, u64)>,
+    ) {
+        for attempt in 1..=CREATED_PR_RETRY_ATTEMPTS {
+            let services = self.clone();
+            let attempt_workspace = workspace_id.clone();
+            let batch = pending.clone();
+            let Some(handle) = self.store_tasks.spawn_draining(intent_core::with_caller(
+                intent_core::Caller::Daemon,
+                intent_sourcecontrol::traffic::with_caller(
+                    intent_sourcecontrol::traffic::Caller::GitRootRefresh,
+                    async move { services.link_created_prs(&attempt_workspace, &batch).await },
+                ),
+            )) else {
+                tracing::debug!("PR refresh writers are shutting down; created PR not linked");
+                return;
+            };
+            pending = match handle.await {
+                Ok(Ok(deferred)) => deferred,
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        workspace = %workspace_id.as_str(),
+                        %error,
+                        "linking an agent-created PR to its git root failed"
+                    );
+                    return;
+                }
+                Err(_) => return,
+            };
+            if pending.is_empty() {
+                return;
+            }
+            if attempt < CREATED_PR_RETRY_ATTEMPTS {
+                let wait = self
+                    .sweep_rate_limit
+                    .paused_remaining()
+                    .unwrap_or_default()
+                    .max(CREATED_PR_RETRY_DELAY);
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = self.store_tasks.closed() => return,
+                }
+            }
+        }
+        tracing::warn!(
+            workspace = %workspace_id.as_str(),
+            prs = ?pending.iter().map(|(_, n)| *n).collect::<Vec<_>>(),
+            "agent-created PRs stayed deferred; not listed on their git root"
+        );
+    }
+
+    /// Fetch each created PR whose repository matches a git root of the
+    /// workspace and add it to that root's `pullRequests` only: the write is
+    /// one atomic projection of the stored pool, so a concurrent sweep's
+    /// update is never rolled back, and the linked PR (kept by the sweep
+    /// from the root's live branch) is not touched. Pool entries survive a
+    /// detached or mismatched HEAD, so the PR stays listed after the agent
+    /// resets the submodule to its pin. Returns the PRs to retry: every
+    /// matching one while the sweep's rate-limit pause is open (the gate is
+    /// never bypassed), and each whose fetch was deferred (quota, request
+    /// budget, rate limit or timeout). Another fetch failure is logged and
+    /// skips only that PR.
+    pub(crate) async fn link_created_prs(
+        &self,
+        workspace_id: &WorkspaceId,
+        created: &[(intent_sourcecontrol::RepoRef, u64)],
+    ) -> Result<Vec<(intent_sourcecontrol::RepoRef, u64)>> {
+        let roots = self.store.list_workspace_git_roots(workspace_id).await?;
+        let targets: Vec<_> = roots
+            .into_iter()
+            .filter_map(|root| {
+                let repo = root.repo()?;
+                let numbers: Vec<u64> = created
+                    .iter()
+                    .filter(|(r, _)| *r == repo)
+                    .map(|(_, n)| *n)
+                    .filter(|n| {
+                        !root
+                            .pull_requests
+                            .as_deref()
+                            .is_some_and(|items| items.iter().any(|p| p.number == *n))
+                    })
+                    .collect();
+                (!numbers.is_empty()).then_some((root.id, repo, numbers))
+            })
+            .collect();
+        let mut deferred: Vec<(intent_sourcecontrol::RepoRef, u64)> = Vec::new();
+        let mut defer = |repo: &intent_sourcecontrol::RepoRef, number: u64| {
+            if !deferred.iter().any(|(r, n)| r == repo && *n == number) {
+                deferred.push((repo.clone(), number));
+            }
+        };
+        if targets.is_empty() {
+            return Ok(deferred);
+        }
+        if self.sweeps_rate_limited() {
+            for (_, repo, numbers) in &targets {
+                for n in numbers {
+                    defer(repo, *n);
+                }
+            }
+            return Ok(deferred);
+        }
+        let sc = pr_ops::resolve_source_control(
+            self.source_control.clone(),
+            self.github_api_base_uri.as_deref(),
+            &self.secret_source(),
+        )
+        .await?;
+        for (root_id, repo, numbers) in targets {
+            let mut fetched = Vec::new();
+            for number in numbers {
+                let pr = tokio::time::timeout(
+                    self.pr_refresh_fetch_timeout,
+                    self.linked_pr_record(sc.as_ref(), &repo, number),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(intent_sourcecontrol::Error::Api(
+                        CREATED_PR_FETCH_TIMED_OUT.into(),
+                    ))
+                });
+                match pr {
+                    Ok(pr) => fetched.push(pr_ops::build_pr_info(&pr)),
+                    Err(error) if created_pr_fetch_deferred(&error) => defer(&repo, number),
+                    Err(error) => tracing::warn!(
+                        git_root = %root_id.as_str(),
+                        pr = number,
+                        %error,
+                        "fetching an agent-created PR failed"
+                    ),
+                }
+            }
+            if fetched.is_empty() {
+                continue;
+            }
+            // A root unregistered meanwhile is skipped, not fatal.
+            let written = match self
+                .store
+                .project_workspace_git_root_pull_requests(&root_id, &now_iso(), |pool| {
+                    let mut changed = false;
+                    for info in &fetched {
+                        changed |= pr_ops::upsert_pr_info(pool, &mut info.clone());
+                    }
+                    changed
+                })
+                .await
+            {
+                Ok(written) => written,
+                Err(Error::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            if written.is_none() {
+                continue;
+            }
+            let root = match self.store.get_workspace_git_root(&root_id).await {
+                Ok(root) => root,
+                Err(Error::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            publish_event(
+                self.event_bus.as_ref(),
+                git_root_changed_event(GIT_ROOT_UPDATED, &root),
+            )
+            .await;
+            self.maybe_emit_display_status_changed(&root.workspace_id)
+                .await;
+        }
+        Ok(deferred)
+    }
+
     /// Refresh one workspace's PR linkage against the forge (§7.6), persisting
     /// any change and emitting the matching `pr:*` event. Used both on demand
     /// and by the background loop. The matching rule is `pr.head.ref ==
@@ -6531,7 +7918,12 @@ impl Services {
             return Ok(PrRefreshOutcome::Skipped);
         }
 
-        let sc = pr_ops::resolve_source_control(self.source_control.clone()).await?;
+        let sc = pr_ops::resolve_source_control(
+            self.source_control.clone(),
+            self.github_api_base_uri.as_deref(),
+            &self.secret_source(),
+        )
+        .await?;
         self.refresh_workspace_pr_with_sc(ws, &sc).await
     }
 
@@ -6566,13 +7958,17 @@ impl Services {
             .spawn_draining(pr_discovery::inherit_refresh(
                 intent_sourcecontrol::traffic::inherit_context(intent_core::with_caller(
                     caller,
-                    intent_core::caller::with_wire_credential(wire, async move {
-                        intent_sourcecontrol::traffic::with_caller(
-                            intent_sourcecontrol::traffic::Caller::WorkspaceRefresh,
-                            services.refresh_workspace_pr_with_sc_accounted(ws, &sc),
-                        )
-                        .await
-                    }),
+                    intent_core::caller::with_wire_credential(
+                        wire,
+                        // An automatic refresh's writes keep guarding its lease.
+                        intent_store::inherit_lease_write_guards(async move {
+                            intent_sourcecontrol::traffic::with_caller(
+                                intent_sourcecontrol::traffic::Caller::WorkspaceRefresh,
+                                services.refresh_workspace_pr_with_sc_accounted(ws, &sc),
+                            )
+                            .await
+                        }),
+                    ),
                 )),
             ))
             .ok_or_else(|| Error::Internal("PR refresh writers are shutting down".into()))?;
@@ -7063,7 +8459,13 @@ impl Services {
         // An unavailable provider (no credentials / gh setup) skips only the
         // forge-touching work; the git-root sweep's local steps (submodule
         // auto-detect, prune, commit-sha backfill) still run below.
-        let sc = match pr_ops::resolve_source_control(self.source_control.clone()).await {
+        let sc = match pr_ops::resolve_source_control(
+            self.source_control.clone(),
+            self.github_api_base_uri.as_deref(),
+            &self.secret_source(),
+        )
+        .await
+        {
             Ok(sc) => Some(sc),
             Err(e) => {
                 tracing::warn!(error = %e, "pr refresh: source control unavailable, skipping PR refresh");
@@ -7103,12 +8505,18 @@ impl Services {
                     let permit = self.admit_automatic_pr_refresh(&ws_id, None, interval)?;
                     Some((sc, permit))
                 });
-            if let Some((sc, _permit)) = admitted {
-                let refreshed = pr_discovery::automatically_refresh(
-                    interval,
-                    self.refresh_workspace_pr_with_sc(ws.clone(), sc),
-                )
-                .await;
+            let refreshed = match admitted {
+                // `None` from `run`: another process is refreshing it now.
+                Some((sc, permit)) => permit
+                    .run(pr_discovery::automatically_refresh(
+                        interval,
+                        self.refresh_workspace_pr_with_sc(ws.clone(), sc),
+                    ))
+                    .await
+                    .map(|refreshed| (sc, refreshed)),
+                None => None,
+            };
+            if let Some((sc, refreshed)) = refreshed {
                 match refreshed {
                     Err(Error::RateLimited(detail)) => {
                         intent_sourcecontrol::traffic::with_caller(
@@ -7284,11 +8692,13 @@ impl Services {
         let workspace_id = workspace_id.clone();
         let owner = self
             .store_tasks
-            .spawn_draining(async move {
+            // The scan job's write keeps guarding its job lease on this
+            // writer task (a no-op outside a lease's write guard).
+            .spawn_draining(intent_store::inherit_lease_write_guards(async move {
                 services
                     .recompute_workspace_token_usage_owned(&workspace_id, guard_zero_regression)
                     .await
-            })
+            }))
             .ok_or_else(|| Error::Internal("token usage writers are shutting down".into()))?;
         owner
             .await
@@ -7483,8 +8893,16 @@ impl Services {
     /// is the primary writer; this sweep catches sessions it cannot see),
     /// pausing [`SWEEP_INTER_WORKSPACE_PAUSE`] between workspaces so the
     /// sweep never monopolizes `SQLite` pool slots (intent-hq/monorepo#703).
-    /// Errors are logged per workspace and never abort the sweep.
-    async fn scan_all_token_usage(&self) {
+    /// Errors are logged per workspace and never abort the sweep. One run of
+    /// the token-usage scan job (`token_usage_scan::TokenUsageScanJob`):
+    /// before each workspace it stops once `fence` (the job lease's) fired
+    /// or the settings drain began, and it stops when a write fails with
+    /// `LeaseLost` (the lease was lost before its keeper noticed). Returns
+    /// whether it swept to the end.
+    pub(crate) async fn scan_all_token_usage(
+        &self,
+        fence: Option<&lease_keeper::LeaseFence>,
+    ) -> bool {
         let workspaces = match self
             .store
             .list_workspaces(intent_core::WorkspaceListFilter::ACTIVE)
@@ -7493,11 +8911,27 @@ impl Services {
             Ok(list) => list,
             Err(e) => {
                 tracing::warn!(error = %e, "token usage scan: listing workspaces failed");
-                return;
+                return false;
             }
         };
         for ws in workspaces {
+            // Under the job runner the drain drops the run at its next
+            // await instead (a tally already handed to its writer task
+            // still commits); this check covers a direct caller.
+            if self.settings_tasks.is_closed() {
+                return false;
+            }
+            if fence.is_some_and(lease_keeper::LeaseFence::is_fired) {
+                tracing::info!("token usage scan: job lease lost mid-sweep; stopping");
+                return false;
+            }
             if let Err(e) = self.scan_workspace_token_usage(&ws.id).await {
+                if matches!(e, Error::LeaseLost(_)) {
+                    // The job lease is gone before its keeper noticed: every
+                    // later write would fail the same way.
+                    tracing::info!(error = %e, "token usage scan: job lease lost; stopping");
+                    return false;
+                }
                 tracing::warn!(
                     workspace = %ws.id.as_str(),
                     error = %e,
@@ -7508,40 +8942,7 @@ impl Services {
             // interactive acquires win it (intent-hq/monorepo#703).
             tokio::time::sleep(SWEEP_INTER_WORKSPACE_PAUSE).await;
         }
-    }
-
-    /// Spawn the daemon-internal periodic token-usage **reconciliation** loop
-    /// (§5.23 / §19.1): every `interval` (300 s at the composition root) it
-    /// re-tallies each workspace's usage, persisting deltas and pushing
-    /// `workspace:tokenUsage-changed`. The end-of-turn live update in
-    /// `agent_session.rs` is the primary source of `TokenUsage` freshness;
-    /// this loop only reconciles sessions the live path cannot see (providers
-    /// without end-of-turn usage reports / legacy per-message metadata) and
-    /// never regresses a live-updated tally to zeros. Each sweep pauses
-    /// [`SWEEP_INTER_WORKSPACE_PAUSE`] between workspaces so it never
-    /// monopolizes `SQLite` pool slots. The first sweep runs after one
-    /// `interval`; missed ticks are skipped (no pile-up). Returns the task
-    /// handle so the composition root can hold/abort it.
-    #[must_use]
-    pub fn spawn_token_usage_scan_loop(
-        &self,
-        interval: std::time::Duration,
-    ) -> tokio::task::JoinHandle<()> {
-        let services = self.clone();
-        intent_core::spawn_daemon(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Consume the immediate first tick so the loop waits one interval.
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    biased;
-                    () = services.settings_tasks.closed() => break,
-                    _ = ticker.tick() => {}
-                }
-                services.scan_all_token_usage().await;
-            }
-        })
+        true
     }
 
     /// Spawn the AS-3 completion-delivery worker: subscribe to the AGENT
@@ -7585,7 +8986,7 @@ impl Services {
     /// Shared one-shot command owner for the wire and agent-JS surfaces.
     #[must_use]
     pub fn host_exec_runtime(&self) -> Arc<host_exec::HostExecRuntime> {
-        self.host_exec_runtime.clone()
+        (*self.host_exec_runtime).clone()
     }
 
     /// Drain finite derived-state writers after all request/agent producers
@@ -7632,6 +9033,7 @@ impl Services {
         // Device-flow cancellation is cooperative: remove the generation and
         // join any in-flight token write/reconciliation instead of aborting it.
         self.github_auth_flow.lock().await.take();
+        self.provider_auth_flow.shutdown().await;
         {
             let acquire = self.gitlab_auth.lock();
             #[cfg(test)]
@@ -7869,12 +9271,8 @@ impl Services {
     pub(crate) async fn finish_workspace_list(
         &self,
         list: &mut Vec<Workspace>,
-        filter: intent_core::WorkspaceListFilter,
         full: bool,
     ) -> Result<()> {
-        // Retired rows stay `archived = 1`, so the archived-scoped aggregate
-        // reads below must cover them whenever the list includes them.
-        let include_archived = filter.include_archived || filter.include_retired;
         // Membership filter (multiplayer w3) before any enrichment, so a
         // collaborator's rows never cost more than what it can see.
         self.retain_member_workspaces(list).await?;
@@ -7885,8 +9283,13 @@ impl Services {
         let started = std::time::Instant::now();
         let count = list.len();
         let workspace_ids: Vec<_> = list.iter().map(|ws| ws.id.clone()).collect();
-        let snapshot = self
-            .workspace_aggregate_snapshot(&workspace_ids, include_archived)
+        let pr_monitor_workspace_ids: Vec<_> = list
+            .iter()
+            .filter(|ws| !ws.is_retired())
+            .map(|ws| ws.id.clone())
+            .collect();
+        let mut snapshot = self
+            .workspace_aggregate_snapshot(&workspace_ids, &pr_monitor_workspace_ids)
             .await;
         for ws in list.iter_mut() {
             self.enrich_workspace_from_snapshot(ws, &snapshot, full)
@@ -7907,8 +9310,11 @@ impl Services {
         // merged `pullRequests`. The git-root PRs move out of the
         // snapshot — the list's one bulk git-root read serves both the
         // derivation and the wire merge.
-        self.merge_external_pull_requests(list, include_archived, snapshot.git_root_prs)
-            .await;
+        Self::merge_external_pull_requests(
+            list,
+            snapshot.git_root_prs,
+            std::mem::take(&mut snapshot.monitor_list_entries),
+        );
         // List-frame slimming (monorepo#3041): the final pass, after
         // enrichment and the PR merge, so base rows served on the panic
         // degradation path above (still carrying persisted `tokenUsage` /
@@ -8019,27 +9425,34 @@ impl Services {
             .remove(&(parent_id.clone(), child_id.clone()));
     }
 
-    /// Whether the process-local advisory period set already records a
-    /// delivered advisory for this pair (see [`Self::advisory_wake_periods`]).
-    fn advisory_wake_period_marked_in_memory(
+    /// The PRs the process-local period map records as advised for this
+    /// pair, or `None` when no advisory was delivered this period (see
+    /// [`Self::advisory_wake_periods`]).
+    fn advised_prs_in_memory(
         &self,
         parent_id: &AgentId,
         child_id: &AgentId,
-    ) -> bool {
+    ) -> Option<BTreeSet<String>> {
         self.advisory_wake_periods
             .lock()
             .expect("advisory wake period registry poisoned")
-            .contains(&(parent_id.clone(), child_id.clone()))
+            .get(&(parent_id.clone(), child_id.clone()))
+            .cloned()
     }
 
-    /// Record a delivered advisory for this pair in the process-local period
-    /// set — called BEFORE the best-effort persisted marker write so a
-    /// failing store cannot re-open the period.
-    fn mark_advisory_wake_period_in_memory(&self, parent_id: &AgentId, child_id: &AgentId) {
+    /// Record the advised PRs for this pair in the process-local period
+    /// map — called BEFORE the best-effort persisted marker write so
+    /// a failing store cannot re-open the period.
+    fn mark_advisory_wake_period_in_memory(
+        &self,
+        parent_id: &AgentId,
+        child_id: &AgentId,
+        advised: BTreeSet<String>,
+    ) {
         self.advisory_wake_periods
             .lock()
             .expect("advisory wake period registry poisoned")
-            .insert((parent_id.clone(), child_id.clone()));
+            .insert((parent_id.clone(), child_id.clone()), advised);
     }
 
     /// Period boundary for ONE pair (mirrors `clear_advisory_wake_delivery`).
@@ -8056,7 +9469,7 @@ impl Services {
         self.advisory_wake_periods
             .lock()
             .expect("advisory wake period registry poisoned")
-            .retain(|(_, child)| child != child_id);
+            .retain(|(_, child), _| child != child_id);
     }
 
     /// Record that an `agent:idle` for `child_id` was classified as interim
@@ -8068,11 +9481,12 @@ impl Services {
     /// and sealing the agent's open `after_all` group. A busy-classified
     /// marker is superseded by the running turn's own terminal `agent:idle`
     /// (the non-interim delivery takes the marker below).
-    fn mark_interim_skipped_idle(&self, child_id: &AgentId) {
-        self.interim_skipped_idles
-            .lock()
-            .expect("interim skipped idle registry poisoned")
-            .insert(child_id.clone());
+    fn mark_interim_skipped_idle(
+        &self,
+        child_id: &AgentId,
+        turn: Option<agent_session::IdleTurnFields>,
+    ) {
+        self.insert_interim_marker(child_id, turn);
         // A live-path marker supersedes any stale-report provenance: the
         // child either ran a new turn (its session report is current again)
         // or the marker's origin is the live queue/busy/hook classification,
@@ -8097,11 +9511,12 @@ impl Services {
     /// deferring past the monorepo#1945 report bypass while hooks/monitors
     /// remain active — the watcher armed after the persisted report and must
     /// only be woken by the child's genuine settlement.
-    pub(crate) fn mark_interim_skipped_idle_stale_report(&self, child_id: &AgentId) {
-        self.interim_skipped_idles
-            .lock()
-            .expect("interim skipped idle registry poisoned")
-            .insert(child_id.clone());
+    pub(crate) fn mark_interim_skipped_idle_stale_report(
+        &self,
+        child_id: &AgentId,
+        turn: Option<agent_session::IdleTurnFields>,
+    ) {
+        self.insert_interim_marker(child_id, turn);
         self.stale_report_interim_skips
             .lock()
             .expect("stale-report interim skip registry poisoned")
@@ -8114,11 +9529,12 @@ impl Services {
 
     /// Historical scoped recovery can add a deferral, but must not erase the
     /// provenance a new watcher recorded after readiness.
-    fn mark_interim_skipped_idle_preserving_provenance(&self, child_id: &AgentId) {
-        self.interim_skipped_idles
-            .lock()
-            .expect("interim skipped idle registry poisoned")
-            .insert(child_id.clone());
+    fn mark_interim_skipped_idle_preserving_provenance(
+        &self,
+        child_id: &AgentId,
+        turn: Option<agent_session::IdleTurnFields>,
+    ) {
+        self.insert_interim_marker(child_id, turn);
     }
 
     /// [`Self::mark_interim_skipped_idle`] variant for a LIVE monitoring
@@ -8128,11 +9544,12 @@ impl Services {
     /// the queue-mutation redelivery runs the advisory-ALLOWED delivery
     /// variant and the worker-exit heal delivers the owed advisory instead
     /// of deferring silently forever.
-    fn mark_interim_skipped_idle_advisory_pending(&self, child_id: &AgentId) {
-        self.interim_skipped_idles
-            .lock()
-            .expect("interim skipped idle registry poisoned")
-            .insert(child_id.clone());
+    fn mark_interim_skipped_idle_advisory_pending(
+        &self,
+        child_id: &AgentId,
+        turn: Option<agent_session::IdleTurnFields>,
+    ) {
+        self.insert_interim_marker(child_id, turn);
         self.stale_report_interim_skips
             .lock()
             .expect("stale-report interim skip registry poisoned")
@@ -8148,7 +9565,7 @@ impl Services {
         self.interim_skipped_idles
             .lock()
             .expect("interim skipped idle registry poisoned")
-            .contains(child_id)
+            .contains_key(child_id)
     }
 
     /// Whether the recorded interim-skip marker for `child_id` carries
@@ -8170,12 +9587,43 @@ impl Services {
             .contains(child_id)
     }
 
+    /// Set `child_id`'s interim-skip marker. `Some(turn)` replaces the stored
+    /// turn fields under the same lock, so a concurrent take never sees the
+    /// marker without them; `None` keeps any stored copy.
+    fn insert_interim_marker(
+        &self,
+        child_id: &AgentId,
+        turn: Option<agent_session::IdleTurnFields>,
+    ) {
+        let mut markers = self
+            .interim_skipped_idles
+            .lock()
+            .expect("interim skipped idle registry poisoned");
+        let stored = markers.entry(child_id.clone()).or_default();
+        if let Some(turn) = turn {
+            *stored = turn;
+        }
+    }
+
+    /// Put a taken marker's turn fields back, unless a newer interim idle
+    /// marked `child_id` in the meantime (its turn is the current one).
+    fn restore_interim_marker_turn(&self, child_id: &AgentId, turn: agent_session::IdleTurnFields) {
+        self.interim_skipped_idles
+            .lock()
+            .expect("interim skipped idle registry poisoned")
+            .entry(child_id.clone())
+            .or_insert(turn);
+    }
+
     /// Take (check-and-clear) the interim-skip marker for `child_id`,
-    /// returning whether it was set. Clearing on read makes the retraction
-    /// redelivery at-most-once per skipped idle. The stale-report and
-    /// advisory-pending provenances travel with the marker (cleared on any
-    /// take).
-    fn take_interim_skipped_idle(&self, child_id: &AgentId) -> bool {
+    /// returning the skipped idle's turn fields when it was set. Clearing on
+    /// read makes the retraction redelivery at-most-once per skipped idle.
+    /// The stale-report and advisory-pending provenances travel with the
+    /// marker (cleared on any take).
+    fn take_interim_skipped_idle(
+        &self,
+        child_id: &AgentId,
+    ) -> Option<agent_session::IdleTurnFields> {
         self.stale_report_interim_skips
             .lock()
             .expect("stale-report interim skip registry poisoned")
@@ -8214,47 +9662,22 @@ impl Services {
             .expect("completion delivery claim registry poisoned");
         if let Some(entry) = registry.get_mut(child_id) {
             entry.passes = entry.passes.saturating_sub(1);
-            if entry.passes == 0 && entry.claimed_watches.is_empty() {
+            if entry.passes == 0 {
                 registry.remove(child_id);
             }
         }
     }
 
-    /// Claim the ungrouped watch `watch_id` of `child_id` for terminal
-    /// delivery (intent-hq/intent#4367). `None` when another delivery pass
-    /// already holds it — the caller skips the watch: the owning pass
-    /// either delivers + retires it or hands it to the stable-id retry
-    /// task, so a skipped concurrent pass never strands the watch. The
-    /// returned guard releases the claim on drop.
-    fn claim_watch_delivery(
-        &self,
-        child_id: &AgentId,
-        watch_id: &str,
-    ) -> Option<WatchDeliveryClaim<'_>> {
-        self.completion_deliveries_in_flight
-            .lock()
-            .expect("completion delivery claim registry poisoned")
-            .entry(child_id.clone())
-            .or_default()
-            .claimed_watches
-            .insert(watch_id.to_string())
-            .then(|| WatchDeliveryClaim {
-                services: self,
-                child: child_id.clone(),
-                watch_id: watch_id.to_string(),
-            })
-    }
-
-    fn release_watch_delivery(&self, child_id: &AgentId, watch_id: &str) {
-        let mut registry = self
-            .completion_deliveries_in_flight
-            .lock()
-            .expect("completion delivery claim registry poisoned");
-        if let Some(entry) = registry.get_mut(child_id) {
-            entry.claimed_watches.remove(watch_id);
-            if entry.passes == 0 && entry.claimed_watches.is_empty() {
-                registry.remove(child_id);
-            }
+    /// Releases a delivery claim (a watch's or group's lease) whose delivery
+    /// ended without settling it, so the retry, here or in another process,
+    /// can claim it at once. Best effort: a failed release lapses by the
+    /// claim's TTL.
+    async fn release_delivery_claim(&self, claim: Arc<lease_keeper::LeaseKeeper>) {
+        match Arc::try_unwrap(claim) {
+            Ok(claim) => Box::pin(claim.release(&self.store)).await,
+            // Still shared (a send or settlement that did not hand it back):
+            // it lapses by its TTL.
+            Err(shared) => drop(shared),
         }
     }
 
@@ -8285,8 +9708,7 @@ impl Services {
             // window is deterministic.
             if let Some(park) = &self.completion_flip_take_park {
                 if !taken.is_empty() {
-                    park.entered.notify_one();
-                    park.release.notified().await;
+                    park.pause().await;
                 }
             }
             taken
@@ -8480,7 +9902,13 @@ impl Services {
         if !self.has_interim_skipped_idle(child_id) {
             return;
         }
-        if self.has_ready_to_send(child_id) || self.agent_is_busy(child_id.clone()) {
+        let waiting = self
+            .agent_waiting_reasons(
+                WaitingProbe::agent(child_id),
+                WaitPolicy::CompletionRedelivery,
+            )
+            .await;
+        if waiting.has(WaitingKind::ReadyToSend) || waiting.has(WaitingKind::Busy) {
             return;
         }
         // Soft-retire inertness: a retired session's watches settle via its
@@ -8501,21 +9929,17 @@ impl Services {
         // though it no longer appears in the active-monitor query below.
         // Check before consuming provenance OR sealing a delegating group.
         // Errors also defer: no row/event need exist to trigger recovery.
-        if self
-            .store
-            .script_monitor_pending_for_agent(child_id)
-            .await
-            .unwrap_or(true)
-        {
+        if waiting.has(WaitingKind::PendingScriptWake) {
             self.schedule_pending_completion_retry(child_id);
             return;
         }
         // Idle-visibility deferral: an idle agent still owning active
-        // background hooks OR active PR monitors has not settled — leave the
-        // marker in place (like the busy guard) so the hook's own terminal
-        // transition (dispatch / eviction / expiry wake → turn-end idle, or
-        // the external-cancel call into this function) — or the PR monitor's
-        // own poll loop wake — synthesizes the completion later.
+        // background hooks, active PR monitors, or live event subscriptions
+        // has not settled — leave the marker in place (like the busy guard)
+        // so the hook's own terminal transition (dispatch / eviction / expiry
+        // wake → turn-end idle, or the external-cancel call into this
+        // function) — or the PR monitor's own poll loop wake, or the removal
+        // of the last event subscription — synthesizes the completion later.
         //
         // monorepo#1945: bypassed when the session carries a non-empty
         // persisted completionReport — the agent explicitly declared its
@@ -8538,21 +9962,7 @@ impl Services {
         // the owed advisory is exactly what the deferral would starve; fall
         // through and run the advisory-ALLOWED delivery variant instead.
         let advisory_pending = self.has_advisory_pending_interim_skip(child_id);
-        if !advisory_pending
-            && (!self
-                .ports
-                .runtime()
-                .active_hooks_for_agent(self, child_id)
-                .await
-                .is_empty()
-                || (!self.active_pr_monitors_for_agent(child_id).await.is_empty()
-                    || !self
-                        .ports
-                        .runtime()
-                        .active_script_monitors_for_agent(self, child_id)
-                        .await
-                        .is_empty()))
-        {
+        if !advisory_pending && waiting.any_external() {
             // monorepo#2532 Gap B provenance gate: when the marker was
             // recorded by a REGISTRATION-TIME deferral, the persisted report
             // predates the watcher — the #1945 bypass would deliver that
@@ -8580,9 +9990,9 @@ impl Services {
         let had_stale_report = self.has_stale_report_interim_skip(child_id);
         // Consume the marker only after the guards pass; losing this take to
         // a concurrent mutation path means that path owns the redelivery.
-        if !self.take_interim_skipped_idle(child_id) {
+        let Some(turn) = self.take_interim_skipped_idle(child_id) else {
             return;
-        }
+        };
         let session = match self.store.get_agent_session_summary(child_id).await {
             Ok(session) => session,
             Err(e) => {
@@ -8596,56 +10006,44 @@ impl Services {
                 // transient store error must not permanently strand the
                 // watch or leave the agent's open after_all group unsealed
                 // forever (the retried redelivery seals it below).
+                self.restore_interim_marker_turn(child_id, turn);
                 if had_stale_report {
-                    self.mark_interim_skipped_idle_stale_report(child_id);
+                    self.mark_interim_skipped_idle_stale_report(child_id, None);
                 } else if advisory_pending {
-                    self.mark_interim_skipped_idle_advisory_pending(child_id);
+                    self.mark_interim_skipped_idle_advisory_pending(child_id, None);
                 } else {
-                    self.mark_interim_skipped_idle(child_id);
+                    self.mark_interim_skipped_idle(child_id, None);
                 }
                 return;
             }
         };
-        let mut data = serde_json::json!({
-            "agentId": child_id.0,
-            "reason": "queue_retraction",
-            "status": "idle",
-            "agentName": session.name,
-            "isBackground": session.is_background,
-        });
-        if session.notifications_muted {
-            data["notificationsMuted"] = serde_json::Value::Bool(true);
-        }
         // monorepo#2532 Gap B (PR #1250 review): a stale-provenance marker
         // means the persisted report predates every remaining watcher (they
         // armed AFTER the report) and no child turn ran since — dropping the
-        // report keys keeps the settlement wake's freshness independent of
-        // WHICH terminal transition settled it (a dispatch/expiry wake runs
-        // an owner turn that clears the report; an external cancel does not).
-        if !had_stale_report {
-            if let Some(report) = session.completion_report.clone() {
-                data["completionReport"] = serde_json::Value::String(report.clone());
-                data["report"] = serde_json::Value::String(report);
-            }
-        }
-        // Idle-visibility: the synthesized idle carries the same
-        // `waitingOnHooks` stamp as a real `agent:idle` emit — empty
-        // (omitted) here unless the monorepo#1945 report bypass passed the
-        // active-hooks guard above (or a hook was scheduled in the window),
-        // matching the live emit sites' shape.
-        self.ports
-            .runtime()
-            .annotate_waiting_on_hooks(self, child_id, &mut data)
-            .await;
-        // Idle-visibility (unified external-wait): same `waitingOnPrMonitors`
-        // shape-parity stamp — empty (omitted) here unless the report bypass
-        // passed the active-pr-monitors guard above.
-        self.annotate_waiting_on_pr_monitors(child_id, &mut data)
-            .await;
-        // Archived-workspace suppression hint: same `workspaceArchived`
-        // stamp as the live idle emit sites (omitted when the workspace is
-        // not archived).
-        self.annotate_workspace_archived(&session.workspace_id, &mut data)
+        // report keys (and the old turn's fields) keeps the settlement
+        // wake's freshness independent of WHICH terminal transition settled
+        // it (a dispatch/expiry wake runs an owner turn that clears the
+        // report; an external cancel does not).
+        let turn = if had_stale_report {
+            agent_session::IdleTurnFields::default()
+        } else {
+            turn
+        };
+        // This path cannot inject a reminder turn, so every unwatched
+        // background job is stamped, reminded or not.
+        let unwatched_jobs = self.unwatched_background_jobs(child_id).await;
+        let data = self
+            .idle_payload(
+                child_id,
+                &session.workspace_id,
+                agent_session::IdlePayloadInput {
+                    reason: "queue_retraction",
+                    turn: &turn,
+                    session: Some(&session),
+                    include_report: !had_stale_report,
+                    unwatched_jobs: unwatched_jobs.as_ref().map(|(_, jobs)| jobs.as_slice()),
+                },
+            )
             .await;
         let event = Event {
             id: uuid::Uuid::new_v4().to_string(),
@@ -9109,6 +10507,13 @@ impl Services {
     /// PR-monitor deferral is likewise scoped to the agent's settlement AS A
     /// CHILD — it does not gate the child's own `after_all` seal either.
     ///
+    /// Event-subscription deferral: an `agent:idle` for a child that holds
+    /// live `event.subscribe` subscriptions defers exactly like the PR-monitor
+    /// case (a matching event wakes the child again), including the
+    /// once-per-wait advisory, because subscriptions have no TTL either. The
+    /// removal of the child's last subscription re-runs
+    /// [`Services::redeliver_completion_after_queue_mutation`].
+    ///
     /// Every wake is delivered in the watch's `parent_workspace_id` — the
     /// parent's home workspace — which equals the child's workspace for
     /// same-workspace delegation and `__chief__` for chief parents.
@@ -9200,107 +10605,92 @@ impl Services {
         // running turn is caught by the busy probe. (A snapshot, not a lock:
         // an enqueue landing after both probes can still race a premature
         // wake, but the window shrinks from emit→delivery to check→wake.)
-        // The two probes are split (queue first, busy only when the queue is
-        // empty, preserving the combined probe's short-circuit order) because
-        // the advisory-pending marker below needs to know when the interim
-        // classification came SOLELY from the busy probe (monorepo#1297).
-        let queue_ready = event.event_type == AGENT_IDLE && self.has_ready_to_send(child_id);
-        let busy_interim =
-            event.event_type == AGENT_IDLE && !queue_ready && self.agent_is_busy(child_id.clone());
-        let pending_script_wake = event.event_type == AGENT_IDLE
-            && self
-                .store
-                .script_monitor_pending_for_agent(child_id)
-                .await
-                .unwrap_or(true);
-        let queue_interim = queue_ready || busy_interim || pending_script_wake;
+        //
         // monorepo#1945: an `agent:idle` carrying a non-empty
         // completionReport (stamped by every idle emit site from the
         // session's persisted report, set exclusively by
         // `agent.reportToParent`) is the child's EXPLICIT completion signal —
-        // it settles like a regular idle, bypassing the hook- and
-        // pr-monitor-waiting deferrals below. The still-armed monitor/hook is
-        // a courtesy watch, not pending work (the motivating case: "PR ready
+        // it settles like a regular idle, bypassing the external-wait
+        // deferrals below. The still-armed monitor/hook/subscription is a
+        // courtesy watch, not pending work (the motivating case: "PR ready
         // to merge — monitor stays armed for late comments", where the merge
         // decision belongs to the parent the withheld wake was supposed to
-        // inform). Settlement never cancels the monitor/hook: a later fire
-        // still wakes the (settled) child normally. Aligns the live path
-        // with the rehydration `is_idle_and_genuinely_complete` predicate,
-        // which always required the report. Reports are cleared at each
-        // turn's start, so a stamp always reflects the turn that just ended.
+        // inform). Settlement never cancels them: a later fire still wakes
+        // the (settled) child normally. Aligns the live path with the
+        // rehydration `is_idle_and_genuinely_complete` predicate, which
+        // always required the report. Reports are cleared at each turn's
+        // start, so a stamp always reflects the turn that just ended.
         let completion_reported =
             event.event_type == AGENT_IDLE && event_completion_report(&event.data).is_some();
-        // Idle-visibility deferral: probe the hook store LIVE (not the
-        // emit-time `waitingOnHooks` stamp — a hook that settled between
-        // emit and delivery must not defer). Probed even when the idle is
-        // already queue-interim, because the GROUPED branch below needs the
-        // hook classification independently (an interim idle still records
-        // for groups; a hook-waiting one must not). The probed entries are
-        // kept: the advisory wake below names them.
-        let active_hooks: Vec<serde_json::Value> =
-            if event.event_type == AGENT_IDLE && !completion_reported {
-                self.ports
-                    .runtime()
-                    .active_hooks_for_agent(self, child_id)
-                    .await
-            } else {
-                Vec::new()
-            };
-        let active_script_monitors = if event.event_type == AGENT_IDLE && !completion_reported {
-            self.ports
-                .runtime()
-                .active_script_monitors_for_agent(self, child_id)
-                .await
+        // Every probe is LIVE (not the emit-time stamps — a hook that settled
+        // between emit and delivery must not defer) and independent, because
+        // the GROUPED branch below needs each classification on its own (an
+        // interim idle still records for groups; a hook-waiting one must
+        // not). The hook and subscription entries are kept: the advisory
+        // wake below names them.
+        let mut waiting = if event.event_type == AGENT_IDLE {
+            self.agent_waiting_reasons(
+                WaitingProbe::agent(child_id).completion_reported(completion_reported),
+                WaitPolicy::CompletionDelivery,
+            )
+            .await
         } else {
-            Vec::new()
+            WaitingReasons::default()
         };
-        let hook_waiting = !active_hooks.is_empty() || !active_script_monitors.is_empty();
-        // Idle-visibility deferral (unified external-wait, mirrors
-        // `hook_waiting` exactly): an `agent:idle` for a child that owns
-        // active PR monitors is not its real completion — a monitored PR's
-        // own poll loop will wake the agent when it changes or settles.
-        // Probed live, same as the hook probe, and independently of
-        // `hook_waiting` so the GROUPED branch below can defer on either.
-        let pr_monitor_waiting = if event.event_type == AGENT_IDLE && !completion_reported {
-            !self.active_pr_monitors_for_agent(child_id).await.is_empty()
-        } else {
-            false
-        };
+        let queue_ready = waiting.has(WaitingKind::ReadyToSend);
+        // Busy alone (queue empty): the advisory-pending marker below needs
+        // to know when the interim classification came SOLELY from the busy
+        // probe (monorepo#1297).
+        let busy_interim = !queue_ready && waiting.has(WaitingKind::Busy);
+        let pending_script_wake = waiting.has(WaitingKind::PendingScriptWake);
+        let queue_interim = waiting.any(WaitingClass::Redrive);
+        // Bounded external waits (hooks, script monitors) wake the child on
+        // their own and never advise.
+        let hook_waiting = waiting.any(WaitingClass::BoundedExternal);
+        let active_hooks = std::mem::take(&mut waiting.hooks);
+        // An `agent:idle` for a child that owns active PR monitors is not its
+        // real completion — a monitored PR's own poll loop will wake the
+        // agent when it changes or settles.
+        let pr_monitor_waiting = waiting.has(WaitingKind::PrMonitors);
         let active_pr_monitors = if pr_monitor_waiting {
             self.legacy_pr_monitor_wait_entries(child_id).await
         } else {
             Vec::new()
         };
+        // Live `event.subscribe` subscriptions: a matching event wakes the
+        // child again. Like PR monitors, subscriptions have no TTL.
+        let active_event_subscriptions = std::mem::take(&mut waiting.event_subscriptions);
+        // Unbounded waits (no TTL) advise the watcher instead of parking it
+        // in silence; bounded hook/script-monitor waits never advise.
+        let advisable_wait = waiting.any(WaitingClass::UnboundedExternal);
         // Idle-visibility deferral (issue intent-hq/monorepo#1468): an
         // `agent:idle` for a child that itself holds live outgoing completion
         // watches on other, unsettled agents is not its real completion — it
-        // will run again when a watched target completes. Classified LIVE at
-        // delivery time (like the hook probe) and with the idle-cycle deadlock
-        // guard baked into the predicate. This defers WATCH delivery only; it
-        // must NOT defer the child's own after_all group seal (see the
-        // `interim_idle` vs. `seal_interim` split below): a coordinator that
-        // delegated with `after_all` always holds grouped outgoing watches on
-        // its own children, so gating the seal on agent-waiting would deadlock
-        // the group (the seal is what ends the coordinator's delegating turn).
-        let agent_waiting =
-            event.event_type == AGENT_IDLE && self.agent_is_waiting_on_agents(child_id);
+        // will run again when a watched target completes. The idle-cycle
+        // deadlock guard is baked into the predicate. This defers WATCH
+        // delivery only; it must NOT defer the child's own after_all group
+        // seal (see the `interim_idle` vs. `seal_interim` split below): a
+        // coordinator that delegated with `after_all` always holds grouped
+        // outgoing watches on its own children, so gating the seal on
+        // agent-waiting would deadlock the group (the seal is what ends the
+        // coordinator's delegating turn).
+        let agent_waiting = waiting.any(WaitingClass::OtherAgents);
         // Two interim notions:
-        // - `seal_interim` (queue/busy/hook/pr-monitor): the child may run
-        //   ANOTHER turn that delegates more children, so its open after_all
-        //   group is not final — the caller must not seal. Agent-waiting is
-        //   excluded: the post-wait turn reopens a FRESH group, so the
-        //   current one seals now.
+        // - `seal_interim` (queue/busy/hook/pr-monitor/event-subscription):
+        //   the child may run ANOTHER turn that delegates more children, so
+        //   its open after_all group is not final — the caller must not seal.
+        //   Agent-waiting is excluded: the post-wait turn reopens a FRESH
+        //   group, so the current one seals now.
         // - `interim_idle`: seal-interim OR agent-waiting — the child has not
         //   settled, so its ungrouped watchers neither deliver nor retire and
         //   its grouped memberships skip the settlement record.
-        let seal_interim = queue_interim || hook_waiting || pr_monitor_waiting;
+        let seal_interim = queue_interim || hook_waiting || advisable_wait;
         let interim_idle = seal_interim || agent_waiting;
         // Test seam: park in the classify→mark window so a test can land a
         // concurrent watch removal between the `agent_waiting` probe above
         // and the marker write below.
         if let Some(park) = &self.completion_classify_park {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         // monorepo#1280/#1281: record the interim skip up front — even when
         // no ungrouped watch matches — so a later queue retraction/edit that
@@ -9325,26 +10715,27 @@ impl Services {
             // Preserve the consumed marker only while the notification blocks
             // admission. Once an advisory can deliver, its pending provenance
             // must clear normally or the tail would keep admitting it again.
+            let turn = if event.event_type == AGENT_IDLE {
+                agent_session::IdleTurnFields::from_idle_payload(&event.data)
+            } else {
+                None
+            };
             if let Some(provenance) = synthetic_provenance.filter(|_| pending_script_wake) {
                 match provenance {
                     InterimIdleProvenance::StaleReport => {
-                        self.mark_interim_skipped_idle_stale_report(child_id);
+                        self.mark_interim_skipped_idle_stale_report(child_id, turn);
                     }
                     InterimIdleProvenance::AdvisoryPending => {
-                        self.mark_interim_skipped_idle_advisory_pending(child_id);
+                        self.mark_interim_skipped_idle_advisory_pending(child_id, turn);
                     }
-                    InterimIdleProvenance::Live => self.mark_interim_skipped_idle(child_id),
+                    InterimIdleProvenance::Live => self.mark_interim_skipped_idle(child_id, turn),
                 }
             } else if watch_ids.is_some() {
-                self.mark_interim_skipped_idle_preserving_provenance(child_id);
-            } else if advisory_allowed
-                && busy_interim
-                && (hook_waiting || pr_monitor_waiting)
-                && !agent_waiting
-            {
-                self.mark_interim_skipped_idle_advisory_pending(child_id);
+                self.mark_interim_skipped_idle_preserving_provenance(child_id, turn);
+            } else if advisory_allowed && busy_interim && advisable_wait && !agent_waiting {
+                self.mark_interim_skipped_idle_advisory_pending(child_id, turn);
             } else {
-                self.mark_interim_skipped_idle(child_id);
+                self.mark_interim_skipped_idle(child_id, turn);
             }
         }
         // The dedup clear is completion-scoped: an interim idle is not a
@@ -9368,8 +10759,8 @@ impl Services {
             // delivered watch: a parent that unwatched after hearing the
             // advisory has no watch for a per-watch clear to run through,
             // and the leaked marker would suppress the NEXT period's
-            // advisory for the pair (the turn-start clear in `AgentManager`
-            // is the other period boundary). Best-effort: a failed clear
+            // advisory for the pair (an interim idle with no active PR
+            // monitor is the other period boundary). Best-effort: a failed clear
             // only suppresses one future advisory, never a real wake. The
             // durable clear is skipped when the caller batch-cleared the
             // markers up front (the workspace-delete sweep —
@@ -9386,6 +10777,26 @@ impl Services {
                         error = %e,
                         child = %child_id.0,
                         "failed to clear advisory-wake period markers at settlement"
+                    );
+                }
+            }
+        } else if watch_ids.is_none() && event.event_type == AGENT_IDLE && !advisable_wait {
+            // The advisory period is one PR/subscription wait, not one child
+            // turn: child turns inside it (monitor or event wakes, parent
+            // messages) keep the marker, so the parent hears about the wait
+            // once. An interim idle with no active PR monitor and no live
+            // event subscription ends that wait.
+            self.clear_advisory_wake_periods_in_memory_for_child(child_id);
+            if clear_advisory_markers {
+                if let Err(e) = self
+                    .store
+                    .clear_advisory_wake_deliveries_for_child(child_id)
+                    .await
+                {
+                    tracing::warn!(
+                        error = %e,
+                        child = %child_id.0,
+                        "failed to clear advisory-wake period markers after PR wait"
                     );
                 }
             }
@@ -9631,7 +11042,7 @@ impl Services {
                 // ITS parent's group; the child's OWN after_all group seal is
                 // gated separately on `seal_interim` (which excludes
                 // agent-waiting) so an after_all coordinator never deadlocks.
-                if (hook_waiting || pr_monitor_waiting || agent_waiting)
+                if (hook_waiting || advisable_wait || agent_waiting)
                     && event.event_type == AGENT_IDLE
                 {
                     // Grouped flavor of the monitoring-idle advisory (see the
@@ -9645,11 +11056,7 @@ impl Services {
                     // once-per-period `advisory_wake_delivery` marker, so at
                     // most one advisory per (parent, child) waiting period
                     // across both shapes.
-                    if advisory_allowed
-                        && (hook_waiting || pr_monitor_waiting)
-                        && !queue_interim
-                        && !agent_waiting
-                    {
+                    if advisory_allowed && advisable_wait && !queue_interim && !agent_waiting {
                         self.deliver_monitoring_idle_advisory(
                             child_id,
                             &watch,
@@ -9657,6 +11064,7 @@ impl Services {
                             event,
                             &active_hooks,
                             &active_pr_monitors,
+                            &active_event_subscriptions,
                             true,
                             child_of_recipient,
                             &mut ungrouped_delivery_failed,
@@ -9667,7 +11075,7 @@ impl Services {
                         child = %child_id.0,
                         parent = %watch.parent_agent_id.0,
                         group = %gid,
-                        "deferring grouped agent:idle settlement — child owns active background hooks, active PR monitors, or outgoing agent watches"
+                        "deferring grouped agent:idle settlement — child owns active background hooks, active PR monitors, live event subscriptions, or outgoing agent watches"
                     );
                     continue;
                 }
@@ -9815,13 +11223,16 @@ impl Services {
             // interim-skip marker was recorded up front (monorepo#1280).
             //
             // EXCEPT: an idle deferred ONLY because the child owns active
-            // hooks or PR monitors (not queue-interim/busy, not
-            // agent-waiting — the report-bypass already excluded reported
-            // idles from those flags) is an unbounded silent wait for the
-            // parent: PR monitors have no TTL, so a child merely monitoring
-            // a PR awaiting human review parks the watcher indefinitely.
-            // Deliver ONE advisory wake per (parent, child) waiting period
-            // instead (intent-hq/intent#4254): it names the child's active
+            // hooks, PR monitors, or event subscriptions (not
+            // queue-interim/busy, not agent-waiting — the report-bypass
+            // already excluded reported idles from those flags) is an
+            // unbounded silent wait for the parent: PR monitors and event
+            // subscriptions have no TTL, so a child merely monitoring a PR
+            // awaiting human review parks the watcher indefinitely.
+            // Deliver ONE advisory wake per (parent, child) waiting period,
+            // plus one per PR monitor or subscription the child adds within
+            // it, instead
+            // (intent-hq/intent#4254): it names the child's active
             // hooks/monitors and LEAVES THE WATCH ARMED — only genuine
             // terminal settlement (completion/failure/deletion/retirement)
             // consumes a watch. A persisted
@@ -9829,9 +11240,10 @@ impl Services {
             // subsequent monitoring idles in the SAME continuous waiting
             // period silently deferring exactly as before — cleared when a
             // genuine completion/failure/deletion wake delivers below OR
-            // when the child starts a real turn (the `AgentManager`
-            // turn-start clear), each of which ends the waiting period so
-            // the next one may advise the SAME still-armed watch again.
+            // at an interim idle with no active PR monitor, each of which
+            // ends the PR wait so the next one may advise the SAME
+            // still-armed watch again. Hook- and script-monitor-only waits
+            // are bounded and wake the child themselves: they never advise.
             // Only a LIVE `agent:idle` may fire it
             // (`advisory_allowed`): registration-time reconciliation and the
             // synthetic mutation-path redelivery keep today's silent skip —
@@ -9839,11 +11251,7 @@ impl Services {
             // which passes `advisory_allowed` to stand in for a LIVE idle
             // suppressed solely by the busy-slot race.
             if interim_idle {
-                if advisory_allowed
-                    && (hook_waiting || pr_monitor_waiting)
-                    && !queue_interim
-                    && !agent_waiting
-                {
+                if advisory_allowed && advisable_wait && !queue_interim && !agent_waiting {
                     self.deliver_monitoring_idle_advisory(
                         child_id,
                         &watch,
@@ -9851,6 +11259,7 @@ impl Services {
                         event,
                         &active_hooks,
                         &active_pr_monitors,
+                        &active_event_subscriptions,
                         false,
                         child_of_recipient,
                         &mut ungrouped_delivery_failed,
@@ -9861,7 +11270,7 @@ impl Services {
                 tracing::debug!(
                     child = %child_id.0,
                     parent = %watch.parent_agent_id.0,
-                    "skipping agent:idle wake — child has pending queued messages, a busy in-flight turn, active background hooks, active PR monitors, or outgoing agent watches (interim idle)"
+                    "skipping agent:idle wake — child has pending queued messages, a busy in-flight turn, active background hooks, active PR monitors, live event subscriptions, or outgoing agent watches (interim idle)"
                 );
                 continue;
             }
@@ -9927,21 +11336,60 @@ impl Services {
                     continue;
                 }
             }
-            // intent-hq/intent#4367: the live `agent:idle` pass and the
-            // worker-exit synthesized redelivery can settle the same child
-            // concurrently; without a claim both read the watch as armed
-            // below (retirement only lands after the durable send) and the
-            // parent gets two terminal wakes. Claim BEFORE the armed check
-            // so the loser skips; the guard releases on every exit of this
-            // iteration (delivered, retried, or unwound).
-            let Some(_claim) = self.claim_watch_delivery(child_id, &watch.id) else {
-                tracing::debug!(
-                    child = %child_id.0,
-                    parent = %watch.parent_agent_id.0,
-                    watch = %watch.id,
-                    "terminal delivery already in flight on a concurrent pass, skipping"
-                );
-                continue;
+            // The delivery claim (a lease on the watch) orders every pass
+            // over this watch, in this process and across processes: the
+            // live `agent:idle` pass and the worker-exit synthesized
+            // redelivery settling the same child concurrently
+            // (intent-hq/intent#4367), another daemon that rehydrated the
+            // same watch, or one still delivering after a tenant takeover.
+            // A lease is not re-entrant, so a second pass of this process
+            // loses it as another process would. It is taken BEFORE the
+            // armed check (retirement only lands after the durable send, so
+            // two passes would both read the watch as armed), kept
+            // (renewed) until the watch retires, which fences on it, or a
+            // failed delivery below releases it for the retry. A holder that
+            // crashed leaves it to lapse after its TTL.
+            let claim = match self
+                .store
+                .claim_completion_watch(&watch.id, DELIVERY_CLAIM_TTL)
+                .await
+            {
+                // Shared with the wake send, whose durable write guards it.
+                Ok(Some(claim)) => Arc::new(claim),
+                Ok(None) => {
+                    // Another pass or holder delivers, or crashed: retry
+                    // until it retired the watch (the retry then finds it
+                    // gone, the delivery marker or the stable wake id) or
+                    // its claim lapsed.
+                    tracing::info!(
+                        child = %child_id.0,
+                        parent = %watch.parent_agent_id.0,
+                        watch = %watch.id,
+                        "terminal delivery claimed by another pass or holder; retry scheduled"
+                    );
+                    ungrouped_delivery_failed = true;
+                    self.schedule_completion_delivery_retry(
+                        child_id.clone(),
+                        event.clone(),
+                        watch_ids,
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        parent = %watch.parent_agent_id.0,
+                        watch = %watch.id,
+                        "could not claim the watch for terminal delivery; retry scheduled"
+                    );
+                    ungrouped_delivery_failed = true;
+                    self.schedule_completion_delivery_retry(
+                        child_id.clone(),
+                        event.clone(),
+                        watch_ids,
+                    );
+                    continue;
+                }
             };
             if !self
                 .find_watches_for_child(child_id)
@@ -9953,14 +11401,28 @@ impl Services {
                     parent = %watch.parent_agent_id.0,
                     "watch already removed, skipping terminal delivery"
                 );
+                self.release_delivery_claim(claim).await;
                 continue;
             }
             // Test seam: park in the claim→send window so a test can run a
             // concurrent delivery pass for the same child while this one
             // holds the claim.
             if let Some(park) = &self.completion_claim_park {
-                park.entered.notify_one();
-                park.release.notified().await;
+                park.pause().await;
+            }
+            // A claim lost before the send (renewals failed past its TTL,
+            // so another holder may have it) delivers nothing here.
+            if claim.is_fired() {
+                tracing::warn!(
+                    parent = %watch.parent_agent_id.0,
+                    watch = %watch.id,
+                    reason = ?claim.fence().reason(),
+                    "delivery claim lost before the terminal wake; retry scheduled"
+                );
+                self.release_delivery_claim(claim).await;
+                ungrouped_delivery_failed = true;
+                self.schedule_completion_delivery_retry(child_id.clone(), event.clone(), watch_ids);
+                continue;
             }
             let mut metadata = build_event_notification_metadata(&[event]);
             metadata["watchStillArmed"] = serde_json::json!(false);
@@ -10053,12 +11515,13 @@ impl Services {
                 &stamped_triggers,
             );
             if let Err(e) = self
-                .deliver_parent_wake_durable(
+                .deliver_parent_wake_claimed(
                     &parent_ws,
                     watch.parent_agent_id.clone(),
                     wake,
                     Some(metadata),
                     format!("completion-wake:{}", watch.id),
+                    &claim,
                 )
                 .await
             {
@@ -10079,8 +11542,12 @@ impl Services {
                         self.restore_flushed_report_message(&watch.parent_agent_id, entry)
                             .await;
                     }
+                    self.release_delivery_claim(claim).await;
                     continue;
                 }
+                // A lost claim (`LeaseLost`) wrote nothing either: the
+                // retry claims anew, and its probe finds the wake if the
+                // claim's next holder delivered it.
                 tracing::warn!(
                     error = %e,
                     parent = %watch.parent_agent_id.0,
@@ -10101,6 +11568,7 @@ impl Services {
                     self.restore_flushed_report_message(&watch.parent_agent_id, entry)
                         .await;
                 }
+                self.release_delivery_claim(claim).await;
                 ungrouped_delivery_failed = true;
                 self.schedule_completion_delivery_retry(
                     child_id.clone(),
@@ -10118,19 +11586,26 @@ impl Services {
                     child_id,
                     record_identity,
                     &delivered_at,
+                    &claim,
                 )
                 .await
             {
+                // Also a lost claim (`LeaseLost`): another holder may be
+                // delivering; the retry converges on the stable wake id.
                 tracing::warn!(
                     error = %e,
                     parent = %watch.parent_agent_id.0,
                     watch = %watch.id,
                     "terminal wake is durable but watch retirement failed; stable-id retry remains armed"
                 );
+                self.release_delivery_claim(claim).await;
                 ungrouped_delivery_failed = true;
                 self.schedule_completion_delivery_retry(child_id.clone(), retry_event, watch_ids);
                 continue;
             }
+            // Retirement deleted the claim's lease row with the watch:
+            // nothing is left to release.
+            drop(claim);
             self.remove_watch_after_delivery_commit(&watch.id);
             // A genuine completion/failure/deletion wake delivered — the
             // child's monitoring-idle waiting period (if any) is over, so
@@ -10225,9 +11700,11 @@ impl Services {
     /// persisted once-per-waiting-period marker next: a standing marker
     /// means the parent already heard the advisory for this continuous
     /// waiting period, so the deferred idle skips silently (the watch
-    /// stays armed for the genuine completion). The marker clears when the
-    /// period ends — genuine settlement OR a real turn start (the
-    /// `AgentManager` turn-start clear) — so a LATER monitoring-idle period
+    /// stays armed for the genuine completion) — unless the child now holds
+    /// a monitor on a PR outside the marker's advised set, which advises once more
+    /// and marks the new PR. The marker clears when the
+    /// period ends — genuine settlement OR an interim idle with no active
+    /// PR monitor; child turns inside one PR wait keep it — so a LATER PR wait
     /// advises the SAME still-armed watch again. The advisory never
     /// consumes the watch (intent-hq/intent#4254): grouped and ungrouped
     /// watches alike stay armed (`watchStillArmed: true`) until genuine
@@ -10263,6 +11740,7 @@ impl Services {
         event: &Event,
         active_hooks: &[serde_json::Value],
         active_pr_monitors: &[serde_json::Value],
+        active_event_subscriptions: &[serde_json::Value],
         grouped: bool,
         child_of_recipient: bool,
         ungrouped_delivery_failed: &mut bool,
@@ -10288,29 +11766,71 @@ impl Services {
         // pass the read and both deliver under different event ids — an
         // accepted low-risk duplicate; a change that parallelizes delivery
         // must add a real mutex, the marker alone is not one. The
-        // process-local period set is consulted first: it is set before the
+        // process-local period map is merged in: it is set before the
         // persisted marker write, so a sustained store write failure still
-        // degrades to one advisory per period for this process lifetime.
-        let already_advised = self
-            .advisory_wake_period_marked_in_memory(&watch.parent_agent_id, child_id)
-            || self
-                .store
-                .has_advisory_wake_delivery(&watch.parent_agent_id, child_id)
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::warn!(
-                        child = %child_id.0,
-                        parent = %watch.parent_agent_id.0,
-                        error = %e,
-                        "advisory-wake marker read failed; deferring silently"
-                    );
-                    true
-                });
-        if already_advised {
+        // degrades to one advisory per newly monitored PR for this process
+        // lifetime.
+        let persisted = match self
+            .store
+            .get_advisory_wake_delivery(&watch.parent_agent_id, child_id)
+            .await
+        {
+            Ok(marker) => marker,
+            Err(e) => {
+                tracing::warn!(
+                    child = %child_id.0,
+                    parent = %watch.parent_agent_id.0,
+                    error = %e,
+                    "advisory-wake marker read failed; deferring silently"
+                );
+                return false;
+            }
+        };
+        // Keyed by PR, not monitor id: re-monitoring the same PR mints a new
+        // monitor row but is not news. Only PRs the advisory can name count,
+        // so a repeat advisory always has a "(new)" line. Event
+        // subscriptions share the set under their own key space.
+        let monitored_prs: BTreeSet<String> = active_pr_monitors
+            .iter()
+            .filter_map(pr_wait_key)
+            .chain(
+                active_event_subscriptions
+                    .iter()
+                    .filter_map(event_subscription_wait_key),
+            )
+            .collect();
+        let mut advised = self.advised_prs_in_memory(&watch.parent_agent_id, child_id);
+        let mut legacy_marker = false;
+        if let Some(marker) = persisted {
+            match marker.advised_prs {
+                Some(prs) => advised.get_or_insert_with(BTreeSet::new).extend(prs),
+                None => legacy_marker = true,
+            }
+        }
+        if legacy_marker {
+            // A marker written before the advised set existed (or whose set
+            // does not parse) covers the wait in progress: record the PRs
+            // monitored now, silently, so only a PR added later advises.
+            let covered: BTreeSet<String> = advised
+                .unwrap_or_default()
+                .union(&monitored_prs)
+                .cloned()
+                .collect();
+            self.record_advised_prs(&watch.parent_agent_id, child_id, covered)
+                .await;
+            return false;
+        }
+        // The advised set only grows within a wait: a PR whose monitor ends,
+        // or ends and is monitored again, is never news; only a new PR is.
+        let new_prs: BTreeSet<String> = advised
+            .as_ref()
+            .map(|advised| monitored_prs.difference(advised).cloned().collect())
+            .unwrap_or_default();
+        if advised.is_some() && new_prs.is_empty() {
             tracing::debug!(
                 child = %child_id.0,
                 parent = %watch.parent_agent_id.0,
-                "skipping agent:idle wake — advisory already delivered this waiting period; watch stays armed"
+                "skipping agent:idle wake — advisory already delivered for every monitored PR this waiting period; watch stays armed"
             );
             return false;
         }
@@ -10319,6 +11839,8 @@ impl Services {
             event,
             active_hooks,
             active_pr_monitors,
+            active_event_subscriptions,
+            &new_prs,
             grouped,
             child_of_recipient,
         );
@@ -10350,6 +11872,10 @@ impl Services {
         }
         if !active_pr_monitors.is_empty() {
             metadata["waitingOnPrMonitors"] = serde_json::Value::Array(active_pr_monitors.to_vec());
+        }
+        if !active_event_subscriptions.is_empty() {
+            metadata["waitingOnEventSubscriptions"] =
+                serde_json::Value::Array(active_event_subscriptions.to_vec());
         }
         // Stable message id: the armed watch keeps its id across waiting
         // periods, so the triggering idle event's id is appended as a
@@ -10388,26 +11914,44 @@ impl Services {
         }
         // The watch stays armed — advisories never consume watches
         // (intent-hq/intent#4254); genuine settlement owns retirement.
-        // Only the shared period marker is recorded: the process-local set
-        // first (so a failing store cannot re-open the period while this
-        // process lives), then the persisted marker. A persisted write
-        // failure therefore only matters across a restart, where the next
-        // idle's fresh event id (see the per-period discriminator above)
-        // replays the send once — the accepted one-duplicate worst case.
-        self.mark_advisory_wake_period_in_memory(&watch.parent_agent_id, child_id);
+        // Only the shared period marker is recorded, now covering every
+        // monitored PR. A persisted write failure only matters across a
+        // restart, where the next idle's fresh event id (see the per-period
+        // discriminator above) replays the send once — the accepted
+        // one-duplicate worst case.
+        let covered: BTreeSet<String> = advised
+            .unwrap_or_default()
+            .union(&monitored_prs)
+            .cloned()
+            .collect();
+        self.record_advised_prs(&watch.parent_agent_id, child_id, covered)
+            .await;
+        true
+    }
+
+    /// Record the PRs a period's advisories cover: the
+    /// process-local map first (so a failing store cannot re-open the period
+    /// while this process lives), then the best-effort persisted marker.
+    async fn record_advised_prs(
+        &self,
+        parent_id: &AgentId,
+        child_id: &AgentId,
+        covered: BTreeSet<String>,
+    ) {
+        let ids: Vec<String> = covered.iter().cloned().collect();
+        self.mark_advisory_wake_period_in_memory(parent_id, child_id, covered);
         if let Err(e) = self
             .store
-            .record_advisory_wake_delivery(&watch.parent_agent_id, child_id, &now_iso())
+            .record_advisory_wake_delivery(parent_id, child_id, &now_iso(), &ids)
             .await
         {
             tracing::warn!(
                 error = %e,
-                parent = %watch.parent_agent_id.0,
+                parent = %parent_id.0,
                 child = %child_id.0,
                 "failed to record advisory-wake period marker"
             );
         }
-        true
     }
 
     /// Fire a delegation group's single aggregated wake if it is ready. The
@@ -10416,6 +11960,43 @@ impl Services {
     pub(crate) async fn try_fire_group(&self, group_id: &str) {
         let Some(group) = self.take_group_if_ready(group_id) else {
             return;
+        };
+        // The delivery claim (a lease on the group) orders processes, as
+        // for an ungrouped watch; kept until the group settles, which
+        // fences on it, or a failed delivery below releases it for the
+        // retry.
+        let claim = match self
+            .store
+            .claim_delegation_group(group_id, DELIVERY_CLAIM_TTL)
+            .await
+        {
+            // Shared with the wake send and the settlement lane, which both
+            // guard it.
+            Ok(Some(claim)) => Arc::new(claim),
+            Ok(None) => {
+                // Another holder delivers, or crashed: retry until it
+                // settled the group (the retry's send then finds the stable
+                // wake id) or its claim lapsed.
+                tracing::info!(
+                    parent = %group.parent_agent_id.0,
+                    group = %group_id,
+                    "aggregated wake claimed by another holder; retry scheduled"
+                );
+                self.release_group_delivery(group_id);
+                self.schedule_completion_group_delivery_retry(group_id.to_string());
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    parent = %group.parent_agent_id.0,
+                    group = %group_id,
+                    "could not claim the group for its aggregated wake; retry scheduled"
+                );
+                self.release_group_delivery(group_id);
+                self.schedule_completion_group_delivery_retry(group_id.to_string());
+                return;
+            }
         };
         let workspace_id = &group.workspace_id;
         let failed_children = failed_group_children(&group);
@@ -10460,6 +12041,20 @@ impl Services {
             }
         }
         crate::agent_ops::ready_delta::stamp_trigger_tasks(&mut metadata, &trigger_tasks);
+        // A claim lost by now (renewals failed past its TTL, so another
+        // holder may have it) delivers nothing here; checked before any
+        // report is retracted, so nothing needs restoring.
+        if claim.is_fired() {
+            tracing::warn!(
+                parent = %group.parent_agent_id.0,
+                group = %group_id,
+                "delivery claim lost before the aggregated wake; retry scheduled"
+            );
+            self.release_delivery_claim(claim).await;
+            self.release_group_delivery(group_id);
+            self.schedule_completion_group_delivery_retry(group_id.to_string());
+            return;
+        }
         // Debounce combine, grouped mirror of the ungrouped retract in
         // `deliver_completion_to_watches`: a report parked while the child's
         // watch was still ungrouped is superseded by the aggregate wake when
@@ -10502,12 +12097,13 @@ impl Services {
             merge_held_report_metadata(&mut metadata, entry.message_metadata.as_ref());
         }
         if let Err(e) = self
-            .deliver_parent_wake_durable(
+            .deliver_parent_wake_claimed(
                 workspace_id,
                 group.parent_agent_id.clone(),
                 wake,
                 Some(metadata),
                 format!("completion-group-wake:{group_id}"),
+                &claim,
             )
             .await
         {
@@ -10529,6 +12125,7 @@ impl Services {
                     self.restore_flushed_report_message(&group.parent_agent_id, entry)
                         .await;
                 }
+                self.release_delivery_claim(claim).await;
                 self.release_group_delivery(group_id);
                 return;
             }
@@ -10550,24 +12147,32 @@ impl Services {
                 self.restore_flushed_report_message(&group.parent_agent_id, entry)
                     .await;
             }
+            self.release_delivery_claim(claim).await;
             self.release_group_delivery(group_id);
             self.schedule_completion_group_delivery_retry(group_id.to_string());
             return;
         }
-        if let Err(e) = self
-            .settle_delegation_group_persisted(group_id, &failed_children)
-            .await
-        {
+        // The settlement runs on the group persistence lane, which shares
+        // the claim until it acked.
+        let settled = self
+            .settle_delegation_group_persisted(group_id, &failed_children, Arc::clone(&claim))
+            .await;
+        if let Err(e) = settled {
             tracing::warn!(
                 error = %e,
                 parent = %group.parent_agent_id.0,
                 group = %group_id,
                 "aggregated wake is durable but group settlement failed; stable-id retry scheduled"
             );
+            // Also a lost claim (`LeaseLost`): another holder may be
+            // delivering; the retry converges on the stable wake id.
+            self.release_delivery_claim(claim).await;
             self.release_group_delivery(group_id);
             self.schedule_completion_group_delivery_retry(group_id.to_string());
             return;
         }
+        // Settlement deleted the claim's lease row with the group.
+        drop(claim);
         let retained = self.finalize_group_delivery(group_id, &failed_children);
         if retained > 0 {
             tracing::info!(
@@ -10612,6 +12217,7 @@ impl Services {
             content,
             message_metadata,
             None,
+            None,
         )
         .await
     }
@@ -10633,7 +12239,38 @@ impl Services {
             content,
             message_metadata,
             Some(message_id),
+            None,
         )
+        .await
+    }
+
+    /// [`Services::deliver_parent_wake_durable`] for the holder of the
+    /// delivery claim `claim` (a watch's or group's lease): the write that
+    /// makes the wake durable (its transcript row, or its queue row when the
+    /// parent is busy) guards the claim's lease in its own transaction. A
+    /// claim lost before that write (lapsed, taken over) fails the send with
+    /// `Error::LeaseLost` and writes nothing, so a holder that lost its claim
+    /// between its held check and the send cannot wake the parent a second
+    /// time; the claim's next holder delivers.
+    pub(crate) async fn deliver_parent_wake_claimed(
+        &self,
+        workspace_id: &WorkspaceId,
+        parent_agent_id: AgentId,
+        content: String,
+        message_metadata: Option<serde_json::Value>,
+        message_id: String,
+        claim: &Arc<lease_keeper::LeaseKeeper>,
+    ) -> Result<serde_json::Value> {
+        // Boxed: the manager send is a large future, and the watch and
+        // group deliveries that await this one are deep already.
+        Box::pin(self.deliver_parent_wake_with_id(
+            workspace_id,
+            parent_agent_id,
+            content,
+            message_metadata,
+            Some(message_id),
+            Some(claim),
+        ))
         .await
     }
 
@@ -10644,6 +12281,7 @@ impl Services {
         content: String,
         message_metadata: Option<serde_json::Value>,
         message_id: Option<String>,
+        delivery_claim: Option<&Arc<lease_keeper::LeaseKeeper>>,
     ) -> Result<serde_json::Value> {
         if self.delivery_tasks.is_closed() {
             // A transient refusal keeps completion watches armed for restart;
@@ -10651,6 +12289,10 @@ impl Services {
             return Err(Error::Internal("daemon is shutting down".into()));
         }
         if let Some(id) = message_id.as_deref() {
+            // Another process may have queued this wake (a former holder of
+            // the delivery claim): read the stored queue too (a no-op where
+            // no other process writes it).
+            Box::pin(self.refresh_queue_from_store(&parent_agent_id)).await;
             // queue-egress: allow — id-only idempotency probe; no entry leaves the daemon
             let queued = self
                 .queue_snapshot(&parent_agent_id)
@@ -10679,19 +12321,29 @@ impl Services {
                 }));
             }
         }
+        // Test seam: park after the idempotency probe, right before the
+        // wake is written, so a test can let the delivery claim lapse there.
+        if let Some(park) = self.delivery_guards.send_park.get() {
+            park.pause().await;
+        }
         if let Some(manager) = self.agent_manager() {
-            manager
-                .send_message(
+            // Boxed: the send is a large future, awaited deep inside the
+            // completion and group delivery passes.
+            Box::pin(
+                manager.send_message(
                     parent_agent_id,
                     workspace_id.clone(),
                     content,
                     message_id,
                     crate::agent_manager::TurnOptions {
                         message_metadata,
+                        delivery_claim: delivery_claim
+                            .map(|claim| crate::agent_manager::DeliveryClaim(Arc::clone(claim))),
                         ..Default::default()
                     },
-                )
-                .await
+                ),
+            )
+            .await
         } else {
             // The runtime send path already owns admission. Its store-only
             // counterpart must fence the actual destination before persisting.
@@ -10733,8 +12385,8 @@ impl Services {
                 intent_store::UsageMessageOrigin::Excluded
             };
             let message_id = message_id.unwrap_or_else(crate::agent_ops::new_message_id);
-            self.store
-                .append_agent_message_with_provenance(
+            if let Some(claim) = delivery_claim {
+                Box::pin(self.store.append_agent_message_guarded(
                     &parent_agent_id,
                     &message_id,
                     "user",
@@ -10742,8 +12394,22 @@ impl Services {
                     message_metadata.as_ref(),
                     &now_iso(),
                     origin,
-                )
+                    claim,
+                ))
                 .await?;
+            } else {
+                self.store
+                    .append_agent_message_with_provenance(
+                        &parent_agent_id,
+                        &message_id,
+                        "user",
+                        &blocks,
+                        message_metadata.as_ref(),
+                        &now_iso(),
+                        origin,
+                    )
+                    .await?;
+            }
             self.invalidate_agent_list_cache(workspace_id);
             Ok(serde_json::json!({ "success": true, "queued": false }))
         }
@@ -11082,7 +12748,18 @@ impl Services {
             computed_at: now_iso(),
             attributions: map,
         };
-        self.store.upsert_note_line_attribution(&data).await?;
+        self.park_write_step("line_attribution_persist").await;
+        // Guarded by the content read above: the owner and a replica each
+        // recompute after their own edits, and a recompute that read older
+        // content must not replace a newer edit's attribution (that edit's
+        // own recompute writes it). It writes and announces nothing.
+        if !self
+            .store
+            .upsert_note_line_attribution_if_content(&data, &note.content)
+            .await?
+        {
+            return Ok(data);
+        }
         publish_event_transient(
             self.event_bus.as_ref(),
             &line_attribution_updated_event(&data),
@@ -11095,6 +12772,22 @@ impl Services {
     /// the same key cancels the prior timer, so a burst of mutations settles
     /// into a single recompute + emit after [`LINE_ATTRIBUTION_DEBOUNCE`].
     pub(crate) fn schedule_line_attribution_recompute(
+        &self,
+        workspace_id: &WorkspaceId,
+        note_id: &NoteId,
+    ) {
+        // A hand-off to this process's debounced recompute: under a
+        // request-write scope it is the accepted `line_attribution_recompute`
+        // gate, and the debouncer and task registry it reaches are its own;
+        // any other gate it reached would still trip.
+        intent_core::request_scope::accepted_handoff(
+            "line_attribution_recompute",
+            &["line_attribution_debouncers", "store_tasks", "spawn_daemon"],
+            || self.schedule_line_attribution_recompute_now(workspace_id, note_id),
+        );
+    }
+
+    fn schedule_line_attribution_recompute_now(
         &self,
         workspace_id: &WorkspaceId,
         note_id: &NoteId,
@@ -11223,72 +12916,96 @@ impl Services {
         // and no laned text writer sees the rev move under it. Released
         // before materialization, which takes each parent's lane.
         let write_lane = self.lock_note_content(workspace_id, note_id).await;
-        let mut note = fetch_note(store, workspace_id, note_id).await?;
-        let Some(mut task) = note.metadata.task.clone() else {
-            return Err(Error::Internal(
-                "Note is not a task. Use markAsTask() first.".to_string(),
-            ));
-        };
-        let previous_status = task.status;
-        if self
-            .terminal_guard_blocks(&task, &note.id, new_status, caller_agent_id.as_ref())
-            .await
-        {
-            let word = match previous_status {
-                TaskStatus::Cancelled => "cancelled",
-                _ => "complete",
+        // Another process's write between this read and the write is
+        // re-read and retried (`retry_metadata_conflict`). A caller's
+        // `expectedVersion`, and recovery's link guard, are never retried.
+        let caller_versioned = expected_version.is_some() || required_link.is_some();
+        let mut attempt = 0;
+        let (note, previous_status, now) = loop {
+            attempt += 1;
+            let mut note = fetch_note(store, workspace_id, note_id).await?;
+            let Some(mut task) = note.metadata.task.clone() else {
+                return Err(Error::Internal(
+                    "Note is not a task. Use markAsTask() first.".to_string(),
+                ));
             };
-            drop(write_lane);
-            self.materialize_linked_checkboxes(&note.workspace_id, &note.id)
-                .await;
-            return Ok(TaskUpdateNoteStatusResult {
-                ok: true,
-                note_id: note.id.clone(),
-                status: previous_status,
-                note,
-                advisory: Some(format!(
-                    "Task is {word}; a task's own linked agent cannot reopen it. \
-                     Ask the coordinator or user to reopen the task if more work is needed."
-                )),
-            });
-        }
-        let now = now_iso();
-        apply_status_transition(&mut task, new_status, &now);
-        note.metadata.task = Some(task);
-        note.updated_at = now.clone();
-        if let Some(agent_id) = required_link {
-            let rev = expected_version.ok_or_else(|| {
-                Error::Internal("linked task recovery requires an observed revision".into())
-            })?;
-            if store
-                .update_note_metadata_if_agent_linked(&write_lane, &note, rev, &agent_id)
-                .await?
-                .is_none()
+            let previous_status = task.status;
+            if self
+                .terminal_guard_blocks(&task, &note.id, new_status, caller_agent_id.as_ref())
+                .await
             {
+                let word = match previous_status {
+                    TaskStatus::Cancelled => "cancelled",
+                    _ => "complete",
+                };
                 drop(write_lane);
-                // A changed note or session link is an ordinary race: no task
-                // events, checkbox materialization, or side effects may fire.
-                let current = fetch_note(store, workspace_id, note_id).await?;
-                let status = current
-                    .metadata
-                    .task
-                    .as_ref()
-                    .map_or(previous_status, |task| task.status);
+                self.materialize_linked_checkboxes(&note.workspace_id, &note.id)
+                    .await;
                 return Ok(TaskUpdateNoteStatusResult {
                     ok: true,
-                    note_id: current.id.clone(),
-                    status,
-                    note: current,
-                    advisory: Some(
-                        "Task or agent link changed; recovery did not resume this task.".into(),
-                    ),
+                    note_id: note.id.clone(),
+                    status: previous_status,
+                    note,
+                    advisory: Some(format!(
+                        "Task is {word}; a task's own linked agent cannot reopen it. \
+                     Ask the coordinator or user to reopen the task if more work is needed."
+                    )),
                 });
             }
-        } else {
-            store
+            let now = now_iso();
+            apply_status_transition(&mut task, new_status, &now);
+            note.metadata.task = Some(task);
+            note.updated_at = now.clone();
+            if let Some(agent_id) = &required_link {
+                let rev = expected_version.ok_or_else(|| {
+                    Error::Internal("linked task recovery requires an observed revision".into())
+                })?;
+                let Some(new_rev) = store
+                    .update_note_metadata_if_agent_linked(&write_lane, &note, rev, agent_id)
+                    .await?
+                else {
+                    drop(write_lane);
+                    // A changed note or session link is an ordinary race: no task
+                    // events, checkbox materialization, or side effects may fire.
+                    let current = fetch_note(store, workspace_id, note_id).await?;
+                    let status = current
+                        .metadata
+                        .task
+                        .as_ref()
+                        .map_or(previous_status, |task| task.status);
+                    return Ok(TaskUpdateNoteStatusResult {
+                        ok: true,
+                        note_id: current.id.clone(),
+                        status,
+                        note: current,
+                        advisory: Some(
+                            "Task or agent link changed; recovery did not resume this task.".into(),
+                        ),
+                    });
+                };
+                note.rev = new_rev;
+                break (note, previous_status, now);
+            }
+            self.park_note_metadata_write(attempt).await;
+            match store
                 .update_note_metadata_versioned(&write_lane, &note, expected_version)
-                .await?;
-        }
+                .await
+            {
+                Ok(new_rev) => {
+                    note.rev = new_rev;
+                    break (note, previous_status, now);
+                }
+                Err(e)
+                    if retry_metadata_conflict(
+                        &e,
+                        caller_versioned,
+                        attempt,
+                        "task.updateNoteStatus",
+                        note_id,
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        };
         drop(write_lane);
         // Mirror `notes.service.ts`: emit only when the status actually changed.
         let all = if previous_status == new_status {
@@ -11386,6 +13103,17 @@ impl Services {
     }
 }
 
+/// Apply the title and tags of `note.update` / `note.updateMetadata`, so a
+/// retried write re-applies them to the row it re-read.
+fn apply_title_and_tags(note: &mut Note, title: Option<&String>, tags: Option<&Vec<String>>) {
+    if let Some(title) = title {
+        note.title.clone_from(title);
+    }
+    if let Some(tags) = tags {
+        note.tags.clone_from(tags);
+    }
+}
+
 /// Seed the well-known `spec` note for a workspace (reference parity with
 /// `notes.service.ts ensureSpecExists`). Called from both `workspace.create`
 /// (initial seed) and `note.list` (lazy self-heal for workspaces whose spec
@@ -11396,13 +13124,19 @@ impl Services {
 /// `note:created` exactly once. Note identity is composite (`(id,
 /// workspace_id)`, migration 0030), so every workspace owns its own spec — no
 /// cross-workspace collision is possible.
+///
+/// `workspace.create` runs this under its deep poll frames, so every await
+/// here is built off-frame with [`boxed_await`] (see `crate::stack_frame`).
+/// That includes [`publish_event`], although it boxes the bus publish
+/// itself: its three inline sites still cost ~4 KiB of this poll frame
+/// (measured with the create-path stack guard).
 async fn ensure_spec_note(
     store: &Store,
     bus: Option<&EventBus>,
     workspace_id: &WorkspaceId,
 ) -> Result<()> {
     let spec_id = NoteId::from("spec");
-    if store.note_exists(workspace_id, &spec_id).await? {
+    if boxed_await(|| store.note_exists(workspace_id, &spec_id)).await? {
         return Ok(());
     }
     // The reseed writes target `note.workspace_id → workspace(id)` (migration
@@ -11411,7 +13145,7 @@ async fn ensure_spec_note(
     // `NotFound("workspace …")` instead of a raw SQLite FK violation
     // (monorepo#3404). Only the rare missing-spec path pays this SELECT — the
     // spec-exists fast path above returned already.
-    store.get_workspace(workspace_id).await?;
+    boxed_await(|| store.get_workspace(workspace_id)).await?;
     // Self-heal for workspaces damaged by the pre-#110 global-note-identity
     // bug: agents that hit "no `spec` yet" fell back to `note.create` and
     // captured a random UUID id, leaving `isSpecNote()` (id-based) blind to
@@ -11420,29 +13154,25 @@ async fn ensure_spec_note(
     // and comments follow in the same tx) and emit delete+create events so
     // live FE clients reconcile. Nothing to adopt (zero or ≥2 candidates)
     // falls through to the empty seed below.
-    if let Some((old_id, adopted_title)) = store.adopt_stray_spec_note(workspace_id).await? {
-        publish_event(
-            bus,
-            note_change_event(
-                workspace_id,
-                &old_id,
-                &adopted_title,
-                NOTE_DELETED,
-                "delete",
-            ),
-        )
-        .await;
-        publish_event(
-            bus,
-            note_change_event(
-                workspace_id,
-                &spec_id,
-                &adopted_title,
-                NOTE_CREATED,
-                "create",
-            ),
-        )
-        .await;
+    if let Some((old_id, adopted_title)) =
+        boxed_await(|| store.adopt_stray_spec_note(workspace_id)).await?
+    {
+        let deleted = note_change_event(
+            workspace_id,
+            &old_id,
+            &adopted_title,
+            NOTE_DELETED,
+            "delete",
+        );
+        boxed_await(|| publish_event(bus, deleted)).await;
+        let created = note_change_event(
+            workspace_id,
+            &spec_id,
+            &adopted_title,
+            NOTE_CREATED,
+            "create",
+        );
+        boxed_await(|| publish_event(bus, created)).await;
         return Ok(());
     }
     let now = now_iso();
@@ -11464,18 +13194,23 @@ async fn ensure_spec_note(
         updated_at: now,
     };
     // Workspace-seed spec is daemon-internal; no caller agent applies.
-    persist_new_note(store, &note, &system_version_author()).await?;
-    publish_event(
-        bus,
-        note_change_event(
-            &note.workspace_id,
-            &note.id,
-            &note.title,
-            NOTE_CREATED,
-            "create",
-        ),
-    )
-    .await;
+    // Insert-if-absent: concurrent seeders (two lists, in one process or
+    // two) race only the INSERT, and the loser writes and announces nothing.
+    let author = system_version_author();
+    let inserted =
+        boxed_await(|| store.insert_note_with_version_if_absent(&note, &author, &note.updated_at))
+            .await?;
+    if inserted.is_none() {
+        return Ok(());
+    }
+    let created = note_change_event(
+        &note.workspace_id,
+        &note.id,
+        &note.title,
+        NOTE_CREATED,
+        "create",
+    );
+    boxed_await(|| publish_event(bus, created)).await;
     Ok(())
 }
 
@@ -11494,14 +13229,18 @@ async fn fetch_note_peer(
 }
 
 /// Resolve a sibling workspace for the `crossWorkspace.*` reads, enforcing that
-/// the caller and target share a repository per [`workspaces_share_repository`].
+/// the caller and target share a repository per [`workspaces_share_repository`]
+/// or are lineage relatives: a direct parent or child
+/// ([`workspace_lineage::are_relatives`]) or a sibling under a visible parent
+/// ([`Services::are_visible_siblings`]).
 /// Mirrors the TS `getSiblingWorkspaceOrThrow` messages; all failures surface
 /// as [`Error::Internal`] (→ `-32603`) to match the TS handler.
 async fn sibling_workspace_or_throw(
-    store: &Store,
+    services: &Services,
     current_workspace_id: &WorkspaceId,
     target_workspace_id: &WorkspaceId,
 ) -> Result<Workspace> {
+    let store = &services.store;
     let current = match store.get_workspace(current_workspace_id).await {
         Ok(w) => w,
         Err(Error::NotFound(_)) => {
@@ -11509,11 +13248,6 @@ async fn sibling_workspace_or_throw(
         }
         Err(e) => return Err(e),
     };
-    if !has_repository_identity(&current) {
-        return Err(Error::Internal(
-            "Current workspace is not associated with a repository".to_string(),
-        ));
-    }
     let target = match store.get_workspace(target_workspace_id).await {
         Ok(w) => w,
         Err(Error::NotFound(_)) => {
@@ -11523,6 +13257,24 @@ async fn sibling_workspace_or_throw(
         }
         Err(e) => return Err(e),
     };
+    // A same-repository sibling passes as before. A direct parent or child,
+    // or a lineage sibling under a visible parent, also passes in any
+    // repository, unless the caller's workspace has guest collaborators
+    // (§5.11 "Lineage access").
+    let same_repository =
+        has_repository_identity(&current) && workspaces_share_repository(&current, &target);
+    if !same_repository
+        && (workspace_lineage::are_relatives(&current, &target)
+            || services.are_visible_siblings(&current, &target).await?)
+    {
+        workspace_lineage::refuse_if_shared_with_guests(store, current_workspace_id).await?;
+        return Ok(target);
+    }
+    if !has_repository_identity(&current) {
+        return Err(Error::Internal(
+            "Current workspace is not associated with a repository".to_string(),
+        ));
+    }
     if !workspaces_share_repository(&current, &target) {
         return Err(Error::Internal(
             "Access denied: Can only access workspaces in the same repository".to_string(),
@@ -11742,6 +13494,7 @@ async fn append_primitive(
     )
     .await?;
     drop(write_lane);
+    services.schedule_line_attribution_recompute(&note.workspace_id, &note.id);
     publish_event(
         bus,
         note_change_event(
@@ -12588,23 +14341,48 @@ fn assert_hermetic_root_absent() {
 /// on disk — so ids are never recycled across delete/recreate (FE
 /// `recentlyDeletedWorkspaces` parity: reuse would collide the old
 /// workspace's agent streams and file paths with the new one's).
+struct WorkspaceIdReservation {
+    in_flight: Arc<Mutex<HashSet<WorkspaceId>>>,
+    id: WorkspaceId,
+}
+
+impl Drop for WorkspaceIdReservation {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
 async fn derive_workspace_id(
     store: &Store,
     initial_prompt: Option<&str>,
     workspaces_root: &Path,
-) -> WorkspaceId {
+    in_flight: &Arc<Mutex<HashSet<WorkspaceId>>>,
+) -> WorkspaceIdReservation {
     let base = initial_prompt
         .and_then(intent_core::slug::extract_local_slug)
         .unwrap_or_else(intent_core::slug::generate_workspace_slug);
-    let candidate = WorkspaceId::from_string(base.clone());
-    if workspace_id_available(store, workspaces_root, &candidate).await {
-        return candidate;
-    }
-    let mut n: u32 = 2;
+    let mut n: u32 = 1;
     loop {
-        let candidate = WorkspaceId::from_string(intent_core::slug::append_slug_suffix(&base, n));
-        if workspace_id_available(store, workspaces_root, &candidate).await {
-            return candidate;
+        let candidate = if n == 1 {
+            WorkspaceId::from_string(base.clone())
+        } else {
+            WorkspaceId::from_string(intent_core::slug::append_slug_suffix(&base, n))
+        };
+        let inserted = in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(candidate.clone());
+        if inserted {
+            let reservation = WorkspaceIdReservation {
+                in_flight: Arc::clone(in_flight),
+                id: candidate.clone(),
+            };
+            if workspace_id_available(store, workspaces_root, &candidate).await {
+                return reservation;
+            }
         }
         n += 1;
     }
@@ -12828,22 +14606,32 @@ fn initialize_repository_blocking(repo_path: &Path) -> Result<()> {
     let user_email = read_global("user.email").unwrap_or_else(|| "intent@local".to_string());
     run(&["config", "user.name", &user_name])?;
     run(&["config", "user.email", &user_email])?;
+    let write_if_absent = |name: &str, content: &str| -> Result<()> {
+        let target = repo_path.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut f) => std::io::Write::write_all(&mut f, content.as_bytes()).map_err(|e| {
+                Error::Internal(format!(
+                    "workspace.initializeRepository: write {name} failed: {e}"
+                ))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(Error::Internal(format!(
+                "workspace.initializeRepository: create {name} failed: {e}"
+            ))),
+        }
+    };
     let gitignore = "# Dependencies\nnode_modules/\n.pnpm-store/\n\n# Build outputs\ndist/\nbuild/\nout/\n\n# IDE\n.idea/\n.vscode/\n*.swp\n*.swo\n\n# OS\n.DS_Store\nThumbs.db\n\n# Environment\n.env\n.env.local\n.env.*.local\n\n# Logs\n*.log\nnpm-debug.log*\n";
-    std::fs::write(repo_path.join(".gitignore"), gitignore).map_err(|e| {
-        Error::Internal(format!(
-            "workspace.initializeRepository: write .gitignore failed: {e}"
-        ))
-    })?;
+    write_if_absent(".gitignore", gitignore)?;
     let repo_name = repo_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("workspace");
     let readme = format!("# {repo_name}\n\nA new project created with Intent.\n");
-    std::fs::write(repo_path.join("README.md"), readme).map_err(|e| {
-        Error::Internal(format!(
-            "workspace.initializeRepository: write README.md failed: {e}"
-        ))
-    })?;
+    write_if_absent("README.md", &readme)?;
     run(&["add", "."])?;
     // Initial commit tolerates "nothing to commit" (reruns after a manual
     // seed), matching the FE reference. Every other non-zero exit propagates.
@@ -13853,6 +15641,18 @@ fn compute_ready_task_ids(notes: &[Note]) -> Vec<String> {
         }
     }
     // flattenTaskTree: only non-terminal task notes participate, keyed by parent.
+    // A task whose parent is not itself a non-terminal task note (e.g. a child
+    // of the ordinary `spec` note) starts at the root level so it is visited.
+    let non_terminal_task_ids: HashSet<&str> = notes
+        .iter()
+        .filter(|n| {
+            n.metadata
+                .task
+                .as_ref()
+                .is_some_and(|t| !is_terminal_task_status(t.status))
+        })
+        .map(|n| n.id.as_str())
+        .collect();
     let mut children: HashMap<Option<&str>, Vec<&Note>> = HashMap::new();
     for n in notes {
         if n.metadata
@@ -13860,7 +15660,11 @@ fn compute_ready_task_ids(notes: &[Note]) -> Vec<String> {
             .as_ref()
             .is_some_and(|t| !is_terminal_task_status(t.status))
         {
-            let parent = n.parent_id.as_ref().map(intent_core::NoteId::as_str);
+            let parent = n
+                .parent_id
+                .as_ref()
+                .map(intent_core::NoteId::as_str)
+                .filter(|p| non_terminal_task_ids.contains(p));
             children.entry(parent).or_default().push(n);
         }
     }
@@ -14968,9 +16772,10 @@ fn github_token_source(registry: Option<&SettingsRegistry>) -> intent_sourcecont
 async fn github_git_token(
     registry: Option<&SettingsRegistry>,
     worktree: &std::path::Path,
+    secrets: intent_core::SharedSecretStore,
 ) -> Option<String> {
     let origin = intent_git::remote::origin_url(worktree).ok().flatten()?;
-    github_git_token_for_url(registry, &origin).await
+    github_git_token_for_url(registry, &origin, secrets).await
 }
 
 /// URL-parameterised sibling of [`github_git_token`] for callers that have no
@@ -14981,11 +16786,12 @@ async fn github_git_token(
 async fn github_git_token_for_url(
     registry: Option<&SettingsRegistry>,
     url: &str,
+    secrets: intent_core::SharedSecretStore,
 ) -> Option<String> {
     if !intent_git::auth::is_https_github_url(url) {
         return None;
     }
-    intent_sourcecontrol::token::resolve(&github_token_source(registry)).await
+    intent_sourcecontrol::token::resolve(&github_token_source(registry), &secrets).await
 }
 
 /// Changes on every daemon-owned GitHub credential or configuration write
@@ -15005,11 +16811,12 @@ pub fn github_credential_generation() -> u64 {
 /// line-oriented git-credential protocol). The token value is never logged.
 pub async fn github_git_credential(
     registry: Option<&SettingsRegistry>,
+    secrets: &intent_core::SharedSecretStore,
 ) -> Option<(String, String)> {
     if !execution_call::expose_git_credential(registry) {
         return None;
     }
-    let token = intent_sourcecontrol::token::resolve(&github_token_source(registry)).await;
+    let token = intent_sourcecontrol::token::resolve(&github_token_source(registry), secrets).await;
     let token = intent_git::auth::usable_token(token.as_deref())?;
     Some((
         intent_git::auth::TOKEN_USERNAME.to_string(),
@@ -15021,9 +16828,61 @@ pub async fn github_git_credential(
 /// `sourceControl.github.tokenSource`), whatever
 /// `exposeGitCredentialToChildren` says: that setting gates only what
 /// children get. `None` when no usable token resolves.
-pub async fn github_backend_token(registry: Option<&SettingsRegistry>) -> Option<String> {
-    let token = intent_sourcecontrol::token::resolve(&github_token_source(registry)).await;
+pub async fn github_backend_token(
+    registry: Option<&SettingsRegistry>,
+    secrets: &intent_core::SharedSecretStore,
+) -> Option<String> {
+    let token = intent_sourcecontrol::token::resolve(&github_token_source(registry), secrets).await;
     intent_git::auth::usable_token(token.as_deref()).map(str::to_owned)
+}
+
+/// The bound GitLab instance root as nodeProtocol 24's `forgeToken.host`
+/// carries it: `https://` and any trailing `/` dropped, the host
+/// lowercased; `None` when the settings name no valid root.
+#[must_use]
+pub fn gitlab_machine_root(gitlab: &intent_core::settings_file::GitlabSettings) -> Option<String> {
+    let instance = source_control_auth_ops::repository_owner::logical_instance(gitlab).ok()?;
+    let root = instance.as_str().strip_prefix("https://")?;
+    let (authority, path) = root.split_once('/').unwrap_or((root, ""));
+    let root = if path.is_empty() {
+        authority.to_ascii_lowercase()
+    } else {
+        format!("{}/{path}", authority.to_ascii_lowercase())
+    };
+    intent_core::node_link::gitlab_root_valid(&root).then_some(root)
+}
+
+/// The backend's GitLab token for its remote machines (nodeProtocol 24,
+/// monorepo `docs/protocol/node-link.md` § GitLab on the machine): the bound
+/// instance root as the `forgeToken` `host` carries it (no scheme, no
+/// trailing `/`; `gitlab.com` when the settings name no valid root), and
+/// the token (`sourceControl.gitlab.token`, then `GITLAB_TOKEN` for host
+/// credentials), `None` when none resolves or the
+/// `sourceControl.gitlab.shareTokenWithRemoteMachines` gate is off.
+pub async fn gitlab_machine_token(
+    registry: Option<&SettingsRegistry>,
+    secrets: &intent_core::SharedSecretStore,
+) -> (String, Option<String>) {
+    let gitlab = registry.map(|r| r.snapshot().effective.source_control.gitlab.clone());
+    let root = gitlab.as_ref().and_then(gitlab_machine_root);
+    let Some(root) = root else {
+        return (
+            intent_core::settings_file::DEFAULT_GITLAB_HOST.to_owned(),
+            None,
+        );
+    };
+    let shared = !intent_core::process_policy::ProcessPolicy::current().private_test_profile()
+        && gitlab.is_some_and(|gitlab| gitlab.share_token_with_remote_machines);
+    if !shared {
+        return (root, None);
+    }
+    let token = intent_sourcecontrol::gitlab_token::resolve_gitlab_token(
+        intent_sourcecontrol::gitlab_token::GitlabTokenSource::Auto,
+        secrets,
+    )
+    .await;
+    let token = intent_git::auth::usable_token(token.as_deref()).map(str::to_owned);
+    (root, token)
 }
 
 /// The running daemon's own binary path, for spawn sites that configure the
@@ -15299,14 +17158,40 @@ fn search_done_event(
     }
 }
 
+/// The after-commit hand-off of `workspace.setBrowserClient`: bumps the
+/// workspace's desktop assignment generation, then puts the pin's delta on
+/// the bus, so a subscriber reacting to the delta reads the new assignment.
+struct PinHandOff {
+    bus: EventBus,
+    desktop: Arc<desktop::Runtime>,
+    workspace: WorkspaceId,
+}
+
+impl intent_store::CommittedEvents for PinHandOff {
+    fn committed(&self, events: &[(Event, intent_store::EventSeq)]) {
+        self.desktop.assignment_changed(&self.workspace);
+        intent_store::CommittedEvents::committed(&self.bus, events);
+    }
+}
+
 /// Publish a change event onto the bus when one is wired, logging (not failing)
 /// on error — the durable mutation has already succeeded by this point.
+///
+/// The bus publish is built off-frame with `boxed_await`: this helper is
+/// awaited under deep poll frames (`workspace.create`'s spec seed, agent
+/// delivery), and boxing here keeps every caller's await small.
 pub async fn publish_event(bus: Option<&EventBus>, event: NewEvent) {
     let Some(bus) = bus else {
         return;
     };
-    if let Err(e) = bus.publish(&event).await {
-        tracing::warn!(error = %e, "failed to publish change event");
+    if let Err(e) = boxed_await(|| bus.publish(&event)).await {
+        if bus.store().refused_by_own_fence(&e) {
+            // Expected after this process stopped serving the tenant; the
+            // bus writer and the fence's fire already logged it.
+            tracing::debug!(error = %e, "change event refused by this process's fired tenant fence");
+        } else {
+            tracing::warn!(error = %e, "failed to publish change event");
+        }
     }
 }
 
@@ -15527,41 +17412,101 @@ impl<K: std::hash::Hash + Eq> Drop for KeyedInflightSlot<'_, K> {
 /// Lock order: retirement gate → turn-start gate → archive fence. Nothing
 /// holding this fence may wait on a gate; debug builds panic when one does
 /// (see [`lock_order`]).
+///
+/// On a store that other processes share (Postgres), a hold also holds the
+/// workspace's lease of scope [`intent_store::ARCHIVE_FENCE_SCOPE`], taken
+/// after the local lock, so an archive or unarchive in another process waits
+/// too (`intent_store::lifecycle_leases`).
 #[derive(Default)]
 pub struct ArchiveFence {
     locks: Mutex<HashMap<WorkspaceId, Arc<tokio::sync::Mutex<()>>>>,
+    store: Option<Store>,
 }
 
 impl ArchiveFence {
+    /// A fence that also holds `store`'s archive-fence lease per hold.
+    #[must_use]
+    pub fn with_store(store: Store) -> Self {
+        Self {
+            locks: Mutex::default(),
+            store: Some(store),
+        }
+    }
+
     /// Take `workspace_id`'s fence (FIFO among waiters: tokio's mutex is
     /// fair, so an unarchive queued behind an archive tail acquires before
     /// the tail's own re-acquire). Debug builds record the hold for the
-    /// lock-order check (see [`lock_order`]).
-    #[expect(
-        clippy::missing_panics_doc,
-        reason = "internal doc-hidden feature API, not a public library API"
-    )]
+    /// lock-order check (see [`lock_order`]). On a shared store it then
+    /// waits for the workspace's archive-fence lease.
+    ///
+    /// # Errors
+    ///
+    /// The lease could not be read (the database did not answer); nothing
+    /// is held.
     #[track_caller]
     pub fn acquire<'a>(
+        self: &'a Arc<Self>,
+        workspace_id: &'a WorkspaceId,
+    ) -> impl std::future::Future<Output = Result<ArchiveFenceGuard>> + Send + 'a {
+        let at = std::panic::Location::caller();
+        async move {
+            let mut held = self.hold_local(workspace_id, at).await;
+            if let Some(store) = &self.store {
+                held.lease = store
+                    .hold_lifecycle_lease(intent_store::ARCHIVE_FENCE_SCOPE, workspace_id.as_str())
+                    .await?;
+            }
+            Ok(held)
+        }
+    }
+
+    /// [`Self::acquire`] for a post-commit tail that cannot fail: when the
+    /// lease cannot be read it logs and holds the local lock alone, which
+    /// still orders this process's archive and unarchive.
+    #[track_caller]
+    pub(crate) fn acquire_or_local<'a>(
         self: &'a Arc<Self>,
         workspace_id: &'a WorkspaceId,
     ) -> impl std::future::Future<Output = ArchiveFenceGuard> + Send + 'a {
         let at = std::panic::Location::caller();
         async move {
-            let lock = self
-                .locks
-                .lock()
-                .expect("archive fence registry poisoned")
-                .entry(workspace_id.clone())
-                .or_default()
-                .clone();
-            let guard = lock.lock_owned().await;
-            ArchiveFenceGuard {
-                fence: Arc::clone(self),
-                key: workspace_id.clone(),
-                guard: Some(guard),
-                _order: lock_order::hold(lock_order::Rank::ArchiveFence, at),
+            let mut held = self.hold_local(workspace_id, at).await;
+            if let Some(store) = &self.store {
+                match store
+                    .hold_lifecycle_lease(intent_store::ARCHIVE_FENCE_SCOPE, workspace_id.as_str())
+                    .await
+                {
+                    Ok(lease) => held.lease = lease,
+                    Err(e) => tracing::warn!(
+                        workspace = %workspace_id.as_str(),
+                        error = %e,
+                        "archive fence lease unavailable; holding the local fence only"
+                    ),
+                }
             }
+            held
+        }
+    }
+
+    async fn hold_local(
+        self: &Arc<Self>,
+        workspace_id: &WorkspaceId,
+        at: &'static std::panic::Location<'static>,
+    ) -> ArchiveFenceGuard {
+        let lock = self
+            .locks
+            .lock()
+            .expect("archive fence registry poisoned")
+            .entry(workspace_id.clone())
+            .or_default()
+            .clone();
+        let guard = lock.lock_owned().await;
+        ArchiveFenceGuard {
+            fence: Arc::clone(self),
+            key: workspace_id.clone(),
+            guard: Some(guard),
+            lease: intent_store::LifecycleLease::local(),
+            _order: lock_order::hold(lock_order::Rank::ArchiveFence, at),
         }
     }
 }
@@ -15572,7 +17517,37 @@ pub struct ArchiveFenceGuard {
     fence: Arc<ArchiveFence>,
     key: WorkspaceId,
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    /// The cross-process half; released (in the background) on drop.
+    lease: intent_store::LifecycleLease,
     _order: lock_order::LockHold,
+}
+
+impl ArchiveFenceGuard {
+    /// The fencing token of the archive-fence lease this hold took; `None`
+    /// on a store only this process uses (or when a tail held the local
+    /// fence alone).
+    #[must_use]
+    pub fn lease_token(&self) -> Option<u64> {
+        self.lease.token()
+    }
+
+    /// Runs `fut` with its store writes fenced by this hold's lease (see
+    /// [`lifecycle_fence`]).
+    pub fn guard_writes<F: std::future::Future>(
+        &self,
+        fut: F,
+    ) -> impl std::future::Future<Output = F::Output> {
+        self.lease.guard_writes(fut)
+    }
+
+    /// `Ok` while the lease is held.
+    ///
+    /// # Errors
+    ///
+    /// `Error::LeaseLost` once it was lost: stop the archive or unarchive.
+    pub fn check(&self) -> Result<()> {
+        self.lease.check()
+    }
 }
 
 impl Drop for ArchiveFenceGuard {
@@ -15599,6 +17574,26 @@ impl Drop for ArchiveFenceGuard {
 
 /// `(workspace_id, idempotency_key)` — the dedupe identity of one
 /// [`with_idempotency`] call (`workspace_id` is `""` for global methods).
+/// `(parent, child)` → the PRs (`owner/repo#number`) that pair's advisories
+/// covered in the current wait (see `Services::advisory_wake_periods`).
+type AdvisedPrPeriods = HashMap<(AgentId, AgentId), BTreeSet<String>>;
+
+/// The advisory-period key of one `waitingOnPrMonitors` entry:
+/// `owner/repo#number`, with the repo folded through [`intent_core::RepoRef`].
+/// Advised-set key of one `waitingOnEventSubscriptions` entry. The prefix
+/// keeps it apart from [`pr_wait_key`]'s `owner/name#n` keys.
+fn event_subscription_wait_key(entry: &serde_json::Value) -> Option<String> {
+    let id = entry.get("subscriptionId")?.as_str()?;
+    Some(format!("event-subscription:{id}"))
+}
+
+fn pr_wait_key(entry: &serde_json::Value) -> Option<String> {
+    let (owner, name) = entry.get("repo")?.as_str()?.split_once('/')?;
+    let number = entry.get("prNumber")?.as_i64()?;
+    let repo = intent_core::RepoRef::new(owner, name);
+    Some(format!("{}#{number}", repo.identity_key()))
+}
+
 pub(crate) type IdempotencyIdent = (String, String);
 
 /// The [`with_idempotency`] in-flight registry: a same-key caller racing the
@@ -15616,11 +17611,16 @@ pub(crate) type IdempotencyInflight = KeyedInflight<IdempotencyIdent>;
 /// and returns it (errors are not cached). When `key` is absent this is a
 /// SOFT-LAUNCH (R5): log a warn and execute normally — never reject.
 ///
-/// The lookup → `op` → store sequence runs under the key's [`IdempotencyInflight`]
+/// The reserve → `op` → store sequence runs under the key's [`IdempotencyInflight`]
 /// lock, so concurrent first-use callers on one key are serialized: the second
 /// caller's lookup sees the first's stored result and replays it rather than
 /// running `op` again. A failed `op` releases the key without storing, so the
-/// next same-key caller runs `op` itself.
+/// next same-key caller runs `op` itself (a panic or cancellation releases it
+/// too, see [`HeldReservation`]). Across daemons (Postgres) the key is
+/// reserved in the store before `op` runs ([`reserve_idempotency_key`]) and
+/// renewed while it runs: a caller that finds it reserved elsewhere waits
+/// up to [`IDEMPOTENCY_IN_PROGRESS_WAIT`] for the result, taking the key
+/// over if its holder stopped renewing it, then fails `StoreBusy`.
 ///
 /// `workspace_id` is the `""` sentinel for global methods that carry no
 /// workspaceId (e.g. `workspace.create`).
@@ -15646,19 +17646,215 @@ where
     };
     let slot = inflight.enter((workspace_id.to_string(), key.clone()));
     let _held = slot.acquire().await;
-    if let Some(stored) = store.get_idempotent(workspace_id, &key).await? {
-        let value: T = serde_json::from_str(&stored)
-            .map_err(|e| Error::Internal(format!("decode idempotent result failed: {e}")))?;
-        return Ok(value);
-    }
+    // Batch G 2b: reserve the key in the store before `op` runs, so a retry
+    // that reaches another process meanwhile waits for this result instead
+    // of running `op` a second time.
+    let mut reservation = match reserve_idempotency_key(store, workspace_id, &key, method).await? {
+        KeyReservation::Held(reservation) => reservation,
+        KeyReservation::Done(stored) => {
+            return serde_json::from_str(&stored)
+                .map_err(|e| Error::Internal(format!("decode idempotent result failed: {e}")));
+        }
+    };
+    // Nothing is stored for an `op` that fails, panics or is cancelled, or
+    // whose result cannot be stored: the reservation releases itself on
+    // every such exit so another daemon's retry may run it, instead of
+    // waiting for its expiry.
     let result = op().await?;
     let result_json = serde_json::to_string(&result)
         .map_err(|e| Error::Internal(format!("encode idempotent result failed: {e}")))?;
-    store
-        .put_idempotent(workspace_id, &key, method, &result_json)
+    let stored = store
+        .complete_idempotent(workspace_id, &key, method, &reservation.claim, &result_json)
         .await?;
-    Ok(result)
+    reservation.disarm();
+    if stored {
+        return Ok(result);
+    }
+    // This reservation expired and another process took the key over and
+    // ran `op` as well: every caller must see one outcome, so answer with
+    // the stored one (or a retry once it is stored), not this run's.
+    tracing::error!(
+        method,
+        "idempotent operation ran in two daemons after its reservation expired; \
+         replaying the stored result"
+    );
+    match store.get_idempotent(workspace_id, &key).await? {
+        Some(stored) => serde_json::from_str(&stored)
+            .map_err(|e| Error::Internal(format!("decode idempotent result failed: {e}"))),
+        None => Err(Error::StoreBusy(format!(
+            "{method} with this idempotency key is still running in another daemon; \
+             retry with the same key"
+        ))),
+    }
 }
+
+/// What [`reserve_idempotency_key`] got for a key.
+pub(crate) enum KeyReservation {
+    /// This process holds the key until the reservation drops.
+    Held(HeldReservation),
+    /// The keyed operation already ran: its stored result.
+    Done(String),
+}
+
+/// Reserve `(workspace_id, key)` in the store, waiting while another process
+/// holds a live reservation of it: up to [`IDEMPOTENCY_IN_PROGRESS_WAIT`],
+/// which is longer than [`intent_store::IDEMPOTENCY_CLAIM_TTL`], so a holder
+/// that died is taken over within the wait.
+///
+/// # Errors
+///
+/// `Error::StoreBusy` when another process still holds the key after the
+/// wait (retryable with the same key), or the store error.
+pub(crate) async fn reserve_idempotency_key(
+    store: &Store,
+    workspace_id: &str,
+    key: &str,
+    method: &str,
+) -> Result<KeyReservation> {
+    let waited_since = tokio::time::Instant::now();
+    loop {
+        match store.reserve_idempotent(workspace_id, key, method).await? {
+            IdempotencyReservation::Reserved(claim) => {
+                return Ok(KeyReservation::Held(HeldReservation::hold(
+                    store,
+                    workspace_id,
+                    key,
+                    method,
+                    claim,
+                )));
+            }
+            IdempotencyReservation::Done(stored) => return Ok(KeyReservation::Done(stored)),
+            IdempotencyReservation::InProgress => {
+                #[cfg(any(test, feature = "test-hooks"))]
+                crate::dedupe_keys::count_wait(workspace_id, key);
+                if waited_since.elapsed() >= IDEMPOTENCY_IN_PROGRESS_WAIT {
+                    return Err(Error::StoreBusy(format!(
+                        "{method} with this idempotency key is still running in another \
+                         daemon; retry with the same key"
+                    )));
+                }
+                tokio::time::sleep(IDEMPOTENCY_IN_PROGRESS_POLL).await;
+            }
+        }
+    }
+}
+
+/// A held idempotency reservation. While it lives a background task renews
+/// it every [`IDEMPOTENCY_RENEW_EVERY`], so a long operation keeps the key
+/// (Postgres; a no-op on `SQLite`). Dropped armed — the keyed call ended
+/// without storing a result (an `op` error, a panic, a cancelled future, a
+/// failed encode or store, or a caller that only needed the key held) — it
+/// releases the reservation. Release is best-effort and runs on a spawned
+/// task, since `Drop` cannot await; a failed release lapses at the
+/// reservation's expiry.
+pub(crate) struct HeldReservation {
+    store: Store,
+    workspace_id: String,
+    key: String,
+    method: String,
+    claim: intent_store::IdempotencyClaim,
+    armed: bool,
+    renewer: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl HeldReservation {
+    fn hold(
+        store: &Store,
+        workspace_id: &str,
+        key: &str,
+        method: &str,
+        claim: intent_store::IdempotencyClaim,
+    ) -> Self {
+        let renewer = tokio::runtime::Handle::try_current().ok().map(|runtime| {
+            let (store, workspace_id, key, method, claim) = (
+                store.clone(),
+                workspace_id.to_string(),
+                key.to_string(),
+                method.to_string(),
+                claim.clone(),
+            );
+            // caller-binding: allow — a reservation guard renewing or releasing its own idempotency row; binds no caller, as the runtime.spawn it replaces
+            intent_core::caller::spawn_detached_on_carrying_scope(&runtime, async move {
+                loop {
+                    tokio::time::sleep(IDEMPOTENCY_RENEW_EVERY).await;
+                    match store.renew_idempotent(&workspace_id, &key, &claim).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::error!(
+                                method,
+                                "idempotency reservation was taken over after it expired; \
+                                 another daemon may run the operation too"
+                            );
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::warn!(method, error = %e, "idempotency reservation renewal failed");
+                        }
+                    }
+                }
+            })
+        });
+        Self {
+            store: store.clone(),
+            workspace_id: workspace_id.to_string(),
+            key: key.to_string(),
+            method: method.to_string(),
+            claim,
+            armed: true,
+            renewer,
+        }
+    }
+
+    /// The result is stored: keep the row, release nothing.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HeldReservation {
+    fn drop(&mut self) {
+        if let Some(renewer) = self.renewer.take() {
+            renewer.abort();
+        }
+        if !self.armed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let store = self.store.clone();
+        let (workspace_id, key, method, claim) = (
+            std::mem::take(&mut self.workspace_id),
+            std::mem::take(&mut self.key),
+            std::mem::take(&mut self.method),
+            self.claim.clone(),
+        );
+        // The release names this reservation's own token, so when it runs
+        // after a later reservation of the key (this process's next caller,
+        // which no longer waits once the in-process lock is dropped), it
+        // leaves that one alone.
+        // caller-binding: allow — a reservation guard renewing or releasing its own idempotency row; binds no caller, as the runtime.spawn it replaces
+        intent_core::caller::spawn_detached_on_carrying_scope(&runtime, async move {
+            if let Err(e) = store.release_idempotent(&workspace_id, &key, &claim).await {
+                tracing::warn!(method, error = %e, "idempotency key release failed");
+            }
+        });
+    }
+}
+
+/// How often a held reservation renews its expiry: a quarter of
+/// [`intent_store::IDEMPOTENCY_CLAIM_TTL`], so a missed renewal or two does
+/// not lose it.
+const IDEMPOTENCY_RENEW_EVERY: std::time::Duration =
+    std::time::Duration::from_secs(intent_store::IDEMPOTENCY_CLAIM_TTL.as_secs() / 4);
+
+/// How long a keyed call waits for another daemon that reserved the same key
+/// to finish before it fails with a retryable `StoreBusy` (Postgres only;
+/// `SQLite` never reports a key in progress).
+const IDEMPOTENCY_IN_PROGRESS_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often a keyed call looks again at a key another daemon reserved.
+const IDEMPOTENCY_IN_PROGRESS_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Extract the completed child agent id from a completion event: the canonical
 /// data.agentId, falling back to the event actor id when present.
@@ -15966,7 +18162,9 @@ pub(crate) fn format_completion_wake(
 
 /// The advisory wake for a hook-/PR-monitor-deferred idle: the child is idle
 /// but still externally monitoring, so this is NOT its completion — the text
-/// names the active hooks (name + expiry) and PR monitors (repo#pr + title).
+/// names the active hooks (name + expiry) and PR monitors (repo#pr + title),
+/// marking the PRs in `new_prs` (those a repeat advisory in the same wait is
+/// about) as "(new)".
 /// The watch stays armed either way (advisories never consume watches —
 /// intent-hq/intent#4254), so no trailer instructs re-arming; `grouped`
 /// only picks the trailer wording: `true` on the `after_all` path says the
@@ -15975,11 +18173,14 @@ pub(crate) fn format_completion_wake(
 /// names `ws.agent.unwatch` as the opt-out.
 /// `child_of_recipient` picks the relationship label, same contract as
 /// [`format_completion_wake`] (intent-hq/monorepo#3906).
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn format_monitoring_idle_advisory_wake(
     child_id: &AgentId,
     event: &Event,
     active_hooks: &[serde_json::Value],
     active_pr_monitors: &[serde_json::Value],
+    active_event_subscriptions: &[serde_json::Value],
+    new_prs: &BTreeSet<String>,
     grouped: bool,
     child_of_recipient: bool,
 ) -> String {
@@ -16026,10 +18227,40 @@ pub(crate) fn format_monitoring_idle_advisory_wake(
                     let _ = write!(msg, "\n- {repo}");
                 }
             }
+            if pr_wait_key(m).is_some_and(|key| new_prs.contains(&key)) {
+                msg.push_str(" (new)");
+            }
             if let Some(title) = m.get("title").and_then(|v| v.as_str()) {
                 let _ = write!(msg, " — {title}");
             }
         }
+    }
+    if !active_event_subscriptions.is_empty() {
+        msg.push_str("\nLive event subscriptions:");
+        for sub in active_event_subscriptions {
+            let types = sub
+                .get("eventTypes")
+                .and_then(|v| v.as_array())
+                .map(|types| {
+                    types
+                        .iter()
+                        .filter_map(|t| t.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let id = sub
+                .get("subscriptionId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let _ = write!(msg, "\n- {types} (id {id})");
+            if event_subscription_wait_key(sub).is_some_and(|key| new_prs.contains(&key)) {
+                msg.push_str(" (new)");
+            }
+        }
+        msg.push_str(
+            "\nEvent subscriptions never expire: the child settles when it reports with ws.agent.reportToParent or removes its last subscription.",
+        );
     }
     if grouped {
         msg.push_str(
@@ -16093,6 +18324,17 @@ fn child_settlement_params<'a>(
         error: data_str("error"),
         attention,
         stall: stall.map(|s| (s.task_title.as_str(), s.task_status.as_str())),
+        unwatched_background_jobs: event
+            .data
+            .get("unwatchedBackgroundJobs")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|job| {
+                let id = job.get("asyncTaskId")?.as_str()?;
+                Some((id, job.get("name").and_then(|v| v.as_str())))
+            })
+            .collect(),
         // Only the ungrouped terminal wake ever proves prior delivery
         // (monorepo#4026); every other settlement surface renders the full
         // report. [`format_completion_wake`] overrides this per call.
@@ -16797,7 +19039,7 @@ impl Services {
         matches: Vec<serde_json::Value>,
         token: intent_search::CancelToken,
     ) -> serde_json::Value {
-        let registry = self.search_cancels.clone();
+        let registry = (*self.search_cancels).clone();
         let stream_target = match (&self.event_bus, workspace_id) {
             // A machine's hidden home record answers inline: its backend
             // streams the matches to its own clients.
@@ -16831,26 +19073,16 @@ impl Services {
                     cancelled = true;
                     break;
                 }
-                if let Err(e) = bus
-                    .publish(&search_result_event(&ws, &stream_request_id, chunk))
-                    .await
-                {
-                    tracing::warn!(error = %e, "failed to publish search:result");
-                }
+                let _ = bus.publish_transient(&search_result_event(&ws, &stream_request_id, chunk));
                 emitted += chunk.len();
                 tokio::time::sleep(STREAM_BATCH_DELAY).await;
             }
-            if let Err(e) = bus
-                .publish(&search_done_event(
-                    &ws,
-                    &stream_request_id,
-                    emitted,
-                    cancelled,
-                ))
-                .await
-            {
-                tracing::warn!(error = %e, "failed to publish search:done");
-            }
+            let _ = bus.publish_transient(&search_done_event(
+                &ws,
+                &stream_request_id,
+                emitted,
+                cancelled,
+            ));
             registry.unregister(&stream_request_id);
         });
         serde_json::json!({ "requestId": request_id, "matches": [] })
@@ -17234,6 +19466,43 @@ impl Services {
         &self,
         text: String,
         expected: Arc<SettingsSnapshot>,
+        admission: PreparedReloadAdmission,
+    ) -> Result<SettingsChanged> {
+        let registry = self
+            .settings_registry
+            .as_deref()
+            .ok_or_else(|| Error::Internal("settings registry is unavailable for reload".into()))?;
+        let candidate = registry.prepare_repository_reload_at(&text, expected)?;
+        self.publish_prepared_settings_reload(candidate, admission)
+            .await
+    }
+
+    /// [`Self::apply_prepared_settings_reload`] for a store-backed registry:
+    /// adopt `stored`, a newer revision another process wrote
+    /// ([`SettingsRegistry::fetch_newer`]), through the same gates, runtime
+    /// hooks and `settings:changed` event as an external `config.toml` edit.
+    ///
+    /// # Errors
+    /// As [`Self::apply_prepared_settings_reload`], and for a file-backed
+    /// registry or a revision that is not newer than the held one.
+    pub async fn apply_stored_settings_reload(
+        &self,
+        stored: settings_registry::StoredSettings,
+        expected: Arc<SettingsSnapshot>,
+        admission: PreparedReloadAdmission,
+    ) -> Result<SettingsChanged> {
+        let registry = self
+            .settings_registry
+            .as_deref()
+            .ok_or_else(|| Error::Internal("settings registry is unavailable for reload".into()))?;
+        let candidate = registry.prepare_stored_reload_at(&stored, expected)?;
+        self.publish_prepared_settings_reload(candidate, admission)
+            .await
+    }
+
+    async fn publish_prepared_settings_reload(
+        &self,
+        candidate: settings_registry::PreparedRepositorySettings,
         mut admission: PreparedReloadAdmission,
     ) -> Result<SettingsChanged> {
         type Completion = (
@@ -17247,7 +19516,6 @@ impl Services {
             .settings_registry
             .as_deref()
             .ok_or_else(|| Error::Internal("settings registry is unavailable for reload".into()))?;
-        let candidate = registry.prepare_repository_reload_at(&text, expected)?;
         let relevant = candidate.snapshot().effective.source_control.gitlab
             != registry.snapshot().effective.source_control.gitlab;
         let credential_guard = if relevant {
@@ -17256,7 +19524,7 @@ impl Services {
             None
         };
         let revision_guard = admission
-            .wait(self.settings_revision_gate.clone().write_owned())
+            .wait((*self.settings_revision_gate).clone().write_owned())
             .await?;
         let (sender, receiver) = tokio::sync::oneshot::channel::<Completion>();
         let services = self.clone();
@@ -17276,7 +19544,7 @@ impl Services {
                                 .filter(|write| write.native_retirement_pending())
                             {
                                 let completed = write
-                                    .completed_source(services.gitlab_secret_store.clone())
+                                    .completed_source((*services.gitlab_secret_store).clone())
                                     .await;
                                 drop(revision_guard);
                                 write.release_native_wait_lease();
@@ -17291,7 +19559,7 @@ impl Services {
                                 if let Err(error) = write
                                     .check_completed_source(
                                         completed,
-                                        services.gitlab_secret_store.clone(),
+                                        (*services.gitlab_secret_store).clone(),
                                     )
                                     .await
                                 {
@@ -17403,7 +19671,11 @@ impl Services {
                 change
             })
             .collect();
-        if let Some(control) = self.server_control.get() {
+        // A replica adopts only: the lease holder runs the `server.*` hooks
+        // and the identity re-key (`on_settings_applied`); two processes
+        // running them would race. Its local caches are still invalidated.
+        let control = self.server_control.get().filter(|_| !self.is_replica());
+        if let Some(control) = control {
             if let Err(e) = self
                 .apply_server_setting_hooks(&applied, control, control.is_tcp_connection())
                 .await
@@ -17640,13 +19912,44 @@ impl Services {
 }
 
 impl Services {
+    /// Re-arms a workspace delete whose grace deadline a previous process
+    /// stored (Postgres): the same commit as `workspace.delete` with
+    /// `undoDelayMs`, at the stored deadline. No `delete-scheduled` event:
+    /// clients learned of the pending delete when it was first scheduled.
+    pub(crate) async fn rearm_workspace_delete(
+        &self,
+        id: WorkspaceId,
+        delete_at: String,
+    ) -> Result<()> {
+        let timer_services = self.clone();
+        let timer_id = id.clone();
+        self.pending_workspace_deletes
+            .rearm_owned(
+                delete_grace::PendingDeleteSubject::Workspace(id),
+                delete_at,
+                move |claim| {
+                    intent_core::with_caller(intent_core::Caller::Daemon, async move {
+                        let result = timer_services
+                            .delete_workspace_with_claim(timer_id.clone(), Some(claim))
+                            .await;
+                        if let Err(e) = &result {
+                            tracing::warn!(workspace = %timer_id.as_str(), error = %e, "re-armed workspace delete failed at commit");
+                        }
+                        delete_grace::commit_outcome(&result)
+                    })
+                },
+            )
+            .await
+            .map(|_| ())
+    }
+
     fn delete_workspace_with_claim(
         &self,
         id: WorkspaceId,
         original_claim: Option<delete_grace::PendingDeleteClaim>,
     ) -> BoxFuture<'_, Result<()>> {
         let store = self.store.clone();
-        let worktree_locks = self.worktree_locks.clone();
+        let worktree_locks = (*self.worktree_locks).clone();
         let bus = self.event_bus.clone();
         let workspaces_root = self
             .workspaces_root
@@ -17662,7 +19965,7 @@ impl Services {
         // reference; read-only/test wiring with no manager attached simply
         // skips the runtime stop and still sweeps the in-memory registries.
         let manager = self.agent_manager();
-        let agent_subscriptions = self.agent_subscriptions.clone();
+        let agent_subscriptions = (*self.agent_subscriptions).clone();
         // Full handle for the direct completion delivery below (Services is
         // Clone — the same capture pattern the spawn helpers use).
         let services = self.clone();
@@ -17695,6 +19998,18 @@ impl Services {
             // creates/sends finish first; unrelated workspaces stay writable.
             // Keep the permit through cleanup and terminal event publication.
             let _deletion = services.workspace_mutations.delete(&id).await;
+            // Other processes of a shared store (Postgres): holding the
+            // deletion lease makes their creates and sends in this workspace
+            // fail, and orders after every one they already committed, so
+            // the session snapshot below sees them. A duplicate delete in
+            // another process waits here. Held until this delete returns.
+            // Every write below guards it (`lifecycle_fence`): once it is
+            // lost, the delete writes nothing more and fails with
+            // `LeaseLost`; a retry takes it again and re-reads everything.
+            let deletion_lease = store
+                .hold_lifecycle_lease(intent_store::WORKSPACE_DELETION_SCOPE, id.as_str())
+                .await?;
+            deletion_lease.guard_writes(async {
             services
                 .ports
                 .runtime()
@@ -17938,6 +20253,11 @@ impl Services {
             let branch_auto_generated = branch_observation.unwrap_or(false);
             #[cfg(test)]
             services.workspace_delete_test_gate.pause(&id).await;
+            lifecycle_fence::park(lifecycle_fence::steps::DELETE_BEFORE_ROW_DELETE, id.as_str())
+                .await;
+            // A lost lease stops here; the guarded row delete below would
+            // fail anyway.
+            deletion_lease.check()?;
             // Idempotent DB delete: swallow `NotFound` so retries and
             // orphan-dir-only cleanups don't surface as `"Failed to delete
             // space"` on the FE. Any other error still propagates. Publish
@@ -18358,6 +20678,8 @@ impl Services {
             }
             drop(cleanup_task);
             Ok(())
+            })
+            .await
         })
     }
 }
@@ -18378,6 +20700,40 @@ impl WorkspaceApi for Services {
         self.node_mode
     }
 
+    fn is_replica(&self) -> bool {
+        Services::is_replica(self)
+    }
+
+    fn replica_lease_holder(&self) -> Option<String> {
+        self.replica
+            .as_ref()
+            .and_then(replica::ReplicaState::lease_holder)
+    }
+
+    fn replica_scope(&self) -> Option<intent_core::request_scope::ScopeLog> {
+        self.replica.as_ref().map(|replica| {
+            intent_core::request_scope::ScopeLog::for_replica(replica.scope_totals().clone())
+        })
+    }
+
+    fn replica_credential_current(
+        &self,
+        principal_id: intent_core::PrincipalId,
+        token_hash: String,
+        admitted_role: intent_core::HostRole,
+    ) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            let active = self
+                .store
+                .lookup_principal_credential(&token_hash)
+                .await?
+                .is_some_and(|credential| {
+                    credential.principal_id == principal_id && credential.revoked_at.is_none()
+                });
+            Ok(active && self.store.get_host_role(&principal_id).await? == admitted_role)
+        })
+    }
+
     fn daemon_mode(&self) -> intent_core::settings_file::DaemonMode {
         use intent_core::settings_file::DaemonMode;
         if self.node_mode {
@@ -18391,6 +20747,11 @@ impl WorkspaceApi for Services {
 
     fn remote_machines_capability(&self) -> bool {
         !self.node_mode && self.ports.remote_launch().manages_machines()
+    }
+
+    fn local_whisper_capability(&self) -> bool {
+        intent_voice::whisper::BUILT
+            && self.daemon_mode() == intent_core::settings_file::DaemonMode::Regular
     }
 
     fn remote_link_traffic(
@@ -18566,6 +20927,34 @@ impl WorkspaceApi for Services {
         repository_native_wire::checkout::branches(self, query)
     }
 
+    fn repository_checkout_namespaces(
+        &self,
+        query: intent_core::repository_checkout::CheckoutNamespacesQuery,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            intent_core::repository_checkout::CheckoutResult<
+                intent_core::repository_checkout::CheckoutNamespaces,
+            >,
+        >,
+    > {
+        repository_native_wire::checkout::namespaces(self, query)
+    }
+
+    fn repository_checkout_create_project(
+        &self,
+        query: intent_core::repository_checkout::CheckoutCreateProjectQuery,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            intent_core::repository_checkout::CheckoutResult<
+                intent_core::repository_checkout::CheckoutCreatedProject,
+            >,
+        >,
+    > {
+        repository_native_wire::checkout::create_project(self, query)
+    }
+
     fn repository_checkout_repo_config(
         &self,
         query: intent_core::repository_checkout::CheckoutRepoConfigQuery,
@@ -18717,15 +21106,20 @@ impl WorkspaceApi for Services {
                 .flatten()
                 .filter_map(|entry| entry.get("path").and_then(serde_json::Value::as_str));
             self.check_settings_paths("settings.update", paths, true)?;
-            self.settings_update_checking_profiles(changes).await
+            let result = self.settings_update_checking_profiles(changes).await;
+            settings_store_follower::catch_up_after_conflict(self, &result).await;
+            result
         })
     }
 
     fn settings_reset(&self, path: String) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.check_settings_paths("settings.reset", [path.as_str()], true)?;
-            self.owned_settings_mutation(serde_json::Value::Null, Some(path))
-                .await
+            let result = self
+                .owned_settings_mutation(serde_json::Value::Null, Some(path))
+                .await;
+            settings_store_follower::catch_up_after_conflict(self, &result).await;
+            result
         })
     }
 
@@ -18761,6 +21155,24 @@ impl WorkspaceApi for Services {
             // Reads answer bounded pages by default (default page sizes,
             // maximums and byte budgets), so a new app pages them.
             caps.insert("boundedReads".into(), serde_json::json!(1));
+            // `script.output` `cursor: true` and positioned `script:output`
+            // events (§5.8 output cursors).
+            caps.insert("scriptOutputCursor".into(), serde_json::json!(1));
+            // Conversation goal (§5.5): `/goal`, `agent.setGoal` and the
+            // per-turn goal block.
+            caps.insert("conversationGoal".into(), serde_json::json!(1));
+            // Agent steer (§5.5 "Steering a running turn").
+            caps.insert("agentSteer".into(), serde_json::json!(1));
+            // Guided provider auth flow (§5.62): regular daemons only.
+            if !self.orchestrator_mode() && !self.node_mode() {
+                caps.insert("providerAuthFlow".into(), serde_json::json!(1));
+            }
+            // Resume cost (§5.5): persisted `contextUsage` with its cache
+            // expiry, `compactable` and `agent.compact`.
+            caps.insert("agentCompact".into(), serde_json::json!(1));
+            // `agent.handOff` and retired transcript reads on the agent
+            // surface (`ws.agent.readConversation` / `getMessageBlock`).
+            caps.insert("agentHandOff".into(), serde_json::json!(1));
             Ok(serde_json::Value::Object(caps))
         })
     }
@@ -18808,6 +21220,43 @@ impl WorkspaceApi for Services {
             }
             Ok(catalog)
         })
+    }
+
+    fn provider_auth_flow_start(
+        &self,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.provider_auth_flow_start_impl(params))
+    }
+
+    fn provider_auth_flow_status(
+        &self,
+        flow_id: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.provider_auth_flow_status_impl(flow_id))
+    }
+
+    fn provider_auth_flow_submit_code(
+        &self,
+        flow_id: String,
+        code: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.provider_auth_flow_submit_code_impl(flow_id, code))
+    }
+
+    fn provider_auth_flow_deliver_callback(
+        &self,
+        flow_id: String,
+        query: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.provider_auth_flow_deliver_callback_impl(flow_id, query))
+    }
+
+    fn provider_auth_flow_cancel(
+        &self,
+        flow_id: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.provider_auth_flow_cancel_impl(flow_id))
     }
 
     fn provider_profiles_list(
@@ -18960,9 +21409,27 @@ impl WorkspaceApi for Services {
             let Some(manager) = self.agent_manager() else {
                 return Ok(serde_json::json!({ "running": false }));
             };
-            let unsloth = manager.unsloth_manager();
             let attached_agent_count = manager.count_agents_with_provider("unsloth");
-            match unsloth.status_snapshot().await {
+            let by_model = manager.unsloth_agents_by_model(None);
+            // Most recently used first; the top-level fields describe it, so
+            // clients that know one server keep working.
+            let statuses = manager.unsloth_manager().statuses().await;
+            let servers: Vec<serde_json::Value> = statuses
+                .iter()
+                .map(|status| {
+                    serde_json::json!({
+                        "repoId": status.repo_id,
+                        "port": status.port,
+                        "pid": status.pid,
+                        "uptimeSecs": status.uptime_secs,
+                        "phase": status.phase,
+                        "cpuPercent": status.cpu_percent,
+                        "memoryBytes": status.memory_bytes,
+                        "attachedAgentCount": by_model.get(&status.repo_id).copied().unwrap_or(0),
+                    })
+                })
+                .collect();
+            match statuses.first() {
                 Some(status) => Ok(serde_json::json!({
                     "running": true,
                     "repoId": status.repo_id,
@@ -18973,22 +21440,68 @@ impl WorkspaceApi for Services {
                     "cpuPercent": status.cpu_percent,
                     "memoryBytes": status.memory_bytes,
                     "attachedAgentCount": attached_agent_count,
+                    "servers": servers,
+                    "stopByModel": true,
                 })),
                 None => Ok(serde_json::json!({
                     "running": false,
                     "attachedAgentCount": attached_agent_count,
+                    "servers": [],
+                    "stopByModel": true,
                 })),
             }
         })
     }
 
-    fn unsloth_stop(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
+    fn unsloth_stop(&self, repo_id: Option<String>) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             let Some(manager) = self.agent_manager() else {
                 return Ok(serde_json::json!({ "stopped": false }));
             };
-            let stopped = manager.unsloth_manager().stop().await;
+            let pool = manager.unsloth_manager();
+            let stopped = match repo_id {
+                Some(repo_id) => pool.stop_model(&repo_id).await,
+                None => pool.stop_all().await,
+            };
             Ok(serde_json::json!({ "stopped": stopped }))
+        })
+    }
+
+    fn storage_status(&self, range_hours: Option<u32>) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let res = self.storage_status_op(range_hours).await?;
+            serde_json::to_value(res)
+                .map_err(|e| Error::Internal(format!("serialize storage.status: {e}")))
+        })
+    }
+
+    fn storage_scan(&self, force: bool) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let res = self.storage_scan_op(force)?;
+            serde_json::to_value(res)
+                .map_err(|e| Error::Internal(format!("serialize storage.scan: {e}")))
+        })
+    }
+
+    fn storage_delete(&self, item_ids: Vec<String>) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let res = self.storage_delete_op(item_ids).await?;
+            serde_json::to_value(res)
+                .map_err(|e| Error::Internal(format!("serialize storage.delete: {e}")))
+        })
+    }
+
+    fn storage_run_cleanup(
+        &self,
+        dry_run: bool,
+        include_archived_workspaces: Option<bool>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let res = self
+                .storage_run_cleanup_op(dry_run, include_archived_workspaces)
+                .await?;
+            serde_json::to_value(res)
+                .map_err(|e| Error::Internal(format!("serialize storage.runCleanup: {e}")))
         })
     }
 
@@ -19671,7 +22184,7 @@ impl WorkspaceApi for Services {
         request_id: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
-        let registry = self.search_cancels.clone();
+        let registry = (*self.search_cancels).clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             let mut opts = search_ops::parse_opts(opts)?;
@@ -19717,7 +22230,7 @@ impl WorkspaceApi for Services {
         request_id: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
-        let registry = self.search_cancels.clone();
+        let registry = (*self.search_cancels).clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             let request_id = request_id.unwrap_or_else(intent_search::mint_request_id);
@@ -19753,7 +22266,7 @@ impl WorkspaceApi for Services {
     }
 
     fn search_cancel(&self, request_id: String) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let registry = self.search_cancels.clone();
+        let registry = (*self.search_cancels).clone();
         Box::pin(async move {
             // Idempotent: cancelling an unknown/finished id is a no-op success.
             // A collaborator cancels only searches it started (the id is
@@ -19776,7 +22289,7 @@ impl WorkspaceApi for Services {
         request_id: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
-        let registry = self.search_cancels.clone();
+        let registry = (*self.search_cancels).clone();
         let services = self.clone();
         Box::pin(async move {
             if let Some(ws) = workspace_id.as_ref() {
@@ -19847,7 +22360,7 @@ impl WorkspaceApi for Services {
         request_id: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
-        let registry = self.search_cancels.clone();
+        let registry = (*self.search_cancels).clone();
         let services = self.clone();
         Box::pin(async move {
             if let Some(ws) = workspace_id.as_ref() {
@@ -19991,8 +22504,8 @@ impl WorkspaceApi for Services {
         request_id: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
-        let registry = self.search_cancels.clone();
-        let engine = self.context_engine.clone();
+        let registry = (*self.search_cancels).clone();
+        let engine = (*self.context_engine).clone();
         let services = self.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
@@ -20134,8 +22647,57 @@ impl WorkspaceApi for Services {
             // auto-commit) never sees the agent's edit. FE/user writes (no
             // agent caller) stay unattributed.
             if let Some(agent) = caller_agent_id.as_ref() {
-                record_agent_file_mutation(&store, &workspace_id, agent, &root, &path, "modified")
-                    .await;
+                let default_provider =
+                    crate::agent_session::derived_default_provider(&self.effective_settings());
+                record_agent_file_mutation(
+                    &store,
+                    &workspace_id,
+                    agent,
+                    default_provider.as_deref(),
+                    &root,
+                    &path,
+                    "modified",
+                )
+                .await;
+            }
+            Ok(result)
+        })
+    }
+
+    fn file_create_bytes(
+        &self,
+        workspace_id: WorkspaceId,
+        path: String,
+        content: Vec<u8>,
+        caller_agent_id: Option<AgentId>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let store = self.store.clone();
+        Box::pin(async move {
+            let _mutation = self.workspace_mutations.enter(&workspace_id)?;
+            self.require_member(&workspace_id).await?;
+            self.refuse_if_retired(&workspace_id).await?;
+            let root = file_ops::resolve_root(
+                &store,
+                &workspace_id,
+                caller_agent_id.as_ref(),
+                self.chief_cwd_root.as_deref(),
+            )
+            .await;
+            let result = file_ops::create_bytes(&root, &path, &content)?;
+            // Attribution as for `file_write` (monorepo#939).
+            if let Some(agent) = caller_agent_id.as_ref() {
+                let default_provider =
+                    crate::agent_session::derived_default_provider(&self.effective_settings());
+                record_agent_file_mutation(
+                    &store,
+                    &workspace_id,
+                    agent,
+                    default_provider.as_deref(),
+                    &root,
+                    &path,
+                    "added",
+                )
+                .await;
             }
             Ok(result)
         })
@@ -20192,8 +22754,18 @@ impl WorkspaceApi for Services {
             // Attribution (monorepo#939): agent-context deletes land on
             // `tracked_changes` like the ACP `file:changed` delete action does.
             if let Some(agent) = caller_agent_id.as_ref() {
-                record_agent_file_mutation(&store, &workspace_id, agent, &root, &path, "deleted")
-                    .await;
+                let default_provider =
+                    crate::agent_session::derived_default_provider(&self.effective_settings());
+                record_agent_file_mutation(
+                    &store,
+                    &workspace_id,
+                    agent,
+                    default_provider.as_deref(),
+                    &root,
+                    &path,
+                    "deleted",
+                )
+                .await;
             }
             Ok(result)
         })
@@ -20268,11 +22840,14 @@ impl WorkspaceApi for Services {
                             "file.rename: attributing a large directory move"
                         );
                     }
+                    let default_provider =
+                        crate::agent_session::derived_default_provider(&self.effective_settings());
                     for rel in moved {
                         record_agent_file_mutation(
                             &store,
                             &workspace_id,
                             agent,
+                            default_provider.as_deref(),
                             &root,
                             &format!("{old_path}/{rel}"),
                             "deleted",
@@ -20282,6 +22857,7 @@ impl WorkspaceApi for Services {
                             &store,
                             &workspace_id,
                             agent,
+                            default_provider.as_deref(),
                             &root,
                             &format!("{new_path}/{rel}"),
                             "added",
@@ -20289,10 +22865,13 @@ impl WorkspaceApi for Services {
                         .await;
                     }
                 } else {
+                    let default_provider =
+                        crate::agent_session::derived_default_provider(&self.effective_settings());
                     record_agent_file_mutation(
                         &store,
                         &workspace_id,
                         agent,
+                        default_provider.as_deref(),
                         &root,
                         &old_path,
                         "deleted",
@@ -20302,6 +22881,7 @@ impl WorkspaceApi for Services {
                         &store,
                         &workspace_id,
                         agent,
+                        default_provider.as_deref(),
                         &root,
                         &new_path,
                         "added",
@@ -20445,7 +23025,7 @@ impl WorkspaceApi for Services {
             // holds the fence from its row flip through the folder sweep, so
             // placement (which creates `.intent/` dirs) can never recreate a
             // swept checkout.
-            let _archive = self.archive_fence.acquire(&workspace_id).await;
+            let _archive = self.archive_fence.acquire(&workspace_id).await?;
             self.refuse_if_retired(&workspace_id).await?;
             self.place_attachment_registered(
                 workspace_id,
@@ -20482,6 +23062,27 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn file_app_package_upload_begin(
+        &self,
+        file_name: String,
+        size_bytes: u64,
+        sha256: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            if matches!(
+                intent_core::current_caller(),
+                Some(intent_core::Caller::Agent { .. })
+            ) {
+                return Err(Error::Forbidden(
+                    intent_core::apps::forbidden::USER_ONLY.into(),
+                ));
+            }
+            Self::require_administrator("file.attachmentUpload.begin with purpose app-package")?;
+            self.file_app_package_upload_begin_op(file_name, size_bytes, sha256)
+                .await
+        })
+    }
+
     fn file_attachment_upload_chunk(
         &self,
         upload_id: String,
@@ -20512,6 +23113,11 @@ impl WorkspaceApi for Services {
         upload_id: String,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
+            // Any other caller sees an app-package upload as unknown.
+            if self.is_app_package_upload(&upload_id) && !attachment_upload::app_package_caller_ok()
+            {
+                return Ok(serde_json::json!({ "uploadId": upload_id, "aborted": false }));
+            }
             self.require_upload_member(&upload_id).await?;
             self.file_attachment_upload_abort_op(upload_id).await
         })
@@ -20632,6 +23238,23 @@ impl WorkspaceApi for Services {
         to: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(self.file_pull_here(workspace_id, caller_agent_id, from_agent_id, path, to))
+    }
+
+    fn file_publish(
+        &self,
+        workspace_id: WorkspaceId,
+        caller_agent_id: Option<AgentId>,
+        path: String,
+        original_name: Option<String>,
+        mime_type: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.file_publish_here(
+            workspace_id,
+            caller_agent_id,
+            path,
+            original_name,
+            mime_type,
+        ))
     }
 
     fn primitive_add_reference(
@@ -20769,6 +23392,42 @@ impl WorkspaceApi for Services {
         Box::pin(self.app_workspaces_search_op(workspace_id, search, repository))
     }
 
+    fn workspace_lineage(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.workspace_lineage_op(workspace_id))
+    }
+
+    fn cross_workspace_lineage_target(
+        &self,
+        workspace_id: WorkspaceId,
+        target_workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<Workspace>> {
+        Box::pin(self.lineage_relative_op(workspace_id, target_workspace_id, true))
+    }
+
+    fn cross_workspace_send(
+        &self,
+        workspace_id: WorkspaceId,
+        caller_agent_id: AgentId,
+        target_workspace_id: WorkspaceId,
+        target_agent_id: AgentId,
+        message: String,
+        priority: Option<String>,
+        message_id: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.cross_workspace_send_op(
+            workspace_id,
+            caller_agent_id,
+            target_workspace_id,
+            target_agent_id,
+            message,
+            priority,
+            message_id,
+        ))
+    }
+
     fn cross_workspace_list_notes(
         &self,
         workspace_id: WorkspaceId,
@@ -20778,7 +23437,7 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             self.require_member(&target_workspace_id).await?;
-            sibling_workspace_or_throw(&store, &workspace_id, &target_workspace_id).await?;
+            sibling_workspace_or_throw(self, &workspace_id, &target_workspace_id).await?;
             let notes = store.list_notes(&target_workspace_id).await?;
             let out: Vec<serde_json::Value> = notes
                 .into_iter()
@@ -20808,7 +23467,7 @@ impl WorkspaceApi for Services {
             self.require_member(&workspace_id).await?;
             self.require_member(&target_workspace_id).await?;
             let target =
-                sibling_workspace_or_throw(&store, &workspace_id, &target_workspace_id).await?;
+                sibling_workspace_or_throw(self, &workspace_id, &target_workspace_id).await?;
             let note = match store.get_note(&target_workspace_id, &note_id).await {
                 Ok(n) => n,
                 Err(Error::NotFound(_)) => {
@@ -20931,6 +23590,12 @@ impl WorkspaceApi for Services {
                 paginate: Option<bool>,
                 page_token: Option<String>,
             ) -> BoxFuture<'_, Result<serde_json::Value>> => script_output;
+            fn script_output_cursor(
+                &self,
+                workspace_id: WorkspaceId,
+                script_id: String,
+                max_lines: Option<i64>,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => script_output_cursor;
             fn script_status(&self, workspace_id: WorkspaceId, script_id: String)
                 -> BoxFuture<'_, Result<serde_json::Value>> => script_status;
             fn script_machine_run(
@@ -21018,6 +23683,10 @@ impl WorkspaceApi for Services {
                 &self,
                 workspace_id: WorkspaceId,
             ) -> BoxFuture<'_, Result<Vec<intent_core::BrowserTab>>> => browser_list_tabs;
+            fn browser_list_hosted_tabs(
+                &self,
+                host: ClientId,
+            ) -> BoxFuture<'_, Result<Vec<intent_core::BrowserTab>>> => browser_list_hosted_tabs;
             fn browser_upsert_tab(
                 &self,
                 host: ClientId,
@@ -21061,7 +23730,7 @@ impl WorkspaceApi for Services {
         let this = self.clone();
         Box::pin(async move {
             let mut list = store.list_workspaces(filter).await?;
-            this.finish_workspace_list(&mut list, filter, true).await?;
+            this.finish_workspace_list(&mut list, true).await?;
             Ok(list)
         })
     }
@@ -21082,7 +23751,7 @@ impl WorkspaceApi for Services {
             // `taskStats` (counting query, no note-body hydration),
             // and `displayStatus` (same derivation as the enriched path).
             let mut list = store.list_workspaces(filter).await?;
-            this.finish_workspace_list(&mut list, filter, false).await?;
+            this.finish_workspace_list(&mut list, false).await?;
             Ok(list)
         })
     }
@@ -21126,7 +23795,7 @@ impl WorkspaceApi for Services {
             let last_scanned = list
                 .last()
                 .map(|ws| crate::pagination::encode_keyset_token(&scope, &ws.created_at, &ws.id.0));
-            this.finish_workspace_list(&mut list, filter, !lite).await?;
+            this.finish_workspace_list(&mut list, !lite).await?;
             let kept = crate::pagination::fit_rows_to_budget(
                 &list,
                 intent_core::WORKSPACE_LIST_BUDGET_BYTES,
@@ -21311,7 +23980,7 @@ impl WorkspaceApi for Services {
         }
         let native_checkout = repository_native_wire::checkout::create::prepare(self, &input);
         let store = self.store.clone();
-        let worktree_locks = self.worktree_locks.clone();
+        let worktree_locks = (*self.worktree_locks).clone();
         let workspaces_root = self.workspaces_root.clone();
         let bus = self.event_bus.clone();
         let services = self.clone();
@@ -21348,6 +24017,9 @@ impl WorkspaceApi for Services {
             };
             // Creation is host-wide and must also work before any workspace exists.
             boxed_await(|| services.require_workspace_creator("workspace.create")).await?;
+            // workspace.md "Local folders on an orchestrator": refused
+            // before any side effect.
+            boxed_await(|| services.refuse_local_folder_on_orchestrator(&input)).await?;
             // Proposal origin (PROTOCOL §5.1, intent-hq/intent#8086): shape
             // `-32602`s here, before any side effect; resolved after success.
             // Boxed like the create op below: inlining these futures grows
@@ -21391,7 +24063,7 @@ impl WorkspaceApi for Services {
             // (stored result, op skipped) is distinguishable afterwards.
             let executed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let executed_op = executed.clone();
-            let inflight = services.idempotency_inflight.clone();
+            let inflight = Arc::clone(&services.idempotency_inflight);
             let result = boxed_await(|| with_idempotency(
                 &inflight,
                 &store,
@@ -21406,6 +24078,10 @@ impl WorkspaceApi for Services {
                     let store = op_store;
                     let now = now_iso();
                     let mut input = input;
+                    // Workspace lineage (§5.1): validated here, inside the
+                    // idempotent op and before any side effect, so a replay
+                    // returns its stored result even once the parent is gone.
+                    boxed_await(|| services.validate_create_parent(&mut input)).await?;
                     let create_origin = input.origin.take();
                     // Request-shape `-32602`s run here, BEFORE any state
                     // change (row / metadata file / event / spec note /
@@ -21661,16 +24337,18 @@ impl WorkspaceApi for Services {
                     // tombstone, or leftover directory) so the on-disk
                     // directory reflects intent and deleted ids are never
                     // recycled.
-                    let id = boxed_await(|| {
+                    let id_reservation = boxed_await(|| {
                         derive_workspace_id(
                             &store,
                             planned_initial_agent
                                 .as_ref()
                                 .and_then(|(_, prompt, _)| prompt.as_deref()),
                             &workspaces_root,
+                            &services.in_flight_workspace_ids,
                         )
                     })
                     .await;
+                    let id = id_reservation.id.clone();
                     if let Some(checkout) = &native_checkout {
                         boxed_await(|| checkout.current()).await?;
                         checkout.configure(&mut input, &workspaces_root, &id)?;
@@ -21806,6 +24484,7 @@ impl WorkspaceApi for Services {
                                     github_git_token_for_url(
                                         services.settings_registry.as_deref(),
                                         url,
+                                        services.secret_source(),
                                     )
                                 })
                                 .await;
@@ -22007,6 +24686,7 @@ impl WorkspaceApi for Services {
                                 github_git_token_for_url(
                                     services.settings_registry.as_deref(),
                                     url,
+                                    services.secret_source(),
                                 )
                             })
                             .await;
@@ -22222,7 +24902,16 @@ impl WorkspaceApi for Services {
                     let mut pr_derived_branch = false;
                     if let Some(link) = pr_link.as_ref() {
                         let source_control = services.source_control.clone();
-                        match boxed_await(|| pr_ops::resolve_source_control(source_control))
+                        let api_base = services.github_api_base_uri.clone();
+                        let secrets = services.secret_source();
+                        match boxed_await(|| async move {
+                            pr_ops::resolve_source_control(
+                                source_control,
+                                api_base.as_deref(),
+                                &secrets,
+                            )
+                            .await
+                        })
                             .await
                         {
                             Ok(sc) => {
@@ -22447,6 +25136,10 @@ impl WorkspaceApi for Services {
                         // as absent so the wire shape omits it (§5.1).
                         context_links: input.context_links.filter(|l| !l.is_empty()),
                         plain_folder: plain_target.is_some(),
+                        parent_workspace_id: input
+                            .parent_workspace_id
+                            .take()
+                            .map(WorkspaceId::from_string),
                         // `activity` is derived (§9.9) and the card aggregates
                         // are computed on the list/get emit path only.
                         ..Default::default()
@@ -22593,6 +25286,7 @@ impl WorkspaceApi for Services {
                                     github_git_token(
                                         services.settings_registry.as_deref(),
                                         &cache_path,
+                                        services.secret_source(),
                                     )
                                 })
                                 .await
@@ -22790,6 +25484,7 @@ impl WorkspaceApi for Services {
                                         github_git_token(
                                             services.settings_registry.as_deref(),
                                             &repo_dir,
+                                            services.secret_source(),
                                         )
                                     })
                                     .await
@@ -22898,6 +25593,7 @@ impl WorkspaceApi for Services {
                                         github_git_token(
                                             services.settings_registry.as_deref(),
                                             &repo_dir,
+                                            services.secret_source(),
                                         )
                                     })
                                     .await;
@@ -23132,7 +25828,8 @@ impl WorkspaceApi for Services {
                     // Provisioning is done in every mode; the remaining work
                     // (row insert, spec seed, initial agent) is fast local
                     // bookkeeping — the unified scale's last milestone before
-                    // the wrapper's terminal `complete 100` + done.
+                    // the wrapper's terminal `complete 100` + done, except a
+                    // placed initial agent's start, reported as `agent 97`.
                     if let Some(reporter) = progress.as_deref() {
                         boxed_await(|| {
                             reporter.milestone("finalizing", 95, "Finalizing workspace...")
@@ -23350,6 +26047,7 @@ impl WorkspaceApi for Services {
                             )
                         })
                         .await;
+                        services.kick_auto_start(&ws.id, true);
                     }
                     let mut initial_agent = None;
                     let mut notice = None;
@@ -23370,6 +26068,16 @@ impl WorkspaceApi for Services {
                         // `baseRef` (agent.create parity: worktree, else the
                         // repository path).
                         let snapshot_wp = crate::git_ops::worktree_path(&ws);
+                        // A placed initial agent (every one on an
+                        // orchestrator) starts on its machine before the
+                        // create returns: report that step (PROTOCOL §6.5
+                        // `agent`) so the wait is not shown as finalizing.
+                        if let (Some(reporter), Some(view)) =
+                            (progress.as_deref(), plan.remote.as_ref())
+                        {
+                            let message = format!("Starting agent on {}...", view.node_name);
+                            boxed_await(|| reporter.milestone("agent", 97, &message)).await;
+                        }
                         let base_error =
                             boxed_await(|| {
                                 services.pin_remote_base_commit(
@@ -23380,6 +26088,30 @@ impl WorkspaceApi for Services {
                             })
                             .await;
                         let remote_view = plan.remote.clone();
+                        // The initial prompt is the creator's first message
+                        // and names its full sender like every later one (the
+                        // owner's text stays byte-identical). Resolved before
+                        // the agent row is persisted so a lookup failure
+                        // cannot strand it.
+                        let has_prompt = prompt.is_some();
+                        let mut prompt_text = prompt.unwrap_or_default();
+                        let sender = TurnSender::current();
+                        let message_metadata = match boxed_await(|| {
+                            services.attribute_turn_sender(
+                                &sender,
+                                TurnTarget::Workspace(&ws.id),
+                                TurnText::Caller(&mut prompt_text),
+                                None,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(metadata) => metadata,
+                            Err(e) => {
+                                record_setup_skipped(&services.workspace_setup_states, &ws.id);
+                                return Err(e);
+                            }
+                        };
                         // On that infrastructure failure the create returns
                         // before the setup task below is scheduled, so the
                         // already-inserted row would otherwise read `pending`
@@ -23446,30 +26178,10 @@ impl WorkspaceApi for Services {
                         // delegate path — the agent holds
                         // `AgentSession.initial_message` for resume.
                         let has_content = !launch_failed
-                            && (prompt.is_some()
+                            && (has_prompt
                                 || created_image_blocks.is_some()
                                 || created_file_blocks.is_some());
                         if has_content {
-                            let prompt_text = prompt.unwrap_or_default();
-                            // Principal stamp (multiplayer w2): the initial
-                            // prompt is the creating human's first message,
-                            // stamped with the bound wire caller exactly like
-                            // `agent.sendMessage` (an agent / daemon caller
-                            // stamps nothing). Stamping an absent payload
-                            // cannot fail, so this never strands the row
-                            // persisted above; the setup record is settled
-                            // defensively all the same.
-                            let message_metadata =
-                                match crate::principal_ops::stamp_principal_attribution(None) {
-                                    Ok(metadata) => metadata,
-                                    Err(e) => {
-                                        record_setup_skipped(
-                                            &services.workspace_setup_states,
-                                            &ws.id,
-                                        );
-                                        return Err(e);
-                                    }
-                                };
                             let options = crate::agent_manager::TurnOptions {
                                 image_blocks: created_image_blocks.clone(),
                                 file_blocks: created_file_blocks.clone(),
@@ -23529,7 +26241,8 @@ impl WorkspaceApi for Services {
                         boxed_await(|| checkout.current()).await?;
                     }
                     let bus_for_setup = self.event_bus.clone();
-                    let setup_states = self.workspace_setup_states.clone();
+                    let setup_states = (*self.workspace_setup_states).clone();
+                    let services_for_setup = self.clone();
                     if let (Some(worktree_path_buf), Some(script)) =
                         (setup_worktree, effective_setup_script)
                     {
@@ -23582,6 +26295,9 @@ impl WorkspaceApi for Services {
                                 ),
                             )
                             .await;
+                            if ran_script && exit_code == Some(0) {
+                                services_for_setup.kick_auto_start(&workspace_id, true);
+                            }
                         });
                     }
                     Ok(WorkspaceCreateResult {
@@ -23692,6 +26408,11 @@ impl WorkspaceApi for Services {
         if let Some(raw) = normalised.status_message.as_deref() {
             if raw.trim().is_empty() {
                 normalised.status_message = Some(String::new());
+                // A cleared status message also clears the declared
+                // `workDone` flag (§5.1), unless this call sets it.
+                if normalised.work_done != Some(true) {
+                    normalised.work_done = Some(false);
+                }
             }
         }
         // A whitespace/empty `statusImageAssetId` persists as a clear (the
@@ -23753,6 +26474,7 @@ impl WorkspaceApi for Services {
                 || update.active_pull_request.is_some()
                 || update.pull_requests.is_some();
             let attention_changed = update.attention.is_some();
+            let work_done_update = normalised.work_done;
             let repository_path_changed = update.repository_path.is_some();
             let mut ws = if id.is_chief() {
                 chief_workspace()
@@ -23809,6 +26531,10 @@ impl WorkspaceApi for Services {
             // Auto-archive opt-out (§5.1): missing leaves it untouched.
             if let Some(v) = update.auto_archive_disabled {
                 ws.auto_archive_disabled = v;
+            }
+            let work_done_changed = work_done_update.is_some_and(|v| v != ws.work_done);
+            if let Some(v) = work_done_update {
+                ws.work_done = v;
             }
             if let Some(v) = update.branch {
                 ws.branch = v;
@@ -23903,7 +26629,7 @@ impl WorkspaceApi for Services {
                 // Derive `activity` from live agent state (§9.9) so the mutation
                 // response carries `agent_running` when agents are in-flight,
                 // not the stale default `idle` from the synthesized row.
-                ws.activity = this.workspace_activity(&ws.id);
+                ws.activity = this.reply_activity(&ws.id).await;
             } else {
                 ws.branch = store
                     .update_workspace_with_branch(&ws, branch_update.as_deref())
@@ -23940,7 +26666,7 @@ impl WorkspaceApi for Services {
                     // Derive `activity` from live agent state (§9.9) so the mutation
                     // response carries `agent_running` when agents are in-flight,
                     // not the stale default `idle` from the persisted row.
-                    ws.activity = this.workspace_activity(&ws.id);
+                    ws.activity = this.reply_activity(&ws.id).await;
                 }
                 if repository_path_changed {
                     this.spawn_repository_owner_backfill(std::slice::from_ref(&ws));
@@ -23966,7 +26692,7 @@ impl WorkspaceApi for Services {
             // recompute-and-compare after the persist so the transition
             // emits (§6.5). Chief is skipped — virtual, never listed,
             // nothing derives.
-            if !ws.id.is_chief() && (pr_fields_changed || attention_changed) {
+            if !ws.id.is_chief() && (pr_fields_changed || attention_changed || work_done_changed) {
                 this.maybe_emit_display_status_changed(&ws.id).await;
             }
             this.attach_workspace_membership(&mut ws).await;
@@ -24007,9 +26733,11 @@ impl WorkspaceApi for Services {
                 delete_grace::PendingDeleteSubject::Workspace(id.clone()),
                 undo_delay_ms,
                 move |claim| intent_core::with_caller(intent_core::Caller::Daemon, async move {
-                    if let Err(e) = timer_services.delete_workspace_with_claim(timer_id.clone(), Some(claim)).await {
+                    let result = timer_services.delete_workspace_with_claim(timer_id.clone(), Some(claim)).await;
+                    if let Err(e) = &result {
                         tracing::warn!(workspace = %timer_id.as_str(), error = %e, "scheduled workspace delete failed at commit");
                     }
+                    delete_grace::commit_outcome(&result)
                 }),
             ).await?;
             let delete_at = scheduled.delete_at;
@@ -24240,6 +26968,11 @@ impl WorkspaceApi for Services {
             self.require_host_execution("workspace.initializeRepository")
                 .await?;
             let repo_path = PathBuf::from(&path);
+            if !repo_path.is_absolute() {
+                return Err(Error::InvalidParams(format!(
+                    "path must be absolute: {path}"
+                )));
+            }
             tokio::task::spawn_blocking(move || initialize_repository_blocking(&repo_path))
                 .await
                 .map_err(|e| Error::Internal(format!("initialize_repository task failed: {e}")))?
@@ -24287,7 +27020,7 @@ impl WorkspaceApi for Services {
             // Derive `activity` from live agent state (§9.9) so the mutation
             // response carries `agent_running` when agents are in-flight,
             // not the stale default `idle` from the persisted row.
-            ws.activity = this.workspace_activity(&ws.id);
+            ws.activity = this.reply_activity(&ws.id).await;
             this.attach_workspace_membership(&mut ws).await;
             Ok(ws)
         })
@@ -24371,7 +27104,7 @@ impl WorkspaceApi for Services {
             // Derive `activity` from live agent state (§9.9) so the mutation
             // response carries `agent_running` when agents are in-flight,
             // not the stale default `idle` from the persisted row.
-            ws.activity = this.workspace_activity(&ws.id);
+            ws.activity = this.reply_activity(&ws.id).await;
             this.attach_workspace_membership(&mut ws).await;
             Ok(ws)
         })
@@ -24538,27 +27271,53 @@ impl WorkspaceApi for Services {
                     )));
                 }
             }
-            // Write, announce and read back under one gate: two racing
-            // setters would otherwise publish deltas in the opposite order of
-            // their commits, or echo the other's pin in their own reply. The
-            // delta carries the read-back committed value, not the requested
-            // one, and the reply is built from the same committed state.
+            // The pin and its self-sufficient `workspace:updated` delta
+            // (§6.5; `null` spells a cleared pin so clients can drop their
+            // copy) commit in one transaction, and the store hands the delta
+            // to the bus after the commit, in seq order. So the event log's
+            // order is the pins' commit order across every process of the
+            // tenant, and a subscriber that reads the pin on the delta sees
+            // it. The gate keeps this process's setters' replies and tab
+            // migrations in commit order.
             let _gate = self.browser_client_pin_gate.lock().await;
-            store
-                .set_workspace_browser_client(&id, client_id.as_ref())
-                .await?;
-            self.desktop.assignment_changed(&id);
-            let committed = store.workspace_browser_client(&id).await?;
-            // Self-sufficient `workspace:updated` delta (§6.5); `null`
-            // spells a cleared pin so clients can drop their copy.
-            let change = committed
+            let change = client_id
                 .as_ref()
                 .map_or(serde_json::Value::Null, |c| c.as_str().into());
-            publish_event(
-                bus.as_ref(),
-                workspace_updated_event(&id, &serde_json::json!({ "browserClientId": change })),
-            )
-            .await;
+            let delta =
+                workspace_updated_event(&id, &serde_json::json!({ "browserClientId": change }));
+            if let Some(bus) = bus.as_ref().filter(|_| !id.is_home_record()) {
+                let delta = bus.prepare_append(&delta).await?;
+                let hand_off = Arc::new(PinHandOff {
+                    bus: bus.clone(),
+                    desktop: (*self.desktop).clone(),
+                    workspace: id.clone(),
+                });
+                store
+                    .set_workspace_browser_client_with_event(
+                        &id,
+                        client_id.as_ref(),
+                        &delta,
+                        hand_off,
+                    )
+                    .await?;
+            } else {
+                // No bus to hand off to, or a machine's home record, whose
+                // events are never stored: write the pin alone and publish
+                // as before.
+                store
+                    .set_workspace_browser_client(&id, client_id.as_ref())
+                    .await?;
+                self.desktop.assignment_changed(&id);
+                publish_event(bus.as_ref(), delta).await;
+            }
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(park) = &self.browser_pin_park {
+                park.pause().await;
+            }
+            // Migrate to the pin in effect now: another process's setter may
+            // have replaced this one since it committed.
+            let committed = store.workspace_browser_client(&id).await?;
+            self.park_write_step("browser_pin_migrate").await;
             // Driving-client switch (REV-2 Model 10): every claimed tab of the
             // workspace follows the new pin; one `browser:tab-updated` per
             // moved tab. Clearing the pin moves nothing — the driving client
@@ -24886,9 +27645,8 @@ impl WorkspaceApi for Services {
             //
             // Every other reseed failure stays best-effort so `note.list`
             // never regresses from Ok(_) to Err on transient conditions the
-            // caller cannot act on — e.g. the check-then-insert race between
-            // concurrent list callers (whichever loses the insert would trip
-            // the unique constraint) — except when the failure was itself
+            // caller cannot act on (concurrent list callers race only the
+            // insert-if-absent, which the loser skips) — except when the failure was itself
             // caused by the workspace vanishing mid-reseed (see the re-check
             // below). Log-warn and fall through to `store.list_notes`, which
             // returns the freshly-seeded row when the winning insert already
@@ -24963,9 +27721,21 @@ impl WorkspaceApi for Services {
             if let Some(content) = input.content.as_deref() {
                 note_ops::reject_numbered_read_presentation(content)?;
             }
+            let rewritten_content = match input.content {
+                Some(content) => Some(
+                    services
+                        .rewrite_remote_artifact_links_in_text(
+                            &workspace_id,
+                            caller_agent_id.as_ref(),
+                            content,
+                        )
+                        .await,
+                ),
+                None => None,
+            };
             let ws_scope = workspace_id.0.clone();
             let op_store = store.clone();
-            let inflight = services.idempotency_inflight.clone();
+            let inflight = Arc::clone(&services.idempotency_inflight);
             with_idempotency(
                 &inflight,
                 &store,
@@ -24979,7 +27749,7 @@ impl WorkspaceApi for Services {
                         id: NoteId::new(),
                         workspace_id,
                         title: input.title,
-                        content: new_note_content(input.content),
+                        content: new_note_content(rewritten_content),
                         content_type: ContentType::Markdown,
                         tags: input.tags.unwrap_or_default(),
                         is_pinned: false,
@@ -24999,6 +27769,17 @@ impl WorkspaceApi for Services {
                         &note.workspace_id.clone(),
                         &note.id.clone(),
                     );
+                    publish_event(
+                        bus.as_ref(),
+                        note_change_event(
+                            &note.workspace_id,
+                            &note.id,
+                            &note.title,
+                            NOTE_CREATED,
+                            "create",
+                        ),
+                    )
+                    .await;
                     let mut note = note;
                     let outcome = services
                         .auto_convert_task_blocks_after_write(
@@ -25011,17 +27792,6 @@ impl WorkspaceApi for Services {
                     if let Some(refetched) = outcome.refetched_note {
                         note = refetched;
                     }
-                    publish_event(
-                        bus.as_ref(),
-                        note_change_event(
-                            &note.workspace_id,
-                            &note.id,
-                            &note.title,
-                            NOTE_CREATED,
-                            "create",
-                        ),
-                    )
-                    .await;
                     Ok(NoteCreateResult {
                         note,
                         converted_count: outcome.converted_count,
@@ -25051,7 +27821,6 @@ impl WorkspaceApi for Services {
                 note_ops::reject_numbered_read_presentation(content)?;
             }
             let caller_expected_version = input.expected_version;
-            let mut expected_version = caller_expected_version;
             // content present → raw full set; otherwise title/tags metadata.
             let content_changed = input.content.is_some();
             // Both arms hold the note's lane from this read through the
@@ -25061,86 +27830,132 @@ impl WorkspaceApi for Services {
             // older copy or burn a laned writer's bounded retries.
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let mut note = fetch_note(&store, &workspace_id, &note_id).await?;
-            if let (true, Some(base)) = (content_changed, input.base_content_bytes) {
-                // Truncated-read write guard, after the strict
-                // `expectedVersion` check (a stale value is `-32005` first).
-                // The persist below is then gated on the rev just checked, so
-                // a write landing in between cannot be overwritten unseen.
-                if expected_version.is_some_and(|v| v != note.rev) {
-                    let current = serde_json::to_value(&note)
-                        .map_err(|e| Error::Internal(format!("encode current note failed: {e}")))?;
-                    return Err(Error::Conflict { current });
-                }
-                let stored = u64::try_from(note.content.len()).unwrap_or(u64::MAX);
-                if stored != base {
-                    return Err(Error::ContentBaseMismatch {
-                        base_content_bytes: base,
-                        resolved_base_bytes: Some(stored),
-                    });
-                }
-                expected_version = Some(note.rev);
-            }
             let mut reanchor_plan: Option<ReanchorPlan> = None;
-            if let Some(content) = input.content {
-                // Plain versioned write: a stale `expectedVersion` surfaces
-                // `-32005` from `update_note_versioned` below; only
-                // `note.setContent` merges.
-                // Comment anchor recovery mirrors reference `updateNote`: run
-                // the new markdown through `recoverAllPartialAnchors` before
-                // persisting so surviving-partial anchors are repaired and
-                // unrecoverable ones are stripped + flipped to orphaned.
-                let mut plan =
-                    reanchor_note_comments(&store, &workspace_id, &note_id, content).await?;
-                note.content = std::mem::take(&mut plan.content);
-                reanchor_plan = Some(plan);
-            } else {
-                if let Some(title) = input.title {
-                    note.title = title;
-                }
-                if let Some(tags) = input.tags {
-                    note.tags = tags;
-                }
-            }
-            note.updated_at = now_iso();
-            if content_changed {
-                // FE-only `note.update`: no caller-agent context on this arm
-                // (transport router path), so the version author is the user.
-                match persist_note_content(
-                    &store,
-                    &write_lane,
-                    &note,
-                    expected_version,
-                    &user_version_author(),
-                )
-                .await
-                {
-                    // A guarded write the caller sent without
-                    // `expectedVersion` lost the rev gate pinned above: a
-                    // concurrent writer changed the note after the size
-                    // check, which the contract reports as a base mismatch.
-                    Err(Error::Conflict { current }) if caller_expected_version.is_none() => {
-                        if let Some(base) = input.base_content_bytes {
-                            let resolved = current
-                                .get("content")
-                                .and_then(serde_json::Value::as_str)
-                                .map(|c| u64::try_from(c.len()).unwrap_or(u64::MAX));
+            // Without `expectedVersion`, another process's write of the note
+            // between the read and the write is re-read and the write run
+            // again on top (`retry_metadata_conflict`); a caller's
+            // `expectedVersion` stays a compare-and-swap.
+            let mut attempt = 1;
+            if let Some(content) = input.content.as_deref() {
+                loop {
+                    let mut expected_version = caller_expected_version;
+                    if let Some(base) = input.base_content_bytes {
+                        // Truncated-read write guard, after the strict
+                        // `expectedVersion` check (a stale value is `-32005`
+                        // first). The persist below is then gated on the rev
+                        // just checked, so a write landing in between cannot
+                        // be overwritten unseen; a retry re-checks the base
+                        // against the re-read text.
+                        if expected_version.is_some_and(|v| v != note.rev) {
+                            let current = serde_json::to_value(&note).map_err(|e| {
+                                Error::Internal(format!("encode current note failed: {e}"))
+                            })?;
+                            return Err(Error::Conflict { current });
+                        }
+                        let stored = u64::try_from(note.content.len()).unwrap_or(u64::MAX);
+                        if stored != base {
                             return Err(Error::ContentBaseMismatch {
                                 base_content_bytes: base,
-                                resolved_base_bytes: resolved,
+                                resolved_base_bytes: Some(stored),
                             });
                         }
-                        return Err(Error::Conflict { current });
+                        expected_version = Some(note.rev);
                     }
-                    other => {
-                        other?;
+                    // Plain versioned write: a stale `expectedVersion`
+                    // surfaces `-32005` from the persist below; only
+                    // `note.setContent` merges. Comment anchor recovery
+                    // mirrors reference `updateNote`: run the new markdown
+                    // through `recoverAllPartialAnchors` before persisting so
+                    // surviving-partial anchors are repaired and
+                    // unrecoverable ones are stripped + flipped to orphaned.
+                    let mut plan =
+                        reanchor_note_comments(&store, &workspace_id, &note_id, content.to_owned())
+                            .await?;
+                    note.content = std::mem::take(&mut plan.content);
+                    note.updated_at = now_iso();
+                    self.park_note_content_write(attempt).await;
+                    // FE-only `note.update`: no caller-agent context on this
+                    // arm (transport router path), so the version author is
+                    // the user.
+                    match persist_note_content(
+                        &store,
+                        &write_lane,
+                        &note,
+                        expected_version,
+                        &user_version_author(),
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            reanchor_plan = Some(plan);
+                            break;
+                        }
+                        Err(e)
+                            if retry_metadata_conflict(
+                                &e,
+                                caller_expected_version.is_some(),
+                                attempt,
+                                "note.update",
+                                &note_id,
+                            ) =>
+                        {
+                            attempt += 1;
+                            note = fetch_note(&store, &workspace_id, &note_id).await?;
+                        }
+                        // A guarded write the caller sent without
+                        // `expectedVersion` that still lost the rev gate
+                        // after its retries reports a base mismatch, as it
+                        // did before the retries: the base it measured kept
+                        // moving under it.
+                        Err(Error::Conflict { current }) if caller_expected_version.is_none() => {
+                            if let Some(base) = input.base_content_bytes {
+                                let resolved = current
+                                    .get("content")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(|c| u64::try_from(c.len()).unwrap_or(u64::MAX));
+                                return Err(Error::ContentBaseMismatch {
+                                    base_content_bytes: base,
+                                    resolved_base_bytes: resolved,
+                                });
+                            }
+                            return Err(Error::Conflict { current });
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
             } else {
                 // Metadata-scoped: never rewrites the stored content, and
                 // the lane keeps any text writer out until the re-fetch.
-                store
-                    .update_note_metadata_versioned(&write_lane, &note, expected_version)
-                    .await?;
+                apply_title_and_tags(&mut note, input.title.as_ref(), input.tags.as_ref());
+                note.updated_at = now_iso();
+                loop {
+                    self.park_note_metadata_write(attempt).await;
+                    match store
+                        .update_note_metadata_versioned(&write_lane, &note, caller_expected_version)
+                        .await
+                    {
+                        Ok(_) => break,
+                        Err(e)
+                            if retry_metadata_conflict(
+                                &e,
+                                caller_expected_version.is_some(),
+                                attempt,
+                                "note.update",
+                                &note_id,
+                            ) =>
+                        {
+                            attempt += 1;
+                            note = fetch_note(&store, &workspace_id, &note_id).await?;
+                            apply_title_and_tags(
+                                &mut note,
+                                input.title.as_ref(),
+                                input.tags.as_ref(),
+                            );
+                            note.updated_at = now_iso();
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
             }
             // Return the row as committed — the bumped `rev` and the stored
             // `updated_at` — rather than the pre-write copy
@@ -25203,16 +28018,68 @@ impl WorkspaceApi for Services {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
             note_ops::reject_numbered_read_presentation(&input.content)?;
+            let remote_agent = services
+                .auto_transfer_remote_agent(&workspace_id, caller_agent_id.as_ref())
+                .await;
+            let mut transfer_session = remote_agent.as_ref().map(|agent_id| {
+                crate::remote_artifacts::TransferSession::new(&services, &workspace_id, agent_id)
+            });
+            let precomputed = if let Some(session) = transfer_session.as_mut() {
+                if let Ok(snapshot) = fetch_note_peer(&store, &workspace_id, &note_id).await {
+                    if let Ok((raw_incoming, position)) = note_ops::apply_add(
+                        &snapshot.content,
+                        &input.content,
+                        input.heading.as_deref(),
+                        input.position.as_deref(),
+                    ) {
+                        let rewritten = session
+                            .rewrite_note_edit(&snapshot.content, &raw_incoming)
+                            .await;
+                        let added_length = crate::remote_artifacts::adjusted_char_len(
+                            input.content.chars().count(),
+                            raw_incoming.chars().count(),
+                            rewritten.chars().count(),
+                        );
+                        Some((snapshot.rev, rewritten, position, added_length))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // Resolved before taking the lane: it does not depend on the note.
             let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let (incoming, position) = note_ops::apply_add(
-                &note.content,
-                &input.content,
-                input.heading.as_deref(),
-                input.position.as_deref(),
-            )?;
+            let (incoming, position, added_length) = match precomputed {
+                Some((rev, rewritten, position, added_length)) if rev == note.rev => {
+                    (rewritten, position, added_length)
+                }
+                _ => {
+                    let (raw_incoming, position) = note_ops::apply_add(
+                        &note.content,
+                        &input.content,
+                        input.heading.as_deref(),
+                        input.position.as_deref(),
+                    )?;
+                    if let Some(session) = transfer_session.as_mut() {
+                        let rewritten = session
+                            .rewrite_note_edit(&note.content, &raw_incoming)
+                            .await;
+                        let added_length = crate::remote_artifacts::adjusted_char_len(
+                            input.content.chars().count(),
+                            raw_incoming.chars().count(),
+                            rewritten.chars().count(),
+                        );
+                        (rewritten, position, added_length)
+                    } else {
+                        (raw_incoming, position, input.content.chars().count())
+                    }
+                }
+            };
             let read_rev = note.rev;
             let MergedContentWrite {
                 note,
@@ -25268,7 +28135,7 @@ impl WorkspaceApi for Services {
             Ok(NoteAddResult {
                 ok: true,
                 note_id: note.id,
-                added_length: input.content.chars().count(),
+                added_length,
                 total_length,
                 position,
                 old_content,
@@ -25300,12 +28167,74 @@ impl WorkspaceApi for Services {
                 ));
             }
             note_ops::reject_numbered_read_presentation(&input.new)?;
+            let remote_agent = services
+                .auto_transfer_remote_agent(&workspace_id, caller_agent_id.as_ref())
+                .await;
+            let mut transfer_session = remote_agent.as_ref().map(|agent_id| {
+                crate::remote_artifacts::TransferSession::new(&services, &workspace_id, agent_id)
+            });
+            let precomputed = if let Some(session) = transfer_session.as_mut() {
+                if let Ok(snapshot) = fetch_note_peer(&store, &workspace_id, &note_id).await {
+                    if let Ok((raw_incoming, match_position, was_empty)) =
+                        note_ops::apply_edit(&snapshot.content, &input.old, &input.new)
+                    {
+                        let rewritten = session
+                            .rewrite_note_edit(&snapshot.content, &raw_incoming)
+                            .await;
+                        let new_text_length = crate::remote_artifacts::adjusted_char_len(
+                            input.new.chars().count(),
+                            raw_incoming.chars().count(),
+                            rewritten.chars().count(),
+                        );
+                        Some((
+                            snapshot.rev,
+                            rewritten,
+                            match_position,
+                            was_empty,
+                            new_text_length,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // Resolved before taking the lane: it does not depend on the note.
             let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let (incoming, match_position, was_empty) =
-                note_ops::apply_edit(&note.content, &input.old, &input.new)?;
+            let (incoming, match_position, was_empty, new_text_length) = match precomputed {
+                Some((rev, rewritten, match_position, was_empty, new_text_length))
+                    if rev == note.rev =>
+                {
+                    (rewritten, match_position, was_empty, new_text_length)
+                }
+                _ => {
+                    let (raw_incoming, match_position, was_empty) =
+                        note_ops::apply_edit(&note.content, &input.old, &input.new)?;
+                    if let Some(session) = transfer_session.as_mut() {
+                        let rewritten = session
+                            .rewrite_note_edit(&note.content, &raw_incoming)
+                            .await;
+                        let new_text_length = crate::remote_artifacts::adjusted_char_len(
+                            input.new.chars().count(),
+                            raw_incoming.chars().count(),
+                            rewritten.chars().count(),
+                        );
+                        (rewritten, match_position, was_empty, new_text_length)
+                    } else {
+                        (
+                            raw_incoming,
+                            match_position,
+                            was_empty,
+                            input.new.chars().count(),
+                        )
+                    }
+                }
+            };
             let read_rev = note.rev;
             let MergedContentWrite {
                 note,
@@ -25365,7 +28294,7 @@ impl WorkspaceApi for Services {
                 } else {
                     input.old.chars().count()
                 },
-                new_text_length: input.new.chars().count(),
+                new_text_length,
                 match_position,
                 old_content,
                 new_content: final_content,
@@ -25391,12 +28320,55 @@ impl WorkspaceApi for Services {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
             note_ops::reject_numbered_read_presentation(&input.content)?;
+            let remote_agent = services
+                .auto_transfer_remote_agent(&workspace_id, caller_agent_id.as_ref())
+                .await;
+            let mut transfer_session = remote_agent.as_ref().map(|agent_id| {
+                crate::remote_artifacts::TransferSession::new(&services, &workspace_id, agent_id)
+            });
+            let precomputed = if let Some(session) = transfer_session.as_mut() {
+                if let Ok(snapshot) = fetch_note_peer(&store, &workspace_id, &note_id).await {
+                    if let Ok(raw_incoming) = note_ops::apply_edit_lines(
+                        &snapshot.content,
+                        input.start,
+                        input.end,
+                        &input.content,
+                    ) {
+                        let rewritten = session
+                            .rewrite_note_edit(&snapshot.content, &raw_incoming)
+                            .await;
+                        Some((snapshot.rev, rewritten))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // Resolved before taking the lane: it does not depend on the note.
             let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let incoming =
-                note_ops::apply_edit_lines(&note.content, input.start, input.end, &input.content)?;
+            let incoming = match precomputed {
+                Some((rev, rewritten)) if rev == note.rev => rewritten,
+                _ => {
+                    let raw_incoming = note_ops::apply_edit_lines(
+                        &note.content,
+                        input.start,
+                        input.end,
+                        &input.content,
+                    )?;
+                    if let Some(session) = transfer_session.as_mut() {
+                        session
+                            .rewrite_note_edit(&note.content, &raw_incoming)
+                            .await
+                    } else {
+                        raw_incoming
+                    }
+                }
+            };
             let read_rev = note.rev;
             let MergedContentWrite {
                 note,
@@ -25533,36 +28505,30 @@ impl WorkspaceApi for Services {
             }
             // The lane covers this read through the write (see `note.update`).
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
-            let mut note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let is_spec = note_id.as_str() == "spec";
-            let mut changed = false;
-            // Spec title cannot be modified (matches the TS peer).
-            if let Some(t) = title {
-                if !is_spec {
-                    note.title = t;
-                    changed = true;
+            // The spec may be renamed: callers find it by its fixed id.
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                let mut note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
+                apply_title_and_tags(&mut note, title.as_ref(), tags.as_ref());
+                note.updated_at = now_iso();
+                self.park_note_metadata_write(attempt).await;
+                match store
+                    .update_note_metadata_versioned(&write_lane, &note, expected_version)
+                    .await
+                {
+                    Ok(_) => break,
+                    Err(e)
+                        if retry_metadata_conflict(
+                            &e,
+                            expected_version.is_some(),
+                            attempt,
+                            "note.updateMetadata",
+                            &note_id,
+                        ) => {}
+                    Err(e) => return Err(e),
                 }
             }
-            if let Some(t) = tags {
-                note.tags = t;
-                changed = true;
-            }
-            if !changed {
-                return Ok(NoteUpdateMetadataResult {
-                    ok: true,
-                    note_id,
-                    title: None,
-                    tags: None,
-                    updated_at: None,
-                    skipped: Some(true),
-                    reason: Some("spec title cannot be modified".to_string()),
-                    rev: None,
-                });
-            }
-            note.updated_at = now_iso();
-            store
-                .update_note_metadata_versioned(&write_lane, &note, expected_version)
-                .await?;
             // Report the row as committed (intent-hq/intent#5589): the
             // bumped `rev` and stored `updated_at`, not the pre-write copy.
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
@@ -25738,21 +28704,30 @@ impl WorkspaceApi for Services {
             let asset_id = note_ops::parse_asset_id(&asset)?;
             let root = assets_root
                 .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
-            let path = root.join(&workspace_id.0).join(&asset_id);
-            let bytes = std::fs::read(&path)
-                .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-            let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            // Asset sizes are far below 2^53 (loss-free in f64); the rounded
-            // KiB count fits i64, and the float→int cast saturates anyway.
-            #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-            let size_kb = ((data.len() as f64) / 1024.0).round() as i64;
-            let mime_type = note_ops::mime_from_extension(&asset_id);
-            Ok(ReadAssetResult {
-                asset_id,
-                mime_type,
-                data,
-                size_kb,
+            let ws_id = workspace_id.0;
+            tokio::task::spawn_blocking(move || -> Result<ReadAssetResult> {
+                let path = note_ops::resolve_asset_path(&root, &ws_id, &asset_id)?;
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                // Asset sizes are far below 2^53 (loss-free in f64); the rounded
+                // KiB count fits i64, and the float→int cast saturates anyway.
+                #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                let size_kb = ((data.len() as f64) / 1024.0).round() as i64;
+                let meta = note_ops::read_asset_metadata(&path, &asset_id);
+                let mime_type = meta
+                    .mime_type
+                    .unwrap_or_else(|| note_ops::mime_from_extension(&asset_id));
+                Ok(ReadAssetResult {
+                    asset_id,
+                    mime_type,
+                    data,
+                    size_kb,
+                    original_name: meta.original_name,
+                })
             })
+            .await
+            .map_err(|e| Error::Internal(format!("note.readAsset task failed: {e}")))?
         })
     }
 
@@ -25770,18 +28745,52 @@ impl WorkspaceApi for Services {
             let asset_id = note_ops::parse_asset_id(&asset)?;
             let root = assets_root
                 .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
-            let path = root.join(&workspace_id.0).join(&asset_id);
-            let mime_type = note_ops::mime_from_extension(&asset_id);
-            let mut window = tokio::task::spawn_blocking(move || {
-                let bytes = std::fs::read(&path)
+            let ws_id = workspace_id.0;
+            tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
+                use std::io::{Read as _, Seek as _};
+
+                let path = note_ops::resolve_asset_path(&root, &ws_id, &asset_id)?;
+                let meta = note_ops::read_asset_metadata(&path, &asset_id);
+                let mime_type = meta
+                    .mime_type
+                    .unwrap_or_else(|| note_ops::mime_from_extension(&asset_id));
+                let md = std::fs::metadata(&path)
                     .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-                file_ops::window_bytes(&bytes, offset, length)
+                if md.is_dir() {
+                    return Err(Error::InvalidParams(format!(
+                        "asset is a directory: {asset_id}"
+                    )));
+                }
+                let size = md.len();
+                let len = if offset >= size {
+                    0
+                } else {
+                    usize::try_from((size - offset).min(length)).expect("value fits in usize")
+                };
+                let mut buf = vec![0u8; len];
+                if len > 0 {
+                    let mut file = std::fs::File::open(&path)
+                        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                    file.seek(std::io::SeekFrom::Start(offset))
+                        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                    file.read_exact(&mut buf)
+                        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                }
+                let content = base64::engine::general_purpose::STANDARD.encode(&buf);
+                let mut window = serde_json::json!({
+                    "content": content,
+                    "bytesRead": len,
+                    "size": size,
+                    "assetId": asset_id,
+                    "mimeType": mime_type,
+                });
+                if let Some(name) = meta.original_name {
+                    window["originalName"] = serde_json::Value::String(name);
+                }
+                Ok(window)
             })
             .await
-            .map_err(|e| Error::Internal(format!("note.readAssetChunk task failed: {e}")))??;
-            window["assetId"] = serde_json::Value::String(asset_id);
-            window["mimeType"] = serde_json::Value::String(mime_type);
-            Ok(window)
+            .map_err(|e| Error::Internal(format!("note.readAssetChunk task failed: {e}")))?
         })
     }
 
@@ -25806,29 +28815,17 @@ impl WorkspaceApi for Services {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(base64_data.as_bytes())
                 .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
-            let asset_id = note_ops::new_asset_id(base64_data, &mime_type);
-
-            let dir = root.join(&workspace_id.0);
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
-            let path = dir.join(&asset_id);
-            std::fs::write(&path, &bytes)
-                .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
-
-            // Metadata sidecar, TS-peer parity (`<assetId>.meta.json`).
-            let metadata = serde_json::json!({
-                "id": asset_id,
-                "originalName": original_name.unwrap_or_else(|| asset_id.clone()),
-                "mimeType": mime_type,
-                "size": bytes.len(),
-                "createdAt": now_iso(),
-            });
-            let meta_path = dir.join(format!("{asset_id}.meta.json"));
-            std::fs::write(
-                &meta_path,
-                serde_json::to_string_pretty(&metadata).unwrap_or_default(),
-            )
-            .map_err(|e| Error::Internal(format!("Failed to save asset metadata: {e}")))?;
+            let base_asset_id = note_ops::new_asset_id(base64_data, &mime_type);
+            let dir = note_ops::resolve_asset_dir(&root, &workspace_id.0)?;
+            let created_at = now_iso();
+            let (asset_id, path) = note_ops::write_asset_and_metadata(
+                &dir,
+                &base_asset_id,
+                &bytes,
+                original_name.as_deref(),
+                &mime_type,
+                &created_at,
+            )?;
 
             Ok(SaveAssetResult {
                 url: format!("workspace-asset://{}/{}", workspace_id.0, asset_id),
@@ -25882,19 +28879,50 @@ impl WorkspaceApi for Services {
             // Resolved before taking the lane: it does not depend on the note.
             let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
-            let mut note = fetch_note(&store, &workspace_id, &note_id).await?;
-            let version = store.get_note_version(&workspace_id, &note_id, v).await?;
-            note.title = version.title;
-            // The restored text runs through the same comment-anchor pass as
-            // every other text write: a comment anchored after version `v`
-            // loses its markers and is flagged orphaned, and markers of a
-            // comment deleted since are scrubbed rather than brought back.
-            let mut plan =
-                reanchor_note_comments(&store, &workspace_id, &note_id, version.content).await?;
-            note.content = std::mem::take(&mut plan.content);
-            note.updated_at = now_iso();
-            let new_v =
-                persist_note_content_new_version(&store, &write_lane, &note, &author).await?;
+            // The restore carries no caller version, so another process's
+            // write of the note between this read and the write is re-read
+            // and the restore applied on top (`retry_metadata_conflict`).
+            let mut attempt = 0;
+            let mut version = None;
+            let (note, new_v, plan) = loop {
+                attempt += 1;
+                let mut note = fetch_note(&store, &workspace_id, &note_id).await?;
+                // Read once: a retry restores the same snapshot even if
+                // version pruning drops it meanwhile.
+                let version = match &version {
+                    Some(version) => version,
+                    None => {
+                        version.insert(store.get_note_version(&workspace_id, &note_id, v).await?)
+                    }
+                };
+                note.title.clone_from(&version.title);
+                // The restored text runs through the same comment-anchor pass
+                // as every other text write: a comment anchored after version
+                // `v` loses its markers and is flagged orphaned, and markers of
+                // a comment deleted since are scrubbed rather than brought back.
+                let mut plan = reanchor_note_comments(
+                    &store,
+                    &workspace_id,
+                    &note_id,
+                    version.content.clone(),
+                )
+                .await?;
+                note.content = std::mem::take(&mut plan.content);
+                note.updated_at = now_iso();
+                self.park_note_content_write(attempt).await;
+                match persist_note_content_new_version(&store, &write_lane, &note, &author).await {
+                    Ok(new_v) => break (note, new_v, plan),
+                    Err(e)
+                        if retry_metadata_conflict(
+                            &e,
+                            false,
+                            attempt,
+                            "note.restoreVersion",
+                            &note_id,
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
+            };
             plan.apply_orphaned(&store, &workspace_id).await?;
             drop(write_lane);
             services
@@ -26469,44 +29497,61 @@ impl WorkspaceApi for Services {
             // The lane covers this read through the metadata write; it is
             // released before materialization takes the parents' lanes.
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
-            let mut note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            // Relation writes are validated + cycle/tree-checked against the
-            // workspace note set, exactly like `task.setRelations` (ALL notes,
-            // not just tasks — the tree-relative check walks `parent_id`
-            // chains that may cross non-task notes). The fetch only happens
-            // when relations were supplied.
-            let depends_on = depends_on.map(normalize_relation_ids);
-            let conflicts_with = conflicts_with.map(normalize_relation_ids);
-            if depends_on.is_some() || conflicts_with.is_some() {
-                let all = store.list_notes(&workspace_id).await?;
-                if let Some(deps) = &depends_on {
-                    validate_relation_ids(&note.id, deps, &all, "dependsOn")?;
-                    if let Some(cycle) = find_dependency_cycle(&note.id, deps, &all) {
-                        return Err(Error::Internal(format!(
-                            "dependsOn would create a cycle: {}",
-                            cycle.join(" -> ")
-                        )));
+            // Another process's write between this read and the write is
+            // re-read and the whole derivation re-run
+            // (`retry_metadata_conflict`).
+            let mut attempt = 0;
+            let (note, now, previous_status, depends_on_changed) = loop {
+                attempt += 1;
+                let mut note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
+                // Relation writes are validated + cycle/tree-checked against the
+                // workspace note set, exactly like `task.setRelations` (ALL notes,
+                // not just tasks — the tree-relative check walks `parent_id`
+                // chains that may cross non-task notes). The fetch only happens
+                // when relations were supplied.
+                let depends_on = depends_on.clone().map(normalize_relation_ids);
+                let conflicts_with = conflicts_with.clone().map(normalize_relation_ids);
+                if depends_on.is_some() || conflicts_with.is_some() {
+                    let all = store.list_notes(&workspace_id).await?;
+                    if let Some(deps) = &depends_on {
+                        validate_relation_ids(&note.id, deps, &all, "dependsOn")?;
+                        if let Some(cycle) = find_dependency_cycle(&note.id, deps, &all) {
+                            return Err(Error::Internal(format!(
+                                "dependsOn would create a cycle: {}",
+                                cycle.join(" -> ")
+                            )));
+                        }
+                        ensure_no_tree_relative_dependency(&note.id, deps, &all)?;
                     }
-                    ensure_no_tree_relative_dependency(&note.id, deps, &all)?;
+                    if let Some(conflicts) = &conflicts_with {
+                        validate_relation_ids(&note.id, conflicts, &all, "conflictsWith")?;
+                    }
                 }
-                if let Some(conflicts) = &conflicts_with {
-                    validate_relation_ids(&note.id, conflicts, &all, "conflictsWith")?;
-                }
-            }
-            let now = now_iso();
-            let previous_status = note.metadata.task.as_ref().map(|t| t.status);
-            // A re-mark that replaces an existing task's `dependsOn` moves the
-            // readiness predicate exactly like `task.setRelations`; capture
-            // whether it actually changed so the same-status arm below can
-            // recompute (monorepo#1981).
-            let depends_on_changed = match (&note.metadata.task, &depends_on) {
-                (Some(existing), Some(deps)) => existing.depends_on != *deps,
-                _ => false,
-            };
-            match note.metadata.task.clone() {
-                // Already a task with a changing status → preserve other fields.
-                Some(mut existing) if existing.status != new_status => {
-                    apply_status_transition(&mut existing, new_status, &now);
+                let now = now_iso();
+                let previous_status = note.metadata.task.as_ref().map(|t| t.status);
+                // A re-mark that replaces an existing task's `dependsOn` moves the
+                // readiness predicate exactly like `task.setRelations`; capture
+                // whether it actually changed so the same-status arm below can
+                // recompute (monorepo#1981).
+                let depends_on_changed = match (&note.metadata.task, &depends_on) {
+                    (Some(existing), Some(deps)) => existing.depends_on != *deps,
+                    _ => false,
+                };
+                // Already a task → preserve existing metadata fields whether or
+                // not the status changes; apply explicitly supplied params.
+                if let Some(mut existing) = note.metadata.task.clone() {
+                    if existing.status == new_status {
+                        if !acceptance_criteria.is_empty() {
+                            existing
+                                .acceptance_criteria
+                                .clone_from(&acceptance_criteria);
+                        }
+                        if let Some(est) = &effort {
+                            existing.estimated_effort = Some(est.clone());
+                        }
+                    } else {
+                        apply_status_transition(&mut existing, new_status, &now);
+                    }
                     if let Some(deps) = depends_on {
                         existing.depends_on = deps;
                     }
@@ -26514,35 +29559,34 @@ impl WorkspaceApi for Services {
                         existing.conflicts_with = conflicts;
                     }
                     note.metadata.task = Some(existing);
-                }
-                // Fresh task (or same status) → set the markAsTask metadata.
-                // Omitted relation params keep an existing task's relations
-                // (same contract as the changing-status arm above).
-                existing => {
+                } else {
+                    // Fresh task → initialize TaskMetadata from params.
                     let mut task = TaskMetadata {
                         status: new_status,
-                        acceptance_criteria,
-                        estimated_effort: effort,
-                        depends_on: depends_on.unwrap_or_else(|| {
-                            existing
-                                .as_ref()
-                                .map(|t| t.depends_on.clone())
-                                .unwrap_or_default()
-                        }),
-                        conflicts_with: conflicts_with.unwrap_or_else(|| {
-                            existing
-                                .as_ref()
-                                .map(|t| t.conflicts_with.clone())
-                                .unwrap_or_default()
-                        }),
+                        acceptance_criteria: acceptance_criteria.clone(),
+                        estimated_effort: effort.clone(),
+                        depends_on: depends_on.unwrap_or_default(),
+                        conflicts_with: conflicts_with.unwrap_or_default(),
                         ..Default::default()
                     };
                     apply_status_transition(&mut task, new_status, &now);
                     note.metadata.task = Some(task);
                 }
-            }
-            note.updated_at = now.clone();
-            store.update_note_metadata(&write_lane, &note).await?;
+                note.updated_at = now.clone();
+                self.park_note_metadata_write(attempt).await;
+                match store.update_note_metadata(&write_lane, &note).await {
+                    Ok(_) => break (note, now, previous_status, depends_on_changed),
+                    Err(e)
+                        if retry_metadata_conflict(
+                            &e,
+                            false,
+                            attempt,
+                            "task.markAsTask",
+                            &note_id,
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
+            };
             drop(write_lane);
             // A markAsTask that crosses the complete boundary records/removes
             // the caller's flipped-completion pair, exactly like
@@ -26681,61 +29725,80 @@ impl WorkspaceApi for Services {
         let services = self.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
-            // The lane covers this read through the metadata write.
+            // The lane covers this read through the metadata write. Another
+            // process's write in between is re-read and the whole derivation
+            // re-run (`retry_metadata_conflict`).
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
-            let mut note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let Some(mut task) = note.metadata.task.clone() else {
-                return Err(Error::Internal("Note is not a task".to_string()));
-            };
-            let depends_on = depends_on.map(normalize_relation_ids);
-            let conflicts_with = conflicts_with.map(normalize_relation_ids);
-            // Validation + cycle/tree checks read the same workspace snapshot
-            // the write is based on (ALL notes, not just tasks — the
-            // tree-relative check walks `parent_id` chains that may cross
-            // non-task notes). The note's own row cannot change under the
-            // lane, but other notes' relations can: concurrent relation writes
-            // are coordinator-driven and rare, and a racing write to another
-            // note that slips a stale cycle past the check degrades readiness
-            // for the tasks involved, not data integrity.
-            let all = store.list_notes(&workspace_id).await?;
-            if let Some(deps) = &depends_on {
-                validate_relation_ids(&note.id, deps, &all, "dependsOn")?;
-                if let Some(cycle) = find_dependency_cycle(&note.id, deps, &all) {
-                    return Err(Error::Internal(format!(
-                        "dependsOn would create a cycle: {}",
-                        cycle.join(" -> ")
-                    )));
+            let mut attempt = 0;
+            let (note, result, depends_on_changed) = loop {
+                attempt += 1;
+                let mut note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
+                let Some(mut task) = note.metadata.task.clone() else {
+                    return Err(Error::Internal("Note is not a task".to_string()));
+                };
+                let depends_on = depends_on.clone().map(normalize_relation_ids);
+                let conflicts_with = conflicts_with.clone().map(normalize_relation_ids);
+                // Validation + cycle/tree checks read the same workspace snapshot
+                // the write is based on (ALL notes, not just tasks — the
+                // tree-relative check walks `parent_id` chains that may cross
+                // non-task notes). A change to the note's own row since this
+                // read fails the write and re-runs these checks (the retry
+                // above), but other notes' relations can change: concurrent relation writes
+                // are coordinator-driven and rare, and a racing write to another
+                // note that slips a stale cycle past the check degrades readiness
+                // for the tasks involved, not data integrity.
+                let all = store.list_notes(&workspace_id).await?;
+                if let Some(deps) = &depends_on {
+                    validate_relation_ids(&note.id, deps, &all, "dependsOn")?;
+                    if let Some(cycle) = find_dependency_cycle(&note.id, deps, &all) {
+                        return Err(Error::Internal(format!(
+                            "dependsOn would create a cycle: {}",
+                            cycle.join(" -> ")
+                        )));
+                    }
+                    ensure_no_tree_relative_dependency(&note.id, deps, &all)?;
                 }
-                ensure_no_tree_relative_dependency(&note.id, deps, &all)?;
-            }
-            if let Some(conflicts) = &conflicts_with {
-                validate_relation_ids(&note.id, conflicts, &all, "conflictsWith")?;
-            }
-            let mut changed = false;
-            let mut depends_on_changed = false;
-            if let Some(deps) = depends_on {
-                depends_on_changed = task.depends_on != deps;
-                changed |= depends_on_changed;
-                task.depends_on = deps;
-            }
-            if let Some(conflicts) = conflicts_with {
-                changed |= task.conflicts_with != conflicts;
-                task.conflicts_with = conflicts;
-            }
-            let result = TaskSetRelationsResult {
-                ok: true,
-                note_id: note.id.clone(),
-                depends_on: task.depends_on.clone(),
-                conflicts_with: task.conflicts_with.clone(),
+                if let Some(conflicts) = &conflicts_with {
+                    validate_relation_ids(&note.id, conflicts, &all, "conflictsWith")?;
+                }
+                let mut changed = false;
+                let mut depends_on_changed = false;
+                if let Some(deps) = depends_on {
+                    depends_on_changed = task.depends_on != deps;
+                    changed |= depends_on_changed;
+                    task.depends_on = deps;
+                }
+                if let Some(conflicts) = conflicts_with {
+                    changed |= task.conflicts_with != conflicts;
+                    task.conflicts_with = conflicts;
+                }
+                let result = TaskSetRelationsResult {
+                    ok: true,
+                    note_id: note.id.clone(),
+                    depends_on: task.depends_on.clone(),
+                    conflicts_with: task.conflicts_with.clone(),
+                };
+                // No-op write (same lists after normalization) → skip the store
+                // write and the `note:updated` emission entirely.
+                if !changed {
+                    return Ok(result);
+                }
+                note.metadata.task = Some(task);
+                note.updated_at = now_iso();
+                self.park_note_metadata_write(attempt).await;
+                match store.update_note_metadata(&write_lane, &note).await {
+                    Ok(_) => break (note, result, depends_on_changed),
+                    Err(e)
+                        if retry_metadata_conflict(
+                            &e,
+                            false,
+                            attempt,
+                            "task.setRelations",
+                            &note_id,
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
             };
-            // No-op write (same lists after normalization) → skip the store
-            // write and the `note:updated` emission entirely.
-            if !changed {
-                return Ok(result);
-            }
-            note.metadata.task = Some(task);
-            note.updated_at = now_iso();
-            store.update_note_metadata(&write_lane, &note).await?;
             drop(write_lane);
             // Metadata changed → subscribers refetch the note (§6.5), same as
             // every other task-metadata write.
@@ -26876,71 +29939,90 @@ impl WorkspaceApi for Services {
             // The lane covers this read through the metadata write; it is
             // released before materialization takes the parents' lanes.
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
-            let mut note = match store.get_note(&workspace_id, &note_id).await {
-                Ok(n) => n,
-                Err(Error::NotFound(_)) => {
-                    return Err(Error::Internal(format!("Note not found: {note_id}")))
-                }
-                Err(e) => return Err(e),
-            };
-            let Some(mut task) = note.metadata.task.clone() else {
-                return Err(Error::Internal(format!("Note {note_id} is not a task")));
-            };
-            let agent = AgentId::from(agent_id.as_str());
-            // Soft-retire inertness: an affirmatively-retired session can
-            // never work the task — reject before any note mutation. Lookup
-            // failures fall through (assignment has never required the
-            // session to exist yet).
-            if let Ok(session) = services.store.get_agent_session_summary(&agent).await {
-                if session.retired_at.is_some() {
-                    return Err(Error::InvalidParams(format!(
+            // Another process's write between this read and the write is
+            // re-read and the whole derivation re-run
+            // (`retry_metadata_conflict`).
+            let mut attempt = 0;
+            let (note, agent, previous_status, should_update_status, now) = loop {
+                attempt += 1;
+                let mut note = match store.get_note(&workspace_id, &note_id).await {
+                    Ok(n) => n,
+                    Err(Error::NotFound(_)) => {
+                        return Err(Error::Internal(format!("Note not found: {note_id}")))
+                    }
+                    Err(e) => return Err(e),
+                };
+                let Some(mut task) = note.metadata.task.clone() else {
+                    return Err(Error::Internal(format!("Note {note_id} is not a task")));
+                };
+                let agent = AgentId::from(agent_id.as_str());
+                // Soft-retire inertness: an affirmatively-retired session can
+                // never work the task — reject before any note mutation. Lookup
+                // failures fall through (assignment has never required the
+                // session to exist yet).
+                if let Ok(session) = services.store.get_agent_session_summary(&agent).await {
+                    if session.retired_at.is_some() {
+                        return Err(Error::InvalidParams(format!(
                         "agent {agent} is retired; restore it with agent.restore before assigning"
                     )));
+                    }
                 }
-            }
-            let already_assigned = task.assigned_agent_ids.contains(&agent);
-            let should_update_status = task.status == TaskStatus::NotStarted;
-            if already_assigned && !should_update_status {
-                return Ok(TaskAssignAgentResult {
-                    ok: true,
-                    note_id,
-                    agent_id: agent,
-                });
-            }
-            // Occupancy guard: assigning a NEW agent to a task that already
-            // has a live assigned agent needs `force: true`; re-assigning an
-            // already-assigned id stays idempotent-ok (handled above). Same
-            // predicate as `agent_delegate_op`'s pre-gate: newest live
-            // (loadable, not Deleted, not poisoned) assignee while the task
-            // is still workable (status not complete/cancelled).
-            if !already_assigned
-                && force != Some(true)
-                && !matches!(task.status, TaskStatus::Complete | TaskStatus::Cancelled)
-            {
-                if let Some(existing) = services
-                    .scan_assigned_agents(&task.assigned_agent_ids)
-                    .await?
-                    .live_session
+                let already_assigned = task.assigned_agent_ids.contains(&agent);
+                let should_update_status = task.status == TaskStatus::NotStarted;
+                if already_assigned && !should_update_status {
+                    return Ok(TaskAssignAgentResult {
+                        ok: true,
+                        note_id,
+                        agent_id: agent,
+                    });
+                }
+                // Occupancy guard: assigning a NEW agent to a task that already
+                // has a live assigned agent needs `force: true`; re-assigning an
+                // already-assigned id stays idempotent-ok (handled above). Same
+                // predicate as `agent_delegate_op`'s pre-gate: newest live
+                // (loadable, not Deleted, not poisoned) assignee while the task
+                // is still workable (status not complete/cancelled).
+                if !already_assigned
+                    && force != Some(true)
+                    && !matches!(task.status, TaskStatus::Complete | TaskStatus::Cancelled)
                 {
-                    return Err(Error::InvalidParams(format!(
-                        "Task is already being worked by agent {} (\"{}\"). \
+                    if let Some(existing) = services
+                        .scan_assigned_agents(&task.assigned_agent_ids)
+                        .await?
+                        .live_session
+                    {
+                        return Err(Error::InvalidParams(format!(
+                            "Task is already being worked by agent {} (\"{}\"). \
                          Use agent.sendToTask or agent.wakeOrCreate to reach the existing agent, \
                          or pass force: true to intentionally assign a second agent.",
-                        existing.id, existing.name
-                    )));
+                            existing.id, existing.name
+                        )));
+                    }
                 }
-            }
-            let now = now_iso();
-            let previous_status = task.status;
-            if !already_assigned {
-                task.assigned_agent_ids.push(agent.clone());
-            }
-            if should_update_status {
-                apply_status_transition(&mut task, TaskStatus::InProgress, &now);
-            }
-            note.metadata.task = Some(task);
-            note.updated_at = now.clone();
-            store.update_note_metadata(&write_lane, &note).await?;
+                let now = now_iso();
+                let previous_status = task.status;
+                if !already_assigned {
+                    task.assigned_agent_ids.push(agent.clone());
+                }
+                if should_update_status {
+                    apply_status_transition(&mut task, TaskStatus::InProgress, &now);
+                }
+                note.metadata.task = Some(task);
+                note.updated_at = now.clone();
+                self.park_note_metadata_write(attempt).await;
+                match store.update_note_metadata(&write_lane, &note).await {
+                    Ok(_) => break (note, agent, previous_status, should_update_status, now),
+                    Err(e)
+                        if retry_metadata_conflict(
+                            &e,
+                            false,
+                            attempt,
+                            "task.assignAgent",
+                            &note_id,
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
+            };
             drop(write_lane);
             // TS parity (`assignAgentToTask`): the assignment write routes
             // through `updateNote` (→ `note:updated`) and the not_started →
@@ -27064,7 +30146,7 @@ impl WorkspaceApi for Services {
             // Emission lives inside the idempotency scope so a replayed add
             // (same idempotencyKey) returns the cached result without a second
             // `comment:added` (design note TB-0 §5).
-            let inflight = services.idempotency_inflight.clone();
+            let inflight = Arc::clone(&services.idempotency_inflight);
             let result = with_idempotency(
                 &inflight,
                 &store,
@@ -27470,7 +30552,9 @@ impl WorkspaceApi for Services {
                 ));
             }
             fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let all = store.list_comments(&note_id).await?;
+            let all = store
+                .list_comments_in_workspace(&workspace_id, &note_id)
+                .await?;
             let target = if let Some(t) = thread_id {
                 t
             } else {
@@ -27723,7 +30807,9 @@ impl WorkspaceApi for Services {
                 ));
             }
             fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let all = store.list_comments(&note_id).await?;
+            let all = store
+                .list_comments_in_workspace(&workspace_id, &note_id)
+                .await?;
             let target = if let Some(t) = thread_id {
                 t
             } else {
@@ -28465,7 +31551,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<()>> {
         let store = self.store.clone();
         let bus = self.event_bus.clone();
-        let locks = self.worktree_locks.clone();
+        let locks = (*self.worktree_locks).clone();
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
@@ -28509,7 +31595,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<()>> {
         let store = self.store.clone();
         let bus = self.event_bus.clone();
-        let locks = self.worktree_locks.clone();
+        let locks = (*self.worktree_locks).clone();
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
@@ -28551,8 +31637,9 @@ impl WorkspaceApi for Services {
         );
         let store = self.store.clone();
         let bus = self.event_bus.clone();
-        let locks = self.worktree_locks.clone();
-        let registry = self.settings_registry.clone();
+        let locks = (*self.worktree_locks).clone();
+        let registry = (*self.settings_registry).clone();
+        let secrets = self.secret_source();
         let status_cache = self.git_status_invalidator();
         self.execution_call(async move {
             self.require_member(&workspace_id).await?;
@@ -28576,7 +31663,7 @@ impl WorkspaceApi for Services {
             // Resolve the GitHub token outside the lock (bounded async lookups)
             // so the credential chain can fall back to it for HTTPS github.com
             // remotes (see `intent_git::auth`).
-            let token = github_git_token(registry.as_deref(), &worktree).await;
+            let token = github_git_token(registry.as_deref(), &worktree, secrets.clone()).await;
             // Resolve the currently-checked-out branch (FE parity — `git push`
             // with no args pushes HEAD's upstream, which for our worktrees is
             // the current branch on `origin`). Resolve inside the lock so a
@@ -28641,8 +31728,9 @@ impl WorkspaceApi for Services {
         );
         let store = self.store.clone();
         let bus = self.event_bus.clone();
-        let locks = self.worktree_locks.clone();
-        let registry = self.settings_registry.clone();
+        let locks = (*self.worktree_locks).clone();
+        let registry = (*self.settings_registry).clone();
+        let secrets = self.secret_source();
         let status_cache = self.git_status_invalidator();
         self.execution_call(async move {
             self.require_member(&workspace_id).await?;
@@ -28660,7 +31748,7 @@ impl WorkspaceApi for Services {
             }
             // Token resolved outside the lock — see the matching note on
             // `git_push` above.
-            let token = github_git_token(registry.as_deref(), &worktree).await;
+            let token = github_git_token(registry.as_deref(), &worktree, secrets.clone()).await;
             // Resolve HEAD's branch inside the lock so a concurrent
             // checkout/rename cannot change it between the read and the fetch.
             // The status snapshot is taken inside the lock too, so the
@@ -28709,7 +31797,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
         let bus = self.event_bus.clone();
-        let locks = self.worktree_locks.clone();
+        let locks = (*self.worktree_locks).clone();
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
@@ -28758,7 +31846,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
         let bus = self.event_bus.clone();
-        let locks = self.worktree_locks.clone();
+        let locks = (*self.worktree_locks).clone();
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
@@ -28803,7 +31891,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
         let bus = self.event_bus.clone();
-        let locks = self.worktree_locks.clone();
+        let locks = (*self.worktree_locks).clone();
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
@@ -28868,7 +31956,7 @@ impl WorkspaceApi for Services {
         workspace_id: WorkspaceId,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
-        let locks = self.worktree_locks.clone();
+        let locks = (*self.worktree_locks).clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             self.refuse_if_retired(&workspace_id).await?;
@@ -28936,7 +32024,8 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<intent_core::GitPullResult>> {
         let store = self.store.clone();
         let event_bus = self.event_bus.clone();
-        let registry = self.settings_registry.clone();
+        let registry = (*self.settings_registry).clone();
+        let secrets = self.secret_source();
         let status_cache = self.git_status_invalidator();
         self.execution_call(async move {
             // Path-based like `git_get_branches`: the workspace-create auto-pull
@@ -28958,8 +32047,12 @@ impl WorkspaceApi for Services {
             // a JSON-RPC error — matching the TS PULL_BRANCH contract.
             let pull_path = std::path::PathBuf::from(&repo_path);
             let pull_branch = branch_name.clone();
-            let token =
-                github_git_token(registry.as_deref(), std::path::Path::new(&repo_path)).await;
+            let token = github_git_token(
+                registry.as_deref(),
+                std::path::Path::new(&repo_path),
+                secrets.clone(),
+            )
+            .await;
             let outcome = git_pull_bounded(
                 move || {
                     intent_git::pull::pull_branch_classified(
@@ -29028,7 +32121,8 @@ impl WorkspaceApi for Services {
         request_id: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let bus = self.event_bus.clone();
-        let registry = self.settings_registry.clone();
+        let registry = (*self.settings_registry).clone();
+        let secrets = self.secret_source();
         self.execution_call(async move {
             self.require_host_execution("git.clone").await?;
             if url.trim().is_empty() {
@@ -29063,7 +32157,9 @@ impl WorkspaceApi for Services {
                     self.clone(),
                     None,
                     async move {
-                        let token = github_git_token_for_url(registry.as_deref(), &url).await;
+                        let token =
+                            github_git_token_for_url(registry.as_deref(), &url, secrets.clone())
+                                .await;
                         let result = clone_ops::perform_clone(clone_ops::CloneJob {
                             request_id: spawn_request_id,
                             workspace_id: None,
@@ -29148,8 +32244,9 @@ impl WorkspaceApi for Services {
     }
 
     fn repo_warm_cache(&self, github_url: String) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let registry = self.settings_registry.clone();
-        let warm_in_flight = self.warm_in_flight.clone();
+        let registry = (*self.settings_registry).clone();
+        let secrets = self.secret_source();
+        let warm_in_flight = (*self.warm_in_flight).clone();
         let workspaces_root = self.workspaces_root.clone();
         let worktrees_location = settings::worktrees_location(&self.effective_settings());
         // Same startup-pin precedence as `workspace.create`, so the warm
@@ -29234,7 +32331,7 @@ impl WorkspaceApi for Services {
                 None,
                 async move {
                     let _clear_on_drop = clear_on_drop;
-                    let token = github_git_token_for_url(registry.as_deref(), &url).await;
+                    let token = github_git_token_for_url(registry.as_deref(), &url, secrets.clone()).await;
                     let result = intent_git::repo_cache::ensure_cached_repo(
                         &cache_root,
                         &url,
@@ -29275,7 +32372,7 @@ impl WorkspaceApi for Services {
         let store = self.store.clone();
         let bus = self.event_bus.clone();
         let this = self.clone();
-        let tasks = self.store_tasks.clone();
+        let tasks = (*self.store_tasks).clone();
         Box::pin(async move {
             self.refuse_if_retired(&workspace_id).await?;
             let caller = intent_core::current_caller();
@@ -29339,7 +32436,16 @@ impl WorkspaceApi for Services {
                 let explicit_files = files.as_deref().is_some_and(|f| !f.is_empty());
                 let (to_commit, needs_stage, attribution_filtered) = match files {
                     Some(f) if !f.is_empty() => {
-                        git_ops::reject_submodule_internal_files(&worktree, &f)?;
+                        let registered_roots = store
+                            .list_workspace_git_roots(&workspace_id)
+                            .await
+                            .unwrap_or_default();
+                        git_ops::reject_submodule_or_git_root_files(
+                            &worktree,
+                            &f,
+                            &registered_roots,
+                            git_root_id.as_ref(),
+                        )?;
                         (f, true, false)
                     }
                     _ if user_requested => {
@@ -29565,7 +32671,7 @@ impl WorkspaceApi for Services {
                             None => operation.await,
                         }
                     };
-                    let worker = tokio::spawn(request); // caller-binding: allow — preserves the captured optional caller, including absence.
+                    let worker = intent_core::spawn_detached(request); // caller-binding: allow — preserves the captured optional caller, including absence.
                     worker.await.map_err(|error| {
                         Error::Internal(format!("Git commit worker failed: {error}"))
                     })?
@@ -30406,6 +33512,54 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn agent_set_goal(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        agent_id: AgentId,
+        goal: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.instruction_admission(async move {
+            self.agent_set_goal_op(workspace_id, agent_id, goal).await
+        }))
+    }
+
+    fn agent_compact(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        agent_id: AgentId,
+        then_message: Option<serde_json::Value>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        self.execution_call(self.instruction_admission(async move {
+            let then = then_message
+                .as_ref()
+                .map(crate::agent_manager::compaction::ThenMessage::from_wire)
+                .transpose()?;
+            self.agent_compact_op(workspace_id, agent_id, then).await
+        }))
+    }
+
+    fn agent_hand_off(
+        &self,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        self.execution_call(self.instruction_admission(async move {
+            let params = hand_off::HandOffParams::from_wire(&params)?;
+            self.agent_hand_off_op(params).await
+        }))
+    }
+
+    fn agent_goal_command(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        agent_id: AgentId,
+        statement: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.instruction_admission(async move {
+            self.agent_goal_command_op(workspace_id, agent_id, statement)
+                .await
+        }))
+    }
+
     fn agent_update(
         &self,
         agent_id: AgentId,
@@ -30453,23 +33607,32 @@ impl WorkspaceApi for Services {
         mut content: serde_json::Value,
         metadata: Option<serde_json::Value>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
+        // Under the instruction admission, like `agent.queueMessage`: a
+        // removal waits for a row that passed its member check, so it never
+        // lands after the removal commits (intent-hq/intent#10578). Every
+        // role is admitted; only `user` rows are model-facing instructions,
+        // but the guard is cheap and the op is short.
+        Box::pin(self.instruction_admission(async move {
             self.require_agent_member(&agent_id).await?;
-            // Principal stamp (multiplayer w2): a `user` row appended by a
-            // wire caller is human-authored; any other role only has a
-            // client-supplied stamp stripped. A `user` row is model-facing
-            // on the next turn, so a collaborator's also carries the sender
-            // preamble (content-level counterpart of the stamp).
+            #[cfg(test)]
+            self.instruction_admitted_pause.pause().await;
+            // A `user` row is model-facing on the next turn, so it carries
+            // its full sender; any other role has a client-supplied stamp
+            // and any composed-sender fields stripped.
             let metadata = if role == "user" {
-                self.annotate_collaborator_sender_value_for_agent(&agent_id, &mut content)
-                    .await?;
-                crate::principal_ops::stamp_principal_attribution(metadata)?
+                self.attribute_turn_sender(
+                    &TurnSender::current(),
+                    TurnTarget::Agent(&agent_id),
+                    TurnText::CallerValue(&mut content),
+                    metadata,
+                )
+                .await?
             } else {
-                crate::principal_ops::strip_principal_attribution(metadata)
+                crate::principal_ops::strip_appended_attribution(metadata)
             };
             self.agent_append_message_op(agent_id, role, content, metadata)
                 .await
-        })
+        }))
     }
 
     fn agent_replace_messages(
@@ -30517,6 +33680,10 @@ impl WorkspaceApi for Services {
         }
     }
 
+    fn agent_is_steerable(&self, agent_id: AgentId) -> bool {
+        self.agent_steer.steerable(&agent_id)
+    }
+
     fn agent_activity_flags(&self, agent_id: AgentId) -> BoxFuture<'_, serde_json::Value> {
         Box::pin(async move {
             // Load only session metadata: activity and liveness do not need
@@ -30557,6 +33724,10 @@ impl WorkspaceApi for Services {
                 }),
             }
         })
+    }
+
+    fn app_guide_help(&self, topic: &str) -> Option<std::result::Result<String, String>> {
+        app_guide_help(topic)
     }
 
     fn agent_placement_help(&self, workspace_id: WorkspaceId) -> BoxFuture<'_, Option<String>> {
@@ -30728,11 +33899,13 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(self.instruction_admission(async move {
             self.require_member(&workspace_id).await?;
-            let message_metadata =
-                crate::principal_ops::stamp_principal_attribution(message_metadata)?;
-            // Collaborator sender preamble (multiplayer): content-level
-            // counterpart of the stamp, collaborator members only.
-            self.annotate_collaborator_sender(&workspace_id, &mut message)
+            let message_metadata = self
+                .attribute_turn_sender(
+                    &TurnSender::current(),
+                    TurnTarget::Workspace(&workspace_id),
+                    TurnText::Caller(&mut message),
+                    message_metadata,
+                )
                 .await?;
             self.agent_send_to_task_op(
                 workspace_id,
@@ -30763,6 +33936,19 @@ impl WorkspaceApi for Services {
         self.execution_call(self.instruction_admission(async move {
             self.require_agent_member_in(&agent_id, &workspace_id)
                 .await?;
+            // The full sender, applied once here so the runtime path
+            // (direct persist, busy enqueue, quarantine park, auto-queue)
+            // and the store-only fallback persist the same metadata and
+            // the same content the model sees. Only a user-origin send is
+            // a person speaking; the owner's content stays byte-identical.
+            let message_metadata = self
+                .attribute_turn_sender(
+                    &TurnSender::for_origin(origin.is_user()),
+                    TurnTarget::Workspace(&workspace_id),
+                    TurnText::Caller(&mut content),
+                    message_metadata,
+                )
+                .await?;
             // intent-hq/intent#5669: an agent may not message itself. Checked
             // here as well as in `agent_send_message_op` because the
             // runtime-manager path below never reaches the op's guard.
@@ -30775,16 +33961,6 @@ impl WorkspaceApi for Services {
             // reaches the op's own orchestrator check.
             self.refuse_local_agent_in_orchestrator_mode(&agent_id, "agent.sendMessage")
                 .await?;
-            // Principal stamp (multiplayer w2), applied once here so the
-            // runtime path (direct persist, busy enqueue, quarantine park,
-            // auto-queue) and the store-only fallback persist the same
-            // metadata. Only a user-origin send is human-authored; an
-            // automatic/agent-origin send has a client stamp stripped.
-            let message_metadata = if origin.is_user() {
-                crate::principal_ops::stamp_principal_attribution(message_metadata)?
-            } else {
-                crate::principal_ops::strip_principal_attribution(message_metadata)
-            };
             crate::agent_ops::validate_submission_id(message_id.as_deref())?;
             if let Some(id) = message_id.as_deref() {
                 if let Some(result) =
@@ -30792,15 +33968,6 @@ impl WorkspaceApi for Services {
                 {
                     return Ok(result);
                 }
-            }
-            // Collaborator sender preamble (multiplayer): the content-level
-            // counterpart of the stamp, applied once here so the runtime
-            // path and the store-only fallback persist what the model sees.
-            // Same gate as the stamp — only a user-origin send is a person
-            // speaking; the owner's content stays byte-identical.
-            if origin.is_user() {
-                self.annotate_collaborator_sender(&workspace_id, &mut content)
-                    .await?;
             }
             // Attachment-reference validation (PROTOCOL §5.5) up front: the
             // runtime-manager path below never reaches
@@ -30831,6 +33998,11 @@ impl WorkspaceApi for Services {
             // refuses the turn here, structured, before anything persists
             // (PROTOCOL §5.54), rather than as a prose spawn failure later.
             self.ensure_turn_provider_selectable(&agent_id).await?;
+            // A user send that would make the managed Unsloth server unload
+            // another agent's model needs the user's confirmation first.
+            let message_metadata = self
+                .admit_unsloth_model_switch(&agent_id, origin, message_metadata)
+                .await?;
             // When the runtime manager is attached, drive a real spawn/turn loop;
             // otherwise fall back to the store-only persist (read-only wiring).
             // `priority: "interrupt"` preempts the in-flight turn keep-alive
@@ -30857,6 +34029,10 @@ impl WorkspaceApi for Services {
                             message_id,
                             options,
                         )
+                        .await
+                } else if crate::agent_ops::is_steer_priority(priority.as_deref()) {
+                    manager
+                        .steer_send_message(agent_id, workspace_id, content, message_id, options)
                         .await
                 } else {
                     manager
@@ -30912,6 +34088,24 @@ impl WorkspaceApi for Services {
         }))
     }
 
+    fn agent_steer_queued_message_now(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        message_id: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        self.execution_call(self.instruction_admission(async move {
+            self.require_agent_member_in(&agent_id, &workspace_id)
+                .await?;
+            let manager = self.agent_manager().ok_or_else(|| {
+                Error::Unsupported("steering a queued message requires an agent manager".into())
+            })?;
+            manager
+                .steer_queued_message_now(agent_id, workspace_id, message_id)
+                .await
+        }))
+    }
+
     fn agent_send_queued_messages_now(
         &self,
         workspace_id: WorkspaceId,
@@ -30944,6 +34138,55 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn agent_resolve_rpc_proposal(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        proposal_id: String,
+        decision: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_agent_member_in(&agent_id, &workspace_id)
+                .await?;
+            self.agent_resolve_rpc_proposal_op(workspace_id, agent_id, proposal_id, decision)
+                .await
+        })
+    }
+
+    fn backends_report(
+        &self,
+        client_id: intent_core::ClientId,
+        device: String,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move { self.backends_report_op(&client_id, device, &params) })
+    }
+
+    fn agent_rpc_describe(
+        &self,
+        workspace_id: WorkspaceId,
+        what: String,
+        args: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.agent_rpc_describe_op(&workspace_id, &what, &args)
+                .await
+        })
+    }
+
+    fn agent_rpc_call(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: Option<AgentId>,
+        request: intent_core::agent_rpc::AgentRpcRequest,
+        budget: std::time::Duration,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.agent_rpc_call_op(workspace_id, agent_id, request, budget)
+                .await
+        })
+    }
+
     fn agent_resolve_proposal(
         &self,
         workspace_id: WorkspaceId,
@@ -30956,15 +34199,22 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             self.require_agent_member_in(&agent_id, &workspace_id)
                 .await?;
-            self.agent_resolve_proposal_op(
-                workspace_id,
-                agent_id,
-                proposal_id,
-                outcome,
-                detail,
-                created_workspace_id,
-            )
-            .await
+            let claimed = self.guard_plain_rpc_resolution(&proposal_id, &outcome)?;
+            let resolved = self
+                .agent_resolve_proposal_op(
+                    workspace_id,
+                    agent_id.clone(),
+                    proposal_id.clone(),
+                    outcome,
+                    detail,
+                    created_workspace_id,
+                )
+                .await;
+            if claimed {
+                self.settle_dismissed_rpc_proposal(&agent_id, &proposal_id, resolved.is_ok())
+                    .await;
+            }
+            resolved
         })
     }
 
@@ -31000,9 +34250,14 @@ impl WorkspaceApi for Services {
             if let Some(model) = model.as_deref() {
                 reject_compound_model("model", model)?;
             }
-            // Collaborator sender preamble (multiplayer): the edited message
-            // is a fresh human-authored row by the editor.
-            self.annotate_collaborator_sender(&workspace_id, &mut content)
+            // The edited message is a fresh row by the editor.
+            let message_metadata = self
+                .attribute_turn_sender(
+                    &TurnSender::current(),
+                    TurnTarget::Workspace(&workspace_id),
+                    TurnText::Caller(&mut content),
+                    None,
+                )
                 .await?;
             // Stored image block references (`messageBlockPages: 1`) resolve
             // from this agent's transcript before anything is stopped or
@@ -31042,12 +34297,10 @@ impl WorkspaceApi for Services {
                 )
                 .await?;
             }
-            // Principal stamp (multiplayer w2): the edited message is a
-            // fresh human-authored user row.
             let options = crate::agent_manager::TurnOptions {
                 image_blocks,
                 file_blocks,
-                message_metadata: crate::principal_ops::stamp_principal_attribution(None)?,
+                message_metadata,
                 ..Default::default()
             };
             if let Some(manager) = self.agent_manager() {
@@ -31125,14 +34378,17 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(self.instruction_admission(async move {
             self.require_agent_member(&agent_id).await?;
-            // Principal stamp (multiplayer w2): captured on the queue entry
-            // so the drain-time persist and every `agent:queue:*` payload
-            // carry it.
-            let message_metadata =
-                crate::principal_ops::stamp_principal_attribution(message_metadata)?;
-            // Collaborator sender preamble (multiplayer): captured on the
-            // entry's content, so the drain persists what the model sees.
-            self.annotate_collaborator_sender_for_agent(&agent_id, &mut content)
+            #[cfg(test)]
+            self.instruction_admitted_pause.pause().await;
+            // Captured on the queue entry, so the drain persists what the
+            // model sees and every `agent:queue:*` payload names the sender.
+            let message_metadata = self
+                .attribute_turn_sender(
+                    &TurnSender::current(),
+                    TurnTarget::Agent(&agent_id),
+                    TurnText::Caller(&mut content),
+                    message_metadata,
+                )
                 .await?;
             self.agent_queue_submission_op(
                 agent_id,
@@ -31303,9 +34559,36 @@ impl WorkspaceApi for Services {
             // terminal `agent:stream:end`; falls back to a hard kill only when no
             // live session can be interrupted. `{ success: true }` either way (§5.5).
             if let Some(manager) = self.agent_manager() {
-                manager.interrupt(&agent_id).await;
+                // A running compaction (§5.5 "Resume cost") is only
+                // cancelled: its turn ends as cancelled and the worker then
+                // delivers the queued `thenMessage`. A second stop takes the
+                // full interrupt, which aborts the worker, so the drain is
+                // kicked for that `thenMessage` afterwards.
+                if !manager.cancel_compaction(&agent_id).await {
+                    let compacting = self.compaction_running(&agent_id);
+                    manager.interrupt(&agent_id).await;
+                    if compacting {
+                        if let Ok(session) = self.store.get_agent_session_summary(&agent_id).await {
+                            manager
+                                .clone()
+                                .try_drain_queue(agent_id.clone(), session.workspace_id.clone())
+                                .await;
+                        }
+                    }
+                }
             }
             Ok(serde_json::json!({ "success": true }))
+        })
+    }
+
+    fn agent_retry_setup(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        self.execution_call(async move {
+            self.require_agent_member(&agent_id).await?;
+            self.agent_retry_setup_op(&workspace_id, &agent_id).await
         })
     }
 
@@ -31362,12 +34645,16 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             let period = usage_stats_read::parse_period(&period, key.as_deref())?;
             let rows = self.store.list_usage_stats_hourly().await?;
-            usage_stats_read::aggregate_usage(
+            let tracked_since = usage_stats::read_activity_tracked_since(&self.store).await;
+            let mut usage = usage_stats_read::aggregate_usage(
                 &rows,
                 period,
                 tz_offset_minutes,
                 time::OffsetDateTime::now_utc(),
-            )
+            )?;
+            usage["activityTrackedSince"] =
+                usage_stats_read::local_date_json(tracked_since, tz_offset_minutes);
+            Ok(usage)
         })
     }
 
@@ -31629,13 +34916,15 @@ impl WorkspaceApi for Services {
             if let Some(model) = input.create.as_ref().and_then(|c| c.model.as_deref()) {
                 reject_compound_model("create.model", model)?;
             }
-            // Principal stamp (multiplayer w2) on the delivered context
-            // message, whichever branch (wake / queue / create) carries it.
-            input.message_metadata =
-                crate::principal_ops::stamp_principal_attribution(input.message_metadata)?;
-            // Collaborator sender preamble (multiplayer) on the same
-            // context message, every branch alike.
-            self.annotate_collaborator_sender(&workspace_id, &mut context_message)
+            // The delivered context message names its sender, whichever
+            // branch (wake / queue / create) carries it.
+            input.message_metadata = self
+                .attribute_turn_sender(
+                    &TurnSender::current(),
+                    TurnTarget::Workspace(&workspace_id),
+                    TurnText::Caller(&mut context_message),
+                    input.message_metadata.take(),
+                )
                 .await?;
             self.agent_wake_or_create_op(workspace_id, task_note_id, context_message, input)
                 .await
@@ -31857,8 +35146,7 @@ impl WorkspaceApi for Services {
             let mut rows = self.store.list_interrupted_agents().await?;
             #[cfg(test)]
             if let Some(park) = &self.interrupted_list_park {
-                park.entered.notify_one();
-                park.release.notified().await;
+                park.pause().await;
             }
             rows.retain(|ia| !reserved.contains(&ia.agent_id));
             // Cross-workspace surface: a collaborator sees only member workspaces.
@@ -31990,6 +35278,28 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn agent_question_list(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_agent_member(&agent_id).await?;
+            self.agent_question_list_op(workspace_id, agent_id).await
+        })
+    }
+
+    fn agent_question_dismiss(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_agent_member(&agent_id).await?;
+            self.agent_question_dismiss_op(workspace_id, agent_id).await
+        })
+    }
+
     fn agent_cancel_subscriptions(
         &self,
         workspace_id: WorkspaceId,
@@ -32076,7 +35386,12 @@ impl WorkspaceApi for Services {
             let ws = load_ws_for_pr(&store, &workspace_id).await?;
             let repo_ref = pr_ops::repo_of(&ws)?;
             let number = pr_ops::active_pr_number(&ws)?;
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let pr = sc
                 .get_pr(&repo_ref, number)
                 .await
@@ -32207,7 +35522,7 @@ impl WorkspaceApi for Services {
         let this = self.clone();
         self.execution_call(async move {
             self.require_member(&workspace_id).await?;
-            load_ws_for_pr(&store, &workspace_id).await?;
+            let workspace = load_ws_for_pr(&store, &workspace_id).await?;
             // Explicit GitHub addressing keeps its existing path. Implicit
             // reads first resolve the actual original local repository.
             let repo_ref = match repo {
@@ -32269,7 +35584,20 @@ impl WorkspaceApi for Services {
             // degrades on its own; only quota exhaustion fails it), stored
             // for the next reader. This registers nothing and triggers no
             // monitoring.
-            let (entry, _) = self.serve_pr(&repo_ref, pr_number).await?;
+            // The repository's open-PR files listing (shared per repository,
+            // see `pr_overlap`) is read beside the PR, never after it.
+            let listing = async {
+                let sc = pr_ops::resolve_source_control(
+                    self.source_control.clone(),
+                    self.github_api_base_uri.as_deref(),
+                    &self.secret_source(),
+                )
+                .await
+                .ok()?;
+                pr_overlap::listing(sc.as_ref(), &repo_ref).await
+            };
+            let (served, listing) = tokio::join!(self.serve_pr(&repo_ref, pr_number), listing);
+            let (entry, _) = served?;
             let pr = entry.pr;
             // The never-started-CI flag is derived against the clock at
             // serve time, so a cached entry still crosses the threshold.
@@ -32346,6 +35674,41 @@ impl WorkspaceApi for Services {
             if let Some(count) = unresolved_thread_count {
                 snapshot["comments"]["unresolvedThreadCount"] = serde_json::json!(count);
             }
+            // Presence-detected: the PR head branch in a workspace checkout
+            // of this repository holds commits the PR head lacks — a fix
+            // committed but not pushed (`localDiverged` after a local rebase).
+            // Local refs only, no fetch; unknown reads as absent.
+            if let (Some(head_sha), "open" | "draft") = (pr.head_sha.clone(), state) {
+                let roots = store
+                    .list_workspace_git_roots(&workspace_id)
+                    .await
+                    .unwrap_or_default();
+                let mut checkouts = pr_hints::LocalCheckouts::new(Some(&workspace), &roots);
+                let branch = pr.source_branch.clone();
+                let lead = tokio::task::spawn_blocking(move || {
+                    checkouts.add_submodules_for([&repo_ref]);
+                    checkouts.lead(&repo_ref, &branch, &head_sha)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(lead) = lead {
+                    snapshot["localAhead"] = serde_json::json!(lead.ahead);
+                    if lead.diverged {
+                        snapshot["localDiverged"] = serde_json::json!(true);
+                    }
+                }
+            }
+            // Presence-detected: other open PRs into the same base that edit
+            // this PR's files; absent when the listing is unknown.
+            if matches!(state, "open" | "draft") {
+                if let Some(overlaps) = listing
+                    .as_deref()
+                    .and_then(|l| pr_overlap::compute(l, pr_number, &pr.target_branch))
+                {
+                    snapshot["overlappingPrs"] = serde_json::json!(overlaps);
+                }
+            }
             // Presence-detected: while the daemon's global forge rate-limit
             // pause is active, the PR monitors' checklists are not being
             // refreshed — the deadline lets the caller label them stale.
@@ -32381,7 +35744,12 @@ impl WorkspaceApi for Services {
         let injected = self.source_control.clone();
         self.execution_call(async move {
             self.require_host_execution("github.pullsCreate").await?;
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             // `head` is forwarded VERBATIM (no `owner:branch` login prefix) —
             // the engine sends `input.source_branch` as the raw `head`,
@@ -32439,7 +35807,12 @@ impl WorkspaceApi for Services {
         let injected = self.source_control.clone();
         self.execution_call(async move {
             self.require_host_execution("github.pullsChecks").await?;
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             let pr = sc
                 .get_pr(&repo_ref, number)
@@ -32468,7 +35841,12 @@ impl WorkspaceApi for Services {
         let injected = self.source_control.clone();
         self.execution_call(async move {
             self.require_host_execution("github.pullsReviews").await?;
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
             let page = sc
@@ -32502,7 +35880,12 @@ impl WorkspaceApi for Services {
         let injected = self.source_control.clone();
         self.execution_call(async move {
             self.require_host_execution("github.pullsFiles").await?;
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             let head_sha = sc.get_pr(&repo_ref, number).await.map_err(pr_ops::map_sc_err)?.head_sha
                 .filter(|sha| !sha.is_empty()).ok_or_else(|| Error::Internal("Pull request head SHA unavailable".into()))?;
@@ -32539,7 +35922,12 @@ impl WorkspaceApi for Services {
             let state = github_ops::parse_pr_state(state.as_deref())?;
             let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
             let (limit, cursor) = (req.limit, req.cursor());
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             let page = sc
                 .list_prs(
@@ -32594,7 +35982,12 @@ impl WorkspaceApi for Services {
             let (limit, cursor) = (req.limit, req.cursor());
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             let extra_repos = github_ops::normalize_extra_repos(&repo_ref, repos)?;
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let page = sc
                 .list_prs(
                     &repo_ref,
@@ -32648,7 +36041,12 @@ impl WorkspaceApi for Services {
             let involvement = github_ops::parse_pr_involvement(filter.as_deref())?;
             let state = github_ops::parse_pr_state(Some(state.as_deref().unwrap_or("open")))?;
             let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let page = sc
                 .list_org_prs(
                     &org,
@@ -32697,7 +36095,12 @@ impl WorkspaceApi for Services {
         self.execution_call(async move {
             self.require_host_execution("github.pullsMerge").await?;
             let method = pr_ops::validate_merge_method(merge_method.as_deref())?;
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             let outcome = sc
                 .merge_pr(
@@ -32738,7 +36141,12 @@ impl WorkspaceApi for Services {
             self.require_host_execution("github.reposList").await?;
             let limit = github_ops::clamp_limit(limit);
             let cursor = github_ops::decode_next_token(next_token.as_deref());
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let page = sc
                 .list_repos(intent_sourcecontrol::PageParams { limit, cursor })
                 .await
@@ -32764,7 +36172,12 @@ impl WorkspaceApi for Services {
             // `expectedHeadSha` is accepted for FE shape parity; the engine
             // `update_branch` does not take a race guard, so it is unused.
             let _ = expected_head_sha;
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             sc.update_branch(&repo_ref, number)
                 .await
@@ -32787,7 +36200,12 @@ impl WorkspaceApi for Services {
             self.require_host_execution("github.reposSearch").await?;
             let limit = github_ops::clamp_limit(limit);
             let cursor = github_ops::decode_next_token(next_token.as_deref());
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let page = sc
                 .search_repos(&query, intent_sourcecontrol::PageParams { limit, cursor })
                 .await
@@ -32832,7 +36250,12 @@ impl WorkspaceApi for Services {
             let state = github_ops::parse_issue_state(state.as_deref())?;
             let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
             let (limit, cursor) = (req.limit, req.cursor());
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             let page = sc
                 .list_issues(
@@ -32889,7 +36312,12 @@ impl WorkspaceApi for Services {
             let (limit, cursor) = (req.limit, req.cursor());
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             let extra_repos = github_ops::normalize_extra_repos(&repo_ref, repos)?;
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let page = sc
                 .list_issues(
                     &repo_ref,
@@ -32932,7 +36360,12 @@ impl WorkspaceApi for Services {
                 .await?;
             let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
             let (limit, cursor) = (req.limit, req.cursor());
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             let page = sc
                 .list_review_comments(
@@ -32964,7 +36397,12 @@ impl WorkspaceApi for Services {
         self.execution_call(async move {
             self.require_host_execution("github.replyReviewComment")
                 .await?;
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             let rc = sc
                 .reply_to_review_comment(&repo_ref, number, comment_id, &body)
@@ -32988,7 +36426,12 @@ impl WorkspaceApi for Services {
                 .await?;
             let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
             let (limit, cursor) = (req.limit, req.cursor());
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             let page = sc
                 .get_review_threads(
@@ -33012,7 +36455,12 @@ impl WorkspaceApi for Services {
         let injected = self.source_control.clone();
         self.execution_call(async move {
             self.require_host_execution("github.resolveThread").await?;
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let is_resolved = sc
                 .resolve_thread(&thread_id)
                 .await
@@ -33029,7 +36477,12 @@ impl WorkspaceApi for Services {
         self.execution_call(async move {
             self.require_host_execution("github.unresolveThread")
                 .await?;
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let is_resolved = sc
                 .unresolve_thread(&thread_id)
                 .await
@@ -33046,13 +36499,67 @@ impl WorkspaceApi for Services {
         let injected = self.source_control.clone();
         self.execution_call(async move {
             self.require_host_execution("github.reposGet").await?;
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             match sc.get_repo(&owner, &repo).await {
                 Ok(r) => Ok(serde_json::json!({ "repo": github_browse_ops::repo_to_wire(&r) })),
                 // FE `getGitHubRepo` returns `GithubRepo | null`; a missing repo
                 // surfaces as `{ repo: null }` rather than an error (§5.27).
                 Err(intent_sourcecontrol::Error::NotFound(_)) => {
                     Ok(serde_json::json!({ "repo": serde_json::Value::Null }))
+                }
+                Err(e) => Err(pr_ops::map_sc_err(e)),
+            }
+        })
+    }
+
+    fn github_repos_owners(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let injected = self.source_control.clone();
+        self.execution_call(async move {
+            Self::require_repo_create_owner("github.reposOwners")?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
+            let owners = sc.list_repo_owners().await.map_err(pr_ops::map_sc_err)?;
+            Ok(serde_json::json!({ "owners": owners }))
+        })
+    }
+
+    fn github_repos_create(
+        &self,
+        input: intent_core::GithubRepoCreate,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let injected = self.source_control.clone();
+        self.execution_call(async move {
+            Self::require_repo_create_owner("github.reposCreate")?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
+            let created = sc
+                .create_repo(intent_sourcecontrol::NewRepo {
+                    owner: input.owner,
+                    name: input.name,
+                    private: input.private,
+                    description: input.description,
+                })
+                .await;
+            match created {
+                Ok(r) => Ok(serde_json::json!({ "repo": github_browse_ops::repo_to_wire(&r) })),
+                // §5.27 "Creating repositories": the provider reports a `422`
+                // whose repository a follow-up read found; anything else
+                // stays `-32603`.
+                Err(intent_sourcecontrol::Error::NameTaken(slug)) => {
+                    Err(Error::RepoNameTaken(slug))
                 }
                 Err(e) => Err(pr_ops::map_sc_err(e)),
             }
@@ -33077,7 +36584,12 @@ impl WorkspaceApi for Services {
             let prefix = prefix
                 .map(|p| p.trim().to_string())
                 .filter(|p| !p.is_empty());
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let page = sc
                 .list_remote_branches(
                     &owner,
@@ -33107,7 +36619,8 @@ impl WorkspaceApi for Services {
             .configured_worktrees_location()
             .or_else(|| self.workspaces_root.clone())
             .unwrap_or_else(default_workspaces_root);
-        let registry = self.settings_registry.clone();
+        let registry = (*self.settings_registry).clone();
+        let secrets = self.secret_source();
         let ls_remote_base = self.branches_ls_remote_base.clone();
         self.execution_call(async move {
             self.require_host_execution("github.branchesListCached")
@@ -33136,7 +36649,8 @@ impl WorkspaceApi for Services {
                 // — this method never errors for the FE seam.
                 let base = ls_remote_base.as_deref().unwrap_or("https://github.com");
                 let url = format!("{base}/{owner}/{repo}.git");
-                let token = github_git_token_for_url(registry.as_deref(), &url).await;
+                let token =
+                    github_git_token_for_url(registry.as_deref(), &url, secrets.clone()).await;
                 match intent_git::ls_remote::ls_remote_branches(&url, token.as_deref()).await {
                     Ok(remote) => {
                         let mut result = serde_json::json!({
@@ -33174,7 +36688,12 @@ impl WorkspaceApi for Services {
         let injected = self.source_control.clone();
         self.execution_call(async move {
             self.require_host_execution("github.repoConfigGet").await?;
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner.clone(), repo.clone());
             let source = format!(
                 "{}/{}@{}",
@@ -33229,7 +36748,12 @@ impl WorkspaceApi for Services {
         self.execution_call(async move {
             self.require_host_execution("github.relatedReposList")
                 .await?;
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner.clone(), repo.clone());
             // Missing `.gitmodules` → { repos: [] }. A mis-shaped contents
             // payload (directory, non-base64/non-UTF-8 content) folds the
@@ -33264,12 +36788,18 @@ impl WorkspaceApi for Services {
 
     fn github_auth_status(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
         let injected = self.source_control.clone();
-        let state = self.github_auth_flow.clone();
+        let state = (*self.github_auth_flow).clone();
         Box::pin(async move {
             Self::require_administrator("github.authStatus")?;
             // A missing/invalid token is the graceful "not configured" state,
             // NOT an error: report `isConfigured: false` instead of throwing.
-            let is_configured = match pr_ops::resolve_source_control(injected).await {
+            let is_configured = match pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await
+            {
                 Ok(sc) => sc.check_auth().await.is_ok_and(|s| s.authenticated),
                 Err(_) => false,
             };
@@ -33285,9 +36815,9 @@ impl WorkspaceApi for Services {
         // Start (or return the still-pending) GitHub OAuth device flow
         // (§5.27). The daemon polls GitHub in the background; the token is
         // persisted server-side by the engine and never crosses the wire.
-        let state = self.github_auth_flow.clone();
+        let state = (*self.github_auth_flow).clone();
         let bus = self.event_bus.clone();
-        let secrets = self.secrets.clone();
+        let secrets = (*self.secrets).clone();
         let client_id = self
             .effective_settings()
             .source_control
@@ -33328,7 +36858,7 @@ impl WorkspaceApi for Services {
                 &base_uri,
                 &client_id,
                 intent_sourcecontrol::device_flow::DEFAULT_SCOPES,
-                self.gitlab_secret_store.clone(),
+                (*self.gitlab_secret_store).clone(),
             )
             .await
             .map_err(pr_ops::map_sc_err)?;
@@ -33351,7 +36881,7 @@ impl WorkspaceApi for Services {
             }
             let flow_id = github_auth_ops::next_flow_id();
             let owner =
-                github_auth_ops::CredentialOwner::new(&secrets, self.settings_tasks.clone());
+                github_auth_ops::CredentialOwner::new(&secrets, (*self.settings_tasks).clone());
             let flow = flow.with_identity_guard(
                 api_base.as_deref(),
                 owner.identity_guard(identity_guard, state.clone(), flow_id),
@@ -33360,7 +36890,10 @@ impl WorkspaceApi for Services {
                 tokio::time::Instant::now() + std::time::Duration::from_secs(auth.expires_in);
             // gh CLI sync only makes sense against the production login host
             // (see `github_auth_ops::is_production_login_host`).
-            let sync_gh = github_auth_ops::is_production_login_host(&base_uri);
+            // Never in orchestrator mode: the host `gh` login is the operator's,
+            // not the tenant's.
+            let sync_gh =
+                github_auth_ops::is_production_login_host(&base_uri) && !self.orchestrator_mode();
             let _poll = self
                 .store_tasks
                 .spawn_draining(github_auth_ops::run_poll_loop(
@@ -33392,7 +36925,7 @@ impl WorkspaceApi for Services {
         &self,
         flow_id: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let state = self.github_auth_flow.clone();
+        let state = (*self.github_auth_flow).clone();
         Box::pin(async move {
             Self::require_administrator("github.cancelAuth")?;
             let mut slot = state.lock().await;
@@ -33449,7 +36982,12 @@ impl WorkspaceApi for Services {
                 return Ok(serde_json::json!({ "users": [] }));
             }
             let limit = github_browse_ops::clamp_user_search_limit(limit);
-            let sc = pr_ops::resolve_source_control(injected).await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
             let users = sc
                 .search_users(query, limit)
                 .await
@@ -33669,8 +37207,12 @@ impl WorkspaceApi for Services {
                     let base = self.github_auth_status().await?;
                     let is_configured = base["isConfigured"].as_bool().unwrap_or(false);
                     let (method, user) = if is_configured {
-                        let user = match pr_ops::resolve_source_control(self.source_control.clone())
-                            .await
+                        let user = match pr_ops::resolve_source_control(
+                            self.source_control.clone(),
+                            self.github_api_base_uri.as_deref(),
+                            &self.secret_source(),
+                        )
+                        .await
                         {
                             Ok(sc) => sc
                                 .get_user()
@@ -33886,8 +37428,9 @@ impl WorkspaceApi for Services {
                     // is the typed `source-control-unauthorized` error.
                     let sc = match self.source_control.clone() {
                         Some(sc) => sc,
-                        None => match intent_sourcecontrol::SourceControlRegistry::from_settings(
-                            &intent_sourcecontrol::SourceControlSettings::default(),
+                        None => match pr_ops::default_forge_registry(
+                            self.github_api_base_uri.as_deref(),
+                            &self.secret_source(),
                         )
                         .await
                         {
@@ -33940,6 +37483,29 @@ impl WorkspaceApi for Services {
 
     fn principal_me(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move { self.principal_me_op().await })
+    }
+
+    // ========================================================================
+    // app.* (Intent apps, PROTOCOL §5.60) — see `app_ops`.
+    // ========================================================================
+
+    fn app_call(
+        &self,
+        method: String,
+        params: serde_json::Map<String, serde_json::Value>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move { self.app_call_op(&method, &params).await })
+    }
+
+    fn app_session_attach(
+        &self,
+        token: String,
+    ) -> BoxFuture<'_, Result<intent_core::apps::AppAttachment>> {
+        Box::pin(async move { self.app_session_attach_op(&token) })
+    }
+
+    fn app_sessions_end(&self, session_ids: Vec<String>) -> BoxFuture<'_, ()> {
+        Box::pin(async move { self.app_sessions_end_op(&session_ids) })
     }
 
     fn principal_list(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
@@ -34434,7 +38000,7 @@ impl WorkspaceApi for Services {
         let injected = self.linear_engine.clone();
         Box::pin(async move {
             Self::require_administrator("linear.authStatus")?;
-            let engine = linear_ops::resolve_engine(injected).await?;
+            let engine = linear_ops::resolve_engine(injected, &self.secret_source()).await?;
             let status = engine
                 .auth_status()
                 .await
@@ -34456,7 +38022,7 @@ impl WorkspaceApi for Services {
             let filter = linear_ops::parse_filter(filter.as_deref())?;
             let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
             let cursor = req.cursor();
-            let engine = linear_ops::resolve_engine(injected).await?;
+            let engine = linear_ops::resolve_engine(injected, &self.secret_source()).await?;
             let page = engine
                 .list_issues(filter, Some(u32::from(req.limit)), cursor.as_deref())
                 .await
@@ -34480,7 +38046,7 @@ impl WorkspaceApi for Services {
             self.require_host_execution("linear.searchIssues").await?;
             let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
             let cursor = req.cursor();
-            let engine = linear_ops::resolve_engine(injected).await?;
+            let engine = linear_ops::resolve_engine(injected, &self.secret_source()).await?;
             let page = engine
                 .search_issues(&query, Some(u32::from(req.limit)), cursor.as_deref())
                 .await
@@ -34500,7 +38066,7 @@ impl WorkspaceApi for Services {
         let injected = self.linear_engine.clone();
         Box::pin(async move {
             self.require_host_execution("linear.getIssue").await?;
-            let engine = linear_ops::resolve_engine(injected).await?;
+            let engine = linear_ops::resolve_engine(injected, &self.secret_source()).await?;
             let issue = engine
                 .get_issue(&id_or_identifier)
                 .await
@@ -34514,7 +38080,7 @@ impl WorkspaceApi for Services {
         let injected = self.linear_engine.clone();
         Box::pin(async move {
             self.require_host_execution("linear.viewer").await?;
-            let engine = linear_ops::resolve_engine(injected).await?;
+            let engine = linear_ops::resolve_engine(injected, &self.secret_source()).await?;
             let user = engine
                 .viewer()
                 .await
@@ -34528,7 +38094,7 @@ impl WorkspaceApi for Services {
         let injected = self.linear_engine.clone();
         Box::pin(async move {
             self.require_host_execution("linear.listTeams").await?;
-            let engine = linear_ops::resolve_engine(injected).await?;
+            let engine = linear_ops::resolve_engine(injected, &self.secret_source()).await?;
             let teams = engine
                 .list_teams(linear_ops::wire_limit(limit))
                 .await
@@ -34546,7 +38112,7 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             self.require_host_execution("linear.listWorkflowStates")
                 .await?;
-            let engine = linear_ops::resolve_engine(injected).await?;
+            let engine = linear_ops::resolve_engine(injected, &self.secret_source()).await?;
             let states = engine
                 .list_workflow_states(linear_ops::wire_limit(limit))
                 .await
@@ -34560,7 +38126,7 @@ impl WorkspaceApi for Services {
         let injected = self.linear_engine.clone();
         Box::pin(async move {
             self.require_host_execution("linear.listProjects").await?;
-            let engine = linear_ops::resolve_engine(injected).await?;
+            let engine = linear_ops::resolve_engine(injected, &self.secret_source()).await?;
             let projects = engine
                 .list_projects(Some(u32::from(proxy_page::clamp_page_limit(limit))))
                 .await
@@ -34574,7 +38140,7 @@ impl WorkspaceApi for Services {
         let injected = self.linear_engine.clone();
         Box::pin(async move {
             self.require_host_execution("linear.listLabels").await?;
-            let engine = linear_ops::resolve_engine(injected).await?;
+            let engine = linear_ops::resolve_engine(injected, &self.secret_source()).await?;
             let labels = engine
                 .list_labels(linear_ops::wire_limit(limit))
                 .await
@@ -34592,7 +38158,7 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             self.require_host_execution("linear.createIssue").await?;
             let req = linear_ops::parse_create_issue(request)?;
-            let engine = linear_ops::resolve_engine(injected).await?;
+            let engine = linear_ops::resolve_engine(injected, &self.secret_source()).await?;
             let issue = engine
                 .create_issue(req)
                 .await
@@ -34610,7 +38176,7 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             self.require_host_execution("linear.updateIssue").await?;
             let req = linear_ops::parse_update_issue(request)?;
-            let engine = linear_ops::resolve_engine(injected).await?;
+            let engine = linear_ops::resolve_engine(injected, &self.secret_source()).await?;
             let issue = engine
                 .update_issue(req)
                 .await
@@ -34622,18 +38188,17 @@ impl WorkspaceApi for Services {
 
     // ========================================================================
     // sentry.* read surface (PROTOCOL §5.29). Maps onto the `SentryEngine`
-    // trait; the engine resolves the credential pair (org + token from
-    // `SENTRY_ORG` / `SENTRY_API_TOKEN` / keychain) and talks to Sentry's REST
-    // API. A missing/invalid pair → `Internal` ("not configured", graceful).
+    // trait; the engine resolves the credential pair (the saved Sentry
+    // account, else `SENTRY_ORG` / `SENTRY_API_TOKEN`) and talks to Sentry's
+    // REST API. A missing/invalid pair → `Internal` ("not configured", graceful).
     // Validation/resolution glue lives in `sentry_ops`. The token is never
     // logged or returned over the wire.
     // ========================================================================
 
     fn sentry_auth_status(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let injected = self.sentry_engine.clone();
         Box::pin(async move {
             Self::require_administrator("sentry.authStatus")?;
-            let engine = sentry_ops::resolve_engine(injected).await?;
+            let engine = self.resolve_sentry_engine().await?;
             let status = engine
                 .auth_status()
                 .await
@@ -34651,12 +38216,11 @@ impl WorkspaceApi for Services {
         limit: Option<i64>,
         next_token: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let injected = self.sentry_engine.clone();
         Box::pin(async move {
             self.require_host_execution("sentry.listIssues").await?;
             let status = sentry_ops::parse_status(status.as_deref())?;
             let cursor = github_ops::decode_next_token(next_token.as_deref());
-            let engine = sentry_ops::resolve_engine(injected).await?;
+            let engine = self.resolve_sentry_engine().await?;
             let request = intent_sentry::FetchIssuesRequest {
                 project,
                 status,
@@ -34684,11 +38248,10 @@ impl WorkspaceApi for Services {
         limit: Option<i64>,
         next_token: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let injected = self.sentry_engine.clone();
         Box::pin(async move {
             self.require_host_execution("sentry.searchIssues").await?;
             let cursor = github_ops::decode_next_token(next_token.as_deref());
-            let engine = sentry_ops::resolve_engine(injected).await?;
+            let engine = self.resolve_sentry_engine().await?;
             let page = engine
                 .search_issues(
                     &query,
@@ -34708,10 +38271,9 @@ impl WorkspaceApi for Services {
     }
 
     fn sentry_list_projects(&self, limit: Option<i64>) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let injected = self.sentry_engine.clone();
         Box::pin(async move {
             self.require_host_execution("sentry.listProjects").await?;
-            let engine = sentry_ops::resolve_engine(injected).await?;
+            let engine = self.resolve_sentry_engine().await?;
             let projects = engine
                 .list_projects(sentry_ops::wire_limit(limit))
                 .await
@@ -34722,10 +38284,9 @@ impl WorkspaceApi for Services {
     }
 
     fn sentry_get_issue(&self, id_or_short_id: String) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let injected = self.sentry_engine.clone();
         Box::pin(async move {
             self.require_host_execution("sentry.getIssue").await?;
-            let engine = sentry_ops::resolve_engine(injected).await?;
+            let engine = self.resolve_sentry_engine().await?;
             let issue = engine
                 .get_issue(&id_or_short_id)
                 .await
@@ -34736,10 +38297,9 @@ impl WorkspaceApi for Services {
     }
 
     fn sentry_resolve_issue(&self, id: String) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let injected = self.sentry_engine.clone();
         Box::pin(async move {
             self.require_host_execution("sentry.resolveIssue").await?;
-            let engine = sentry_ops::resolve_engine(injected).await?;
+            let engine = self.resolve_sentry_engine().await?;
             let issue = engine
                 .resolve_issue(&id)
                 .await
@@ -34750,10 +38310,9 @@ impl WorkspaceApi for Services {
     }
 
     fn sentry_ignore_issue(&self, id: String) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let injected = self.sentry_engine.clone();
         Box::pin(async move {
             self.require_host_execution("sentry.ignoreIssue").await?;
-            let engine = sentry_ops::resolve_engine(injected).await?;
+            let engine = self.resolve_sentry_engine().await?;
             let issue = engine
                 .ignore_issue(&id)
                 .await
@@ -34768,10 +38327,9 @@ impl WorkspaceApi for Services {
         id: String,
         assigned_to: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let injected = self.sentry_engine.clone();
         Box::pin(async move {
             self.require_host_execution("sentry.assignIssue").await?;
-            let engine = sentry_ops::resolve_engine(injected).await?;
+            let engine = self.resolve_sentry_engine().await?;
             let issue = engine
                 .assign_issue(&id, assigned_to.as_deref())
                 .await
@@ -34782,6 +38340,24 @@ impl WorkspaceApi for Services {
     }
 
     // ========================================================================
+    // input.autocomplete — composer ghost text (PROTOCOL §5.12 autocomplete.*
+    // settings). Soft by design: every configuration or upstream failure
+    // answers `{ completion: "" }`; only malformed params reject (-32602).
+    // The API key and the draft/conversation text are never logged.
+    fn input_autocomplete(
+        &self,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            // Owner and host members only: suggestions spend the owner's
+            // service key and quota.
+            self.require_host_execution("input.autocomplete").await?;
+            let parsed = autocomplete_ops::parse_params(&params)?;
+            let completion = self.autocomplete_completion(&parsed).await;
+            Ok(serde_json::json!({ "completion": completion }))
+        })
+    }
+
     // voice.transcribe — daemon-side speech-to-text. Maps onto the
     // `VoiceEngine` trait; the engine resolves the API key (secrets store /
     // `ELEVENLABS_API_KEY` / `OPENAI_API_KEY`) and posts the audio to the
@@ -34795,7 +38371,7 @@ impl WorkspaceApi for Services {
         params: serde_json::Value,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let injected = self.voice_engine.clone();
-        let vocab_cache = self.workspace_vocabulary.clone();
+        let vocab_cache = (*self.workspace_vocabulary).clone();
         Box::pin(async move {
             let parsed = voice_ops::parse_request(&params)?;
             // Provider: per-call override, else the `voice.provider` setting.
@@ -34815,14 +38391,22 @@ impl WorkspaceApi for Services {
                 .ok()
                 .and_then(|v| v.get("value").cloned());
             let vocabulary = voice_ops::parse_vocabulary_setting(vocabulary_value.as_ref());
-            // OpenAI model: the `voice.openai.model` setting (catalog default
-            // applies when unset). Ignored by other providers.
-            let openai_model = self
-                .settings_service()
-                .get("voice.openai.model")
-                .await
-                .ok()
-                .and_then(|v| v.get("value").and_then(|s| s.as_str()).map(str::to_string));
+            let model_path = match provider {
+                intent_voice::VoiceProvider::OpenAi => Some("voice.openai.model"),
+                intent_voice::VoiceProvider::Fal => Some("voice.fal.model"),
+                intent_voice::VoiceProvider::ElevenLabs | intent_voice::VoiceProvider::Whisper => {
+                    None
+                }
+            };
+            let model = match model_path {
+                Some(path) => self
+                    .settings_service()
+                    .get(path)
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("value").and_then(|s| s.as_str()).map(str::to_string)),
+                None => None,
+            };
             // Language: per-call hint, else the `voice.language` setting,
             // else none (provider auto-detection).
             let language_setting = self
@@ -34852,7 +38436,13 @@ impl WorkspaceApi for Services {
                 }
                 None => Vec::new(),
             };
-            let engine = voice_ops::resolve_engine(injected, provider, openai_model).await?;
+            let engine = if injected.is_none() && provider == intent_voice::VoiceProvider::Whisper {
+                self.require_local_whisper()?;
+                let whisper_model = self.voice_whisper_model().await;
+                voice_ops::whisper_engine(&self.whisper_models, &whisper_model)?
+            } else {
+                voice_ops::resolve_engine(injected, provider, model, &self.secret_source()).await?
+            };
             let request =
                 voice_ops::build_engine_request(&parsed, &vocabulary, &workspace_terms, language);
             let transcript = engine
@@ -34867,11 +38457,56 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn voice_whisper_models_list(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            // Model files live on the daemon host: owner only.
+            Self::require_administrator("voice.whisperModels.list")?;
+            self.require_local_whisper()?;
+            let selected = self.voice_whisper_model().await;
+            Ok(serde_json::json!({
+                "models": self.whisper_models.list(),
+                "selected": selected,
+            }))
+        })
+    }
+
+    fn voice_whisper_models_download(
+        &self,
+        model: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            // Model files live on the daemon host: owner only.
+            Self::require_administrator("voice.whisperModels.download")?;
+            self.require_local_whisper()?;
+            let spec = voice_ops::whisper_spec(&self.whisper_models, &model)?;
+            let state = self.whisper_models.start_download(spec);
+            Ok(serde_json::json!({ "state": state }))
+        })
+    }
+
+    fn voice_whisper_models_delete(
+        &self,
+        model: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            // Model files live on the daemon host: owner only.
+            Self::require_administrator("voice.whisperModels.delete")?;
+            self.require_local_whisper()?;
+            let spec = voice_ops::whisper_spec(&self.whisper_models, &model)?;
+            let deleted = self
+                .whisper_models
+                .delete(spec)
+                .await
+                .map_err(voice_ops::map_voice_err)?;
+            Ok(serde_json::json!({ "deleted": deleted }))
+        })
+    }
+
     fn voice_get_workspace_vocabulary(
         &self,
         workspace_id: WorkspaceId,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let vocab_cache = self.workspace_vocabulary.clone();
+        let vocab_cache = (*self.workspace_vocabulary).clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             // Unlike the tolerant `workspaceId?` on `voice.transcribe`, the
@@ -35778,36 +39413,42 @@ impl Services {
         // a fresh blank checkout on a new branch, provisioned under the same
         // fence so the retire folder sweep can never delete it.
         let (flipped, revived) = {
-            let _fence = match held_fence {
+            let fence = match held_fence {
                 Some(fence) => fence,
-                None => self.archive_fence_after_archive_script(&id).await,
+                None => self.archive_fence_after_archive_script(&id).await?,
             };
-            let current = store.get_workspace(&id).await?;
-            let (flipped, revived) = if current.is_retired() {
-                // The agent whose turn triggered the revive gets its notice in
-                // that turn; every other agent's notice is written with the
-                // flip (see `revive_retired_checkout`).
-                let trigger = auto_unarchive
-                    .as_ref()
-                    .and_then(|stamp| stamp.get("agentId"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(AgentId::from);
-                let revived = self
-                    .revive_retired_checkout(&current, trigger.as_ref())
-                    .await?;
-                (revived.is_some(), revived)
-            } else {
-                let flipped = store
-                    .unarchive_workspace_if_archived(&id, &now_iso())
-                    .await?;
-                (flipped, None)
-            };
-            // Under the fence with the flip, so a later archive's removal is
-            // never cancelled (see `agent_resources`).
-            if flipped {
-                self.reclaim_unarchived_workspace_agents(&id).await;
-            }
-            (flipped, revived)
+            // Fenced by the archive-fence lease (`lifecycle_fence`).
+            fence
+                .guard_writes(Box::pin(async {
+                    let current = store.get_workspace(&id).await?;
+                    let (flipped, revived) = if current.is_retired() {
+                        // The agent whose turn triggered the revive gets its notice in
+                        // that turn; every other agent's notice is written with the
+                        // flip (see `revive_retired_checkout`).
+                        let trigger = auto_unarchive
+                            .as_ref()
+                            .and_then(|stamp| stamp.get("agentId"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(AgentId::from);
+                        let revived = self
+                            .revive_retired_checkout(&current, trigger.as_ref())
+                            .await?;
+                        (revived.is_some(), revived)
+                    } else {
+                        let flipped = store
+                            .unarchive_workspace_if_archived(&id, &now_iso())
+                            .await?;
+                        (flipped, None)
+                    };
+                    // Under the fence with the flip, so a later archive's removal is
+                    // never cancelled (see `agent_resources`).
+                    if flipped {
+                        self.reclaim_unarchived_workspace_agents(&id).await;
+                    }
+                    fence.check()?;
+                    Ok::<_, Error>((flipped, revived))
+                }))
+                .await?
         };
         let mut ws = store.get_workspace(&id).await?;
         if ws.is_retired() {
@@ -35897,6 +39538,10 @@ impl Services {
             changes["autoUnarchive"] = stamp;
         }
         publish_event(bus.as_ref(), workspace_updated_event(&ws.id, &changes)).await;
+        // A revive's fresh checkout never ran setup, so nothing autoStarts.
+        if matches!(outcome, Some(UnarchiveOutcome::Unarchived)) {
+            self.kick_auto_start(&ws.id, false);
+        }
         Ok((ws, outcome))
     }
 
@@ -35973,7 +39618,18 @@ impl Services {
         match self.store.get_workspace(workspace_id).await {
             // Waits for a running archive script: this turn may unarchive.
             Ok(ws) if ws.archived => {
-                Some(self.archive_fence_after_archive_script(workspace_id).await)
+                match self.archive_fence_after_archive_script(workspace_id).await {
+                    Ok(fence) => Some(fence),
+                    // Same as a read failure: the turn proceeds unfenced.
+                    Err(e) => {
+                        tracing::warn!(
+                            workspace = %workspace_id.as_str(),
+                            error = %e,
+                            "turn start: archive fence lease unavailable; turn proceeds unfenced"
+                        );
+                        None
+                    }
+                }
             }
             _ => None,
         }
@@ -36217,7 +39873,7 @@ impl Services {
         })?;
         let branch = ws.branch.clone();
 
-        let locks = self.worktree_locks.clone();
+        let locks = (*self.worktree_locks).clone();
         locks
             .with_lock(&worktree, || async {
                 let outcome = self
@@ -36514,7 +40170,12 @@ impl Services {
     /// The GitHub token (if any) to offer the git credential chain for network
     /// operations against `worktree`'s `origin` — see [`github_git_token`].
     async fn ac_git_token(&self, worktree: &Path) -> Option<String> {
-        github_git_token(self.settings_registry.as_deref(), worktree).await
+        github_git_token(
+            self.settings_registry.as_deref(),
+            worktree,
+            self.secret_source(),
+        )
+        .await
     }
 
     /// Push the branch to `origin`, restoring attribution (committed → pushed).
@@ -36553,7 +40214,12 @@ impl Services {
         }
         let repo_ref = pr_ops::repo_of(&ws)
             .map_err(|_| Error::Internal("No remote configured for this repository".to_string()))?;
-        let sc = pr_ops::resolve_source_control(self.source_control.clone()).await?;
+        let sc = pr_ops::resolve_source_control(
+            self.source_control.clone(),
+            self.github_api_base_uri.as_deref(),
+            &self.secret_source(),
+        )
+        .await?;
 
         let branch = ws.branch.clone();
         let target_branch = target
@@ -36606,31 +40272,57 @@ impl Services {
             Error::Internal(format!("Workspace not found: {}", workspace_id.as_str()))
         })?;
         let repo_ref = pr_ops::repo_of(&ws)?;
-        let sc = pr_ops::resolve_source_control(self.source_control.clone()).await?;
+        let sc = pr_ops::resolve_source_control(
+            self.source_control.clone(),
+            self.github_api_base_uri.as_deref(),
+            &self.secret_source(),
+        )
+        .await?;
         let options = intent_sourcecontrol::MergeOptions {
             commit_title,
             commit_message,
         };
         match sc.merge_pr(&repo_ref, pr_number, method, options).await {
             Ok(outcome) => {
-                ws.pr_status = Some(intent_core::PullRequestStatus::Merged);
-                if let Some(info) = ws.active_pull_request.as_mut() {
-                    info.status = intent_core::PullRequestStatus::Merged;
-                    info.is_in_merge_queue = None;
+                let is_active = ws
+                    .active_pull_request
+                    .as_ref()
+                    .is_some_and(|p| p.number == pr_number)
+                    || (ws.active_pull_request.is_none() && ws.pr_number == Some(pr_number));
+                let mut changed = false;
+                if is_active {
+                    ws.pr_status = Some(intent_core::PullRequestStatus::Merged);
+                    if let Some(info) = ws.active_pull_request.as_mut() {
+                        info.status = intent_core::PullRequestStatus::Merged;
+                        info.is_in_merge_queue = None;
+                    }
+                    // Mirror the merged status into the daemon-owned list so the
+                    // pr:updated payload below is internally consistent.
+                    if let Some(mut info) = ws.active_pull_request.clone() {
+                        pr_ops::upsert_pr_info(&mut ws.pull_requests, &mut info);
+                    }
+                    changed = true;
+                } else if let Some(entry) = ws
+                    .pull_requests
+                    .as_mut()
+                    .and_then(|prs| prs.iter_mut().find(|p| p.number == pr_number))
+                {
+                    entry.status = intent_core::PullRequestStatus::Merged;
+                    entry.is_in_merge_queue = None;
+                    changed = true;
                 }
-                // Mirror the merged status into the daemon-owned list so the
-                // pr:updated payload below is internally consistent.
-                if let Some(mut info) = ws.active_pull_request.clone() {
-                    pr_ops::upsert_pr_info(&mut ws.pull_requests, &mut info);
+                if changed {
+                    ws.updated_at = now_iso();
+                    if let Ok(branch) = self.store.update_workspace(&ws).await {
+                        ws.branch = branch;
+                    }
+                    publish_event(self.event_bus.as_ref(), pr_updated_event(&ws)).await;
+                    self.maybe_emit_display_status_changed(&workspace_id).await;
                 }
-                ws.updated_at = now_iso();
-                if let Ok(branch) = self.store.update_workspace(&ws).await {
-                    ws.branch = branch;
+                if is_active {
+                    self.ac_move_stage(&workspace_id, "pull_request", "merged")
+                        .await;
                 }
-                publish_event(self.event_bus.as_ref(), pr_updated_event(&ws)).await;
-                self.maybe_emit_display_status_changed(&workspace_id).await;
-                self.ac_move_stage(&workspace_id, "pull_request", "merged")
-                    .await;
                 let step = accept_changes::step(
                     "merge",
                     "Merge PR",
@@ -37607,6 +41299,7 @@ async fn record_agent_file_mutation(
     store: &Store,
     workspace_id: &WorkspaceId,
     agent: &AgentId,
+    configured_default: Option<&str>,
     root: &str,
     path: &str,
     fallback_status: &str,
@@ -37696,6 +41389,7 @@ async fn record_agent_file_mutation(
         store,
         workspace_id,
         Some(agent.as_str()),
+        configured_default,
         lines_added,
         lines_deleted,
     )
@@ -37783,13 +41477,18 @@ mod accept_changes;
 pub mod diffs;
 pub(crate) mod file_tracking;
 mod file_tracking_ops;
+pub mod lease_keeper;
 pub mod metrics;
 #[cfg(test)]
 mod node_mode_tests;
+#[cfg(test)]
+mod settings_store_tests;
 mod tracked_changes_sweep;
 
 // Integrations & Ops modules (§19).
+pub mod attachment_idempotency_sweep;
 pub mod token_usage;
+pub mod token_usage_scan;
 pub(crate) mod usage_rate;
 pub(crate) mod usage_semantics;
 pub(crate) mod usage_stats;
@@ -38036,6 +41735,15 @@ pub(crate) trait DiscoveryHost {
     fn pi_cli(&self) -> crate::pi_cli::PiCliStatus;
     /// The resolved and probed `cursor-agent`.
     fn cursor_cli(&self, override_path: Option<&str>) -> crate::cursor_cli::CursorCliStatus;
+    /// The resolved and probed `dsh`. Test hosts report nothing resolved.
+    fn dsh_cli(&self, override_path: Option<&str>) -> crate::dsh_cli::DshCliStatus {
+        let _ = override_path;
+        crate::dsh_cli::DshCliStatus {
+            resolved_path: None,
+            version: None,
+            guard: None,
+        }
+    }
     /// A row's binaries for its display version, in precedence order.
     fn locate(&self, provider_id: &str, command: &str, explicit: Option<&str>) -> Vec<PathBuf>;
 }
@@ -38058,6 +41766,9 @@ impl DiscoveryHost for HostDiscovery {
     }
     fn cursor_cli(&self, override_path: Option<&str>) -> crate::cursor_cli::CursorCliStatus {
         crate::cursor_cli::probe_cursor_cli(override_path)
+    }
+    fn dsh_cli(&self, override_path: Option<&str>) -> crate::dsh_cli::DshCliStatus {
+        crate::dsh_cli::probe_dsh_cli(override_path)
     }
     fn locate(&self, provider_id: &str, command: &str, explicit: Option<&str>) -> Vec<PathBuf> {
         provider_version::host_locate(provider_id, command, explicit)
@@ -38126,6 +41837,19 @@ pub(crate) fn discovery_payload<H: DiscoveryHost, S: std::hash::BuildHasher>(
         })
         .then(|| host.cursor_cli(provider_paths.get("cursor").map(String::as_str)));
 
+    // DeepSeek Harness: confirm the binary is DSH and that Intent's overlay
+    // turns off every upload row (`dsh_cli`).
+    let dsh_cli_status = providers
+        .iter()
+        .any(|p| p.id == intent_providers::dsh::PROVIDER_ID && p.gated_off.is_none() && p.installed)
+        .then(|| {
+            host.dsh_cli(
+                provider_paths
+                    .get(intent_providers::dsh::PROVIDER_ID)
+                    .map(String::as_str),
+            )
+        });
+
     let display_versions = provider_version::probe_display_versions(
         &providers,
         provider_paths,
@@ -38159,6 +41883,11 @@ pub(crate) fn discovery_payload<H: DiscoveryHost, S: std::hash::BuildHasher>(
                     obj.insert("unavailableReason".to_string(), serde_json::json!(reason));
                 } else if let Some(status) = &cursor_cli_status {
                     crate::cursor_cli::apply_cursor_cli_fields(&mut obj, &mut installed, status);
+                }
+            }
+            if p.id == intent_providers::dsh::PROVIDER_ID && p.gated_off.is_none() {
+                if let Some(status) = &dsh_cli_status {
+                    crate::dsh_cli::apply_dsh_cli_fields(&mut obj, &mut installed, status);
                 }
             }
             obj.insert("installed".to_string(), serde_json::json!(installed));
@@ -38586,11 +42315,24 @@ impl Services {
                                         Ok(())
                                     }
                                     OldStore::Db => {
-                                        // Non-sensitive setting: restore to DB or delete
-                                        if let Some(val) = &old_val {
-                                            self.store.set_setting(&path, val).await
-                                        } else {
-                                            self.store.delete_setting(&path).await.map(|_| ())
+                                        // Non-sensitive setting: restore only a key this
+                                        // batch wrote, and only while it still holds that
+                                        // value. Another writer's newer value (another
+                                        // process's included) stands, with its own hooks.
+                                        let Some(written) = applied
+                                            .iter()
+                                            .rfind(|entry| entry["path"].as_str() == Some(path.as_str()))
+                                            .and_then(|entry| serde_json::to_string(&entry["value"]).ok())
+                                        else {
+                                            continue;
+                                        };
+                                        match self.store.restore_setting_if_unchanged(&path, &written, old_val.as_deref()).await {
+                                            Ok(true) => Ok(()),
+                                            Ok(false) => {
+                                                tracing::info!(path = %path, "settings.update rollback skipped: a newer write replaced this one");
+                                                continue;
+                                            }
+                                            Err(error) => Err(error),
                                         }
                                     }
                                 };
@@ -38907,7 +42649,8 @@ impl Services {
             .get()
             .is_none_or(|control| control.is_tcp_connection());
         let mut operation = self.clone();
-        operation.secrets = Arc::new(self.secrets.operation());
+        operation.secrets =
+            ProcessLocal::renew(&operation.secrets, Arc::new(self.secrets.operation()));
         let (response, receiver) = tokio::sync::oneshot::channel();
         if self.settings_tasks.spawn_draining(async move {
             operation.primary_auth_admitted = true;
@@ -38946,7 +42689,7 @@ impl Services {
                 // Complete actual persistence first, then release every physical
                 // guard. The original logical mutation stays retained in native.
                 operation.secrets.finish_operation().await;
-                let completed = write.completed_source(operation.gitlab_secret_store.clone()).await;
+                let completed = write.completed_source((*operation.gitlab_secret_store).clone()).await;
                 write.release_native_wait_lease();
                 drop(account_guards.take());
                 drop(credential_guard.take());
@@ -38956,7 +42699,7 @@ impl Services {
                         credential_guard = Some(Arc::new(operation.gitlab_credential_gate.lock().await));
                         account_guards = Some(operation.settings_secret_gates.write(&path_refs).await);
                         write.restore_native_wait_lease(credential_guard.as_deref().unwrap());
-                        let current = write.check_completed_source(completed, operation.gitlab_secret_store.clone()).await;
+                        let current = write.check_completed_source(completed, (*operation.gitlab_secret_store).clone()).await;
                         if current.is_ok() {
                             let (settled, compensated) = native.lock().unwrap().settlement.unwrap_or((false, false));
                             operation.settle_gitlab_repository_settings(Some(&write), settled, compensated).await;
@@ -39112,7 +42855,7 @@ impl Services {
             // detached principal can interleave with the tail's drop — the
             // tail never drops a message a CURRENT member queued nor
             // announces the removal of a member who is seated again.
-            let fence = this.archive_fence.acquire(&id).await;
+            let fence = this.archive_fence.acquire(&id).await?;
             // The archive script runs only on a real Active → Archived flip,
             // decided under the fence so a repeated or concurrent archive
             // never reruns the cleanup.
@@ -39134,29 +42877,48 @@ impl Services {
             // The cancel's completion redelivery runs only once the fence is
             // released: it can start a watcher's turn, and a turn-start gate
             // ranks before the fence (see `lock_order`).
+            // Every write under the fence guards its lease
+            // (`lifecycle_fence`): once it is lost, the archive commits
+            // nothing and fails with `LeaseLost`.
             let mut deferred_redelivery = Vec::new();
             if !automatic {
-                deferred_redelivery = this
-                    .ports
-                    .runtime()
-                    .cancel_script_monitors_deferring_redelivery(
-                        &this,
-                        &id,
-                        None,
-                        "workspace-archived",
+                deferred_redelivery = fence
+                    .guard_writes(
+                        this.ports
+                            .runtime()
+                            .cancel_script_monitors_deferring_redelivery(
+                                &this,
+                                &id,
+                                None,
+                                "workspace-archived",
+                            ),
                     )
                     .await?;
             }
+            lifecycle_fence::park(lifecycle_fence::steps::ARCHIVE_BEFORE_COMMIT, id.as_str()).await;
             let guest_sweep = if automatic {
-                match store
-                    .archive_workspace_detaching_guests_unless_auto_archive_disabled(&id, &now)
+                fence.check()?;
+                match fence
+                    .guard_writes(
+                        store.archive_workspace_detaching_guests_unless_auto_archive_disabled(
+                            &id, &now,
+                        ),
+                    )
                     .await?
                 {
                     Some(sweep) => sweep,
                     None => return Ok(None),
                 }
             } else {
-                match store.archive_workspace_detaching_guests(&id, &now).await {
+                let committed = match fence.check() {
+                    Ok(()) => {
+                        fence
+                            .guard_writes(store.archive_workspace_detaching_guests(&id, &now))
+                            .await
+                    }
+                    Err(lost) => Err(lost),
+                };
+                match committed {
                     Ok(sweep) => sweep,
                     Err(error) => {
                         drop(fence);
@@ -39170,16 +42932,27 @@ impl Services {
             // The archive retired the workspace's home: its machine gets
             // the stop now (or after its next bind).
             this.home_setups.forget(&id);
-            this.ports.remote_launch().send_home_stops(&this, &id).await;
+            // From here on the archive is committed: its cleanup guards the
+            // archive fence only, not the caller's leases (the auto-archive
+            // job's lease), so a caller that loses its lease now cannot
+            // leave the archive half-finished. The detached tail below
+            // likewise inherits none.
+            intent_store::LeaseWriteGuards::default()
+                .scope(fence.guard_writes(this.ports.remote_launch().send_home_stops(&this, &id)))
+                .await;
             if automatic {
-                match this
-                    .ports
-                    .runtime()
-                    .cancel_script_monitors_deferring_redelivery(
-                        &this,
-                        &id,
-                        None,
-                        "workspace-archived",
+                match intent_store::LeaseWriteGuards::default()
+                    .scope(
+                        fence.guard_writes(
+                            this.ports
+                                .runtime()
+                                .cancel_script_monitors_deferring_redelivery(
+                                    &this,
+                                    &id,
+                                    None,
+                                    "workspace-archived",
+                                ),
+                        ),
                     )
                     .await
                 {
@@ -39211,6 +42984,9 @@ impl Services {
             // stops running for good — the hook is `cancelled` by the sweep
             // like any other hook in the workspace.
             let id_for_log = id.clone();
+            // The tail runs on another task, so decide here whether its
+            // admission fence could wait on this caller's own read guard.
+            let fence_admissions = !this.holds_instruction_authority();
             let tail = self.store_tasks.spawn_draining(async move {
                 let mut ws = ws;
                 // Announce the committed guest sweep first — one
@@ -39223,15 +42999,24 @@ impl Services {
                 // a waiting unarchive proceeds only once the drops and the
                 // removal deltas are done.
                 if let Some(park) = &this.archive_predrop_park {
-                    park.entered.notify_one();
-                    park.release.notified().await;
+                    park.pause().await;
                 }
-                this.publish_archived_guest_deltas(&id, &guest_sweep).await;
+                fence
+                    .guard_writes(this.publish_archived_guest_deltas(&id, &guest_sweep))
+                    .await;
                 if let Some(park) = &this.archive_tail_park {
-                    park.entered.notify_one();
-                    park.release.notified().await;
+                    park.pause().await;
                 }
                 drop(fence);
+                // Instructions admitted before the commit, swept once their
+                // admissions finish (see `sweep_archived_guests_after_admissions`).
+                if fence_admissions {
+                    this.sweep_archived_guests_after_admissions(
+                        &id,
+                        &guest_sweep.removed_collaborators,
+                    )
+                    .await;
+                }
                 // The script-monitor cancel's completion redelivery, now
                 // outside the fence. The row is archived, so a watcher in
                 // this workspace parks its wake instead of starting a turn.
@@ -39305,6 +43090,13 @@ impl Services {
                 let cancelled_monitors = std::mem::take(&mut sweep.cancelled_monitors);
                 this.notify_owners_of_archived_watches(&id, cancelled_hooks, cancelled_monitors)
                     .await;
+                // Stop the workspace's running scripts (scripts.md
+                // "autoStart"): outside the fence, before the archive script,
+                // and only while the row is still archived.
+                this.ports
+                    .runtime()
+                    .stop_archived_workspace_scripts(&this, &id)
+                    .await;
                 // Derive `lastActivity` (§9.1) so archive callers get the
                 // authoritative wire shape without a follow-up `workspace.get`,
                 // and persist it through the scoped monotonic write
@@ -39330,7 +43122,7 @@ impl Services {
                 // row still carries this call's `archivedAt`; the flip and
                 // its delta happen under the same fence, so the two
                 // announcements can never cross.
-                let fence = this.archive_fence.acquire(&ws.id).await;
+                let fence = this.archive_fence.acquire_or_local(&ws.id).await;
                 let still_archived = match store.get_workspace(&ws.id).await {
                     Ok(row) => row.archived && row.archived_at == ws.archived_at,
                     Err(e) => {
@@ -39434,4 +43226,25 @@ fn assert_pr_monitor_override_honoured(
              would silently read as {ceiling}{unit} instead. {hint}"
         );
     }
+}
+
+/// Retries of an agent-created PR whose fetch was deferred
+/// ([`Services::spawn_link_created_prs`]): enough to outlast a long quota
+/// pause, after which the PR is given up with one warning.
+const CREATED_PR_RETRY_ATTEMPTS: u32 = 30;
+/// The wait between those retries when no quota pause names a later end.
+const CREATED_PR_RETRY_DELAY: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(50)
+} else {
+    std::time::Duration::from_secs(60)
+};
+const CREATED_PR_FETCH_TIMED_OUT: &str = "agent-created PR fetch timed out";
+
+/// Whether a created PR's fetch failed only for now: a rate limit, the local
+/// request budget or quota pause, or the fetch deadline.
+fn created_pr_fetch_deferred(error: &intent_sourcecontrol::Error) -> bool {
+    matches!(error, intent_sourcecontrol::Error::RateLimited(_))
+        || pr_discovery::is_budget_deferral_sc(error)
+        || pr_discovery::is_quota_pause_sc(error)
+        || matches!(error, intent_sourcecontrol::Error::Api(m) if m == CREATED_PR_FETCH_TIMED_OUT)
 }

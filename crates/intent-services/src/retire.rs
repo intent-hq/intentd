@@ -53,6 +53,62 @@ pub(crate) struct RevivedCheckout {
     pub(crate) cleared_purge_status: bool,
 }
 
+/// What one retire attempt did.
+#[derive(Debug)]
+pub(crate) enum RetireAttempt {
+    Retired(Box<Workspace>),
+    /// The automatic purge declined: the workspace is no longer archived
+    /// past the cutoff, or work appeared in a standalone folder under the
+    /// fence.
+    NoLongerDue,
+    /// The automatic purge declined: a remote agent's machine has not
+    /// confirmed its final stop, so it may still push into the folder.
+    RemoteAgentsPending,
+}
+
+/// The refusal for a standalone folder whose remote agents' machines have
+/// not confirmed their final stops: how many agents, on which machines.
+fn remote_holds_refusal(
+    id: &WorkspaceId,
+    holds: &[intent_core::remote_launch::RemoteDrainHold],
+) -> intent_core::RetireRefusal {
+    let mut machines: Vec<intent_core::RetireRefusalMachine> = Vec::new();
+    for hold in holds {
+        match machines
+            .iter_mut()
+            .find(|m| m.machine_id == hold.machine_id)
+        {
+            Some(machine) => {
+                machine.agents += 1;
+                machine.online &= hold.online;
+            }
+            None => machines.push(intent_core::RetireRefusalMachine {
+                machine_id: hold.machine_id.clone(),
+                name: hold.machine_name.clone(),
+                online: hold.online,
+                agents: 1,
+            }),
+        }
+    }
+    intent_core::RetireRefusal {
+        workspace_id: id.as_str().to_string(),
+        reason: intent_core::RetireRefusalReason::RemoteAgents { machines },
+    }
+}
+
+/// The wire `work` of a standalone folder scan verdict
+/// ([`crate::local_work::LocalWorkRule::PurgeStandalone`]).
+fn local_work_kind(verdict: &str) -> intent_core::RetireLocalWork {
+    use intent_git::standalone_work::StandaloneWorkKind as Kind;
+    match verdict {
+        v if v == Kind::Uncommitted.as_str() => intent_core::RetireLocalWork::Uncommitted,
+        v if v == Kind::Unpushed.as_str() => intent_core::RetireLocalWork::Unpushed,
+        v if v == Kind::Stash.as_str() => intent_core::RetireLocalWork::Stash,
+        v if v == Kind::ExternalWorktree.as_str() => intent_core::RetireLocalWork::ExternalWorktree,
+        _ => intent_core::RetireLocalWork::Unknown,
+    }
+}
+
 impl Services {
     /// Refuse a call that needs the workspace's folder on disk when the
     /// workspace is retired: `Err(Error::WorkspaceRetired)`. Any other
@@ -95,9 +151,15 @@ impl Services {
         id: WorkspaceId,
         caller_agent_id: Option<AgentId>,
     ) -> Result<Workspace> {
-        self.retire_workspace_inner(id, caller_agent_id, None)
-            .await
-            .map(|ws| ws.expect("a manual retire always returns the workspace"))
+        match self
+            .retire_workspace_inner(id, caller_agent_id, None)
+            .await?
+        {
+            RetireAttempt::Retired(ws) => Ok(*ws),
+            other => Err(Error::Internal(format!(
+                "a manual retire declined without an error: {other:?}"
+            ))),
+        }
     }
 
     /// The automatic-retire entry point (PROTOCOL §5.1 "Automatic retire"):
@@ -112,19 +174,32 @@ impl Services {
         id: WorkspaceId,
         archived_before: time::OffsetDateTime,
     ) -> Result<Option<Workspace>> {
+        Ok(match self.auto_retire_attempt(id, archived_before).await? {
+            RetireAttempt::Retired(ws) => Some(*ws),
+            RetireAttempt::NoLongerDue | RetireAttempt::RemoteAgentsPending => None,
+        })
+    }
+
+    /// [`Self::auto_retire_workspace_op`], saying why it declined.
+    pub(crate) async fn auto_retire_attempt(
+        &self,
+        id: WorkspaceId,
+        archived_before: time::OffsetDateTime,
+    ) -> Result<RetireAttempt> {
         self.retire_workspace_inner(id, None, Some(archived_before))
             .await
     }
 
     /// Shared retire body. `archived_before` is `None` for a manual
-    /// `workspace.retire` (always returns `Some`) and the automatic cutoff
-    /// otherwise (see [`Self::auto_retire_workspace_op`]).
+    /// `workspace.retire` (always returns [`RetireAttempt::Retired`] or an
+    /// error) and the automatic cutoff otherwise (see
+    /// [`Self::auto_retire_workspace_op`]).
     async fn retire_workspace_inner(
         &self,
         id: WorkspaceId,
         caller_agent_id: Option<AgentId>,
         archived_before: Option<time::OffsetDateTime>,
-    ) -> Result<Option<Workspace>> {
+    ) -> Result<RetireAttempt> {
         let still_due =
             |ws: &Workspace| archived_before.is_none_or(|cutoff| auto_retire_due(ws, cutoff));
         self.require_workspace_manager(&id, "workspace.retire")
@@ -136,7 +211,7 @@ impl Services {
         }
         let current = self.store.get_workspace(&id).await?;
         if !still_due(&current) {
-            return Ok(None);
+            return Ok(RetireAttempt::NoLongerDue);
         }
         if !current.is_retired() {
             retire_supported(&current)?;
@@ -145,6 +220,8 @@ impl Services {
             // The automatic sweep already ran this scan; it re-runs under
             // the fence below.
             if archived_before.is_none() {
+                self.refuse_remote_caller_purge(&current, caller_agent_id.as_ref())
+                    .await?;
                 self.refuse_standalone_work(&current, false).await?;
             }
             // A workspace inside its delete grace window is on its way out:
@@ -166,7 +243,7 @@ impl Services {
             let mut ws = current;
             ws.activity = self.workspace_activity(&ws.id);
             self.attach_workspace_membership(&mut ws).await;
-            return Ok(Some(ws));
+            return Ok(RetireAttempt::Retired(Box::new(ws)));
         }
         // Active → run the full archive teardown first (interrupt turns,
         // cancel hooks / PR monitors / script monitors, detach guests) and
@@ -186,14 +263,14 @@ impl Services {
         // Nothing below waits on a turn (`stop_many` aborts workers) or takes
         // the fence (script stops only take script locks), so a turn start
         // blocked on this fence cannot deadlock it.
-        let fence = self.archive_fence.acquire(&id).await;
+        let fence = self.archive_fence.acquire(&id).await?;
         // Automatic retire re-checks under the fence (archive ↔ unarchive
         // serialize on it), BEFORE anything is torn down: an unarchive that
         // landed after the sweep listed the workspace always wins, and its
         // resumed scripts and checkout are left untouched.
         let fresh = self.store.get_workspace(&id).await?;
         if archived_before.is_some() && !still_due(&fresh) {
-            return Ok(None);
+            return Ok(RetireAttempt::NoLongerDue);
         }
         // Manual retire: an unarchive that won the fence makes the workspace
         // live again — refuse before stopping its resumed scripts.
@@ -233,24 +310,46 @@ impl Services {
         // A standalone checkout's branches exist only in its folder: the work
         // gate is re-run here, under the fence, once the writers that can
         // still commit into an archived workspace are stopped (scripts above,
-        // terminals here), and before the flip. A refusal leaves the
-        // workspace archived; dropping the guard reopens script launches.
+        // terminals and remote agents here), and before the flip. A refusal
+        // leaves the workspace archived; dropping the guard reopens script
+        // launches.
+        let mut drained: Vec<AgentId> = Vec::new();
         if !fresh.is_retired() && is_standalone_checkout(&fresh) {
             for terminal in self.pty.list_scope(id.as_str()) {
                 self.pty.kill(terminal).await;
+            }
+            match self
+                .drain_remote_agents_for_purge(&fresh, caller_agent_id.as_ref())
+                .await?
+            {
+                Ok(stopped) => drained = stopped,
+                Err(_) if archived_before.is_some() => {
+                    return Ok(RetireAttempt::RemoteAgentsPending);
+                }
+                Err(refusal) => return Err(Error::RetireRefused(Box::new(refusal))),
             }
             if self
                 .refuse_standalone_work(&fresh, archived_before.is_some())
                 .await?
             {
-                return Ok(None);
+                return Ok(RetireAttempt::NoLongerDue);
             }
         }
         let retired_at = now_iso();
         let ws = {
-            let flipped = self
-                .store
-                .retire_workspace_if_archived(&id, &retired_at)
+            // The flip guards the archive fence's lease (as archive's flip
+            // does) on top of the caller's: a holder whose fence lease
+            // lapsed (another process may have unarchived and re-archived
+            // the workspace since) flips nothing. The steps after it guard
+            // neither (`finish_retire`).
+            crate::lifecycle_fence::park(
+                crate::lifecycle_fence::steps::RETIRE_WORKSPACE_BEFORE_FLIP,
+                id.as_str(),
+            )
+            .await;
+            fence.check()?;
+            let flipped = fence
+                .guard_writes(self.store.retire_workspace_if_archived(&id, &retired_at))
                 .await?;
             let ws = self.store.get_workspace(&id).await?;
             if !flipped && !ws.is_retired() {
@@ -278,6 +377,37 @@ impl Services {
             }
             ws
         };
+        // From here on the purge is committed: the rest guards none of the
+        // caller's leases (the auto-retire job's lease), so a caller that
+        // loses its lease (or is dropped: the job runs each purge on a task
+        // of its own) cannot leave a retired workspace with its folder, its
+        // agents or its remote final stops behind. The archive fence stays
+        // held until the folder sweep ends.
+        let ws = intent_store::LeaseWriteGuards::default()
+            .scope(self.finish_retire(ws, current.archived, caller_agent_id, drained, fence))
+            .await?;
+        Ok(RetireAttempt::Retired(Box::new(ws)))
+    }
+
+    /// The purge after its Retired flip committed: abort uploads, stop the
+    /// agents (remote ones get final stops) and terminals, run or wait for
+    /// the archive script, and remove the folder (on a detached task holding
+    /// `fence`). `was_archived` = the workspace was archived before this
+    /// retire (its archive script ran at archive time).
+    async fn finish_retire(
+        &self,
+        ws: Workspace,
+        was_archived: bool,
+        caller_agent_id: Option<AgentId>,
+        drained: Vec<AgentId>,
+        fence: crate::ArchiveFenceGuard,
+    ) -> Result<Workspace> {
+        let id = ws.id.clone();
+        crate::lifecycle_fence::park(
+            crate::lifecycle_fence::steps::RETIRE_WORKSPACE_AFTER_FLIP,
+            id.as_str(),
+        )
+        .await;
         // In-flight attachment uploads would otherwise keep staging chunks
         // and could commit into the deleted folder. After the flip, so a
         // `begin` racing this sweep is refused by the retired gate instead.
@@ -290,6 +420,27 @@ impl Services {
         // included, before the provider processes stop.
         self.desktop_terminate_workspace(&id).await;
         self.release_retired_workspace_agents(&id).await;
+        match self
+            .store
+            .delete_finished_pr_monitors_for_workspace(&id)
+            .await
+        {
+            Ok(removed) if removed > 0 => {
+                tracing::info!(
+                    workspace = %id,
+                    removed,
+                    "retire: deleted finished PR monitor rows"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    workspace = %id,
+                    error = %e,
+                    "retire: failed to delete finished PR monitor rows; retention sweep will retry"
+                );
+            }
+        }
         if let Some(manager) = self.agent_manager() {
             let sessions = self.store.list_agent_session_summaries(&id).await?;
             let ids: Vec<AgentId> = sessions
@@ -300,12 +451,17 @@ impl Services {
             // Remote agents get final stops, recorded before the checkout
             // goes: their machines push to the workspace's repository, which
             // retire keeps, then remove their checkouts.
-            // A standalone checkout IS that repository, so it never retires
-            // while it has remote agents (`refuse_standalone_work`).
+            // A standalone checkout IS that repository: its remote agents
+            // were drained above, before the folder scan.
+            let undrained: Vec<AgentId> = ids
+                .iter()
+                .filter(|a| !drained.contains(a))
+                .cloned()
+                .collect();
             self.feature_remote_launch_port()
                 .final_stop(
                     self,
-                    &ids,
+                    &undrained,
                     intent_core::remote_launch::FinalStopReason::WorkspaceRetired,
                 )
                 .await;
@@ -324,7 +480,7 @@ impl Services {
         }
         // An Active workspace runs its archive script here, with its agents
         // and terminals stopped; an archived one ran it at archive time.
-        if current.archived {
+        if was_archived {
             self.wait_for_archive_script(&id).await;
         } else if let Some(claimed) = self
             .claim_archive_script(&ws, crate::feature_ports::ArchiveScriptTrigger::Retire)
@@ -336,7 +492,71 @@ impl Services {
         let mut ws = ws;
         ws.activity = self.workspace_activity(&ws.id);
         self.attach_workspace_membership(&mut ws).await;
-        Ok(Some(ws))
+        Ok(ws)
+    }
+
+    /// A remote agent of a standalone checkout cannot purge its own
+    /// workspace: its machine pushes into the folder and it cannot be
+    /// stopped mid-call. Refused before anything changes; any other caller
+    /// or checkout passes.
+    async fn refuse_remote_caller_purge(
+        &self,
+        ws: &Workspace,
+        caller: Option<&AgentId>,
+    ) -> Result<()> {
+        let Some(caller) = caller.filter(|_| is_standalone_checkout(ws)) else {
+            return Ok(());
+        };
+        match self.store.get_remote_agent(caller).await? {
+            Some(record) if record.workspace_id == ws.id => Err(Error::InvalidInput(format!(
+                "workspace {} cannot be retired by its own remote agent {caller}: its machine \
+                 pushes into the folder; retire it from the app or another agent",
+                ws.id
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Before a standalone checkout's folder goes: its remote agents' machines
+    /// push their work refs into it (it IS the workspace's repository), so
+    /// each remote agent gets a final stop and the purge waits a bounded time
+    /// for the machines' last pushes
+    /// ([`crate::feature_ports::RemoteLaunchPort::drain_for_purge`]). Returns
+    /// the agents stopped, or, while a final stop is still pending (a
+    /// machine offline or slow, or an earlier delete's stop), the refusal
+    /// naming the machines; the stops stay recorded and keep being resent.
+    /// A later retire stops the agents again; a machine that already
+    /// removed their checkouts acknowledges that at once. A remote agent purging its own workspace is
+    /// refused: it cannot be stopped mid-call.
+    async fn drain_remote_agents_for_purge(
+        &self,
+        ws: &Workspace,
+        caller: Option<&AgentId>,
+    ) -> Result<std::result::Result<Vec<AgentId>, intent_core::RetireRefusal>> {
+        let agents: Vec<AgentId> = self
+            .store
+            .list_agent_session_summaries(&ws.id)
+            .await?
+            .into_iter()
+            .map(|s| s.id.clone())
+            .filter(|a| Some(a) != caller)
+            .collect();
+        let drain = self
+            .feature_remote_launch_port()
+            .drain_for_purge(self, &ws.id, &agents)
+            .await?;
+        if drain.holds.is_empty() {
+            if !drain.stopped.is_empty() {
+                tracing::info!(workspace = %ws.id, agents = drain.stopped.len(), "purge: remote agents stopped and their work saved into the folder");
+            }
+            return Ok(Ok(drain.stopped));
+        }
+        tracing::info!(
+            workspace = %ws.id,
+            holds = ?drain.holds.iter().map(|h| (h.agent_id.as_str(), h.machine_name.as_str(), h.online)).collect::<Vec<_>>(),
+            "purge: remote agents have not confirmed their final stop; kept"
+        );
+        Ok(Err(remote_holds_refusal(&ws.id, &drain.holds)))
     }
 
     /// Revive a retired workspace's checkout (PROTOCOL §5.1 "Revive"):
@@ -585,7 +805,7 @@ impl Services {
     /// whose branches exist only in its folder
     /// ([`crate::local_work::LocalWorkRule::PurgeStandalone`]); a linked
     /// worktree passes. Blocking work refuses a manual retire with
-    /// `InvalidInput`; for the automatic purge (`auto`) it returns
+    /// [`Error::RetireRefused`]; for the automatic purge (`auto`) it returns
     /// `Ok(true)` so the sweep skips the workspace and retries next time.
     pub(crate) async fn refuse_standalone_work(&self, ws: &Workspace, auto: bool) -> Result<bool> {
         if !is_standalone_checkout(ws) {
@@ -597,11 +817,12 @@ impl Services {
         {
             None => Ok(false),
             Some(_) if auto => Ok(true),
-            Some(reason) => Err(Error::InvalidInput(format!(
-                "workspace {} cannot be retired: its folder is its own repository and still \
-                 holds work no remote has ({reason}); push or discard it first",
-                ws.id
-            ))),
+            Some(verdict) => Err(Error::RetireRefused(Box::new(intent_core::RetireRefusal {
+                workspace_id: ws.id.as_str().to_string(),
+                reason: intent_core::RetireRefusalReason::LocalWork {
+                    work: local_work_kind(verdict),
+                },
+            }))),
         }
     }
 
@@ -611,15 +832,20 @@ impl Services {
     /// ([`standalone_revive_cache`]), with `origin` set to the cache's
     /// upstream, on a new branch cut from the cache's default branch. A
     /// leftover standalone checkout at the path is renamed to trash first
-    /// (returned for removal). No cache refuses with `InvalidInput`; the
-    /// workspace stays retired.
+    /// (returned for removal). A cache the repo cache upkeep deleted is
+    /// cloned again from the URL it recorded. No cache refuses with
+    /// `InvalidInput`; the workspace stays retired.
     async fn provision_standalone_revive(
         &self,
         ws: &Workspace,
         wt: &Path,
         previous_branch: &str,
     ) -> Result<(String, String, Option<PathBuf>)> {
-        let cache = standalone_revive_cache(ws, wt).ok_or_else(|| {
+        let cache = match standalone_revive_cache(ws, wt) {
+            Some(cache) => Some(cache),
+            None => self.reclone_evicted_revive_cache(ws, wt).await,
+        };
+        let cache = cache.ok_or_else(|| {
             Error::InvalidInput(format!(
                 "workspace {} cannot be revived: its folder was its own repository and no \
                  repository cache holds that repository; create a new workspace instead",
@@ -683,6 +909,35 @@ impl Services {
                 .await
             })
             .await
+    }
+
+    /// Clone the revive cache again when the repo cache upkeep evicted it
+    /// (no live workspace used the repository), from the clone URL the
+    /// eviction recorded. `None` when there is no record or the clone fails.
+    async fn reclone_evicted_revive_cache(&self, ws: &Workspace, wt: &Path) -> Option<PathBuf> {
+        let (cache_root, owner, name) = standalone_revive_slot(ws, wt)?;
+        let url = intent_git::repo_cache::upkeep::evicted_origin_url(&cache_root, &owner, &name)?;
+        let token = crate::github_git_token_for_url(
+            self.settings_registry.as_deref(),
+            &url,
+            self.secret_source(),
+        )
+        .await;
+        match intent_git::repo_cache::ensure_cached_repo(
+            &cache_root,
+            &url,
+            &owner,
+            &name,
+            token.as_deref(),
+        )
+        .await
+        {
+            Ok(cache) => Some(cache),
+            Err(error) => {
+                tracing::warn!(workspace = %ws.id, %error, "revive: the evicted repository cache could not be cloned again");
+                None
+            }
+        }
     }
 
     /// Remove a retired workspace's worktree from disk: under the per-repo
@@ -914,6 +1169,14 @@ pub(crate) fn is_standalone_checkout(ws: &Workspace) -> bool {
 /// from the row's repository owner and name, when that cache is a present
 /// repository. `None` without a usable owner / name or cache.
 fn standalone_revive_cache(ws: &Workspace, wt: &Path) -> Option<PathBuf> {
+    let (cache_root, owner, name) = standalone_revive_slot(ws, wt)?;
+    let cache = intent_git::repo_cache::cache_path_for(&cache_root, &owner, &name);
+    cache.join(".git").exists().then_some(cache)
+}
+
+/// `(cache_root, owner, name)` of the cache slot a standalone checkout at
+/// `wt` was hydrated from, from the row's repository owner and name.
+fn standalone_revive_slot(ws: &Workspace, wt: &Path) -> Option<(PathBuf, String, String)> {
     let segment = |s: Option<&str>| {
         s.filter(|s| !s.is_empty() && *s != "." && *s != ".." && !s.contains(['/', '\\']))
             .map(str::to_string)
@@ -921,12 +1184,7 @@ fn standalone_revive_cache(ws: &Workspace, wt: &Path) -> Option<PathBuf> {
     let owner = segment(ws.repository_owner.as_deref())?;
     let name = segment(ws.repository_name.as_deref())?;
     let root = wt.parent()?.parent()?;
-    let cache = intent_git::repo_cache::cache_path_for(
-        &intent_git::repo_cache::cache_root_for(root),
-        &owner,
-        &name,
-    );
-    cache.join(".git").exists().then_some(cache)
+    Some((intent_git::repo_cache::cache_root_for(root), owner, name))
 }
 
 /// Whether `ws` is due for automatic retire at `cutoff`: archived, not

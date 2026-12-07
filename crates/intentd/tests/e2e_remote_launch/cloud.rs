@@ -28,8 +28,10 @@ mod agent37;
 mod entries;
 mod homes;
 mod northflank;
+mod relay;
 mod sub_agents;
 mod teardown;
+mod vercel;
 
 const E2B_KEY: &str = "e2b_test_key_0123456789abcdef0123456789abcdef";
 /// The key of a second E2B project: its sandboxes are listed, connected
@@ -103,6 +105,21 @@ struct FakeState {
     groups: Vec<Arc<ProcessGroup>>,
     /// More environment for every new sandbox's processes.
     sandbox_env: Vec<(String, String)>,
+}
+
+/// `cloudMachines.list` `diskSettings`: only Northflank and Agent37 take a
+/// disk, and an Agent37 shape caps it on the `default` type.
+fn disk_settings() -> Value {
+    json!({
+        "northflank": { "minGiB": 6, "maxGiB": 500, "defaultGiB": 20 },
+        "agent37": {
+            "minGiB": 4, "maxGiB": 100, "defaultGiB": 20,
+            "sizeMaxGiB": {
+                "default": { "2x4": 12, "4x8": 20, "4x16": 40, "4x32": 80 },
+                "vm": { "2x4": 100, "4x8": 100, "4x16": 100, "4x32": 100 },
+            },
+        },
+    })
 }
 
 /// The release manifest listing `sizes` for this build's version.
@@ -558,7 +575,7 @@ impl FakeE2b {
                 .await
                 .is_ok()
         };
-        timeout(common::test_timeout(Duration::from_secs(30)), async {
+        timeout(step(Duration::from_secs(30)), async {
             while listening().await {
                 // timing-guard: poll interval until the killed daemon's port closes
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -580,7 +597,7 @@ impl FakeE2b {
         group.join(&mut serve);
         let mut child = tokio::process::Command::from(serve).spawn().unwrap();
         tokio::spawn(async move { child.wait().await });
-        timeout(common::test_timeout(Duration::from_secs(60)), async {
+        timeout(step(Duration::from_secs(60)), async {
             while !listening().await {
                 // timing-guard: poll interval until the new daemon listens
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -794,7 +811,7 @@ impl Drop for FakeE2b {
 /// How long a sandbox daemon may take to shut down on `SIGTERM` before it
 /// is killed (`SIGKILL`), as deleting its sandbox would.
 fn stop_grace() -> Duration {
-    common::test_timeout(Duration::from_secs(5))
+    step(Duration::from_secs(5))
 }
 
 /// `agent.get` until `check` holds.
@@ -804,7 +821,7 @@ async fn agent_until(
     id: i64,
     check: impl Fn(&Value) -> bool,
 ) -> Value {
-    let deadline = tokio::time::Instant::now() + common::test_timeout(Duration::from_secs(180));
+    let deadline = tokio::time::Instant::now() + step(Duration::from_secs(180));
     let mut id = id;
     loop {
         id += 1;
@@ -1444,7 +1461,7 @@ async fn an_agent_placed_on_e2b_runs_on_its_own_sandbox() {
     let after = ok(&mut rpc_ws, 403, "cloudMachines.list", json!({})).await;
     assert_eq!(
         after,
-        json!({ "providers": [], "machines": [], "providerKinds": ["e2b", "northflank", "agent37"] }),
+        json!({ "providers": [], "machines": [], "providerKinds": ["e2b", "northflank", "agent37", "vercel"], "diskSettings": disk_settings() }),
         "{after}"
     );
 
@@ -1490,7 +1507,7 @@ async fn machine_until(
     sandbox: &str,
     check: impl Fn(Option<&Value>) -> bool,
 ) -> Option<Value> {
-    let deadline = tokio::time::Instant::now() + common::test_timeout(Duration::from_secs(120));
+    let deadline = tokio::time::Instant::now() + step(Duration::from_secs(120));
     let mut id = id;
     loop {
         id += 1;
@@ -1526,12 +1543,7 @@ async fn failure_containing(events: &mut common::TlsWs, agent_id: &str, needle: 
 /// pings, until it stays quiet for a moment.
 async fn drain_events(events: &mut common::TlsWs, seen: &mut Vec<String>) {
     loop {
-        match timeout(
-            common::test_timeout(Duration::from_millis(200)),
-            events.next(),
-        )
-        .await
-        {
+        match timeout(step(Duration::from_millis(200)), events.next()).await {
             Ok(Some(Ok(Message::Text(text)))) => seen.push(text.to_string()),
             Ok(Some(Ok(Message::Ping(p)))) => {
                 let _ = events.send(Message::Pong(p)).await;
@@ -1606,7 +1618,7 @@ async fn call_until(
     sandbox: &str,
     check: impl Fn(&[(String, String)]) -> bool,
 ) {
-    timeout(common::test_timeout(Duration::from_secs(120)), async {
+    timeout(step(Duration::from_secs(120)), async {
         let mut polls = 0_u32;
         while !check(&fake.calls_for(sandbox)) {
             // timing-guard: poll interval for the backend's next E2B call
@@ -1644,8 +1656,10 @@ fn configure_params(extra: Value) -> Value {
 /// its event connection ([`agent_events`]) right before the step that
 /// waits for an event.
 ///
-/// Fields drop in order: the backend and its connection go before the fake,
-/// which owns the scratch dir the backend's data dir is in.
+/// Its `Drop` stops the backend before any field drops, so the backend is
+/// gone before the fake (which owns the scratch dir holding the backend's
+/// data dir). A test borrows its fields: moving one out is a compile error
+/// (E0509), so none can drop early or late.
 struct CloudBackend {
     repo: std::path::PathBuf,
     head_dir: std::path::PathBuf,
@@ -1656,6 +1670,8 @@ struct CloudBackend {
     keyed_ref: String,
     rpc_ws: common::TlsWs,
     fake: Arc<FakeE2b>,
+    /// Dirs the backend uses outside the scratch dir, removed after it stops.
+    dirs: Vec<tempfile::TempDir>,
 }
 
 impl CloudBackend {
@@ -1727,15 +1743,123 @@ impl CloudBackend {
             keyed_ref,
             rpc_ws,
             fake,
+            dirs: Vec::new(),
         })
     }
 }
 
+impl Drop for CloudBackend {
+    fn drop(&mut self) {
+        let _ = self.head.kill_tree();
+    }
+}
+
+/// The run cap (50 settings minutes) with a minute of 100 ms. A test with
+/// that minute that does not test the run cap sets it past its end
+/// ([`NO_RUN_CAP`]): a planned pause may come at any idle moment after it,
+/// which a busy runner reaches between any two steps.
+const RUN_CAP: Duration = Duration::from_secs(5);
+
+/// `INTENTD_E2B_RUN_CAP_MINUTES` that no test outlives (a day of 100 ms
+/// minutes).
+const NO_RUN_CAP: &str = "864000";
+
+/// A sandbox that ran for the run cap is paused and resumed at once at a
+/// turn boundary, with no prompt, and never during a turn. One settings
+/// minute is scaled to 100 ms, so the cap (50 minutes) is 5 s. The cap may
+/// come at any idle moment after that, so every check here waits for its
+/// state instead of reading it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cloud_sandbox_is_paused_and_resumed_before_the_run_cap() {
+    let Some(mut backend) =
+        CloudBackend::start("itd-e2bcap-", &[("INTENTD_E2B_MINUTE_MS", "100")]).await
+    else {
+        return;
+    };
+    let (ws_id, keyed_ref) = (backend.ws_id.clone(), backend.keyed_ref.clone());
+    let (rpc_ws, fake) = (&mut backend.rpc_ws, &backend.fake);
+    let created = ok(
+        rpc_ws,
+        5,
+        "agent.create",
+        json!({
+            "workspaceId": ws_id, "name": "Capped", "model": "default", "provider": keyed_ref,
+            "placement": { "target": "e2b" },
+        }),
+    )
+    .await;
+    let agent_id = created["agent"]["id"].as_str().unwrap().to_owned();
+    let agent = (ws_id.as_str(), agent_id.as_str());
+    send_and_reply(rpc_ws, agent, "hello cap", 10).await;
+    let machine = machine_until(rpc_ws, 20, "sbx1", |m| m.is_some())
+        .await
+        .unwrap();
+    let machine_id = machine["id"].as_str().unwrap().to_owned();
+
+    // At a turn boundary: paused and resumed at once, with no prompt.
+    call_until(fake, rpc_ws, "sbx1", |calls| {
+        calls
+            .iter()
+            .position(|c| is_call(c, "POST", "/sbx1/pause"))
+            .is_some_and(|at| {
+                calls[at..]
+                    .iter()
+                    .any(|c| is_call(c, "POST", "/sbx1/connect"))
+            })
+    })
+    .await;
+    machine_until(rpc_ws, 100, "sbx1", |m| {
+        m.is_some_and(|m| m["cloud"]["state"] == "running")
+    })
+    .await;
+    send_and_reply(rpc_ws, agent, "after the cap", 200).await;
+
+    // Never during a turn.
+    ok(
+        rpc_ws,
+        300,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": agent_id, "content": "@block here" }),
+    )
+    .await;
+    timeout(wait(), async {
+        let mut id = 310;
+        loop {
+            id += 1;
+            // timing-guard: the blocked turn needs a moment to reach the sandbox (a pause before that is resumed by the turn)
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let refused = rpc(
+                rpc_ws,
+                id,
+                "cloudMachines.pause",
+                json!({ "machineId": machine_id }),
+            )
+            .await;
+            if refused["error"]["data"]["code"] == "machine-in-use" {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("pause refused during the turn");
+    let before = fake.calls_for("sbx1").len();
+    // timing-guard: longer than the run cap, so a planned pause would have run
+    idle(rpc_ws, RUN_CAP + Duration::from_secs(2)).await;
+    assert!(
+        !fake.calls_for("sbx1")[before..]
+            .iter()
+            .any(|c| is_call(c, "POST", "/sbx1/pause")),
+        "no pause during a turn: {:?}",
+        fake.calls_for("sbx1")
+    );
+    assert_no_secret_logged(&backend.head_dir, &backend.fake);
+}
+
 /// The life of a sandbox against the fake E2B, with one settings minute
-/// scaled to 100 ms and one day to 3 s. Proves every row of the lifecycle
-/// table: the timeout is renewed while the sandbox lives; it is paused and
-/// resumed before the run cap at a turn boundary, never during a turn;
-/// `cloudMachines.pause` pauses it (E2B's refusal leaves it running) and a
+/// scaled to 100 ms and one day to 3 s, and the run cap out of the way
+/// ([`a_cloud_sandbox_is_paused_and_resumed_before_the_run_cap`] proves
+/// it). Proves the other rows of the lifecycle table: the timeout is
+/// renewed while the sandbox lives; `cloudMachines.pause` pauses it (E2B's refusal leaves it running) and a
 /// new prompt resumes it and redials; a refused resume fails the turn with
 /// `cloud-quota`; it pauses when idle; paused too long it is resumed, final
 /// stopped and deleted, and the agent's next message starts a new sandbox;
@@ -1774,6 +1898,7 @@ async fn a_cloud_sandbox_pauses_resumes_and_is_deleted() {
             ("INTENTD_E2B_DAEMON_WAIT_SECS", "30"),
             ("INTENTD_E2B_MINUTE_MS", "100"),
             ("INTENTD_E2B_DAY_MS", "3000"),
+            ("INTENTD_E2B_RUN_CAP_MINUTES", NO_RUN_CAP),
         ],
     )
     .await;
@@ -1839,25 +1964,6 @@ async fn a_cloud_sandbox_pauses_resumes_and_is_deleted() {
         calls.iter().any(|c| is_call(c, "POST", "/sbx1/timeout"))
     })
     .await;
-
-    // Before the run cap (50 minutes = 5 s), at a turn boundary: paused and
-    // resumed at once, with no prompt.
-    call_until(&fake, &mut rpc_ws, "sbx1", |calls| {
-        calls
-            .iter()
-            .position(|c| is_call(c, "POST", "/sbx1/pause"))
-            .is_some_and(|at| {
-                calls[at..]
-                    .iter()
-                    .any(|c| is_call(c, "POST", "/sbx1/connect"))
-            })
-    })
-    .await;
-    machine_until(&mut rpc_ws, 100, "sbx1", |m| {
-        m.is_some_and(|m| m["cloud"]["state"] == "running")
-    })
-    .await;
-    send_and_reply(&mut rpc_ws, agent, "after the cap", 200).await;
 
     // cloudMachines.pause: E2B's refusal leaves it running.
     fake.state().pause_refusal = Some((503, json!({ "code": 503, "message": "node busy" })));
@@ -2043,12 +2149,12 @@ async fn a_cloud_sandbox_pauses_resumes_and_is_deleted() {
         "a sandbox whose state is unknown is kept"
     );
 
-    // A turn in flight: no pause, neither asked for nor before the cap.
+    // A turn in flight: no pause asked for.
     ok(
         &mut rpc_ws,
         500,
         "agent.sendMessage",
-        json!({ "workspaceId": ws_id, "agentId": agent_id, "content": "block here" }),
+        json!({ "workspaceId": ws_id, "agentId": agent_id, "content": "@block here" }),
     )
     .await;
     let busy = timeout(wait(), async {
@@ -2072,16 +2178,6 @@ async fn a_cloud_sandbox_pauses_resumes_and_is_deleted() {
     .await
     .expect("pause refused during the turn");
     assert_eq!(busy["error"]["data"]["runningAgents"], 1, "{busy}");
-    let before = fake.calls_for("sbx2").len();
-    // timing-guard: longer than the run cap (5 s), so a planned pause would have run
-    idle(&mut rpc_ws, Duration::from_secs(7)).await;
-    assert!(
-        !fake.calls_for("sbx2")[before..]
-            .iter()
-            .any(|c| is_call(c, "POST", "/sbx2/pause")),
-        "no pause during a turn: {:?}",
-        fake.calls_for("sbx2")
-    );
 
     // E2B removes the sandbox mid-turn: the turn fails with sandbox-lost,
     // and the agent is left without a sandbox.
@@ -2148,7 +2244,7 @@ async fn a_cloud_sandbox_pauses_resumes_and_is_deleted() {
         json!({ "sandboxID": "undated1",
                 "metadata": { "intentBackendId": backend_id, "agentId": "gone-too" } }),
     ]);
-    timeout(common::test_timeout(Duration::from_secs(60)), async {
+    timeout(step(Duration::from_secs(60)), async {
         while !fake.state().deletes.contains(&"orphan1".to_owned()) {
             keep_alive(&mut rpc_ws).await;
             // timing-guard: poll interval for the reaper (every 10 minutes = 1 s)
@@ -2161,7 +2257,7 @@ async fn a_cloud_sandbox_pauses_resumes_and_is_deleted() {
         !fake.state().deletes.contains(&"undated1".to_owned()),
         "an orphan without a start time gets the grace from first sight"
     );
-    timeout(common::test_timeout(Duration::from_secs(60)), async {
+    timeout(step(Duration::from_secs(60)), async {
         while !fake.state().deletes.contains(&"undated1".to_owned()) {
             keep_alive(&mut rpc_ws).await;
             // timing-guard: poll interval for the reaper after the 1.5 s grace
@@ -2189,22 +2285,22 @@ async fn a_cloud_sandbox_pauses_resumes_and_is_deleted() {
 /// and retrying the prompt starts a new sandbox from that work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_paused_sandbox_that_cannot_link_after_an_update_is_deleted() {
-    let Some(CloudBackend {
+    let Some(mut backend) = CloudBackend::start("itd-e2bu-", &[]).await else {
+        return;
+    };
+    let CloudBackend {
         repo,
         fake,
         head_dir,
-        head: _head,
         port,
         cfg,
         ws_id,
         keyed_ref,
-        mut rpc_ws,
-    }) = CloudBackend::start("itd-e2bu-", &[]).await
-    else {
-        return;
-    };
+        rpc_ws,
+        ..
+    } = &mut backend;
     let created = ok(
-        &mut rpc_ws,
+        rpc_ws,
         5,
         "agent.create",
         json!({
@@ -2215,13 +2311,13 @@ async fn a_paused_sandbox_that_cannot_link_after_an_update_is_deleted() {
     .await;
     let agent_id = created["agent"]["id"].as_str().unwrap().to_owned();
     let agent = (ws_id.as_str(), agent_id.as_str());
-    send_and_reply(&mut rpc_ws, agent, "before the update", 10).await;
-    let machine = machine_until(&mut rpc_ws, 20, "sbx1", |m| m.is_some())
+    send_and_reply(rpc_ws, agent, "before the update", 10).await;
+    let machine = machine_until(rpc_ws, 20, "sbx1", |m| m.is_some())
         .await
         .unwrap();
     let sandbox_port = u16::try_from(machine["port"].as_u64().unwrap()).unwrap();
     let paused = ok(
-        &mut rpc_ws,
+        rpc_ws,
         30,
         "cloudMachines.pause",
         json!({ "machineId": machine["id"] }),
@@ -2230,17 +2326,17 @@ async fn a_paused_sandbox_that_cannot_link_after_an_update_is_deleted() {
     assert_eq!(paused["machine"]["cloud"]["state"], "paused", "{paused}");
     let refs = format!("refs/intent/ws/{ws_id}/agents/{agent_id}");
     let pushed = (
-        try_rev(&repo, &format!("{refs}/head")),
-        try_rev(&repo, &format!("{refs}/wip")),
+        try_rev(repo, &format!("{refs}/head")),
+        try_rev(repo, &format!("{refs}/wip")),
     );
 
     // The backend was updated past the sandbox's link protocol.
     fake.state()
         .outdated
         .insert("sbx1".to_owned(), sandbox_port);
-    let mut events = agent_events(port, cfg.clone(), &ws_id).await;
+    let mut events = agent_events(*port, cfg.clone(), ws_id).await;
     ok(
-        &mut rpc_ws,
+        rpc_ws,
         40,
         "agent.sendMessage",
         json!({ "workspaceId": ws_id, "agentId": agent_id, "content": "after the update" }),
@@ -2252,19 +2348,19 @@ async fn a_paused_sandbox_that_cannot_link_after_an_update_is_deleted() {
         failed.contains("next message starts a new sandbox"),
         "{failed}"
     );
-    machine_until(&mut rpc_ws, 50, "sbx1", |m| m.is_none()).await;
-    call_until(&fake, &mut rpc_ws, "sbx1", |calls| {
+    machine_until(rpc_ws, 50, "sbx1", |m| m.is_none()).await;
+    call_until(fake, rpc_ws, "sbx1", |calls| {
         calls
             .iter()
             .any(|c| is_call(c, "DELETE", "/sandboxes/sbx1"))
     })
     .await;
-    let sandboxless = agent_until(&mut rpc_ws, agent, 100, |a| a.get("nodeId").is_none()).await;
+    let sandboxless = agent_until(rpc_ws, agent, 100, |a| a.get("nodeId").is_none()).await;
     assert_eq!(sandboxless["placement"]["target"], "e2b", "{sandboxless}");
     assert_eq!(
         (
-            try_rev(&repo, &format!("{refs}/head")),
-            try_rev(&repo, &format!("{refs}/wip")),
+            try_rev(repo, &format!("{refs}/head")),
+            try_rev(repo, &format!("{refs}/wip")),
         ),
         pushed,
         "the agent keeps the work it pushed"
@@ -2272,15 +2368,15 @@ async fn a_paused_sandbox_that_cannot_link_after_an_update_is_deleted() {
 
     // Retrying the prompt starts a new sandbox.
     ok(
-        &mut rpc_ws,
+        rpc_ws,
         200,
         "agent.retry",
         json!({ "workspaceId": ws_id, "agentId": agent_id }),
     )
     .await;
-    reply_containing(&mut rpc_ws, agent, "after the update", 201).await;
-    machine_until(&mut rpc_ws, 300, "sbx2", |m| m.is_some()).await;
-    assert_no_secret_logged(&head_dir, &fake);
+    reply_containing(rpc_ws, agent, "after the update", 201).await;
+    machine_until(rpc_ws, 300, "sbx2", |m| m.is_some()).await;
+    assert_no_secret_logged(head_dir, fake);
 }
 
 /// What the agent echoes of its prompt after `content`, once it replied.
@@ -2315,22 +2411,20 @@ async fn retire_and_restore(
 /// the same paused sandbox and its later turns get none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restored_agent_is_told_it_runs_on_a_new_machine() {
-    let Some(CloudBackend {
+    let Some(mut backend) = CloudBackend::start("itd-e2bn-", &[]).await else {
+        return;
+    };
+    let CloudBackend {
         repo,
         fake,
         head_dir,
-        head: _head,
-        port: _,
-        cfg: _,
         ws_id,
         keyed_ref,
-        mut rpc_ws,
-    }) = CloudBackend::start("itd-e2bn-", &[]).await
-    else {
-        return;
-    };
+        rpc_ws,
+        ..
+    } = &mut backend;
     let created = ok(
-        &mut rpc_ws,
+        rpc_ws,
         5,
         "agent.create",
         json!({
@@ -2342,7 +2436,7 @@ async fn a_restored_agent_is_told_it_runs_on_a_new_machine() {
     let agent_id = created["agent"]["id"].as_str().unwrap().to_owned();
     let agent = (ws_id.as_str(), agent_id.as_str());
     ok(
-        &mut rpc_ws,
+        rpc_ws,
         6,
         "agent.create",
         json!({ "workspaceId": ws_id, "name": "Keeper", "model": "default", "provider": keyed_ref }),
@@ -2350,28 +2444,28 @@ async fn a_restored_agent_is_told_it_runs_on_a_new_machine() {
     .await;
 
     // The first launch: no notice.
-    let first = echoed(&mut rpc_ws, agent, "first launch", 10).await;
+    let first = echoed(rpc_ws, agent, "first launch", 10).await;
     assert!(!first.contains(NOTICE), "{first}");
-    let machine = machine_until(&mut rpc_ws, 20, "sbx1", |m| m.is_some())
+    let machine = machine_until(rpc_ws, 20, "sbx1", |m| m.is_some())
         .await
         .unwrap();
 
     // The same sandbox, paused and resumed: no notice.
     let paused = ok(
-        &mut rpc_ws,
+        rpc_ws,
         30,
         "cloudMachines.pause",
         json!({ "machineId": machine["id"] }),
     )
     .await;
     assert_eq!(paused["machine"]["cloud"]["state"], "paused", "{paused}");
-    let resumed = echoed(&mut rpc_ws, agent, "after the pause", 40).await;
+    let resumed = echoed(rpc_ws, agent, "after the pause", 40).await;
     assert!(!resumed.contains(NOTICE), "{resumed}");
 
     // Retired then restored: a new sandbox, one notice naming it.
-    retire_and_restore(&mut rpc_ws, agent, "sbx1", 100).await;
-    let moved = echoed(&mut rpc_ws, agent, "after restore one", 700).await;
-    let second = machine_until(&mut rpc_ws, 710, "sbx2", |m| m.is_some())
+    retire_and_restore(rpc_ws, agent, "sbx1", 100).await;
+    let moved = echoed(rpc_ws, agent, "after restore one", 700).await;
+    let second = machine_until(rpc_ws, 710, "sbx2", |m| m.is_some())
         .await
         .unwrap();
     let name = second["name"].as_str().unwrap();
@@ -2381,17 +2475,17 @@ async fn a_restored_agent_is_told_it_runs_on_a_new_machine() {
     );
     assert!(moved.contains("Re-run any setup you need"), "{moved}");
     assert_eq!(moved.matches("Note from Intent").count(), 1, "{moved}");
-    let later = echoed(&mut rpc_ws, agent, "a later turn", 800).await;
+    let later = echoed(rpc_ws, agent, "a later turn", 800).await;
     assert!(!later.contains(NOTICE), "{later}");
 
     // Saved work that does not apply on the new machine: still one notice,
     // which names the new machine and where the work is kept.
-    retire_and_restore(&mut rpc_ws, agent, "sbx2", 900).await;
+    retire_and_restore(rpc_ws, agent, "sbx2", 900).await;
     let refs = format!("refs/intent/ws/{ws_id}/agents/{agent_id}");
-    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let base = git(repo, &["rev-parse", "HEAD"]);
     let scratch_tree = fake.scratch().join("conflict");
     git(
-        &repo,
+        repo,
         &[
             "worktree",
             "add",
@@ -2409,10 +2503,10 @@ async fn a_restored_agent_is_told_it_runs_on_a_new_machine() {
     };
     let wip = commit("wip\n");
     let saved_head = commit("head\n");
-    git(&repo, &["update-ref", &format!("{refs}/wip"), &wip]);
-    git(&repo, &["update-ref", &format!("{refs}/head"), &saved_head]);
+    git(repo, &["update-ref", &format!("{refs}/wip"), &wip]);
+    git(repo, &["update-ref", &format!("{refs}/head"), &saved_head]);
     git(
-        &repo,
+        repo,
         &[
             "worktree",
             "remove",
@@ -2420,8 +2514,8 @@ async fn a_restored_agent_is_told_it_runs_on_a_new_machine() {
             scratch_tree.to_str().unwrap(),
         ],
     );
-    let combined = echoed(&mut rpc_ws, agent, "after restore two", 1600).await;
-    let third = machine_until(&mut rpc_ws, 1610, "sbx3", |m| m.is_some())
+    let combined = echoed(rpc_ws, agent, "after restore two", 1600).await;
+    let third = machine_until(rpc_ws, 1610, "sbx3", |m| m.is_some())
         .await
         .unwrap();
     let name = third["name"].as_str().unwrap();
@@ -2438,11 +2532,8 @@ async fn a_restored_agent_is_told_it_runs_on_a_new_machine() {
         1,
         "{combined}"
     );
-    assert_eq!(
-        try_rev(&repo, &format!("{refs}/unapplied/{wip}")),
-        Some(wip)
-    );
-    assert_no_secret_logged(&head_dir, &fake);
+    assert_eq!(try_rev(repo, &format!("{refs}/unapplied/{wip}")), Some(wip));
+    assert_no_secret_logged(head_dir, fake);
 }
 
 /// No E2B key, envd token, executor token or profile secret in the

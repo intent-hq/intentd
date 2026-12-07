@@ -130,5 +130,59 @@ class ManagedCache(unittest.TestCase):
                     self.assertNotIn('cache', step.get('if', ''))
 
 
+class PullRequestReleaseBuild(unittest.TestCase):
+    """release-build-check.yml: ci.yml's PR release legs (intentd#4046 broke the musl leg after merge)."""
+
+    def test_pr_legs_build_exactly_like_the_warm_run(self):
+        check = workflow('release-build-check.yml')
+        warm = workflow('release-cache.yml')
+        self.assertEqual(set(check['on']), {'workflow_call'})
+        self.assertEqual(check['permissions'], {'contents': 'read'})
+        self.assertEqual(check['jobs']['daemon']['steps'], warm['jobs']['daemon']['steps'])
+        self.assertEqual(check['jobs']['daemon']['runs-on'], warm['jobs']['daemon']['runs-on'])
+        self.assertEqual(check['jobs']['daemon']['if'], "needs.plan.outputs.native == 'true'")
+        plan = check['jobs']['plan']
+        for step in plan['steps'][plan['steps'].index(next(s for s in plan['steps'] if s.get('id') == 'classify')) + 1:]:
+            self.assertEqual(step['if'], "steps.classify.outputs.native == 'true'")
+        self.assertIn('native-build-inputs.py matrix pr-plan.json', plan['steps'][-1]['run'])
+        text = (ROOT / '.github/workflows/release-build-check.yml').read_text()
+        for forbidden in ['gh release', 'dist host', 'dist publish', 'git push', 'repository_dispatch', 'contents: write']:
+            self.assertNotIn(forbidden, text)
+
+    def test_warm_run_watches_every_native_input(self):
+        import runpy
+        native = runpy.run_path(str(ROOT / 'scripts/native-build-inputs.py'))['NATIVE_PATHS']
+        paths = workflow('release-cache.yml')['on']['push']['paths']
+        self.assertEqual([p for p in paths if p in native], native)
+
+    def test_ci_calls_it_on_pull_requests(self):
+        job = workflow('ci.yml')['jobs']['release-build']
+        self.assertEqual(job['uses'], './.github/workflows/release-build-check.yml')
+        self.assertNotIn('with', job)
+        # HEAD^1 of refs/pull/N/merge is the base the PR merged onto.
+        plan = workflow('release-build-check.yml')['jobs']['plan']
+        checkout = next(s for s in plan['steps'] if s.get('uses', '').startswith('actions/checkout@'))
+        self.assertEqual(checkout['with']['fetch-depth'], 2)
+        self.assertEqual(job['permissions'], {'contents': 'read', 'actions': 'read'})
+        self.assertEqual(set(job['secrets']), {'CI_QUEUE_READ_TOKEN', 'INTENT_SCCACHE_TOKEN'})
+
+    def test_classifier_failure_runs_the_build(self):
+        plan = workflow('release-build-check.yml')['jobs']['plan']
+        body = next(s for s in plan['steps'] if s.get('id') == 'classify')['run']
+        body = 'out=$(' + body.split('out=$(', 1)[1]
+        for script, expected in (('echo native=false', 'false'), ('printf "native=true\\nreason=x\\n"', 'true'),
+                                 ('exit 3', 'true'), ('echo nonsense', 'true'), ('echo native=false; exit 1', 'true')):
+            with self.subTest(script=script), tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                (tmp / 'scripts').mkdir()
+                (tmp / 'scripts' / 'native-build-inputs.py').write_text(
+                    f'import subprocess, sys\nsys.exit(subprocess.run(["bash", "-c", {script!r}]).returncode)\n')
+                out, summary = tmp / 'out', tmp / 'summary'
+                subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', body], cwd=tmp, check=True, capture_output=True,
+                               env={'PATH': os.environ['PATH'], 'GITHUB_OUTPUT': str(out), 'GITHUB_STEP_SUMMARY': str(summary),
+                                    **{k: v for k, v in os.environ.items() if k == 'LD_LIBRARY_PATH'}})
+                self.assertEqual(out.read_text(), f'native={expected}\n')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -100,7 +100,7 @@ struct Feed {
 }
 pub(super) struct ConnectionState {
     #[cfg(test)]
-    after_store: Mutex<Option<Arc<tests::WorkerGate>>>,
+    after_store: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
     feed: Mutex<Feed>,
     notify: Notify,
     permits: Arc<Semaphore>,
@@ -653,7 +653,7 @@ pub(super) fn capture_frame(c: &Connection, frame: Frame) -> Arc<dyn RepositoryR
         let retirement = life.retirement();
         let weak = Arc::downgrade(&request);
         // caller-binding: allow — only finishes the original request lifetime; no service capability calls
-        tokio::spawn(async move {
+        intent_core::spawn_detached(async move {
             tokio::select! { () = retirement.native_cancelled() => {}, () = tokio::time::sleep(frame_ttl()) => {} }
             if let Some(request) = weak.upgrade() {
                 request.finish();
@@ -1015,7 +1015,7 @@ async fn acquire(request: &Arc<Request>) -> Result<Capture> {
 }
 fn maintain(op: Arc<Operation>) {
     // caller-binding: allow — only maintains original receipt lifetimes and retirement feed
-    tokio::spawn(async move {
+    intent_core::spawn_detached(async move {
         let mut write_retired = false;
         loop {
             let wake = op.changed.notified();
@@ -1136,7 +1136,7 @@ async fn mutate(request: &Arc<Request>) -> Result<Attempt> {
         let owned = request.clone();
         let operation = op.clone();
         // caller-binding: allow — binds the original caller and wire credential before run_write
-        tokio::spawn(async move {
+        intent_core::spawn_detached(async move {
             let c = owned.connection.clone();
             with_caller(
                 c.caller.caller().clone(),
@@ -1245,7 +1245,7 @@ async fn run_write(request: &Request, op: &Operation) -> Receipt {
     {
         let gate = c.selection.after_store.lock().unwrap().clone();
         if let Some(gate) = gate {
-            gate.wait().await;
+            gate.pause().await;
         }
     }
     projection(result)

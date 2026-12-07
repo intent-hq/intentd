@@ -240,12 +240,18 @@ pub fn discard(worktree_path: &Path, paths: &[String]) -> Result<()> {
             // probe would otherwise miss it).
             tracked.push(rel);
         } else {
+            if has_symlink_ancestor(&workdir, &rel) {
+                return Err(Error::InvalidParams(format!(
+                    "Path traverses a symlink: {rel}"
+                )));
+            }
             untracked.push(rel);
         }
     }
 
     // Tracked: restore worktree from index (`git checkout -- <paths>`).
     if !tracked.is_empty() {
+        unlink_symlinks_for_tracked_paths(&workdir, &index, &tracked, ignore_case)?;
         let mut opts = git2::build::CheckoutBuilder::new();
         // Overwrite modified working-tree files, do not touch the index.
         opts.force().update_index(false).remove_untracked(false);
@@ -267,13 +273,91 @@ pub fn discard(worktree_path: &Path, paths: &[String]) -> Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => continue,
         };
-        if meta.file_type().is_dir() {
+        if meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&full).or_else(|_| std::fs::remove_dir(&full));
+        } else if meta.file_type().is_dir() {
             let _ = std::fs::remove_dir_all(&full);
         } else {
             let _ = std::fs::remove_file(&full);
         }
     }
 
+    Ok(())
+}
+
+/// True if any proper ancestor component of `rel` inside `workdir` is a symlink.
+fn has_symlink_ancestor(workdir: &Path, rel: &str) -> bool {
+    let mut cur = workdir.to_path_buf();
+    let Some(parent) = Path::new(rel).parent() else {
+        return false;
+    };
+    for comp in parent.components() {
+        cur.push(comp);
+        if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Remove any worktree symlinks at or above stage-0 tracked paths matched by
+/// `tracked` before `checkout_index` runs, so libgit2 cannot open and write
+/// through a symlink (potentially outside the worktree) instead of replacing it.
+fn unlink_symlinks_for_tracked_paths(
+    workdir: &Path,
+    index: &git2::Index,
+    tracked: &[String],
+    ignore_case: bool,
+) -> Result<()> {
+    let matches_pathspec = |entry_path: &str, spec: &str| -> bool {
+        if ignore_case {
+            entry_path.eq_ignore_ascii_case(spec)
+                || (entry_path.len() > spec.len()
+                    && entry_path.as_bytes().get(spec.len()) == Some(&b'/')
+                    && entry_path[..spec.len()].eq_ignore_ascii_case(spec))
+        } else {
+            entry_path == spec
+                || entry_path
+                    .strip_prefix(spec)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
+    };
+
+    for entry in index.iter() {
+        let stage = (entry.flags >> 12) & 0x3;
+        if stage != 0 || entry.mode == u32::from(git2::FileMode::Commit) {
+            continue;
+        }
+        let Ok(entry_path) = std::str::from_utf8(&entry.path) else {
+            continue;
+        };
+        if !tracked
+            .iter()
+            .any(|spec| matches_pathspec(entry_path, spec))
+        {
+            continue;
+        }
+        let mut cur = workdir.to_path_buf();
+        for comp in Path::new(entry_path).components() {
+            cur.push(comp);
+            let meta = match std::fs::symlink_metadata(&cur) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => break,
+            };
+            if meta.file_type().is_symlink() {
+                if let Err(e) = std::fs::remove_file(&cur).or_else(|_| std::fs::remove_dir(&cur)) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(Error::Internal(format!(
+                            "Failed to remove symlink {}: {e}",
+                            cur.display()
+                        )));
+                    }
+                }
+                break;
+            }
+        }
+    }
     Ok(())
 }
 

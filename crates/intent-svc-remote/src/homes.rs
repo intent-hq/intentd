@@ -12,20 +12,22 @@ use intent_core::machines::{
     ExposedMachine, MachineUpdateRequired, RemoteMachineState, UpdateSide,
 };
 use intent_core::node_link::{
-    HomeOpen, HomeOpenOutcome, HomeOpenReply, HomePushReply, HomeRestore, HomeStopAck,
-    HomeStopOutcome, HomeStopReason, HomeStopRecord, JournalBody, JournalRecord, LinkFrame,
-    PreparedCheckout, RecordOwner, SetupState, HOMES_PROTOCOL,
+    HomeOpen, HomeOpenOutcome, HomeRestore, HomeStopAck, HomeStopOutcome, HomeStopReason,
+    JournalBody, JournalRecord, LinkFrame, PreparedCheckout, RecordOwner, SetupState,
+    HOMES_PROTOCOL,
 };
 use intent_core::placement::{AgentPlacement, PlacementUnavailable, PlacementUnavailableReason};
 use intent_core::remote_launch::{RemotePlacementView, RemoteSetupState};
 use intent_core::{Error, HomeId, HomeState, Result, WorkspaceHome, WorkspaceId};
 use intent_git::hub::AgentRef;
 use intent_git::node_git::{self, AgentRemote};
+use intent_git::ref_storage::{GitStorage, RefExpect};
+use intent_node_connections::LinkView;
 use intent_services::feature_api::Services;
 use intent_services::home_setup::HomeSetupFinished;
-use intent_transport::node_link::NodeLink;
 
-use crate::connector::Shared;
+use crate::link::checkout::git_error;
+pub(crate) use crate::link::homes::HomeReply;
 use crate::RemoteServicesExt as _;
 
 /// How long a `homeOpen` may take: the machine's own 5 minute bound, plus
@@ -34,13 +36,6 @@ const OPEN_WAIT: Duration = Duration::from_secs(5 * 60 + 30);
 
 /// How long a machine may take to connect while a home is chosen.
 const CONNECT_WAIT: Duration = Duration::from_secs(15);
-
-/// The machine's answer to a home frame.
-#[derive(Debug)]
-pub(crate) enum HomeReply {
-    Open(HomeOpenReply),
-    Push(HomePushReply),
-}
 
 /// No machine can be a home.
 fn no_home_machine() -> Error {
@@ -95,7 +90,7 @@ pub(crate) async fn machine_candidate(svc: &Services, node_id: &str) -> Candidat
     let Ok(node) = feature.node(svc, node_id).await else {
         return Candidate::No;
     };
-    if node.shared_ref().current_link().is_none()
+    if node.current_link().is_none()
         && !matches!(
             tokio::time::timeout(CONNECT_WAIT, node.connect()).await,
             Ok(Ok(()))
@@ -103,7 +98,7 @@ pub(crate) async fn machine_candidate(svc: &Services, node_id: &str) -> Candidat
     {
         return Candidate::No;
     }
-    if node.shared_ref().protocol() < HOMES_PROTOCOL {
+    if node.protocol() < HOMES_PROTOCOL {
         return Candidate::TooOld(too_old(&row));
     }
     // The welcome refreshed the report: read it again.
@@ -166,102 +161,21 @@ pub(crate) async fn choose_home(
 }
 
 /// Point the hub's `home/head` of `remote` at `commit` unless it has one.
-fn seed_home_head(repository: &std::path::Path, remote: &AgentRemote, commit: &str) -> Result<()> {
-    let repo = git2::Repository::open(repository)
+fn seed_home_head(
+    git: &dyn GitStorage,
+    repository: &std::path::Path,
+    remote: &AgentRemote,
+    commit: &str,
+) -> Result<()> {
+    let repo = git
+        .open(repository)
         .map_err(|e| Error::Internal(format!("open the workspace repository: {e}")))?;
-    if repo
-        .find_reference(&remote.ref_name(AgentRef::Head))
-        .is_ok()
-    {
+    if repo.find_ref(&remote.ref_name(AgentRef::Head)).is_ok() {
         return Ok(());
     }
     let oid = git2::Oid::from_str(commit)
         .map_err(|_| Error::Internal(format!("invalid commit {commit}")))?;
-    node_git::write_base_ref(repository, remote, oid)
-}
-
-/// `home/rewritten/<sha>` of `remote`'s workspace.
-fn rewritten_ref(remote: &AgentRemote, sha: &str) -> String {
-    format!("{}rewritten/{sha}", remote.ref_prefix())
-}
-
-fn git_error(what: &str) -> impl Fn(git2::Error) -> Error + '_ {
-    move |e| Error::Internal(format!("{what}: {e}"))
-}
-
-/// Before a home push: pin the current `home/head` as
-/// `home/rewritten/<sha>` unless that pin exists. The sha of a pin made
-/// here; `None` when there is nothing to pin or it was pinned already.
-///
-/// # Errors
-///
-/// When the repository cannot be opened or the pin cannot be written.
-pub(crate) fn pin_home_head(
-    repository: &std::path::Path,
-    remote: &AgentRemote,
-) -> Result<Option<String>> {
-    let repo =
-        git2::Repository::open(repository).map_err(git_error("open the workspace repository"))?;
-    let Ok(head) = repo.find_reference(&remote.ref_name(AgentRef::Head)) else {
-        return Ok(None);
-    };
-    let Some(oid) = head.target() else {
-        return Ok(None);
-    };
-    let sha = oid.to_string();
-    let pin = rewritten_ref(remote, &sha);
-    if repo.find_reference(&pin).is_ok() {
-        return Ok(None);
-    }
-    repo.reference(&pin, oid, false, "pin the home's head before a push")
-        .map_err(git_error("pin the home's head"))?;
-    Ok(Some(sha))
-}
-
-/// After a home push: drop each pin of `pins` the new `home/head` still
-/// contains (the push only added commits), and move the orchestrator's
-/// worktree, its read-only mirror, to the new `home/head`.
-///
-/// # Errors
-///
-/// When the repository cannot be opened, a pin cannot be dropped or the
-/// worktree cannot be moved.
-pub(crate) fn settle_home_push(
-    checkout: &std::path::Path,
-    remote: &AgentRemote,
-    pins: &[String],
-) -> Result<()> {
-    let repo =
-        git2::Repository::open(checkout).map_err(git_error("open the workspace repository"))?;
-    let Some(head) = repo
-        .find_reference(&remote.ref_name(AgentRef::Head))
-        .ok()
-        .and_then(|head| head.target())
-    else {
-        return Ok(());
-    };
-    for sha in pins {
-        let Ok(old) = git2::Oid::from_str(sha) else {
-            continue;
-        };
-        let kept = old == head || repo.graph_descendant_of(head, old).unwrap_or(false);
-        if kept {
-            if let Ok(mut pin) = repo.find_reference(&rewritten_ref(remote, sha)) {
-                if pin.target() == Some(old) {
-                    pin.delete().map_err(git_error("drop a rewritten pin"))?;
-                }
-            }
-        }
-    }
-    let at = repo.head().ok().and_then(|head| head.target());
-    if at != Some(head) {
-        let commit = repo
-            .find_object(head, Some(git2::ObjectType::Commit))
-            .map_err(git_error("read the home's head"))?;
-        repo.reset(&commit, git2::ResetType::Hard, None)
-            .map_err(git_error("move the mirror to the home's head"))?;
-    }
-    Ok(())
+    node_git::write_base_ref(git, repository, remote, oid)
 }
 
 /// The home an agent placed on `view`'s machine works in (nodes.md
@@ -359,16 +273,18 @@ pub(crate) async fn leave_moved_home(
     } else {
         Vec::new()
     };
+    let git = crate::git_storage(svc);
     let (base, pins) = crate::launch::blocking(move || {
-        clear_wip(&checkout, &agent, &pins)?;
-        let copied = crate::launch::copy_work(&checkout, &home, &agent, pins.clone())?;
+        let git = git.as_ref();
+        clear_wip(git, &checkout, &agent, &pins)?;
+        let copied = crate::launch::copy_work(git, &checkout, &home, &agent, pins.clone())?;
         let (base, pins) = copied.unwrap_or_else(|| {
             tracing::warn!(
                 "the moved home has no saved head; the agent starts from the workspace's checkout"
             );
             (current.commit, pins)
         });
-        crate::launch::write_base_refs(&checkout, &agent, &base, &pins)?;
+        crate::launch::write_base_refs(git, &checkout, &agent, &base, &pins)?;
         Ok((base, pins))
     })
     .await?;
@@ -408,17 +324,19 @@ pub(crate) async fn leave_moved_home(
 /// Delete `agent`'s `wip` refs in head's repositories, the superproject's
 /// and each of `pins`' submodules', so a stale one is never restored.
 fn clear_wip(
+    git: &dyn GitStorage,
     checkout: &std::path::Path,
     agent: &AgentRemote,
     pins: &[intent_core::node_link::SubmodulePin],
 ) -> Result<()> {
     let delete = |repository: &std::path::Path, remote: &AgentRemote| -> Result<()> {
-        let repo = git2::Repository::open(repository)
+        let repo = git
+            .open(repository)
             .map_err(|e| Error::Internal(format!("open the workspace repository: {e}")))?;
-        let found = repo.find_reference(&remote.ref_name(AgentRef::Wip));
-        match found {
-            Ok(mut reference) => reference
-                .delete()
+        let name = remote.ref_name(AgentRef::Wip);
+        match repo.find_ref(&name) {
+            Ok(_) => repo
+                .update_ref(&name, RefExpect::Any, None, "clear the agent's wip ref")
                 .map_err(|e| Error::Internal(format!("delete the agent's wip ref: {e}"))),
             Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(()),
             Err(error) => Err(Error::Internal(format!(
@@ -492,17 +410,19 @@ pub(crate) async fn home_restore(
     workspace_id: &WorkspaceId,
 ) -> Result<Option<HomeRestore>> {
     let workspace = svc.store().get_workspace(workspace_id).await?;
-    let checkout = crate::launch::checkout_path(&workspace).ok_or_else(|| {
+    let checkout = crate::link::checkout::checkout_path(&workspace).ok_or_else(|| {
         Error::InvalidParams("a workspace home needs a workspace with a git repository".into())
     })?;
     let remote = AgentRemote::home(workspace_id.as_str(), &HomeId::new().0)?;
+    let git = crate::git_storage(svc);
     tokio::task::spawn_blocking(move || {
-        let repo = git2::Repository::open(&checkout)
+        let repo = git
+            .open(&checkout)
             .map_err(git_error("open the workspace repository"))?;
         let read = |kind| {
-            repo.find_reference(&remote.ref_name(kind))
+            repo.find_ref(&remote.ref_name(kind))
                 .ok()
-                .and_then(|reference| reference.target())
+                .flatten()
                 .map(|oid| oid.to_string())
         };
         Ok(read(AgentRef::Head).map(|head| HomeRestore {
@@ -543,7 +463,7 @@ pub(crate) async fn send_open(
         None => None,
     };
     let node = feature.node(svc, node_id).await?;
-    node.shared_ref().set_holds_homes(true);
+    node.view().set_holds_homes(true);
     let mut frame = home_open_frame(svc, workspace_id, home_id).await?;
     frame.restore = restore;
     let request_id = frame.request_id;
@@ -558,7 +478,7 @@ async fn home_open_frame(
     home_id: &HomeId,
 ) -> Result<HomeOpen> {
     let workspace = svc.store().get_workspace(workspace_id).await?;
-    let checkout = crate::launch::checkout_path(&workspace).ok_or_else(|| {
+    let checkout = crate::link::checkout::checkout_path(&workspace).ok_or_else(|| {
         Error::InvalidParams("a workspace home needs a workspace with a git repository".into())
     })?;
     let base = crate::launch::checkout_base(svc, workspace_id).await?;
@@ -568,10 +488,12 @@ async fn home_open_frame(
         let checkout = checkout.clone();
         let remote = remote.clone();
         let base = base.clone();
+        let git = crate::git_storage(svc);
         tokio::task::spawn_blocking(move || {
-            seed_home_head(&checkout, &remote, &base.commit)?;
+            let git = git.as_ref();
+            seed_home_head(git, &checkout, &remote, &base.commit)?;
             for pin in &base.submodules {
-                crate::launch::write_module_base_ref(&checkout, &remote, pin)?;
+                crate::launch::write_module_base_ref(git, &checkout, &remote, pin)?;
             }
             Ok::<_, Error>((node_git::repo_key(&checkout)?, base.submodules))
         })
@@ -636,17 +558,10 @@ pub(crate) async fn settle_open(
 /// a home, and open each of its homes again (the machine answers `ready` at
 /// once for one it holds), so a home missed at create or lost to a restart
 /// is opened.
-pub(crate) fn after_bind(shared: &Arc<Shared>, link: &NodeLink) {
-    if link.protocol() < HOMES_PROTOCOL {
-        return;
-    }
-    let Some(svc) = shared.services().cloned() else {
-        return;
-    };
-    let shared = shared.clone();
+pub(crate) fn after_bind(svc: Services, link: Arc<dyn LinkView>) {
     // caller-binding: allow — opens one machine's homes after its bind
     tokio::spawn(async move {
-        let machine = shared.machine_id();
+        let machine = link.machine_id();
         let homes = match svc.store().homes_on_machine(&machine).await {
             Ok(homes) => homes,
             Err(error) => {
@@ -661,16 +576,16 @@ pub(crate) fn after_bind(shared: &Arc<Shared>, link: &NodeLink) {
                 Vec::new()
             }
         };
-        shared.set_holds_homes(!homes.is_empty() || !stops.is_empty());
+        link.set_holds_homes(!homes.is_empty() || !stops.is_empty());
         // Every pending stop goes again after each bind until its ack, and
         // on a timer while this link lasts: a `failed` ack (a moved home's
         // push did not land) or one that never came is retried.
         let pending = !stops.is_empty();
         for stop in stops {
-            send_stop(&shared, &stop).await;
+            link.send_home_stop(&stop).await;
         }
         if pending {
-            ensure_stop_resends(&shared);
+            link.resend_home_stops();
         }
         if !svc.workspace_homes() {
             return;
@@ -697,11 +612,8 @@ pub(crate) fn after_bind(shared: &Arc<Shared>, link: &NodeLink) {
 
 /// Take in a home's journal record: a backup moves `lastBackupAt`. A record
 /// for a home that is not the workspace's current one is dropped.
-pub(crate) async fn ingest(shared: &Shared, record: JournalRecord) {
+pub(crate) async fn ingest(svc: &Services, link: &dyn LinkView, record: JournalRecord) {
     let RecordOwner::Home(home_id) = &record.owner else {
-        return;
-    };
-    let Some(svc) = shared.services() else {
         return;
     };
     if record_setup(svc, home_id, &record) {
@@ -715,13 +627,13 @@ pub(crate) async fn ingest(shared: &Shared, record: JournalRecord) {
                 .record_workspace_home_backup(
                     &record.workspace_id,
                     home_id,
-                    &shared.machine_id(),
+                    &link.machine_id(),
                     &record.recorded_at,
                 )
                 .await
             {
                 Ok(true) => {
-                    shared.home_link.backed_up(home_id);
+                    link.home_backed_up(home_id);
                     svc.publish_workspace_home_changed(&record.workspace_id)
                         .await;
                 }
@@ -738,13 +650,7 @@ pub(crate) async fn ingest(shared: &Shared, record: JournalRecord) {
         // a later `homeOpen` answers `ready` for the checkout it holds.
         JournalBody::SetupFinished { .. } => {
             if !svc.workspace_homes()
-                || !auto_start_due(
-                    svc.store(),
-                    &shared.machine_id(),
-                    &shared.lease_id(),
-                    &record,
-                )
-                .await
+                || !auto_start_due(svc.store(), &link.machine_id(), &link.lease_id(), &record).await
             {
                 return;
             }
@@ -754,7 +660,7 @@ pub(crate) async fn ingest(shared: &Shared, record: JournalRecord) {
             // the daemon: no client asked for it.
             intent_core::spawn_daemon(async move {
                 svc.feature_runtime()
-                    .start_home_auto_start(&svc, workspace_id)
+                    .start_auto_start(&svc, workspace_id)
                     .await;
             });
         }
@@ -863,66 +769,6 @@ pub(crate) async fn machine_holds_homes(
         || !store.home_moves_to_machine(node_id).await?.is_empty())
 }
 
-/// Send `stop` on the machine's current link, when it speaks
-/// nodeProtocol 19; otherwise it goes after the next bind.
-async fn send_stop(shared: &Shared, stop: &HomeStopRecord) {
-    if shared.current_link().is_none() || shared.protocol() < HOMES_PROTOCOL {
-        return;
-    }
-    if let Err(error) = shared.send(&LinkFrame::HomeStop(stop.frame())).await {
-        tracing::info!(home = %stop.home_id, %error, "remote machine: could not send a home stop; it goes after the next bind");
-    }
-}
-
-/// Make sure one worker resends the machine's pending home stops every
-/// `tuning.home_stop_resend` while it has a link, until none is left: a
-/// `failed` ack (a push that did not land) or one that never came is
-/// retried without a reconnect. Called whenever a stop is sent or fails;
-/// a worker that ended (no stop left, or no link) is started again.
-pub(crate) fn ensure_stop_resends(shared: &Arc<Shared>) {
-    use std::sync::atomic::Ordering;
-    if shared.home_stop_resends.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let shared = shared.clone();
-    // caller-binding: allow — resends one machine's pending home stops while it is linked
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(shared.tuning.home_stop_resend).await;
-            let stops = pending_while_linked(&shared).await;
-            if stops.is_empty() {
-                shared.home_stop_resends.store(false, Ordering::SeqCst);
-                // A stop sent meanwhile found this worker still running:
-                // keep going for it, unless another worker took over.
-                let again = !pending_while_linked(&shared).await.is_empty();
-                if again && !shared.home_stop_resends.swap(true, Ordering::SeqCst) {
-                    continue;
-                }
-                return;
-            }
-            for stop in stops {
-                send_stop(&shared, &stop).await;
-            }
-        }
-    });
-}
-
-/// The machine's pending home stops while it has a link; none without
-/// one (the next bind sends them and starts a worker again).
-async fn pending_while_linked(shared: &Shared) -> Vec<HomeStopRecord> {
-    if shared.current_link().is_none() {
-        return Vec::new();
-    }
-    shared
-        .store
-        .list_home_stops(&shared.machine_id())
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "remote machine: could not read its home stops");
-            Vec::new()
-        })
-}
-
 /// The switch of the move to `home_id` ([`intent_store::Store::complete_home_move`]:
 /// the new home and a `moved` stop of the old one in one store
 /// transaction), holding the workspace's home push slot: a push the old
@@ -964,10 +810,10 @@ pub(crate) async fn send_workspace_stops(svc: &Services, workspace_id: &Workspac
                 continue;
             }
         };
-        node.shared_ref().set_holds_homes(true);
-        if node.shared_ref().current_link().is_some() {
-            send_stop(node.shared_ref(), &stop).await;
-            ensure_stop_resends(&node.shared());
+        node.view().set_holds_homes(true);
+        if node.current_link().is_some() {
+            node.view().send_home_stop(&stop).await;
+            node.view().resend_home_stops();
             continue;
         }
         // The bind sends it.
@@ -983,17 +829,18 @@ pub(crate) async fn send_workspace_stops(svc: &Services, workspace_id: &Workspac
 /// The `home/orphaned/<at>/{head,wip}` refs of `workspace_id` the hub
 /// holds, in `repository`.
 fn orphaned_refs(
+    git: &dyn GitStorage,
     repository: &std::path::Path,
     workspace_id: &WorkspaceId,
     at: &str,
 ) -> Vec<String> {
-    let Ok(repo) = git2::Repository::open(repository) else {
+    let Ok(repo) = git.open(repository) else {
         return Vec::new();
     };
     ["head", "wip"]
         .into_iter()
         .map(|name| format!("refs/intent/ws/{workspace_id}/home/orphaned/{at}/{name}"))
-        .filter(|name| repo.find_reference(name).is_ok())
+        .filter(|name| repo.find_ref(name).is_ok())
         .collect()
 }
 
@@ -1001,13 +848,10 @@ fn orphaned_refs(
 /// another `stopId` changes nothing), and a moved home's notice names the
 /// orphaned refs its last push left. A `failed` one keeps the stop, which
 /// is sent again on a timer.
-pub(crate) async fn stop_acked(shared: &Arc<Shared>, ack: HomeStopAck) {
-    let Some(svc) = shared.services() else {
-        return;
-    };
+pub(crate) async fn stop_acked(svc: &Services, link: Arc<dyn LinkView>, ack: HomeStopAck) {
     if ack.outcome == HomeStopOutcome::Failed {
         tracing::warn!(home = %ack.home_id, "remote machine: a home stop failed on the machine; it is sent again");
-        ensure_stop_resends(shared);
+        link.resend_home_stops();
         return;
     }
     let finished = match svc
@@ -1024,12 +868,12 @@ pub(crate) async fn stop_acked(shared: &Arc<Shared>, ack: HomeStopAck) {
     let Some(stop) = finished else {
         return;
     };
-    if let Ok(holds) = machine_holds_homes(svc.store(), &shared.machine_id()).await {
-        shared.set_holds_homes(holds);
+    if let Ok(holds) = machine_holds_homes(svc.store(), &link.machine_id()).await {
+        link.set_holds_homes(holds);
     }
     // A cloud home's sandbox goes with its last home, once no agent uses
     // it (nodes.md "Cloud homes" 1).
-    crate::cloud::home::release(svc, &shared.machine_id(), None).await;
+    crate::cloud::home::release(svc, &link.machine_id(), None).await;
     let Some(at) = stop
         .orphaned_at
         .clone()
@@ -1042,9 +886,12 @@ pub(crate) async fn stop_acked(shared: &Arc<Shared>, ack: HomeStopAck) {
     };
     let repository = std::path::PathBuf::from(crate::final_stop::repo_path(&workspace));
     let workspace_id = stop.workspace_id.clone();
-    let refs = tokio::task::spawn_blocking(move || orphaned_refs(&repository, &workspace_id, &at))
-        .await
-        .unwrap_or_default();
+    let git = crate::git_storage(svc);
+    let refs = tokio::task::spawn_blocking(move || {
+        orphaned_refs(git.as_ref(), &repository, &workspace_id, &at)
+    })
+    .await
+    .unwrap_or_default();
     if refs.is_empty() {
         return;
     }
@@ -1060,14 +907,6 @@ pub(crate) async fn stop_acked(shared: &Arc<Shared>, ack: HomeStopAck) {
         .await
     {
         tracing::warn!(workspace = %stop.workspace_id, %error, "could not post the old home's notice");
-    }
-}
-
-impl Shared {
-    /// Whether the machine holds a home of this backend (keeps the link up).
-    pub(crate) fn set_holds_homes(&self, holds: bool) {
-        self.holds_homes
-            .store(holds, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

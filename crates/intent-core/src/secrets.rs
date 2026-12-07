@@ -14,8 +14,15 @@
 //! warning is logged). Stores built via [`FileSecretStore::with_path`] or an
 //! [`INTENTD_SECRETS_FILE`](SECRETS_FILE_ENV) override never migrate.
 //!
-//! Semantics mirror the `SecretStore` trait in `intent-services` (which this
-//! leaf crate must not depend on): `load` returns `None` for unset **or
+//! **Another backend.** [`FileSecretStore::with_backend`] keeps the same
+//! handle type (and so every caller that takes one: the GitLab credential
+//! pair, its device flow, the child-Git policy and the collaboration
+//! credentials) but sends every read and write to another
+//! [`SecretStore`] instead of a file: an orchestrator tenant's encrypted
+//! Postgres rows. Its [`FileSecretStore::path`] is then only an identity
+//! (the pair's provenance compares it), never a file anything writes.
+//!
+//! Semantics follow the [`SecretStore`] trait: `load` returns `None` for unset **or
 //! empty-string** values, `store` replaces, and `delete` of an absent account
 //! is an idempotent success.
 //!
@@ -107,15 +114,259 @@ fn home_dir() -> PathBuf {
 }
 
 /// File-backed secret store (see the module docs for path resolution, atomic
-/// write, and corrupt-file semantics).
-#[derive(Debug, Clone)]
+/// write, and corrupt-file semantics), or a handle of the same type over
+/// another backend ([`FileSecretStore::with_backend`]).
+#[derive(Clone)]
 pub struct FileSecretStore {
     path: PathBuf,
+    /// Where reads and writes go instead of `path`, when set.
+    backend: Option<SharedSecretStore>,
 }
 
-impl Default for FileSecretStore {
-    fn default() -> Self {
-        Self::new()
+impl std::fmt::Debug for FileSecretStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileSecretStore")
+            .field("path", &self.path)
+            .field("backend", &self.backend.as_ref().map(|_| "external"))
+            .finish()
+    }
+}
+
+/// A view of a [`SecretStore`] under an account prefix: what a derived
+/// store ([`FileSecretStore::derived`]) over a backend reads and writes, so
+/// its accounts never collide with its parent's.
+struct PrefixedSecretStore {
+    prefix: String,
+    inner: SharedSecretStore,
+}
+
+impl PrefixedSecretStore {
+    fn account(&self, account: &str) -> String {
+        format!("{}{account}", self.prefix)
+    }
+}
+
+impl SecretStore for PrefixedSecretStore {
+    fn load(&self, account: &str) -> Result<Option<String>> {
+        self.inner.load(&self.account(account))
+    }
+
+    fn store(&self, account: &str, value: &str) -> Result<()> {
+        self.inner.store(&self.account(account), value)
+    }
+
+    fn delete(&self, account: &str) -> Result<()> {
+        self.inner.delete(&self.account(account))
+    }
+
+    fn restore_if_unchanged(
+        &self,
+        guard: &str,
+        written: &[&str],
+        restore: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        let accounts: Vec<String> = restore
+            .iter()
+            .map(|(account, _)| self.account(account))
+            .collect();
+        let restore: Vec<(&str, Option<&str>)> = accounts
+            .iter()
+            .zip(restore)
+            .map(|(account, (_, prior))| (account.as_str(), *prior))
+            .collect();
+        self.inner
+            .restore_if_unchanged(&self.account(guard), written, &restore)
+    }
+
+    fn allows_host_credentials(&self) -> bool {
+        self.inner.allows_host_credentials()
+    }
+}
+
+/// Abstraction over secret persistence, shared by every crate that reads or
+/// writes a credential. Each `Services` owns one (the desktop default is the
+/// file-backed [`FileSecretStore`]; an orchestrator tenant injects its own),
+/// and leaf crates (source control, Linear, voice) take it as an argument so
+/// a tenant never reads another tenant's or the host's secrets. Re-exported
+/// as `intent_services::settings::SecretStore`.
+pub trait SecretStore: Send + Sync {
+    /// Return the stored secret for `account`. `Ok(None)` when confirmed absent;
+    /// `Err` on timeout / backing-store failure so snapshot capture can fail closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on timeout or backing-store failure, so snapshot capture can fail closed.
+    fn load(&self, account: &str) -> Result<Option<String>>;
+    /// Persist `value` for `account`, replacing any existing secret.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the secret cannot be persisted.
+    fn store(&self, account: &str, value: &str) -> Result<()>;
+    /// Delete the secret for `account`; absence is an idempotent success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backing store fails; absence is not an error.
+    fn delete(&self, account: &str) -> Result<()>;
+    /// Undo writes this caller made: put back each `(account, prior)` of
+    /// `restore` (`None` deletes) only while `guard` still holds one of
+    /// `written`, the values this caller stored there (a write that timed
+    /// out may land after a later one). Returns `Ok(false)` and writes
+    /// nothing when another writer changed `guard` since; the newer write
+    /// stands.
+    ///
+    /// The default loads, compares and writes in separate calls, which is
+    /// enough for a store only this process writes (its in-process gates
+    /// order the calls). A store shared by processes (an orchestrator
+    /// tenant's rows) overrides it to check and write in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the check or a write fails; earlier writes of
+    /// `restore` may have landed then.
+    fn restore_if_unchanged(
+        &self,
+        guard: &str,
+        written: &[&str],
+        restore: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        if !holds_written(self.load(guard)?.as_deref(), written) {
+            return Ok(false);
+        }
+        for (account, prior) in restore {
+            match prior {
+                Some(value) => self.store(account, value)?,
+                None => self.delete(account)?,
+            }
+        }
+        Ok(true)
+    }
+    /// Whether credential resolvers may fall back to host-wide sources —
+    /// process env vars (`GITHUB_TOKEN`, `GITLAB_TOKEN`, `LINEAR_API_KEY`, …)
+    /// and the host `gh` CLI login — when this store holds no value. `true`
+    /// for the desktop / `intentd` store; an orchestrator tenant's store
+    /// ([`WithoutHostCredentials`]) says `false`, so a tenant never borrows the
+    /// operator's credentials.
+    fn allows_host_credentials(&self) -> bool {
+        true
+    }
+}
+
+/// A [`SecretStore`] that denies host-wide credential fallbacks (see
+/// [`SecretStore::allows_host_credentials`]) and otherwise delegates: what an
+/// orchestrator tenant's `Services` hands its credential resolvers.
+pub struct WithoutHostCredentials(pub SharedSecretStore);
+
+impl SecretStore for WithoutHostCredentials {
+    fn load(&self, account: &str) -> Result<Option<String>> {
+        self.0.load(account)
+    }
+
+    fn store(&self, account: &str, value: &str) -> Result<()> {
+        self.0.store(account, value)
+    }
+
+    fn delete(&self, account: &str) -> Result<()> {
+        self.0.delete(account)
+    }
+
+    fn restore_if_unchanged(
+        &self,
+        guard: &str,
+        written: &[&str],
+        restore: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        self.0.restore_if_unchanged(guard, written, restore)
+    }
+
+    fn allows_host_credentials(&self) -> bool {
+        false
+    }
+}
+
+/// Whether a loaded value is one of `written`. `load` reports a stored empty
+/// value as absent, so an absent value matches a written `""` (a clear).
+fn holds_written(current: Option<&str>, written: &[&str]) -> bool {
+    written
+        .iter()
+        .any(|value| current == Some(*value) || (value.is_empty() && current.is_none()))
+}
+
+/// A shared handle to a [`SecretStore`], cheap to clone into a blocking task.
+pub type SharedSecretStore = std::sync::Arc<dyn SecretStore>;
+
+/// File-backed production default: account = setting path.
+impl SecretStore for FileSecretStore {
+    fn load(&self, account: &str) -> Result<Option<String>> {
+        FileSecretStore::load(self, account)
+    }
+
+    fn store(&self, account: &str, value: &str) -> Result<()> {
+        FileSecretStore::store(self, account, value)
+    }
+
+    fn delete(&self, account: &str) -> Result<()> {
+        FileSecretStore::delete(self, account)
+    }
+
+    fn restore_if_unchanged(
+        &self,
+        guard: &str,
+        written: &[&str],
+        restore: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        if let Some(backend) = &self.backend {
+            return backend.restore_if_unchanged(guard, written, restore);
+        }
+        // One process owns the file: load, compare, write, as the default.
+        if !holds_written(FileSecretStore::load(self, guard)?.as_deref(), written) {
+            return Ok(false);
+        }
+        for (account, prior) in restore {
+            match prior {
+                Some(value) => FileSecretStore::store(self, account, value)?,
+                None => FileSecretStore::delete(self, account)?,
+            }
+        }
+        Ok(true)
+    }
+
+    fn allows_host_credentials(&self) -> bool {
+        self.backend
+            .as_ref()
+            .is_none_or(|backend| backend.allows_host_credentials())
+    }
+}
+
+/// In-memory [`SecretStore`] for tests — never touches a secrets file.
+#[derive(Debug, Default, Clone)]
+pub struct InMemorySecretStore {
+    map: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+}
+
+impl SecretStore for InMemorySecretStore {
+    fn load(&self, account: &str) -> Result<Option<String>> {
+        Ok(self
+            .map
+            .lock()
+            .unwrap()
+            .get(account)
+            .filter(|v| !v.is_empty())
+            .cloned())
+    }
+
+    fn store(&self, account: &str, value: &str) -> Result<()> {
+        self.map
+            .lock()
+            .unwrap()
+            .insert(account.to_string(), value.to_string());
+        Ok(())
+    }
+
+    fn delete(&self, account: &str) -> Result<()> {
+        self.map.lock().unwrap().remove(account);
+        Ok(())
     }
 }
 
@@ -129,6 +380,12 @@ impl FileSecretStore {
     /// migrated (see [`crate::test_isolation::redirect_default_secrets`]); an
     /// explicit `INTENTD_SECRETS_FILE` into the real home aborts instead.
     #[must_use]
+    #[expect(
+        clippy::new_without_default,
+        reason = "no `Default`: the process-wide file is never built implicitly \
+                  (`Default::default()`, `unwrap_or_default`, `#[derive(Default)]`); \
+                  the `secret_store_roots` guard tracks every explicit `new()`"
+    )]
     pub fn new() -> Self {
         let path = default_secrets_path();
         if env_override_active() {
@@ -152,13 +409,50 @@ impl FileSecretStore {
     pub fn with_path(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         crate::test_isolation::assert_outside_forbidden_home(&path, "FileSecretStore::with_path");
-        Self { path }
+        Self {
+            path,
+            backend: None,
+        }
     }
 
-    /// The backing file path.
+    /// A handle whose reads and writes go to `backend` instead of a file
+    /// (see the module docs). `identity` is what [`Self::path`] returns: a
+    /// name that tells this store apart from others, never written to.
+    pub fn with_backend(identity: impl Into<PathBuf>, backend: SharedSecretStore) -> Self {
+        Self {
+            path: identity.into(),
+            backend: Some(backend),
+        }
+    }
+
+    /// A separate store derived from this one: the file at `path` for a
+    /// file store, or for a backend store the same backend with every
+    /// account under `scope` (so its accounts never collide with this
+    /// store's). [`Self::path`] of the result is `path` either way.
+    #[must_use]
+    pub fn derived(&self, path: impl Into<PathBuf>, scope: &str) -> Self {
+        match &self.backend {
+            None => Self::with_path(path),
+            Some(backend) => Self::with_backend(
+                path,
+                std::sync::Arc::new(PrefixedSecretStore {
+                    prefix: format!("{scope}/"),
+                    inner: backend.clone(),
+                }),
+            ),
+        }
+    }
+
+    /// The backing file path; for a backend store, its identity (no file).
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether this store keeps its secrets in a file (not a backend).
+    #[must_use]
+    pub fn is_file(&self) -> bool {
+        self.backend.is_none()
     }
 
     /// Return the stored secret for `account`: `Ok(Some(value))` if present,
@@ -169,6 +463,9 @@ impl FileSecretStore {
     ///
     /// Returns `Error::Internal` if the backing file is unreadable or corrupt.
     pub fn load(&self, account: &str) -> Result<Option<String>> {
+        if let Some(backend) = &self.backend {
+            return backend.load(account);
+        }
         self.read_map_strict().map(|mut map| map.remove(account))
     }
 
@@ -178,6 +475,15 @@ impl FileSecretStore {
     /// # Errors
     /// Returns the same IO or parse error as [`Self::load`].
     pub fn load_many(&self, accounts: &[&str]) -> Result<Vec<Option<String>>> {
+        if let Some(backend) = &self.backend {
+            // One read per account: a backend has no file snapshot. Writes
+            // of a pair are separate calls on either backend, so a pair was
+            // never written atomically.
+            return accounts
+                .iter()
+                .map(|account| backend.load(account))
+                .collect();
+        }
         let map = self.read_map_strict()?;
         Ok(accounts
             .iter()
@@ -191,6 +497,9 @@ impl FileSecretStore {
     ///
     /// Returns `Error::Internal` if creating the secrets directory, serializing, or writing the file fails.
     pub fn store(&self, account: &str, value: &str) -> Result<()> {
+        if let Some(backend) = &self.backend {
+            return backend.store(account, value);
+        }
         let mut map = self.read_map();
         map.insert(account.to_string(), value.to_string());
         self.persist(&map)
@@ -203,6 +512,9 @@ impl FileSecretStore {
     ///
     /// Returns `Error::Internal` if rewriting the secrets file fails.
     pub fn delete(&self, account: &str) -> Result<()> {
+        if let Some(backend) = &self.backend {
+            return backend.delete(account);
+        }
         let mut map = self.read_map();
         if map.remove(account).is_none() {
             return Ok(());
@@ -583,6 +895,51 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A guarded restore writes only while the guard holds the caller's
+    /// value, on the file, on a backend handle, and through a derived
+    /// (prefixed) handle, whose accounts stay under its prefix.
+    #[test]
+    fn a_guarded_restore_writes_only_over_the_callers_value() {
+        let tmp = TempDir::new();
+        let backend = InMemorySecretStore::default();
+        let over_backend =
+            FileSecretStore::with_backend("tenant", std::sync::Arc::new(backend.clone()));
+        let derived = over_backend.derived("derived", "scope");
+        let stores: [&dyn SecretStore; 3] = [&tmp.store(), &over_backend, &derived];
+        for store in stores {
+            store.store("token", "mine").unwrap();
+            store.store("sibling", "meta").unwrap();
+            let restore = [("token", Some("old")), ("sibling", None)];
+            assert!(!store
+                .restore_if_unchanged("token", &["other"], &restore)
+                .unwrap());
+            assert_eq!(store.load("token").unwrap().as_deref(), Some("mine"));
+            assert_eq!(store.load("sibling").unwrap().as_deref(), Some("meta"));
+            assert!(store
+                .restore_if_unchanged("token", &["first", "mine"], &restore)
+                .unwrap());
+            assert_eq!(store.load("token").unwrap().as_deref(), Some("old"));
+            assert_eq!(store.load("sibling").unwrap(), None);
+        }
+        // A batch that cleared the secret (stored "") restores over its clear:
+        // `load` reports the empty value as absent.
+        for store in stores {
+            store.store("token", "").unwrap();
+            assert!(store
+                .restore_if_unchanged("token", &[""], &[("token", Some("old"))])
+                .unwrap());
+            assert_eq!(store.load("token").unwrap().as_deref(), Some("old"));
+        }
+        // The derived handle wrote under its prefix, never the bare account.
+        assert_eq!(backend.load("token").unwrap().as_deref(), Some("old"));
+        assert!(backend
+            .map
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|account| account != "token" && account.ends_with("token")));
     }
 
     #[test]

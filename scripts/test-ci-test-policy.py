@@ -35,7 +35,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parent.parent
-JOBS = ("check", "build", "windows", "coverage-e2e", "coverage-all", "coverage-changed")
+JOBS = ("check", "gitlab-fixtures", "build", "windows", "coverage-e2e", "coverage-all", "coverage-changed")
 # These required steps launch through Python or a Bash array; scanning shell
 # command prefixes cannot discover their runtime children. Execute their real
 # workflow bodies with a stub rustup in test_indirect_workflow_child_environments.
@@ -176,14 +176,24 @@ def crate_targets(root):
 
 CARGO_VALUE_FLAGS = {"-p", "--package", "--test", "--target", "--features", "-F", "--bin", "--example",
                      "--bench", "-j", "--jobs", "--manifest-path", "--profile", "--target-dir",
-                     "--message-format", "--color", "--config", "-Z", "--exclude"}
+                     "--message-format", "--color", "--config", "-Z", "--exclude",
+                     # cargo nextest run
+                     "-E", "--filterset", "--filter-expr", "--retries", "--test-threads", "--partition",
+                     "--status-level", "--final-status-level", "--failure-output", "--success-output",
+                     "--no-tests", "--run-ignored", "--cargo-profile", "--build-jobs", "--tool-config-file",
+                     "-P", "--max-fail", "--show-progress", "--config-file", "--stress-count",
+                     "--stress-duration", "--message-format-version"}
+# nextest flags that select fewer tests than the named targets hold: an audited
+# step using one could silently run nothing the policy checks, so it is rejected.
+NARROWING_FLAGS = {"-E", "--filterset", "--filter-expr", "--partition", "--run-ignored",
+                   "--ignore-default-filter"}
 LIBTEST_VALUE_FLAGS = {"--test-threads", "--skip", "--format", "--color", "--logfile", "-Z", "--shuffle-seed"}
 
 
 def cargo_test_selection(words):
     """Parse the words after `cargo test` into the targets and names it selects."""
     selection = {"packages": [], "lib": False, "bins": [], "tests": [], "all": set(),
-                 "workspace": False, "filters": [], "exact": False, "listed": []}
+                 "workspace": False, "filters": [], "exact": False, "listed": [], "narrowing": []}
     libtest, index = False, 0
     while index < len(words):
         word = words[index]
@@ -192,6 +202,8 @@ def cargo_test_selection(words):
             libtest = True
             continue
         flag, equals, value = word.partition("=")
+        if not libtest and flag in NARROWING_FLAGS:
+            selection["narrowing"].append(flag)
         if flag in (LIBTEST_VALUE_FLAGS if libtest else CARGO_VALUE_FLAGS):
             if not equals:
                 value = words[index] if index < len(words) else ""
@@ -296,7 +308,7 @@ def shell_selections(run):
                 if len(words) == 1:
                     scalars = {**scalars, name: words[0]}
                     continue
-            cargo = re.search(r"\bcargo\s+test\b", line)
+            cargo = re.search(r"\bcargo\s+(?:test|nextest\s+run)\b", line)
             if cargo:
                 selections.append(cargo_test_selection(command_words(line[cargo.end():], raw)))
                 continue
@@ -335,6 +347,8 @@ def step_selections(run):
 
 def selection_violations(selection, crates, root):
     errors, targets = [], []
+    for flag in selection.get("narrowing", []):
+        errors.append(f"narrows its tests with {flag}; name the targets or tests instead")
     packages = sorted(crates) if selection["workspace"] else selection["packages"]
     for package in packages:
         crate = crates.get(package)
@@ -397,7 +411,9 @@ def coverage_budget_violations(workflow):
     """Keep the combined instrumented lane finite, with post-action headroom."""
     job = workflow["jobs"]["coverage-changed"]
     limits = {
-        "Run changed tests under llvm-cov": 50,
+        # 75: a lockfile/manifest change selects the full instrumented suite
+        # (~55 minutes); 50 timed out (intentd#4046).
+        "Run changed tests under llvm-cov": 75,
         "Run callback fixture composition under llvm-cov": 8,
     }
     errors = []
@@ -548,8 +564,9 @@ def violations(workflow, policy):
 REQUIRED_TEST_STEPS = {
     ("check", "Real import and public session contract"): 1,
     ("check", "Real Claude adapter utility-session contract"): 1,
+    ("check", "Stack guards with the Postgres store compiled in"): 1,
     ("check", "Source lints"): 1,
-    ("check", "GitLab auth, invitations and checkout over real sockets with explicit test transports"): 2,
+    ("gitlab-fixtures", "GitLab auth, invitations and checkout over real sockets with explicit test transports"): 2,
     ("check", "No provider CLIs on the runner"): 1,
     ("check", "Coverage-skipped tests (STAB-40/43)"): 2,
     ("check", "Installer guard tests (install_ps1_*)"): 1,
@@ -559,6 +576,7 @@ REQUIRED_TEST_STEPS = {
     # Post-merge only (push); see the `windows` job.
     ("windows", "Headless workspace setup (Windows runtime)"): 2,
     ("windows", "Codex diagnostic process ownership (Windows runtime)"): 1,
+    ("windows", "SQLite opens on a plain path (Windows runtime)"): 1,
     ("build", "Codex focused diagnostics (macOS runtime)"): 2,
     ("coverage-e2e", "Run e2e coverage"): 1,
     ("coverage-all", "Run combined coverage"): 1,
@@ -816,7 +834,7 @@ class CiPolicyTests(unittest.TestCase):
         step = next(s for s in job["steps"] if s.get("name") == "Run callback fixture composition under llvm-cov")
         self.assertEqual(coverage_budget_violations(self.workflow), [])
 
-        self.assertEqual(job["timeout-minutes"], 60)
+        self.assertEqual(job["timeout-minutes"], 85)
         names = job["env"]["CALLBACK_FIXTURE_TESTS"].split()
         self.assertEqual(len(names), 6)
         for mode in ("valid", "missing", "extra", "duplicate", "env-failure", "metadata-failure", "list-failure", "run-failure"):
@@ -1005,8 +1023,9 @@ else:
 NAMED_TEST_STEPS = {
     ("check", "Real import and public session contract"): 1,
     ("check", "Real Claude adapter utility-session contract"): 1,
+    ("check", "Stack guards with the Postgres store compiled in"): 9,
     ("check", "Source lints"): 1,
-    ("check", "GitLab auth, invitations and checkout over real sockets with explicit test transports"): 5,
+    ("gitlab-fixtures", "GitLab auth, invitations and checkout over real sockets with explicit test transports"): 5,
     ("check", "No provider CLIs on the runner"): 1,
     ("check", "Coverage-skipped tests (STAB-40/43)"): 3,
     ("check", "Installer guard tests (install_ps1_*)"): 1,
@@ -1015,7 +1034,8 @@ NAMED_TEST_STEPS = {
     ("build", "Retained capability gate fixture (macOS runtime)"): 3,
     ("windows", "Headless workspace setup (Windows runtime)"): 3,
     ("windows", "Codex diagnostic process ownership (Windows runtime)"): 3,
-    ("store-postgres", "Postgres backend tests"): 3,
+    ("windows", "SQLite opens on a plain path (Windows runtime)"): 3,
+    ("store-postgres", "Postgres backend tests"): 4,
 }
 
 # The macOS queue step as intentd#3205 first queued it: the PR deleted five of
@@ -1148,6 +1168,36 @@ class NamedTestTests(unittest.TestCase):
                     for name in INCIDENT_3205_DELETED]
         self.assertEqual(named_test_violations(workflow), expected)
         self.assertTrue(set(expected).issubset(violations(workflow, "1")))
+
+    def test_nextest_steps_are_parsed_like_cargo_test(self):
+        # store-postgres moved to `cargo nextest run` so nextest's per-test
+        # slow-timeout applies; its named targets must stay audited.
+        (selection,) = step_selections(
+            "cargo nextest run -p intent-store --features postgres --retries 0 --test-threads 4 "
+            "--no-tests fail --profile ci --test postgres_backend\n")
+        self.assertEqual((selection["packages"], selection["tests"], selection["filters"]),
+                         (["intent-store"], ["postgres_backend"], []))
+        (selection,) = step_selections("cargo nextest run -p intent-store --test missing_binary\n")
+        self.assertIn("names no test target missing_binary in intent-store",
+                      selection_violations(selection, crate_targets(ROOT), ROOT))
+        for flags in ("-P ci --max-fail 3 --show-progress none --config-file x.toml --stress-count 2",
+                      "--stress-duration 1m --message-format-version 0.1 -j 4"):
+            with self.subTest(flags=flags):
+                (selection,) = step_selections(
+                    f"cargo nextest run -p intent-store {flags} --test postgres_backend\n")
+                self.assertEqual((selection["filters"], selection["narrowing"]), ([], []))
+                self.assertEqual(selection_violations(selection, crate_targets(ROOT), ROOT), [])
+
+    def test_nextest_steps_that_narrow_their_targets_are_rejected(self):
+        base = "cargo nextest run -p intent-store --features postgres --test postgres_backend"
+        for extra, flag in (("-E 'test(/x/)'", "-E"), ("--filterset=all()", "--filterset"),
+                            ("--partition count:1/2", "--partition"), ("--run-ignored only", "--run-ignored"),
+                            ("--ignore-default-filter", "--ignore-default-filter")):
+            with self.subTest(flag=flag):
+                workflow = copy.deepcopy(self.workflow)
+                self.step(workflow, "store-postgres", "Postgres backend tests")["run"] = f"{base} {extra}"
+                self.assertIn(f"store-postgres: Postgres backend tests: narrows its tests with {flag}; "
+                              "name the targets or tests instead", named_test_violations(workflow))
 
     def test_removing_any_named_test_fails_its_step(self):
         real = target_fns

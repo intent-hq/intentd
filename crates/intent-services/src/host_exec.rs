@@ -98,6 +98,17 @@ pub struct HostExecError {
     pub message: String,
     /// The JSON-RPC `error.data`, when the failure documents one.
     pub data: Option<serde_json::Value>,
+    pub kind: HostExecErrorKind,
+}
+
+/// Why a `host.exec` call failed, beyond its wire code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostExecErrorKind {
+    /// The request or the command failed.
+    Failure,
+    /// The daemon is shutting down: the call was refused or its command was
+    /// reaped. It maps to [`intent_core::Error::ShuttingDown`].
+    ShuttingDown,
 }
 
 impl HostExecError {
@@ -106,6 +117,7 @@ impl HostExecError {
             code: INVALID_PARAMS,
             message: msg.into(),
             data: None,
+            kind: HostExecErrorKind::Failure,
         }
     }
     fn internal(msg: impl Into<String>) -> Self {
@@ -113,6 +125,13 @@ impl HostExecError {
             code: INTERNAL_ERROR,
             message: msg.into(),
             data: None,
+            kind: HostExecErrorKind::Failure,
+        }
+    }
+    pub(crate) fn shutting_down(msg: impl Into<String>) -> Self {
+        Self {
+            kind: HostExecErrorKind::ShuttingDown,
+            ..Self::internal(msg)
         }
     }
 }
@@ -401,6 +420,9 @@ fn build_command_with_captured(
     for (k, v) in intent_git::identity::commit_identity_env(cwd_resolved) {
         cmd.env(k, v);
     }
+    // Strip macOS launchd's `XPC_FLAGS` before applying caller overrides so
+    // inherited launchd state does not break child DNS resolution.
+    cmd.env_remove(intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV);
     for (k, v) in &args.env {
         cmd.env(k, v);
     }
@@ -483,6 +505,7 @@ async fn run_prepared(
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<Value, HostExecError> {
     let mut cmd = build_command(&args, cwd_resolved.as_deref());
+    let leaf = host_exec_workload().apply_tokio(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| HostExecError::internal(format!("spawn failed: {}: {e}", args.command)))?;
@@ -545,6 +568,9 @@ async fn run_prepared(
             }
             intent_acp::sweep_escaped_descendants(&descendants).await;
         }
+        if let Some(leaf) = &leaf {
+            leaf.kill();
+        }
         #[cfg(not(unix))]
         {
             let _ = pid;
@@ -584,7 +610,7 @@ async fn run_prepared(
         (out, err, status, true)
     };
     if shutting_down {
-        return Err(HostExecError::internal("daemon shutting down"));
+        return Err(HostExecError::shutting_down("daemon shutting down"));
     }
 
     let status = wait_result.map_err(|e| HostExecError::internal(format!("wait failed: {e}")))?;
@@ -597,7 +623,26 @@ async fn run_prepared(
     if timed_out {
         result["timedOut"] = json!(true);
     }
+    if let Some(reason) = memory_limit_reason(status.success(), leaf.as_ref()) {
+        result["exitReason"] = json!(reason);
+    }
     Ok(result)
+}
+
+/// The workload every `host.exec` / `host.execStream` child runs as
+/// (intent-hq/intent#9809). The label carries no argv: it can hold secrets.
+pub(crate) fn host_exec_workload() -> intent_core::workload::Workload {
+    intent_core::workload::Workload::new(intent_core::workload::WorkloadKind::HostExec, "host.exec")
+}
+
+/// `exitReason: memoryLimit` for a failed command whose leaf cgroup saw an
+/// OOM kill.
+pub(crate) fn memory_limit_reason(
+    success: bool,
+    leaf: Option<&intent_core::workload::Leaf>,
+) -> Option<intent_core::ExitReason> {
+    (!success && leaf.is_some_and(|leaf| leaf.oom_kills() > 0))
+        .then_some(intent_core::ExitReason::MemoryLimit)
 }
 
 /// Owns one-shot command completion even if the requesting task is cancelled.
@@ -669,7 +714,7 @@ impl HostExecRuntime {
             };
             let _ = result.send(outcome);
         }) else {
-            return Err(HostExecError::internal("daemon shutting down"));
+            return Err(HostExecError::shutting_down("daemon shutting down"));
         };
         done.await
             .map_err(|_| HostExecError::internal("host.exec worker failed"))?
@@ -740,6 +785,9 @@ fn workspace_args(workspace_id: &WorkspaceId, params: Value) -> intent_core::Res
 
 /// Fold a [`HostExecError`] onto the domain error enum for the trait seam.
 pub(crate) fn domain_err(e: HostExecError) -> intent_core::Error {
+    if e.kind == HostExecErrorKind::ShuttingDown {
+        return intent_core::Error::ShuttingDown;
+    }
     match e.code {
         INVALID_PARAMS => intent_core::Error::InvalidParams(e.message),
         _ => intent_core::Error::Internal(e.message),
@@ -750,6 +798,22 @@ pub(crate) fn domain_err(e: HostExecError) -> intent_core::Error {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn domain_err_maps_only_the_shutdown_kind_to_shutting_down() {
+        assert!(matches!(
+            domain_err(HostExecError::shutting_down("daemon shutting down")),
+            intent_core::Error::ShuttingDown
+        ));
+        assert!(matches!(
+            domain_err(HostExecError::internal("daemon shutting down")),
+            intent_core::Error::Internal(_)
+        ));
+        assert!(matches!(
+            domain_err(HostExecError::invalid("bad")),
+            intent_core::Error::InvalidParams(_)
+        ));
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -1017,6 +1081,40 @@ mod tests {
             envs.get("INTENT_TEST_OVERRIDDEN").map(String::as_str),
             Some("caller-wins"),
             "caller env wins over captured"
+        );
+    }
+
+    #[test]
+    fn build_command_scrubs_launchd_xpc_flags_unless_caller_overrides() {
+        let mut captured = BTreeMap::new();
+        captured.insert(
+            intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV.to_string(),
+            "0x2".to_string(),
+        );
+        let args = HostExecArgs {
+            command: "echo".to_string(),
+            args: vec![],
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout_ms: None,
+            workspace_id: None,
+        };
+        let cmd = build_command_with_captured(&args, None, &captured);
+        assert!(cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV && v.is_none()));
+
+        let override_args = HostExecArgs {
+            env: btree(&[(intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV, "explicit")]),
+            ..args
+        };
+        let override_cmd = build_command_with_captured(&override_args, None, &captured);
+        assert_eq!(
+            cmd_envs(&override_cmd)
+                .get(intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV)
+                .map(String::as_str),
+            Some("explicit")
         );
     }
 

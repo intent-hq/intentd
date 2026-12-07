@@ -696,6 +696,69 @@ expect_ok
 expect_cov "$js_lib_rdeps" "$js_own"
 [[ "$stdout" == *"[coverage-changed] note: crates/intent-js changed; the library unit tests of the crates depending on it directly run too (alpha, intent-services)"* ]] || fail "$case_name: no lib-dependents note: $stdout"
 
+# intent-providers is the provider registry: a change to it also selects the
+# library unit tests of its direct dependents (intentd#3577 changed only
+# intent-providers/src and an intent-acp library unit test failed in the
+# merge queue). The fixture's intent-acp depends on both lib roots, so a
+# change to both selects its --lib once.
+setup_intent_providers() {
+  write crates/intent-providers/Cargo.toml $'[package]\nname = "intent-providers"'
+  write crates/intent-providers/src/lib.rs
+  write crates/intent-providers/src/config.rs
+  write crates/intent-providers/tests/provider_registry_golden.rs
+  write crates/intent-js/Cargo.toml $'[package]\nname = "intent-js"'
+  write crates/intent-js/src/lib.rs
+  write crates/intent-acp/Cargo.toml $'[package]\nname = "intent-acp"\n\n[dependencies]\nintent-js = { path = "../intent-js" }\nintent-providers = { path = "../intent-providers" }'
+  write crates/intent-acp/src/lib.rs
+  write crates/intent-acp/tests/acp_integration.rs
+  commit_all "intent-providers fixture"
+  g update-ref refs/remotes/origin/main HEAD
+}
+providers_note="[test-changed] note: crates/intent-providers changed; the library unit tests of the crates depending on it directly run too (intent-acp)"
+
+case_name="intent-providers src change selects its direct dependents' library unit tests"
+reset_repo
+setup_intent_providers
+edit crates/intent-providers/src/config.rs
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_cargo "-p intent-acp --lib" "-p intent-providers --lib --bins --tests"
+[[ "$stdout" == *"$providers_note"* ]] || fail "$case_name: no lib-dependents note: $stdout"
+
+case_name="intent-providers test-only change selects only intent-providers"
+reset_repo
+setup_intent_providers
+edit crates/intent-providers/tests/provider_registry_golden.rs
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_cargo "-p intent-providers --test provider_registry_golden"
+[[ "$stdout" != *"note:"* ]] || fail "$case_name: unexpected note: $stdout"
+
+case_name="intent-providers golden-only change selects only intent-providers"
+reset_repo
+setup_intent_providers
+write crates/intent-providers/tests/goldens/provider_registry.json
+commit_all "golden"
+g update-ref refs/remotes/origin/main HEAD
+edit crates/intent-providers/tests/goldens/provider_registry.json
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_cargo "-p intent-providers --tests"
+[[ "$stdout" != *"note:"* ]] || fail "$case_name: unexpected note: $stdout"
+
+case_name="intent-providers and intent-js changes select a shared dependent's library unit tests once"
+reset_repo
+setup_intent_providers
+edit crates/intent-providers/src/config.rs
+edit crates/intent-js/src/lib.rs
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_cargo "-p intent-acp --lib" "-p intent-js -p intent-providers --lib --bins --tests"
+
 # --print-edges / --print-rdeps expose the scanner's view for
 # scripts/check-rdeps-parity.py, which compares it with cargo metadata in CI.
 fixture_edges=$'alpha\tintent-core\ndelta\talpha\ngamma\tintent-core\nintent-app\tintent-services\nintent-services\tintent-core\nintent-svc-transfer\tintent-services\nintentd\tintent-services'
@@ -1768,6 +1831,616 @@ echo "# a new comment" >>"$repo/.config/e2e-test-map.txt"
 run_script --base HEAD
 expect_ok
 expect_cargo "-p alpha --lib -E (binary_id(=alpha)&test(/^(tests)::/))" "-p intentd --test suite_wss --test e2e_wss_agent_lifecycle --test suite_e2e -E binary_id(=intentd::suite_wss)|(binary_id(=intentd::e2e_wss_agent_lifecycle)&test(/^(helper)::/))|(binary_id(=intentd::suite_e2e)&test(/^(e2e_core::inner|e2e_shared::helper)::/))"
+
+# Source lints (crates/<c>/tests/*_lint.rs) scan other crates' source text,
+# src and test code alike, so any selected change under crates/ also selects
+# every lint binary, and only those of a crate it does not otherwise select
+# (intentd#3742: an intent-services-only change broke intent-core's
+# queue_entry_egress_lint, which test-changed never ran). intentd's lint is a
+# [[test]] of an autotests = false manifest; its unregistered stray_lint.rs is
+# not a target, so it is left out.
+lint_fixture() {
+  write crates/intent-core/tests/queue_entry_egress_lint.rs
+  write crates/intent-core/tests/fixed_sleep_lint.rs
+  write crates/intent-services/tests/note_write_path_lint.rs
+  write crates/intentd/Cargo.toml $'[package]\nname = "intentd"\nautotests = false\n\n[dependencies.intent-services]\nworkspace = true\n\n[[test]]\nname = "suite_e2e"\n\n[[test]]\nname = "suite_wss"\n\n[[test]]\nname = "e2e_wss_agent_lifecycle"\n\n[[test]]\nname = "tmp_hygiene_lint"'
+  write crates/intentd/tests/tmp_hygiene_lint.rs
+  write crates/intentd/tests/stray_lint.rs
+  commit_all "lint fixture"
+}
+lint_core_plan="-p intent-core --test fixed_sleep_lint --test queue_entry_egress_lint"
+lint_services_plan="-p intent-services --test note_write_path_lint"
+lint_intentd_plan="-p intentd --test tmp_hygiene_lint"
+lint_note="[test-changed] note: crates/ changed; every source lint (*_lint) runs too"
+
+case_name="an intent-services-only src change runs every crate's source lints"
+reset_repo
+lint_fixture
+edit crates/intent-services/src/lib.rs
+DRY_RUN=1 run_script --base HEAD
+expect_ok
+expect_plan "-p intent-app -p intent-services -p intent-svc-transfer --lib --bins --tests" "$lint_core_plan" "$lint_intentd_plan"
+[[ "$stdout" == *"$lint_note"* ]] || fail "$case_name did not note the source lints: $stdout"
+[[ -z "$cargo_log" ]] || fail "$case_name dry run invoked cargo: $cargo_log"
+run_script --base HEAD
+expect_ok
+expect_cargo "-p intent-app -p intent-services -p intent-svc-transfer --lib --bins --tests" "$lint_core_plan" "$lint_intentd_plan"
+
+case_name="a leaf crate src change runs the source lints beside its own tests"
+reset_repo
+lint_fixture
+edit crates/gamma/src/lib.rs
+run_script --base HEAD
+expect_ok
+expect_cargo "-p gamma --lib --bins --tests" "$lint_core_plan" "$lint_services_plan" "$lint_intentd_plan"
+
+case_name="source lints join a crate's other selected test targets"
+reset_repo
+lint_fixture
+edit crates/gamma/src/lib.rs
+edit crates/intent-core/tests/core.rs
+run_script --base HEAD
+expect_ok
+expect_cargo "-p gamma --lib --bins --tests" "-p intent-core --test core --test fixed_sleep_lint --test queue_entry_egress_lint" "$lint_services_plan" "$lint_intentd_plan"
+
+# Test-code lints (fixed_sleep, tmp_hygiene, ...) scan crates/*/tests/**.
+case_name="a test-only change runs the source lints"
+reset_repo
+lint_fixture
+edit crates/alpha/tests/one.rs
+run_script --base HEAD
+expect_ok
+expect_cargo "-p alpha --test one" "$lint_core_plan" "$lint_services_plan" "$lint_intentd_plan"
+
+case_name="a non-src crate file runs the source lints"
+reset_repo
+lint_fixture
+edit crates/beta/migrations/001.sql
+run_script --base HEAD
+expect_ok
+expect_cargo "-p beta" "$lint_core_plan" "$lint_services_plan" "$lint_intentd_plan"
+
+case_name="an ignored crate path or a map-only edit does not run the source lints"
+reset_repo
+lint_fixture
+edit crates/alpha/benches/bench.rs
+run_script --base HEAD
+expect_ok
+[[ -z "$cargo_log" && "$stdout" != *"$lint_note"* ]] || fail "$case_name ran the lints: $stdout"
+reset_repo
+lint_fixture
+echo "# a new comment" >>"$repo/.config/e2e-test-map.txt"
+run_script --base HEAD
+expect_ok
+[[ -n "$cargo_log" && "$cargo_log" != *_lint* && "$stdout" != *"$lint_note"* ]] || fail "$case_name: a map edit ran the lints: $stdout"
+
+case_name="an instrumented src change leaves the source lints to CI's check job"
+reset_repo
+lint_fixture
+edit crates/gamma/src/lib.rs
+run_script --instrumented --base HEAD
+expect_ok
+expect_cov "-p gamma --lib --bins --tests"
+
+# --print-lints lists the same source lints, every one (also those of a crate
+# the change selects whole), as "<crate>\t<test target>" lines with nothing
+# else on stdout, and runs nothing: `make test-select` adds them to its
+# filterset (intentd#4018 failed CI twice on lints a test-select run skipped).
+all_lints=$'intent-core\tfixed_sleep_lint\nintent-core\tqueue_entry_egress_lint\nintent-services\tnote_write_path_lint\nintentd\ttmp_hygiene_lint'
+
+case_name="--print-lints lists every source lint for a crates/ change and runs nothing"
+reset_repo
+lint_fixture
+edit crates/intent-services/src/lib.rs
+run_script --print-lints --base HEAD
+expect_ok
+[[ "$stdout" == "$all_lints" ]] || fail "$case_name: printed"$'\n'"$stdout"
+[[ -z "$cargo_log" && -z "$runner_log" ]] || fail "$case_name ran tests: $cargo_log$runner_log"
+
+case_name="--print-lints counts an uncommitted test-only edit and BASE from the environment"
+reset_repo
+lint_fixture
+edit crates/alpha/tests/one.rs
+BASE=HEAD run_script --print-lints
+expect_ok
+[[ "$stdout" == "$all_lints" ]] || fail "$case_name: printed"$'\n'"$stdout"
+
+case_name="--print-lints still lists the lints beside a build-wide change"
+reset_repo
+lint_fixture
+edit crates/gamma/src/lib.rs
+edit Cargo.lock
+run_script --print-lints --base=HEAD
+expect_ok
+[[ "$stdout" == "$all_lints" ]] || fail "$case_name: printed"$'\n'"$stdout"
+
+# A build-wide change sends test-changed to the full suite, which runs every
+# lint, and lints read crates/*/Cargo.toml (test target registration, sqlx).
+case_name="--print-lints lists every source lint for a build-wide change alone"
+for path in crates/beta/Cargo.toml Cargo.lock scripts/tool.sh; do
+  reset_repo
+  lint_fixture
+  edit "$path"
+  run_script --print-lints --base HEAD
+  expect_ok
+  [[ "$stdout" == "$all_lints" ]] || fail "$case_name ($path): printed"$'\n'"$stdout"
+done
+
+case_name="--print-lints prints nothing for ignored and inert paths"
+for path in crates/alpha/benches/bench.rs docs/guide.md README.md; do
+  reset_repo
+  lint_fixture
+  edit "$path"
+  run_script --print-lints --base HEAD
+  expect_ok
+  [[ -z "$stdout" && -z "$cargo_log" ]] || fail "$case_name ($path): printed '$stdout', cargo '$cargo_log'"
+done
+
+case_name="--print-lints takes only --base"
+for flags in "--instrumented" "--dry-run" "--check-map" "--print-edges" "--features x" "--plan-json p.json" "--runner r"; do
+  reset_repo
+  # shellcheck disable=SC2086 # each case is a flag and its value
+  run_script --print-lints $flags
+  [[ "$status" -eq 2 && "$stderr" == *Usage:* ]] || fail "$case_name ($flags): exited $status: $stderr"
+done
+
+case_name="--print-lints exits 4 when BASE is unknown"
+reset_repo
+lint_fixture
+edit crates/gamma/src/lib.rs
+run_script --print-lints --base origin/nope
+[[ "$status" -eq 4 && -z "$stdout" ]] || fail "$case_name: exited $status, printed '$stdout'"
+
+# --features LIST (make test-changed / coverage-changed FEATURES=...) reaches
+# the plans of the crates that have each feature. A selection whose every test
+# target is cfg-gated on a feature that is off would build empty binaries and
+# fail as "no tests to run"; the script fails it first, naming the FEATURES
+# value (intent-hq/intent: test-changed dropped FEATURES=intentd-orchestrator/postgres).
+feature_fixture() {
+  write crates/orch/Cargo.toml $'[package]\nname = "orch"\n\n[features]\n# a comment\npostgres = ["alpha/extra"]\nextra = []\n\n[dependencies]\nalpha = { path = "../alpha" }\n\n[[bin]]\nname = "orch"\nrequired-features = ["postgres"]'
+  write crates/orch/src/lib.rs
+  write crates/orch/tests/gated.rs $'//! Needs the postgres feature.\n#![cfg(feature = "postgres")] // the store\n\nuse alpha as _;'
+  write crates/orch/tests/gated_unix.rs $'#![cfg(all(feature = "postgres", unix))]'
+  write crates/orch/tests/either.rs $'#![cfg(any(feature = "postgres", unix))]'
+  write crates/orch/tests/plain.rs
+  write crates/orch/tests/multi.rs $'//! Multi-line gate.\n#![cfg(all(\n    feature = "postgres",\n    not(windows),\n))]'
+  write crates/orch/tests/second.rs $'#![cfg(not(windows))]\n#![allow(unused)]\n#![cfg(feature = "postgres")]'
+  # opt turns its gating features on itself: by default, from another
+  # feature, or through a dev-dependency on itself.
+  write crates/opt/Cargo.toml $'[package]\nname = "opt"\n\n[features]\ndefault = ["db"]\ndb = []\nfull = ["more"]\nmore = []\nseam = []\n\n[dev-dependencies]\nopt = { path = ".", features = ["seam"] }'
+  write crates/opt/tests/by_default.rs $'#![cfg(feature = "db")]'
+  write crates/opt/tests/by_feature.rs $'#![cfg(feature = "more")]'
+  write crates/opt/tests/by_dev_dep.rs $'#![cfg(feature = "seam")]'
+  write crates/gamma/tests/gated.rs
+  commit_all "feature fixture"
+}
+
+case_name="--features reaches the plan of the crate that has the feature"
+reset_repo
+feature_fixture
+edit crates/orch/tests/gated.rs
+edit crates/alpha/tests/one.rs
+DRY_RUN=1 run_script --base HEAD --features orch/postgres
+expect_ok
+expect_plan "-p alpha --test one" "-p orch --test gated --features orch/postgres"
+[[ -z "$cargo_log" ]] || fail "$case_name dry run invoked cargo: $cargo_log"
+clear_logs
+run_script --base HEAD --features=orch/postgres
+expect_ok
+expect_cargo "-p alpha --test one" "-p orch --test gated --features orch/postgres"
+clear_logs
+NEXTEST_RUNNER="$bin_dir/runner" run_script --base HEAD --features orch/postgres
+expect_ok
+expect_runner --plan "-p alpha --test one" --plan "-p orch --test gated --features orch/postgres" --base HEAD --label test-changed
+clear_logs
+run_script --base HEAD --instrumented --features orch/postgres
+expect_ok
+expect_cov "-p alpha --test one" "-p orch --test gated --features orch/postgres"
+
+case_name="a bare --features name reaches every plan whose crate declares it"
+reset_repo
+feature_fixture
+edit crates/orch/tests/gated.rs
+edit crates/alpha/tests/one.rs
+run_script --base HEAD --features postgres
+expect_ok
+expect_cargo "-p alpha --test one" "-p orch --test gated --features postgres"
+
+case_name="a --features list may mix commas and spaces"
+reset_repo
+feature_fixture
+edit crates/orch/tests/gated.rs
+run_script --base HEAD --features ' orch/postgres, orch/extra '
+expect_ok
+expect_cargo "-p orch --test gated --features orch/postgres,orch/extra"
+
+case_name="a --features item no selected crate has is noted, not applied"
+reset_repo
+feature_fixture
+edit crates/alpha/tests/one.rs
+run_script --base HEAD --features orch/postgres
+[[ "$status" -eq 0 ]] || fail "$case_name exited $status: $stderr"
+expect_cargo "-p alpha --test one"
+[[ "$stdout" == *"[test-changed] note: FEATURES orch/postgres matches no selected crate"* ]] || fail "$case_name: no note: $stdout"
+
+case_name="a selection gated on a feature that is off fails early naming FEATURES"
+reset_repo
+feature_fixture
+edit crates/orch/tests/gated.rs
+edit crates/orch/tests/gated_unix.rs
+edit crates/alpha/tests/one.rs
+DRY_RUN=1 run_script --base HEAD
+[[ "$status" -eq 2 ]] || fail "$case_name exited $status (expected 2): $stderr"
+[[ "$stderr" == *"[test-changed] -p orch --test gated --test gated_unix runs no tests: its targets build only with FEATURES=orch/postgres; rerun with it"* ]] || fail "$case_name stderr: $stderr"
+clear_logs
+run_script --base HEAD --features orch/extra
+[[ "$status" -eq 2 ]] || fail "$case_name exited $status with another feature (expected 2): $stderr"
+[[ -z "$cargo_log" ]] || fail "$case_name invoked cargo: $cargo_log"
+clear_logs
+NEXTEST_RUNNER="$bin_dir/runner" run_script --base HEAD
+[[ "$status" -eq 2 && -z "$runner_log" ]] || fail "$case_name: runner ran or exit $status: $runner_log"
+
+case_name="multi-line and later inner cfg gates fail early too"
+for target in multi second; do
+  reset_repo
+  feature_fixture
+  edit "crates/orch/tests/$target.rs"
+  run_script --base HEAD
+  [[ "$status" -eq 2 && "$stderr" == *"-p orch --test $target runs no tests: its targets build only with FEATURES=orch/postgres"* ]] ||
+    fail "$case_name ($target) exited $status: $stderr"
+done
+
+case_name="a gate the crate's own manifest can turn on is left to cargo"
+reset_repo
+feature_fixture
+edit crates/opt/tests/by_default.rs
+edit crates/opt/tests/by_feature.rs
+edit crates/opt/tests/by_dev_dep.rs
+run_script --base HEAD
+expect_ok
+expect_cargo "-p opt --test by_default --test by_dev_dep --test by_feature"
+
+case_name="a gated target grouped with an ungated one of the same name runs"
+reset_repo
+feature_fixture
+edit crates/orch/tests/gated.rs
+edit crates/gamma/tests/gated.rs
+run_script --base HEAD
+expect_ok
+expect_cargo "-p gamma -p orch --test gated"
+
+case_name="a gated selection runs once its feature is on"
+reset_repo
+feature_fixture
+edit crates/orch/tests/gated_unix.rs
+run_script --base HEAD --features postgres
+expect_ok
+expect_cargo "-p orch --test gated_unix --features postgres"
+
+case_name="a selection with an ungated target runs and notes the gated one"
+reset_repo
+feature_fixture
+edit crates/orch/tests/gated.rs
+edit crates/orch/tests/either.rs
+edit crates/orch/tests/plain.rs
+run_script --base HEAD
+expect_ok
+expect_cargo "-p orch --test either --test gated --test plain"
+[[ "$stdout" == *"[test-changed] note: --test gated of orch builds only with FEATURES=orch/postgres; this run leaves it out"* ]] || fail "$case_name: no note: $stdout"
+[[ "$stdout" != *"either of orch"* ]] || fail "$case_name: an any() gate was noted: $stdout"
+
+case_name="an instrumented gated selection warns and runs, as --no-tests=warn does"
+reset_repo
+feature_fixture
+edit crates/orch/tests/gated.rs
+run_script --base HEAD --instrumented
+[[ "$status" -eq 0 ]] || fail "$case_name exited $status: $stderr"
+expect_cov "-p orch --test gated"
+[[ "$stdout" == *"[coverage-changed] note: -p orch --test gated runs no tests: its targets build only with FEATURES=orch/postgres"* ]] || fail "$case_name: no note: $stdout"
+
+case_name="--features needs a value"
+reset_repo
+run_script --features
+[[ "$status" -eq 2 && "$stderr" == "Usage: "*"[--features LIST]"* ]] || fail "$case_name exited $status: $stderr"
+
+# Source readers: a test that reads another crate's source must be the target
+# of a map entry, or every run (and --check-map) fails naming it.
+reader_note="reads another crate's source but no .config/e2e-test-map.txt entry targets it"
+expect_reader_error() {
+  local mode line
+  for mode in run check; do
+    if [[ "$mode" == check ]]; then
+      run_script --check-map
+    else
+      run_script
+    fi
+    [[ "$status" -eq 2 ]] || fail "$case_name ($mode) exited $status (expected 2): $stderr"
+    for line in "$@"; do
+      [[ "$stderr" == *"$line"* ]] || fail "$case_name ($mode): stderr is missing '$line':"$'\n'"$stderr"
+    done
+    [[ "$(grep -c "$reader_note\|needs a reason\|matches that path" <<<"$stderr")" -eq $# ]] || fail "$case_name ($mode): expected $# reader line(s):"$'\n'"$stderr"
+    [[ "$stderr" == *"invalid end-to-end test map"* ]] || fail "$case_name ($mode): no summary: $stderr"
+    [[ -z "$cargo_log" ]] || fail "$case_name ($mode) invoked cargo: $cargo_log"
+  done
+}
+expect_map_valid() {
+  run_script --check-map
+  expect_ok
+  [[ "$stdout" == "[check-map] .config/e2e-test-map.txt: $1 entries valid" ]] || fail "$case_name printed '$stdout'"
+}
+
+case_name="a test naming a path in another crate's src must be mapped"
+reset_repo
+write crates/gamma/tests/smoke.rs 'const ALPHA: &str = "../alpha/src/lib.rs";'
+expect_reader_error "crates/gamma/tests/smoke.rs $reader_note (gamma::smoke)"
+echo "crates/alpha/src/lib.rs gamma::smoke" >>"$repo/.config/e2e-test-map.txt"
+expect_map_valid 5
+commit_all "map the reader"
+edit crates/alpha/src/lib.rs
+DRY_RUN=1 run_script --base HEAD
+expect_ok
+expect_plan "-p alpha --lib --bins --tests" "-p gamma --test smoke"
+
+case_name="paths into a test's own crate, outside src, or in a source lint are not readers"
+reset_repo
+write crates/alpha/tests/one.rs $'const A: &str = "alpha/src/lib.rs";\nconst B: &str = "../alpha/src/util/mod.rs";\nconst C: &str = "../beta/tests/smoke.rs";'
+write crates/gamma/tests/scan_lint.rs 'const ALPHA: &str = "crates/alpha/src/lib.rs";'
+expect_map_valid 4
+
+case_name="a crates/ directory walk in library unit tests needs an entry covering its module"
+reset_repo
+write crates/gamma/src/lib.rs $'mod scan;\nmod other {\n}'
+write crates/gamma/src/scan/mod.rs $'mod tests {\n    fn crates() -> PathBuf {\n        Path::new(env!("CARGO_MANIFEST_DIR"))\n            .parent()\n            .unwrap()\n            .to_path_buf()\n    }\n}'
+expect_reader_error "crates/gamma/src/scan/mod.rs $reader_note (gamma::lib, module scan)"
+echo "crates/alpha/src/* gamma::lib other" >>"$repo/.config/e2e-test-map.txt"
+expect_reader_error "crates/gamma/src/scan/mod.rs $reader_note (gamma::lib, module scan)"
+echo "crates/alpha/src/* gamma::lib scan::tests" >>"$repo/.config/e2e-test-map.txt"
+expect_map_valid 6
+
+case_name="a suite module joining the crates/ directory is covered by an entry for it or an enclosing module"
+reset_repo
+reader_src=$'fn crates() -> PathBuf {\n    workspace_root()\n        .join("crates")\n}'
+write crates/intentd/tests/e2e_core/inner.rs "$reader_src"
+expect_map_valid 4
+write crates/intentd/tests/e2e_core.rs $'mod inner;\nmod extra;'
+write crates/intentd/tests/e2e_core/extra.rs "$reader_src"
+# The map's module-less intentd::suite_wss entry does not declare it.
+expect_reader_error "crates/intentd/tests/e2e_core/extra.rs $reader_note (any intentd test binary, module e2e_core::extra)"
+echo "crates/alpha/src/* intentd::suite_e2e e2e_core" >>"$repo/.config/e2e-test-map.txt"
+expect_map_valid 5
+reset_repo
+write crates/intentd/tests/e2e_core.rs $'mod inner;\nmod extra;'
+write crates/intentd/tests/e2e_core/extra.rs "$reader_src"
+echo "crates/alpha/src/* intentd::suite_e2e" >>"$repo/.config/e2e-test-map.txt"
+expect_map_valid 5
+
+# cargo discovers tests/<name>/main.rs as test target <name>: the map can name
+# it, and its modules are readers of that target.
+case_name="a tests/<name>/main.rs target is a map binary and owns its reader modules"
+reset_repo
+write crates/gamma/tests/sweep/main.rs 'mod scan;'
+write crates/gamma/tests/sweep/scan.rs 'const ALPHA: &str = "crates/alpha/src/lib.rs";'
+expect_reader_error "crates/gamma/tests/sweep/scan.rs $reader_note (gamma::sweep, module scan)"
+echo "crates/alpha/src/lib.rs gamma::sweep" >>"$repo/.config/e2e-test-map.txt"
+expect_map_valid 5
+commit_all "map the reader"
+edit crates/alpha/src/lib.rs
+DRY_RUN=1 run_script --base HEAD
+expect_ok
+expect_plan "-p alpha --lib --bins --tests" "-p gamma --test sweep"
+
+# Coverage is per path, not per reader: a mapped reader that starts naming
+# another crate's src must have that path mapped too.
+case_name="a mapped reader naming a path no entry for it maps fails"
+reset_repo
+write crates/gamma/tests/smoke.rs $'const ALPHA: &str = "../alpha/src/lib.rs";\nconst DELTA: &str = "crates/delta/src/script.rs";\nconst ALL: &str = "../beta/src/";'
+echo "crates/alpha/src/lib.rs gamma::smoke" >>"$repo/.config/e2e-test-map.txt"
+expect_reader_error "crates/gamma/tests/smoke.rs reads crates/delta/src/script.rs but no .config/e2e-test-map.txt entry for it (gamma::smoke) matches that path" \
+  "crates/gamma/tests/smoke.rs reads crates/beta/src/ but no .config/e2e-test-map.txt entry for it (gamma::smoke) matches that path"
+echo "crates/delta/src/*.rs gamma::smoke" >>"$repo/.config/e2e-test-map.txt"
+echo "crates/beta/src/*.rs gamma::smoke" >>"$repo/.config/e2e-test-map.txt"
+expect_map_valid 7
+
+# A path into a crate whose src change already runs every test of the reader's
+# crate needs no entry: an intent-core dependent, a feature crate or
+# intent-app reading intent-services, intent-app reading a feature crate.
+case_name="paths whose change already selects the reader's crate need no entry"
+reset_repo
+write crates/alpha/tests/one.rs 'const CORE: &str = "../intent-core/src/lib.rs";'
+write crates/intent-app/tests/smoke.rs $'const SERVICES: &str = "../intent-services/src/lib.rs";\nconst TRANSFER: &str = "intent-svc-transfer/src/lib.rs";'
+write crates/intent-svc-transfer/tests/smoke.rs 'const SERVICES: &str = "../intent-services/src/lib.rs";'
+expect_map_valid 4
+write crates/beta/tests/smoke.rs 'const CORE: &str = "../intent-core/src/lib.rs";'
+expect_reader_error "crates/beta/tests/smoke.rs $reader_note (beta::smoke)"
+
+case_name="a file that reads no other crate's source opts out with a reasoned marker"
+reset_repo
+write crates/gamma/tests/smoke.rs $'// changed-tests: not a source reader: names the path in a message only\nconst ALPHA: &str = "../alpha/src/lib.rs";'
+expect_map_valid 4
+write crates/gamma/tests/smoke.rs $'// changed-tests: not a source reader:\nconst ALPHA: &str = "../alpha/src/lib.rs";'
+expect_reader_error "crates/gamma/tests/smoke.rs: 'changed-tests: not a source reader:' needs a reason after the colon"
+
+# intent-acp's tools.rs holds workspace_api help text that sessions on older
+# harness versions keep byte for byte. intentd#3997 edited it and learned that
+# from the session-surface goldens 50 minutes into test-changed, so a tools.rs
+# change runs those goldens before every other plan.
+frozen_expr="(binary_id(=intent-services)&(test(/^session_surface_goldens::/)|test(/^context_budget::/)))|(binary_id(=intent-acp)&(test(=mcp_server::tools::tests::condensed_description_size_budget)|test(=mcp_server::tools::tests::compact_description_fits_within_truncation_budget)|test(=mcp_server::tools::tests::description_only_names_bound_methods)|test(=mcp_server::tools::tests::every_bound_method_is_documented)|test(=mcp_server::tools::tests::namespace_index_matches_documented_surface)))"
+frozen_plan="-p intent-acp -p intent-services --lib -E $frozen_expr"
+frozen_note="note: crates/intent-acp/src/mcp_server/tools.rs holds workspace_api help text frozen for older harness versions; the surface goldens, budgets, and bound-method tests run first (additive bound commands: 'make update-surface-goldens'; wording/behavior changes: 'make new-harness-version')"
+setup_intent_acp() {
+  write crates/intent-acp/Cargo.toml $'[package]\nname = "intent-acp"'
+  write crates/intent-acp/src/lib.rs
+  write crates/intent-acp/src/spawn.rs
+  write crates/intent-acp/src/mcp_server/tools.rs
+  commit_all "intent-acp fixture"
+  g update-ref refs/remotes/origin/main HEAD
+}
+
+case_name="a tools.rs change runs the frozen-surface goldens first"
+reset_repo
+setup_intent_acp
+edit crates/intent-acp/src/mcp_server/tools.rs
+edit crates/alpha/tests/one.rs
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_plan "-p intent-acp -p intent-services --lib -E '$frozen_expr'" "-p alpha --test one" "-p intent-acp --lib --bins --tests"
+[[ "$(grep -m1 '^\[test-changed\] cargo nextest run ' <<<"$stdout")" == "[test-changed] cargo nextest run -p intent-acp -p intent-services --lib -E '$frozen_expr'" ]] ||
+  fail "$case_name: the goldens are not the first plan:"$'\n'"$stdout"
+expect_cargo "$frozen_plan" "-p alpha --test one" "-p intent-acp --lib --bins --tests"
+[[ "$stdout" == *"[test-changed] $frozen_note"* ]] || fail "$case_name: no frozen-surface note: $stdout"
+
+case_name="the runner gets the frozen-surface goldens as its first plan"
+reset_repo
+setup_intent_acp
+edit crates/intent-acp/src/mcp_server/tools.rs
+NEXTEST_RUNNER="$bin_dir/runner" run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_runner --plan "$frozen_plan" --plan "-p intent-acp --lib --bins --tests" --base origin/main --label test-changed
+
+case_name="--instrumented runs the frozen-surface goldens first under the coverage exclusion"
+reset_repo
+setup_intent_acp
+edit crates/intent-acp/src/mcp_server/tools.rs
+run_script --instrumented
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+[[ "${cargo_log%%$'\n'*}" == "$repo: INTENTD_TEST_TIMEOUT_MULTIPLIER=3 llvm-cov --no-report nextest -p intent-acp -p intent-services --lib --no-tests=warn -E ($frozen_expr) and (not test(/^auggie_context_e2e::/))" ]] ||
+  fail "$case_name: cargo argv was"$'\n'"$cargo_log"
+[[ "$stdout" == *"[coverage-changed] $frozen_note"* ]] || fail "$case_name: no frozen-surface note: $stdout"
+
+case_name="another intent-acp source file does not run the frozen-surface goldens"
+reset_repo
+setup_intent_acp
+edit crates/intent-acp/src/spawn.rs
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_cargo "-p intent-acp --lib --bins --tests"
+[[ "$stdout" != *"frozen-surface"* ]] || fail "$case_name: unexpected frozen-surface note: $stdout"
+
+# The full suite cannot order its tests, so exit 3 names the command that runs
+# the goldens on their own first.
+case_name="a tools.rs change next to a build-wide change names the goldens command"
+reset_repo
+setup_intent_acp
+edit crates/intent-acp/src/mcp_server/tools.rs
+edit Cargo.lock
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+[[ "$status" -eq 3 ]] || fail "$case_name exited $status (expected 3): $stderr"
+[[ -z "$stdout" ]] || fail "$case_name printed '$stdout'"
+[[ "$stderr" == *"[test-changed] $frozen_note; run them before 'make test': make test-select E='$frozen_expr'"* ]] ||
+  fail "$case_name stderr: $stderr"
+
+# Prints, NUL-separated, every path under pathspecs $2... of checkout $1 that
+# differs from HEAD, staged or not (both sides of a rename), plus untracked
+# files.
+local_edits() {
+  local root=$1
+  shift
+  git -C "$root" -c core.quotePath=false diff --no-renames --name-only -z HEAD -- "$@" &&
+    git -C "$root" -c core.quotePath=false ls-files -z --others --exclude-standard -- "$@"
+}
+
+# A staged rename must list its old path too, so the copy drops it: the copy
+# starts from HEAD, and a stale reader left there fails the map check.
+case_name="the real-tree copy lists both sides of a staged rename"
+reset_repo
+g mv crates/gamma/tests/smoke.rs crates/gamma/tests/smoke_renamed.rs
+edits=$(local_edits "$repo" 'crates/*.rs' | while IFS= read -r -d '' file; do printf '%s\n' "$file"; done)
+[[ "$edits" == *"crates/gamma/tests/smoke.rs"* && "$edits" == *"crates/gamma/tests/smoke_renamed.rs"* ]] ||
+  fail "$case_name: listed"$'\n'"$edits"
+
+# The real tree: the fixtures above pin the mechanism, these cases pin the real
+# map's data (intentd#3835 changed only intent-services/src, passed
+# test-changed and was ejected from the merge queue by intent-transport's
+# event-taxonomy golden, which scans intent-services/src; CI run 45971066229).
+# The copy is a --shared clone of this checkout's HEAD (no blob is rewritten)
+# checked out sparsely: every crates/ Rust file and manifest, .config/,
+# scripts/ and each path a map glob names, with this checkout's uncommitted
+# edits there (a map entry being written) and its scripts/ helpers laid over
+# it. These cases run once, not again in the Bash 3 pass below: the fixtures
+# already cover the script under Bash 3, and the copy is the suite's slowest
+# step.
+real_tree_cases() {
+  local glob file
+  real_root=$(cd "$here/.." && pwd -P)
+  real_repo="$temp_dir/real"
+  real_specs=('crates/*.rs' 'crates/*/Cargo.toml' '.config/*')
+  real_sparse=('/crates/**/*.rs' '/crates/*/Cargo.toml' '/.config/' '/scripts/')
+  while read -r glob _; do
+    if [[ -n "$glob" && "$glob" != \#* ]]; then
+      real_specs+=("$glob")
+      real_sparse+=("/$glob")
+    fi
+  done <"$real_root/.config/e2e-test-map.txt"
+  git clone -q --shared --no-checkout "$real_root" "$real_repo" || fail "cannot clone the real tree"
+  git -C "$real_repo" sparse-checkout set --no-cone "${real_sparse[@]}" >/dev/null 2>&1 ||
+    fail "cannot set the real tree's sparse checkout"
+  git -C "$real_repo" -c advice.detachedHead=false checkout -q "$(git -C "$real_root" rev-parse HEAD)" ||
+    fail "cannot check out the real tree"
+  # Uncommitted edits, staged or not, against HEAD (which the copy checks
+  # out) and untracked files are copied; deleted ones removed.
+  local_edits "$real_root" "${real_specs[@]}" >"$temp_dir/real-files" ||
+    fail "cannot list the real tree's edits"
+  while IFS= read -r -d '' file; do
+    if [[ -f "$real_root/$file" ]]; then
+      mkdir -p "$real_repo/$(dirname "$file")"
+      cp "$real_root/$file" "$real_repo/$file"
+    else
+      rm -f "$real_repo/$file"
+    fi
+  done <"$temp_dir/real-files"
+  mkdir -p "$real_repo/scripts"
+  for helper in $helpers; do
+    cp "$here/$helper" "$real_repo/scripts/"
+  done
+  git -C "$real_repo" add -A
+  git -C "$real_repo" commit -q --allow-empty -m "real tree with local edits"
+  fixture_script=$script
+  script="$real_repo/scripts/changed-tests.sh"
+
+  real_case() {
+    git -C "$real_repo" reset -q --hard
+    git -C "$real_repo" clean -fdq
+    clear_logs
+    echo "// changed" >>"$real_repo/$1"
+    RUN_CWD="$real_repo" DRY_RUN=1 run_script --base HEAD
+    expect_ok
+  }
+
+  case_name="real map: an intent-services-only src change selects the event-taxonomy golden"
+  real_case crates/intent-services/src/lib.rs
+  [[ "$stdout" == *"[test-changed] cargo nextest run -p intent-transport --lib -E '(binary_id(=intent-transport)&test(/^(events::tests::emit_path_taxonomy)::/))'"* ]] ||
+    fail "$case_name: plan was"$'\n'"$stdout"
+
+  # The goldens are named by test path, not checked by --check-map: a rename
+  # of either one fails here instead of silently selecting nothing.
+  case_name="real tree: a tools.rs change runs the real frozen-surface goldens, budgets, and bound-method tests first"
+  real_case crates/intent-acp/src/mcp_server/tools.rs
+  [[ "$(grep -m1 '^\[test-changed\] cargo nextest run ' <<<"$stdout")" == "[test-changed] cargo nextest run -p intent-acp -p intent-services --lib -E '$frozen_expr'" ]] ||
+    fail "$case_name: plan was"$'\n'"$stdout"
+  if ! grep -q '^mod session_surface_goldens;$' "$real_repo/crates/intent-services/src/lib.rs" ||
+    ! grep -q '^mod context_budget;$' "$real_repo/crates/intent-services/src/lib.rs" ||
+    ! grep -q '^async fn context_budget_report()' "$real_repo/crates/intent-services/src/context_budget.rs" ||
+    ! grep -q '^async fn realistic_fixture_halves_context()' "$real_repo/crates/intent-services/src/context_budget.rs" ||
+    ! grep -q 'fn condensed_description_size_budget()' "$real_repo/crates/intent-acp/src/mcp_server/tools.rs" ||
+    ! grep -q 'fn compact_description_fits_within_truncation_budget()' "$real_repo/crates/intent-acp/src/mcp_server/tools.rs" ||
+    ! grep -q 'fn description_only_names_bound_methods()' "$real_repo/crates/intent-acp/src/mcp_server/tools.rs" ||
+    ! grep -q 'fn every_bound_method_is_documented()' "$real_repo/crates/intent-acp/src/mcp_server/tools.rs" ||
+    ! grep -q 'fn namespace_index_matches_documented_surface()' "$real_repo/crates/intent-acp/src/mcp_server/tools.rs"; then
+    fail "$case_name: intent-services or intent-acp no longer declares the surface checks the plan names"
+  fi
+
+  case_name="real map: --check-map accepts the real map"
+  git -C "$real_repo" reset -q --hard
+  RUN_CWD="$real_repo" run_script --check-map
+  expect_ok
+  script=$fixture_script
+}
+[[ -n "${CHANGED_TESTS_TEST_BASH:-}" ]] || real_tree_cases
 
 echo "changed-tests tests passed under $("$script_bash" -c 'echo "bash $BASH_VERSION"')"
 [[ -z "${CHANGED_TESTS_TEST_BASH:-}" ]] || exit 0

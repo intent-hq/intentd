@@ -1097,9 +1097,14 @@ let SESSION_ID = `config-session-${process.pid}`;
             let guidance = h.guidance();
             assert_eq!(guidance.len(), 4);
             assert_eq!(root_facts(&guidance[0])["targets"], json!([]));
+            // The same-child continuation carries only the changed facts;
+            // resume and recovery are new provider sessions (#10786).
+            assert!(guidance[1].starts_with(FACTS));
             for text in &guidance[1..] {
-                assert!(text.starts_with(POLICY));
                 assert_github_facts(&root_facts(text)["targets"][0], "team/config-project");
+            }
+            for text in &guidance[2..] {
+                assert!(text.starts_with(POLICY));
             }
         }
         assert!(h
@@ -1130,4 +1135,116 @@ let SESSION_ID = `config-session-${process.pid}`;
     async fn prompt_config_file_saved_auggie_excludes_new_guidance() {
         exercise(true).await;
     }
+}
+
+/// Conversation goal (PROTOCOL §5.5): every outbound turn carries one goal
+/// block in the turn-text block, directly before the turn body; the
+/// repository-guidance block follows as a separate later block. Also
+/// holds for a session pinned to an older harness; the goal is never stored in
+/// the user's text. With no goal set the prompt has no goal block.
+#[intent_test_macros::daemon_test]
+async fn prompt_envelope_conversation_goal_block_order() {
+    const GOAL_OPEN: &str = "<conversation-goal>";
+    for stamp in [None, Some("3.2"), Some("3.16")] {
+        let h = Harness::new(stamp, false).await;
+        h.turn("before any goal").await;
+        h.services
+            .store
+            .set_agent_goal(
+                &h.row.workspace_id,
+                &h.row.id,
+                None,
+                Some("Ship it.\nAll green."),
+                None,
+            )
+            .await
+            .unwrap();
+        h.turn("with a goal").await;
+        let prompts: Vec<Vec<String>> = h
+            .records("prompts.jsonl")
+            .iter()
+            .filter_map(|row| row["blocks"].as_array())
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|block| block["text"].as_str())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(prompts.len(), 2, "{stamp:?}: {prompts:?}");
+        assert!(
+            prompts[0].iter().all(|text| !text.contains(GOAL_OPEN)),
+            "{stamp:?}: {:?}",
+            prompts[0]
+        );
+        let texts = &prompts[1];
+        let goal_at: Vec<usize> = texts
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| text.contains(GOAL_OPEN))
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(goal_at.len(), 1, "{stamp:?}: one goal block: {texts:?}");
+        let text = &texts[goal_at[0]];
+        assert_eq!(text.matches(GOAL_OPEN).count(), 1, "{text}");
+        let block = "<conversation-goal>\nShip it.\nAll green.\n</conversation-goal>\n\n";
+        let (_, after) = text.split_once(block).expect("verbatim goal block");
+        assert!(
+            after.ends_with("with a goal"),
+            "goal directly before the body: {text}"
+        );
+        // Repository guidance rides as its own later block: the goal stays in
+        // the turn-text block, which comes first.
+        if let Some(guidance_at) = texts.iter().position(|t| t.contains(FACTS)) {
+            assert!(guidance_at > goal_at[0], "{stamp:?}: {texts:?}");
+            assert!(!texts[guidance_at].contains(GOAL_OPEN), "{texts:?}");
+        }
+        assert!(
+            h.services
+                .store
+                .get_agent_session_with_transcript(&h.row.id)
+                .await
+                .unwrap()
+                .messages
+                .iter()
+                .all(|m| !m.content.to_string().contains(GOAL_OPEN)),
+            "the goal block is never persisted"
+        );
+        h.finish().await;
+    }
+}
+
+/// intent-hq/intent#10786: one live provider session gets the policy once and
+/// later facts only when they change; an unchanged turn carries no envelope.
+#[intent_test_macros::daemon_test]
+async fn prompt_envelope_repeats_only_what_changed_in_the_live_session() {
+    let h = Harness::new(None, true).await;
+    h.turn("first turn").await;
+    let first = h.guidance();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].starts_with(POLICY));
+    h.turn("unchanged context").await;
+    assert_eq!(h.records("prompts.jsonl").len(), 2);
+    assert_eq!(h.guidance().len(), 1);
+    h.git.git(
+        &h.git.path,
+        &[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/team/project.git",
+        ],
+    );
+    h.turn("after a remote change").await;
+    let next = h.guidance();
+    assert_eq!(next.len(), 2);
+    assert!(next[1].starts_with(FACTS), "{}", next[1]);
+    assert!(!next[1].contains(POLICY.trim()));
+    let facts = root_facts(&next[1]);
+    assert_github_facts(&facts["targets"][0], "team/project");
+    h.turn("unchanged again").await;
+    assert_eq!(h.records("prompts.jsonl").len(), 4);
+    assert_eq!(h.guidance().len(), 2);
+    h.finish().await;
 }

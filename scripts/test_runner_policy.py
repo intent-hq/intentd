@@ -19,6 +19,7 @@ HOSTED_CONTROL = {('retire-obsolete-merge-runs.yml', 'cleanup'), ('retirement-cr
 # runner (`cloud`: WarpBuild or GitHub) while macOS and Windows legs stay routed.
 HOSTED_LINUX = {
     ('release-cache.yml', 'daemon'): 'apt configuration and retrying apt-get shim',
+    ('release-build-check.yml', 'daemon'): 'apt configuration and retrying apt-get shim (same job as release-cache.yml)',
     ('release-sitter.yml', 'build'): 'installs qemu-user-static for the aarch64 smoke test',
     ('v-release.yml', 'build-local-artifacts'): 'cargo-dist apt configuration and cross-build packages',
 }
@@ -328,10 +329,14 @@ class RunnerPolicy(unittest.TestCase):
             self.assertLess(listed['check']['minutes'], listed[suite]['minutes'], suite)
         self.assertGreater(listed['check']['minutes'], listed['daemon-lifecycle-linux']['minutes'])
         self.assertEqual(listed['coverage-changed']['events'], ['pull_request'])
-        # On an 8-CPU bigmem slot the queue's check (plus its GitLab feature
-        # build) runs past the 25 minutes sized for 16 CPUs; keep it under the
-        # queue's 60-minute check response timeout like coverage-all and e2e.
-        self.assertIn('    timeout-minutes: 40\n', jobs((ROOT / '.github/workflows/ci.yml').read_text())['check'])
+        # On the slowest 8-CPU bigmem slots the queue's check takes ~34 min even
+        # without the GitLab feature build (now gitlab-fixtures), and hit the
+        # former 40-minute limit with it (run 47054288483); keep it under the
+        # queue's 60-minute check response timeout like coverage-e2e.
+        self.assertIn('    timeout-minutes: 45\n', jobs((ROOT / '.github/workflows/ci.yml').read_text())['check'])
+        # The queue-only GitLab suite takes a slot last.
+        self.assertEqual(listed['gitlab-fixtures']['events'], ['merge_group'])
+        self.assertLessEqual(listed['gitlab-fixtures']['minutes'], listed['daemon-lifecycle-linux']['minutes'])
 
     def test_routed_linux_jobs_run_unprivileged(self):
         # A routed Linux job may land on an intent-cache slot, which has no sudo or Docker.

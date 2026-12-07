@@ -21,17 +21,19 @@ use serde_json::json;
 use sqlx::postgres::{PgArguments, PgRow, Postgres};
 use sqlx::Row;
 
+use super::quotas::{active_pr_monitors, lock_quota, QuotaScope};
 use super::{PgStore, WriteTx};
 use crate::agent_repo::SESSION_SUMMARY_COLUMNS;
 use crate::pr_monitor_repo::{
-    check_rearm_compatible, check_replacement_identity, kind_word, list_entry_from_row,
-    monitor_from_row, pending_to_db, provider_word, qualified_from_row, state_to_db, target_number,
-    validate_monitor_target, workspace_reads_from_rows, MonitorQualificationOutcome,
-    MonitorTargetProvenance, PersistedMonitorTarget, PrMonitorListEntry, PrMonitorPollUpdate,
-    PreparedMonitorWrite, QualifiedPrMonitor, TargetColumns, WorkspacePrMonitorReads, COLUMNS,
-    LEGACY_LOOKUP, PAUSE_UNTIL_SEPARATOR, PR_MONITOR_PAUSE_MARKER, TARGET_COLUMNS,
+    check_rearm_compatible, check_replacement_identity, kind_word, monitor_from_row, pending_to_db,
+    provider_word, qualified_from_row, state_to_db, target_number, validate_monitor_target,
+    workspace_reads_by_workspace_from_rows, workspace_reads_from_rows, MonitorQualificationOutcome,
+    MonitorTargetProvenance, PersistedMonitorTarget, PrMonitorPollUpdate, PreparedMonitorWrite,
+    QualifiedPrMonitor, TargetColumns, WorkspacePrMonitorReads, COLUMNS, LEGACY_LOOKUP,
+    PAUSE_UNTIL_SEPARATOR, PR_MONITOR_PAUSE_MARKER, PR_MONITOR_SWEEP_BATCH, TARGET_COLUMNS,
 };
 use crate::subscription_agent_repo::{SubscriptionAgentProjection, IDS_PER_STATEMENT};
+use crate::QuotaWrite;
 
 type PgQuery = sqlx::query::Query<'static, Postgres, PgArguments>;
 
@@ -95,7 +97,7 @@ fn json_bool(doc: &str, path: &str) -> String {
     )
 }
 
-/// The [`PrMonitorListEntry`] snapshot scalars of the valid-JSON `doc`.
+/// The `PrMonitorListEntry` snapshot scalars of the valid-JSON `doc`.
 fn snapshot_scalars(doc: &str) -> String {
     format!(
         "sqlite_json_extract({doc}, '$.url') AS snapshot_url, \
@@ -153,17 +155,29 @@ pub(crate) fn captured_monitor_exists(tenant: &str, expected: &QualifiedPrMonito
 /// A prepared monitor write holding the tenant's writer lock until it
 /// finishes, like `SQLite`'s reserved `BEGIN IMMEDIATE` writer.
 pub(crate) struct PreparedPgWrite {
+    tenant: String,
     tx: WriteTx,
     query: PgQuery,
     insert: bool,
 }
 
 impl PreparedPgWrite {
+    /// Locks `agent`'s PR-monitor quota row in the held writer transaction
+    /// and returns its active monitors when they are at or above `max`.
+    pub(crate) async fn admit_under_quota(
+        &mut self,
+        agent: &AgentId,
+        max: u64,
+    ) -> Result<Option<u64>> {
+        monitor_quota_full(&mut self.tx, &self.tenant, agent, Some(max)).await
+    }
+
     pub(crate) async fn finish(self) -> Result<bool> {
         let Self {
             mut tx,
             query,
             insert,
+            ..
         } = self;
         let changed = match query.execute(&mut *tx).await {
             Ok(result) => result.rows_affected() == 1,
@@ -343,6 +357,21 @@ impl PgStore {
         target: &ReviewTarget,
         provenance: MonitorTargetProvenance,
     ) -> Result<bool> {
+        Ok(self
+            .insert_qualified_pr_monitor_within_quota(m, target, provenance, None)
+            .await?
+            == QuotaWrite::Written)
+    }
+
+    /// With `max`, the owner's quota row is locked and its active monitors
+    /// counted in the insert's writer transaction first.
+    pub async fn insert_qualified_pr_monitor_within_quota(
+        &self,
+        m: &PrMonitor,
+        target: &ReviewTarget,
+        provenance: MonitorTargetProvenance,
+        max: Option<u64>,
+    ) -> Result<QuotaWrite> {
         validate_monitor_target(m, target, provenance)?;
         let sql = format!(
             "INSERT INTO pr_monitor (tenant_id, {COLUMNS}, {TARGET_COLUMNS}) \
@@ -350,6 +379,9 @@ impl PgStore {
              $18, $19, $20, $21, $22, NULL)"
         );
         let mut tx = self.begin_write().await?;
+        if let Some(active) = monitor_quota_full(&mut tx, self.tenant(), &m.agent_id, max).await? {
+            return Ok(QuotaWrite::Full { active });
+        }
         let query = bind_monitor(
             sqlx::query(sqlx::AssertSqlSafe(sql)).bind(self.tenant().to_owned()),
             m,
@@ -361,13 +393,13 @@ impl PgStore {
         .bind(provenance.as_str());
         match query.execute(&mut *tx).await {
             Ok(_) => {}
-            Err(e) if unique_violation(&e) => return Ok(false),
+            Err(e) if unique_violation(&e) => return Ok(QuotaWrite::Lost),
             Err(e) => return Err(internal("insert qualified monitor", e)),
         }
         tx.commit()
             .await
             .map_err(|e| internal("insert qualified monitor", e))?;
-        Ok(true)
+        Ok(QuotaWrite::Written)
     }
 
     pub async fn qualify_legacy_pr_monitor_target(
@@ -605,34 +637,6 @@ impl PgStore {
             .collect()
     }
 
-    pub async fn list_display_status_pr_monitors_by_workspaces(
-        &self,
-        workspace_ids: &[WorkspaceId],
-    ) -> Result<Vec<PrMonitor>> {
-        if workspace_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids: Vec<String> = workspace_ids.iter().map(|id| id.0.clone()).collect();
-        let sql = format!(
-            "SELECT {COLUMNS} FROM ( \
-               SELECT {COLUMNS}, row_seq, ROW_NUMBER() OVER ( \
-                 PARTITION BY workspace_id, state ORDER BY updated_at COLLATE \"C\" DESC, row_seq \
-               ) AS state_rank FROM pr_monitor \
-               WHERE tenant_id = $1 AND workspace_id = ANY($2) \
-               AND state IN ('active', 'completed')) d \
-             WHERE state = 'active' OR state_rank = 1 \
-             ORDER BY workspace_id COLLATE \"C\", created_at COLLATE \"C\", row_seq"
-        );
-        let query = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(self.tenant().to_owned())
-            .bind(ids);
-        self.fetch_monitors(query, "batch list display-status pr monitors failed")
-            .await?
-            .iter()
-            .map(monitor_from_row)
-            .collect()
-    }
-
     pub async fn load_active_pr_monitors(&self) -> Result<Vec<PrMonitor>> {
         let sql = format!(
             "SELECT {COLUMNS} FROM pr_monitor WHERE tenant_id = $1 AND state = 'active' \
@@ -646,59 +650,35 @@ impl PgStore {
             .collect()
     }
 
-    pub async fn load_non_cancelled_pr_monitor_list_entries(
-        &self,
-        include_archived: bool,
-    ) -> Result<Vec<PrMonitorListEntry>> {
-        let sql = format!(
-            "SELECT workspace_id, repo_owner, repo_name, pr_number, state, created_at, \
-             updated_at, {} \
-             FROM (SELECT workspace_id, repo_owner, repo_name, pr_number, state, created_at, \
-             updated_at, row_seq, \
-             CASE WHEN sqlite_json_valid(last_snapshot) THEN last_snapshot END AS snapshot \
-             FROM pr_monitor WHERE tenant_id = $1 AND state != 'cancelled' \
-             AND ($2 OR workspace_id IN ( \
-               SELECT id FROM workspace WHERE tenant_id = $1 AND archived = 0))) e \
-             ORDER BY created_at COLLATE \"C\", row_seq",
-            snapshot_scalars("snapshot")
-        );
-        let query = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(self.tenant().to_owned())
-            .bind(include_archived);
-        self.fetch_monitors(query, "load pr monitor list entries failed")
-            .await?
-            .iter()
-            .map(list_entry_from_row)
-            .collect()
-    }
-
     pub async fn load_workspace_pr_monitor_reads(
         &self,
         workspace_id: &WorkspaceId,
     ) -> Result<WorkspacePrMonitorReads> {
-        let sql = format!(
-            "SELECT monitor_id, agent_id, workspace_id, repo_owner, repo_name, pr_number, \
-             state, created_at, updated_at, {}, display_row, \
-             CASE WHEN display_row THEN last_snapshot END AS display_snapshot \
-             FROM (SELECT m.monitor_id, m.agent_id, m.workspace_id, m.repo_owner, m.repo_name, \
-             m.pr_number, m.state, m.created_at, m.updated_at, m.last_snapshot, m.row_seq, \
-             CASE WHEN sqlite_json_valid(m.last_snapshot) THEN m.last_snapshot END AS snapshot, \
-             (m.state = 'active' OR r.state_rank = 1) AS display_row \
-             FROM (SELECT monitor_id, ROW_NUMBER() OVER ( \
-               PARTITION BY state ORDER BY updated_at COLLATE \"C\" DESC, row_seq) AS state_rank \
-             FROM pr_monitor WHERE tenant_id = $1 AND workspace_id = $2 \
-             AND state != 'cancelled') AS r \
-             JOIN pr_monitor AS m ON m.tenant_id = $1 AND m.monitor_id = r.monitor_id) s \
-             ORDER BY created_at COLLATE \"C\", row_seq",
-            snapshot_scalars("snapshot")
-        );
-        let query = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(self.tenant().to_owned())
-            .bind(workspace_id.0.clone());
+        let query = sqlx::query(sqlx::AssertSqlSafe(pr_monitor_reads_sql(
+            "workspace_id = $2",
+        )))
+        .bind(self.tenant().to_owned())
+        .bind(workspace_id.0.clone());
         let rows = self
             .fetch_monitors(query, "load pr monitor reads for workspace failed")
             .await?;
         workspace_reads_from_rows(&rows)
+    }
+
+    pub async fn load_pr_monitor_reads_by_workspaces(
+        &self,
+        workspace_ids: &[WorkspaceId],
+    ) -> Result<HashMap<WorkspaceId, WorkspacePrMonitorReads>> {
+        let ids: Vec<String> = workspace_ids.iter().map(|id| id.0.clone()).collect();
+        let query = sqlx::query(sqlx::AssertSqlSafe(pr_monitor_reads_sql(
+            "workspace_id = ANY($2)",
+        )))
+        .bind(self.tenant().to_owned())
+        .bind(ids);
+        let rows = self
+            .fetch_monitors(query, "batch load pr monitor reads failed")
+            .await?;
+        workspace_reads_by_workspace_from_rows(&rows)
     }
 
     pub async fn update_pr_monitor_state(
@@ -879,6 +859,107 @@ impl PgStore {
         Ok(changed > 0)
     }
 
+    pub async fn transfer_active_pr_monitors(
+        &self,
+        from_agent_id: &AgentId,
+        to_agent_id: &AgentId,
+        updated_at: &str,
+    ) -> Result<Vec<PrMonitorId>> {
+        let context = "transfer pr monitors failed";
+        let mut tx = self.begin_write().await?;
+        let rows = sqlx::query(
+            "UPDATE pr_monitor SET agent_id = $2, updated_at = $3 \
+             WHERE tenant_id = $1 AND agent_id = $4 AND state = 'active' RETURNING monitor_id",
+        )
+        .bind(self.tenant())
+        .bind(&to_agent_id.0)
+        .bind(updated_at)
+        .bind(&from_agent_id.0)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| internal(context, e))?;
+        tx.commit().await.map_err(|e| internal(context, e))?;
+        Ok(rows
+            .iter()
+            .map(|row| PrMonitorId(row.get::<String, _>(0)))
+            .collect())
+    }
+
+    pub async fn delete_finished_pr_monitors_for_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<u64> {
+        let context = "delete finished pr monitors for workspace failed";
+        let limit = super::purge::probe::batch_rows(self.tenant(), PR_MONITOR_SWEEP_BATCH);
+        let mut removed: u64 = 0;
+        loop {
+            let mut tx = self.begin_write().await?;
+            let affected = sqlx::query(
+                "DELETE FROM pr_monitor WHERE tenant_id = $1 AND monitor_id IN ( \
+                     SELECT monitor_id FROM pr_monitor \
+                     WHERE tenant_id = $1 AND workspace_id = $2 \
+                       AND state IN ('completed', 'cancelled') \
+                     LIMIT $3 \
+                 )",
+            )
+            .bind(self.tenant())
+            .bind(&workspace_id.0)
+            .bind(limit)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| internal(context, e))?
+            .rows_affected();
+            tx.commit().await.map_err(|e| internal(context, e))?;
+            removed += affected;
+            if affected < limit.cast_unsigned() {
+                return Ok(removed);
+            }
+        }
+    }
+
+    pub async fn sweep_finished_pr_monitors(&self, cutoff: &str) -> Result<u64> {
+        let context = "sweep finished pr monitors failed";
+        let retired = crate::enum_to_db(&intent_core::WorkspaceStatus::Retired)?;
+        let limit = super::purge::probe::batch_rows(self.tenant(), PR_MONITOR_SWEEP_BATCH);
+        let mut removed: u64 = 0;
+        loop {
+            let mut tx = self.begin_write().await?;
+            let affected = sqlx::query(
+                "WITH ranked AS ( \
+                     SELECT m.monitor_id, m.state, m.updated_at, w.status AS ws_status, \
+                       ROW_NUMBER() OVER ( \
+                         PARTITION BY m.workspace_id, m.state \
+                         ORDER BY m.updated_at COLLATE \"C\" DESC, m.row_seq ASC \
+                       ) AS state_rank \
+                     FROM pr_monitor m \
+                     JOIN workspace w ON w.tenant_id = $1 AND w.id = m.workspace_id \
+                     WHERE m.tenant_id = $1 AND m.state IN ('completed', 'cancelled') \
+                 ) \
+                 DELETE FROM pr_monitor WHERE tenant_id = $1 AND monitor_id IN ( \
+                     SELECT monitor_id FROM ranked \
+                     WHERE ws_status = $2 \
+                        OR (state = 'cancelled' AND updated_at COLLATE \"C\" < $3) \
+                        OR (state = 'completed' AND state_rank > 1 \
+                            AND updated_at COLLATE \"C\" < $3) \
+                     LIMIT $4 \
+                 )",
+            )
+            .bind(self.tenant())
+            .bind(&retired)
+            .bind(cutoff)
+            .bind(limit)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| internal(context, e))?
+            .rows_affected();
+            tx.commit().await.map_err(|e| internal(context, e))?;
+            removed += affected;
+            if affected < limit.cast_unsigned() {
+                return Ok(removed);
+            }
+        }
+    }
+
     pub async fn prepare_monitor_insert(
         &self,
         m: &PrMonitor,
@@ -901,6 +982,7 @@ impl PgStore {
         .bind(MonitorTargetProvenance::CapturedRequest.as_str());
         let tx = self.begin_write().await?;
         Ok(PreparedMonitorWrite::postgres(PreparedPgWrite {
+            tenant: self.tenant().to_owned(),
             tx,
             query,
             insert: true,
@@ -935,6 +1017,7 @@ impl PgStore {
         let query = bind_captured(query, expected);
         let tx = self.begin_write().await?;
         Ok(PreparedMonitorWrite::postgres(PreparedPgWrite {
+            tenant: self.tenant().to_owned(),
             tx,
             query,
             insert: false,
@@ -957,6 +1040,7 @@ impl PgStore {
         let query = bind_captured(query, expected);
         let tx = self.begin_write().await?;
         Ok(PreparedMonitorWrite::postgres(PreparedPgWrite {
+            tenant: self.tenant().to_owned(),
             tx,
             query,
             insert: false,
@@ -972,6 +1056,30 @@ impl PgStore {
         now: &str,
         pause: Option<&str>,
     ) -> Result<bool> {
+        Ok(self
+            .rearm_legacy_pr_monitor_within_quota(
+                expected, owner, target, baseline, now, pause, None,
+            )
+            .await?
+            == QuotaWrite::Written)
+    }
+
+    /// With `max`, `owner`'s quota row is locked and its active monitors
+    /// counted in the re-arm's writer transaction first.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the re-arm's arguments plus the cap"
+    )]
+    pub async fn rearm_legacy_pr_monitor_within_quota(
+        &self,
+        expected: &PrMonitor,
+        owner: &AgentId,
+        target: &ReviewTarget,
+        baseline: Option<&str>,
+        now: &str,
+        pause: Option<&str>,
+        max: Option<u64>,
+    ) -> Result<QuotaWrite> {
         validate_monitor_target(
             expected,
             target,
@@ -979,6 +1087,9 @@ impl PgStore {
         )?;
         let context = "rearm legacy pr monitor";
         let mut tx = self.begin_write().await?;
+        if let Some(active) = monitor_quota_full(&mut tx, self.tenant(), owner, max).await? {
+            return Ok(QuotaWrite::Full { active });
+        }
         let captured = qualified_in(&mut tx, self.tenant(), &expected.monitor_id).await?;
         check_rearm_compatible(&captured)?;
         let sql = format!(
@@ -1027,8 +1138,26 @@ impl PgStore {
             .rows_affected()
             == 1;
         tx.commit().await.map_err(|e| internal(context, e))?;
-        Ok(changed)
+        Ok(if changed {
+            QuotaWrite::Written
+        } else {
+            QuotaWrite::Lost
+        })
     }
+}
+
+/// With `max`, locks `agent`'s PR-monitor quota row in `tx` and returns its
+/// active monitors when they are at or above `max`; `None` admits.
+pub(crate) async fn monitor_quota_full(
+    tx: &mut WriteTx,
+    tenant: &str,
+    agent: &AgentId,
+    max: Option<u64>,
+) -> Result<Option<u64>> {
+    let Some(max) = max else { return Ok(None) };
+    lock_quota(tx, tenant, QuotaScope::PrMonitor, &agent.0).await?;
+    let active = active_pr_monitors(tx, tenant, &agent.0).await?;
+    Ok((active >= max).then_some(active))
 }
 
 impl PgStore {
@@ -1052,7 +1181,8 @@ impl PgStore {
              FROM pr_monitor WHERE tenant_id = $1 AND agent_id = ANY($2) AND state = 'active' \
              ORDER BY created_at COLLATE \"C\", row_seq"
         );
-        let mut tx = self.begin().await?;
+        // Sessions, hooks and monitors of every chunk come from one snapshot.
+        let mut tx = self.begin_read_snapshot().await?;
         for chunk in ids.chunks(IDS_PER_STATEMENT) {
             let chunk: Vec<&str> = chunk.iter().map(|id| id.0.as_str()).collect();
             let rows = sqlx::query(sqlx::AssertSqlSafe(session_sql.as_str()))
@@ -1061,6 +1191,8 @@ impl PgStore {
                 .fetch_all(&mut *tx)
                 .await
                 .map_err(|e| internal("subscription agent projection failed", e))?;
+            super::read_seam::probe::between(self.tenant(), "get_subscription_agent_projections")
+                .await;
             let mut batch = HashMap::with_capacity(rows.len());
             for row in rows {
                 let session = match super::agents::map_summary(&row) {
@@ -1182,4 +1314,29 @@ async fn qualified_in(
         .map_err(|e| internal("get qualified monitor", e))?
         .ok_or_else(|| not_found(id))?;
     qualified_from_row(&row)
+}
+
+/// The Postgres shape of `SQLite`'s `pr_monitor_reads_sql`: every
+/// non-cancelled row of the filtered workspaces as list entries, plus the
+/// displayStatus rows (active rows and each workspace's latest completed
+/// row) carrying `last_snapshot`. `$1` is the tenant; `workspace_filter`
+/// binds the workspace id(s) as `$2`.
+fn pr_monitor_reads_sql(workspace_filter: &str) -> String {
+    format!(
+        "SELECT monitor_id, agent_id, workspace_id, repo_owner, repo_name, pr_number, \
+         state, created_at, updated_at, {}, display_row, \
+         CASE WHEN display_row THEN last_snapshot END AS display_snapshot \
+         FROM (SELECT m.monitor_id, m.agent_id, m.workspace_id, m.repo_owner, m.repo_name, \
+         m.pr_number, m.state, m.created_at, m.updated_at, m.last_snapshot, m.row_seq, \
+         CASE WHEN sqlite_json_valid(m.last_snapshot) THEN m.last_snapshot END AS snapshot, \
+         (m.state = 'active' OR r.state_rank = 1) AS display_row \
+         FROM (SELECT monitor_id, ROW_NUMBER() OVER ( \
+           PARTITION BY workspace_id, state ORDER BY updated_at COLLATE \"C\" DESC, row_seq) \
+           AS state_rank \
+         FROM pr_monitor WHERE tenant_id = $1 AND {workspace_filter} \
+         AND state != 'cancelled') AS r \
+         JOIN pr_monitor AS m ON m.tenant_id = $1 AND m.monitor_id = r.monitor_id) s \
+         ORDER BY created_at COLLATE \"C\", row_seq",
+        snapshot_scalars("snapshot")
+    )
 }

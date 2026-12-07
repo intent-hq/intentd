@@ -397,12 +397,9 @@ fn workspace_seed(id: &intent_core::WorkspaceId) -> intent_core::Workspace {
 /// Seed one workspace + one task note (via `mark_as_task`), returning
 /// `(workspace_id, task_note_id)`. Runs BEFORE the daemon boots so the daemon
 /// picks up the seeded rows on start.
-async fn seed_workspace_and_task(data_dir: &Path, title: &str) -> (String, String) {
+async fn seed_workspace_and_task(store: &intent_store::Store, title: &str) -> (String, String) {
     use intent_core::{NoteCreate, WorkspaceApi, WorkspaceId};
     use intent_services::Services;
-    use intent_store::Store;
-    let db_path = data_dir.join("intentd.db");
-    let store = Store::open(&db_path).await.expect("open store");
     let ws_root = common::hermetic_workspaces_root();
     let services =
         Services::new_isolated(store.clone()).with_workspaces_root(ws_root.path().to_path_buf());
@@ -452,12 +449,31 @@ async fn boot_daemon_with_task_env(
     title: &str,
     extra_env: &[(&str, &str)],
 ) -> (Daemon, String, String, u16, String) {
+    boot_daemon_with_task_env_seeded(title, extra_env, async |_, _| {}).await
+}
+
+/// [`boot_daemon_with_task_env`], running `seed` on the store and the
+/// seeded workspace's id before the daemon starts
+/// ([`common::seed_then_start`]).
+async fn boot_daemon_with_task_env_seeded(
+    title: &str,
+    extra_env: &[(&str, &str)],
+    seed: impl AsyncFnOnce(&intent_store::Store, &str),
+) -> (Daemon, String, String, u16, String) {
     let data_dir_guard: daemon_exit::FixtureDir = temp_data_dir().into();
     let data_dir = data_dir_guard.path().to_path_buf();
-    let (ws_id, note_id) = seed_workspace_and_task(&data_dir, title).await;
     let mut env: Vec<(&str, &str)> = vec![("INTENTD_AUTH_TOKEN", TOKEN)];
     env.extend_from_slice(extra_env);
-    let child = spawn_serve(&data_dir, "both", &env);
+    let (child, (ws_id, note_id)) = common::seed_then_start(
+        &data_dir,
+        async |store, _| {
+            let ids = seed_workspace_and_task(store, title).await;
+            seed(store, &ids.0).await;
+            ids
+        },
+        async |ids| (spawn_serve(&data_dir, "both", &env), ids),
+    )
+    .await;
     let daemon = Daemon {
         child,
         data_dir: data_dir_guard,
@@ -1412,17 +1428,8 @@ async fn wake_stamp_survives_terminal_failure_requeue_over_wss() {
         },
     })
     .to_string();
-    let (daemon, ws_id, task_note_id, port, fp) = boot_daemon_with_task_env(
-        "Guest Wake Task",
-        &[
-            ("MOCK_AGENT_SCRIPT_PATH", &script),
-            ("MOCK_AGENT_BEHAVIOR", &behavior),
-        ],
-    )
-    .await;
-    let cfg = client_config(&fp);
-
-    // A collaborator with its own credential, seeded into the daemon's store.
+    // A collaborator with its own credential, seeded into the store before
+    // the daemon starts.
     let guest_token = "beefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeef";
     let guest = Principal {
         id: PrincipalId::new(),
@@ -1435,34 +1442,45 @@ async fn wake_stamp_survives_terminal_failure_requeue_over_wss() {
         created_at: now_iso(),
         updated_at: now_iso(),
     };
+    let (daemon, ws_id, task_note_id, port, fp) = boot_daemon_with_task_env_seeded(
+        "Guest Wake Task",
+        &[
+            ("MOCK_AGENT_SCRIPT_PATH", &script),
+            ("MOCK_AGENT_BEHAVIOR", &behavior),
+        ],
+        async |store: &Store, ws_id: &str| {
+            store
+                .upsert_principal(&guest)
+                .await
+                .expect("guest principal");
+            let token_hash = sha2::Sha256::digest(guest_token.as_bytes()).iter().fold(
+                String::new(),
+                |mut s, b| {
+                    use std::fmt::Write as _;
+                    let _ = write!(s, "{b:02x}");
+                    s
+                },
+            );
+            store
+                .insert_principal_credential(&guest.id, &token_hash)
+                .await
+                .expect("guest credential");
+            store
+                .add_workspace_member(
+                    &intent_core::WorkspaceId::from(ws_id),
+                    &guest.id,
+                    intent_core::WorkspaceRole::Collaborator,
+                )
+                .await
+                .expect("guest membership");
+        },
+    )
+    .await;
+    let cfg = client_config(&fp);
     let primary = {
         let store = Store::open(&daemon.data_dir.path().join("intentd.db"))
             .await
             .expect("open daemon store");
-        store
-            .upsert_principal(&guest)
-            .await
-            .expect("guest principal");
-        let token_hash =
-            sha2::Sha256::digest(guest_token.as_bytes())
-                .iter()
-                .fold(String::new(), |mut s, b| {
-                    use std::fmt::Write as _;
-                    let _ = write!(s, "{b:02x}");
-                    s
-                });
-        store
-            .insert_principal_credential(&guest.id, &token_hash)
-            .await
-            .expect("guest credential");
-        store
-            .add_workspace_member(
-                &intent_core::WorkspaceId::from(ws_id.as_str()),
-                &guest.id,
-                intent_core::WorkspaceRole::Collaborator,
-            )
-            .await
-            .expect("guest membership");
         store.get_primary_principal().await.expect("primary")
     };
 

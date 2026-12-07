@@ -40,79 +40,10 @@ use intent_core::{
 
 use crate::Services;
 
-/// What [`RemoteLaunchPort::open_home_terminal`] starts on the home.
-#[derive(Debug, Clone)]
-pub struct HomeTerminalOpen {
-    pub mode: intent_core::node_link::PtyMode,
-    pub cols: u16,
-    pub rows: u16,
-    /// Relative to the home checkout.
-    pub cwd: Option<String>,
-    /// The directory `terminal.list` shows (the orchestrator's mirror path).
-    pub display_cwd: Option<String>,
-    pub command: Option<String>,
-    pub env: Vec<(String, String)>,
-}
-
-/// What [`RemoteLaunchPort::open_home_exec`] starts on the home: one
-/// `host.execStream` process, as an exec-mode `ptyOpen`.
-#[derive(Debug, Clone)]
-pub struct HomeExecOpen {
-    /// Relative to the home checkout.
-    pub cwd: Option<String>,
-    /// The shell command line the machine runs.
-    pub command: String,
-    pub env: Vec<(String, String)>,
-}
-
-/// What a home exec process reports, in order: its output, then its end.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HomeExecEvent {
-    Output {
-        stderr: bool,
-        bytes: Vec<u8>,
-    },
-    /// The process ended; `error` without `exit_code` when it never started
-    /// or the home was lost.
-    Exited {
-        exit_code: Option<i32>,
-        error: Option<String>,
-    },
-}
-
-/// Input and kill of one home exec process, sent to its machine in order.
-pub trait HomeExecControl: Send + Sync {
-    /// Send `data` to the process's stdin.
-    ///
-    /// # Errors
-    ///
-    /// When the home's machine is not connected or the process ended.
-    fn write(&self, data: &[u8]) -> std::io::Result<()>;
-    /// End the process on the machine; its [`HomeExecEvent::Exited`] follows.
-    fn kill(&self);
-}
-
-/// A home exec process started by [`RemoteLaunchPort::open_home_exec`].
-pub struct HomeExec {
-    pub events: tokio::sync::mpsc::UnboundedReceiver<HomeExecEvent>,
-    pub control: Arc<dyn HomeExecControl>,
-}
-
-/// What [`RemoteLaunchPort::open_home_script`] starts on the home: one
-/// process of a saved script's home run.
-#[derive(Debug, Clone)]
-pub struct HomeScriptOpen {
-    pub script_id: String,
-    pub command: String,
-    pub mode: intent_core::ScriptMode,
-    /// Relative to the home checkout.
-    pub cwd: Option<String>,
-    /// The saved environment, in saved order.
-    pub env: Vec<(String, String)>,
-    pub scrollback_bytes: usize,
-    /// Receives the run's output, for its log.
-    pub output_sink: Option<intent_pty::OutputSink>,
-}
+pub use intent_core::machine_calls::{MachineSecretAnswer, MachineSecretOp, MachineSkills};
+pub use intent_pty::home::{
+    HomeExec, HomeExecControl, HomeExecEvent, HomeExecOpen, HomeScriptOpen, HomeTerminalOpen,
+};
 
 /// Maximum DECODED bytes per transfer chunk (`workspace.import.chunk`, and
 /// `workspace.export.read`). Base64 inflates this by 4/3 on the wire
@@ -506,6 +437,14 @@ pub trait RuntimePort: Send + Sync + 'static {
         page_token: Option<String>,
     ) -> BoxFuture<'a, Result<serde_json::Value>>;
 
+    fn script_output_cursor<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: WorkspaceId,
+        script_id: String,
+        max_lines: Option<i64>,
+    ) -> BoxFuture<'a, Result<serde_json::Value>>;
+
     fn script_status<'a>(
         &'a self,
         svc: &'a Services,
@@ -651,6 +590,13 @@ pub trait RuntimePort: Send + Sync + 'static {
         workspace_id: WorkspaceId,
     ) -> BoxFuture<'a, Result<Vec<BrowserTab>>>;
 
+    /// `browser.listTabs { hosted: true }`.
+    fn browser_list_hosted_tabs<'a>(
+        &'a self,
+        svc: &'a Services,
+        host: ClientId,
+    ) -> BoxFuture<'a, Result<Vec<BrowserTab>>>;
+
     /// `browser.upsertTab`.
     fn browser_upsert_tab<'a>(
         &'a self,
@@ -711,7 +657,9 @@ pub trait RuntimePort: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<serde_json::Value>>;
 
     /// Re-home every claimed browser tab of `workspace_id` to `new_host`,
-    /// the workspace's new driving-client pin (REV-2 Model 10).
+    /// the workspace's new driving-client pin (REV-2 Model 10). Nothing moves
+    /// once `new_host` is no longer the stored pin: a later setter, in any
+    /// process, moves the tabs to its own.
     fn migrate_claimed_browser_tabs<'a>(
         &'a self,
         svc: &'a Services,
@@ -938,13 +886,25 @@ pub trait RuntimePort: Send + Sync + 'static {
         Box::pin(async {})
     }
 
-    /// `workspace_id`'s home made a new checkout and finished its setup:
-    /// start the home run of each saved `autoStart` script. A no-op by
-    /// default.
-    fn start_home_auto_start<'a>(
+    /// `workspace_id` became active with a ready checkout (its local setup
+    /// or its home's setup finished, or it was unarchived): start the home
+    /// run of each saved `autoStart` script. A no-op by default.
+    fn start_auto_start<'a>(
         &'a self,
         svc: &'a Services,
         workspace_id: WorkspaceId,
+    ) -> BoxFuture<'a, ()> {
+        let _ = (svc, workspace_id);
+        Box::pin(async {})
+    }
+
+    /// `workspace_id` was archived: stop each of its running scripts with
+    /// `script.stop` semantics while the row stays archived. A no-op by
+    /// default.
+    fn stop_archived_workspace_scripts<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
     ) -> BoxFuture<'a, ()> {
         let _ = (svc, workspace_id);
         Box::pin(async {})
@@ -1034,6 +994,16 @@ pub trait RuntimePort: Send + Sync + 'static {
         workspace_id: &'a WorkspaceId,
     ) -> BoxFuture<'a, Box<dyn ScriptsClosing>>;
 
+    /// Atomically refuse new script launches for `workspace_id` if no script
+    /// (command, service, or remote machine run) is currently live or admitted.
+    /// Returns `None` without stopping anything when a script is active;
+    /// dropping the returned guard reopens launches.
+    fn try_guard_workspace_no_running_scripts<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, Option<Box<dyn ScriptsClosing>>>;
+
     // Daemon and workspace lifecycle entry points core reaches the runtime
     // through (boot hydration, shutdown, workspace delete / archive, the
     // host execution context, and agents' ACP terminal host). Each behaves
@@ -1065,6 +1035,10 @@ pub trait RuntimePort: Send + Sync + 'static {
 
     /// Whether `workspace_id` has a command-mode script run in flight.
     fn workspace_scripts_running(&self, svc: &Services, workspace_id: &WorkspaceId) -> bool;
+
+    /// Whether `workspace_id` has any live or admitted script (command,
+    /// service, or remote machine run).
+    fn workspace_any_script_running(&self, svc: &Services, workspace_id: &WorkspaceId) -> bool;
 
     /// Stop every managed script and kill every PTY session for daemon
     /// shutdown; resolves to `(scripts_stopped, ptys_killed)`.
@@ -1103,14 +1077,21 @@ pub trait RuntimePort: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<HostExecutionContext>>;
 
     /// The ACP terminal host an agent session's provider drives: PTY
-    /// terminals on the shared host, spawned through a shell when
-    /// `terminal_requires_shell`, defaulting to `session_cwd`.
+    /// terminals on the shared host, scoped to `agent_id`, spawned through a
+    /// shell when `terminal_requires_shell`, defaulting to `session_cwd`.
     fn agent_terminal_host(
         &self,
         svc: &Services,
+        agent_id: &AgentId,
         terminal_requires_shell: bool,
         session_cwd: Option<PathBuf>,
     ) -> Arc<dyn intent_acp::TerminalHost>;
+}
+
+/// Deterministic `PtyHost` scope for ACP terminals spawned by `agent_id`.
+#[must_use]
+pub fn agent_terminal_scope(agent_id: &AgentId) -> String {
+    format!("agent:{}", agent_id.0)
 }
 
 /// A workspace's script closing mark ([`RuntimePort::close_workspace_scripts`]):
@@ -1333,16 +1314,17 @@ pub trait AgentWakePort: Send + Sync + 'static {
     /// The per-agent gate that serializes retirement with restore; hold its
     /// lock to keep `agent_id` from retiring meanwhile. Take it before any
     /// archive fence (see [`crate::lock_order`]).
-    fn retirement_gate(&self, svc: &Services, agent_id: &AgentId) -> crate::OrderedGate;
+    fn retirement_gate(&self, svc: &Services, agent_id: &AgentId) -> crate::RetirementGate;
 
     /// Whether `status` is terminal: the agent can no longer receive wakes.
     fn is_terminal_status(&self, status: AgentStatus) -> bool;
 
-    /// Whether settings disable `provider_id` (`providers.enabled`).
+    /// Whether settings turn `provider_id` off (PROTOCOL §5.12 "Effective
+    /// provider enablement").
     fn provider_is_disabled(
         &self,
         provider_id: &str,
-        enabled: Option<&std::collections::BTreeMap<String, bool>>,
+        settings: &intent_core::settings_file::SettingsFile,
     ) -> bool;
 }
 
@@ -1401,8 +1383,8 @@ impl AgentWakePort for UnavailableAgentWake {
         None
     }
 
-    fn retirement_gate(&self, _svc: &Services, _agent_id: &AgentId) -> crate::OrderedGate {
-        crate::OrderedGate::default()
+    fn retirement_gate(&self, _svc: &Services, _agent_id: &AgentId) -> crate::RetirementGate {
+        crate::RetirementGate::default()
     }
 
     fn is_terminal_status(&self, _status: AgentStatus) -> bool {
@@ -1412,7 +1394,7 @@ impl AgentWakePort for UnavailableAgentWake {
     fn provider_is_disabled(
         &self,
         _provider_id: &str,
-        _enabled: Option<&std::collections::BTreeMap<String, bool>>,
+        _settings: &intent_core::settings_file::SettingsFile,
     ) -> bool {
         false
     }
@@ -1768,8 +1750,8 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
 
     /// Decide what a remote parent's admitted sub-agent `child` starts from
     /// (nodeProtocol 13): on the parent's machine, the checkout `parent`
-    /// works in; on another machine, the parent's work, copied at
-    /// [`Self::launch`]. Nothing by default.
+    /// works in; on another machine, or anywhere when `isolated`, the
+    /// parent's work, copied at [`Self::launch`]. Nothing by default.
     ///
     /// # Errors
     ///
@@ -1779,9 +1761,22 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
         svc: &'a Services,
         parent: (&'a AgentId, &'a RemotePlacementView),
         child: &'a mut RemotePlacementView,
+        isolated: bool,
     ) -> BoxFuture<'a, Result<()>> {
-        let _ = (svc, parent, child);
+        let _ = (svc, parent, child, isolated);
         Box::pin(async { Ok(()) })
+    }
+
+    /// The local runner's machine id (nodes.md "Local runners"), started
+    /// and paired now: where an isolated agent runs instead of "This
+    /// computer". `None` where this backend has no runner.
+    ///
+    /// # Errors
+    ///
+    /// A placement refusal when the runner does not start or pair.
+    fn local_runner<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<Option<String>>> {
+        let _ = svc;
+        Box::pin(async { Ok(None) })
     }
 
     /// The work a backend (`target: "local"`) sub-agent of remote agent
@@ -1825,6 +1820,54 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
         Box::pin(async {})
     }
 
+    /// Before a standalone checkout's folder is purged: give the remote
+    /// ones among `agent_ids` a `workspace-retired` final stop, so their
+    /// machines push their work into the folder one last time, and wait a
+    /// bounded time for the acknowledgements. Every final stop of
+    /// `workspace_id` still pending afterwards, these or earlier ones, is a
+    /// hold. Without the remote feature nothing can be stopped: every
+    /// remote-agent record and pending final stop of the workspace is a
+    /// hold.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read.
+    fn drain_for_purge<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a intent_core::WorkspaceId,
+        agent_ids: &'a [AgentId],
+    ) -> BoxFuture<'a, Result<intent_core::remote_launch::RemoteDrain>> {
+        Box::pin(async move {
+            let mut holds: Vec<_> = svc
+                .store()
+                .get_remote_agents(agent_ids)
+                .await?
+                .into_iter()
+                .map(|record| (record.agent_id, record.node_id))
+                .collect();
+            for stop in svc.store().list_workspace_final_stops(workspace_id).await? {
+                if !holds.iter().any(|(agent, _)| *agent == stop.agent_id) {
+                    holds.push((stop.agent_id, stop.machine_id));
+                }
+            }
+            Ok(intent_core::remote_launch::RemoteDrain {
+                stopped: Vec::new(),
+                holds: holds
+                    .into_iter()
+                    .map(
+                        |(agent_id, machine_id)| intent_core::remote_launch::RemoteDrainHold {
+                            agent_id,
+                            machine_name: machine_id.clone(),
+                            machine_id,
+                            online: false,
+                        },
+                    )
+                    .collect(),
+            })
+        })
+    }
+
     /// The runtime driving remote agent `agent_id`, starting its provider on
     /// the node when it is not running there.
     ///
@@ -1864,6 +1907,25 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
     ) -> BoxFuture<'a, MachineSecretAnswer> {
         let _ = (svc, agent_id, op);
         Box::pin(async { MachineSecretAnswer::Offline })
+    }
+
+    /// Ask remote agent `agent_id`'s machine (the agent placed with `view`)
+    /// to run its setup script again in its kept checkout (`setupRetry`,
+    /// nodeProtocol 22) and wait for the answer: the run's status, `running`
+    /// with `startedAt`. The caller has checked the agent's own state.
+    ///
+    /// # Errors
+    ///
+    /// `machine-update-required` below nodeProtocol 22, the machine's
+    /// refusal, `machine-unreachable`; `setup-retry-not-remote` by default.
+    fn retry_setup<'a>(
+        &'a self,
+        svc: &'a Services,
+        agent_id: &'a AgentId,
+        view: &'a RemotePlacementView,
+    ) -> BoxFuture<'a, Result<intent_core::remote_launch::RemoteSetupStatus>> {
+        let _ = (svc, agent_id, view);
+        Box::pin(async { Err(crate::remote_machine_ops::setup_retry_not_remote()) })
     }
 
     /// The executor link to `agent_id`'s machine for its machine runs,
@@ -2001,66 +2063,6 @@ pub enum MachineOneShotAnswer {
     /// The call's one deadline passed before the chosen machine replied;
     /// the run there was cancelled.
     TimedOut { machine: String, timeout_ms: u64 },
-}
-
-/// One secret frame for [`RemoteLaunchPort::machine_secret`]. `Debug`
-/// never shows a value.
-pub enum MachineSecretOp {
-    /// Hold `value` as secret `name`.
-    Put {
-        name: String,
-        value: zeroize::Zeroizing<String>,
-    },
-    /// Drop secret `name`, or all of the agent's secrets.
-    Forget { name: Option<String> },
-    /// The held names.
-    List,
-}
-
-impl std::fmt::Debug for MachineSecretOp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Put { name, .. } => f
-                .debug_struct("Put")
-                .field("name", name)
-                .finish_non_exhaustive(),
-            Self::Forget { name } => f.debug_struct("Forget").field("name", name).finish(),
-            Self::List => f.write_str("List"),
-        }
-    }
-}
-
-/// A machine's answer for [`RemoteLaunchPort::machine_secret`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MachineSecretAnswer {
-    /// `Put` held the value.
-    Stored,
-    /// `Forget`: whether anything was dropped.
-    Forgotten(bool),
-    /// `List`: the held names, sorted.
-    Names(Vec<String>),
-    /// `Forget` for a machine that is not connected: sent after its next
-    /// bind.
-    Queued,
-    /// No link came up, it is older than nodeProtocol 14, or it did not
-    /// answer in time.
-    Offline,
-    /// The machine refused, with its fixed code.
-    Failed(String),
-}
-
-/// A machine's answer for [`RemoteLaunchPort::machine_skills`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MachineSkills {
-    /// The user skills it listed.
-    Listed(Vec<intent_core::node_link::MachineSkill>),
-    /// It is reachable (no query was made).
-    Reachable,
-    /// No link came up, or it did not answer in time.
-    Offline,
-    /// Its link speaks a protocol older than
-    /// [`intent_core::node_link::SKILLS_PROTOCOL`].
-    UpdateRequired,
 }
 
 /// A remote agent calling `ws.script.*` through its machine.
@@ -2347,6 +2349,16 @@ impl RuntimePort for UnavailableRuntime {
         )
     }
 
+    fn script_output_cursor<'a>(
+        &'a self,
+        _svc: &'a Services,
+        workspace_id: WorkspaceId,
+        script_id: String,
+        max_lines: Option<i64>,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        DEFAULT_WORKSPACE_API.script_output_cursor(workspace_id, script_id, max_lines)
+    }
+
     fn script_status<'a>(
         &'a self,
         _svc: &'a Services,
@@ -2505,6 +2517,14 @@ impl RuntimePort for UnavailableRuntime {
         workspace_id: WorkspaceId,
     ) -> BoxFuture<'a, Result<Vec<BrowserTab>>> {
         DEFAULT_WORKSPACE_API.browser_list_tabs(workspace_id)
+    }
+
+    fn browser_list_hosted_tabs<'a>(
+        &'a self,
+        _svc: &'a Services,
+        host: ClientId,
+    ) -> BoxFuture<'a, Result<Vec<BrowserTab>>> {
+        DEFAULT_WORKSPACE_API.browser_list_hosted_tabs(host)
     }
 
     fn browser_upsert_tab<'a>(
@@ -2751,6 +2771,14 @@ impl RuntimePort for UnavailableRuntime {
         Box::pin(async { Box::new(NoScriptsClosing) as Box<dyn ScriptsClosing> })
     }
 
+    fn try_guard_workspace_no_running_scripts<'a>(
+        &'a self,
+        _svc: &'a Services,
+        _workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, Option<Box<dyn ScriptsClosing>>> {
+        Box::pin(async { Some(Box::new(NoScriptsClosing) as Box<dyn ScriptsClosing>) })
+    }
+
     fn hydrate_scripts<'a>(&'a self, _svc: &'a Services) -> BoxFuture<'a, Result<usize>> {
         Box::pin(async { Ok(0) })
     }
@@ -2773,6 +2801,10 @@ impl RuntimePort for UnavailableRuntime {
     }
 
     fn workspace_scripts_running(&self, _svc: &Services, _workspace_id: &WorkspaceId) -> bool {
+        false
+    }
+
+    fn workspace_any_script_running(&self, _svc: &Services, _workspace_id: &WorkspaceId) -> bool {
         false
     }
 
@@ -2816,6 +2848,7 @@ impl RuntimePort for UnavailableRuntime {
     fn agent_terminal_host(
         &self,
         _svc: &Services,
+        _agent_id: &AgentId,
         _terminal_requires_shell: bool,
         _session_cwd: Option<PathBuf>,
     ) -> Arc<dyn intent_acp::TerminalHost> {
@@ -3267,10 +3300,17 @@ mod tests {
         port.publish_queue_updated(&svc, &agent).await;
         assert!(port.queue_drainer(&svc).is_none());
         let first = port.retirement_gate(&svc, &agent);
-        let _held = first.try_lock().expect("a fresh gate");
+        let _held = tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+            first.lock(),
+        )
+        .await
+        .expect("a fresh gate is free")
+        .expect("no lease without a shared store");
         assert!(port.is_terminal_status(intent_core::AgentStatus::Idle));
-        let disabled = std::collections::BTreeMap::from([("claude".to_owned(), false)]);
-        assert!(!port.provider_is_disabled("claude", Some(&disabled)));
+        let mut disabled = intent_core::settings_file::SettingsFile::default();
+        disabled.providers.enabled = Some([("claude".to_owned(), false)].into());
+        assert!(!port.provider_is_disabled("claude", &disabled));
     }
 
     #[tokio::test]
@@ -3297,11 +3337,17 @@ mod tests {
                 true,
             )])),
         ] {
+            let mut settings = intent_core::settings_file::SettingsFile::default();
+            settings.providers.enabled = enabled;
             for provider in ["claude", "codex", "no-such-provider"] {
                 assert_eq!(
-                    port.provider_is_disabled(provider, enabled.as_ref()),
-                    crate::agent_ops::provider_is_disabled(provider, enabled.as_ref()),
-                    "{provider} {enabled:?}"
+                    port.provider_is_disabled(provider, &settings),
+                    crate::agent_ops::provider_is_disabled(
+                        provider,
+                        crate::provider_enablement::ProviderEnablement::of(&settings),
+                    ),
+                    "{provider} {:?}",
+                    settings.providers.enabled
                 );
             }
         }
@@ -3567,6 +3613,11 @@ mod tests {
             format!("{:?}", svc.browser_list_tabs(ws.clone()).await),
             format!("{:?}", api.browser_list_tabs(ws.clone()).await),
             "browser_list_tabs"
+        );
+        assert_eq!(
+            format!("{:?}", svc.browser_list_hosted_tabs(client.clone()).await),
+            format!("{:?}", api.browser_list_hosted_tabs(client.clone()).await),
+            "browser_list_hosted_tabs"
         );
         assert_eq!(
             format!(

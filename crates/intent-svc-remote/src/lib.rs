@@ -32,41 +32,64 @@
 //! the model is told about remote placement only while a machine is
 //! exposed to this backend. In node mode no connector ever starts.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use intent_core::{Error, Result};
+use intent_git::ref_storage::{GitStorage, LocalGitStorage};
+use intent_node_connections::{InProcessNodeConnections, NodeConnections};
 use intent_services::feature_api::Services;
 
-mod agents;
 mod claim;
 mod cloud;
-mod connect;
-mod connector;
-mod final_stop;
+mod connect {
+    pub(crate) use intent_node_connections::connect::*;
+}
+mod connector {
+    pub(crate) use intent_node_connections::connector::*;
+}
+mod final_stop {
+    pub(crate) use intent_node_connections::final_stop::*;
+}
 mod forge_token;
-mod git;
+mod git {
+    pub(crate) use intent_node_connections::git::*;
+}
 mod home_calls;
 mod home_move;
 mod home_scripts;
 mod home_state;
 mod homes;
-mod ingest;
+mod inbound;
 mod launch;
-mod lease;
-mod machine;
+mod local_runner;
+mod lease {
+    pub(crate) use intent_node_connections::lease::*;
+}
+mod link {
+    pub(crate) use intent_node_connections::link::*;
+}
+mod machine {
+    pub(crate) use intent_node_connections::machine::*;
+}
 mod methods;
 pub mod order;
+pub(crate) mod purge_drain;
 mod quick_action;
 mod rpc;
-mod runtime;
+mod setup_retry;
 mod terminals;
-mod view;
+mod view {
+    pub(crate) use intent_node_connections::view::*;
+}
 
-pub use connector::{NodeStatus, RemoteNode};
+pub use intent_node_connections::connector::NodeStatus;
+pub use intent_node_connections::runtime::RemoteAgentRuntime;
+pub use intent_node_connections::MachineConnection;
 pub use launch::RemoteLaunch;
-pub use runtime::RemoteAgentRuntime;
+
+/// One machine's connection, as the domain holds it.
+pub type Node = Arc<dyn MachineConnection>;
 
 #[cfg(test)]
 mod tests;
@@ -75,53 +98,229 @@ mod tests;
 /// when the machine is first needed.
 #[derive(Default)]
 pub struct RemoteFeature {
-    nodes: Mutex<HashMap<String, RemoteNode>>,
-    /// Per-machine lifecycle locks: adding, replacing or removing a machine
-    /// and starting an agent on it take turns, so no agent starts under a
-    /// credential that is being replaced or removed.
-    lifecycles: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The machines' connectors and lifecycle locks.
+    connections: Connections,
     tailcat_bin: Mutex<Option<PathBuf>>,
     /// Connector timing; the defaults unless a test shortens them.
     tuning: Mutex<Option<connector::Tuning>>,
     /// E2B cloud machines: starts in flight and the settings lock.
     pub(crate) cloud: cloud::CloudState,
     /// The GitHub token every linked machine holds (nodeProtocol 15).
-    forge: std::sync::OnceLock<Arc<forge_token::ForgeTokens>>,
+    forge: std::sync::OnceLock<Arc<link::forge_token::ForgeTokens>>,
+    /// Where remote agents' and homes' refs live.
+    git: GitStore,
+    /// The `hello.headSession` every link of this backend offers.
+    head_session: HeadSession,
+    /// Who owns this backend's machine links, shared by every connector:
+    /// set by the orchestrator ([`RemoteServicesExt::use_leased_link_ownership`]);
+    /// unset on the desktop, where this process owns every link.
+    link_ownership: Mutex<Option<Arc<dyn intent_node_connections::LinkOwnership>>>,
+    /// Taken by every change of the ordered machine list
+    /// ([`order`]): one per backend, so two tenants never wait on each
+    /// other.
+    pub(crate) order_lock: tokio::sync::Mutex<()>,
+    /// Set by [`RemoteFeature::close_links`]: no connector starts again,
+    /// and the feature's background work (the cloud supervisor, home-move
+    /// runners) ends.
+    closed: Closed,
+    /// The feature's background work in flight ([`spawn_until_closed`]).
+    background: Background,
+    /// The workspaces whose home move runs on this backend.
+    pub(crate) home_moves: home_move::Running,
+    /// The second intentd on this computer that gives isolated agents their
+    /// own checkout (nodes.md "Local runners").
+    pub(crate) local_runner: local_runner::LocalRunner,
+}
+
+/// [`RemoteFeature::background_tasks`]: how many tasks
+/// [`spawn_until_closed`] started that have not ended.
+#[derive(Default)]
+struct Background {
+    running: std::sync::atomic::AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+/// Held by one background task; counts it out when the task ends.
+pub(crate) struct BackgroundTask<'a>(&'a Background);
+
+impl<'a> BackgroundTask<'a> {
+    /// Count a background task of `feature` in, until this is dropped.
+    pub(crate) fn of(feature: &'a RemoteFeature) -> Self {
+        Self::start(&feature.background)
+    }
+
+    fn start(background: &'a Background) -> Self {
+        background
+            .running
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(background)
+    }
+}
+
+impl Drop for BackgroundTask<'_> {
+    fn drop(&mut self) {
+        if self
+            .0
+            .running
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1
+        {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+/// Run `work` in the background for `svc`'s remote feature, until it ends or
+/// the feature's links close ([`RemoteFeature::close_links`]): then it is
+/// dropped where it stands, so it makes no further provider call or link
+/// write. Once the links are closed, `work` never starts.
+/// [`RemoteFeature::background_stopped`] waits until none is left.
+pub(crate) fn spawn_until_closed<F>(svc: Services, work: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    // caller-binding: allow — the remote feature's background work, ended by close_links
+    tokio::spawn(async move {
+        let Some(feature) = svc.remote_feature() else {
+            work.await;
+            return;
+        };
+        let _task = BackgroundTask::start(&feature.background);
+        if feature.links_closed() {
+            return;
+        }
+        tokio::select! {
+            () = feature.closed() => {}
+            () = work => {}
+        }
+    });
+}
+
+/// [`RemoteFeature::closed`]: `true` once the links were closed.
+struct Closed(tokio::sync::watch::Sender<bool>);
+
+impl Default for Closed {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(false).0)
+    }
+}
+
+/// [`RemoteFeature::head_session`]: picked once per feature, so each start
+/// of a backend (and each tenant of an orchestrator) has its own, and a
+/// machine drops the agent secrets it held for the previous one
+/// (nodeProtocol 14).
+struct HeadSession(Arc<str>);
+
+impl Default for HeadSession {
+    fn default() -> Self {
+        Self(uuid::Uuid::new_v4().to_string().into())
+    }
+}
+
+/// [`RemoteFeature::connections`]: connectors in this process.
+struct Connections(Arc<dyn NodeConnections>);
+
+impl Default for Connections {
+    fn default() -> Self {
+        Self(Arc::new(InProcessNodeConnections::default()))
+    }
+}
+
+/// [`RemoteFeature::git`]: the workspaces' own repositories unless set.
+struct GitStore(Arc<dyn GitStorage>);
+
+impl Default for GitStore {
+    fn default() -> Self {
+        Self(Arc::new(LocalGitStorage))
+    }
+}
+
+/// The git storage of the remote feature registered on `svc`, or the
+/// workspaces' own repositories without one.
+pub(crate) fn git_storage(svc: &Services) -> Arc<dyn GitStorage> {
+    svc.remote_feature()
+        .map_or_else(|| GitStore::default().0, |feature| feature.git.0.clone())
 }
 
 impl RemoteFeature {
     /// The running connector to machine `machine_id`, if one was started.
     #[must_use]
-    pub fn running_node(&self, machine_id: &str) -> Option<RemoteNode> {
-        lock(&self.nodes).get(machine_id).cloned()
+    pub fn running_node(&self, machine_id: &str) -> Option<Node> {
+        self.connections.0.running(machine_id)
     }
 
     /// Every running connector.
     #[must_use]
-    pub fn running_nodes(&self) -> Vec<RemoteNode> {
-        lock(&self.nodes).values().cloned().collect()
+    pub fn running_nodes(&self) -> Vec<Node> {
+        self.connections.0.all()
     }
 
     /// How many exposed machines this backend holds a live link to now.
     #[must_use]
     pub fn connected_machines(&self) -> usize {
-        lock(&self.nodes)
-            .values()
-            .filter(|node| node.status().connected)
-            .count()
+        self.connections.0.connected_machines()
     }
 
-    pub(crate) fn take_node(&self, machine_id: &str) -> Option<RemoteNode> {
-        lock(&self.nodes).remove(machine_id)
+    pub(crate) fn take_node(&self, machine_id: &str) -> Option<Node> {
+        self.connections.0.take(machine_id)
+    }
+
+    /// Whether [`Self::close_links`] ran: no connector starts again.
+    #[must_use]
+    pub fn links_closed(&self) -> bool {
+        *self.closed.0.borrow()
+    }
+
+    /// How many of the feature's background tasks are running.
+    #[must_use]
+    pub fn background_tasks(&self) -> usize {
+        self.background
+            .running
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait until none of the feature's background tasks is running: after
+    /// [`Self::close_links`], every one has ended and no new one starts.
+    /// Cancel-safe.
+    pub async fn background_stopped(&self) {
+        loop {
+            let idle = self.background.idle.notified();
+            if self.background_tasks() == 0 {
+                return;
+            }
+            idle.await;
+        }
+    }
+
+    /// Run `work` (a connector's dial-gate call: a sandbox resume, a tunnel
+    /// revive) as part of the feature's background work: `None` without
+    /// polling it once the links are closed, and `None` when they close
+    /// while it runs, which drops it where it stands. Counted until it ends,
+    /// so [`Self::background_stopped`] waits for it.
+    pub(crate) async fn until_closed<F: std::future::Future>(&self, work: F) -> Option<F::Output> {
+        let _task = BackgroundTask::of(self);
+        if self.links_closed() {
+            return None;
+        }
+        tokio::select! {
+            () = self.closed() => None,
+            output = work => Some(output),
+        }
+    }
+
+    /// Wait until [`Self::close_links`] ran. Cancel-safe.
+    pub(crate) async fn closed(&self) {
+        let mut closed = self.closed.0.subscribe();
+        // The sender lives in `self`, so the wait cannot end with an error.
+        let _ = closed.wait_for(|closed| *closed).await;
     }
 
     /// Wait for machine `machine_id`'s lifecycle lock.
-    pub(crate) async fn lifecycle(&self, machine_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let machine = lock(&self.lifecycles)
-            .entry(machine_id.to_owned())
-            .or_default()
-            .clone();
-        machine.lock_owned().await
+    pub(crate) async fn lifecycle(
+        &self,
+        machine_id: &str,
+    ) -> intent_node_connections::LifecycleGuard {
+        self.connections.0.lifecycle(machine_id).await
     }
 
     pub(crate) fn tailcat_bin(&self) -> Option<PathBuf> {
@@ -129,11 +328,38 @@ impl RemoteFeature {
     }
 
     pub(crate) fn tuning(&self) -> connector::Tuning {
-        lock(&self.tuning).clone().unwrap_or_default()
+        let mut tuning = lock(&self.tuning).clone().unwrap_or_default();
+        tuning.head_session = Some(self.head_session.0.clone());
+        if tuning.ownership.0.is_none() {
+            tuning.ownership.0.clone_from(&lock(&self.link_ownership));
+        }
+        tuning
+    }
+
+    /// The `hello.headSession` every link of this backend offers.
+    #[must_use]
+    pub fn head_session(&self) -> &str {
+        &self.head_session.0
+    }
+
+    /// Shut down every running connector and close its link, as a fenced
+    /// tenant must, and start no connector again: a start in flight is shut
+    /// down instead of kept. Returns how many were shut down.
+    pub fn close_links(&self) -> usize {
+        self.closed.0.send_replace(true);
+        self.local_runner.stop();
+        let mut closed = 0;
+        for node in self.connections.0.all() {
+            if let Some(node) = self.connections.0.take(&node.machine_id()) {
+                node.shutdown();
+                closed += 1;
+            }
+        }
+        closed
     }
 
     /// The GitHub token the machines hold, its watcher started.
-    fn forge(&self, svc: &Services) -> Arc<forge_token::ForgeTokens> {
+    fn forge(&self, svc: &Services) -> Arc<link::forge_token::ForgeTokens> {
         let tuning = self.tuning();
         let forge = self
             .forge
@@ -145,13 +371,13 @@ impl RemoteFeature {
                             Box::pin(async { None })
                         })
                     });
-                    Arc::new(forge_token::ForgeTokens::new(resolver))
+                    Arc::new(link::forge_token::ForgeTokens::new(resolver))
                 }
                 #[cfg(not(test))]
-                Arc::new(forge_token::ForgeTokens::for_services(svc))
+                Arc::new(forge_token::for_services(svc))
             })
             .clone();
-        forge.watch(svc, tuning.forge_refresh, tuning.forge_check);
+        forge_token::watch(&forge, svc, tuning.forge_refresh, tuning.forge_check);
         forge
     }
 
@@ -165,7 +391,7 @@ impl RemoteFeature {
     ///
     /// `not-found` for an unknown machine; when its token is missing from
     /// the secret store or its lease has ended.
-    pub(crate) async fn node(&self, svc: &Services, machine_id: &str) -> Result<RemoteNode> {
+    pub(crate) async fn node(&self, svc: &Services, machine_id: &str) -> Result<Node> {
         if !svc.node_mode() {
             if let Some(node) = self.running_node(machine_id) {
                 return Ok(node);
@@ -181,7 +407,7 @@ impl RemoteFeature {
     /// # Errors
     ///
     /// As [`Self::node`].
-    pub(crate) async fn node_locked(&self, svc: &Services, machine_id: &str) -> Result<RemoteNode> {
+    pub(crate) async fn node_locked(&self, svc: &Services, machine_id: &str) -> Result<Node> {
         // Node mode turns this daemon's orchestration off, including acting
         // as a backend: no outbound connector, so no remote agent can reach
         // its workspaces through forwarded calls. The inbound executor link
@@ -193,6 +419,9 @@ impl RemoteFeature {
         }
         if let Some(node) = self.running_node(machine_id) {
             return Ok(node);
+        }
+        if self.links_closed() {
+            return Err(closed_links_error());
         }
         let row = svc
             .store()
@@ -218,33 +447,40 @@ impl RemoteFeature {
             ) {
                 self.cloud.park(machine_id);
             }
-            cloud::CloudGate::new(svc.clone(), machine_id)
+            cloud::CloudGate::new(svc.clone(), machine_id) as Arc<dyn link::gate::DialGate>
         });
         let target = machine::MachineTarget::new(&row, &token, self.tailcat_bin())?
             .tapped(svc.link_traffic().clone())
             .gated(gate);
-        let node = RemoteNode::start(
-            svc.store().clone(),
-            target,
-            self.tuning(),
-            Some(svc.clone()),
-            Some(self.forge(svc)),
-        )
-        .await?;
-        let mut nodes = lock(&self.nodes);
-        if let Some(existing) = nodes.get(machine_id) {
+        let node = self
+            .connections
+            .0
+            .start(
+                svc.store().clone(),
+                target,
+                self.tuning(),
+                Some(inbound::ServicesInbound::shared(svc.clone())),
+                Some(self.forge(svc)),
+            )
+            .await?;
+        // A close that raced this start: it set the flag before this check
+        // (so the node is shut down here) or found the node (so it shut it
+        // down itself). Either way none outlives the close.
+        if self.links_closed() {
+            if let Some(started) = self.connections.0.take(machine_id) {
+                started.shutdown();
+            }
             node.shutdown();
-            return Ok(existing.clone());
+            return Err(closed_links_error());
         }
-        nodes.insert(machine_id.to_owned(), node.clone());
         Ok(node)
     }
 }
 
-pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+pub(crate) use intent_node_connections::lock;
+
+fn closed_links_error() -> Error {
+    Error::Internal("this backend's machine links are closed".into())
 }
 
 /// Register the remote feature and its remote-launch port on `services`.
@@ -294,17 +530,14 @@ async fn resume_exposed_machines(svc: &Services) -> Vec<String> {
                     .await
                     .is_ok_and(|stops| !stops.is_empty());
                 if !homes.is_empty() || owes_stops {
-                    let shared = node.shared_ref();
-                    shared.set_holds_homes(true);
+                    node.view().set_holds_homes(true);
                     if !homes.is_empty() {
                         // A failing backup streak from before the restart
                         // still raises its warning on time.
-                        home_state::resume_warnings(svc, shared, &homes).await;
+                        home_state::resume_warnings(svc, node.view(), &homes).await;
                         // Its homes are detached if no link comes up within
                         // the link-loss grace.
-                        shared
-                            .home_link
-                            .link_lost(shared.weak(), shared.tuning.link_loss_grace);
+                        node.home_link_lost();
                     }
                     // caller-binding: allow — dials a home's machine at start; the connector retries with backoff
                     tokio::spawn(async move {
@@ -363,6 +596,21 @@ pub trait RemoteServicesExt {
     /// routes are tried.
     fn configure_remote_machines(&self, tailcat_bin: Option<PathBuf>);
 
+    /// Own this backend's machine links through store leases
+    /// ([`intent_node_connections::LeaseLinkOwnership`]), so any process of
+    /// the tenant can hold any link, instead of this process owning every
+    /// link. The orchestrator calls it before the first connector starts:
+    /// a running connector keeps the ownership it started with.
+    fn use_leased_link_ownership(&self);
+
+    /// Keep this backend's local runner under `data_dir` (a regular daemon
+    /// only), and start the one already paired in the background.
+    fn configure_local_runner(&self, data_dir: &Path);
+
+    /// At daemon shutdown: ask the local runner to shut down too, so its
+    /// agents stop as this computer's own do.
+    fn stop_local_runner(&self);
+
     /// At daemon start: start the connector to every exposed machine that
     /// may still run this backend's agents, so it reconnects in the
     /// background and claims them. Returns the machines started.
@@ -376,6 +624,38 @@ impl RemoteServicesExt for Services {
     fn configure_remote_machines(&self, tailcat_bin: Option<PathBuf>) {
         if let Some(feature) = self.remote_feature() {
             *lock(&feature.tailcat_bin) = tailcat_bin;
+        }
+    }
+
+    fn configure_local_runner(&self, data_dir: &Path) {
+        let Some(feature) = self.remote_feature() else {
+            return;
+        };
+        feature.local_runner.configure(data_dir);
+        if feature.local_runner.paired().is_some() {
+            let svc = self.clone();
+            spawn_until_closed(self.clone(), async move {
+                if let Some(feature) = svc.remote_feature() {
+                    let _ = local_runner::ensure(feature, &svc).await;
+                }
+            });
+        }
+    }
+
+    fn stop_local_runner(&self) {
+        if let Some(feature) = self.remote_feature() {
+            feature.local_runner.stop();
+        }
+    }
+
+    fn use_leased_link_ownership(&self) {
+        if let Some(feature) = self.remote_feature() {
+            *lock(&feature.link_ownership) =
+                Some(Arc::new(intent_node_connections::LeaseLinkOwnership::new(
+                    self.store().clone(),
+                    feature.head_session.0.clone(),
+                    intent_node_connections::LINK_LEASE_TTL,
+                )));
         }
     }
 

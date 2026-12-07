@@ -1,0 +1,1901 @@
+//! Serving one tenant: open it under its lease, build its `Services`, and
+//! start its work under its self-fence (see the crate docs for the order).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use intent_app::tenant::{Admission, ClientConnections, TenantRuntime};
+use intent_app::{RuntimeServicesExt as _, StartupExt as _};
+use intent_core::tenant_fence::{SelfFenceReport, TenantFence, SELF_FENCE_STEP_BUDGET};
+use intent_core::{Error, Result};
+use intent_services::host_exec_stream::HostExecStreamRegistry;
+use intent_services::replica::ReplicaState;
+use intent_services::retention::TenantSweepTiming;
+use intent_services::settings_store_follower::{StoreSettingsFollower, DEFAULT_POLL_INTERVAL};
+use intent_services::{
+    AgentManager, EventBus, Services, SettingsRegistry, StartupCompletionRecovery,
+    StartupResumeCandidates,
+};
+use intent_store::postgres::{
+    LeaseHeld, OpenClaim, PgPool, PostgresOptions, SecretKeyring, TenantId, TenantLeaseKeeper,
+    LEASE_FENCE_MARGIN, LEASE_TTL,
+};
+use intent_store::{OrchestratorOnly, Store, TenantState, TenantStateMove};
+use intent_transport::PrimaryReverseRegistry;
+
+/// How a tenant's lease is held: claimed and renewed for `ttl`, with the
+/// fence firing `margin` before the lease's local deadline when no renewal
+/// succeeded ([`TenantLeaseKeeper::spawn_with_margin`]). Once it fires, each
+/// self-fence step may take `step_budget` before the runner moves on
+/// ([`SELF_FENCE_STEP_BUDGET`] by default, sized to fit `margin`).
+#[derive(Debug, Clone, Copy)]
+pub struct LeaseTiming {
+    pub ttl: Duration,
+    pub margin: Duration,
+    pub step_budget: Duration,
+}
+
+impl Default for LeaseTiming {
+    fn default() -> Self {
+        Self {
+            ttl: LEASE_TTL,
+            margin: LEASE_FENCE_MARGIN,
+            step_budget: SELF_FENCE_STEP_BUDGET,
+        }
+    }
+}
+
+/// One tenant this process serves.
+pub struct ServedTenant {
+    tenant: String,
+    dir: PathBuf,
+    services: Services,
+    secrets: Arc<crate::secrets::TenantSecrets>,
+    bus: EventBus,
+    runtime: TenantRuntime,
+    /// The tenant's reverse registry: installed in `services` before any
+    /// clone of it exists, and shared by its client listeners, so agent
+    /// browser actions reach the desktops those listeners connect.
+    reverse: Arc<PrimaryReverseRegistry>,
+    fence: TenantFence,
+    /// Keeps (renews) the lease; dropping it fires the fence.
+    lease: TenantLeaseKeeper,
+    /// The tenant's agent manager: `services` holds only a weak handle, so
+    /// this one keeps every `agent.*` turn running while the tenant serves.
+    agents: Arc<AgentManager>,
+    /// The tenant's settings follower ([`follow_settings`]): stopped by the
+    /// fence, and joined by [`ServedTenant::drain`] and
+    /// [`ServedTenant::stopped`] before they return.
+    settings_follower: SettingsFollowerSlot,
+    report: Option<tokio::task::JoinHandle<SelfFenceReport>>,
+}
+
+/// The running settings follower, until someone stops it. Whoever stops it
+/// first joins it; a second caller waits on the lock until that join ends,
+/// so every caller returns only once the follower has ended.
+#[derive(Clone, Default)]
+struct SettingsFollowerSlot(Arc<tokio::sync::Mutex<Option<StoreSettingsFollower>>>);
+
+impl SettingsFollowerSlot {
+    async fn stop(&self) {
+        let mut slot = self.0.lock().await;
+        if let Some(mut follower) = slot.take() {
+            follower.shutdown().await;
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.0
+            .try_lock()
+            .map_or(true, |slot| slot.as_ref().is_some_and(|f| !f.is_finished()))
+    }
+}
+
+/// Releases the tenant's machine-run hooks when dropped: they hold the
+/// tenant's `Services`, which hold the machine runs.
+struct ReleaseMachineRuns(Services);
+
+impl Drop for ReleaseMachineRuns {
+    fn drop(&mut self) {
+        self.0.release_machine_runs();
+    }
+}
+
+/// The tenant's work is admitted until its fence fires.
+struct Unfenced(TenantFence);
+
+impl Admission for Unfenced {
+    fn allowed(&self) -> bool {
+        !self.0.is_fenced()
+    }
+}
+
+/// Open tenant `tenant` on `pool` as `instance` and start serving it, with
+/// its files under [`crate::tenant_dir`] of `data_dir`, its secrets in its
+/// Postgres rows, sealed with `keyring` ([`crate::secrets`]), and its
+/// settings in its Postgres row ([`crate::settings`]). Call it on the
+/// multi-thread runtime: the secret and settings stores need it.
+///
+/// # Errors
+/// For an invalid tenant id; `Error::SchemaMismatch` when the schema does
+/// not match this build; `Error::NotOwner` when another instance holds a
+/// live lease (nothing was written); when head's git receive hooks, the
+/// tenant's directory or its settings cannot be set up; when the runtime is
+/// not multi-thread.
+pub async fn serve_tenant(
+    pool: PgPool,
+    tenant: &str,
+    data_dir: &Path,
+    instance: &str,
+    timing: LeaseTiming,
+    keyring: Arc<SecretKeyring>,
+    orchestrator: OrchestratorOnly,
+) -> Result<ServedTenant> {
+    serve_tenant_with(
+        pool,
+        tenant,
+        data_dir,
+        instance,
+        timing,
+        TenantSweepTiming::default(),
+        keyring,
+        orchestrator,
+    )
+    .await
+}
+
+/// [`serve_tenant`], with the tenant's store sweep jobs (event retention and
+/// the idempotency reaper) on `sweeps`' timing.
+///
+/// # Errors
+/// As [`serve_tenant`].
+#[expect(clippy::too_many_arguments)]
+pub async fn serve_tenant_with(
+    pool: PgPool,
+    tenant: &str,
+    data_dir: &Path,
+    instance: &str,
+    timing: LeaseTiming,
+    sweeps: TenantSweepTiming,
+    keyring: Arc<SecretKeyring>,
+    orchestrator: OrchestratorOnly,
+) -> Result<ServedTenant> {
+    match try_serve_tenant_with(
+        pool,
+        tenant,
+        data_dir,
+        instance,
+        timing,
+        sweeps,
+        keyring,
+        orchestrator,
+        ClaimMode::Start,
+    )
+    .await?
+    {
+        Claimed::Served(served) => Ok(*served),
+        Claimed::Held(held) => Err(held.into_error()),
+        Claimed::NotOpen(state) => Err(not_open(tenant, state)),
+    }
+}
+
+/// A start never refuses a tenant's state (it reopens it): an internal
+/// error if one did.
+fn not_open(tenant: &str, state: TenantState) -> Error {
+    Error::Internal(format!(
+        "tenant {tenant}: a start refused the {state} tenant"
+    ))
+}
+
+/// What [`try_serve_tenant`] found.
+pub enum Serving {
+    /// This process serves the tenant (boxed: it is large).
+    Served(Box<ServedTenant>),
+    /// Another instance holds a live lease on the tenant: nothing was
+    /// claimed, written or started.
+    Held(LeaseHeld),
+}
+
+/// [`serve_tenant`], with another instance's live lease as
+/// [`Serving::Held`] instead of `Error::NotOwner`, so a caller can tell
+/// that refusal from a failure after the claim.
+///
+/// # Errors
+/// As [`serve_tenant`], except a live lease.
+pub async fn try_serve_tenant(
+    pool: PgPool,
+    tenant: &str,
+    data_dir: &Path,
+    instance: &str,
+    timing: LeaseTiming,
+    keyring: Arc<SecretKeyring>,
+    orchestrator: OrchestratorOnly,
+) -> Result<Serving> {
+    try_serve_tenant_with(
+        pool,
+        tenant,
+        data_dir,
+        instance,
+        timing,
+        TenantSweepTiming::default(),
+        keyring,
+        orchestrator,
+        ClaimMode::Start,
+    )
+    .await
+    .and_then(|claimed| match claimed {
+        Claimed::Served(served) => Ok(Serving::Served(served)),
+        Claimed::Held(held) => Ok(Serving::Held(held)),
+        Claimed::NotOpen(state) => Err(not_open(tenant, state)),
+    })
+}
+
+/// How [`try_serve_tenant_with`] claims the tenant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClaimMode {
+    /// A start: claim and open the tenant
+    /// (`Store::try_open_postgres_owned`), reopening a closed one.
+    Start,
+    /// A replica's claim of a lease it saw free
+    /// (`Store::try_reclaim_postgres_owned`): claim only an open tenant,
+    /// never moving its state.
+    Reclaim,
+}
+
+/// What [`try_serve_tenant_with`] found: [`Serving`], plus a refused
+/// reclaim.
+enum Claimed {
+    Served(Box<ServedTenant>),
+    Held(LeaseHeld),
+    /// A reclaim found the tenant not open: nothing was claimed, written or
+    /// started.
+    NotOpen(TenantState),
+}
+
+/// Fire `fence` and give the lease back, when an open fails after the
+/// claim and before the tenant's work started: another instance can claim
+/// the tenant at once instead of after the TTL. `error`, for the caller.
+async fn give_back(
+    tenant: &str,
+    fence: &TenantFence,
+    lease: &TenantLeaseKeeper,
+    error: Error,
+) -> Error {
+    fence.fire(format!("the tenant did not open: {error}"));
+    if let Err(release) = lease.release().await {
+        tracing::warn!(tenant, %release, "could not release the tenant lease");
+    }
+    error
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn try_serve_tenant_with(
+    pool: PgPool,
+    tenant: &str,
+    data_dir: &Path,
+    instance: &str,
+    timing: LeaseTiming,
+    sweeps: TenantSweepTiming,
+    keyring: Arc<SecretKeyring>,
+    orchestrator: OrchestratorOnly,
+    mode: ClaimMode,
+) -> Result<Claimed> {
+    let id = TenantId::new(tenant)?;
+    // The tenant's secret store blocks on the multi-thread runtime; refuse
+    // any other before the lease is claimed, so nothing is set up.
+    if tokio::runtime::Handle::current().runtime_flavor()
+        != tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        return Err(Error::Internal(format!(
+            "tenant {tenant}: serving needs the multi-thread Tokio runtime"
+        )));
+    }
+    // Machines push their agents' and homes' work into this head: without
+    // the hooks every push is refused. Fatal on purpose, unlike `intentd`
+    // (which also runs local agents): an orchestrator runs agents only on
+    // machines, so a head that refuses every push cannot serve. Before the
+    // claim, so a failure claims nothing.
+    install_receive_hooks(data_dir)
+        .map_err(|e| Error::Internal(format!("tenant {tenant}: node git receive hooks: {e}")))?;
+    let (store, lease) = match mode {
+        ClaimMode::Start => match Store::try_open_postgres_owned(
+            pool,
+            id,
+            PostgresOptions::default(),
+            instance,
+            timing.ttl,
+            orchestrator,
+        )
+        .await?
+        {
+            Ok(opened) => opened,
+            Err(held) => return Ok(Claimed::Held(held)),
+        },
+        ClaimMode::Reclaim => match Store::try_reclaim_postgres_owned(
+            pool,
+            id,
+            PostgresOptions::default(),
+            instance,
+            timing.ttl,
+            orchestrator,
+        )
+        .await?
+        {
+            OpenClaim::Owned(store, lease) => (*store, lease),
+            OpenClaim::Held(held) => return Ok(Claimed::Held(held)),
+            OpenClaim::NotOpen(state) => return Ok(Claimed::NotOpen(state)),
+        },
+    };
+    let epoch = lease.epoch;
+    let lease = TenantLeaseKeeper::spawn_with_margin(store.clone(), lease, timing.margin);
+    let fence = lease.fence();
+    let dir = crate::tenant_dir(data_dir, tenant);
+    // Until the tenant's work starts, a failure gives the lease back.
+    macro_rules! or_give_back {
+        ($result:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(error) => return Err(give_back(tenant, &fence, &lease, error).await),
+            }
+        };
+    }
+    or_give_back!(std::fs::create_dir_all(&dir)
+        .map_err(|e| Error::Internal(format!("tenant {tenant}: create {}: {e}", dir.display()))));
+    crate::process::probe_cow(dir.join("workspaces"));
+    let bus = EventBus::new(store.clone());
+    let reverse = Arc::new(PrimaryReverseRegistry::new());
+    let secrets = Arc::new(or_give_back!(crate::secrets::TenantSecrets::new(
+        &store, keyring
+    )));
+    let settings = Arc::new(or_give_back!(crate::settings::TenantSettings::new(&store)
+        .and_then(|settings| SettingsRegistry::load_from_store(Arc::new(settings)))));
+    let services = tenant_services(
+        store,
+        bus.clone(),
+        &dir,
+        reverse.clone(),
+        secrets.clone(),
+        settings,
+        None,
+    );
+    let settings_follower = follow_settings(&services, &fence);
+    let mut runner = or_give_back!(intent_services::self_fence::tenant_self_fence(
+        services.clone()
+    )
+    .ok_or_else(|| Error::Internal(format!("tenant {tenant}: the store has no fence"))))
+    .with_step_budget(timing.step_budget);
+    let admission = Unfenced(fence.clone());
+    let recovered = match recover_tenant(&services, &bus, &dir, &fence).await {
+        Ok(recovered) => recovered,
+        Err(failed) => {
+            // Nothing of the tenant's work started: stop what recovery set
+            // up (the agent manager, delete timers it re-armed) and give the
+            // lease back so another instance claims the tenant at once.
+            fence.fire("the tenant's startup recovery failed");
+            if let Some(agents) = failed.agents {
+                agents.shutdown().await;
+            }
+            let _ = runner.stop().await;
+            services.release_machine_runs();
+            if let Err(error) = lease.release().await {
+                tracing::warn!(tenant, %error, "could not release the tenant lease");
+            }
+            return Err(Error::Internal(format!(
+                "tenant {tenant}: startup recovery: {}",
+                failed.error
+            )));
+        }
+    };
+    let resume = prepare_resume(&services, &fence).await;
+    if !fence.is_fenced() {
+        crate::tenant_watch::restore_repository_binding(&services).await;
+    }
+    let runtime = TenantRuntime::start_with_sweeps(
+        &services,
+        &dir,
+        &admission,
+        &admission,
+        &mut runner,
+        sweeps,
+    )
+    .await;
+    if let Some(reap) = spawn_idle_reap(&services, &recovered.agents, &admission) {
+        runner.adopt_task(reap);
+    }
+    if !fence.is_fenced() {
+        crate::mcp::start_tenant_mcp(&services, &mut runner);
+    }
+    crate::tenant_watch::start(&services, &bus, &admission, &mut runner);
+    // Owned, so released once every fence step ran: the stops run
+    // concurrently and may still settle machine runs through the hooks.
+    runner.own(ReleaseMachineRuns(services.clone()));
+    if let Some(completions) = recovered.completions {
+        // Deliver what finished while no one served the tenant, off the
+        // open path. Machines receive the wakes; no client needs to be
+        // connected for them.
+        runtime.reconcile_completions(&services, completions);
+    }
+    if let Some(candidates) = resume {
+        runtime.resume_interrupted(&services, candidates);
+    }
+    tracing::info!(tenant, instance, epoch, "serving the tenant");
+    Ok(Claimed::Served(Box::new(ServedTenant {
+        tenant: tenant.to_owned(),
+        dir,
+        services,
+        secrets,
+        bus,
+        runtime,
+        reverse,
+        fence,
+        lease,
+        agents: recovered.agents,
+        settings_follower,
+        report: Some(runner.spawn()),
+    })))
+}
+
+/// Why [`recover_tenant`] failed, and the agent manager it had attached
+/// by then, for the caller to stop.
+struct RecoveryFailed {
+    error: Error,
+    agents: Option<Arc<AgentManager>>,
+}
+
+/// What [`recover_tenant`] restored.
+struct Recovered {
+    /// The tenant's agent manager (the strong handle: `Services` holds a
+    /// weak one).
+    agents: Arc<AgentManager>,
+    /// The completion bookkeeping to reconcile once the tenant serves;
+    /// `None` once the fence fired.
+    completions: Option<StartupCompletionRecovery>,
+}
+
+/// The agent state a restart left in the tenant's store, restored before
+/// its work starts, in `intentd`'s order (`cmd_serve_owned`): the boot
+/// settings migrations and provider profile cleanups, the agent manager
+/// (so `agent.*` turns run, on machines too), stale session flags, the
+/// machine connector's tailcat binary, deletes a previous owner stopped
+/// part-way, the agent send queues, stop redeliveries, and the completion
+/// bookkeeping. Each step is skipped once `fence` fired; the steps
+/// `intentd` treats as startup failures (the settings migrations, the
+/// queues) fail the open, with the agent manager attached so far.
+async fn recover_tenant(
+    services: &Services,
+    bus: &EventBus,
+    dir: &Path,
+    fence: &TenantFence,
+) -> std::result::Result<Recovered, RecoveryFailed> {
+    if services.refuse_owner_start("recover_tenant") {
+        return Err(RecoveryFailed {
+            error: Error::Internal("a replica recovers no tenant state".into()),
+            agents: None,
+        });
+    }
+    if let Some(registry) = services.settings_registry() {
+        intent_services::run_boot_settings_migrations(&registry, services.store())
+            .await
+            .map_err(|error| RecoveryFailed {
+                error,
+                agents: None,
+            })?;
+    }
+    // Remove secrets journaled by an interrupted profile create/delete.
+    services.sweep_provider_profile_secrets().await;
+    services.migrate_remote_choices().await;
+    let agents = intent_app::agents::start_agent_manager(
+        services,
+        bus,
+        intent_app::agents::AgentManagerSetup {
+            data_dir: dir,
+            chief_cwd_root: chief_cwd_root(dir),
+            process_cap: intent_app::agents::process_cap(&services.effective_settings()),
+            policy_override: None,
+        },
+    );
+    tracing::info!(process_cap = agents.registry().cap(), "agent manager ready");
+    let live = || !fence.is_fenced();
+    if live() {
+        // Agent sessions are process-local: every active flag a previous
+        // owner left is stale, and so is every in-flight status.
+        match services.store().reset_all_active_flags().await {
+            Ok(0) => {}
+            Ok(reset) => tracing::warn!(reset, "reset stale is_active=1 flags on startup"),
+            Err(e) => tracing::warn!(error = %e, "is_active reset failed"),
+        }
+        match services.heal_stale_agent_sessions().await {
+            Ok(0) => {}
+            Ok(healed) => {
+                tracing::info!(healed, "healed stale in-flight agent sessions on startup");
+            }
+            Err(e) => tracing::warn!(error = %e, "stale agent session heal sweep failed"),
+        }
+        // Usage-stats activity counters (§5.36) start for this tenant now:
+        // stamp its tracked-since date when absent. Best-effort.
+        services.ensure_usage_activity_tracked_since().await;
+    }
+    // Machines with only a tailcat route are dialed through this binary.
+    // Set before the pending-delete sweep, whose deletes send machines
+    // their final stops.
+    services.configure_remote_machines(Some(intent_core::tailcat::resolve_tailcat_bin()));
+    // Any process of the tenant may own a machine link: each link holds its
+    // own store lease, which fences the previous holder's link writes.
+    services.use_leased_link_ownership();
+    if live() {
+        if let Err(error) = services.finish_pending_deletes(|| fence.is_fenced()).await {
+            tracing::warn!(%error, "pending delete sweep failed");
+        }
+        match services.rearm_delete_graces().await {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "re-armed stored delete deadlines"),
+            Err(error) => tracing::warn!(%error, "re-arming stored delete deadlines failed"),
+        }
+        let queued = match intent_app::agents::restore_startup_queues(services).await {
+            Ok(queued) => queued,
+            Err(error) => {
+                return Err(RecoveryFailed {
+                    error,
+                    agents: Some(agents),
+                })
+            }
+        };
+        if queued > 0 {
+            tracing::info!(queued, "rehydrated persisted agent queue messages");
+        }
+    }
+    if live() {
+        match agents.rehydrate_stop_redeliveries().await {
+            Ok(0) => {}
+            Ok(rehydrated) => tracing::info!(
+                rehydrated,
+                "rehydrated persisted stop-redelivery payloads on startup"
+            ),
+            Err(e) => tracing::warn!(error = %e, "stop-redelivery rehydration failed"),
+        }
+    }
+    let completions = if live() {
+        Some(services.prepare_startup_completion_recovery().await)
+    } else {
+        None
+    };
+    Ok(Recovered {
+        agents,
+        completions,
+    })
+}
+
+/// The interrupted agents this claim resumes once the tenant serves,
+/// captured before any client is served (so none offers them for a manual
+/// resume): none when `agents.resumeInterruptedOnStart` is `off` or the
+/// fence fired. Each resume claims its agent's row under the lease, so an
+/// instance that lost the tenant resumes nothing the new owner resumes.
+async fn prepare_resume(
+    services: &Services,
+    fence: &TenantFence,
+) -> Option<StartupResumeCandidates> {
+    if services.refuse_owner_start("prepare_resume") {
+        return None;
+    }
+    let setting = services
+        .effective_settings()
+        .agents
+        .resume_interrupted_on_start;
+    let resume = intent_app::resume::resume_on_claim(setting);
+    tracing::info!(
+        setting = setting.as_str(),
+        resume,
+        "interrupted-agent resume decision"
+    );
+    if !resume || fence.is_fenced() {
+        return None;
+    }
+    match services.prepare_startup_resume().await {
+        Ok(candidates) => Some(candidates),
+        Err(error) => {
+            tracing::error!(%error, "resume on claim: failed to list interrupted agents");
+            None
+        }
+    }
+}
+
+/// The tenant's idle agent reap loop (`agents.idleReapMinutes` of its
+/// `config.toml`), as `intentd` reaps its own, for the fence to stop; `None`
+/// when reaping is off or the fence fired. An orchestrator runs no agent
+/// itself, so there is no memory budget to drain: this reaps agents idle on
+/// machines.
+fn spawn_idle_reap(
+    services: &Services,
+    agents: &Arc<AgentManager>,
+    admission: &impl Admission,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !admission.allowed() || services.refuse_owner_start("spawn_idle_reap") {
+        return None;
+    }
+    let minutes = services.effective_settings().agents.idle_reap_minutes;
+    intent_app::agents::spawn_idle_reap_loop(agents.clone(), minutes, false)
+}
+
+/// The tenant's chief cwd, as [`tenant_services`] configures it.
+fn chief_cwd_root(dir: &Path) -> PathBuf {
+    intent_core::chief_cwd_root(dir)
+}
+
+/// Install head's git receive hooks under `data_dir`, once per process
+/// (`intent_git::node_git::configure_receive_hooks`, as `intentd` does at
+/// start). The hooks are process-wide and the same for every tenant, so
+/// only the first open installs them: installing clears the hooks
+/// directory first, and a push running then would see no `update` hook and
+/// land unchecked. Later opens (any `data_dir`) keep the first install;
+/// every push re-verifies it and reinstalls it in place when altered. A
+/// failed install is retried by the next open.
+fn install_receive_hooks(data_dir: &Path) -> Result<()> {
+    static INSTALLED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut installed = INSTALLED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !*installed {
+        intent_git::node_git::configure_receive_hooks(data_dir)?;
+        *installed = true;
+    }
+    Ok(())
+}
+
+/// Follow the tenant's settings for other processes' writes until its
+/// fence fires ([`intent_services::settings_store_follower`]).
+fn follow_settings(services: &Services, fence: &TenantFence) -> SettingsFollowerSlot {
+    let slot = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
+        StoreSettingsFollower::start(services.clone(), DEFAULT_POLL_INTERVAL),
+    ))));
+    let fence = fence.clone();
+    let stopper = slot.clone();
+    tokio::spawn(async move {
+        fence.fenced().await;
+        stopper.stop().await;
+    });
+    slot
+}
+
+/// The tenant's `Services` over `bus`: every path under `dir`, in
+/// orchestrator mode, dispatching to clients through `reverse`, with
+/// `settings` as its settings registry (the tenant's Postgres row in
+/// [`serve_tenant`]) and `secrets` as the store every secret reader and
+/// writer uses (the tenant's Postgres rows in [`serve_tenant`]). The GitLab
+/// credential pair, which `Services` keeps in a concrete
+/// `FileSecretStore` handle, goes to `secrets` too (`with_backend`): never
+/// a file, and never the process-wide default.
+fn tenant_services(
+    store: Store,
+    bus: EventBus,
+    dir: &Path,
+    reverse: Arc<PrimaryReverseRegistry>,
+    secrets: Arc<dyn intent_services::SecretStore>,
+    settings: Arc<SettingsRegistry>,
+    replica: Option<ReplicaState>,
+) -> Services {
+    let hooks_max_per_agent = settings.snapshot().effective.hooks.max_per_agent;
+    // The handle's identity only: nothing reads or writes this path.
+    let gitlab_pair = intent_core::FileSecretStore::with_backend(
+        dir.join("gitlab-pair (tenant secrets)"),
+        secrets.clone(),
+    );
+    let mut services = Services::new_with_secret_file(store, gitlab_pair);
+    // Before the feature crates see the `Services`: every clone they keep is
+    // a replica's too.
+    if let Some(replica) = replica {
+        services = services.with_replica(replica);
+    }
+    let services = intent_app::compose(
+        services
+            .with_event_bus(bus)
+            .with_reverse_dispatch(reverse)
+            .with_settings_registry(settings)
+            .with_hooks_max_per_agent(hooks_max_per_agent)
+            .with_secret_store(secrets)
+            .with_workspaces_root(dir.join("workspaces"))
+            .with_assets_root(dir.join("assets"))
+            .with_chief_cwd_root(chief_cwd_root(dir))
+            .with_models_cache_dir(dir)
+            .with_provider_profiles_dir(dir)
+            .with_apps_dir(dir)
+            .with_script_output_dir(dir)
+            .with_orchestrator_mode(true),
+    );
+    // No process starts on this host for a tenant: its hub refuses stdio
+    // MCP servers (`crate::mcp`).
+    services.mcp_hub().refuse_stdio();
+    services
+}
+
+/// How a replica ([`serve_replica`]) follows its tenant: it re-reads the
+/// tenant lease's holder and the tenant state every `poll`.
+#[derive(Debug, Clone, Copy)]
+pub struct ReplicaTiming {
+    pub poll: Duration,
+}
+
+impl Default for ReplicaTiming {
+    fn default() -> Self {
+        Self {
+            poll: crate::CLAIM_POLL,
+        }
+    }
+}
+
+/// One tenant this process serves as a replica ([`serve_replica`]): only
+/// what serving its clients takes. It holds no lease, fence, tenant
+/// runtime or agent manager, so none can be started through it.
+pub struct ServedReplica {
+    tenant: String,
+    dir: PathBuf,
+    services: Services,
+    secrets: Arc<crate::secrets::TenantSecrets>,
+    bus: EventBus,
+    reverse: Arc<PrimaryReverseRegistry>,
+    connections: ClientConnections,
+    /// Adopt-only: a replica's `Services` run no settings hooks
+    /// (`Services::apply_external_settings_change`).
+    settings_follower: SettingsFollowerSlot,
+    /// The lease watcher's latest reads.
+    holder: tokio::sync::watch::Receiver<Option<String>>,
+    state: tokio::sync::watch::Receiver<TenantState>,
+    /// The lease watcher; aborted by [`ServedReplica::shutdown`] and on drop.
+    watcher: tokio::task::AbortHandle,
+    /// The client listeners [`ServedReplica::listen`] started, stopped
+    /// first by [`ServedReplica::shutdown`].
+    #[cfg(unix)]
+    listeners: Arc<std::sync::Mutex<Vec<crate::listen::ListenersStop>>>,
+}
+
+impl Drop for ServedReplica {
+    fn drop(&mut self) {
+        self.watcher.abort();
+    }
+}
+
+/// [`serve_replica_with`] on the default [`ReplicaTiming`].
+///
+/// # Errors
+/// As [`serve_replica_with`].
+pub async fn serve_replica(
+    pool: PgPool,
+    tenant: &str,
+    data_dir: &Path,
+    instance: &str,
+    keyring: Arc<SecretKeyring>,
+    orchestrator: OrchestratorOnly,
+) -> Result<ServedReplica> {
+    serve_replica_with(
+        pool,
+        tenant,
+        data_dir,
+        instance,
+        keyring,
+        orchestrator,
+        ReplicaTiming::default(),
+    )
+    .await
+}
+
+/// Serve tenant `tenant` as a replica (stage D; the orchestrator's
+/// `INTENTD_ORCHESTRATOR_REPLICA`): another instance holds its lease, and
+/// this process serves its clients beside it, dispatching every router call
+/// inside the request-write scope. It opens a request store
+/// handle (`Store::open_postgres_request`: no claim, and owner-only store
+/// work refuses it), and builds the tenant's `Services` as
+/// [`serve_tenant`] does, marked as a replica, with an adopt-only settings
+/// follower and a lease watcher that re-reads the lease holder and the
+/// tenant state every `timing.poll`. It starts none of the tenant's owner
+/// work: no receive hooks, recovery, agent manager, resume, registries,
+/// loops, sweeps, machine links, MCP servers or tenant watchers; each of
+/// those starters also does nothing on a replica's `Services`.
+///
+/// # Errors
+/// For an invalid tenant id; `Error::SchemaMismatch` when the schema does
+/// not match this build; when the tenant's directory, secrets or settings
+/// cannot be set up or its lease and state cannot be read; when the
+/// runtime is not multi-thread.
+pub async fn serve_replica_with(
+    pool: PgPool,
+    tenant: &str,
+    data_dir: &Path,
+    instance: &str,
+    keyring: Arc<SecretKeyring>,
+    orchestrator: OrchestratorOnly,
+    timing: ReplicaTiming,
+) -> Result<ServedReplica> {
+    let id = TenantId::new(tenant)?;
+    if tokio::runtime::Handle::current().runtime_flavor()
+        != tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        return Err(Error::Internal(format!(
+            "tenant {tenant}: serving needs the multi-thread Tokio runtime"
+        )));
+    }
+    let store =
+        Store::open_postgres_request(pool, id, PostgresOptions::default(), orchestrator).await?;
+    let holder = store.tenant_lease_holder().await?;
+    let state = store.tenant_state().await?;
+    let dir = crate::tenant_dir(data_dir, tenant);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| Error::Internal(format!("tenant {tenant}: create {}: {e}", dir.display())))?;
+    let bus = EventBus::new(store.clone());
+    let reverse = Arc::new(PrimaryReverseRegistry::new());
+    let secrets = Arc::new(crate::secrets::TenantSecrets::new(&store, keyring)?);
+    let settings = Arc::new(SettingsRegistry::load_from_store(Arc::new(
+        crate::settings::TenantSettings::new(&store)?,
+    ))?);
+    let (holder_tx, holder_rx) = tokio::sync::watch::channel(holder.clone());
+    let (state_tx, state_rx) = tokio::sync::watch::channel(state);
+    let replica = ReplicaState::new(holder_rx.clone());
+    let services = tenant_services(
+        store.clone(),
+        bus.clone(),
+        &dir,
+        reverse.clone(),
+        secrets.clone(),
+        settings,
+        Some(replica.clone()),
+    );
+    let settings_follower = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
+        StoreSettingsFollower::start(services.clone(), DEFAULT_POLL_INTERVAL),
+    ))));
+    let watcher = tokio::spawn(watch_lease(
+        store,
+        tenant.to_owned(),
+        timing.poll,
+        holder_tx,
+        state_tx,
+        replica,
+    ))
+    .abort_handle();
+    tracing::info!(
+        tenant,
+        instance,
+        lease_holder = holder.as_deref().unwrap_or("none"),
+        "serving the tenant as a replica"
+    );
+    Ok(ServedReplica {
+        tenant: tenant.to_owned(),
+        dir,
+        services,
+        secrets,
+        bus,
+        reverse,
+        connections: ClientConnections::default(),
+        settings_follower,
+        holder: holder_rx,
+        state: state_rx,
+        watcher,
+        #[cfg(unix)]
+        listeners: Arc::default(),
+    })
+}
+
+/// The replica's lease watcher: every `poll`, read the tenant lease's live
+/// holder, then the tenant state, and publish each change, the state first;
+/// a holder read whose state read failed is not published.
+/// A clean stop of the owner closes the tenant before it releases the
+/// lease, so a holder of `None` is never published ahead of the `Closed`
+/// read with it ([`ServedReplica::lease_freed`] relies on that). A failed
+/// read is logged and keeps the last value. Runs until the replica aborts
+/// it ([`ServedReplica::shutdown`], or its drop).
+///
+/// Each poll also logs the replica's totals at TRACE (target
+/// [`REPLICA_TOTALS_TARGET`]): what its scopes did, its refused owner
+/// starts, and the runtime's live tasks. The two-process e2e reads them
+/// from outside the process; nothing else does.
+async fn watch_lease(
+    store: Store,
+    tenant: String,
+    poll: Duration,
+    holder: tokio::sync::watch::Sender<Option<String>>,
+    state: tokio::sync::watch::Sender<TenantState>,
+    replica: ReplicaState,
+) {
+    loop {
+        tokio::time::sleep(poll).await;
+        log_replica_totals(&tenant, &replica);
+        let read_holder = store.tenant_lease_holder().await;
+        let read_state = store.tenant_state().await;
+        match &read_state {
+            &Ok(now) => {
+                state.send_if_modified(|was| {
+                    if *was == now {
+                        return false;
+                    }
+                    tracing::info!(tenant, state = %now, "replica: the tenant state changed");
+                    *was = now;
+                    true
+                });
+            }
+            Err(error) => {
+                tracing::warn!(tenant, %error, "replica: could not read the tenant state");
+            }
+        }
+        match read_holder {
+            // Never a holder without the state read with it: a free lease
+            // with a stale `Open` would read as a crashed owner's.
+            Ok(_) if read_state.is_err() => {}
+            Ok(now) => {
+                holder.send_if_modified(|was| {
+                    if *was == now {
+                        return false;
+                    }
+                    tracing::info!(
+                        tenant,
+                        lease_holder = now.as_deref().unwrap_or("none"),
+                        "the tenant lease holder changed"
+                    );
+                    *was = now;
+                    true
+                });
+            }
+            Err(error) => {
+                tracing::warn!(tenant, %error, "replica: could not read the tenant lease");
+            }
+        }
+    }
+}
+
+/// The tracing target of a replica's per-poll totals ([`watch_lease`]).
+pub const REPLICA_TOTALS_TARGET: &str = "intentd_orchestrator::replica_totals";
+
+/// Log `replica`'s totals at TRACE: off unless [`REPLICA_TOTALS_TARGET`] is
+/// enabled, so the reads below are skipped in production.
+fn log_replica_totals(tenant: &str, replica: &ReplicaState) {
+    if !tracing::enabled!(target: REPLICA_TOTALS_TARGET, tracing::Level::TRACE) {
+        return;
+    }
+    let totals = replica.scope_totals();
+    tracing::trace!(
+        target: REPLICA_TOTALS_TARGET,
+        tenant,
+        dispatches = totals.dispatches(),
+        writes_opened = totals.writes_opened(),
+        owner_writes = totals.owner_writes(),
+        owner_local = totals.owner_local(),
+        refused_starts = replica.refused_starts(),
+        alive_tasks = tokio::runtime::Handle::current().metrics().num_alive_tasks(),
+        "replica totals"
+    );
+}
+
+/// What [`ServedReplica::try_claim`] did.
+pub enum Reclaim {
+    /// This process claimed the tenant and serves it as its owner (boxed:
+    /// it is large). The replica still serves: stop it
+    /// ([`ServedReplica::shutdown`], its listeners first), then start the
+    /// owner's listeners.
+    Owner(Box<ServedTenant>),
+    /// Another instance holds a live lease: nothing was claimed, written or
+    /// started. Keep serving as a replica.
+    Held(LeaseHeld),
+    /// The open failed before this process claimed anything: keep serving
+    /// as a replica and try again later.
+    Retry(Error),
+    /// The tenant is not open: its owner closed it on purpose (a clean
+    /// stop) after the lease watcher's read, or is closing it (`Closing`:
+    /// a stop that hung or crashed mid-close, its lease lapsed). Nothing was
+    /// claimed, written or started, and the tenant stays as it is: a
+    /// replica never moves the tenant's state. Stop the replica, as a closed
+    /// tenant does; a fresh start (a supervisor's restart) reopens it.
+    NotOpen(TenantState),
+    /// The open failed after this process claimed the tenant. The claim's
+    /// fence fired and the lease was given back (or, when the release
+    /// failed, lapses after its TTL). The replica's request handle shares
+    /// the fired claim, so it can no longer write: stop the replica.
+    Failed(Error),
+}
+
+impl Reclaim {
+    /// One line for logs and test failures.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Owner(owner) => format!("claimed: serving {} as its owner", owner.tenant()),
+            Self::Held(held) => format!("held by {} until {}", held.owner, held.expires_at),
+            Self::Retry(error) => format!("not claimed: {error}"),
+            Self::NotOpen(state) => format!("not claimed: the tenant is {state}"),
+            Self::Failed(error) => format!("claimed, then failed: {error}"),
+        }
+    }
+}
+
+impl ServedReplica {
+    /// The tenant id.
+    #[must_use]
+    pub fn tenant(&self) -> &str {
+        &self.tenant
+    }
+
+    /// Where the replica keeps the tenant's files.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The tenant's `Services`, marked as a replica.
+    #[must_use]
+    pub fn services(&self) -> &Services {
+        &self.services
+    }
+
+    /// The secret store the `Services` were built with.
+    #[must_use]
+    pub fn secrets(&self) -> &Arc<crate::secrets::TenantSecrets> {
+        &self.secrets
+    }
+
+    /// The replica's event bus: only its own clients see its events.
+    #[must_use]
+    pub fn bus(&self) -> &EventBus {
+        &self.bus
+    }
+
+    /// The tenant lease's holder as the lease watcher last read it; `None`
+    /// while no live lease exists.
+    #[must_use]
+    pub fn lease_holder(&self) -> Option<String> {
+        self.holder.borrow().clone()
+    }
+
+    /// The tenant state as the lease watcher last read it.
+    #[must_use]
+    pub fn tenant_state(&self) -> TenantState {
+        *self.state.borrow()
+    }
+
+    /// Resolves once the tenant is closed (`TenantState::Closed`), or once
+    /// the lease watcher stopped.
+    pub fn closed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut state = self.state.clone();
+        async move {
+            let _ = state.wait_for(|state| *state == TenantState::Closed).await;
+        }
+    }
+
+    /// Resolves once the lease watcher reads no live lease on the tenant
+    /// while it is not closed: its owner crashed or lost the lease and left
+    /// the tenant open, so this replica may claim it ([`Self::try_claim`]).
+    /// A closed tenant (a clean stop of its owner) is never reported free:
+    /// [`Self::closed`] stops the replica instead. Also resolves once the
+    /// lease watcher stopped (the replica stopped): the caller then finds
+    /// no replica to claim for.
+    pub fn lease_freed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut holder = self.holder.clone();
+        let state = self.state.clone();
+        async move {
+            loop {
+                if holder.wait_for(Option::is_none).await.is_err() {
+                    return;
+                }
+                // The watcher publishes the state before the holder.
+                if *state.borrow() != TenantState::Closed {
+                    return;
+                }
+                if holder.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Try to claim the tenant ([`try_serve_tenant`]) once its lease is
+    /// free ([`Self::lease_freed`]) and, on a win, serve it as its owner,
+    /// built as a normal start builds it: the owner's work starts only
+    /// after the claim. The replica keeps serving meanwhile; its request
+    /// handle shares this process's claim, so from the claim on its writes
+    /// compare the owner, as the owner's do. See [`Reclaim`] for what the
+    /// caller does next.
+    pub async fn try_claim(
+        &self,
+        pool: PgPool,
+        data_dir: &Path,
+        instance: &str,
+        timing: LeaseTiming,
+        keyring: Arc<SecretKeyring>,
+        orchestrator: OrchestratorOnly,
+    ) -> Reclaim {
+        tracing::info!(
+            tenant = self.tenant,
+            instance,
+            "the tenant lease is free: claiming it"
+        );
+        match try_serve_tenant_with(
+            pool,
+            &self.tenant,
+            data_dir,
+            instance,
+            timing,
+            TenantSweepTiming::default(),
+            keyring,
+            orchestrator,
+            ClaimMode::Reclaim,
+        )
+        .await
+        {
+            Ok(Claimed::Served(owner)) => {
+                tracing::info!(
+                    tenant = self.tenant,
+                    instance,
+                    "the replica claimed the tenant: serving it as its owner"
+                );
+                Reclaim::Owner(owner)
+            }
+            Ok(Claimed::Held(held)) => {
+                tracing::info!(
+                    tenant = self.tenant,
+                    owner = %held.owner,
+                    "another instance claimed the tenant first: still a replica"
+                );
+                Reclaim::Held(held)
+            }
+            Ok(Claimed::NotOpen(state)) => {
+                tracing::warn!(
+                    tenant = self.tenant,
+                    %state,
+                    "the tenant is not open: the replica claims nothing and stops serving it"
+                );
+                Reclaim::NotOpen(state)
+            }
+            // The claim slot is the process's: set only by a claim.
+            Err(error) if self.services.store().tenant_fence().is_some() => {
+                tracing::error!(
+                    tenant = self.tenant,
+                    %error,
+                    "the claimed tenant did not open: the replica stops serving it"
+                );
+                Reclaim::Failed(error)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    tenant = self.tenant,
+                    %error,
+                    "could not claim the tenant: still a replica"
+                );
+                Reclaim::Retry(error)
+            }
+        }
+    }
+
+    /// Whether the settings follower is still running.
+    #[must_use]
+    pub fn settings_follower_running(&self) -> bool {
+        self.settings_follower.running()
+    }
+
+    /// Start the tenant's client listeners on this replica
+    /// ([`crate::listen`]), as [`ServedTenant::listen`] does. They stop, and
+    /// their connections close, once the tenant is closed.
+    ///
+    /// # Errors
+    /// As [`crate::listen::start_client_listeners`].
+    #[cfg(unix)]
+    pub async fn listen(
+        &self,
+        config: &crate::listen::ListenConfig,
+    ) -> std::result::Result<crate::listen::ClientListeners, String> {
+        self.listen_with_public_hosts(config, Vec::new()).await
+    }
+
+    /// [`Self::listen`], with invite links naming `public_hosts`.
+    ///
+    /// # Errors
+    /// As [`crate::listen::start_client_listeners`].
+    #[cfg(unix)]
+    pub async fn listen_with_public_hosts(
+        &self,
+        config: &crate::listen::ListenConfig,
+        public_hosts: Vec<String>,
+    ) -> std::result::Result<crate::listen::ClientListeners, String> {
+        let listeners = crate::listen::start_client_listeners_with_public_hosts(
+            config,
+            &self.services,
+            &self.bus,
+            self.reverse.clone(),
+            &self.connections,
+            public_hosts,
+        )
+        .await?;
+        let closed = self.closed();
+        let stop = listeners.stopper();
+        self.listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(stop.clone());
+        let connections = self.connections.clone();
+        let tenant = self.tenant.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = closed => {
+                    let closed = connections.close_all();
+                    stop.stop().await;
+                    tracing::info!(tenant, closed, "the tenant is closed: the replica's client listeners stopped");
+                }
+                () = stop.stopped() => {}
+            }
+        });
+        Ok(listeners)
+    }
+
+    /// Stop the replica: stop its client listeners and close their
+    /// connections, stop its settings follower and lease watcher, end its
+    /// PTYs and host commands, then drain its store writers. There is no
+    /// lease to release.
+    pub fn shutdown(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        #[cfg(unix)]
+        let listeners: Vec<_> = self
+            .listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        let tenant = self.tenant.clone();
+        let services = self.services.clone();
+        let connections = self.connections.clone();
+        let follower = self.settings_follower.clone();
+        let watcher = self.watcher.clone();
+        async move {
+            // No new client once the drain starts.
+            #[cfg(unix)]
+            for stop in listeners {
+                stop.stop().await;
+            }
+            let closed = connections.close_all();
+            follower.stop().await;
+            watcher.abort();
+            services.shutdown_pty_sessions().await;
+            services.host_exec_runtime().shutdown().await;
+            services.shutdown_store_writers().await;
+            tracing::info!(tenant, closed, "stopped serving the tenant as a replica");
+        }
+    }
+}
+
+impl ServedTenant {
+    /// The tenant id.
+    #[must_use]
+    pub fn tenant(&self) -> &str {
+        &self.tenant
+    }
+
+    /// Where the tenant keeps its files.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The tenant's `Services`.
+    #[must_use]
+    pub fn services(&self) -> &Services {
+        &self.services
+    }
+
+    /// The secret store the tenant's `Services` were built with: its
+    /// Postgres rows.
+    #[must_use]
+    pub fn secrets(&self) -> &Arc<crate::secrets::TenantSecrets> {
+        &self.secrets
+    }
+
+    /// The tenant's agent manager.
+    #[must_use]
+    pub fn agents(&self) -> &Arc<AgentManager> {
+        &self.agents
+    }
+
+    /// The tenant's event bus.
+    #[must_use]
+    pub fn bus(&self) -> &EventBus {
+        &self.bus
+    }
+
+    /// Start the tenant's client listeners ([`crate::listen`]): every
+    /// connection joins the tenant's client connections, which its fence
+    /// closes.
+    ///
+    /// # Errors
+    /// As [`crate::listen::start_client_listeners`].
+    ///
+    /// The listeners stop (and unbind) once the tenant's fence fires, so
+    /// clients stop reaching a process that no longer serves the tenant.
+    #[cfg(unix)]
+    pub async fn listen(
+        &self,
+        config: &crate::listen::ListenConfig,
+    ) -> std::result::Result<crate::listen::ClientListeners, String> {
+        self.listen_with_public_hosts(config, Vec::new()).await
+    }
+
+    /// [`Self::listen`], with invite links naming `public_hosts`
+    /// ([`crate::listen::PUBLIC_HOSTS_ENV`]).
+    ///
+    /// # Errors
+    /// As [`crate::listen::start_client_listeners`].
+    #[cfg(unix)]
+    pub async fn listen_with_public_hosts(
+        &self,
+        config: &crate::listen::ListenConfig,
+        public_hosts: Vec<String>,
+    ) -> std::result::Result<crate::listen::ClientListeners, String> {
+        let listeners = crate::listen::start_client_listeners_with_public_hosts(
+            config,
+            &self.services,
+            &self.bus,
+            self.reverse.clone(),
+            self.runtime.connections(),
+            public_hosts,
+        )
+        .await?;
+        let fence = self.fence.clone();
+        let stop = listeners.stopper();
+        let tenant = self.tenant.clone();
+        // Ends with the listeners, whichever comes first.
+        tokio::spawn(async move {
+            tokio::select! {
+                () = fence.fenced() => {
+                    stop.stop().await;
+                    tracing::info!(tenant, "the tenant is fenced: its client listeners stopped");
+                }
+                () = stop.stopped() => {}
+            }
+        });
+        Ok(listeners)
+    }
+
+    /// The tenant's running work.
+    #[must_use]
+    pub fn runtime(&self) -> &TenantRuntime {
+        &self.runtime
+    }
+
+    /// The fence of the tenant's claim.
+    #[must_use]
+    pub fn fence(&self) -> &TenantFence {
+        &self.fence
+    }
+
+    /// The tenant lease's keeper.
+    #[must_use]
+    pub fn lease(&self) -> &TenantLeaseKeeper {
+        &self.lease
+    }
+
+    /// Drain the tenant's work as `intentd` drains its own on shutdown
+    /// ([`intent_app::shutdown`]), while its writes still land: close its
+    /// client connections and admission, let its job runner stop (its runs
+    /// release their job leases), join its startup reconcile, stop its
+    /// PTYs and host commands, record its running turns as interrupted,
+    /// stop its agent deliveries and loops, then drain its store writers. Run it
+    /// before firing the fence of a graceful stop; it does nothing once
+    /// the fence fired (every write is refused by then). `streams` are the
+    /// process's host command streams: pass them only when the process
+    /// stops.
+    pub fn drain(
+        &self,
+        streams: Option<&'static HostExecStreamRegistry>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let tenant = self.tenant.clone();
+        let fence = self.fence.clone();
+        let services = self.services.clone();
+        let agents = self.agents.clone();
+        let connections = self.runtime.connections().clone();
+        let reconcile = self.runtime.drain_reconcile();
+        let jobs = self.runtime.stop_job_runner(&self.services);
+        let loops = self.runtime.stop_loops();
+        let settings_follower = self.settings_follower.clone();
+        async move {
+            if fence.is_fenced() {
+                settings_follower.stop().await;
+                return;
+            }
+            let closed = connections.close_all();
+            intent_app::shutdown::close_admission(&services, &agents, streams);
+            // No settings adoption runs past the drain.
+            settings_follower.stop().await;
+            // The job runner ends on its own, its runs releasing their job
+            // leases, before anything aborts it (`loops` below): the next
+            // owner takes those jobs at once.
+            jobs.await;
+            // Before the checkpoint: no startup sweep starts work after it.
+            reconcile.await;
+            services.shutdown_pty_sessions().await;
+            intent_app::shutdown::stop_host_commands(&services, streams).await;
+            intent_app::shutdown::checkpoint_agents(&services, &agents, |_| {}).await;
+            loops.await;
+            services.shutdown_store_writers().await;
+            tracing::info!(tenant, closed, "drained the tenant's work");
+        }
+    }
+
+    /// Close the tenant for a graceful stop (`TenantState::Closing`), after
+    /// [`Self::drain`] and before firing the fence: a write in flight
+    /// commits, and every later write of any process is refused
+    /// (`Error::TenantClosed`) while its work stops. It does nothing once
+    /// the fence fired (the lease may be another process's by then). A
+    /// failure is logged: the fence still refuses this process's writes.
+    pub fn close(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let tenant = self.tenant.clone();
+        let fence = self.fence.clone();
+        let store = self.services.store().clone();
+        async move {
+            if fence.is_fenced() {
+                return;
+            }
+            match store.move_tenant_state(TenantState::Closing).await {
+                Ok(moved) if moved.reached(TenantState::Closing) => tracing::info!(
+                    tenant,
+                    last_row_seq = moved.last_row_seq,
+                    "the tenant is closing"
+                ),
+                Ok(moved) => tracing::warn!(
+                    tenant,
+                    state = %moved.state,
+                    "the tenant was already closed; it stays closed"
+                ),
+                Err(error) => tracing::warn!(tenant, %error, "could not close the tenant"),
+            }
+        }
+    }
+
+    /// Mark the tenant closed (`TenantState::Closed`) once its work
+    /// stopped ([`Self::stopped`]), before its lease is released. Only from
+    /// `closing`: a tenant reopened meanwhile stays open.
+    ///
+    /// # Errors
+    /// `Error::NotOwner` once another process claimed the tenant; as
+    /// [`Store::move_tenant_state`].
+    pub async fn mark_closed(&self) -> Result<TenantStateMove> {
+        self.services
+            .store()
+            .move_tenant_state(TenantState::Closed)
+            .await
+    }
+
+    /// Wait until the tenant's fence fired and its work stopped. Once
+    /// only: later calls (and calls after [`Self::watch_report`]) wait
+    /// forever.
+    pub async fn stopped(&mut self) -> SelfFenceReport {
+        let Some(report) = self.report.take() else {
+            return std::future::pending().await;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        crate::watch_report(report, move |report| {
+            let _ = tx.send(report);
+        });
+        let Ok(report) = rx.await else {
+            return std::future::pending().await;
+        };
+        // The fence stops the follower; return only once it has ended.
+        self.settings_follower.stop().await;
+        report
+    }
+
+    /// Whether the tenant's settings follower is still running.
+    #[must_use]
+    pub fn settings_follower_running(&self) -> bool {
+        self.settings_follower.running()
+    }
+
+    /// Hand the tenant's fence report to `on_stop` as soon as it is ready,
+    /// on a task of its own ([`crate::watch_report`]).
+    pub fn watch_report(&mut self, on_stop: impl FnOnce(SelfFenceReport) + Send + 'static) {
+        if let Some(report) = self.report.take() {
+            crate::watch_report(report, on_stop);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use intent_core::WorkspaceApi;
+    use serde_json::json;
+
+    use super::*;
+
+    const CREDENTIALS: &[&str] = &[
+        "sourceControl.github.token",
+        "sourceControl.gitlab.token",
+        "linear.token",
+        "voice.elevenlabs.apiKey",
+        "voice.openai.apiKey",
+        "voice.fal.apiKey",
+    ];
+
+    /// Sets env vars for one test and restores them on drop, even when an
+    /// assertion panics (nextest runs each test in its own process).
+    struct EnvVars(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl EnvVars {
+        fn set(vars: &[(&'static str, &std::ffi::OsStr)]) -> Self {
+            Self(
+                vars.iter()
+                    .map(|(key, value)| {
+                        let old = std::env::var_os(key);
+                        std::env::set_var(key, value);
+                        (*key, old)
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    impl Drop for EnvVars {
+        fn drop(&mut self) {
+            for (key, old) in self.0.drain(..) {
+                match old {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    async fn tenant(root: &Path, name: &str) -> (Services, PathBuf) {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("db.sqlite")).await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let reverse = Arc::new(PrimaryReverseRegistry::new());
+        let secrets = Arc::new(intent_core::FileSecretStore::with_path(
+            dir.join("secrets.json"),
+        ));
+        let settings = Arc::new(SettingsRegistry::load(dir.join("config.toml")).unwrap());
+        (
+            tenant_services(store, bus, &dir, reverse, secrets, settings, None),
+            dir,
+        )
+    }
+
+    /// A desktop that connects through the tenant's listeners is reachable
+    /// from a clone of the tenant's `Services` made before they started —
+    /// as the runtime's and remote calls' clones are — so agent browser
+    /// actions find it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_listener_desktop_is_reachable_from_earlier_services_clones() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("t");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("db.sqlite")).await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let reverse = Arc::new(PrimaryReverseRegistry::new());
+        let secrets = Arc::new(intent_core::FileSecretStore::with_path(
+            dir.join("secrets.json"),
+        ));
+        let settings = Arc::new(SettingsRegistry::load(dir.join("config.toml")).unwrap());
+        let services = tenant_services(
+            store,
+            bus.clone(),
+            &dir,
+            reverse.clone(),
+            secrets,
+            settings,
+            None,
+        );
+        let earlier = services.clone();
+        let dispatch = earlier
+            .feature_reverse_dispatch()
+            .cloned()
+            .expect("the tenant's Services carry its reverse registry");
+        assert!(!dispatch.is_connected());
+
+        let connections = intent_app::tenant::ClientConnections::default();
+        let config = crate::listen::ListenConfig {
+            socket_path: dir.join("o.sock"),
+            bind_addresses: vec![std::net::IpAddr::from([127, 0, 0, 1])],
+            ws_port: 0,
+            tls_dir: dir.join("tls"),
+            insecure: true,
+        };
+        let listeners =
+            crate::listen::start_client_listeners(&config, &services, &bus, reverse, &connections)
+                .await
+                .unwrap();
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}/ws", listeners.ws_port()))
+                .await
+                .unwrap();
+        let hello = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "client.hello",
+            "params": { "clientId": "desktop-a", "capabilities": { "browserExec": true } },
+        });
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            hello.to_string().into(),
+        ))
+        .await
+        .unwrap();
+        let reply = tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(30)),
+            async {
+                loop {
+                    if let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) =
+                        ws.next().await
+                    {
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if value["id"] == json!(1) {
+                            return value;
+                        }
+                    }
+                }
+            },
+        )
+        .await
+        .expect("client.hello reply");
+        assert!(reply.get("error").is_none(), "{reply}");
+        assert!(
+            dispatch.is_connected(),
+            "the earlier clone sees the listener's desktop"
+        );
+        listeners.stop().await;
+    }
+
+    /// Every credential a tenant saves — including the GitLab token, which
+    /// goes through the paired GitLab source — lands in, and resolves from,
+    /// that tenant's own secret store (here a file standing in for its
+    /// rows); the process-wide default file is neither read nor written.
+    #[tokio::test]
+    async fn tenants_keep_credentials_in_their_own_secrets_file() {
+        let root = tempfile::tempdir().unwrap();
+        let host_file = root.path().join("host.secrets.json");
+        let host = intent_core::FileSecretStore::with_path(&host_file);
+        for account in CREDENTIALS {
+            host.store(account, "host-value").unwrap();
+        }
+        let _env = EnvVars::set(&[("INTENTD_SECRETS_FILE", host_file.as_os_str())]);
+
+        let (a, a_dir) = tenant(root.path(), "a").await;
+        let (b, b_dir) = tenant(root.path(), "b").await;
+        for account in CREDENTIALS {
+            assert_eq!(
+                a.secret_source().load(account).unwrap(),
+                None,
+                "a fresh tenant must not see the host's {account}"
+            );
+        }
+        for (svc, tag) in [(&a, "a"), (&b, "b")] {
+            let changes: Vec<_> = CREDENTIALS
+                .iter()
+                .map(|path| json!({ "path": path, "value": format!("{tag}-{path}") }))
+                .collect();
+            intent_core::with_caller(
+                intent_core::Caller::Daemon,
+                svc.settings_update(json!(changes)),
+            )
+            .await
+            .unwrap();
+        }
+
+        for (svc, dir, tag) in [(&a, &a_dir, "a"), (&b, &b_dir, "b")] {
+            let file = intent_core::FileSecretStore::with_path(dir.join("secrets.json"));
+            for account in CREDENTIALS {
+                let want = format!("{tag}-{account}");
+                assert_eq!(file.load(account).unwrap().as_deref(), Some(want.as_str()));
+                assert_eq!(
+                    svc.secret_source().load(account).unwrap().as_deref(),
+                    Some(want.as_str()),
+                    "tenant {tag} resolves another store's {account}"
+                );
+            }
+        }
+        for account in CREDENTIALS {
+            assert_eq!(host.load(account).unwrap().as_deref(), Some("host-value"));
+        }
+    }
+
+    /// `host.exec` of `true` over `ws`: the reply.
+    #[cfg(unix)]
+    async fn host_exec<S>(
+        ws: &mut tokio_tungstenite::WebSocketStream<S>,
+        id: u64,
+    ) -> serde_json::Value
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "host.exec",
+            "params": { "command": "true" },
+        });
+        ws.send(Message::Text(request.to_string().into()))
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(30)),
+            async {
+                loop {
+                    if let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if value["id"] == json!(id) {
+                            return value;
+                        }
+                    }
+                }
+            },
+        )
+        .await
+        .expect("host.exec reply")
+    }
+
+    /// A client's `host.exec` runs under the tenant's host command runtime,
+    /// the one its fence shuts down: once that runtime stops, the
+    /// listeners refuse new commands.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn client_host_commands_stop_with_the_tenant_runtime() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("t");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("db.sqlite")).await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let reverse = Arc::new(PrimaryReverseRegistry::new());
+        let secrets = Arc::new(intent_core::FileSecretStore::with_path(
+            dir.join("secrets.json"),
+        ));
+        let settings = Arc::new(SettingsRegistry::load(dir.join("config.toml")).unwrap());
+        let services = tenant_services(
+            store,
+            bus.clone(),
+            &dir,
+            reverse.clone(),
+            secrets,
+            settings,
+            None,
+        );
+        let connections = intent_app::tenant::ClientConnections::default();
+        let config = crate::listen::ListenConfig {
+            socket_path: dir.join("o.sock"),
+            bind_addresses: vec![std::net::IpAddr::from([127, 0, 0, 1])],
+            ws_port: 0,
+            tls_dir: dir.join("tls"),
+            insecure: true,
+        };
+        let listeners =
+            crate::listen::start_client_listeners(&config, &services, &bus, reverse, &connections)
+                .await
+                .unwrap();
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}/ws", listeners.ws_port()))
+                .await
+                .unwrap();
+        let ran = host_exec(&mut ws, 1).await;
+        assert!(ran.get("error").is_none(), "{ran}");
+        services.host_exec_runtime().begin_shutdown();
+        let refused = host_exec(&mut ws, 2).await;
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("shutting down")),
+            "{refused}"
+        );
+        listeners.stop().await;
+    }
+
+    /// The tenant's `[hooks] maxPerAgent` (its own `config.toml`) caps each
+    /// agent's active hooks: the hook past it is refused.
+    #[tokio::test]
+    async fn the_tenant_hooks_limit_refuses_the_extra_hook() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("t")).unwrap();
+        std::fs::write(
+            root.path().join("t").join("config.toml"),
+            "[hooks]\nmaxPerAgent = 1\n",
+        )
+        .unwrap();
+        let (services, _) = tenant(root.path(), "t").await;
+        let workspace = intent_core::WorkspaceId::new();
+        let now = intent_core::now_iso();
+        services
+            .store()
+            .insert_workspace(&intent_core::Workspace {
+                id: workspace.clone(),
+                title: "Hooks".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let owner = intent_core::AgentId::from("agent-hooks");
+        services
+            .store()
+            .insert_agent_session(&intent_core::AgentSession {
+                id: owner.clone(),
+                workspace_id: workspace.clone(),
+                name: "Owner".into(),
+                created_at: now.clone(),
+                updated_at: now,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let hook = |name: &str| json!({ "name": name, "code": "return { dispatch: false };", "delayMs": 10_000 });
+        intent_core::with_caller(
+            intent_core::Caller::Daemon,
+            services.hook_schedule(workspace.clone(), owner.clone(), hook("first")),
+        )
+        .await
+        .expect("the first hook is under the limit");
+        let refused = intent_core::with_caller(
+            intent_core::Caller::Daemon,
+            services.hook_schedule(workspace, owner, hook("second")),
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.to_string().contains("max 1"), "{refused}");
+    }
+
+    /// Every owner starter does nothing on a replica's `Services`: it
+    /// counts the call, and nothing starts (no agent manager, no loops).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_owner_starter_does_nothing_on_a_replica() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("t");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("db.sqlite")).await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let secrets = Arc::new(intent_core::FileSecretStore::with_path(
+            dir.join("secrets.json"),
+        ));
+        let settings = Arc::new(SettingsRegistry::load(dir.join("config.toml")).unwrap());
+        let (_holder, watching) = tokio::sync::watch::channel(Some("orch-a".to_owned()));
+        let services = tenant_services(
+            store,
+            bus.clone(),
+            &dir,
+            Arc::new(PrimaryReverseRegistry::new()),
+            secrets,
+            settings,
+            Some(ReplicaState::new(watching)),
+        );
+        let state = services.replica().expect("a replica").clone();
+        let fence = TenantFence::new();
+        let admission = Unfenced(fence.clone());
+        let mut runner = intent_core::tenant_fence::SelfFence::new(fence.clone());
+
+        let recovered = recover_tenant(&services, &bus, &dir, &fence).await;
+        assert!(recovered.is_err_and(|failed| failed.agents.is_none()));
+        assert!(prepare_resume(&services, &fence).await.is_none());
+        crate::tenant_watch::restore_repository_binding(&services).await;
+        crate::tenant_watch::start(&services, &bus, &admission, &mut runner);
+        crate::mcp::start_tenant_mcp(&services, &mut runner);
+        let runtime =
+            TenantRuntime::start(&services, &dir, &admission, &admission, &mut runner).await;
+        assert_eq!(runtime.loops_running(), 0);
+        assert_eq!(runtime.tasks_running(), 0);
+        assert_eq!(
+            intent_app::agents::restore_startup_queues(&services)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(state.refused_starts(), 7);
+        assert!(services.agent_manager().is_none());
+    }
+
+    /// The default claim wait outlasts a crashed instance's lease twice over.
+    #[test]
+    fn the_default_claim_wait_is_two_lease_ttls() {
+        assert_eq!(crate::DEFAULT_CLAIM_WAIT, LEASE_TTL * 2);
+    }
+
+    /// A tenant's resolvers never fall back to host-wide credentials (env
+    /// vars, the host `gh` login).
+    #[tokio::test]
+    async fn tenant_secret_source_denies_host_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, _) = tenant(root.path(), "a").await;
+        assert!(a.orchestrator_mode());
+        assert!(!a.secret_source().allows_host_credentials());
+    }
+}

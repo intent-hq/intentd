@@ -1,0 +1,192 @@
+//! Keyed jobs (Postgres). Mirrors `keyed_job_repo.rs`, which states the
+//! rules. Due times come from the database clock alone; every write takes
+//! the owner fence (`begin_owner_write`), so a request handle is refused.
+
+use std::time::Duration;
+
+use intent_core::Result;
+use sqlx::Row;
+
+use super::{db, PgStore, WriteTx};
+use crate::job_repo::{attempt_of, millis, DueJob};
+use crate::keyed_job_repo::{KeyedKind, KeyedReconcile};
+
+/// Makes scheduled job ($2 kind, $3 key) of tenant $1 due now (never later),
+/// also past a run in flight (`wake_due_at`; `LEAST` skips a NULL).
+const WAKE_SQL: &str = "UPDATE job SET due_at = LEAST(due_at, clock_timestamp()), \
+     wake_due_at = LEAST(wake_due_at, clock_timestamp()) \
+     WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND state = 'scheduled'";
+
+/// Makes scheduled job ($2 kind, $3 key) of tenant $1 due within $4 ms
+/// (never later), also past a run in flight.
+const PULL_SQL: &str = "UPDATE job SET \
+     due_at = LEAST(due_at, clock_timestamp() + $4::bigint * interval '1 millisecond'), \
+     wake_due_at = LEAST(wake_due_at, clock_timestamp() + $4::bigint * interval '1 millisecond') \
+     WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND state = 'scheduled'";
+
+/// Tenant $1's due scheduled jobs of kinds $2, at most $3 per kind, in
+/// turns (every kind's oldest, then every kind's second, ...).
+const DUE_FAIR_SQL: &str = "SELECT kind, job_key, attempt FROM ( \
+       SELECT kind, job_key, attempt, due_at, \
+       ROW_NUMBER() OVER (PARTITION BY kind ORDER BY due_at, job_key) AS turn \
+       FROM job WHERE tenant_id = $1 AND state = 'scheduled' \
+       AND due_at <= clock_timestamp() AND kind = ANY($2)) AS due \
+     WHERE turn <= $3 ORDER BY turn, due_at, kind, job_key";
+
+/// Creates keyed job ($2 kind, $3 key) of tenant $1 due $5 ms from now with
+/// period $4 ms, or moves an existing row earlier (never later) and sets
+/// its period.
+const ENSURE_KEYED_SQL: &str = "INSERT INTO job \
+     (tenant_id, kind, job_key, period_ms, due_at, created_at) \
+     VALUES ($1, $2, $3, $4, clock_timestamp() + $5::bigint * interval '1 millisecond', \
+     clock_timestamp()) \
+     ON CONFLICT (tenant_id, kind, job_key) DO UPDATE SET \
+     due_at = LEAST(job.due_at, excluded.due_at), \
+     wake_due_at = LEAST(job.wake_due_at, excluded.due_at), period_ms = excluded.period_ms";
+
+/// Deletes keyed job ($2 kind, $3 key) of tenant $1.
+const DELETE_KEYED_SQL: &str =
+    "DELETE FROM job WHERE tenant_id = $1 AND kind = $2 AND job_key = $3";
+
+fn internal(what: &'static str) -> impl Fn(sqlx::Error) -> intent_core::Error {
+    move |e| intent_core::Error::Internal(format!("{what} failed: {e}"))
+}
+
+/// Ensures keyed row (`kind`, `key`) of `tenant` inside the caller's write
+/// `tx`: see `keyed_job_repo::ensure_keyed_job_tx`.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(dead_code, reason = "the first keyed kind's resource write calls it")
+)]
+pub(crate) async fn ensure_keyed_job_tx(
+    tx: &mut WriteTx,
+    tenant: &str,
+    kind: &str,
+    key: &str,
+    due_in: Duration,
+    period: Option<Duration>,
+) -> Result<()> {
+    sqlx::query(ENSURE_KEYED_SQL)
+        .bind(tenant)
+        .bind(kind)
+        .bind(key)
+        .bind(period.map(millis))
+        .bind(millis(due_in))
+        .execute(&mut **tx)
+        .await
+        .map_err(internal("ensure keyed job"))?;
+    Ok(())
+}
+
+/// Deletes keyed row (`kind`, `key`) of `tenant` inside the caller's write
+/// `tx`; `true` when it existed.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(dead_code, reason = "the first keyed kind's resource write calls it")
+)]
+pub(crate) async fn delete_keyed_job_tx(
+    tx: &mut WriteTx,
+    tenant: &str,
+    kind: &str,
+    key: &str,
+) -> Result<bool> {
+    let deleted = sqlx::query(DELETE_KEYED_SQL)
+        .bind(tenant)
+        .bind(kind)
+        .bind(key)
+        .execute(&mut **tx)
+        .await
+        .map_err(internal("delete keyed job"))?
+        .rows_affected();
+    Ok(deleted > 0)
+}
+
+impl PgStore {
+    pub async fn wake_job(&self, kind: &str, key: &str) -> Result<bool> {
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        let woken = sqlx::query(WAKE_SQL)
+            .bind(self.tenant())
+            .bind(kind)
+            .bind(key)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal("wake job"))?
+            .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(woken > 0)
+    }
+
+    pub async fn pull_job_due(&self, kind: &str, key: &str, within: Duration) -> Result<bool> {
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        let pulled = sqlx::query(PULL_SQL)
+            .bind(self.tenant())
+            .bind(kind)
+            .bind(key)
+            .bind(millis(within))
+            .execute(&mut *tx)
+            .await
+            .map_err(internal("pull job due"))?
+            .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(pulled > 0)
+    }
+
+    pub async fn due_jobs_fair(&self, kinds: &[&str], per_kind: u32) -> Result<Vec<DueJob>> {
+        let mut tx = self.begin().await?;
+        let rows = sqlx::query(DUE_FAIR_SQL)
+            .bind(self.tenant())
+            .bind(kinds)
+            .bind(i64::from(per_kind))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(internal("list due jobs per kind"))?;
+        tx.commit().await.map_err(db)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| DueJob {
+                kind: r.get("kind"),
+                key: r.get("job_key"),
+                attempt: attempt_of(i64::from(r.get::<i32, _>("attempt"))),
+            })
+            .collect())
+    }
+
+    pub async fn reconcile_keyed_jobs(&self, kind: &KeyedKind) -> Result<KeyedReconcile> {
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        let inserted = sqlx::query(kind.postgres.insert_missing)
+            .bind(self.tenant())
+            .execute(&mut *tx)
+            .await
+            .map_err(internal("reconcile: insert missing keyed jobs"))?
+            .rows_affected();
+        let deleted = sqlx::query(kind.postgres.delete_orphans)
+            .bind(self.tenant())
+            .execute(&mut *tx)
+            .await
+            .map_err(internal("reconcile: delete orphan keyed jobs"))?
+            .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(KeyedReconcile { inserted, deleted })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn ensure_keyed_job(
+        &self,
+        kind: &str,
+        key: &str,
+        due_in: Duration,
+        period: Option<Duration>,
+    ) -> Result<()> {
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        ensure_keyed_job_tx(&mut tx, self.tenant(), kind, key, due_in, period).await?;
+        tx.commit().await.map_err(db)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn delete_keyed_job(&self, kind: &str, key: &str) -> Result<bool> {
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        let deleted = delete_keyed_job_tx(&mut tx, self.tenant(), kind, key).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(deleted)
+    }
+}

@@ -58,6 +58,24 @@ pub(crate) fn provider_status(
     }
 }
 
+/// The display names of a `models.list` response by model id, leaving out
+/// a model whose name is empty or just its id.
+pub(crate) fn model_labels(response: &Value) -> std::collections::BTreeMap<String, String> {
+    response
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let id = ["id", "modelId", "value"]
+                .iter()
+                .find_map(|key| model.get(*key).and_then(Value::as_str))?;
+            let name = model.get("name").and_then(Value::as_str)?.trim();
+            (!name.is_empty() && name != id).then(|| (id.to_owned(), name.to_owned()))
+        })
+        .collect()
+}
+
 /// The model ids of a `models.list` response.
 pub(crate) fn model_ids(response: &Value) -> Vec<String> {
     response
@@ -72,6 +90,26 @@ pub(crate) fn model_ids(response: &Value) -> Vec<String> {
                 .map(str::to_owned)
         })
         .collect()
+}
+
+/// The models, labels and `modelsStale` a report sends from a `models.list`
+/// response. An empty list from a listing that timed out (`warningKind:
+/// "timeout"`) is not final: it is sent stale, so the backend shows the
+/// provider as not listed yet instead of dropping it, and the background
+/// refresh lists it again. Every other failure is final until it changes.
+pub(crate) fn reported_models(
+    response: &Value,
+) -> (
+    Vec<String>,
+    std::collections::BTreeMap<String, String>,
+    bool,
+) {
+    let models = model_ids(response);
+    let timed_out = models.is_empty()
+        && response.get("warningKind").and_then(Value::as_str)
+            == Some(crate::model_catalog::ModelWarningKind::Timeout.as_wire());
+    let stale = timed_out || response.get("stale").and_then(Value::as_bool) == Some(true);
+    (models, model_labels(response), stale)
 }
 
 impl Services {
@@ -91,7 +129,7 @@ impl Services {
             .filter(|provider| {
                 !crate::agent_ops::provider_is_disabled(
                     provider.id,
-                    settings.providers.enabled.as_ref(),
+                    crate::provider_enablement::ProviderEnablement::of(&settings),
                 )
             })
             .map(|provider| ProviderCapability {
@@ -102,27 +140,19 @@ impl Services {
                 .is_none(),
                 status: launch_status(&resolve_provider_launch(provider.id, &settings)),
                 models: Vec::new(),
+                model_labels: std::collections::BTreeMap::new(),
                 models_stale: true,
             })
             .collect()
     }
 
-    /// The providers this build knows that this machine's own
-    /// `providers.enabled` switches off, in registry order: the
-    /// `disabledProviders` of its capabilities report.
+    /// The providers this build knows that this machine's own settings turn
+    /// off, in registry order: the `disabledProviders` of its capabilities
+    /// report.
     #[must_use]
     pub fn executor_disabled_providers(&self) -> Vec<String> {
-        let settings = self.effective_settings();
-        intent_providers::ACP_PROVIDERS
-            .iter()
-            .filter(|provider| {
-                crate::agent_ops::provider_is_disabled(
-                    provider.id,
-                    settings.providers.enabled.as_ref(),
-                )
-            })
-            .map(|provider| provider.id.to_owned())
-            .collect()
+        crate::provider_enablement::ProviderEnablement::of(&self.effective_settings())
+            .disabled_provider_ids()
     }
 
     /// Every enabled provider this build knows, with its status and (for a
@@ -144,7 +174,7 @@ impl Services {
         for provider in intent_providers::ACP_PROVIDERS {
             if crate::agent_ops::provider_is_disabled(
                 provider.id,
-                settings.providers.enabled.as_ref(),
+                crate::provider_enablement::ProviderEnablement::of(&settings),
             ) {
                 continue;
             }
@@ -152,6 +182,7 @@ impl Services {
             launchable.push((provider, status));
         }
         // Probes run in parallel and abort with this future.
+        // request-scope: allow — joined in place; provider sign-in probes, no store access
         let mut probes = tokio::task::JoinSet::new();
         for (index, (provider, status)) in launchable.iter().enumerate() {
             if *status == ProviderStatus::Unknown {
@@ -178,25 +209,23 @@ impl Services {
             })
             .is_none();
             let status = provider_status(launch, sign_in, auth_failures.get(provider.id).copied());
-            let (models, models_stale) = if launch == ProviderStatus::Unknown {
+            let (models, model_labels, models_stale) = if launch == ProviderStatus::Unknown {
                 match self
                     .models_list_op(Some(provider.id.to_owned()), false)
                     .await
                 {
-                    Ok(response) => (
-                        model_ids(&response),
-                        response.get("stale").and_then(Value::as_bool) == Some(true),
-                    ),
-                    Err(_) => (Vec::new(), true),
+                    Ok(response) => reported_models(&response),
+                    Err(_) => (Vec::new(), std::collections::BTreeMap::new(), true),
                 }
             } else {
-                (Vec::new(), false)
+                (Vec::new(), std::collections::BTreeMap::new(), false)
             };
             providers.push(ProviderCapability {
                 id: provider.id.to_owned(),
                 visible,
                 status,
                 models,
+                model_labels,
                 models_stale,
             });
         }
@@ -220,6 +249,56 @@ mod tests {
             npx_fallback_package: npx.then_some("pkg"),
             extra_env: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn only_a_timed_out_model_listing_is_reported_as_not_ready() {
+        let failed = |kind: Option<&str>| {
+            let mut response = json!({
+                "providerId": "claude-code",
+                "models": [],
+                "source": "static",
+                "warning": "claude-code: model probe timed out",
+            });
+            if let Some(kind) = kind {
+                response["warningKind"] = json!(kind);
+            }
+            response
+        };
+        let (models, _, stale) = reported_models(&failed(Some("timeout")));
+        assert!(models.is_empty());
+        assert!(stale, "a timed-out listing is not final");
+
+        // Failures a retry does not fix stay final: an empty catalog or an
+        // auth error (no kind), a missing CLI or runtime.
+        for kind in [None, Some("cli-missing"), Some("prerequisite-missing")] {
+            assert!(!reported_models(&failed(kind)).2, "{kind:?}");
+        }
+
+        let listed =
+            json!({ "models": [{ "id": "opus", "name": "Opus" }], "source": "claude-code" });
+        let (models, labels, stale) = reported_models(&listed);
+        assert_eq!(models, ["opus"]);
+        assert_eq!(labels["opus"], "Opus");
+        assert!(!stale);
+
+        let cached =
+            json!({ "models": [{ "id": "opus" }], "source": "claude-code", "stale": true });
+        assert!(reported_models(&cached).2);
+    }
+
+    #[test]
+    fn model_labels_keep_only_real_names() {
+        let response = json!({ "models": [
+            { "id": "opus[1m]", "name": "Opus (1M context)" },
+            { "modelId": "plain", "name": "plain" },
+            { "id": "blank", "name": "  " },
+            { "id": "nameless" },
+        ]});
+        let labels = model_labels(&response);
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels["opus[1m]"], "Opus (1M context)");
+        assert_eq!(model_ids(&response).len(), 4);
     }
 
     #[test]
@@ -342,7 +421,10 @@ mod tests {
             crate::SettingsRegistry::load(dir.path().join("config.toml")).unwrap(),
         );
         settings
-            .apply(&[("providers.enabled".into(), json!({ "codex": false }))])
+            .apply(&[(
+                "providers.enabled".into(),
+                json!({ "codex": false, "claude-code": true }),
+            )])
             .unwrap();
         let svc = Services::new(store).with_settings_registry(settings);
         let ids: Vec<_> = svc
@@ -354,9 +436,10 @@ mod tests {
         assert!(ids.iter().any(|id| id == "claude-code"), "{ids:?}");
     }
 
-    /// The providers switched off in this machine's own `providers.enabled`
-    /// are named, in registry order, so a backend can report them as
-    /// `disabled` rather than not installed; switching one back on drops it.
+    /// The providers this machine's own settings turn off are named, in
+    /// registry order, so a backend can report them as `disabled` rather than
+    /// not installed (PROTOCOL §5.12): none without a saved map; with one,
+    /// explicit `false` entries and unset providers other than the default.
     #[tokio::test]
     async fn disabled_providers_name_those_switched_off_and_follow_the_setting() {
         let dir = crate::test_support::test_tempdir("disabled-providers");
@@ -369,13 +452,25 @@ mod tests {
         let svc = Services::new(store).with_settings_registry(settings.clone());
         assert!(
             svc.executor_disabled_providers().is_empty(),
-            "every provider is enabled by default"
+            "every provider is enabled without a saved map"
         );
 
         settings
-            .apply(&[("providers.enabled".into(), json!({ "codex": false }))])
+            .apply(&[
+                ("model.defaultProvider".into(), json!("claude-code")),
+                ("providers.enabled".into(), json!({ "codex": false })),
+            ])
             .unwrap();
-        assert_eq!(svc.executor_disabled_providers(), ["codex"]);
+        let disabled = svc.executor_disabled_providers();
+        assert!(disabled.iter().any(|id| id == "codex"), "{disabled:?}");
+        assert!(
+            disabled.iter().any(|id| id == "cursor"),
+            "unset: {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|id| id == "claude-code"),
+            "default: {disabled:?}"
+        );
         let listed: Vec<_> = svc
             .executor_provider_launch_statuses()
             .into_iter()
@@ -386,7 +481,10 @@ mod tests {
         settings
             .apply(&[("providers.enabled".into(), json!({ "codex": true }))])
             .unwrap();
-        assert!(svc.executor_disabled_providers().is_empty());
+        assert!(!svc
+            .executor_disabled_providers()
+            .iter()
+            .any(|id| id == "codex"));
     }
 
     /// What the installation says applies to every launch, signed in or not.

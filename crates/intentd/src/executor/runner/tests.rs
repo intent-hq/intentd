@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use intent_core::node_link::LaunchLabels;
+
 use super::*;
 use crate::executor::storage::Storage;
 
@@ -25,9 +27,30 @@ fn wait() -> Duration {
 struct CountAdmission {
     cap: u32,
     running: Mutex<Vec<AgentId>>,
+    /// Running local agents that are idle: `reclaim_idle` may take them back.
+    idle: Mutex<Vec<AgentId>>,
+}
+
+impl CountAdmission {
+    fn new(cap: u32) -> Self {
+        Self {
+            cap,
+            running: Mutex::new(Vec::new()),
+            idle: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl Admission for CountAdmission {
+    fn reclaim_idle(&self) -> BoxFuture<'static, ()> {
+        let mut running = lock(&self.running);
+        let mut idle = lock(&self.idle);
+        while u32::try_from(running.len()).unwrap() >= self.cap {
+            let Some(id) = idle.pop() else { break };
+            running.retain(|r| *r != id);
+        }
+        Box::pin(async {})
+    }
     fn try_admit(&self, agent_id: &AgentId) -> Result<(), CapacityRefusal> {
         let mut running = lock(&self.running);
         let used = u32::try_from(running.len()).unwrap();
@@ -49,6 +72,8 @@ impl Admission for CountAdmission {
             agent_cap: self.cap,
             charged_memory_bytes: 0,
             memory_budget_bytes: None,
+            reclaimable_agents: 0,
+            host_memory_short: None,
         }
     }
 }
@@ -92,9 +117,27 @@ fn harness(max_agents: u32, args: &[&str]) -> Option<Harness> {
     Some(harness_with(node, max_agents, args))
 }
 
+/// [`harness`] with the fixture provider's capabilities changed by `tune`.
+fn tuned_harness(args: &[&str], tune: impl FnOnce(&mut ProviderConfig)) -> Option<Harness> {
+    let Some(node) = intent_providers::resolve_on_path("node") else {
+        eprintln!("skipping node runner test: node not on PATH");
+        return None;
+    };
+    Some(harness_tuned(node, 4, args, tune))
+}
+
 /// [`harness`] with the fixture provider run by `node`. Tests that never
 /// start a provider (profile resolution) pass any path and never skip.
 fn harness_with(node: PathBuf, max_agents: u32, args: &[&str]) -> Harness {
+    harness_tuned(node, max_agents, args, |_| {})
+}
+
+fn harness_tuned(
+    node: PathBuf,
+    max_agents: u32,
+    args: &[&str],
+    tune: impl FnOnce(&mut ProviderConfig),
+) -> Harness {
     let script = format!(
         "{}/tests/fixtures/node-test-agent.mjs",
         env!("CARGO_MANIFEST_DIR")
@@ -104,18 +147,16 @@ fn harness_with(node: PathBuf, max_agents: u32, args: &[&str]) -> Harness {
         args.iter()
             .map(|a| &*Box::leak((*a).to_owned().into_boxed_str())),
     );
-    let config = ProviderConfig {
+    let mut config = ProviderConfig {
         base_args: Box::leak(base_args.into_boxed_slice()),
         ..*intent_providers::find_provider(PROVIDER).unwrap()
     };
+    tune(&mut config);
     let dir = tempfile::tempdir().unwrap();
     let storage = Arc::new(Storage::open(&dir.path().join("node"), None).unwrap());
     let journal = Journal::open(&storage.journal_dir()).unwrap();
     let checkouts = crate::executor::checkout::PlainCheckouts::new(storage.clone());
-    let admission = Arc::new(CountAdmission {
-        cap: max_agents,
-        running: Mutex::new(Vec::new()),
-    });
+    let admission = Arc::new(CountAdmission::new(max_agents));
     let auth_failures = Arc::new(Mutex::new(Vec::new()));
     let runner = Runner::new(RunnerConfig {
         one_shot: None,
@@ -158,6 +199,7 @@ fn launch(id: &str) -> LaunchCommand {
         workspace_id: WorkspaceId::from("ws-1"),
         provider: PROVIDER.into(),
         model: None,
+        reasoning_effort: None,
         base_commit: "base".into(),
         repo_key: "repo".into(),
         agent_features: serde_json::json!({}),
@@ -170,11 +212,14 @@ fn launch(id: &str) -> LaunchCommand {
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
         harness_version: None,
-        labels: Box::default(),
+        session_meta: None,
+        warm: None,
+        labels: LaunchLabels::default(),
     }
 }
 
@@ -437,10 +482,7 @@ async fn a_pump_ending_without_an_exit_record_settles_it_as_lost() {
     let runner = Runner::new(RunnerConfig {
         one_shot: None,
         home_records: None,
-        admission: Arc::new(CountAdmission {
-            cap: 1,
-            running: Mutex::new(Vec::new()),
-        }),
+        admission: Arc::new(CountAdmission::new(1)),
         launch: Arc::new(FixtureLaunch(ProviderLaunch {
             config: ProviderConfig {
                 ..*intent_providers::find_provider(PROVIDER).unwrap()
@@ -560,6 +602,53 @@ async fn node_runner_refuses_over_the_shared_limits_with_the_structured_reason()
         other => panic!("expected a structured refusal, got {other:?}"),
     }
     assert!(h.runner.running().is_empty(), "the refusal was not queued");
+}
+
+/// Before refusing, a launch takes back an idle local agent's slot, as a
+/// local spawn would.
+#[tokio::test]
+async fn node_runner_reclaims_an_idle_local_agent_before_refusing() {
+    let Some(h) = harness(1, &[]) else { return };
+    let local = AgentId::from("a-idle-local-agent");
+    h.admission.try_admit(&local).unwrap();
+    lock(&h.admission.idle).push(local.clone());
+    h.runner.launch(launch("a1")).await;
+    h.runner
+        .prompt(&AgentId::from("a1"), "t1".into(), text("hi"))
+        .await;
+    let all = wait_for(&h.runner, "turn after reclaim", turn_ended("a1", "t1")).await;
+    assert_eq!(
+        turn_end(find(&all, turn_ended("a1", "t1"))),
+        ("end_turn", None)
+    );
+    assert!(
+        !lock(&h.admission.running).contains(&local),
+        "the idle local agent gave its slot back"
+    );
+    h.runner.shutdown().await;
+}
+
+/// A launch refused for its own content (here a malformed profile) never
+/// takes back an idle local agent first.
+#[tokio::test]
+async fn node_runner_reclaims_nothing_for_a_launch_refused_for_another_reason() {
+    let Some(h) = harness(1, &[]) else { return };
+    let local = AgentId::from("a-idle-local-agent");
+    h.admission.try_admit(&local).unwrap();
+    lock(&h.admission.idle).push(local.clone());
+    let mut command = launch_with_profile("a1", &json!([]));
+    command.profile_env = Some(intent_core::node_link::LaunchProfileEnv(json!({
+        "providerRef": "codex@work",
+        "env": [{ "key": "CODEX_ACCESS_TOKEN", "value": CANARY }],
+    })));
+    h.runner.launch(command).await;
+    let all = wait_for(&h.runner, "profile refusal", exited("a1")).await;
+    let error = exit_error(find(&all, exited("a1"))).unwrap();
+    assert!(error.starts_with(codes::PROFILE), "{error}");
+    assert!(
+        lock(&h.admission.running).contains(&local),
+        "the idle local agent kept its slot"
+    );
 }
 
 #[tokio::test]
@@ -805,6 +894,91 @@ async fn node_runner_allows_a_slow_start_only_for_the_first_launch_after_a_bind(
     assert!(!all.iter().any(exited("a1")), "{all:#?}");
 }
 
+/// Default `initialize` budgets give warm npx launches at least the local
+/// npx budget (`NPX_INITIALIZE_TIMEOUT`), on both first start and retry.
+#[test]
+fn node_runner_default_warm_npx_timeout_matches_local_npx_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_with(dir.path().join("node"), 1, &[]);
+    h.runner.adopt_head(Some("hs-1"), &[]);
+    let expected_warm_npx =
+        intent_acp::initialize_timeout().max(intent_acp::NPX_INITIALIZE_TIMEOUT);
+    assert!(h.runner.initialize_timeout(false, true) >= COLD_INITIALIZE_TIMEOUT);
+    assert_eq!(h.runner.initialize_timeout(false, true), expected_warm_npx);
+    assert_eq!(h.runner.initialize_timeout(true, true), expected_warm_npx);
+    assert_eq!(
+        h.runner.initialize_timeout(false, false),
+        intent_acp::initialize_timeout()
+    );
+}
+
+/// A warm remote launch through `npx` must not get a shorter `initialize`
+/// budget than a local npx launch: after the first launch consumes the cold
+/// allowance, a second npx agent answering slower than the non-npx warm
+/// timeout still starts.
+#[cfg(unix)]
+#[tokio::test]
+async fn node_runner_warm_npx_start_gets_at_least_npx_initialize_timeout() {
+    let Some(node) = intent_providers::resolve_on_path("node") else {
+        eprintln!("skipping node runner test: node not on PATH");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let script = format!(
+        "{}/tests/fixtures/node-test-agent.mjs",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let package = intent_providers::CLAUDE_AGENT_ACP_NPX_PACKAGE;
+    let fake_npx = dir.path().join("fake-npx");
+    intent_acp::fake_npx::FakeNpx::new(package)
+        .then(&format!(
+            "exec {} {} --slow-initialize 1000",
+            intent_acp::fake_npx::sh_quote(&node.to_string_lossy()),
+            intent_acp::fake_npx::sh_quote(&script),
+        ))
+        .write(&fake_npx)
+        .unwrap();
+    let config = ProviderConfig {
+        base_args: &[],
+        ..*intent_providers::find_provider(PROVIDER).unwrap()
+    };
+    let storage = Arc::new(Storage::open(&dir.path().join("node"), None).unwrap());
+    let journal = Journal::open(&storage.journal_dir()).unwrap();
+    let checkouts = crate::executor::checkout::PlainCheckouts::new(storage.clone());
+    let runner = Runner::new(RunnerConfig {
+        one_shot: None,
+        home_records: None,
+        admission: Arc::new(CountAdmission::new(2)),
+        launch: Arc::new(FixtureLaunch(ProviderLaunch {
+            config,
+            binary: None,
+            npx_fallback_binary: Some(fake_npx),
+            npx_fallback_package: Some(package),
+            extra_env: BTreeMap::new(),
+        })),
+        checkouts,
+        journal,
+        mcp_bridge_exe: std::env::current_exe().unwrap(),
+        git_socket: None,
+        pull_staging: storage.pull_staging_dir(),
+        forge_git: None,
+        home: Some(dir.path().join("home")),
+        auth_failed: Arc::new(|_| {}),
+    });
+    // Non-npx warm timeout (300ms) is shorter than the fake npx's 1000ms
+    // `initialize` delay; warm npx starts must still keep at least
+    // `NPX_INITIALIZE_TIMEOUT`.
+    runner.set_initialize_timeouts(Duration::from_millis(300), Duration::from_secs(20));
+    runner.adopt_head(Some("hs-1"), &[]);
+    runner.launch(launch("a1")).await;
+    wait_for(&runner, "cold npx start", started("a1")).await;
+    runner.launch(launch("a2")).await;
+    let all = wait_for(&runner, "warm npx start", started("a2")).await;
+    assert!(!all.iter().any(exited("a1")), "{all:#?}");
+    assert!(!all.iter().any(exited("a2")), "{all:#?}");
+    runner.shutdown().await;
+}
+
 #[tokio::test]
 async fn node_runner_stop_during_setup_ends_waiting_turns() {
     let Some(h) = harness(1, &["--hang-setup"]) else {
@@ -831,7 +1005,7 @@ async fn node_runner_refuses_a_second_turn_and_cancels_the_first() {
     let Some(h) = harness(1, &[]) else { return };
     h.runner.launch(launch("a1")).await;
     h.runner
-        .prompt(&AgentId::from("a1"), "t1".into(), text("block"))
+        .prompt(&AgentId::from("a1"), "t1".into(), text("@block"))
         .await;
     wait_for(&h.runner, "first turn output", |r| {
         r.turn_id.as_deref() == Some("t1") && matches!(r.body, JournalBody::Notification { .. })
@@ -864,6 +1038,57 @@ async fn node_runner_refuses_a_second_turn_and_cancels_the_first() {
     h.runner.shutdown().await;
 }
 
+/// The fixture's directives are whole prompts: a prompt that only mentions
+/// one (a stopped "@block" message redelivered with the next, as during
+/// intentd#3707) runs as an ordinary turn instead of parking, and a
+/// misspelled directive fails at once instead of hanging the test. The
+/// first turn's checkout notice block does not hide a directive.
+#[tokio::test]
+async fn node_fixture_directives_trigger_only_on_the_whole_prompt() {
+    let Some(h) = harness(1, &[]) else { return };
+    *h.checkouts.notice.lock().unwrap() = Some("wip-not-restored.".into());
+    h.runner.launch(launch("a1")).await;
+    h.runner
+        .prompt(&AgentId::from("a1"), "first".into(), text("@block first"))
+        .await;
+    wait_for(&h.runner, "first turn output", |r| {
+        r.turn_id.as_deref() == Some("first") && matches!(r.body, JournalBody::Notification { .. })
+    })
+    .await;
+    h.runner.cancel(&AgentId::from("a1")).await;
+    let all = wait_for(&h.runner, "cancelled turn", turn_ended("a1", "first")).await;
+    assert_eq!(
+        turn_end(find(&all, turn_ended("a1", "first"))),
+        ("cancelled", None),
+        "a first-turn @block parks behind the checkout notice"
+    );
+    let prompts = [
+        "sixth block\n\nseventh",
+        "@block sixth\n\nseventh",
+        "a block slow-cancel with many words, slow spawn-exit",
+    ];
+    for (i, prompt) in prompts.iter().enumerate() {
+        let turn = format!("t{i}");
+        h.runner
+            .prompt(&AgentId::from("a1"), turn.clone(), text(prompt))
+            .await;
+        let all = wait_for(&h.runner, prompt, turn_ended("a1", &turn)).await;
+        assert_eq!(
+            turn_end(find(&all, turn_ended("a1", &turn))),
+            ("end_turn", None),
+            "{prompt:?}"
+        );
+    }
+    h.runner
+        .prompt(&AgentId::from("a1"), "typo".into(), text("@blok"))
+        .await;
+    let all = wait_for(&h.runner, "typo", turn_ended("a1", "typo")).await;
+    let (_, error) = turn_end(find(&all, turn_ended("a1", "typo")));
+    assert!(error.unwrap().contains("@blok"), "{error:?}");
+    assert_eq!(h.runner.running(), vec![AgentId::from("a1")]);
+    h.runner.shutdown().await;
+}
+
 #[tokio::test]
 async fn node_runner_answers_a_prompt_for_an_exited_agent() {
     let Some(h) = harness(1, &[]) else { return };
@@ -893,7 +1118,7 @@ async fn node_runner_tags_every_chunk_of_a_turn_even_when_the_journal_lags() {
     // 201 notifications arrive faster than they are fsync'd; the turn ends
     // (and the next one starts) while most are still queued.
     h.runner
-        .prompt(&AgentId::from("a1"), "t1".into(), text("many"))
+        .prompt(&AgentId::from("a1"), "t1".into(), text("@many"))
         .await;
     wait_for(&h.runner, "first turn end", turn_ended("a1", "t1")).await;
     h.runner
@@ -903,7 +1128,7 @@ async fn node_runner_tags_every_chunk_of_a_turn_even_when_the_journal_lags() {
     let tag = |r: &JournalRecord| match &r.body {
         JournalBody::Notification { notification } => {
             let text = notification.to_string();
-            if text.contains("chunk ") || text.contains("echo: many") {
+            if text.contains("chunk ") || text.contains("echo: @many") {
                 Some(("t1", r.turn_id.clone()))
             } else if text.contains("echo: next") {
                 Some(("t2", r.turn_id.clone()))
@@ -1007,7 +1232,7 @@ async fn node_runner_kills_a_helper_started_just_before_the_provider_exits() {
     let Some(h) = harness(1, &[]) else { return };
     h.runner.launch(launch("a1")).await;
     h.runner
-        .prompt(&AgentId::from("a1"), "t1".into(), text("spawn-exit"))
+        .prompt(&AgentId::from("a1"), "t1".into(), text("@spawn-exit"))
         .await;
     wait_for(&h.runner, "exit", exited("a1")).await;
     let path = h
@@ -1048,7 +1273,7 @@ async fn node_runner_shutdown_waits_until_queued_output_and_exit_are_journaled()
     let Some(h) = harness(1, &[]) else { return };
     h.runner.launch(launch("a1")).await;
     h.runner
-        .prompt(&AgentId::from("a1"), "t1".into(), text("many"))
+        .prompt(&AgentId::from("a1"), "t1".into(), text("@many"))
         .await;
     // Stop as soon as the burst starts arriving, with most of it queued.
     wait_for(&h.runner, "first output", |r| {
@@ -1226,6 +1451,300 @@ async fn node_runner_gives_each_agent_its_workspace_api_on_the_node() {
     );
     h.runner.stop(&id);
     wait_for(&h.runner, "exit", exited("w1")).await;
+}
+
+/// The provider session `_meta` head sends (nodeProtocol 21) reaches the
+/// provider unchanged, as a local session's does: `new` on `session/new`,
+/// `load` on `session/load` of the recorded session after a disk resume. A
+/// launch without one opens the session with none.
+#[tokio::test]
+async fn node_runner_opens_the_provider_session_with_heads_session_meta() {
+    let sessions = tempfile::tempdir().unwrap();
+    let dir = sessions.path().to_str().unwrap().to_owned();
+    let Some(h) = harness(2, &["--sessions", &dir]) else {
+        return;
+    };
+    let object = |value: Value| match value {
+        Value::Object(map) => map,
+        _ => unreachable!(),
+    };
+    let new = json!({
+        "systemPrompt": "INSTRUCTIONS",
+        "claudeCode": { "options": { "disallowedTools": ["Task"] } },
+    });
+    let load = json!({ "systemPrompt": "INSTRUCTIONS", "loaded": true });
+    let with_meta = |resumed_from_disk: bool| LaunchCommand {
+        session_meta: Some(intent_core::node_link::LaunchSessionMeta {
+            new: Some(object(new.clone())),
+            load: Some(object(load.clone())),
+        }),
+        resumed_from_disk,
+        ..launch("a1")
+    };
+    let opened = |id: &str| {
+        let path = h
+            .storage
+            .agent_dir(&AgentId::from(id))
+            .unwrap()
+            .join("session-meta.json");
+        serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap()
+    };
+    h.runner.launch(with_meta(false)).await;
+    h.runner.launch(launch("a2")).await;
+    wait_for(&h.runner, "start", started("a1")).await;
+    wait_for(&h.runner, "start", started("a2")).await;
+    assert_eq!(opened("a1"), new);
+    assert_eq!(opened("a2"), Value::Null);
+
+    h.runner.stop(&AgentId::from("a1"));
+    wait_for(&h.runner, "exit", exited("a1")).await;
+    let before = records(&h.runner)
+        .await
+        .into_iter()
+        .filter(started("a1"))
+        .count();
+    h.runner.launch(with_meta(true)).await;
+    let deadline = tokio::time::Instant::now() + wait();
+    while records(&h.runner)
+        .await
+        .into_iter()
+        .filter(started("a1"))
+        .count()
+        == before
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a1 never started again"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        opened("a1"),
+        load,
+        "the recorded session was loaded with its meta"
+    );
+}
+
+/// The machine applies the requested model to the provider session before
+/// the agent is ready, as a local spawn does: claude-code (and codex, cursor,
+/// antigravity) take it as the `model` config option, grok by
+/// `session/set_model`, since none has a CLI model flag
+/// (intent-hq/intent#10197). No model or `default` sends nothing.
+#[tokio::test]
+async fn node_runner_applies_the_launch_model_to_the_provider_session() {
+    let applied = |h: &Harness, id: &str| -> Vec<Value> {
+        let path = h
+            .storage
+            .agent_dir(&AgentId::from(id))
+            .unwrap()
+            .join("session-model.jsonl");
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let with_model = |id: &str, model: Option<&str>| LaunchCommand {
+        model: model.map(str::to_owned),
+        ..launch(id)
+    };
+    let Some(h) = tuned_harness(&[], |config| {
+        config.supports_config_option_model = true;
+    }) else {
+        return;
+    };
+    h.runner.launch(with_model("a1", Some("opus"))).await;
+    h.runner.launch(with_model("a2", Some("default"))).await;
+    wait_for(&h.runner, "start", started("a1")).await;
+    wait_for(&h.runner, "start", started("a2")).await;
+    assert_eq!(
+        applied(&h, "a1"),
+        vec![json!({
+            "method": "session/set_config_option",
+            "sessionId": "node-test-session",
+            "configId": "model",
+            "value": "opus",
+        })]
+    );
+    assert_eq!(applied(&h, "a2"), Vec::<Value>::new());
+
+    let Some(h) = tuned_harness(&[], |config| config.supports_set_model = true) else {
+        return;
+    };
+    h.runner.launch(with_model("g1", Some("grok-5"))).await;
+    wait_for(&h.runner, "start", started("g1")).await;
+    assert_eq!(
+        applied(&h, "g1"),
+        vec![
+            json!({ "method": "session/set_model", "sessionId": "node-test-session", "modelId": "grok-5" })
+        ]
+    );
+}
+
+/// The launch's reasoning effort reaches the provider's `thought_level`
+/// option after the model, as a local session's does; a level the provider
+/// is already on, or does not offer, sends nothing.
+#[tokio::test]
+async fn node_runner_applies_the_launch_effort_to_the_provider_session() {
+    let Some(h) = tuned_harness(&["--thought-level", "medium"], |config| {
+        config.supports_config_option_model = true;
+    }) else {
+        return;
+    };
+    let applied = |id: &str| -> Vec<Value> {
+        let path = h
+            .storage
+            .agent_dir(&AgentId::from(id))
+            .unwrap()
+            .join("session-model.jsonl");
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let with_effort = |id: &str, effort: &str| LaunchCommand {
+        model: Some("opus".into()),
+        reasoning_effort: Some(effort.into()),
+        ..launch(id)
+    };
+    let option = |config: &str, value: &str| {
+        json!({
+            "method": "session/set_config_option",
+            "sessionId": "node-test-session",
+            "configId": config,
+            "value": value,
+        })
+    };
+    for (id, effort) in [("e1", "HIGH"), ("e2", "medium"), ("e3", "ultra")] {
+        h.runner.launch(with_effort(id, effort)).await;
+        wait_for(&h.runner, "start", started(id)).await;
+    }
+    assert_eq!(
+        applied("e1"),
+        vec![option("model", "opus"), option("effort", "high")]
+    );
+    assert_eq!(applied("e2"), vec![option("model", "opus")]);
+    assert_eq!(applied("e3"), vec![option("model", "opus")]);
+
+    // An adapter that acks the model with `{}` keeps the opening options:
+    // the effort still goes out.
+    let Some(h) = tuned_harness(
+        &["--thought-level", "medium", "--bare-model-ack"],
+        |config| {
+            config.supports_config_option_model = true;
+        },
+    ) else {
+        return;
+    };
+    h.runner.launch(with_effort("b1", "high")).await;
+    wait_for(&h.runner, "start", started("b1")).await;
+    let path = h
+        .storage
+        .agent_dir(&AgentId::from("b1"))
+        .unwrap()
+        .join("session-model.jsonl");
+    let sent: Vec<Value> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        sent,
+        vec![option("model", "opus"), option("effort", "high")]
+    );
+}
+
+/// A cleared effort restores the provider's default on a loaded session,
+/// not the level the session last ran: run at high, clear, resume from disk.
+#[tokio::test]
+async fn node_runner_restores_the_default_effort_when_a_cleared_session_loads() {
+    let sessions = tempfile::tempdir().unwrap();
+    let dir = sessions.path().to_str().unwrap().to_owned();
+    let Some(h) = tuned_harness(&["--sessions", &dir, "--thought-level", "medium"], |_| {}) else {
+        return;
+    };
+    let efforts = || -> Vec<String> {
+        let path = h
+            .storage
+            .agent_dir(&AgentId::from("r1"))
+            .unwrap()
+            .join("session-model.jsonl");
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|sent| sent["configId"] == "effort")
+            .map(|sent| sent["value"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    h.runner
+        .launch(LaunchCommand {
+            reasoning_effort: Some("high".into()),
+            ..launch("r1")
+        })
+        .await;
+    wait_for(&h.runner, "start", started("r1")).await;
+    assert_eq!(efforts(), ["high"]);
+
+    h.runner.stop(&AgentId::from("r1"));
+    wait_for(&h.runner, "exit", exited("r1")).await;
+    let before = records(&h.runner)
+        .await
+        .into_iter()
+        .filter(started("r1"))
+        .count();
+    h.runner
+        .launch(LaunchCommand {
+            resumed_from_disk: true,
+            ..launch("r1")
+        })
+        .await;
+    let deadline = tokio::time::Instant::now() + wait();
+    while records(&h.runner)
+        .await
+        .into_iter()
+        .filter(started("r1"))
+        .count()
+        == before
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "r1 never started again"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(efforts(), ["high", "medium"]);
+}
+
+/// A provider whose model selection must succeed (codex, cursor,
+/// antigravity) fails the start when it rejects the model, instead of
+/// running on its default; others keep their default and start.
+#[tokio::test]
+async fn node_runner_fails_the_start_when_a_required_model_is_rejected() {
+    let with_model = |id: &str| LaunchCommand {
+        model: Some("gpt-unknown".into()),
+        ..launch(id)
+    };
+    let Some(h) = tuned_harness(&["--reject-model"], |config| {
+        config.supports_config_option_model = true;
+        config.config_option_model_required = true;
+    }) else {
+        return;
+    };
+    h.runner.launch(with_model("c1")).await;
+    let all = wait_for(&h.runner, "exit", exited("c1")).await;
+    assert!(!all.iter().any(started("c1")), "{all:#?}");
+    let error = exit_error(find(&all, exited("c1"))).unwrap_or_default();
+    assert!(error.contains("gpt-unknown"), "{error}");
+
+    let Some(h) = tuned_harness(&["--reject-model"], |config| {
+        config.supports_config_option_model = true;
+    }) else {
+        return;
+    };
+    h.runner.launch(with_model("k1")).await;
+    wait_for(&h.runner, "start", started("k1")).await;
 }
 
 const CANARY: &str = "canary-profile-secret-5b1e";
@@ -2827,7 +3346,7 @@ fn setup_started(id: &str) -> impl Fn(&JournalRecord) -> bool + '_ {
 fn launch_with_setup(id: &str, script: Option<&str>, timeout_secs: Option<u64>) -> LaunchCommand {
     use intent_core::node_link::{PreparedCheckout, SetupCommand};
     let mut command = launch(id);
-    command.checkout = Some(Box::new(PreparedCheckout {
+    command.checkout = Some(PreparedCheckout {
         submodules: Vec::new(),
         setup: script.map(|script| SetupCommand {
             script: script.into(),
@@ -2835,7 +3354,7 @@ fn launch_with_setup(id: &str, script: Option<&str>, timeout_secs: Option<u64>) 
             source_branch: "main".into(),
             timeout_secs,
         }),
-    }));
+    });
     command
 }
 
@@ -3068,8 +3587,387 @@ async fn node_runner_stop_during_setup_kills_it_and_records_it_interrupted() {
     h.runner.stop(&AgentId::from("a1"));
 }
 
-/// A kept checkout with no recorded setup (its first launch was stopped
-/// before setup, or ran on a machine without it) records one result, so
+/// A `setupRetry` for `id` with `script`.
+fn setup_retry(id: &str, script: &str) -> intent_core::node_link::SetupRetry {
+    intent_core::node_link::SetupRetry {
+        request_id: intent_core::node_link::LinkId::new_v4(),
+        agent_id: AgentId::from(id),
+        setup: intent_core::node_link::SetupCommand {
+            script: script.into(),
+            branch_name: "feat/x".into(),
+            source_branch: "main".into(),
+            timeout_secs: None,
+        },
+    }
+}
+
+/// Wait until `id` has journaled `count` `setupFinished` records; all of them.
+async fn wait_setups(runner: &Runner, id: &str, count: usize) -> Vec<JournalRecord> {
+    let deadline = tokio::time::Instant::now() + wait();
+    loop {
+        let all = records(runner).await;
+        if all.iter().filter(|r| setup_finished(id)(r)).count() >= count {
+            return all;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{id} never finished setup {count} times: {all:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The last `setupFinished` of `id`: state, exit code, error.
+fn last_finished(
+    all: &[JournalRecord],
+    id: &str,
+) -> (
+    intent_core::node_link::SetupState,
+    Option<i32>,
+    Option<String>,
+) {
+    match &all
+        .iter()
+        .rev()
+        .find(|r| setup_finished(id)(r))
+        .unwrap()
+        .body
+    {
+        JournalBody::SetupFinished {
+            state,
+            exit_code,
+            error,
+            ..
+        } => (*state, *exit_code, error.clone()),
+        _ => unreachable!(),
+    }
+}
+
+/// Setup retry (node-link.md § Setup retry): a running agent whose setup
+/// failed runs the retry's script again in the same kept checkout, with
+/// `setupStarted` / `setupFinished` journaled while it runs; the agent's
+/// turns go on. Once setup has completed, and for an agent that does not
+/// run here, the retry is refused with its code.
+#[tokio::test]
+async fn node_runner_retries_a_failed_setup_in_the_same_checkout() {
+    use intent_core::node_link::{setup_retry_codes, SetupRetryOutcome, SetupState};
+    let Some(h) = harness(1, &[]) else { return };
+    let script = "echo ran >> setup-runs.txt\n[ -f fixed ] || exit 3\necho fixed-now\n";
+    h.runner
+        .launch(launch_with_setup("a1", Some(script), None))
+        .await;
+    wait_for(&h.runner, "started", started("a1")).await;
+    let all = records(&h.runner).await;
+    assert_eq!(finished(&all, "a1"), (SetupState::Failed, Some(3), None));
+    let worktree = h.storage.existing_agent_dir(&AgentId::from("a1")).unwrap();
+    std::fs::write(worktree.join("fixed"), "").unwrap();
+
+    let reply = h.runner.setup_retry(setup_retry("a1", script)).await;
+    assert_eq!(reply.outcome, SetupRetryOutcome::Started, "{reply:?}");
+    assert!(reply.started_at.is_some(), "{reply:?}");
+    let all = wait_setups(&h.runner, "a1", 2).await;
+    assert_eq!(
+        last_finished(&all, "a1"),
+        (SetupState::Completed, Some(0), None)
+    );
+    assert_eq!(all.iter().filter(|r| setup_started("a1")(r)).count(), 2);
+    let start = all.iter().position(started("a1")).unwrap();
+    let again = all.iter().rposition(setup_started("a1")).unwrap();
+    assert!(
+        start < again,
+        "the retry runs while the agent does: {all:#?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("setup-runs.txt")).unwrap(),
+        "ran\nran\n",
+        "the same checkout"
+    );
+
+    // The agent still works, and its setup no longer needs a retry.
+    h.runner
+        .prompt(&AgentId::from("a1"), "t1".into(), text("hello"))
+        .await;
+    wait_for(&h.runner, "turn end", turn_ended("a1", "t1")).await;
+    let done = h.runner.setup_retry(setup_retry("a1", script)).await;
+    assert_eq!(done.outcome, SetupRetryOutcome::Refused);
+    assert!(
+        done.error
+            .as_deref()
+            .unwrap()
+            .starts_with(setup_retry_codes::NOT_FAILED),
+        "{done:?}"
+    );
+    let unknown = h.runner.setup_retry(setup_retry("nobody", script)).await;
+    assert!(
+        unknown
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with(setup_retry_codes::NOT_RUNNING),
+        "{unknown:?}"
+    );
+    h.runner.stop(&AgentId::from("a1"));
+}
+
+/// A retry while one runs joins it (no second run); a stop during a retry
+/// kills the script's process group and journals `setupFinished` `failed`
+/// with `node-setup-interrupted` before the agent's exit.
+#[tokio::test]
+async fn node_runner_a_stop_during_a_setup_retry_records_it_interrupted() {
+    use intent_core::node_link::{SetupRetryOutcome, SetupState};
+    let Some(h) = harness(1, &[]) else { return };
+    let script = "echo ran >> setup-runs.txt\n[ -f slow ] || exit 3\nsleep 60 &\necho $! > child.pid\nwait\n";
+    h.runner
+        .launch(launch_with_setup("a1", Some(script), None))
+        .await;
+    wait_for(&h.runner, "started", started("a1")).await;
+    let worktree = h.storage.existing_agent_dir(&AgentId::from("a1")).unwrap();
+    std::fs::write(worktree.join("slow"), "").unwrap();
+    let (first, joined) = tokio::join!(
+        h.runner.setup_retry(setup_retry("a1", script)),
+        h.runner.setup_retry(setup_retry("a1", script)),
+    );
+    assert_eq!(first.outcome, SetupRetryOutcome::Started, "{first:?}");
+    assert_eq!(joined.outcome, SetupRetryOutcome::Started, "{joined:?}");
+    assert_eq!(joined.started_at, first.started_at, "the same run");
+    let pid_file = worktree.join("child.pid");
+    let deadline = tokio::time::Instant::now() + wait();
+    let child: i32 = loop {
+        if let Some(pid) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|pid| pid.trim().parse().ok())
+        {
+            break pid;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the retry never ran"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    h.runner.stop(&AgentId::from("a1"));
+    let all = wait_for(&h.runner, "exit", exited("a1")).await;
+    let (state, code, error) = last_finished(&all, "a1");
+    assert_eq!((state, code), (SetupState::Failed, None));
+    assert!(error.unwrap().starts_with("node-setup-interrupted: "));
+    let interrupted = all.iter().rposition(setup_finished("a1")).unwrap();
+    let exit = all.iter().position(exited("a1")).unwrap();
+    assert!(interrupted < exit, "{all:#?}");
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("setup-runs.txt")).unwrap(),
+        "ran\nran\n",
+        "one retry run"
+    );
+    assert_gone(child).await;
+}
+
+/// A stop while the machine makes a fresh checkout, before its setup
+/// starts, leaves a partial checkout. The next launch removes it, makes a
+/// fresh one and runs the setup script, instead of recording it
+/// `node-setup-interrupted` for a script that never ran.
+#[tokio::test]
+async fn node_runner_stop_during_checkout_runs_setup_at_the_next_launch() {
+    use intent_core::node_link::SetupState;
+    let Some(h) = harness(1, &[]) else { return };
+    let script = "echo ran >> setup-runs.txt\n";
+    let worktree = stop_mid_checkout(&h, "a1", script).await;
+    std::fs::write(worktree.join("partial.txt"), "half made\n").unwrap();
+
+    h.runner
+        .launch(launch_with_setup("a1", Some(script), None))
+        .await;
+    h.runner
+        .prompt(&AgentId::from("a1"), "t1".into(), text("hello"))
+        .await;
+    let all = wait_for(&h.runner, "turn end", turn_ended("a1", "t1")).await;
+    assert_eq!(finished(&all, "a1"), (SetupState::Completed, Some(0), None));
+    assert_eq!(all.iter().filter(|r| setup_started("a1")(r)).count(), 1);
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("setup-runs.txt")).unwrap(),
+        "ran\n"
+    );
+    assert!(
+        !worktree.join("partial.txt").exists(),
+        "the partial checkout is made again"
+    );
+    assert!(!told_setup_failed(&all, "a1", "t1", ""), "{all:#?}");
+    h.runner.stop(&AgentId::from("a1"));
+}
+
+/// A stop while the next launch removes a `pending` checkout (its cache
+/// prune can wait behind another agent's fetch) ends that launch at once,
+/// and the removal still finishes, so a later launch starts fresh.
+#[tokio::test]
+async fn node_runner_a_stop_during_a_pending_checkouts_removal_is_not_held() {
+    use intent_core::node_link::SetupState;
+    let Some(h) = harness(1, &[]) else { return };
+    let script = "echo ran >> setup-runs.txt\n";
+    let worktree = stop_mid_checkout(&h, "a1", script).await;
+
+    let (reached_tx, reached) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *h.checkouts.hold_discard.lock().unwrap() = Some((reached_tx, release_rx));
+    h.runner
+        .launch(launch_with_setup("a1", Some(script), None))
+        .await;
+    tokio::time::timeout(wait(), reached)
+        .await
+        .unwrap()
+        .unwrap();
+    h.runner.stop(&AgentId::from("a1"));
+    wait_exits(&h.runner, "a1", 2).await;
+    assert!(worktree.exists(), "the removal is still held");
+    release.send(()).unwrap();
+    let deadline = tokio::time::Instant::now() + wait();
+    while worktree.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the stop cancelled the removal"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    h.runner
+        .launch(launch_with_setup("a1", Some(script), None))
+        .await;
+    let all = wait_for(&h.runner, "setup recorded", setup_finished("a1")).await;
+    assert_eq!(finished(&all, "a1"), (SetupState::Completed, Some(0), None));
+    h.runner.stop(&AgentId::from("a1"));
+}
+
+/// A relaunch right after a stop that left a `pending` checkout's removal
+/// running waits for that removal, so the removal never deletes the
+/// relaunch's fresh checkout.
+#[tokio::test]
+async fn node_runner_a_relaunch_waits_for_the_stopped_launchs_removal() {
+    use intent_core::node_link::SetupState;
+    let Some(h) = harness(1, &[]) else { return };
+    let script = "echo ran >> setup-runs.txt\n";
+    let worktree = stop_mid_checkout(&h, "a1", script).await;
+
+    let (reached_tx, reached) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *h.checkouts.hold_discard.lock().unwrap() = Some((reached_tx, release_rx));
+    h.runner
+        .launch(launch_with_setup("a1", Some(script), None))
+        .await;
+    tokio::time::timeout(wait(), reached)
+        .await
+        .unwrap()
+        .unwrap();
+    h.runner.stop(&AgentId::from("a1"));
+    wait_exits(&h.runner, "a1", 2).await;
+
+    h.runner
+        .launch(launch_with_setup("a1", Some(script), None))
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !records(&h.runner).await.iter().any(setup_started("a1")),
+        "the relaunch waits for the earlier removal"
+    );
+    release.send(()).unwrap();
+    let all = wait_for(&h.runner, "setup recorded", setup_finished("a1")).await;
+    assert_eq!(finished(&all, "a1"), (SetupState::Completed, Some(0), None));
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("setup-runs.txt")).unwrap(),
+        "ran\n",
+        "the relaunch's checkout survives"
+    );
+    h.runner.stop(&AgentId::from("a1"));
+}
+
+/// A relaunch without `checkout` (an older backend) also waits for a
+/// stopped launch's removal, so it never starts in a checkout that the
+/// removal then deletes.
+#[tokio::test]
+async fn node_runner_a_launch_without_checkout_waits_for_the_removal() {
+    let Some(h) = harness(1, &[]) else { return };
+    let script = "echo ran >> setup-runs.txt\n";
+    let worktree = stop_mid_checkout(&h, "a1", script).await;
+
+    let (reached_tx, reached) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *h.checkouts.hold_discard.lock().unwrap() = Some((reached_tx, release_rx));
+    h.runner
+        .launch(launch_with_setup("a1", Some(script), None))
+        .await;
+    tokio::time::timeout(wait(), reached)
+        .await
+        .unwrap()
+        .unwrap();
+    h.runner.stop(&AgentId::from("a1"));
+    wait_exits(&h.runner, "a1", 2).await;
+
+    h.runner.launch(launch("a1")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !records(&h.runner).await.iter().any(started("a1")),
+        "the launch waits for the earlier removal"
+    );
+    release.send(()).unwrap();
+    wait_for(&h.runner, "started", started("a1")).await;
+    assert!(worktree.exists(), "the started agent's checkout survives");
+    h.runner.stop(&AgentId::from("a1"));
+}
+
+/// Launch `id` with setup `script`, hold its fresh checkout once its
+/// directory exists, and stop it there; returns that partial checkout.
+async fn stop_mid_checkout(h: &Harness, id: &str, script: &str) -> PathBuf {
+    let (reached_tx, reached) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel::<()>();
+    *h.checkouts.hold_prepare.lock().unwrap() = Some((reached_tx, release_rx));
+    h.runner
+        .launch(launch_with_setup(id, Some(script), None))
+        .await;
+    tokio::time::timeout(wait(), reached)
+        .await
+        .unwrap()
+        .unwrap();
+    let worktree = h.storage.existing_agent_dir(&AgentId::from(id)).unwrap();
+    h.runner.stop(&AgentId::from(id));
+    let all = wait_for(&h.runner, "exit", exited(id)).await;
+    assert!(!all.iter().any(setup_started(id)), "{all:#?}");
+    drop(release);
+    worktree
+}
+
+/// A launch without `checkout` (an older backend) that keeps a partial
+/// checkout left `pending` lets its agent work there, so a later prepared
+/// launch keeps that work and does not run setup over it.
+#[tokio::test]
+async fn node_runner_never_removes_a_pending_checkout_an_agent_worked_in() {
+    use intent_core::node_link::SetupState;
+    let Some(h) = harness(1, &[]) else { return };
+    let script = "echo ran >> setup-runs.txt\n";
+    let worktree = stop_mid_checkout(&h, "a1", script).await;
+
+    h.runner.launch(launch("a1")).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+    std::fs::write(worktree.join("agent.txt"), "agent work\n").unwrap();
+    h.runner.stop(&AgentId::from("a1"));
+    wait_exits(&h.runner, "a1", 2).await;
+
+    h.runner
+        .launch(launch_with_setup("a1", Some(script), None))
+        .await;
+    let all = wait_for(&h.runner, "setup recorded", setup_finished("a1")).await;
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("agent.txt")).unwrap(),
+        "agent work\n"
+    );
+    assert!(
+        !worktree.join("setup-runs.txt").exists(),
+        "no run over the work"
+    );
+    let (state, _, error) = finished(&all, "a1");
+    assert_eq!(state, SetupState::Failed);
+    assert!(error.unwrap().starts_with("node-setup-interrupted: "));
+    h.runner.stop(&AgentId::from("a1"));
+}
+
+/// A kept checkout with no recorded setup (made by a machine without
+/// setup, or before it recorded a pending one) records one result, so
 /// the backend never waits on a setup that will not come: `failed` without
 /// running a script it carries, `skipped` without one.
 #[tokio::test]
@@ -3109,7 +4007,10 @@ async fn node_runner_records_setup_for_a_kept_checkout_without_one() {
 fn signed_out_applies_only_to_providers_with_a_default_configuration() {
     assert!(signs_in_on_the_machine("claude-code"));
     assert!(signs_in_on_the_machine("codex"));
+    assert!(signs_in_on_the_machine("grok"));
+    assert!(signs_in_on_the_machine("cursor"));
     assert!(!signs_in_on_the_machine(PROVIDER));
+    assert!(signed_out_error("cursor").contains("Cursor isn't signed in on this machine"));
     assert!(!signs_in_on_the_machine("unsloth"));
     let error = signed_out_error("claude-code");
     assert!(error.starts_with(codes::SIGNED_OUT), "{error}");
@@ -3139,10 +4040,7 @@ fn quick_action_runner(dir: &std::path::Path) -> Runner {
     Runner::new(RunnerConfig {
         one_shot: Some(Arc::new(Hangs)),
         home_records: None,
-        admission: Arc::new(CountAdmission {
-            cap: 1,
-            running: Mutex::new(Vec::new()),
-        }),
+        admission: Arc::new(CountAdmission::new(1)),
         launch: Arc::new(FixtureLaunch(ProviderLaunch {
             config: ProviderConfig {
                 ..*intent_providers::find_provider(PROVIDER).unwrap()

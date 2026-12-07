@@ -169,9 +169,32 @@ fn flatten_internal(e: Error) -> String {
     }
 }
 
-/// Blocking body of [`ls_remote_branches`]: spawn, drain both pipes off-thread
-/// (an undrained pipe blocks the child forever), poll with a deadline kill.
+/// Blocking body of [`ls_remote_branches`].
 fn ls_remote_blocking(url: &str, token: Option<&str>) -> Result<RemoteBranches> {
+    run_ls_remote(&["--symref", "--", url, "HEAD", "refs/heads/*"], token)
+        .map(|out| parse_ls_remote(&out))
+}
+
+/// The objects `url`'s branches and tags name (`git ls-remote`, annotated
+/// tags with their peeled `^{}` commits). Blocking.
+///
+/// # Errors
+///
+/// Returns `Error::Internal` if `git` cannot be spawned, or the ls-remote
+/// fails or times out.
+pub fn ls_remote_objects_blocking(url: &str, token: Option<&str>) -> Result<Vec<git2::Oid>> {
+    let out = run_ls_remote(&["--", url, "refs/heads/*", "refs/tags/*"], token)?;
+    Ok(out
+        .lines()
+        .filter_map(|line| line.split('\t').next())
+        .filter_map(|oid| git2::Oid::from_str(oid).ok())
+        .collect())
+}
+
+/// Run `git ls-remote <args>` and return its stdout: spawn, drain both pipes
+/// off-thread (an undrained pipe blocks the child forever), poll with a
+/// deadline kill.
+fn run_ls_remote(args: &[&str], token: Option<&str>) -> Result<String> {
     let mut cmd = Command::new("git");
     // Offer the resolved token as an extra github.com-scoped credential
     // helper, appended after any configured helpers (see `crate::auth`). The
@@ -181,7 +204,8 @@ fn ls_remote_blocking(url: &str, token: Option<&str>) -> Result<RemoteBranches> 
         cmd.env(TOKEN_ENV, token);
     }
     let mut child = cmd
-        .args(["ls-remote", "--symref", "--", url, "HEAD", "refs/heads/*"])
+        .arg("ls-remote")
+        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -215,7 +239,7 @@ fn ls_remote_blocking(url: &str, token: Option<&str>) -> Result<RemoteBranches> 
                 let out = join(stdout);
                 let err = join(stderr);
                 if status.success() {
-                    return Ok(parse_ls_remote(&out));
+                    return Ok(out);
                 }
                 // Redact before embedding: git stderr routinely echoes the
                 // remote URL, which may carry userinfo credentials; this

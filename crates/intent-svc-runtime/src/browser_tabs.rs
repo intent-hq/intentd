@@ -10,30 +10,36 @@
 //! identifiable through `tab.hostClientId`. The connection→host binding
 //! (which `clientId` is reporting) is a transport concern.
 //!
-//! Every mutation holds `Services::browser_tab_gate` from before its store
-//! transaction until its last event is published, so the event stream is a
-//! serialization of committed outcomes: a subscriber can never see an event
-//! for a row state the database has already moved past (e.g. `tab-closed`
-//! for an id followed by a stale `tab-opened` from an earlier snapshot).
-//! Host reports are low-frequency, so one process-wide gate suffices.
+//! Every mutation's events commit in its store transaction
+//! ([`intent_store::TxEvents`]) and reach the bus after the commit, so the
+//! event log's seq order is the rows' commit order across every process of
+//! a tenant: a subscriber never sees an event for a row state the database
+//! has already moved past (e.g. `tab-closed` for an id followed by a stale
+//! `tab-opened` from an earlier snapshot). `Services::browser_tab_gate`
+//! still serializes this process's mutations, so the checks each makes
+//! before its write (workspace access, the claim's commit host, the
+//! superseded hosts' liveness) see the previous mutation's outcome.
 
 use std::collections::{HashMap, HashSet};
 
 use intent_core::events::{BROWSER_TAB_CLOSED, BROWSER_TAB_OPENED, BROWSER_TAB_UPDATED};
+use intent_core::BrowserTabSyncResult;
 use intent_core::{
     now_iso, ActorType, AgentId, BrowserTab, BrowserTabInput, BrowserTabUpsertOutcome, ClientId,
     Error, EventActor, PrincipalId, Result, ReverseDispatchError, ReverseTarget, WorkspaceId,
 };
-use intent_store::NewEvent;
+use intent_store::{NewEvent, TxEvents};
 use serde_json::{json, Value};
 
-use intent_services::feature_api::{publish_event, Services};
+use intent_services::feature_api::{EventBus, Services};
+use intent_services::tx_events::TxEventPlan;
 
 /// The `browser.exec` action the daemon answers itself from the registry.
 pub(crate) const LIST_TABS_ACTION: &str = "listTabs";
 
 /// Browser-tab routing and agent-side tab operations, on [`Services`].
 pub(crate) trait BrowserTabRoutingExt {
+    async fn browser_client_navigation_only(&self, client: &ClientId) -> Result<bool>;
     async fn browser_tab_route_target(&self, tab: &BrowserTab) -> Result<ReverseTarget>;
     async fn browser_tab_required(&self, method: &str, tab_id: &str) -> Result<BrowserTab>;
     async fn require_browser_workspace(&self, workspace: &WorkspaceId) -> Result<()>;
@@ -60,6 +66,7 @@ pub(crate) trait BrowserTabRoutingExt {
         &self,
         workspace_id: &WorkspaceId,
         executed_on: &ClientId,
+        pin: Option<&ClientId>,
     ) -> Result<ClientId>;
     async fn browser_tabs_migrate_claimed(
         &self,
@@ -75,15 +82,43 @@ pub(crate) trait BrowserTabRoutingExt {
 }
 
 impl BrowserTabRoutingExt for Services {
-    /// Where a request about one registered tab goes (REV-2 Model 3 & 5): a
-    /// claimed tab lives on its workspace's driving client, an unclaimed one
-    /// on its physical host.
-    async fn browser_tab_route_target(&self, tab: &BrowserTab) -> Result<ReverseTarget> {
-        if tab.owner_agent_id.is_some() {
-            self.browser_client_target(&tab.workspace_id).await
-        } else {
-            Ok(ReverseTarget::Client(tab.host_client_id.clone()))
+    async fn browser_client_navigation_only(&self, client: &ClientId) -> Result<bool> {
+        if self
+            .store()
+            .list_browser_tabs_by_host(client)
+            .await?
+            .iter()
+            .any(|tab| tab.navigation_only)
+        {
+            return Ok(true);
         }
+        let capabilities = if let Some(live) = self.feature_reverse_dispatch().and_then(|d| {
+            d.live_clients()
+                .into_iter()
+                .find(|c| &c.client_id == client)
+        }) {
+            live.capabilities
+        } else {
+            self.store()
+                .get_client(client)
+                .await?
+                .map(|c| c.capabilities)
+                .unwrap_or_default()
+        };
+        Ok(capabilities["browserNavigation"] == true && capabilities["browserExec"] != true)
+    }
+
+    /// Existing-tab navigation stays on its physical host. Preserve pin
+    /// diagnostics when the desktop assignment agrees with that host.
+    async fn browser_tab_route_target(&self, tab: &BrowserTab) -> Result<ReverseTarget> {
+        if tab.owner_agent_id.is_some() && !tab.navigation_only {
+            let target = self.driving_client_target(&tab.workspace_id).await?;
+            if matches!(&target, ReverseTarget::Client(id) | ReverseTarget::Pinned(id) if id == &tab.host_client_id)
+            {
+                return Ok(target);
+            }
+        }
+        Ok(ReverseTarget::Client(tab.host_client_id.clone()))
     }
 
     /// The open registry row for `tab_id`, or the `-32602` the tab-addressed
@@ -241,25 +276,68 @@ impl BrowserTabRoutingExt for Services {
         executed_on: &ClientId,
         agent_id: Option<&AgentId>,
     ) -> Result<()> {
+        /// Host choices before giving up while other processes keep moving
+        /// the workspace's pin under this claim.
+        const CLAIM_PIN_ATTEMPTS: usize = 3;
         let _gate = self.feature_browser_tab_gate().lock().await;
         let Some(current) = self.store().get_browser_tab(tab_id).await? else {
             return Ok(());
         };
-        let new_host = self
-            .claim_commit_host(&current.workspace_id, executed_on)
-            .await?;
-        if let Some((tab, changes)) = self
-            .store()
-            .reassign_browser_tab_host(tab_id, &new_host, agent_id)
-            .await?
-        {
-            self.feature_desktop().assignment_changed(&tab.workspace_id);
-            publish_event(
-                self.feature_event_bus(),
-                tab_event(BROWSER_TAB_UPDATED, &new_host, &tab, Some(&changes)),
-            )
-            .await;
+        if current.navigation_only {
+            return Err(Error::InvalidParams(
+                "native browser tabs cannot be claimed for automation".into(),
+            ));
         }
+        let plan = self.tx_event_plan().await;
+        let mut attempt = 0;
+        let (new_host, moved) = loop {
+            attempt += 1;
+            // The host is chosen by this pin; the write refuses if another
+            // process's setter moved it since, and the host is chosen again.
+            let pin = self
+                .store()
+                .workspace_browser_client(&current.workspace_id)
+                .await?;
+            let new_host = self
+                .claim_commit_host(&current.workspace_id, executed_on, pin.as_ref())
+                .await?;
+            if self.browser_client_navigation_only(&new_host).await? {
+                return Err(Error::InvalidParams(
+                    "native browser clients cannot host automation tabs".into(),
+                ));
+            }
+            let build = |moved: &Option<(BrowserTab, Value)>| {
+                Ok(match &plan {
+                    Some(plan) => plan.appendable(claim_events(&new_host, moved.as_ref())),
+                    None => Vec::new(),
+                })
+            };
+            let hand_off = match &plan {
+                Some(plan) => tab_hand_off(self, plan, Assignment::Always),
+                None => std::sync::Arc::new(intent_store::NoHandOff),
+            };
+            match self
+                .store()
+                .reassign_browser_tab_host_with_events(
+                    tab_id,
+                    &new_host,
+                    agent_id,
+                    pin.as_ref(),
+                    TxEvents::new(&build, hand_off),
+                )
+                .await
+            {
+                Err(Error::Conflict { .. }) if attempt < CLAIM_PIN_ATTEMPTS => {}
+                moved => break (new_host, moved?),
+            }
+        };
+        after_tab_write(
+            self,
+            plan.as_ref(),
+            claim_events(&new_host, moved.as_ref()),
+            Assignment::Always,
+        )
+        .await;
         self.feature_desktop().changed.notify_waiters();
         Ok(())
     }
@@ -268,17 +346,29 @@ impl BrowserTabRoutingExt for Services {
     /// client as of now — a pin or claimed-tab host even while offline (the
     /// pin setter re-homes to an offline pin the same way), the resolved
     /// default otherwise — falling back to the client that executed the
-    /// claim only when nothing else is known.
+    /// claim only when nothing else is known. `pin` is the workspace's pin
+    /// as the claim observed it: the host is chosen from that observation,
+    /// never from a second read, so the claim's write can check it.
     async fn claim_commit_host(
         &self,
         workspace_id: &WorkspaceId,
         executed_on: &ClientId,
+        pin: Option<&ClientId>,
     ) -> Result<ClientId> {
-        let target = self.browser_client_target(workspace_id).await?;
+        let target = match pin {
+            Some(pin) => ReverseTarget::Pinned(pin.clone()),
+            None => self.browser_client_target(workspace_id).await?,
+        };
         let resolved = self
             .feature_reverse_dispatch()
-            .and_then(|d| d.resolve(&target).ok())
-            .map(|r| r.client_id);
+            .and_then(|d| {
+                d.connection_snapshot(workspace_id, std::slice::from_ref(&target))
+                    .routes
+                    .into_iter()
+                    .next()
+            })
+            .filter(|route| route.error.is_none())
+            .and_then(|route| route.client_id);
         Ok(match (target, resolved) {
             (_, Some(client_id)) => client_id,
             (ReverseTarget::Pinned(client_id) | ReverseTarget::Client(client_id), None) => {
@@ -297,18 +387,35 @@ impl BrowserTabRoutingExt for Services {
         new_host: &ClientId,
     ) -> Result<()> {
         let _gate = self.feature_browser_tab_gate().lock().await;
-        let moved = self
-            .store()
-            .reassign_claimed_browser_tabs(workspace_id, new_host)
-            .await?;
-        for (tab, changes) in &moved {
-            self.feature_desktop().assignment_changed(&tab.workspace_id);
-            publish_event(
-                self.feature_event_bus(),
-                tab_event(BROWSER_TAB_UPDATED, new_host, tab, Some(changes)),
-            )
-            .await;
+        if self.browser_client_navigation_only(new_host).await? {
+            return Ok(());
         }
+        let events = |moved: &Vec<(BrowserTab, Value)>| moved_events(new_host, moved);
+        let plan = self.tx_event_plan().await;
+        // The tabs move only while `new_host` is still the pin, read in the
+        // move's transaction: a later setter, in any process, moves them to
+        // its own pin, so a stale setter's move cannot land after it.
+        let moved = match &plan {
+            Some(plan) => {
+                let build = |moved: &Vec<(BrowserTab, Value)>| Ok(plan.appendable(events(moved)));
+                self.store()
+                    .reassign_claimed_browser_tabs_to_pin(
+                        workspace_id,
+                        new_host,
+                        Some(TxEvents::new(
+                            &build,
+                            tab_hand_off(self, plan, Assignment::Always),
+                        )),
+                    )
+                    .await?
+            }
+            None => {
+                self.store()
+                    .reassign_claimed_browser_tabs_to_pin(workspace_id, new_host, None)
+                    .await?
+            }
+        };
+        after_tab_write(self, plan.as_ref(), events(&moved), Assignment::Always).await;
         self.feature_desktop().changed.notify_waiters();
         Ok(())
     }
@@ -319,17 +426,26 @@ impl BrowserTabRoutingExt for Services {
     /// Returns the closed row, `None` when there was no open row.
     async fn browser_tab_force_close(&self, tab_id: &str) -> Result<Option<BrowserTab>> {
         let _gate = self.feature_browser_tab_gate().lock().await;
-        let closed = self.store().close_browser_tab(tab_id).await?;
-        if let Some(tab) = &closed {
-            if tab.owner_agent_id.is_some() {
-                self.feature_desktop().assignment_changed(&tab.workspace_id);
+        let events = |closed: &Option<BrowserTab>| {
+            closed
+                .iter()
+                .map(|tab| tab_event(BROWSER_TAB_CLOSED, &tab.host_client_id, tab, None))
+                .collect::<Vec<_>>()
+        };
+        let plan = self.tx_event_plan().await;
+        let closed = match &plan {
+            Some(plan) => {
+                let build = |closed: &Option<BrowserTab>| Ok(plan.appendable(events(closed)));
+                self.store()
+                    .close_browser_tab_with_events(
+                        tab_id,
+                        TxEvents::new(&build, tab_hand_off(self, plan, Assignment::Claimed)),
+                    )
+                    .await?
             }
-            publish_event(
-                self.feature_event_bus(),
-                tab_event(BROWSER_TAB_CLOSED, &tab.host_client_id, tab, None),
-            )
-            .await;
-        }
+            None => self.store().close_browser_tab(tab_id).await?,
+        };
+        after_tab_write(self, plan.as_ref(), events(&closed), Assignment::Claimed).await;
         Ok(closed)
     }
 
@@ -418,28 +534,28 @@ impl BrowserTabRoutingExt for Services {
         // transaction, so a host inactive here can only bind after the commit:
         // nothing speculative is committed or visible to readers.
         let still_offline = |host: &ClientId| !dispatch.client_active(host);
-        let moved = self
-            .store()
-            .reassign_browser_tabs_from_hosts(client_id, &candidates, &still_offline)
-            .await?;
-        let mut claimed_workspaces: Vec<&WorkspaceId> = moved
-            .iter()
-            .filter(|(tab, _)| tab.owner_agent_id.is_some())
-            .map(|(tab, _)| &tab.workspace_id)
-            .collect();
-        claimed_workspaces.sort();
-        claimed_workspaces.dedup();
-        for workspace in &claimed_workspaces {
-            self.feature_desktop().assignment_changed(workspace);
-        }
-        for (tab, changes) in &moved {
-            publish_event(
-                self.feature_event_bus(),
-                tab_event(BROWSER_TAB_UPDATED, client_id, tab, Some(changes)),
-            )
-            .await;
-        }
-        if !claimed_workspaces.is_empty() {
+        let events = |moved: &Vec<(BrowserTab, Value)>| moved_events(client_id, moved);
+        let plan = self.tx_event_plan().await;
+        let moved = match &plan {
+            Some(plan) => {
+                let build = |moved: &Vec<(BrowserTab, Value)>| Ok(plan.appendable(events(moved)));
+                self.store()
+                    .reassign_browser_tabs_from_hosts_with_events(
+                        client_id,
+                        &candidates,
+                        &still_offline,
+                        TxEvents::new(&build, tab_hand_off(self, plan, Assignment::Claimed)),
+                    )
+                    .await?
+            }
+            None => {
+                self.store()
+                    .reassign_browser_tabs_from_hosts(client_id, &candidates, &still_offline)
+                    .await?
+            }
+        };
+        after_tab_write(self, plan.as_ref(), events(&moved), Assignment::Claimed).await;
+        if moved.iter().any(|(tab, _)| tab.owner_agent_id.is_some()) {
             self.feature_desktop().changed.notify_waiters();
         }
         Ok(moved.len())
@@ -455,6 +571,9 @@ impl BrowserTabRoutingExt for Services {
 fn registry_tab_entry(tab: &BrowserTab, presence: &HashMap<ClientId, Option<String>>) -> Value {
     let mut entry = serde_json::Map::new();
     entry.insert("tabId".into(), tab.tab_id.clone().into());
+    if tab.navigation_only {
+        entry.insert("navigationOnly".into(), true.into());
+    }
     entry.insert("workspaceId".into(), tab.workspace_id.0.clone().into());
     entry.insert("url".into(), tab.url.clone().into());
     if let Some(requested) = &tab.requested_url {
@@ -493,6 +612,7 @@ fn registry_tab_entry(tab: &BrowserTab, presence: &HashMap<ClientId, Option<Stri
 /// The client-facing browser-tab registry operations, on [`Services`].
 pub(crate) trait BrowserTabOpsExt {
     async fn browser_tabs_list(&self, workspace_id: WorkspaceId) -> Result<Vec<BrowserTab>>;
+    async fn browser_tabs_list_hosted(&self, host: ClientId) -> Result<Vec<BrowserTab>>;
     async fn browser_tab_upsert(&self, host: ClientId, tab: BrowserTabInput) -> Result<BrowserTab>;
     async fn browser_tab_remove(&self, host: ClientId, tab_id: String) -> Result<()>;
     async fn browser_tabs_sync(
@@ -508,12 +628,42 @@ impl BrowserTabOpsExt for Services {
         self.store().list_browser_tabs(&workspace_id).await
     }
 
+    /// `browser.listTabs { hosted: true }`: the host's open rows across
+    /// workspaces, oldest first (the store's order), keeping only the
+    /// workspaces the caller passes `require_member` for. The gate runs once
+    /// per distinct workspace; a refused (`NotFound`) workspace's rows are
+    /// omitted, any other failure aborts the read.
+    async fn browser_tabs_list_hosted(&self, host: ClientId) -> Result<Vec<BrowserTab>> {
+        let rows = self.store().list_browser_tabs_by_host(&host).await?;
+        let mut readable: HashMap<WorkspaceId, bool> = HashMap::new();
+        for tab in &rows {
+            if readable.contains_key(&tab.workspace_id) {
+                continue;
+            }
+            let allowed = match self.require_member(&tab.workspace_id).await {
+                Ok(()) => true,
+                Err(Error::NotFound(_)) => false,
+                Err(e) => return Err(e),
+            };
+            readable.insert(tab.workspace_id.clone(), allowed);
+        }
+        Ok(rows
+            .into_iter()
+            .filter(|tab| readable.get(&tab.workspace_id).copied().unwrap_or(false))
+            .collect())
+    }
+
     /// `browser.upsertTab`: host-reported open / navigation / state change.
     /// Emits `browser:tab-opened` for a new row, `browser:tab-updated` with
     /// the field-wise `changes` when something differed, nothing otherwise.
     /// A report naming another `workspaceId` for a known tab is rejected by
     /// the store (`-32602`): tabs do not move between workspaces.
-    async fn browser_tab_upsert(&self, host: ClientId, tab: BrowserTabInput) -> Result<BrowserTab> {
+    async fn browser_tab_upsert(
+        &self,
+        host: ClientId,
+        mut tab: BrowserTabInput,
+    ) -> Result<BrowserTab> {
+        tab.navigation_only |= self.browser_client_navigation_only(&host).await?;
         self.require_browser_workspace(&tab.workspace_id).await?;
         let _mutation = self
             .feature_workspace_mutations()
@@ -523,30 +673,32 @@ impl BrowserTabOpsExt for Services {
             self.require_browser_workspace(&existing.workspace_id)
                 .await?;
         }
-        let outcome = self.store().upsert_browser_tab(&host, tab).await?;
-        match &outcome {
+        let events = |outcome: &BrowserTabUpsertOutcome| match outcome {
             BrowserTabUpsertOutcome::Opened(tab) => {
-                if tab.owner_agent_id.is_some() {
-                    self.feature_desktop().assignment_changed(&tab.workspace_id);
-                }
-                publish_event(
-                    self.feature_event_bus(),
-                    tab_event(BROWSER_TAB_OPENED, &host, tab, None),
-                )
-                .await;
+                vec![tab_event(BROWSER_TAB_OPENED, &host, tab, None)]
             }
             BrowserTabUpsertOutcome::Updated { tab, changes } => {
-                if changes.get("ownerAgentId").is_some() || changes.get("hostClientId").is_some() {
-                    self.feature_desktop().assignment_changed(&tab.workspace_id);
-                }
-                publish_event(
-                    self.feature_event_bus(),
-                    tab_event(BROWSER_TAB_UPDATED, &host, tab, Some(changes)),
-                )
-                .await;
+                vec![tab_event(BROWSER_TAB_UPDATED, &host, tab, Some(changes))]
             }
-            BrowserTabUpsertOutcome::Unchanged(_) => {}
-        }
+            BrowserTabUpsertOutcome::Unchanged(_) => Vec::new(),
+        };
+        let plan = self.tx_event_plan().await;
+        let outcome = match &plan {
+            Some(plan) => {
+                let build =
+                    |outcome: &BrowserTabUpsertOutcome| Ok(plan.appendable(events(outcome)));
+                self.store()
+                    .upsert_browser_tab_with_events(
+                        &host,
+                        tab,
+                        TxEvents::new(&build, tab_hand_off(self, plan, Assignment::Report)),
+                    )
+                    .await?
+            }
+            None => self.store().upsert_browser_tab(&host, tab).await?,
+        };
+        self.park_write_step("browser_tab_upsert").await;
+        after_tab_write(self, plan.as_ref(), events(&outcome), Assignment::Report).await;
         Ok(outcome.tab().clone())
     }
 
@@ -557,16 +709,27 @@ impl BrowserTabOpsExt for Services {
             self.require_browser_workspace(&tab.workspace_id).await?;
         }
         let _gate = self.feature_browser_tab_gate().lock().await;
-        if let Some(tab) = self.store().remove_browser_tab(&host, &tab_id).await? {
-            if tab.owner_agent_id.is_some() {
-                self.feature_desktop().assignment_changed(&tab.workspace_id);
+        let events = |removed: &Option<BrowserTab>| {
+            removed
+                .iter()
+                .map(|tab| tab_event(BROWSER_TAB_CLOSED, &host, tab, None))
+                .collect::<Vec<_>>()
+        };
+        let plan = self.tx_event_plan().await;
+        let removed = match &plan {
+            Some(plan) => {
+                let build = |removed: &Option<BrowserTab>| Ok(plan.appendable(events(removed)));
+                self.store()
+                    .remove_browser_tab_with_events(
+                        &host,
+                        &tab_id,
+                        TxEvents::new(&build, tab_hand_off(self, plan, Assignment::Report)),
+                    )
+                    .await?
             }
-            publish_event(
-                self.feature_event_bus(),
-                tab_event(BROWSER_TAB_CLOSED, &host, &tab, None),
-            )
-            .await;
-        }
+            None => self.store().remove_browser_tab(&host, &tab_id).await?,
+        };
+        after_tab_write(self, plan.as_ref(), events(&removed), Assignment::Report).await;
         self.feature_desktop().changed.notify_waiters();
         Ok(())
     }
@@ -578,8 +741,13 @@ impl BrowserTabOpsExt for Services {
     async fn browser_tabs_sync(
         &self,
         host: ClientId,
-        tabs: Vec<BrowserTabInput>,
+        mut tabs: Vec<BrowserTabInput>,
     ) -> Result<Vec<String>> {
+        if self.browser_client_navigation_only(&host).await? {
+            for tab in &mut tabs {
+                tab.navigation_only = true;
+            }
+        }
         for tab in &tabs {
             self.require_browser_workspace(&tab.workspace_id).await?;
         }
@@ -594,32 +762,130 @@ impl BrowserTabOpsExt for Services {
                     .await?;
             }
         }
-        let result = self.store().sync_browser_tabs(&host, tabs).await?;
-        let bus = self.feature_event_bus();
-        for tab in &result.opened {
-            if tab.owner_agent_id.is_some() {
-                self.feature_desktop().assignment_changed(&tab.workspace_id);
+        let events = |result: &BrowserTabSyncResult| {
+            let opened = result
+                .opened
+                .iter()
+                .map(|tab| tab_event(BROWSER_TAB_OPENED, &host, tab, None));
+            let updated = result
+                .updated
+                .iter()
+                .map(|(tab, changes)| tab_event(BROWSER_TAB_UPDATED, &host, tab, Some(changes)));
+            let closed = result
+                .closed
+                .iter()
+                .map(|tab| tab_event(BROWSER_TAB_CLOSED, &host, tab, None));
+            opened.chain(updated).chain(closed).collect::<Vec<_>>()
+        };
+        let plan = self.tx_event_plan().await;
+        let result = match &plan {
+            Some(plan) => {
+                let build = |result: &BrowserTabSyncResult| Ok(plan.appendable(events(result)));
+                self.store()
+                    .sync_browser_tabs_with_events(
+                        &host,
+                        tabs,
+                        TxEvents::new(&build, tab_hand_off(self, plan, Assignment::Report)),
+                    )
+                    .await?
             }
-            publish_event(bus, tab_event(BROWSER_TAB_OPENED, &host, tab, None)).await;
-        }
-        for (tab, changes) in &result.updated {
-            if changes.get("ownerAgentId").is_some() || changes.get("hostClientId").is_some() {
-                self.feature_desktop().assignment_changed(&tab.workspace_id);
-            }
-            publish_event(
-                bus,
-                tab_event(BROWSER_TAB_UPDATED, &host, tab, Some(changes)),
-            )
-            .await;
-        }
-        for tab in &result.closed {
-            if tab.owner_agent_id.is_some() {
-                self.feature_desktop().assignment_changed(&tab.workspace_id);
-            }
-            publish_event(bus, tab_event(BROWSER_TAB_CLOSED, &host, tab, None)).await;
-        }
+            None => self.store().sync_browser_tabs(&host, tabs).await?,
+        };
+        after_tab_write(self, plan.as_ref(), events(&result), Assignment::Report).await;
         Ok(result.drop)
     }
+}
+
+/// When a tab write's event bumps its workspace's desktop assignment
+/// generation (so a pending desktop request made for the old driving
+/// client goes stale).
+#[derive(Clone, Copy)]
+enum Assignment {
+    /// A host report: a claimed tab opened or closed, or an update that
+    /// changed the owner or host.
+    Report,
+    /// A daemon-side close or re-home: only a claimed tab's.
+    Claimed,
+    /// A claim or a claimed-tab migration: every event.
+    Always,
+}
+
+impl Assignment {
+    fn moves(self, event_type: &str, data: &Value) -> bool {
+        let claimed = !data["tab"]["ownerAgentId"].is_null();
+        match self {
+            Self::Always => true,
+            Self::Report if event_type == BROWSER_TAB_UPDATED => {
+                let changes = &data["changes"];
+                changes.get("ownerAgentId").is_some() || changes.get("hostClientId").is_some()
+            }
+            Self::Claimed | Self::Report => claimed,
+        }
+    }
+}
+
+/// The after-commit hand-off of a tab write's events: bump the desktop
+/// assignment of each workspace an event moves (`assignment`), then put
+/// the events on the bus, so a subscriber reacting to an event reads the
+/// new assignment.
+fn tab_hand_off(
+    svc: &Services,
+    plan: &TxEventPlan,
+    assignment: Assignment,
+) -> std::sync::Arc<dyn intent_store::CommittedEvents> {
+    let desktop = svc.feature_desktop_handle();
+    plan.hand_off_after(move |events| {
+        let mut bumped: Vec<&WorkspaceId> = Vec::new();
+        for (event, _) in events {
+            if assignment.moves(&event.event_type, &event.data)
+                && !bumped.contains(&&event.workspace_id)
+            {
+                desktop.assignment_changed(&event.workspace_id);
+                bumped.push(&event.workspace_id);
+            }
+        }
+    })
+}
+
+/// The part of a tab write's events its transaction did not append (all of
+/// them without a `plan`): bump the assignments they move, as the hand-off
+/// does, then publish them.
+async fn after_tab_write(
+    svc: &Services,
+    plan: Option<&TxEventPlan>,
+    events: Vec<NewEvent>,
+    assignment: Assignment,
+) {
+    let rest: Vec<NewEvent> = events
+        .into_iter()
+        .filter(|event| plan.is_none() || EventBus::routes_specially(event))
+        .collect();
+    let mut bumped: Vec<WorkspaceId> = Vec::new();
+    for event in &rest {
+        if assignment.moves(&event.event_type, &event.data) && !bumped.contains(&event.workspace_id)
+        {
+            svc.feature_desktop()
+                .assignment_changed(&event.workspace_id);
+            bumped.push(event.workspace_id.clone());
+        }
+    }
+    svc.publish_after_write(plan, rest).await;
+}
+
+/// The `browser:tab-updated` of a claim that moved a tab to `host`.
+fn claim_events(host: &ClientId, moved: Option<&(BrowserTab, Value)>) -> Vec<NewEvent> {
+    moved
+        .iter()
+        .map(|(tab, changes)| tab_event(BROWSER_TAB_UPDATED, host, tab, Some(changes)))
+        .collect()
+}
+
+/// One `browser:tab-updated` per re-homed tab, attributed to `host`.
+fn moved_events(host: &ClientId, moved: &[(BrowserTab, Value)]) -> Vec<NewEvent> {
+    moved
+        .iter()
+        .map(|(tab, changes)| tab_event(BROWSER_TAB_UPDATED, host, tab, Some(changes)))
+        .collect()
 }
 
 /// Build a workspace-scoped `browser:tab-*` change event with the
@@ -671,3 +937,16 @@ mod browser_routing_fixture_tests;
 
 #[cfg(test)]
 mod browser_clients_tests;
+
+/// Refuse an entire batch before any client sees it, preserving request arity.
+pub(crate) fn navigation_failure(actions: &[Value], code: &str, message: &str) -> Value {
+    let failure = json!({"action": actions[0]["action"], "success": false, "errorCode": code, "error": message});
+    if actions.len() == 1 {
+        failure
+    } else {
+        json!({"success": false, "results": [failure], "error": message})
+    }
+}
+
+#[cfg(test)]
+mod native_navigation_tests;

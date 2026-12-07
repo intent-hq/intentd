@@ -36,24 +36,29 @@ use intent_core::{
     BrowserTabUpsertOutcome, BrowserTabVisibility, ClientId, Error, Result, WorkspaceId,
 };
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Row, SqliteConnection, Transaction};
+use sqlx::{Row, SqliteConnection};
 
+use crate::event_repo::{SqliteEventTx, TxEvents};
 use crate::Store;
-
-type WriteTxn<'a> = Transaction<'a, sqlx::Sqlite>;
 
 pub(crate) const COLUMNS: &str =
     "tab_id, workspace_id, host_client_id, url, requested_url, title, \
      owner_agent_id, owner_agent_name, visibility, emulated_width, emulated_height, \
-     created_at, updated_at, closed_at";
+     created_at, updated_at, closed_at, navigation_only";
 
 /// Process-local `tab_id → displayed` overlay (see the module docs). Shared
 /// by every clone of the [`Store`]; an id with no entry reads as `None`.
 #[derive(Clone, Default)]
 pub(crate) struct DisplayedOverlay(Arc<RwLock<HashMap<String, bool>>>);
 
+/// The overlay's tripwire name (`intent_core::request_scope`): it is
+/// process-local, so a request write that reads or updates it is not yet
+/// safe across processes.
+const DISPLAYED_GATE: &str = "browser_tab_displayed";
+
 impl DisplayedOverlay {
     pub(crate) fn get(&self, tab_id: &str) -> Option<bool> {
+        intent_core::request_scope::owner_local(DISPLAYED_GATE);
         self.0
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -63,6 +68,7 @@ impl DisplayedOverlay {
 
     /// Remember `tab.displayed` for `tab.tab_id` (a `None` report clears it).
     pub(crate) fn record(&self, tab: &BrowserTab) {
+        intent_core::request_scope::owner_local(DISPLAYED_GATE);
         let mut map = self.0.write().unwrap_or_else(PoisonError::into_inner);
         match tab.displayed {
             Some(displayed) => {
@@ -80,19 +86,63 @@ impl DisplayedOverlay {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    pub(crate) fn forget(&self, tab_id: &str) {
-        self.0
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(tab_id);
-    }
-
     /// Drop every listed id in one write lock (rows deleted in bulk, e.g. a
     /// workspace cascade).
     pub(crate) fn forget_all<'a>(&self, tab_ids: impl IntoIterator<Item = &'a str>) {
+        intent_core::request_scope::owner_local(DISPLAYED_GATE);
         let mut map = self.0.write().unwrap_or_else(PoisonError::into_inner);
         for tab_id in tab_ids {
             map.remove(tab_id);
+        }
+    }
+
+    /// The overlay update a committed upsert makes (`outcome`, `None` when
+    /// the write failed): remember the reported fact of a changed row. Run
+    /// after the commit and before the write's events are handed off.
+    pub(crate) fn after_upsert(
+        &self,
+        outcome: Option<&BrowserTabUpsertOutcome>,
+    ) -> impl Fn() + Send + Sync + 'static {
+        let overlay = self.clone();
+        let tab = outcome
+            .filter(|o| !matches!(o, BrowserTabUpsertOutcome::Unchanged(_)))
+            .map(|o| o.tab().clone());
+        move || {
+            if let Some(tab) = &tab {
+                overlay.record(tab);
+            }
+        }
+    }
+
+    /// The overlay update of a committed write that deleted, tombstoned or
+    /// re-homed the rows `tab_ids`: forget their facts.
+    pub(crate) fn forgetting(&self, tab_ids: Vec<String>) -> impl Fn() + Send + Sync + 'static {
+        let overlay = self.clone();
+        move || overlay.forget_all(tab_ids.iter().map(String::as_str))
+    }
+
+    /// The overlay update of a committed snapshot reconcile (`outcome`, with
+    /// the purged ids): remember the reported facts of the opened and
+    /// updated rows, forget the purged ones.
+    pub(crate) fn after_sync(
+        &self,
+        outcome: Option<&(BrowserTabSyncResult, Vec<String>)>,
+    ) -> impl Fn() + Send + Sync + 'static {
+        let overlay = self.clone();
+        let (reported, purged) = outcome.map_or_else(Default::default, |(result, purged)| {
+            let reported: Vec<BrowserTab> = result
+                .opened
+                .iter()
+                .chain(result.updated.iter().map(|(t, _)| t))
+                .cloned()
+                .collect();
+            (reported, purged.clone())
+        });
+        move || {
+            for tab in &reported {
+                overlay.record(tab);
+            }
+            overlay.forget_all(purged.iter().map(String::as_str));
         }
     }
 
@@ -172,7 +222,23 @@ impl Store {
         host: &ClientId,
         input: BrowserTabInput,
     ) -> Result<BrowserTabUpsertOutcome> {
-        dispatch!(self, backend => backend.upsert_browser_tab(host, input).await)
+        dispatch!(self, backend => backend.upsert_browser_tab(host, input, None).await)
+    }
+
+    /// [`Store::upsert_browser_tab`], appending the events `events` builds
+    /// from the outcome in the same transaction ([`TxEvents`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::upsert_browser_tab`], and the error of building or
+    /// appending the events (nothing is written then).
+    pub async fn upsert_browser_tab_with_events(
+        &self,
+        host: &ClientId,
+        input: BrowserTabInput,
+        events: TxEvents<'_, BrowserTabUpsertOutcome>,
+    ) -> Result<BrowserTabUpsertOutcome> {
+        dispatch!(self, backend => backend.upsert_browser_tab(host, input, Some(&events)).await)
     }
 
     /// Host-reported close (`browser.removeTab`): delete the row outright and
@@ -189,7 +255,23 @@ impl Store {
         host: &ClientId,
         tab_id: &str,
     ) -> Result<Option<BrowserTab>> {
-        dispatch!(self, backend => backend.remove_browser_tab(host, tab_id).await)
+        dispatch!(self, backend => backend.remove_browser_tab(host, tab_id, None).await)
+    }
+
+    /// [`Store::remove_browser_tab`] with its events in the same
+    /// transaction ([`TxEvents`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::remove_browser_tab`], and the error of building or
+    /// appending the events.
+    pub async fn remove_browser_tab_with_events(
+        &self,
+        host: &ClientId,
+        tab_id: &str,
+        events: TxEvents<'_, Option<BrowserTab>>,
+    ) -> Result<Option<BrowserTab>> {
+        dispatch!(self, backend => backend.remove_browser_tab(host, tab_id, Some(&events)).await)
     }
 
     /// Daemon-side close of a tab whose host may be offline (a viewer / agent
@@ -202,7 +284,22 @@ impl Store {
     ///
     /// Returns `Error::Internal` if the database operation fails.
     pub async fn close_browser_tab(&self, tab_id: &str) -> Result<Option<BrowserTab>> {
-        dispatch!(self, backend => backend.close_browser_tab(tab_id).await)
+        dispatch!(self, backend => backend.close_browser_tab(tab_id, None).await)
+    }
+
+    /// [`Store::close_browser_tab`] with its events in the same transaction
+    /// ([`TxEvents`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::close_browser_tab`], and the error of building or
+    /// appending the events.
+    pub async fn close_browser_tab_with_events(
+        &self,
+        tab_id: &str,
+        events: TxEvents<'_, Option<BrowserTab>>,
+    ) -> Result<Option<BrowserTab>> {
+        dispatch!(self, backend => backend.close_browser_tab(tab_id, Some(&events)).await)
     }
 
     /// Claim migration (REV-2 Model 3 & 5): an agent `claimTab` on a tab
@@ -225,7 +322,30 @@ impl Store {
         new_host: &ClientId,
         owner_agent_id: Option<&AgentId>,
     ) -> Result<Option<(BrowserTab, serde_json::Value)>> {
-        dispatch!(self, backend => backend.reassign_browser_tab_host(tab_id, new_host, owner_agent_id).await)
+        dispatch!(self, backend => backend.reassign_browser_tab_host(tab_id, new_host, owner_agent_id, None, None).await)
+    }
+
+    /// [`Store::reassign_browser_tab_host`] for a claim, with its events in
+    /// the same transaction ([`TxEvents`]). `expected_pin` is the
+    /// workspace's browser-client pin the caller chose `new_host` by: when
+    /// the stored pin, read in this transaction, differs (another process's
+    /// setter moved it since), nothing is written and the call fails with
+    /// `Error::Conflict` carrying the stored pin, so the caller chooses its
+    /// host again.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::reassign_browser_tab_host`]; `Error::Conflict` for a
+    /// moved pin; the error of building or appending the events.
+    pub async fn reassign_browser_tab_host_with_events(
+        &self,
+        tab_id: &str,
+        new_host: &ClientId,
+        owner_agent_id: Option<&AgentId>,
+        expected_pin: Option<&ClientId>,
+        events: TxEvents<'_, Option<(BrowserTab, serde_json::Value)>>,
+    ) -> Result<Option<(BrowserTab, serde_json::Value)>> {
+        dispatch!(self, backend => backend.reassign_browser_tab_host(tab_id, new_host, owner_agent_id, Some(expected_pin), Some(&events)).await)
     }
 
     /// Driving-client switch (REV-2 Model 10, `workspace.setBrowserClient`):
@@ -244,7 +364,27 @@ impl Store {
         id: &WorkspaceId,
         new_host: &ClientId,
     ) -> Result<Vec<(BrowserTab, serde_json::Value)>> {
-        dispatch!(self, backend => backend.reassign_claimed_browser_tabs(id, new_host).await)
+        dispatch!(self, backend => backend.reassign_claimed_browser_tabs(id, new_host, false, None).await)
+    }
+
+    /// [`Store::reassign_claimed_browser_tabs`] for the pin setter
+    /// (`workspace.setBrowserClient`), with its events in the same
+    /// transaction ([`TxEvents`]). The tabs move only while `new_host` is
+    /// still the workspace's pinned browser client, read in the move's own
+    /// transaction: a later setter (in any process) has already moved them
+    /// to its own pin, so a stale one moves nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::reassign_claimed_browser_tabs`], and the error of
+    /// building or appending the events.
+    pub async fn reassign_claimed_browser_tabs_to_pin(
+        &self,
+        id: &WorkspaceId,
+        new_host: &ClientId,
+        events: Option<TxEvents<'_, Vec<(BrowserTab, serde_json::Value)>>>,
+    ) -> Result<Vec<(BrowserTab, serde_json::Value)>> {
+        dispatch!(self, backend => backend.reassign_claimed_browser_tabs(id, new_host, true, events.as_ref()).await)
     }
 
     /// Superseded-host rehome (intent-hq/intent#8045): every **open** row
@@ -269,7 +409,24 @@ impl Store {
         old_hosts: &[ClientId],
         still_movable: &(dyn Fn(&ClientId) -> bool + Send + Sync),
     ) -> Result<Vec<(BrowserTab, serde_json::Value)>> {
-        dispatch!(self, backend => backend.reassign_browser_tabs_from_hosts(new_host, old_hosts, still_movable).await)
+        dispatch!(self, backend => backend.reassign_browser_tabs_from_hosts(new_host, old_hosts, still_movable, None).await)
+    }
+
+    /// [`Store::reassign_browser_tabs_from_hosts`] with its events in the
+    /// same transaction ([`TxEvents`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::reassign_browser_tabs_from_hosts`], and the error of
+    /// building or appending the events.
+    pub async fn reassign_browser_tabs_from_hosts_with_events(
+        &self,
+        new_host: &ClientId,
+        old_hosts: &[ClientId],
+        still_movable: &(dyn Fn(&ClientId) -> bool + Send + Sync),
+        events: TxEvents<'_, Vec<(BrowserTab, serde_json::Value)>>,
+    ) -> Result<Vec<(BrowserTab, serde_json::Value)>> {
+        dispatch!(self, backend => backend.reassign_browser_tabs_from_hosts(new_host, old_hosts, still_movable, Some(&events)).await)
     }
 
     /// Host snapshot reconciliation (`browser.syncTabs`, REV-2 Model 6), one
@@ -293,7 +450,23 @@ impl Store {
         host: &ClientId,
         snapshot: Vec<BrowserTabInput>,
     ) -> Result<BrowserTabSyncResult> {
-        dispatch!(self, backend => backend.sync_browser_tabs(host, snapshot).await)
+        dispatch!(self, backend => backend.sync_browser_tabs(host, snapshot, None).await)
+    }
+
+    /// [`Store::sync_browser_tabs`] with its events in the same transaction
+    /// ([`TxEvents`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::sync_browser_tabs`], and the error of building or
+    /// appending the events.
+    pub async fn sync_browser_tabs_with_events(
+        &self,
+        host: &ClientId,
+        snapshot: Vec<BrowserTabInput>,
+        events: TxEvents<'_, BrowserTabSyncResult>,
+    ) -> Result<BrowserTabSyncResult> {
+        dispatch!(self, backend => backend.sync_browser_tabs(host, snapshot, Some(&events)).await)
     }
 }
 
@@ -347,6 +520,7 @@ impl crate::SqliteStore {
         &self,
         host: &ClientId,
         input: BrowserTabInput,
+        events: Option<&TxEvents<'_, BrowserTabUpsertOutcome>>,
     ) -> Result<BrowserTabUpsertOutcome> {
         let pool = self.write_pool().clone();
         let displayed = self.browser_tab_displayed.clone();
@@ -355,37 +529,39 @@ impl crate::SqliteStore {
             let pool = pool.clone();
             let displayed = displayed.clone();
             async move {
-                let mut tx = begin(&pool, "upsert browser tab").await?;
-                let outcome = match fetch_stored(&mut tx, &input.tab_id, &displayed).await? {
-                    None => {
-                        let tab = new_tab(host, input);
-                        write_tab(&mut tx, &tab).await?;
-                        BrowserTabUpsertOutcome::Opened(tab)
-                    }
-                    Some(stored) => {
-                        reject_foreign_host(&stored.tab, host)?;
-                        reject_tombstone(&stored)?;
-                        reject_workspace_move(&stored.tab, &input)?;
-                        let changes = stored.tab.changes_from(&input);
-                        if changes.is_empty() {
-                            BrowserTabUpsertOutcome::Unchanged(stored.tab)
-                        } else {
-                            let mut updated = stored.tab;
-                            updated.apply_input(input);
-                            updated.updated_at = now_iso();
-                            write_tab(&mut tx, &updated).await?;
-                            BrowserTabUpsertOutcome::Updated {
-                                tab: updated,
-                                changes: serde_json::Value::Object(changes),
+                let mut tx = SqliteEventTx::begin_on(&pool).await?;
+                let body = async {
+                    Ok(
+                        match fetch_stored(tx.conn(), &input.tab_id, &displayed).await? {
+                            None => {
+                                let tab = new_tab(host, input);
+                                write_tab(tx.conn(), &tab).await?;
+                                BrowserTabUpsertOutcome::Opened(tab)
                             }
-                        }
-                    }
-                };
-                commit(tx, "upsert browser tab").await?;
-                if !matches!(outcome, BrowserTabUpsertOutcome::Unchanged(_)) {
-                    displayed.record(outcome.tab());
+                            Some(stored) => {
+                                reject_foreign_host(&stored.tab, host)?;
+                                reject_tombstone(&stored)?;
+                                reject_workspace_move(&stored.tab, &input)?;
+                                let changes = stored.tab.changes_from(&input);
+                                if changes.is_empty() {
+                                    BrowserTabUpsertOutcome::Unchanged(stored.tab)
+                                } else {
+                                    let mut updated = stored.tab;
+                                    updated.apply_input(input);
+                                    updated.updated_at = now_iso();
+                                    write_tab(tx.conn(), &updated).await?;
+                                    BrowserTabUpsertOutcome::Updated {
+                                        tab: updated,
+                                        changes: serde_json::Value::Object(changes),
+                                    }
+                                }
+                            }
+                        },
+                    )
                 }
-                Ok(outcome)
+                .await;
+                let local = displayed.after_upsert(body.as_ref().ok());
+                tx.commit_with_events(body, events, local).await
             }
         })
         .await
@@ -395,6 +571,7 @@ impl crate::SqliteStore {
         &self,
         host: &ClientId,
         tab_id: &str,
+        events: Option<&TxEvents<'_, Option<BrowserTab>>>,
     ) -> Result<Option<BrowserTab>> {
         let pool = self.write_pool().clone();
         let displayed = self.browser_tab_displayed.clone();
@@ -402,52 +579,73 @@ impl crate::SqliteStore {
             let pool = pool.clone();
             let displayed = displayed.clone();
             async move {
-                let mut tx = begin(&pool, "remove browser tab").await?;
-                let Some(stored) = fetch_stored(&mut tx, tab_id, &displayed).await? else {
-                    return Ok(None);
-                };
-                reject_foreign_host(&stored.tab, host)?;
-                delete_row(&mut tx, tab_id).await?;
-                commit(tx, "remove browser tab").await?;
-                displayed.forget(tab_id);
-                Ok((!stored.closed).then_some(stored.tab))
+                let mut tx = SqliteEventTx::begin_on(&pool).await?;
+                let body = async {
+                    let Some(stored) = fetch_stored(tx.conn(), tab_id, &displayed).await? else {
+                        return Ok(None);
+                    };
+                    reject_foreign_host(&stored.tab, host)?;
+                    delete_row(tx.conn(), tab_id).await?;
+                    Ok((!stored.closed).then_some(stored.tab))
+                }
+                .await;
+                let local = displayed.forgetting(vec![tab_id.to_owned()]);
+                tx.commit_with_events(body, events, local).await
             }
         })
         .await
     }
 
-    pub async fn close_browser_tab(&self, tab_id: &str) -> Result<Option<BrowserTab>> {
+    pub async fn close_browser_tab(
+        &self,
+        tab_id: &str,
+        events: Option<&TxEvents<'_, Option<BrowserTab>>>,
+    ) -> Result<Option<BrowserTab>> {
         let pool = self.write_pool().clone();
         let displayed = self.browser_tab_displayed.clone();
         crate::with_write_txn_retry(|| {
             let pool = pool.clone();
             let displayed = displayed.clone();
             async move {
-                let mut tx = begin(&pool, "close browser tab").await?;
-                let Some(StoredTab { tab, closed: false }) =
-                    fetch_stored(&mut tx, tab_id, &displayed).await?
-                else {
-                    return Ok(None);
-                };
-                sqlx::query("UPDATE browser_tab SET closed_at = ? WHERE tab_id = ?")
-                    .bind(now_iso())
-                    .bind(tab_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| Error::Internal(format!("close browser tab failed: {e}")))?;
-                commit(tx, "close browser tab").await?;
-                displayed.forget(tab_id);
-                Ok(Some(tab))
+                let mut tx = SqliteEventTx::begin_on(&pool).await?;
+                let body = async {
+                    let Some(StoredTab { tab, closed: false }) =
+                        fetch_stored(tx.conn(), tab_id, &displayed).await?
+                    else {
+                        return Ok(None);
+                    };
+                    sqlx::query("UPDATE browser_tab SET closed_at = ? WHERE tab_id = ?")
+                        .bind(now_iso())
+                        .bind(tab_id)
+                        .execute(tx.conn())
+                        .await
+                        .map_err(|e| Error::Internal(format!("close browser tab failed: {e}")))?;
+                    Ok(Some(tab))
+                }
+                .await;
+                let closed = matches!(body, Ok(Some(_)));
+                let local = displayed.forgetting(if closed {
+                    vec![tab_id.to_owned()]
+                } else {
+                    Vec::new()
+                });
+                tx.commit_with_events(body, events, local).await
             }
         })
         .await
     }
 
+    #[expect(
+        clippy::option_option,
+        reason = "`None` skips the pin check; `Some(None)` expects no pin"
+    )]
     pub async fn reassign_browser_tab_host(
         &self,
         tab_id: &str,
         new_host: &ClientId,
         owner_agent_id: Option<&AgentId>,
+        expected_pin: Option<Option<&ClientId>>,
+        events: Option<&TxEvents<'_, Option<(BrowserTab, serde_json::Value)>>>,
     ) -> Result<Option<(BrowserTab, serde_json::Value)>> {
         let pool = self.write_pool().clone();
         let displayed = self.browser_tab_displayed.clone();
@@ -456,47 +654,36 @@ impl crate::SqliteStore {
             let displayed = displayed.clone();
             let owner_agent_id = owner_agent_id.cloned();
             async move {
-                let mut tx = begin(&pool, "reassign browser tab host").await?;
-                let Some(StoredTab { tab, closed: false }) =
-                    fetch_stored(&mut tx, tab_id, &displayed).await?
-                else {
-                    return Ok(None);
-                };
-                let mut changes = serde_json::Map::new();
-                let host_changes = tab.host_client_id != *new_host;
-                if host_changes {
-                    changes.insert(
-                        "hostClientId".to_string(),
-                        serde_json::Value::String(new_host.0.clone()),
-                    );
-                    if tab.displayed.is_some() {
-                        changes.insert("displayed".to_string(), serde_json::Value::Null);
+                let mut tx = SqliteEventTx::begin_on(&pool).await?;
+                let body = async {
+                    let Some(StoredTab { tab, closed: false }) =
+                        fetch_stored(tx.conn(), tab_id, &displayed).await?
+                    else {
+                        return Ok(None);
+                    };
+                    if let Some(expected) = expected_pin {
+                        let pin: Option<Option<String>> = sqlx::query_scalar(
+                            "SELECT browser_client_id FROM workspace WHERE id = ?",
+                        )
+                        .bind(&tab.workspace_id.0)
+                        .fetch_optional(tx.conn())
+                        .await
+                        .map_err(|e| {
+                            Error::Internal(format!("read browser client pin failed: {e}"))
+                        })?;
+                        refuse_moved_pin(pin.flatten().as_deref(), expected)?;
                     }
+                    let Some((updated, changes)) = reassigned(tab, new_host, owner_agent_id)?
+                    else {
+                        return Ok(None);
+                    };
+                    rehome_tab(tx.conn(), &updated).await?;
+                    Ok(Some((updated, changes)))
                 }
-                if owner_agent_id.is_some() && tab.owner_agent_id != owner_agent_id {
-                    changes.insert(
-                        "ownerAgentId".to_string(),
-                        serde_json::json!(owner_agent_id),
-                    );
-                }
-                if changes.is_empty() {
-                    return Ok(None);
-                }
-                let mut updated = tab;
-                updated.host_client_id = new_host.clone();
-                if host_changes {
-                    updated.displayed = None;
-                }
-                if owner_agent_id.is_some() {
-                    updated.owner_agent_id = owner_agent_id;
-                }
-                updated.updated_at = now_iso();
-                rehome_tab(&mut tx, &updated).await?;
-                commit(tx, "reassign browser tab host").await?;
-                if host_changes {
-                    displayed.forget(tab_id);
-                }
-                Ok(Some((updated, serde_json::Value::Object(changes))))
+                .await;
+                let local =
+                    displayed.forgetting(moved_hosts(body.as_ref().ok().and_then(Option::as_ref)));
+                tx.commit_with_events(body, events, local).await
             }
         })
         .await
@@ -506,6 +693,8 @@ impl crate::SqliteStore {
         &self,
         id: &WorkspaceId,
         new_host: &ClientId,
+        require_pin: bool,
+        events: Option<&TxEvents<'_, Vec<(BrowserTab, serde_json::Value)>>>,
     ) -> Result<Vec<(BrowserTab, serde_json::Value)>> {
         let pool = self.write_pool().clone();
         let displayed = self.browser_tab_displayed.clone();
@@ -513,22 +702,37 @@ impl crate::SqliteStore {
             let pool = pool.clone();
             let displayed = displayed.clone();
             async move {
-                let mut tx = begin(&pool, "reassign claimed browser tabs").await?;
-                let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "SELECT {COLUMNS} FROM browser_tab \
-                     WHERE workspace_id = ? AND closed_at IS NULL \
-                     AND owner_agent_id IS NOT NULL AND host_client_id <> ? \
-                     ORDER BY created_at, tab_id"
-                )))
-                .bind(&id.0)
-                .bind(&new_host.0)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| Error::Internal(format!("list claimed browser tabs failed: {e}")))?;
-                let moved = rehome_rows(&mut tx, &rows, new_host, &displayed).await?;
-                commit(tx, "reassign claimed browser tabs").await?;
-                displayed.forget_all(moved.iter().map(|(t, _)| t.tab_id.as_str()));
-                Ok(moved)
+                let mut tx = SqliteEventTx::begin_on(&pool).await?;
+                let body = async {
+                    if require_pin {
+                        let pin: Option<Option<String>> =
+                            sqlx::query_scalar("SELECT browser_client_id FROM workspace WHERE id = ?")
+                                .bind(&id.0)
+                                .fetch_optional(tx.conn())
+                                .await
+                                .map_err(|e| {
+                                    Error::Internal(format!("read browser client pin failed: {e}"))
+                                })?;
+                        if pin.flatten().as_deref() != Some(new_host.as_str()) {
+                            return Ok(Vec::new());
+                        }
+                    }
+                    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "SELECT {COLUMNS} FROM browser_tab \
+                         WHERE workspace_id = ? AND closed_at IS NULL \
+                         AND owner_agent_id IS NOT NULL AND navigation_only = 0 AND host_client_id <> ? \
+                         ORDER BY created_at, tab_id"
+                    )))
+                    .bind(&id.0)
+                    .bind(&new_host.0)
+                    .fetch_all(tx.conn())
+                    .await
+                    .map_err(|e| Error::Internal(format!("list claimed browser tabs failed: {e}")))?;
+                    rehome_rows(tx.conn(), &rows, new_host, &displayed).await
+                }
+                .await;
+                let local = displayed.forgetting(body.as_deref().map(moved_ids).unwrap_or_default());
+                tx.commit_with_events(body, events, local).await
             }
         })
         .await
@@ -539,6 +743,7 @@ impl crate::SqliteStore {
         new_host: &ClientId,
         old_hosts: &[ClientId],
         still_movable: &(dyn Fn(&ClientId) -> bool + Send + Sync),
+        events: Option<&TxEvents<'_, Vec<(BrowserTab, serde_json::Value)>>>,
     ) -> Result<Vec<(BrowserTab, serde_json::Value)>> {
         let old_hosts: Vec<ClientId> = old_hosts.to_vec();
         if old_hosts.is_empty() {
@@ -551,29 +756,31 @@ impl crate::SqliteStore {
             let displayed = displayed.clone();
             let old_hosts = old_hosts.clone();
             async move {
-                let mut tx = begin(&pool, "rehome superseded browser tabs").await?;
-                let old_hosts: Vec<ClientId> =
-                    old_hosts.into_iter().filter(|h| still_movable(h)).collect();
-                if old_hosts.is_empty() {
-                    return Ok(Vec::new());
+                let mut tx = SqliteEventTx::begin_on(&pool).await?;
+                let body = async {
+                    let old_hosts: Vec<ClientId> =
+                        old_hosts.into_iter().filter(|h| still_movable(h)).collect();
+                    if old_hosts.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let placeholders = vec!["?"; old_hosts.len()].join(", ");
+                    let sql = format!(
+                        "SELECT {COLUMNS} FROM browser_tab \
+                         WHERE closed_at IS NULL AND navigation_only = 0 AND host_client_id IN ({placeholders}) \
+                         ORDER BY created_at, tab_id"
+                    );
+                    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+                    for host in &old_hosts {
+                        query = query.bind(&host.0);
+                    }
+                    let rows = query.fetch_all(tx.conn()).await.map_err(|e| {
+                        Error::Internal(format!("list superseded browser tabs failed: {e}"))
+                    })?;
+                    rehome_rows(tx.conn(), &rows, new_host, &displayed).await
                 }
-                let placeholders = vec!["?"; old_hosts.len()].join(", ");
-                let sql = format!(
-                    "SELECT {COLUMNS} FROM browser_tab \
-                     WHERE closed_at IS NULL AND host_client_id IN ({placeholders}) \
-                     ORDER BY created_at, tab_id"
-                );
-                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
-                for host in &old_hosts {
-                    query = query.bind(&host.0);
-                }
-                let rows = query.fetch_all(&mut *tx).await.map_err(|e| {
-                    Error::Internal(format!("list superseded browser tabs failed: {e}"))
-                })?;
-                let moved = rehome_rows(&mut tx, &rows, new_host, &displayed).await?;
-                commit(tx, "rehome superseded browser tabs").await?;
-                displayed.forget_all(moved.iter().map(|(t, _)| t.tab_id.as_str()));
-                Ok(moved)
+                .await;
+                let local = displayed.forgetting(body.as_deref().map(moved_ids).unwrap_or_default());
+                tx.commit_with_events(body, events, local).await
             }
         })
         .await
@@ -583,6 +790,7 @@ impl crate::SqliteStore {
         &self,
         host: &ClientId,
         snapshot: Vec<BrowserTabInput>,
+        events: Option<&TxEvents<'_, BrowserTabSyncResult>>,
     ) -> Result<BrowserTabSyncResult> {
         let pool = self.write_pool().clone();
         let displayed = self.browser_tab_displayed.clone();
@@ -591,84 +799,148 @@ impl crate::SqliteStore {
             let pool = pool.clone();
             let displayed = displayed.clone();
             async move {
-                let mut tx = begin(&pool, "sync browser tabs").await?;
-                let mut result = BrowserTabSyncResult::default();
-                let mut seen: HashSet<String> = HashSet::new();
-                let mut purged: Vec<String> = Vec::new();
-                for input in snapshot {
-                    if !seen.insert(input.tab_id.clone()) {
-                        continue;
-                    }
-                    match fetch_stored(&mut tx, &input.tab_id, &displayed).await? {
-                        None => {
-                            let tab = new_tab(host, input);
-                            write_tab(&mut tx, &tab).await?;
-                            result.opened.push(tab);
+                let mut tx = SqliteEventTx::begin_on(&pool).await?;
+                let body = async {
+                    let mut result = BrowserTabSyncResult::default();
+                    let mut seen: HashSet<String> = HashSet::new();
+                    let mut purged: Vec<String> = Vec::new();
+                    for input in snapshot {
+                        if !seen.insert(input.tab_id.clone()) {
+                            continue;
                         }
-                        Some(StoredTab { tab, closed: false }) if tab.host_client_id == *host => {
-                            reject_workspace_move(&tab, &input)?;
-                            let changes = tab.changes_from(&input);
-                            if changes.is_empty() {
-                                continue;
+                        match fetch_stored(tx.conn(), &input.tab_id, &displayed).await? {
+                            None => {
+                                let tab = new_tab(host, input);
+                                write_tab(tx.conn(), &tab).await?;
+                                result.opened.push(tab);
                             }
-                            let mut updated = tab;
-                            updated.apply_input(input);
-                            updated.updated_at = now_iso();
-                            write_tab(&mut tx, &updated).await?;
-                            result
-                                .updated
-                                .push((updated, serde_json::Value::Object(changes)));
+                            Some(StoredTab { tab, closed: false })
+                                if tab.host_client_id == *host =>
+                            {
+                                reject_workspace_move(&tab, &input)?;
+                                let changes = tab.changes_from(&input);
+                                if changes.is_empty() {
+                                    continue;
+                                }
+                                let mut updated = tab;
+                                updated.apply_input(input);
+                                updated.updated_at = now_iso();
+                                write_tab(tx.conn(), &updated).await?;
+                                result
+                                    .updated
+                                    .push((updated, serde_json::Value::Object(changes)));
+                            }
+                            Some(StoredTab { tab, .. }) => result.drop.push(tab.tab_id),
                         }
-                        Some(StoredTab { tab, .. }) => result.drop.push(tab.tab_id),
                     }
-                }
-                let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "SELECT {COLUMNS} FROM browser_tab WHERE host_client_id = ? \
-                     ORDER BY created_at, tab_id"
-                )))
-                .bind(&host.0)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| Error::Internal(format!("list browser tabs by host failed: {e}")))?;
-                for row in &rows {
-                    let stored = map_row(row, &displayed)?;
-                    if seen.contains(&stored.tab.tab_id) {
-                        continue;
+                    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "SELECT {COLUMNS} FROM browser_tab WHERE host_client_id = ? \
+                         ORDER BY created_at, tab_id"
+                    )))
+                    .bind(&host.0)
+                    .fetch_all(tx.conn())
+                    .await
+                    .map_err(|e| {
+                        Error::Internal(format!("list browser tabs by host failed: {e}"))
+                    })?;
+                    for row in &rows {
+                        let stored = map_row(row, &displayed)?;
+                        if seen.contains(&stored.tab.tab_id) {
+                            continue;
+                        }
+                        delete_row(tx.conn(), &stored.tab.tab_id).await?;
+                        purged.push(stored.tab.tab_id.clone());
+                        if !stored.closed {
+                            result.closed.push(stored.tab);
+                        }
                     }
-                    delete_row(&mut tx, &stored.tab.tab_id).await?;
-                    purged.push(stored.tab.tab_id.clone());
-                    if !stored.closed {
-                        result.closed.push(stored.tab);
-                    }
+                    Ok((result, purged))
                 }
-                commit(tx, "sync browser tabs").await?;
-                for tab in result
-                    .opened
-                    .iter()
-                    .chain(result.updated.iter().map(|(t, _)| t))
-                {
-                    displayed.record(tab);
-                }
-                for tab_id in &purged {
-                    displayed.forget(tab_id);
-                }
-                Ok(result)
+                .await;
+                let local = displayed.after_sync(body.as_ref().ok());
+                tx.commit_with_events(body.map(|(result, _)| result), events, local)
+                    .await
             }
         })
         .await
     }
 }
 
-async fn begin<'a>(pool: &crate::StorePool, what: &str) -> Result<WriteTxn<'a>> {
-    pool.begin()
-        .await
-        .map_err(|e| Error::Internal(format!("{what} begin failed: {e}")))
+/// The re-homed row and its `changes` for a claim moving `tab` to
+/// `new_host` (owned by `owner_agent_id` when given), or `None` when
+/// nothing differs. A host change clears `displayed` (`changes.displayed:
+/// null` when it was set).
+///
+/// # Errors
+///
+/// `Error::InvalidParams` for a native tab asked to change host.
+pub(crate) fn reassigned(
+    tab: BrowserTab,
+    new_host: &ClientId,
+    owner_agent_id: Option<AgentId>,
+) -> Result<Option<(BrowserTab, serde_json::Value)>> {
+    let mut changes = serde_json::Map::new();
+    let host_changes = tab.host_client_id != *new_host;
+    if tab.navigation_only && host_changes {
+        return Err(Error::InvalidParams(
+            "native browser tabs cannot move between clients".into(),
+        ));
+    }
+    if host_changes {
+        changes.insert(
+            "hostClientId".to_string(),
+            serde_json::Value::String(new_host.0.clone()),
+        );
+        if tab.displayed.is_some() {
+            changes.insert("displayed".to_string(), serde_json::Value::Null);
+        }
+    }
+    if owner_agent_id.is_some() && tab.owner_agent_id != owner_agent_id {
+        changes.insert(
+            "ownerAgentId".to_string(),
+            serde_json::json!(owner_agent_id),
+        );
+    }
+    if changes.is_empty() {
+        return Ok(None);
+    }
+    let mut updated = tab;
+    updated.host_client_id = new_host.clone();
+    if host_changes {
+        updated.displayed = None;
+    }
+    if owner_agent_id.is_some() {
+        updated.owner_agent_id = owner_agent_id;
+    }
+    updated.updated_at = now_iso();
+    Ok(Some((updated, serde_json::Value::Object(changes))))
 }
 
-async fn commit(tx: WriteTxn<'_>, what: &str) -> Result<()> {
-    tx.commit()
-        .await
-        .map_err(|e| Error::Internal(format!("{what} commit failed: {e}")))
+/// `Error::Conflict` when the stored pin is not the one a claim chose its
+/// host by.
+pub(crate) fn refuse_moved_pin(stored: Option<&str>, expected: Option<&ClientId>) -> Result<()> {
+    if stored == expected.map(ClientId::as_str) {
+        return Ok(());
+    }
+    Err(Error::Conflict {
+        current: serde_json::json!({ "browserClientId": stored }),
+    })
+}
+
+/// The ids whose `displayed` fact a claim's re-home clears: the tab's, when
+/// its host changed.
+pub(crate) fn moved_hosts(moved: Option<&(BrowserTab, serde_json::Value)>) -> Vec<String> {
+    match moved {
+        Some((tab, changes)) if changes.get("hostClientId").is_some() => {
+            vec![tab.tab_id.clone()]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The ids of the rows a multi-row re-home moved.
+pub(crate) fn moved_ids(moved: &[(BrowserTab, serde_json::Value)]) -> Vec<String> {
+    moved.iter().map(|(t, _)| t.tab_id.clone()).collect()
 }
 
 async fn fetch_stored(
@@ -694,15 +966,16 @@ async fn write_tab(conn: &mut SqliteConnection, tab: &BrowserTab) -> Result<()> 
     sqlx::query(
         "INSERT INTO browser_tab (tab_id, workspace_id, host_client_id, url, requested_url, \
          title, owner_agent_id, owner_agent_name, visibility, emulated_width, \
-         emulated_height, created_at, updated_at, closed_at) \
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL) \
+         emulated_height, created_at, updated_at, navigation_only, closed_at) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL) \
          ON CONFLICT(tab_id) DO UPDATE SET \
          workspace_id = excluded.workspace_id, \
          url = excluded.url, requested_url = excluded.requested_url, title = excluded.title, \
          owner_agent_id = excluded.owner_agent_id, \
          owner_agent_name = excluded.owner_agent_name, visibility = excluded.visibility, \
          emulated_width = excluded.emulated_width, \
-         emulated_height = excluded.emulated_height, updated_at = excluded.updated_at",
+         emulated_height = excluded.emulated_height, updated_at = excluded.updated_at, \
+         navigation_only = MAX(browser_tab.navigation_only, excluded.navigation_only)",
     )
     .bind(&tab.tab_id)
     .bind(&tab.workspace_id.0)
@@ -717,6 +990,7 @@ async fn write_tab(conn: &mut SqliteConnection, tab: &BrowserTab) -> Result<()> 
     .bind(tab.emulated_size.map(|s| i64::from(s.height)))
     .bind(&tab.created_at)
     .bind(&tab.updated_at)
+    .bind(tab.navigation_only)
     .execute(conn)
     .await
     .map_err(|e| Error::Internal(format!("write browser tab failed: {e}")))?;
@@ -820,6 +1094,7 @@ pub(crate) fn reject_tombstone(stored: &StoredTab) -> Result<()> {
 pub(crate) fn new_tab(host: &ClientId, input: BrowserTabInput) -> BrowserTab {
     let now = now_iso();
     let BrowserTabInput {
+        navigation_only,
         tab_id,
         workspace_id,
         url,
@@ -832,6 +1107,7 @@ pub(crate) fn new_tab(host: &ClientId, input: BrowserTabInput) -> BrowserTab {
         displayed,
     } = input;
     BrowserTab {
+        navigation_only,
         tab_id,
         workspace_id,
         host_client_id: host.clone(),
@@ -866,6 +1142,7 @@ fn map_row(r: &SqliteRow, displayed: &DisplayedOverlay) -> Result<StoredTab> {
     let tab_id: String = r.get("tab_id");
     Ok(StoredTab {
         tab: BrowserTab {
+            navigation_only: r.get("navigation_only"),
             displayed: displayed.get(&tab_id),
             tab_id,
             workspace_id: WorkspaceId(r.get("workspace_id")),

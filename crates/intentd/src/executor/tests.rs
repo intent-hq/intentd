@@ -12,8 +12,8 @@ use tokio::sync::broadcast;
 use intent_acp::PermissionPolicy;
 use intent_core::machines::ExecutorCredential;
 use intent_core::node_link::{
-    BindDecision, JournalBody, JournalRecord, LaunchCommand, LeaseBinding, LinkFrame, LinkHello,
-    MachineCapacity, ProviderStatus, NODE_LINK_PROTOCOLS, SKILLS_PROTOCOL,
+    BindDecision, JournalBody, JournalRecord, LaunchCommand, LaunchLabels, LeaseBinding, LinkFrame,
+    LinkHello, MachineCapacity, ProviderStatus, NODE_LINK_PROTOCOLS, SKILLS_PROTOCOL,
 };
 use intent_core::nodes::NodeCounter;
 use intent_core::placement::CapacityRefusal;
@@ -160,6 +160,8 @@ impl intent_transport::TokenStore for OwnerToken {
 struct CountAdmission {
     cap: u32,
     running: Mutex<Vec<AgentId>>,
+    /// Charged bytes, budget and host shortage the report carries.
+    memory: Mutex<(u64, Option<u64>, Option<bool>)>,
 }
 
 impl CountAdmission {
@@ -167,6 +169,7 @@ impl CountAdmission {
         Arc::new(Self {
             cap,
             running: Mutex::new(Vec::new()),
+            memory: Mutex::new((0, None, None)),
         })
     }
 }
@@ -188,11 +191,14 @@ impl Admission for CountAdmission {
         self.running.lock().unwrap().retain(|id| id != agent_id);
     }
     fn capacity(&self) -> MachineCapacity {
+        let (charged, budget, short) = *self.memory.lock().unwrap();
         MachineCapacity {
             running_agents: u32::try_from(self.running.lock().unwrap().len()).unwrap(),
             agent_cap: self.cap,
-            charged_memory_bytes: 0,
-            memory_budget_bytes: None,
+            charged_memory_bytes: charged,
+            memory_budget_bytes: budget,
+            reclaimable_agents: 0,
+            host_memory_short: short,
         }
     }
 }
@@ -246,6 +252,7 @@ impl MachineReport for FixedReport {
             } else {
                 vec!["mock-model".into()]
             },
+            model_labels: std::collections::BTreeMap::new(),
             models_stale: primed,
         }]
     }
@@ -318,8 +325,22 @@ struct Running {
     service: Arc<ExecutorService>,
     api: Arc<MachineApi>,
     report: Arc<FixedReport>,
+    /// What the host sampler returns; tests move it.
+    host: HostCell,
     endpoint: NodeEndpoint,
     _bus_dir: tempfile::TempDir,
+}
+
+type HostCell = Arc<Mutex<Option<intent_core::node_link::HostResources>>>;
+
+/// A host at `cpu`% CPU with `used` of 32 GiB in use.
+fn host_at(cpu: Option<u8>, used_gib: u64) -> intent_core::node_link::HostResources {
+    intent_core::node_link::HostResources {
+        cpu_percent: cpu,
+        memory_used_bytes: used_gib << 30,
+        memory_total_bytes: 32 << 30,
+        load_average_percent: None,
+    }
 }
 
 impl Running {
@@ -382,6 +403,7 @@ impl Running {
         make_checkouts: MakeCheckouts,
         home_records: Option<Arc<dyn runner::HomeRecords>>,
     ) -> Self {
+        let host: HostCell = Arc::new(Mutex::new(Some(host_at(Some(20), 8))));
         let report = Arc::new(FixedReport {
             refreshes: std::sync::atomic::AtomicUsize::new(0),
             primes: std::sync::atomic::AtomicUsize::new(0),
@@ -393,7 +415,7 @@ impl Running {
         let service = ExecutorService::start_with_checkouts(
             ExecutorDeps {
                 data_dir: data_dir.to_owned(),
-                work_base: None,
+                work_base: storage::static_work_base(None),
                 node_id: NODE_ID.into(),
                 admission,
                 launch,
@@ -402,6 +424,10 @@ impl Running {
                 report: report.clone(),
                 executable: std::env::current_exe().unwrap(),
                 link_traffic: Some(Arc::new(intent_core::link_traffic::LinkTraffic::new())),
+                resources: {
+                    let host = host.clone();
+                    Arc::new(move || *host.lock().unwrap())
+                },
                 active_credentials: {
                     let api = api.clone();
                     Arc::new(move || {
@@ -449,6 +475,7 @@ impl Running {
             service,
             api,
             report,
+            host,
             endpoint,
             _bus_dir: bus_dir,
         }
@@ -490,11 +517,12 @@ fn hello_from(head: &str, generation: u64, lease: &str, acked: u64) -> LinkHello
 }
 
 fn launch_of(id: &str, provider: &str) -> LinkFrame {
-    LinkFrame::Launch(LaunchCommand {
+    LinkFrame::Launch(Box::new(LaunchCommand {
         agent_id: AgentId::from(id),
         workspace_id: WorkspaceId::from("ws-1"),
         provider: provider.into(),
         model: None,
+        reasoning_effort: None,
         base_commit: "base".into(),
         repo_key: "repo".into(),
         profile_env: None,
@@ -507,12 +535,15 @@ fn launch_of(id: &str, provider: &str) -> LinkFrame {
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
         harness_version: None,
-        labels: Box::default(),
-    })
+        session_meta: None,
+        warm: None,
+        labels: LaunchLabels::default(),
+    }))
 }
 
 /// A launch the machine refuses without spawning anything (no such
@@ -545,8 +576,20 @@ async fn next_record(dialed: &mut DialedLink) -> JournalRecord {
     }
 }
 
+/// The next frame other than an unsolicited capabilities report, which the
+/// machine may push at any time (a running-agent count or resources change,
+/// node-link.md "Load pushed on change").
+async fn next_unpushed_frame(dialed: &mut DialedLink) -> Option<LinkFrame> {
+    loop {
+        match next_frame(dialed).await {
+            Some(LinkFrame::CapabilitiesReply { .. }) => {}
+            other => return other,
+        }
+    }
+}
+
 async fn next_raw_record(dialed: &mut DialedLink) -> JournalRecord {
-    match next_frame(dialed).await {
+    match next_unpushed_frame(dialed).await {
         Some(LinkFrame::Journal(record)) => record,
         other => panic!("expected a journal record, got {other:?}"),
     }
@@ -599,7 +642,7 @@ async fn skills_are_journaled_before_started_only_on_protocol_12() {
 }
 
 async fn replay_complete(dialed: &mut DialedLink) -> NodeCounter {
-    match next_frame(dialed).await {
+    match next_unpushed_frame(dialed).await {
         Some(LinkFrame::ReplayComplete { through_seq }) => through_seq,
         other => panic!("expected replay complete, got {other:?}"),
     }
@@ -852,11 +895,12 @@ async fn executor_shutdown_settles_launches_arriving_on_a_live_link() {
         .unwrap();
     replay_complete(&mut dialed).await;
     let launch = |id: String| {
-        LinkFrame::Launch(LaunchCommand {
+        LinkFrame::Launch(Box::new(LaunchCommand {
             agent_id: AgentId::from(id),
             workspace_id: WorkspaceId::from("ws-1"),
             provider: "mock".into(),
             model: None,
+            reasoning_effort: None,
             base_commit: "base".into(),
             repo_key: "repo".into(),
             profile_env: None,
@@ -869,12 +913,15 @@ async fn executor_shutdown_settles_launches_arriving_on_a_live_link() {
             forge: None,
             forge_fetch: None,
             forge_fetch_modules: Vec::new(),
+            forge_modules: Vec::new(),
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
             harness_version: None,
-            labels: Box::default(),
-        })
+            session_meta: None,
+            warm: None,
+            labels: LaunchLabels::default(),
+        }))
     };
     dialed.link.send(&launch("a0".into())).await.unwrap();
     dialed
@@ -882,7 +929,7 @@ async fn executor_shutdown_settles_launches_arriving_on_a_live_link() {
         .send(&LinkFrame::Prompt {
             agent_id: AgentId::from("a0"),
             turn_id: "t1".into(),
-            prompt: vec![serde_json::json!({ "type": "text", "text": "many" })],
+            prompt: vec![serde_json::json!({ "type": "text", "text": "@many" })],
         })
         .await
         .unwrap();
@@ -1437,6 +1484,7 @@ fn capability(id: &str, status: ProviderStatus) -> ProviderCapability {
         visible: true,
         status,
         models: Vec::new(),
+        model_labels: std::collections::BTreeMap::new(),
         models_stale: false,
     }
 }
@@ -1616,10 +1664,8 @@ async fn a_running_agent_reports_its_launch_display_labels() {
     let LinkFrame::Launch(mut command) = launch_of("a1", "mock") else {
         unreachable!()
     };
-    command.labels = Box::new(intent_core::node_link::LaunchLabels::new(
-        Some("Fix login"),
-        Some("Auth work"),
-    ));
+    command.labels =
+        intent_core::node_link::LaunchLabels::new(Some("Fix login"), Some("Auth work"));
     let Some((node, _admission, _id, _dialed)) =
         running_agent_from(dir.path(), LinkFrame::Launch(command)).await
     else {
@@ -1867,6 +1913,80 @@ async fn a_final_stop_ends_the_agents_scripts_before_it_is_acknowledged() {
     assert!(!checkout.exists());
 }
 
+/// A plain stop (the backend's idle reap, an eviction) stops only the
+/// provider: the agent's script runs keep going and still report their
+/// exit, as a local agent's scripts do (intent-hq/intent#10384).
+#[tokio::test]
+async fn a_plain_stop_leaves_the_agents_scripts_running() {
+    use intent_core::node_link::{ScriptStartCommand, StopId};
+    let dir = tempfile::tempdir().unwrap();
+    let node = Running::start(dir.path(), 2).await;
+    let agent = AgentId::from("a-scripted");
+    let mut offer = hello(1, "lease-1", 0);
+    offer.lease_agents = vec![agent.clone()];
+    let mut dialed = dial_link(&node.endpoint, offer).await.unwrap();
+    replay_complete(&mut dialed).await;
+    std::fs::create_dir_all(
+        dir.path()
+            .join("executor")
+            .join(&node.api.credential(&token()).id.0)
+            .join("agents")
+            .join(&agent.0)
+            .join("work"),
+    )
+    .unwrap();
+    let release = dir.path().join("release");
+
+    dialed
+        .link
+        .send(&LinkFrame::ScriptStart(ScriptStartCommand {
+            owner: agent.clone().into(),
+            script_id: "s1".into(),
+            spawn_id: "spawn-1".into(),
+            command: format!(
+                "while [ ! -e '{}' ]; do sleep 0.1; done; exit 7",
+                release.display()
+            ),
+            mode: intent_core::ScriptMode::Command,
+            cwd: None,
+            env: vec![],
+        }))
+        .await
+        .unwrap();
+    let pid = loop {
+        match next_frame(&mut dialed).await {
+            Some(LinkFrame::ScriptStarted(started)) if started.spawn_id == "spawn-1" => {
+                break i32::try_from(started.pid).unwrap();
+            }
+            Some(LinkFrame::ScriptExited(exited)) => panic!("script did not start: {exited:?}"),
+            Some(_) => {}
+            None => panic!("the link closed"),
+        }
+    };
+
+    dialed
+        .link
+        .stop(agent.clone(), StopId::new_v4(), wait())
+        .await
+        .unwrap();
+    assert!(!process_gone(pid), "a plain stop ended the agent's script");
+
+    std::fs::write(&release, b"").unwrap();
+    let exited = loop {
+        match next_frame(&mut dialed).await {
+            Some(LinkFrame::ScriptExited(exited)) if exited.spawn_id == "spawn-1" => break exited,
+            Some(_) => {}
+            None => panic!("the link closed"),
+        }
+    };
+    assert_eq!(
+        exited.exit_code,
+        Some(7),
+        "the run ended on its own: {exited:?}"
+    );
+    node.stop().await;
+}
+
 /// The gate both backends' shutdown pushes meet at in
 /// [`shutdown_stops_backends_together`]: it opens only once both are under
 /// way at once.
@@ -1919,6 +2039,149 @@ async fn shutdown_stops_backends_together() {
         admission.running.lock().unwrap().is_empty(),
         "shutdown returned with agents still running"
     );
+    node.stop().await;
+}
+
+/// Poll `service.work()` until `want` holds; panics after [`wait`].
+async fn work_reaches(
+    service: &crate::executor::ExecutorService,
+    want: impl Fn(crate::executor::RemoteWork) -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + wait();
+    loop {
+        let work = service.work();
+        if want(work) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "remote work stuck at {work:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// intent-hq/intent#10372: a node restarted for an idle update while a
+/// backend's remote agent ran a turn and a script on it, because the idle
+/// check saw only local work. A remote turn in flight counts as work.
+#[tokio::test]
+async fn a_remote_turn_in_flight_counts_as_work() {
+    let Some(providers) = fixture_providers() else {
+        eprintln!("skipping: node not on PATH");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let node = Running::start_with(
+        dir.path(),
+        MachineApi::new(),
+        CountAdmission::new(2),
+        providers,
+    )
+    .await;
+    let mut dialed = dial_link(&node.endpoint, hello(1, "lease-1", 0))
+        .await
+        .unwrap();
+    replay_complete(&mut dialed).await;
+    let agent = AgentId::from("a-busy");
+    dialed
+        .link
+        .send(&launch_of(&agent.0, "mock"))
+        .await
+        .unwrap();
+    assert_eq!(node.service.work(), crate::executor::RemoteWork::default());
+    dialed
+        .link
+        .send(&LinkFrame::Prompt {
+            agent_id: agent.clone(),
+            turn_id: "t1".into(),
+            prompt: vec![serde_json::json!({ "type": "text", "text": "@block" })],
+        })
+        .await
+        .unwrap();
+    work_reaches(&node.service, |work| work.turns == 1).await;
+    dialed
+        .link
+        .send(&LinkFrame::Cancel {
+            agent_id: agent.clone(),
+        })
+        .await
+        .unwrap();
+    work_reaches(&node.service, |work| work.turns == 0).await;
+    node.stop().await;
+}
+
+/// A remote command run counts as work until it exits (intent-hq/intent#10372:
+/// the node's update killed `./scripts/setup.sh`); a service run never does,
+/// as a local service never holds the idle update.
+#[tokio::test]
+async fn a_remote_script_run_counts_as_work() {
+    assert_remote_script_work(intent_core::ScriptMode::Command, 1).await;
+}
+
+#[tokio::test]
+async fn a_remote_service_run_is_not_work() {
+    assert_remote_script_work(intent_core::ScriptMode::Service, 0).await;
+}
+
+/// Start a `sleep 60` machine run in `mode`, check `work().scripts` is
+/// `counted` while it runs, then stop it and check it is zero.
+async fn assert_remote_script_work(mode: intent_core::ScriptMode, counted: usize) {
+    use intent_core::node_link::{ScriptProcessRef, ScriptStartCommand};
+    let dir = tempfile::tempdir().unwrap();
+    let node = Running::start(dir.path(), 2).await;
+    let agent = AgentId::from("a-script");
+    let mut offer = hello(1, "lease-1", 0);
+    offer.lease_agents = vec![agent.clone()];
+    let mut dialed = dial_link(&node.endpoint, offer).await.unwrap();
+    replay_complete(&mut dialed).await;
+    std::fs::create_dir_all(
+        dir.path()
+            .join("executor")
+            .join(&node.api.credential(&token()).id.0)
+            .join("agents")
+            .join(&agent.0)
+            .join("work"),
+    )
+    .unwrap();
+    dialed
+        .link
+        .send(&LinkFrame::ScriptStart(ScriptStartCommand {
+            owner: agent.clone().into(),
+            script_id: "s1".into(),
+            spawn_id: "spawn-1".into(),
+            command: "sleep 60".into(),
+            mode,
+            cwd: None,
+            env: vec![],
+        }))
+        .await
+        .unwrap();
+    loop {
+        match next_frame(&mut dialed).await {
+            Some(LinkFrame::ScriptStarted(started)) if started.spawn_id == "spawn-1" => break,
+            Some(LinkFrame::ScriptExited(exited)) => panic!("script did not start: {exited:?}"),
+            Some(_) => {}
+            None => panic!("the link closed"),
+        }
+    }
+    // Recorded before `scriptStarted` is sent, so this is the running count.
+    assert_eq!(
+        node.service.work(),
+        crate::executor::RemoteWork {
+            turns: 0,
+            scripts: counted
+        }
+    );
+    dialed
+        .link
+        .send(&LinkFrame::ScriptStop(ScriptProcessRef {
+            owner: agent.clone().into(),
+            script_id: "s1".into(),
+            spawn_id: "spawn-1".into(),
+        }))
+        .await
+        .unwrap();
+    work_reaches(&node.service, |work| work.scripts == 0).await;
     node.stop().await;
 }
 
@@ -2182,6 +2445,253 @@ async fn an_enabled_providers_change_pushes_the_report_unasked() {
     node.stop().await;
 }
 
+/// The next pushed report's running-agent count, skipping journal frames.
+async fn pushed_load(dialed: &mut DialedLink) -> u32 {
+    loop {
+        match next_frame(dialed).await {
+            Some(LinkFrame::CapabilitiesReply { capabilities }) => {
+                return capabilities.capacity.running_agents;
+            }
+            Some(LinkFrame::Journal(_)) => {}
+            other => panic!("expected a pushed capabilities report, got {other:?}"),
+        }
+    }
+}
+
+/// When the machine's running-agent count changes (here a local agent
+/// takes a slot and gives it back), every live backend link gets the report
+/// unasked, so an orchestrator sees the runner's load go 0 → 1 → 0 without
+/// asking (Homes GA 16).
+#[tokio::test]
+async fn a_running_agent_count_change_pushes_the_report_unasked() {
+    let dir = tempfile::tempdir().unwrap();
+    let admission = CountAdmission::new(3);
+    let node = Running::start_with(
+        dir.path(),
+        MachineApi::new(),
+        admission.clone(),
+        BTreeMap::new(),
+    )
+    .await;
+    let mut dialed = dial_link(&node.endpoint, hello(1, "lease-1", 0))
+        .await
+        .unwrap();
+    replay_complete(&mut dialed).await;
+
+    let local = AgentId::from_string("local-agent".to_owned());
+    admission.try_admit(&local).unwrap();
+    assert_eq!(pushed_load(&mut dialed).await, 1, "an agent started");
+    admission.release(&local);
+    assert_eq!(pushed_load(&mut dialed).await, 0, "the agent stopped");
+    node.stop().await;
+}
+
+/// An unchanged count pushes nothing, and a burst of changes inside one
+/// check costs at most one push: start and stop between two checks leave
+/// the count where it was, so nothing is sent.
+#[tokio::test]
+async fn an_unchanged_running_agent_count_pushes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let admission = CountAdmission::new(3);
+    let node = Running::start_with(
+        dir.path(),
+        MachineApi::new(),
+        admission.clone(),
+        BTreeMap::new(),
+    )
+    .await;
+    let mut dialed = dial_link(&node.endpoint, hello(1, "lease-1", 0))
+        .await
+        .unwrap();
+    replay_complete(&mut dialed).await;
+
+    node.service.push_load_change().await;
+    assert_eq!(
+        node.service.load_state().count,
+        Some(0),
+        "a check records the count"
+    );
+    let local = AgentId::from_string("local-agent".to_owned());
+    admission.try_admit(&local).unwrap();
+    admission.release(&local);
+    // A small CPU and memory drift is not worth a push either.
+    *node.host.lock().unwrap() = Some(host_at(Some(23), 9));
+    node.service.push_load_change().await;
+    let window = intentd_test_support::test_timeout(Duration::from_millis(300));
+    let quiet = tokio::time::timeout(window, async {
+        loop {
+            match next_frame(&mut dialed).await {
+                Some(LinkFrame::Journal(_)) => {}
+                other => return other,
+            }
+        }
+    })
+    .await;
+    assert!(quiet.is_err(), "an unchanged count pushed {quiet:?}");
+    node.stop().await;
+}
+
+/// The report carries the host's CPU and memory; a move of 5 points or
+/// more pushes it, at most once per 10 seconds, while smaller drifts do not.
+#[tokio::test]
+async fn a_resources_move_pushes_the_report_at_most_every_ten_seconds() {
+    async fn pushed(dialed: &mut DialedLink) -> Option<intent_core::node_link::HostResources> {
+        loop {
+            match next_frame(dialed).await {
+                Some(LinkFrame::CapabilitiesReply { capabilities }) => {
+                    return capabilities.resources;
+                }
+                Some(LinkFrame::Journal(_)) => {}
+                other => panic!("expected a pushed capabilities report, got {other:?}"),
+            }
+        }
+    }
+    async fn quiet(dialed: &mut DialedLink) -> bool {
+        let window = intentd_test_support::test_timeout(Duration::from_millis(300));
+        tokio::time::timeout(window, async {
+            loop {
+                match next_frame(dialed).await {
+                    Some(LinkFrame::Journal(_)) => {}
+                    other => return other,
+                }
+            }
+        })
+        .await
+        .is_err()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let node = Running::start(dir.path(), 3).await;
+    let welcome = dial_link(&node.endpoint, hello(1, "lease-1", 0))
+        .await
+        .unwrap();
+    assert_eq!(
+        welcome.welcome.capabilities.resources,
+        Some(host_at(Some(20), 8)),
+        "the welcome carries the host"
+    );
+    let mut dialed = welcome;
+    replay_complete(&mut dialed).await;
+
+    node.service.push_load_change().await;
+    *node.host.lock().unwrap() = Some(host_at(Some(60), 8));
+    node.service.push_load_change().await;
+    assert_eq!(
+        pushed(&mut dialed).await,
+        Some(host_at(Some(60), 8)),
+        "CPU moved"
+    );
+
+    *node.host.lock().unwrap() = Some(host_at(Some(10), 8));
+    node.service.push_load_change().await;
+    assert!(quiet(&mut dialed).await, "within 10 s of the last push");
+
+    {
+        let mut state = node.service.load_state();
+        state.pushed_at = state
+            .pushed_at
+            .and_then(|at| at.checked_sub(std::time::Duration::from_secs(11)));
+    }
+    *node.host.lock().unwrap() = Some(host_at(Some(10), 20));
+    node.service.push_load_change().await;
+    assert_eq!(
+        pushed(&mut dialed).await,
+        Some(host_at(Some(10), 20)),
+        "memory moved"
+    );
+    node.stop().await;
+}
+
+/// A change that flips whether the machine would refuse a launch pushes
+/// the report, so a backend does not pre-refuse (or offer) the machine on a
+/// stale reading; a change that leaves the answer alone does not.
+#[tokio::test]
+async fn a_flip_of_the_admission_answer_pushes_the_report() {
+    async fn pushed(dialed: &mut DialedLink) -> MachineCapacity {
+        loop {
+            match next_frame(dialed).await {
+                Some(LinkFrame::CapabilitiesReply { capabilities }) => {
+                    return capabilities.capacity;
+                }
+                Some(LinkFrame::Journal(_)) => {}
+                other => panic!("expected a pushed capabilities report, got {other:?}"),
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let admission = CountAdmission::new(3);
+    admission
+        .try_admit(&AgentId::from_string("local-agent".to_owned()))
+        .unwrap();
+    let node = Running::start_with(
+        dir.path(),
+        MachineApi::new(),
+        admission.clone(),
+        BTreeMap::new(),
+    )
+    .await;
+    let mut dialed = dial_link(&node.endpoint, hello(1, "lease-1", 0))
+        .await
+        .unwrap();
+    replay_complete(&mut dialed).await;
+    node.service.push_load_change().await;
+
+    *admission.memory.lock().unwrap() = (47, Some(40), Some(true));
+    node.service.push_load_change().await;
+    let capacity = pushed(&mut dialed).await;
+    assert!(capacity.refusal().is_some(), "now refuses: {capacity:?}");
+
+    *admission.memory.lock().unwrap() = (48, Some(40), Some(true));
+    node.service.push_load_change().await;
+    *admission.memory.lock().unwrap() = (48, Some(40), Some(false));
+    node.service.push_load_change().await;
+    let capacity = pushed(&mut dialed).await;
+    assert_eq!(
+        capacity.charged_memory_bytes, 48,
+        "the unchanged answer was not pushed"
+    );
+    assert_eq!(capacity.refusal(), None, "host headroom admits again");
+    node.stop().await;
+}
+
+/// A backend that binds between a change and the next check does not reset
+/// the baseline for the backends already bound: they still get the change
+/// (review of Homes GA 16).
+#[tokio::test]
+async fn a_new_bind_does_not_hide_a_change_from_bound_backends() {
+    let dir = tempfile::tempdir().unwrap();
+    let admission = CountAdmission::new(3);
+    let node = Running::start_with(
+        dir.path(),
+        MachineApi::new(),
+        admission.clone(),
+        BTreeMap::new(),
+    )
+    .await;
+    let mut first = dial_link(&node.endpoint, hello(1, "lease-1", 0))
+        .await
+        .unwrap();
+    replay_complete(&mut first).await;
+
+    let local = AgentId::from_string("local-agent".to_owned());
+    admission.try_admit(&local).unwrap();
+    let mut second = dial_link(
+        &node.endpoint_for(&other_token()),
+        hello_from(OTHER_HEAD, 1, "lease-o", 0),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.welcome.capabilities.capacity.running_agents, 1);
+    replay_complete(&mut second).await;
+    node.service.push_load_change().await;
+    assert_eq!(
+        pushed_load(&mut first).await,
+        1,
+        "the bound backend sees it"
+    );
+    node.stop().await;
+}
+
 /// A backend binding right after its first mint gets the primed report (no
 /// models yet). When the background refresh lands the full one, every live
 /// link gets it unasked, so an orchestrator's model picker does not wait an
@@ -2270,32 +2780,31 @@ async fn a_requested_refresh_that_changes_the_report_reaches_every_link() {
     node.stop().await;
 }
 
-/// The report follows the enabled set by value: a change is reported once,
+/// The report follows the disabled set by value: a change is reported once,
 /// however many settings notices it arrived in (or none, when a newer
 /// notice replaced it), and changing back before the loop acts reports
 /// nothing.
 #[test]
 fn an_enabled_set_change_is_taken_once_by_value() {
-    let set = |pairs: &[(&str, bool)]| {
-        Some(
-            pairs
-                .iter()
-                .map(|(id, on)| ((*id).to_owned(), *on))
-                .collect::<std::collections::BTreeMap<_, _>>(),
-        )
-    };
-    let mut watch = EnabledWatch::new(None);
-    assert!(!watch.take_change(None), "unchanged");
-    assert!(
-        watch.take_change(set(&[("codex", false)])),
-        "disabled codex"
-    );
-    assert!(
-        !watch.take_change(set(&[("codex", false)])),
-        "already taken"
-    );
-    assert!(watch.take_change(set(&[("codex", true)])), "enabled again");
-    assert!(watch.take_change(None), "back to the default");
+    let set = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+    let mut watch = EnabledWatch::new(set(&[]));
+    assert!(!watch.take_change(set(&[])), "unchanged");
+    assert!(watch.take_change(set(&["codex"])), "disabled codex");
+    assert!(!watch.take_change(set(&["codex"])), "already taken");
+    assert!(watch.take_change(set(&[])), "enabled again");
+}
+
+/// The watched set is the effective one, so a default-provider change that
+/// turns an unset provider on is a change, with the map untouched.
+#[test]
+fn a_default_provider_change_changes_the_watched_set() {
+    use intent_services::feature_api::provider_enablement::ProviderEnablement;
+    let mut settings = intent_core::settings_file::SettingsFile::default();
+    settings.providers.enabled = Some([("claude-code".to_owned(), true)].into());
+    settings.model.default_provider = Some("claude-code".into());
+    let mut watch = EnabledWatch::new(ProviderEnablement::of(&settings).disabled_provider_ids());
+    settings.model.default_provider = Some("codex".into());
+    assert!(watch.take_change(ProviderEnablement::of(&settings).disabled_provider_ids()));
 }
 
 fn observed(id: &str, status: ProviderStatus, models: &[&str]) -> ProviderCapability {
@@ -2304,6 +2813,7 @@ fn observed(id: &str, status: ProviderStatus, models: &[&str]) -> ProviderCapabi
         visible: true,
         status,
         models: models.iter().map(|m| (*m).to_owned()).collect(),
+        model_labels: std::collections::BTreeMap::new(),
         models_stale: models.is_empty(),
     }
 }
@@ -2343,7 +2853,7 @@ fn the_machine_refuses_a_provider_disabled_in_its_own_settings() {
     settings
         .apply(&[(
             "providers.enabled".into(),
-            serde_json::json!({ "codex": false }),
+            serde_json::json!({ "codex": false, "claude-code": true }),
         )])
         .unwrap();
     let launch = SettingsLaunch(settings, true);
@@ -2355,6 +2865,11 @@ fn the_machine_refuses_a_provider_disabled_in_its_own_settings() {
         launch.resolve("claude-code").err().as_deref(),
         Some("unknown or disabled"),
         "an enabled provider is not refused as disabled"
+    );
+    assert_eq!(
+        launch.resolve("cursor").err().as_deref(),
+        Some("unknown or disabled"),
+        "an unset provider is off once a map is saved"
     );
 }
 
@@ -2536,6 +3051,795 @@ async fn a_remote_launch_carries_the_providers_remote_env() {
         "the agent runs with background tasks on"
     );
     node.stop().await;
+}
+
+#[test]
+fn work_dir_change_refused_while_retention_is_unpersisted_and_recovers_after_restart() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let executor_dir = dir.path().join("executor");
+    let cred_id = "cred-restart-1";
+    let root = executor_dir.join(cred_id);
+    let work_a = dir.path().join("custom-work-a");
+    let work_b = dir.path().join("custom-work-b");
+    let ws_dir = dir.path().join("workspaces");
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let legacy_home = storage::work_dir(&work_a, cred_id)
+        .join("homes")
+        .join("h-restart");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(legacy_home.join("work"))
+        .unwrap();
+    std::fs::write(legacy_home.join("workspace"), "ws-restart").unwrap();
+
+    std::fs::write(
+        &config_path,
+        format!(
+            "[workspace]\nworktreesLocation = \"{}\"\n[remoteAgents]\nworkDir = \"{}\"\n",
+            ws_dir.display(),
+            work_a.display()
+        ),
+    )
+    .unwrap();
+
+    // Make `<root>` read-only so BOTH pointer writes AND `<root>/legacy-work-bases`
+    // fallback retention fail during startup migration.
+    let mut ro = std::fs::metadata(&root).unwrap().permissions();
+    ro.set_mode(0o500);
+    std::fs::set_permissions(&root, ro).unwrap();
+
+    let retained = Arc::new(Mutex::new(super::startup_migrate_executor_legacy_homes(
+        dir.path(),
+        None,
+        Some(work_a.as_path()),
+    )));
+    assert!(
+        retained
+            .lock()
+            .unwrap()
+            .contains_key(&ExecutorCredentialId::from(cred_id)),
+        "startup migration must report unpersisted retention failure"
+    );
+
+    let registry = intent_services::SettingsRegistry::load(&config_path).unwrap();
+    {
+        let data_dir = dir.path().to_path_buf();
+        let retained = retained.clone();
+        let home = dir.path().to_path_buf();
+        registry
+            .install_runner_work_dir_guard(Arc::new(move |old, new| {
+                super::guard_runner_work_dir_change(&data_dir, &retained, Some(&home), old, new)
+            }))
+            .unwrap();
+    }
+
+    // Both RPC `apply` and external file `reload` must refuse switching away
+    // from `work_a` while legacy retention exists only in memory.
+    let apply_err = registry
+        .apply(&[(
+            "remoteAgents.workDir".to_string(),
+            serde_json::json!(work_b.to_string_lossy()),
+        )])
+        .expect_err("must refuse persisting workDir change before retention is durable");
+    assert!(
+        apply_err.to_string().contains("durably tracked"),
+        "{apply_err}"
+    );
+    let reload_toml = format!(
+        "[workspace]\nworktreesLocation = \"{}\"\n[remoteAgents]\nworkDir = \"{}\"\n",
+        ws_dir.display(),
+        work_b.display()
+    );
+    let reload_err = registry
+        .reload(&reload_toml)
+        .expect_err("must refuse reloading workDir change before retention is durable");
+    assert!(
+        reload_err.to_string().contains("durably tracked"),
+        "{reload_err}"
+    );
+    assert_eq!(
+        registry
+            .snapshot()
+            .effective
+            .remote_agents
+            .work_dir
+            .as_deref(),
+        Some(work_a.to_string_lossy().as_ref())
+    );
+
+    // Simulate daemon restart: drop registry + in-memory map, then recover `<root>`.
+    drop(registry);
+    drop(retained);
+    let mut writable = std::fs::metadata(&root).unwrap().permissions();
+    writable.set_mode(0o700);
+    std::fs::set_permissions(&root, writable).unwrap();
+
+    // After restart, `config.toml` still boots on `work_a`, startup migration
+    // promotes `h-restart` to a durable pointer, and switching to `work_b` succeeds.
+    let restarted_registry = intent_services::SettingsRegistry::load(&config_path).unwrap();
+    assert_eq!(
+        restarted_registry
+            .snapshot()
+            .effective
+            .remote_agents
+            .work_dir
+            .as_deref(),
+        Some(work_a.to_string_lossy().as_ref())
+    );
+    let restarted_retained = Arc::new(Mutex::new(super::startup_migrate_executor_legacy_homes(
+        dir.path(),
+        None,
+        Some(work_a.as_path()),
+    )));
+    assert!(restarted_retained.lock().unwrap().is_empty());
+    {
+        let data_dir = dir.path().to_path_buf();
+        let retained = restarted_retained.clone();
+        let home = dir.path().to_path_buf();
+        restarted_registry
+            .install_runner_work_dir_guard(Arc::new(move |old, new| {
+                super::guard_runner_work_dir_change(&data_dir, &retained, Some(&home), old, new)
+            }))
+            .unwrap();
+    }
+    restarted_registry
+        .apply(&[(
+            "remoteAgents.workDir".to_string(),
+            serde_json::json!(work_b.to_string_lossy()),
+        )])
+        .expect("switching to work_b succeeds once legacy home is durably tracked");
+
+    // Simulate a second restart on `work_b`: fresh Storage still finds, reuses,
+    // and cleans `h-restart` in `work_a` without creating a duplicate in `work_b`.
+    let storage = storage::Storage::open(&root, None)
+        .unwrap()
+        .with_work_base(Some(&work_b));
+    let hid = intent_core::HomeId::from("h-restart");
+    let wid = intent_core::WorkspaceId::from("ws-restart");
+    assert_eq!(
+        storage.existing_home_worktree(&hid),
+        Some(legacy_home.join("work"))
+    );
+    assert_eq!(storage.home_ids(), vec![(hid.clone(), Some(wid.clone()))]);
+    assert_eq!(storage.home_dir(&wid, &hid).unwrap(), legacy_home);
+    assert!(!storage::work_dir(&work_b, cred_id)
+        .join("homes")
+        .join("h-restart")
+        .exists());
+    storage.remove_home(&hid).unwrap();
+    assert!(!legacy_home.exists());
+}
+
+#[test]
+fn external_config_edit_rejected_reload_and_restart_recovers_legacy_home() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let executor_dir = dir.path().join("executor");
+    let cred_id = "cred-ext-edit";
+    let root = executor_dir.join(cred_id);
+    let work_a = dir.path().join("custom-work-a");
+    let work_b = dir.path().join("custom-work-b");
+    let ws_dir = dir.path().join("workspaces");
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let legacy_home = storage::work_dir(&work_a, cred_id)
+        .join("homes")
+        .join("h-ext");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(legacy_home.join("work"))
+        .unwrap();
+    std::fs::write(legacy_home.join("workspace"), "ws-ext").unwrap();
+
+    std::fs::write(
+        &config_path,
+        format!(
+            "[workspace]\nworktreesLocation = \"{}\"\n[remoteAgents]\nworkDir = \"{}\"\n",
+            ws_dir.display(),
+            work_a.display()
+        ),
+    )
+    .unwrap();
+
+    // Fail BOTH legacy tracking writes: `.home` inside `legacy_home` AND
+    // `<root>/legacy-work-bases` inside `<root>`.
+    let mut locked_home = std::fs::metadata(&legacy_home).unwrap().permissions();
+    locked_home.set_mode(0o500);
+    std::fs::set_permissions(&legacy_home, locked_home).unwrap();
+    let mut locked_root = std::fs::metadata(&root).unwrap().permissions();
+    locked_root.set_mode(0o500);
+    std::fs::set_permissions(&root, locked_root).unwrap();
+
+    // Boot 1 on `work_a`: startup records `work_a` in `<data_dir>/executor-work-bases`
+    // even while `<root>` is unwritable.
+    let retained = Arc::new(Mutex::new(super::startup_migrate_executor_legacy_homes(
+        dir.path(),
+        None,
+        Some(work_a.as_path()),
+    )));
+    assert_eq!(
+        storage::read_known_work_bases(dir.path()).unwrap(),
+        vec![work_a.clone()]
+    );
+    assert!(retained
+        .lock()
+        .unwrap()
+        .contains_key(&ExecutorCredentialId::from(cred_id)));
+
+    let registry = intent_services::SettingsRegistry::load(&config_path).unwrap();
+    {
+        let data_dir = dir.path().to_path_buf();
+        let retained = retained.clone();
+        let home = dir.path().to_path_buf();
+        registry
+            .install_runner_work_dir_guard(Arc::new(move |old, new| {
+                super::guard_runner_work_dir_change(&data_dir, &retained, Some(&home), old, new)
+            }))
+            .unwrap();
+    }
+
+    // Externally edit `config.toml` ON DISK to `work_b`, then run the real
+    // watcher reload path (read from disk + `reload`). The reload is rejected,
+    // leaving `work_b` persisted on disk while the running daemon stays on `work_a`.
+    let edited_toml = format!(
+        "[workspace]\nworktreesLocation = \"{}\"\n[remoteAgents]\nworkDir = \"{}\"\n",
+        ws_dir.display(),
+        work_b.display()
+    );
+    std::fs::write(&config_path, &edited_toml).unwrap();
+    let disk_text = std::fs::read_to_string(&config_path).unwrap();
+    let reload_err = registry
+        .reload(&disk_text)
+        .expect_err("external edit reload must be rejected while retention is unpersisted");
+    assert!(
+        reload_err.to_string().contains("durably tracked"),
+        "{reload_err}"
+    );
+    assert_eq!(
+        registry
+            .snapshot()
+            .effective
+            .remote_agents
+            .work_dir
+            .as_deref(),
+        Some(work_a.to_string_lossy().as_ref())
+    );
+
+    // Restart 1: daemon reboots from the on-disk `config.toml` (`work_b`)
+    // while `<root>` is STILL read-only. Startup reads `<data_dir>/executor-work-bases`,
+    // recovers `work_a` into `retained`, and keeps both `work_b` and `work_a` durable.
+    drop(registry);
+    drop(retained);
+    let restarted_1 = intent_services::SettingsRegistry::load(&config_path).unwrap();
+    let boot_base_1 =
+        intent_services::resolve_runner_work_dir(&restarted_1.snapshot(), Some(dir.path()))
+            .unwrap();
+    assert_eq!(boot_base_1, Some(work_b.clone()));
+    let retained_1 =
+        super::startup_migrate_executor_legacy_homes(dir.path(), None, boot_base_1.as_deref());
+    assert_eq!(
+        retained_1.get(&ExecutorCredentialId::from(cred_id)),
+        Some(&vec![work_a.clone()])
+    );
+    let known_after_restart_1 = storage::read_known_work_bases(dir.path()).unwrap();
+    assert!(known_after_restart_1.contains(&work_a));
+    assert!(known_after_restart_1.contains(&work_b));
+
+    // Restart 2: restore `<root>` to writable (keep `legacy_home` read-only so
+    // pointer backfill still fails and fallback `<root>/legacy-work-bases` must
+    // take over). Startup on `work_b` migrates/retains `work_a` durably into
+    // `<root>/legacy-work-bases` and prunes `work_a` from `executor-work-bases`.
+    let mut restored_root = std::fs::metadata(&root).unwrap().permissions();
+    restored_root.set_mode(0o700);
+    std::fs::set_permissions(&root, restored_root).unwrap();
+
+    let retained_2 =
+        super::startup_migrate_executor_legacy_homes(dir.path(), None, boot_base_1.as_deref());
+    assert!(retained_2.is_empty());
+    assert_eq!(
+        storage::read_known_work_bases(dir.path()).unwrap(),
+        vec![work_b.clone()]
+    );
+
+    // Fresh Storage booting directly on `work_b` (with no in-memory retained
+    // bases) still finds, lists, and cleans up `h-ext` in `work_a`.
+    let storage = storage::Storage::open(&root, None)
+        .unwrap()
+        .with_work_base(Some(&work_b));
+    let hid = intent_core::HomeId::from("h-ext");
+    let wid = intent_core::WorkspaceId::from("ws-ext");
+    assert_eq!(
+        storage.existing_home_worktree(&hid),
+        Some(legacy_home.join("work"))
+    );
+    assert_eq!(storage.home_ids(), vec![(hid.clone(), Some(wid.clone()))]);
+
+    // Restore `legacy_home` permissions so cleanup can delete it.
+    let mut restored_home = std::fs::metadata(&legacy_home).unwrap().permissions();
+    restored_home.set_mode(0o700);
+    std::fs::set_permissions(&legacy_home, restored_home).unwrap();
+    storage.remove_home(&hid).unwrap();
+    assert!(!legacy_home.exists());
+    assert!(!storage::work_dir(&work_b, cred_id)
+        .join("homes")
+        .join("h-ext")
+        .exists());
+}
+
+#[test]
+fn work_dir_change_fails_closed_on_unreadable_executor_dir_and_preserves_retained_bases() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let executor_dir = dir.path().join("executor");
+    let work_a = dir.path().join("custom-work-a");
+    let work_b = dir.path().join("custom-work-b");
+    let work_c = dir.path().join("custom-work-c");
+    let ws_dir = dir.path().join("workspaces");
+
+    std::fs::write(
+        &config_path,
+        format!(
+            "[workspace]\nworktreesLocation = \"{}\"\n[remoteAgents]\nworkDir = \"{}\"\n",
+            ws_dir.display(),
+            work_a.display()
+        ),
+    )
+    .unwrap();
+
+    // Absent `executor_dir` (`NotFound`) is not an enumeration failure: switch succeeds.
+    let empty_retained = Arc::new(Mutex::new(HashMap::new()));
+    let registry = intent_services::SettingsRegistry::load(&config_path).unwrap();
+    {
+        let data_dir = dir.path().to_path_buf();
+        let retained = empty_retained.clone();
+        let home = dir.path().to_path_buf();
+        registry
+            .install_runner_work_dir_guard(Arc::new(move |old, new| {
+                super::guard_runner_work_dir_change(&data_dir, &retained, Some(&home), old, new)
+            }))
+            .unwrap();
+    }
+    registry
+        .apply(&[(
+            "remoteAgents.workDir".to_string(),
+            serde_json::json!(work_b.to_string_lossy()),
+        )])
+        .expect("absent executor dir must not block workDir switch");
+
+    // Create a credential with an unpersisted legacy home under `work_b`.
+    let cred_id = "cred-enum-fail";
+    let root = executor_dir.join(cred_id);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let legacy_home = storage::work_dir(&work_b, cred_id)
+        .join("homes")
+        .join("h-enum");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(legacy_home.join("work"))
+        .unwrap();
+    std::fs::write(legacy_home.join("workspace"), "ws-enum").unwrap();
+
+    let mut locked_root = std::fs::metadata(&root).unwrap().permissions();
+    locked_root.set_mode(0o500);
+    std::fs::set_permissions(&root, locked_root).unwrap();
+
+    let unpersisted =
+        super::startup_migrate_executor_legacy_homes(dir.path(), None, Some(work_b.as_path()));
+    assert_eq!(
+        unpersisted.get(&ExecutorCredentialId::from(cred_id)),
+        Some(&vec![work_b.clone()])
+    );
+    *empty_retained.lock().unwrap() = unpersisted;
+
+    // Make `executor_dir` itself unreadable (`0o000`): `read_dir` fails with
+    // `PermissionDenied`. The guard must fail closed AND preserve the already-known
+    // `retained_legacy_bases` entry instead of clearing it.
+    let mut no_read = std::fs::metadata(&executor_dir).unwrap().permissions();
+    no_read.set_mode(0o000);
+    std::fs::set_permissions(&executor_dir, no_read).unwrap();
+
+    let err = registry
+        .apply(&[(
+            "remoteAgents.workDir".to_string(),
+            serde_json::json!(work_c.to_string_lossy()),
+        )])
+        .expect_err("unreadable executor dir must fail closed");
+    assert!(
+        err.to_string().contains("scanning executor metadata fails"),
+        "{err}"
+    );
+    assert_eq!(
+        empty_retained
+            .lock()
+            .unwrap()
+            .get(&ExecutorCredentialId::from(cred_id)),
+        Some(&vec![work_b.clone()]),
+        "incomplete scan must preserve existing unresolved retention entries"
+    );
+    assert_eq!(
+        registry
+            .snapshot()
+            .effective
+            .remote_agents
+            .work_dir
+            .as_deref(),
+        Some(work_b.to_string_lossy().as_ref())
+    );
+    assert!(storage::read_known_work_bases(dir.path())
+        .unwrap()
+        .contains(&work_b));
+
+    // Even with an empty in-memory map, an unreadable `executor_dir` still fails closed.
+    let fresh_retained = Arc::new(Mutex::new(HashMap::new()));
+    let mut probe_new = (*registry.snapshot()).clone();
+    probe_new.effective.remote_agents.work_dir = Some(work_c.to_string_lossy().into_owned());
+    let err_empty = super::guard_runner_work_dir_change(
+        dir.path(),
+        &fresh_retained,
+        Some(dir.path()),
+        &registry.snapshot(),
+        &probe_new,
+    )
+    .expect_err("unreadable executor dir must fail closed even when retained map is empty");
+    assert!(
+        err_empty
+            .to_string()
+            .contains("scanning executor metadata fails"),
+        "{err_empty}"
+    );
+
+    // Restore permissions on `executor_dir` and `<root>`: switching to `work_c`
+    // now migrates `h-enum` to a durable pointer and succeeds.
+    let mut restored_exec = std::fs::metadata(&executor_dir).unwrap().permissions();
+    restored_exec.set_mode(0o700);
+    std::fs::set_permissions(&executor_dir, restored_exec).unwrap();
+    let mut restored_root = std::fs::metadata(&root).unwrap().permissions();
+    restored_root.set_mode(0o700);
+    std::fs::set_permissions(&root, restored_root).unwrap();
+
+    registry
+        .apply(&[(
+            "remoteAgents.workDir".to_string(),
+            serde_json::json!(work_c.to_string_lossy()),
+        )])
+        .expect("switching succeeds once executor dir and root are readable/writable");
+    assert!(empty_retained.lock().unwrap().is_empty());
+    let storage = storage::Storage::open(&root, None)
+        .unwrap()
+        .with_work_base(Some(&work_c));
+    assert_eq!(
+        storage.existing_home_worktree(&intent_core::HomeId::from("h-enum")),
+        Some(legacy_home.join("work"))
+    );
+}
+
+#[test]
+fn unreadable_recovery_file_preserved_across_restart_and_recovers_when_readable() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let executor_dir = dir.path().join("executor");
+    let recovery_file = dir.path().join("executor-work-bases");
+    let cred_id = "cred-recovery-ro";
+    let root = executor_dir.join(cred_id);
+    let work_a = dir.path().join("custom-work-a");
+    let work_b = dir.path().join("custom-work-b");
+    let work_c = dir.path().join("custom-work-c");
+    let ws_dir = dir.path().join("workspaces");
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let legacy_home = storage::work_dir(&work_a, cred_id)
+        .join("homes")
+        .join("h-rec");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(legacy_home.join("work"))
+        .unwrap();
+    std::fs::write(legacy_home.join("workspace"), "ws-rec").unwrap();
+
+    std::fs::write(
+        &config_path,
+        format!(
+            "[workspace]\nworktreesLocation = \"{}\"\n[remoteAgents]\nworkDir = \"{}\"\n",
+            ws_dir.display(),
+            work_a.display()
+        ),
+    )
+    .unwrap();
+
+    // Fail both per-credential tracking writes so `<data_dir>/executor-work-bases`
+    // is the only durable record of `work_a`.
+    let mut locked_home = std::fs::metadata(&legacy_home).unwrap().permissions();
+    locked_home.set_mode(0o500);
+    std::fs::set_permissions(&legacy_home, locked_home).unwrap();
+    let mut locked_root = std::fs::metadata(&root).unwrap().permissions();
+    locked_root.set_mode(0o500);
+    std::fs::set_permissions(&root, locked_root).unwrap();
+
+    let boot_1_unpersisted =
+        super::startup_migrate_executor_legacy_homes(dir.path(), None, Some(work_a.as_path()));
+    assert!(boot_1_unpersisted.contains_key(&ExecutorCredentialId::from(cred_id)));
+    assert_eq!(
+        storage::read_known_work_bases(dir.path()).unwrap(),
+        vec![work_a.clone()]
+    );
+
+    // Externally edit `config.toml` on disk to `work_b`, and make the recovery
+    // file temporarily unreadable (`0o000`) while `data_dir` stays writable.
+    std::fs::write(
+        &config_path,
+        format!(
+            "[workspace]\nworktreesLocation = \"{}\"\n[remoteAgents]\nworkDir = \"{}\"\n",
+            ws_dir.display(),
+            work_b.display()
+        ),
+    )
+    .unwrap();
+    let mut locked_recovery = std::fs::metadata(&recovery_file).unwrap().permissions();
+    locked_recovery.set_mode(0o000);
+    std::fs::set_permissions(&recovery_file, locked_recovery).unwrap();
+
+    // Restart 1 on `work_b` while `executor-work-bases` is unreadable:
+    // startup MUST preserve the unreadable file untouched instead of replacing
+    // it with `[work_b]`, and the guard MUST refuse publishing workDir changes.
+    let restarted_1 = intent_services::SettingsRegistry::load(&config_path).unwrap();
+    let boot_base_1 =
+        intent_services::resolve_runner_work_dir(&restarted_1.snapshot(), Some(dir.path()))
+            .unwrap();
+    assert_eq!(boot_base_1, Some(work_b.clone()));
+    let retained_1 = Arc::new(Mutex::new(super::startup_migrate_executor_legacy_homes(
+        dir.path(),
+        None,
+        boot_base_1.as_deref(),
+    )));
+    {
+        let data_dir = dir.path().to_path_buf();
+        let retained = retained_1.clone();
+        let home = dir.path().to_path_buf();
+        restarted_1
+            .install_runner_work_dir_guard(Arc::new(move |old, new| {
+                super::guard_runner_work_dir_change(&data_dir, &retained, Some(&home), old, new)
+            }))
+            .unwrap();
+    }
+    let switch_err = restarted_1
+        .apply(&[(
+            "remoteAgents.workDir".to_string(),
+            serde_json::json!(work_c.to_string_lossy()),
+        )])
+        .expect_err("must refuse publishing workDir change while recovery file is unreadable");
+    assert!(
+        switch_err
+            .to_string()
+            .contains("reading known runner work bases fails"),
+        "{switch_err}"
+    );
+    assert_eq!(
+        restarted_1
+            .snapshot()
+            .effective
+            .remote_agents
+            .work_dir
+            .as_deref(),
+        Some(work_b.to_string_lossy().as_ref())
+    );
+
+    // Restore readability on `executor-work-bases` (and writability on `<root>`):
+    // `work_a` must STILL be intact in the recovery file!
+    let mut restored_recovery = std::fs::metadata(&recovery_file).unwrap().permissions();
+    restored_recovery.set_mode(0o600);
+    std::fs::set_permissions(&recovery_file, restored_recovery).unwrap();
+    assert_eq!(
+        storage::read_known_work_bases(dir.path()).unwrap(),
+        vec![work_a.clone()],
+        "unreadable recovery file must never be overwritten or pruned on restart"
+    );
+
+    let mut restored_root = std::fs::metadata(&root).unwrap().permissions();
+    restored_root.set_mode(0o700);
+    std::fs::set_permissions(&root, restored_root).unwrap();
+
+    // Restart 2 on `work_b`: now `executor-work-bases` is readable, startup
+    // recovers `work_a` into `<root>/legacy-work-bases`, prunes `work_a` from
+    // `executor-work-bases`, and fresh Storage finds, lists, and cleans `h-rec`.
+    let retained_2 =
+        super::startup_migrate_executor_legacy_homes(dir.path(), None, boot_base_1.as_deref());
+    assert!(retained_2.is_empty());
+    assert_eq!(
+        storage::read_known_work_bases(dir.path()).unwrap(),
+        vec![work_b.clone()]
+    );
+    let storage = storage::Storage::open(&root, None)
+        .unwrap()
+        .with_work_base(Some(&work_b));
+    let hid = intent_core::HomeId::from("h-rec");
+    let wid = intent_core::WorkspaceId::from("ws-rec");
+    assert_eq!(
+        storage.existing_home_worktree(&hid),
+        Some(legacy_home.join("work"))
+    );
+    assert_eq!(storage.home_ids(), vec![(hid.clone(), Some(wid.clone()))]);
+
+    let mut restored_home = std::fs::metadata(&legacy_home).unwrap().permissions();
+    restored_home.set_mode(0o700);
+    std::fs::set_permissions(&legacy_home, restored_home).unwrap();
+    storage.remove_home(&hid).unwrap();
+    assert!(!legacy_home.exists());
+
+    // Publishing a subsequent workDir change now succeeds.
+    restarted_1
+        .apply(&[(
+            "remoteAgents.workDir".to_string(),
+            serde_json::json!(work_c.to_string_lossy()),
+        )])
+        .expect("workDir change succeeds once recovery file is readable and migrated");
+}
+
+#[tokio::test]
+async fn unreadable_recovery_file_blocks_open_allocation_and_defers_cleanup() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let work_a = dir.path().join("custom-work-a");
+    let work_b = dir.path().join("custom-work-b");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let api = MachineApi::new();
+    let cred = api.credential(&token());
+    let cred_id = &cred.id.0;
+    let root = data_dir.join(EXECUTOR_DIR).join(cred_id);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+
+    // Pre-pointer legacy home exists only in `work_a`; global `executor-work-bases`
+    // is the sole durable record of `work_a` (no per-credential `legacy-work-bases`).
+    let legacy_home = storage::work_dir(&work_a, cred_id)
+        .join("homes")
+        .join("h-live-ro");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(legacy_home.join("work"))
+        .unwrap();
+    std::fs::write(legacy_home.join("workspace"), "ws-live-ro").unwrap();
+    storage::write_known_work_bases(&data_dir, std::slice::from_ref(&work_a)).unwrap();
+
+    // Start an ExecutorService configured on `work_b` (as after restart from
+    // an external `config.toml` edit) and make `executor-work-bases` unreadable.
+    let recovery_file = data_dir.join("executor-work-bases");
+    let mut locked_recovery = std::fs::metadata(&recovery_file).unwrap().permissions();
+    locked_recovery.set_mode(0o000);
+    std::fs::set_permissions(&recovery_file, locked_recovery).unwrap();
+
+    let node = Running::start_with(
+        &data_dir,
+        api.clone(),
+        CountAdmission::new(2),
+        BTreeMap::new(),
+    )
+    .await;
+
+    // 1. Backend open propagates the recovery-file read error instead of
+    // opening Storage with an empty retained set.
+    let open_err = node
+        .service
+        .open_backend(&cred)
+        .await
+        .err()
+        .expect("open_backend must fail closed while executor-work-bases is unreadable");
+    assert!(
+        open_err.to_string().contains("executor-work-bases"),
+        "{open_err:#}"
+    );
+
+    // 2. Even an already-open Storage with `known_work_bases_dir` attached
+    // refuses allocating a replacement home in `work_b` while the recovery file
+    // is unreadable, leaving `work_b` clean and `work_a` untouched.
+    let hid = intent_core::HomeId::from("h-live-ro");
+    let wid = intent_core::WorkspaceId::from("ws-live-ro");
+    {
+        let live_storage = storage::Storage::open(&root, None)
+            .unwrap()
+            .with_work_base(Some(&work_b))
+            .with_known_work_bases_dir(data_dir.clone());
+        let alloc_err = live_storage.home_dir(&wid, &hid).expect_err(
+            "home_dir must refuse replacement allocation while recovery file is unreadable",
+        );
+        assert!(
+            alloc_err
+                .to_string()
+                .contains("refusing to allocate a replacement home"),
+            "{alloc_err:#}"
+        );
+        assert!(
+            !storage::work_dir(&work_b, cred_id)
+                .join("homes")
+                .join("h-live-ro")
+                .exists(),
+            "no duplicate home may be created in work_b"
+        );
+    }
+
+    // 3. Revocation and inactive-storage purge defer destructive cleanup while
+    // `executor-work-bases` is unreadable: both `<root>` and `legacy_home` stay.
+    api.revoked.lock().unwrap().insert(cred.id.clone());
+    node.service.remove_inactive_storage().await;
+    assert!(
+        root.exists() && legacy_home.exists(),
+        "remove_inactive_storage must defer deleting metadata while recovery file is unreadable"
+    );
+
+    node.service.revoked(&cred.id, true);
+    node.stop().await;
+    assert!(
+        root.exists() && legacy_home.exists(),
+        "revoked() cleanup must defer deleting metadata while recovery file is unreadable"
+    );
+
+    // 4. Restore readability on `executor-work-bases`: now live Storage finds
+    // the original `work_a` home (no duplicate in `work_b`), and inactive-storage
+    // purge cleanly deletes BOTH `legacy_home` in `work_a` AND `<root>`.
+    let mut restored_recovery = std::fs::metadata(&recovery_file).unwrap().permissions();
+    restored_recovery.set_mode(0o600);
+    std::fs::set_permissions(&recovery_file, restored_recovery).unwrap();
+
+    {
+        let recovered_storage = storage::Storage::open(&root, None)
+            .unwrap()
+            .with_work_base(Some(&work_b))
+            .with_known_work_bases_dir(data_dir.clone());
+        assert_eq!(
+            recovered_storage.home_dir(&wid, &hid).unwrap(),
+            legacy_home,
+            "once readable, Storage must reuse the original home in work_a"
+        );
+        assert!(!storage::work_dir(&work_b, cred_id)
+            .join("homes")
+            .join("h-live-ro")
+            .exists());
+    }
+
+    let node_after =
+        Running::start_with(&data_dir, api, CountAdmission::new(2), BTreeMap::new()).await;
+    node_after.service.remove_inactive_storage().await;
+    node_after.stop().await;
+    assert!(
+        !legacy_home.exists() && !root.exists(),
+        "once recovery file is readable, inactive-storage purge cleans both work_a home and root"
+    );
 }
 
 mod homes;

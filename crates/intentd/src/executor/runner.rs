@@ -29,7 +29,8 @@ use intent_acp::{
 use intent_core::node_link::{
     CheckoutOf, CheckoutRead, CheckoutReadOutcome, CheckoutReadReply, ExitFailure, FinalPush,
     ForgeFetchLaunch, ForgeLaunch, GitIdentity, JournalBody, JournalRecord, LaunchCommand,
-    LeaseBinding, MachineCapacity, StopOutcome, SKILLS_PROTOCOL,
+    LeaseBinding, MachineCapacity, SetupRetry, SetupRetryOutcome, SetupRetryReply, StopOutcome,
+    SETUP_RETRY_PROTOCOL, SKILLS_PROTOCOL,
 };
 use intent_core::nodes::NodeCounter;
 use intent_core::placement::CapacityRefusal;
@@ -38,9 +39,9 @@ use intent_core::{AgentId, BoxFuture, WorkspaceId};
 use intent_nodes::journal::{Journal, JournalEntry};
 use intent_providers::ProviderConfig;
 
-use super::checkout::{Checkouts, Prepared, FINAL_PUSH_TIMEOUT, WIP_PUSH_TIMEOUT};
+use super::checkout::{Checkouts, FreshCheckout, Prepared, FINAL_PUSH_TIMEOUT, WIP_PUSH_TIMEOUT};
 use super::scripts::ScriptProcesses;
-use super::setup::{self, SetupOutput, SetupStatus};
+use super::setup::{self, SetupOutput, SetupStatus, SetupView};
 use super::skills;
 use super::storage::ProviderSession;
 use super::workspace_api::{self, HeadLink};
@@ -76,6 +77,10 @@ pub(super) mod codes {
     pub const SHUTTING_DOWN: &str = "node-shutting-down";
 }
 
+/// How long a prompt that arrives while a cancelled turn is ending waits
+/// for that turn to end before it is refused as busy.
+const CANCEL_SETTLE: Duration = Duration::from_secs(30);
+
 /// How long a stopped provider gets to exit after SIGTERM before SIGKILL.
 const TERM_GRACE: Duration = Duration::from_secs(2);
 /// How often a running provider's descendants are snapshotted, so helpers
@@ -91,6 +96,14 @@ const RUN_MARKER_ENV: &str = "INTENT_NODE_RUN";
 /// Where every agent of a backend that handed over its GitHub token finds
 /// it (nodeProtocol 15).
 pub(super) const GH_TOKEN_ENV: &str = "GH_TOKEN";
+
+/// The variable a remote agent gets the backend's GitLab token in
+/// (nodeProtocol 24).
+pub(super) const GITLAB_TOKEN_ENV: &str = "GITLAB_TOKEN";
+
+/// The GitLab instance `glab` talks to, set with the GitLab token
+/// (nodeProtocol 24).
+pub(super) const GITLAB_HOST_ENV: &str = "GITLAB_HOST";
 /// The whole of a runner's shutdown: its script runs end (bounded by
 /// [`super::scripts::REAP_WAIT`]), then its agents are stopped, push their
 /// last work (each push bounded by [`FINAL_PUSH_TIMEOUT`]), are cleaned up
@@ -123,9 +136,24 @@ pub(crate) struct ProviderLaunch {
     pub extra_env: BTreeMap<String, String>,
 }
 
+impl ProviderLaunch {
+    /// True when this launch spawns via `npx` rather than a resolved binary
+    /// (matches [`SpawnOptions::via_npx`]).
+    pub(super) fn via_npx(&self) -> bool {
+        self.binary.is_none()
+            && self.npx_fallback_binary.is_some()
+            && self.npx_fallback_package.is_some()
+    }
+}
+
 /// The machine's shared agent limits, which local agents count against
 /// too. A launch they deny is refused, never queued.
 pub(crate) trait Admission: Send + Sync {
+    /// Take back idle local agents' processes while the limits would deny a
+    /// launch, as a local spawn does. Never waits for a busy one.
+    fn reclaim_idle(&self) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
     /// Take a slot for `agent_id`, or say which limit denies it.
     fn try_admit(&self, agent_id: &AgentId) -> Result<(), CapacityRefusal>;
     /// Give `agent_id`'s slot back.
@@ -348,6 +376,9 @@ struct Inner {
     home_stops: tokio::sync::Mutex<()>,
     /// Terminals on the bound backend's homes (nodeProtocol 19).
     terminals: crate::executor::terminals::HomeTerminals,
+    /// The repositories whose warm template is being built: one build per
+    /// repository at a time.
+    warm_builds: Mutex<std::collections::HashSet<String>>,
 }
 
 /// The longest a provider's first start after a link binds may take to
@@ -358,6 +389,7 @@ const COLD_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(90);
 /// See [`Inner::start_timeouts`].
 struct StartTimeouts {
     warm: Duration,
+    warm_npx: Duration,
     cold: Duration,
     /// A link bound and no provider has started since.
     cold_pending: bool,
@@ -366,9 +398,11 @@ struct StartTimeouts {
 impl Default for StartTimeouts {
     fn default() -> Self {
         let warm = intent_acp::initialize_timeout();
+        let warm_npx = warm.max(intent_acp::NPX_INITIALIZE_TIMEOUT);
         Self {
             warm,
-            cold: warm.max(COLD_INITIALIZE_TIMEOUT),
+            warm_npx,
+            cold: warm_npx.max(COLD_INITIALIZE_TIMEOUT),
             cold_pending: false,
         }
     }
@@ -412,6 +446,9 @@ struct State {
     /// Agents whose checkout the bind sweep is removing now; their launch
     /// waits for it.
     sweeping: HashSet<AgentId>,
+    /// Per agent, held while a `pending` checkout's removal runs (it
+    /// outlives a stopped launch): the next launch waits for it.
+    pending_removals: HashMap<AgentId, Arc<tokio::sync::Mutex<()>>>,
     /// Every agent launched since start into another agent's checkout
     /// (nodeProtocol 13), with that checkout's owner.
     shares: HashMap<AgentId, AgentId>,
@@ -425,6 +462,16 @@ impl State {
             .get(agent_id)
             .cloned()
             .unwrap_or_else(|| agent_id.clone())
+    }
+
+    /// Every agent that has worked in `owner`'s checkout, running or not:
+    /// a stopped one's script runs may still run there.
+    fn sharers(&self, owner: &AgentId) -> Vec<AgentId> {
+        self.shares
+            .iter()
+            .filter(|(_, of)| *of == owner)
+            .map(|(agent_id, _)| agent_id.clone())
+            .collect()
     }
 
     /// The agents that work in `owner`'s checkout and are running or
@@ -522,6 +569,14 @@ impl StopWait {
     }
 }
 
+/// Whether a launch refusal came from the shared limits alone.
+fn is_capacity_refusal(entry: &JournalEntry) -> bool {
+    matches!(
+        &entry.body,
+        JournalBody::Exited { failure: Some(failure), .. } if failure.code == codes::CAPACITY
+    )
+}
+
 /// A journal entry of `agent` with `body`, outside any turn.
 fn agent_entry(agent: &Agent, body: JournalBody) -> JournalEntry {
     JournalEntry {
@@ -578,12 +633,24 @@ async fn unsent_submodules(settled: &mut Settled, cwd: &Path) {
     }
 }
 
+/// What a launch set up of an agent's `forge`.
+#[derive(Debug, Default)]
+struct ForgeSetup {
+    /// In a home checkout: whether its branch was set up, and if so
+    /// whether the checkout is on it; `None` when it could not be.
+    home_branch: Option<bool>,
+    /// The submodules with an `origin` (set now, or kept).
+    modules: Vec<String>,
+}
+
 struct Agent {
     id: AgentId,
     workspace_id: WorkspaceId,
     /// The launch's provider id and model, for the memory report.
     provider: String,
     model: Option<String>,
+    /// The launch's reasoning effort, applied after the model.
+    reasoning_effort: Option<String>,
     /// The launch's display labels, for the memory report only.
     labels: intent_core::node_link::LaunchLabels,
     /// The provider process's pid while it runs, for the memory sampler.
@@ -597,14 +664,21 @@ struct Agent {
     prepared: bool,
     /// Its setup script, if any.
     setup: Option<intent_core::node_link::SetupCommand>,
+    /// The repository's warm script, if any (node-link "Warm checkouts").
+    warm: Option<intent_core::node_link::WarmCommand>,
     /// The checkout's progress and setup output while they run, resent
     /// after a reconnect.
     setup_output: Mutex<Option<Arc<SetupOutput>>>,
+    /// Its checkout's setup as its workspace API shows it, and a setup
+    /// retry under way (nodeProtocol 22).
+    setup_view: Arc<SetupView>,
     /// The session's `agentFeatures` snapshot and sub-agent flag, which gate
     /// its workspace API.
     gates: workspace_api::Gates,
     /// The agent's working directory, once prepared.
     worktree: Mutex<Option<PathBuf>>,
+    /// Its private temp folder, once prepared: a setup retry's `TMPDIR`.
+    tmp: Mutex<Option<PathBuf>>,
     /// Prepended to the agent's first turn (see [`Prepared::notice`]).
     notice: Mutex<Option<String>>,
     /// The machine's name, when head says the agent's last run was on
@@ -617,6 +691,9 @@ struct Agent {
     /// session (a disk resume): once only, so the start retried after a
     /// provider that died loading it opens a new session.
     load_recorded: std::sync::atomic::AtomicBool,
+    /// The provider session `_meta` head sent (nodeProtocol 21), passed on
+    /// `session/new` and `session/load`.
+    session_meta: intent_core::node_link::LaunchSessionMeta,
     /// The machine's skills catalog block, added to the agent's first turn.
     skills_catalog: Mutex<Option<String>>,
     /// The owner of the checkout the agent works in, when it is not its own
@@ -634,6 +711,12 @@ struct Agent {
     /// The submodules it also fetches through the backend, with
     /// [`Self::forge_fetch`] only.
     forge_fetch_modules: Vec<intent_core::node_link::ForgeFetchModule>,
+    /// The submodules whose GitHub `origin` it gets, with [`Self::forge`]
+    /// only.
+    forge_modules: Vec<intent_core::node_link::ForgeFetchModule>,
+    /// What its launch set up of [`Self::forge`], for its first turn's
+    /// notice.
+    forge_setup: Mutex<ForgeSetup>,
     /// The backend's commit identity for the workspace, set as the
     /// provider's `GIT_AUTHOR_*` / `GIT_COMMITTER_*`.
     git_identity: Option<intent_core::node_link::GitIdentity>,
@@ -652,7 +735,14 @@ struct Agent {
     /// a turn waiting for the session can say why it never came.
     exit_detail: Mutex<Option<String>>,
     /// Whether a turn is running; refuses a second one.
-    busy: Mutex<bool>,
+    busy: watch::Sender<bool>,
+    /// The running turn was cancelled: a prompt that arrives before it ends
+    /// waits for it ([`CANCEL_SETTLE`]) instead of being refused.
+    cancelled: std::sync::atomic::AtomicBool,
+    /// Counts cancels. A prompt not yet sent to the provider (waiting for a
+    /// cancelled turn to end, or for the provider to be ready) is dropped
+    /// when a cancel arrives after it was accepted.
+    cancels: std::sync::atomic::AtomicU64,
     marks: mpsc::UnboundedSender<Mark>,
     activity: ActivityTracker,
     /// The provider's descendants at the latest snapshot.
@@ -1063,6 +1153,14 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn elapsed_ms(since: tokio::time::Instant) -> u64 {
+    duration_ms(since.elapsed())
+}
+
 /// Provider callbacks have no client on the node; events are only logged.
 struct NodeSink;
 
@@ -1115,6 +1213,7 @@ impl Runner {
                 home_opens: Arc::new(tokio::sync::Mutex::new(())),
                 home_relay: std::sync::atomic::AtomicBool::new(false),
                 home_stops: tokio::sync::Mutex::new(()),
+                warm_builds: Mutex::new(std::collections::HashSet::new()),
             }),
         }
     }
@@ -1217,21 +1316,26 @@ impl Runner {
     }
 
     /// The `initialize` timeout for a provider starting now: the cold one
-    /// for the first start since a link bound, never for a second start.
-    fn initialize_timeout(&self, second: bool) -> Duration {
+    /// for the first start since a link bound, never for a second start;
+    /// warm npx launches get at least [`intent_acp::NPX_INITIALIZE_TIMEOUT`].
+    fn initialize_timeout(&self, second: bool, via_npx: bool) -> Duration {
         let mut timeouts = lock(&self.inner.start_timeouts);
         if !second && std::mem::take(&mut timeouts.cold_pending) {
             timeouts.cold
+        } else if via_npx {
+            timeouts.warm_npx
         } else {
             timeouts.warm
         }
     }
 
-    /// Replace the `initialize` timeouts.
+    /// Replace the `initialize` timeouts. Warm npx launches keep at least
+    /// [`intent_acp::NPX_INITIALIZE_TIMEOUT`].
     #[cfg(test)]
     pub(super) fn set_initialize_timeouts(&self, warm: Duration, cold: Duration) {
         let mut timeouts = lock(&self.inner.start_timeouts);
         timeouts.warm = warm;
+        timeouts.warm_npx = warm.max(intent_acp::NPX_INITIALIZE_TIMEOUT);
         timeouts.cold = cold;
     }
 
@@ -1256,10 +1360,12 @@ impl Runner {
         frame: intent_core::node_link::ForgeToken,
     ) -> intent_core::node_link::ForgeTokenReply {
         use intent_core::node_link::{
-            ForgeTokenReply, SecretOutcome, FORGE_HOST_GITHUB, FORGE_TOKEN_INVALID,
+            gitlab_root_valid, ForgeTokenReply, SecretOutcome, FORGE_HOST_GITHUB,
+            FORGE_TOKEN_INVALID,
         };
         let request_id = frame.request_id;
-        let usable = frame.host == FORGE_HOST_GITHUB
+        let github = frame.host == FORGE_HOST_GITHUB;
+        let usable = (github || gitlab_root_valid(&frame.host))
             && frame
                 .token
                 .as_ref()
@@ -1274,7 +1380,16 @@ impl Runner {
         let token = frame
             .token
             .map(intent_core::node_link::SecretValue::into_inner);
-        self.inner.head.forge().set(token);
+        if github {
+            self.inner.head.forge().set(token);
+        } else {
+            // One GitLab value per binding (nodeProtocol 24): a token
+            // replaces any held one, `null` drops it whatever its root.
+            self.inner
+                .head
+                .forge()
+                .set_gitlab(token.map(|token| (frame.host, token)));
+        }
         ForgeTokenReply {
             request_id,
             outcome: SecretOutcome::Ok,
@@ -1286,6 +1401,12 @@ impl Runner {
     /// nodeProtocol 15 never hands one over.
     pub(super) fn drop_forge(&self) {
         self.inner.head.forge().clear();
+    }
+
+    /// Drop the backend's GitLab token: a link that negotiated less than
+    /// nodeProtocol 24 never hands one over.
+    pub(super) fn drop_gitlab(&self) {
+        self.inner.head.forge().set_gitlab(None);
     }
 
     /// The backend's held GitHub token, which the credential helper socket
@@ -1429,6 +1550,20 @@ impl Runner {
         ids
     }
 
+    /// This backend's work here now: turns running and machine command
+    /// runs (its agents' and its homes').
+    pub(super) fn work(&self) -> super::RemoteWork {
+        let turns = lock(&self.inner.state)
+            .agents
+            .values()
+            .filter(|agent| *agent.busy.borrow())
+            .count();
+        super::RemoteWork {
+            turns,
+            scripts: self.inner.scripts.commands_running(),
+        }
+    }
+
     /// Every running agent's provider process pid with what its launch
     /// said, tagged with `owner`, for the memory sampler. Agents still
     /// starting (no process yet) or already stopped are left out.
@@ -1526,7 +1661,14 @@ impl Runner {
         let resolved = tokio::task::spawn_blocking(move || launch.resolve(&provider))
             .await
             .unwrap_or_else(|_| Err("provider resolution failed".to_owned()));
-        if let Some(refusal) = self.begin_launch(command, resolved) {
+        // Every other check runs first: idle local agents are taken back only
+        // for a launch whose one remaining obstacle is the shared limits.
+        let mut refusal = self.begin_launch(command.clone(), resolved.clone());
+        if refusal.as_ref().is_some_and(is_capacity_refusal) {
+            self.inner.admission.reclaim_idle().await;
+            refusal = self.begin_launch(command, resolved);
+        }
+        if let Some(refusal) = refusal {
             self.append(refusal).await;
         }
     }
@@ -1538,11 +1680,13 @@ impl Runner {
         resolved: Result<ProviderLaunch, String>,
     ) -> Option<JournalEntry> {
         let forge_fetch_modules_valid = command.forge_fetch_modules_valid();
+        let forge_modules_valid = command.forge_modules_valid();
         let LaunchCommand {
             agent_id,
             workspace_id,
             provider,
             model,
+            reasoning_effort,
             base_commit,
             repo_key,
             profile_env,
@@ -1553,17 +1697,17 @@ impl Runner {
             compact_tool_descriptions,
             checkout_of,
             forge,
+            forge_modules,
             forge_fetch,
             forge_fetch_modules,
             git_identity,
             new_machine,
             resumed_from_disk,
             harness_version,
+            session_meta,
+            warm,
             labels,
         } = command;
-        let git_identity = git_identity.map(|identity| *identity);
-        let forge = forge.map(|forge| *forge);
-        let forge_fetch = forge_fetch.map(|fetch| *fetch);
         let prepared = checkout.is_some();
         let both = prepared && checkout_of.is_some();
         let setup = checkout
@@ -1614,8 +1758,10 @@ impl Runner {
             }
         };
         let shares = checkout_of.is_some() || home.is_some();
+        // A top-level agent in the home checkout pushes too (nodeProtocol
+        // 23); an agent in another agent's checkout never does.
         if let Some(forge) = &forge {
-            if shares || is_sub_agent || !forge.is_valid() {
+            if checkout_of.is_some() || is_sub_agent || !forge.is_valid() {
                 drop(state);
                 return Some(exited(format!(
                     "{}: the launch's forge branch or remote is not usable",
@@ -1633,6 +1779,16 @@ impl Runner {
                 )));
             }
         }
+        // Submodule origins are a convenience: entries that are not usable,
+        // or that come without `forge`, are dropped, never fail the launch.
+        let forge_modules = if forge.is_some() && forge_modules_valid {
+            forge_modules
+        } else {
+            if !forge_modules.is_empty() {
+                tracing::warn!(agent = %agent_id, "node: the launch's submodule origins are not usable; ignored");
+            }
+            Vec::new()
+        };
         if !forge_fetch_modules_valid {
             drop(state);
             return Some(exited(format!(
@@ -1687,14 +1843,17 @@ impl Runner {
             workspace_id: workspace_id.clone(),
             provider: provider.clone(),
             model: model.clone(),
-            labels: *labels,
+            reasoning_effort,
+            labels,
             root_pid: Mutex::new(None),
             base_commit,
             repo_key,
             submodules,
             prepared,
             setup,
+            warm,
             setup_output: Mutex::new(None),
+            setup_view: Arc::default(),
             gates: workspace_api::Gates {
                 agent_features,
                 is_sub_agent,
@@ -1702,14 +1861,16 @@ impl Runner {
                 // the condensed reference the compact description points at.
                 compact_tool_descriptions,
                 mcp_proxies,
-                harness_version: harness_version.map(String::from),
+                harness_version,
                 git_identity: git_identity.clone(),
             },
             worktree: Mutex::new(None),
+            tmp: Mutex::new(None),
             notice: Mutex::new(None),
             new_machine: new_machine.map(|machine| machine.0),
             resumed_from_disk,
             load_recorded: std::sync::atomic::AtomicBool::new(resumed_from_disk),
+            session_meta: session_meta.unwrap_or_default(),
             skills_catalog: Mutex::new(None),
             wip: self.push_lock(checkout_of.as_ref().unwrap_or(&agent_id)),
             checkout_of: checkout_of.clone(),
@@ -1720,7 +1881,9 @@ impl Runner {
             journaled: journaled_rx,
             ready: ready_rx,
             exit_detail: Mutex::new(None),
-            busy: Mutex::new(false),
+            busy: watch::Sender::new(false),
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+            cancels: std::sync::atomic::AtomicU64::new(0),
             descendants: Arc::new(Descendants::default()),
             run_marker: intent_core::node_link::LinkId::new_v4().to_string(),
             marks: marks_tx,
@@ -1730,9 +1893,11 @@ impl Runner {
                 Some(self.inner.head.forge().clone()),
             )),
             forge_lease: Mutex::new(None),
+            forge_setup: Mutex::new(ForgeSetup::default()),
             forge,
             forge_fetch,
             forge_fetch_modules,
+            forge_modules,
             git_identity,
             npx_launch_dir: Mutex::new(None),
             default_account: profile.is_none().then(|| {
@@ -1889,6 +2054,65 @@ impl Runner {
         }
     }
 
+    /// After a new checkout of `agent`'s own with a warm script: build the
+    /// repository's warm template in the background when one is due, at
+    /// the agent's base and pins, so later checkouts start warm. One build
+    /// per repository at a time; the agent never waits for it.
+    fn build_warm(&self, agent: &Arc<Agent>) {
+        let Some(warm) = agent.warm.clone() else {
+            return;
+        };
+        if agent.checkout_of.is_some() || agent.home.is_some() {
+            return;
+        }
+        if !lock(&self.inner.warm_builds).insert(agent.repo_key.clone()) {
+            return;
+        }
+        let inner = self.inner.clone();
+        let agent = agent.clone();
+        drop(intent_core::spawn_daemon(async move {
+            inner
+                .checkouts
+                .warm_build(
+                    &agent.id,
+                    (&agent.base_commit, &agent.repo_key),
+                    &agent.submodules,
+                    &warm,
+                    inner.pty.clone(),
+                )
+                .await;
+            lock(&inner.warm_builds).remove(&agent.repo_key);
+        }));
+    }
+
+    /// The GitHub repositories `agent`'s new checkout may be seeded from:
+    /// its workspace's (top-level `forge` or sub-agent `forgeFetch`) and
+    /// each submodule's the launch named.
+    fn forge_seed(agent: &Agent) -> Option<intent_git::node_git::ForgeSeed> {
+        let url = agent
+            .forge
+            .as_ref()
+            .map(|forge| forge.remote_url.clone())
+            .or_else(|| {
+                agent
+                    .forge_fetch
+                    .as_ref()
+                    .map(|fetch| fetch.remote_url.clone())
+            })?;
+        let modules = agent
+            .forge_modules
+            .iter()
+            .chain(&agent.forge_fetch_modules)
+            .map(|module| (module.module_key.clone(), module.remote_url.clone()))
+            .collect();
+        let gitlab = agent.forge.as_ref().and_then(|forge| forge.gitlab.clone());
+        Some(intent_git::node_git::ForgeSeed {
+            url,
+            modules,
+            gitlab,
+        })
+    }
+
     /// Spawn the provider, set up its ACP session, then wait for it to exit
     /// or be stopped. Always ends with exactly one exit mark and frees the
     /// agent's capacity slot.
@@ -1901,6 +2125,7 @@ impl Runner {
         ready: watch::Sender<Option<Arc<Ready>>>,
         mut stop: oneshot::Receiver<()>,
     ) {
+        let launch_started = tokio::time::Instant::now();
         let output = agent.prepared.then(|| {
             let output = SetupOutput::new(agent.id.clone(), self.inner.head.clone());
             *lock(&agent.setup_output) = Some(output.clone());
@@ -1919,29 +2144,87 @@ impl Runner {
                 _ = &mut stop => None,
             }
         } else {
+            let prepare = async {
+                if output.is_some() {
+                    self.pend_setup(&agent).await;
+                } else {
+                    self.await_pending_removal(&agent.id).await;
+                }
+                let seed = Self::forge_seed(&agent);
+                // The token of the seed's forge: GitLab's only for the root
+                // it is held for (nodeProtocol 24).
+                let token = match seed.as_ref().and_then(|seed| seed.gitlab.as_deref()) {
+                    Some(root) => self
+                        .inner
+                        .head
+                        .forge()
+                        .gitlab()
+                        .filter(|(held, _)| held == root)
+                        .map(|(_, token)| token),
+                    None => self.inner.head.forge().get(),
+                };
+                self.inner
+                    .checkouts
+                    .prepare(
+                        &agent.id,
+                        &agent.workspace_id,
+                        (&agent.base_commit, &agent.repo_key),
+                        &agent.submodules,
+                        FreshCheckout {
+                            seed: seed
+                                .as_ref()
+                                .map(|seed| (seed, token.as_deref().map(String::as_str))),
+                            warm: agent.warm.is_some(),
+                        },
+                        &progress,
+                    )
+                    .await
+            };
             tokio::select! {
-                prepared = self.inner.checkouts.prepare(
-                    &agent.id,
-                    &agent.workspace_id,
-                    (&agent.base_commit, &agent.repo_key),
-                    &agent.submodules,
-                    &progress,
-                ) => Some(prepared),
+                prepared = prepare => Some(prepared),
                 _ = &mut stop => None,
             }
         };
         // A top-level agent's own checkout gets its forge branch and
-        // `origin`, or loses them on a launch without (nodeProtocol 15).
+        // `origin`, or loses them on a launch without (nodeProtocol 15); a
+        // home checkout gets the home's branch and `origin` for a top-level
+        // agent with `forge` and keeps them otherwise (nodeProtocol 23).
         // A sub-agent that fetches through the backend gets an `origin`
         // when its checkout has none (nodeProtocol 17).
+        if let Some(Ok(ready)) = &prepared {
+            if ready.fresh {
+                self.build_warm(&agent);
+            }
+        }
         let prepared = match prepared {
             Some(Ok(ready)) => {
                 let configured = async {
-                    if agent.checkout_of.is_none() && agent.home.is_none() {
-                        self.inner
-                            .checkouts
-                            .forge(&agent.id, &ready.worktree, agent.forge.as_ref())
-                            .await?;
+                    let mut setup = ForgeSetup::default();
+                    match (&agent.home, &agent.forge) {
+                        // The home checkout is shared: another agent's git
+                        // may hold it busy, which must not fail this launch.
+                        (Some(home), Some(forge)) => {
+                            match self
+                                .inner
+                                .checkouts
+                                .forge_home(home, &ready.worktree, forge)
+                                .await
+                            {
+                                Ok(on_branch) => setup.home_branch = Some(on_branch),
+                                Err(error) => {
+                                    tracing::warn!(agent = %agent.id, %error, "node: no branch or origin for the home checkout");
+                                }
+                            }
+                        }
+                        (Some(_), None) => {}
+                        (None, forge) => {
+                            if agent.checkout_of.is_none() {
+                                self.inner
+                                    .checkouts
+                                    .forge(&agent.id, &ready.worktree, forge.as_ref())
+                                    .await?;
+                            }
+                        }
                     }
                     if let Some(fetch) = &agent.forge_fetch {
                         self.inner
@@ -1951,16 +2234,21 @@ impl Runner {
                     }
                     // A submodule's `origin` is a convenience: a failure
                     // there leaves only that submodule without one.
-                    for module in &agent.forge_fetch_modules {
-                        if let Err(error) = self
+                    for module in agent.forge_fetch_modules.iter().chain(&agent.forge_modules) {
+                        match self
                             .inner
                             .checkouts
                             .forge_module_origin(&ready.worktree, &agent.repo_key, module)
                             .await
                         {
-                            tracing::warn!(agent = %agent.id, path = %module.path, %error, "node: no origin for the submodule");
+                            Ok(true) => setup.modules.push(module.path.clone()),
+                            Ok(false) => {}
+                            Err(error) => {
+                                tracing::warn!(agent = %agent.id, path = %module.path, %error, "node: no origin for the submodule");
+                            }
                         }
                     }
+                    *lock(&agent.forge_setup) = setup;
                     Ok::<(), anyhow::Error>(())
                 };
                 Some(configured.await.map(|()| ready))
@@ -1980,7 +2268,16 @@ impl Runner {
                 unrestored,
                 fresh,
             })) => {
+                tracing::info!(
+                    agent = %agent.id,
+                    provider = %agent.provider,
+                    fresh,
+                    elapsed_ms = elapsed_ms(launch_started),
+                    "node: agent start step prepared"
+                );
+                let setup_started = tokio::time::Instant::now();
                 *lock(&agent.worktree) = Some(cwd.clone());
+                *lock(&agent.tmp) = Some(tmp.clone());
                 let mut settled = match &output {
                     Some(output) => {
                         self.settle_setup(
@@ -1998,10 +2295,24 @@ impl Runner {
                 if output.is_some() && !settled.stopped {
                     unsent_submodules(&mut settled, &cwd).await;
                 }
+                tracing::info!(
+                    agent = %agent.id,
+                    provider = %agent.provider,
+                    stopped = settled.stopped,
+                    elapsed_ms = elapsed_ms(launch_started),
+                    step_ms = elapsed_ms(setup_started),
+                    "node: agent start step setup done"
+                );
+                // Shown before a retry can start (it needs `setup_output`
+                // cleared), so the retry's state is never overwritten.
+                agent.setup_view.set_overlay(settled.overlay.take());
                 *lock(&agent.setup_output) = None;
                 if settled.stopped {
                     Err(None)
                 } else {
+                    if agent.checkout_of.is_none() && agent.home.is_none() {
+                        setup::clear_pending(&cwd);
+                    }
                     let forge_notice = self.forge_notice(&agent);
                     let notice = super::checkout::first_turn_notice(
                         agent.new_machine.as_deref(),
@@ -2018,12 +2329,13 @@ impl Runner {
                     if let Some(socket) = &forge_socket {
                         helper_env.extend(Self::forge_fetch_env(&agent, socket));
                     }
+                    let ws_api_started = tokio::time::Instant::now();
                     self.find_skills(&agent, &cwd).await;
                     match workspace_api::serve(
                         &agent.id,
                         &agent.workspace_id,
                         &cwd,
-                        (&agent.gates, settled.overlay),
+                        (&agent.gates, agent.setup_view.clone()),
                         (self.inner.head.clone(), self.push_now_for(&agent.id)),
                         &self.inner.mcp_bridge_exe,
                     )
@@ -2033,7 +2345,17 @@ impl Runner {
                             "{}: the workspace API server did not start: {error}",
                             codes::START
                         ))),
-                        Ok((bridge, mcp)) => Ok((bridge, mcp, cwd, tmp, helper_env)),
+                        Ok((bridge, mcp)) => {
+                            tracing::info!(
+                                agent = %agent.id,
+                                provider = %agent.provider,
+                                mcp_servers = mcp.len(),
+                                elapsed_ms = elapsed_ms(launch_started),
+                                step_ms = elapsed_ms(ws_api_started),
+                                "node: agent start step workspace API served"
+                            );
+                            Ok((bridge, mcp, cwd, tmp, helper_env))
+                        }
                     }
                 }
             }
@@ -2042,7 +2364,10 @@ impl Runner {
             Err(error) => (None, error),
             Ok((bridge, mcp, cwd, tmp, helper_env)) => {
                 let mut retried = false;
+                let via_npx = launch.via_npx();
                 let result = loop {
+                    let attempt_num: u8 = if retried { 2 } else { 1 };
+                    let spawn_started = tokio::time::Instant::now();
                     let spawned = self.start(
                         &agent,
                         (&launch, profile.as_ref()),
@@ -2054,7 +2379,18 @@ impl Runner {
                         Ok(spawned) => spawned,
                         Err(error) => break (None, Some(format!("{}: {error}", codes::START))),
                     };
-                    let timeout = self.initialize_timeout(retried);
+                    let timeout = self.initialize_timeout(retried, via_npx);
+                    tracing::info!(
+                        agent = %agent.id,
+                        provider = %agent.provider,
+                        attempt = attempt_num,
+                        pid = child.id(),
+                        via_npx,
+                        timeout_ms = duration_ms(timeout),
+                        elapsed_ms = elapsed_ms(launch_started),
+                        step_ms = elapsed_ms(spawn_started),
+                        "node: agent start step provider spawned"
+                    );
                     let outcome = self
                         .attempt(
                             &agent,
@@ -2063,6 +2399,7 @@ impl Runner {
                             &mut stop,
                             &ready,
                             (&cwd, mcp.clone()),
+                            (launch_started, attempt_num),
                         )
                         .await;
                     serve.abort();
@@ -2101,6 +2438,14 @@ impl Runner {
         *lock(&agent.exit_detail) = Some(detail.clone());
         // Turns still waiting for the session see it is gone.
         drop(ready);
+        // A setup retry ends with its agent: its result is journaled before
+        // the exit record.
+        if let Some(mut run) = agent.setup_view.close() {
+            if let Some(stop) = run.stop.take() {
+                let _ = stop.send(());
+            }
+            let _ = run.done.wait_for(|done| *done).await;
+        }
         // Whatever the agent did is sent back before head hears it exited.
         self.push_wip(&agent, Push::Exit).await;
         {
@@ -2125,20 +2470,72 @@ impl Runner {
 
     /// What a remote agent's first turn says about GitHub (nodeProtocol
     /// 15): a top-level agent with `forge` learns its branch and how to
-    /// push; a sub-agent with the backend's token is told to read only.
+    /// push (in a home checkout, the home's branch: nodeProtocol 23); a
+    /// sub-agent with the backend's token is told to read only.
     fn forge_notice(&self, agent: &Agent) -> Option<String> {
         if let Some(forge) = &agent.forge {
-            let local = intent_core::node_link::forge_agent_branch(&agent.id);
             let branch = &forge.branch;
+            let url = &forge.remote_url;
+            let name = forge.forge_name();
+            let setup = lock(&agent.forge_setup);
+            let checkout = if let Some(home) = &agent.home {
+                let local = intent_core::node_link::forge_home_branch(&home.home_id);
+                let intro =
+                    "Your checkout is the workspace's home checkout, which its other agents share.";
+                match setup.home_branch {
+                    Some(on_branch) => {
+                        let elsewhere = if on_branch {
+                            String::new()
+                        } else {
+                            format!(" The checkout is not on that branch now: `git switch {local}` moves to it.")
+                        };
+                        format!("{intro} Its local branch `{local}` tracks `{branch}` on `origin` ({url}): from that branch, a plain `git push` updates `{branch}` on {name}, and `git pull` and `git rebase` follow it.{elsewhere} On a branch of your own, push it with `git push -u origin <branch>`.")
+                    }
+                    None => format!("{intro} Intent could not set up its branch and `origin` this time: `git push {url} HEAD:{branch}` updates `{branch}` on {name} with your credentials."),
+                }
+            } else {
+                let local = intent_core::node_link::forge_agent_branch(&agent.id);
+                format!("Your checkout is on the local branch `{local}`, which tracks `{branch}` on `origin` ({url}). A plain `git push` updates `{branch}` on {name}, and `git pull` and `git rebase` follow it.")
+            };
+            let review = if forge.gitlab.is_some() {
+                format!("To open a merge request, run `glab mr create --source-branch {branch}`.")
+            } else {
+                format!("To open a pull request, run `gh pr create --head {branch}`.")
+            };
+            let modules = if setup.modules.is_empty() {
+                String::new()
+            } else {
+                let paths = setup
+                    .modules
+                    .iter()
+                    .map(|path| format!("`{path}`"))
+                    .collect::<Vec<_>>();
+                format!(
+                    " The submodules {} have an `origin` too, and pushes there use the same credentials.",
+                    paths.join(", ")
+                )
+            };
             return Some(format!(
-                "Your checkout is on the local branch `{local}`, which tracks `{branch}` on `origin` ({}). A plain `git push` updates `{branch}` on GitHub, and `git pull` and `git rebase` follow it. Other agents of this workspace can push to `{branch}` too: when a push is rejected, pull or rebase, then push again. To open a pull request, run `gh pr create --head {branch}`.",
-                forge.remote_url
+                "{checkout}{modules} Other agents of this workspace can push to `{branch}` too: when a push is rejected, pull or rebase, then push again. {review}"
             ));
         }
-        let sub_agent =
-            agent.gates.is_sub_agent || agent.checkout_of.is_some() || agent.home.is_some();
-        let token = (sub_agent && self.inner.head.forge().get().is_some()).then(|| {
-            "`GH_TOKEN` is set so that `gh` can read from GitHub. Use it only to read: do not push, and do not create or change anything on GitHub. Your work goes back to your parent agent through Intent.".to_owned()
+        let sub_agent = agent.gates.is_sub_agent || agent.checkout_of.is_some();
+        // A top-level agent in a home without `forge` (no token, or an
+        // older backend) has no parent to hand its work to.
+        let (hand_back, sentence) = if sub_agent || agent.home.is_none() {
+            (
+                "your work goes back to your parent agent through Intent.",
+                "Your work goes back to your parent agent through Intent.",
+            )
+        } else {
+            (
+                "the workspace's commits reach GitHub when someone pushes them from Intent.",
+                "The workspace's commits reach GitHub when someone pushes them from Intent.",
+            )
+        };
+        let reads_only = sub_agent || agent.home.is_some();
+        let token = (reads_only && self.inner.head.forge().get().is_some()).then(|| {
+            format!("`GH_TOKEN` is set so that `gh` can read from GitHub. Use it only to read: do not push, and do not create or change anything on GitHub. {sentence}")
         });
         let fetch = (agent.forge_fetch.is_some() && self.inner.forge_git.is_some()).then(|| {
             let modules = agent
@@ -2151,7 +2548,7 @@ impl Runner {
             } else {
                 format!(", also inside the submodules {}", modules.join(", "))
             };
-            format!("`git fetch origin` gets the current branches from GitHub through Intent{inside}. `git push` to GitHub is refused: your work goes back to your parent agent through Intent.")
+            format!("`git fetch origin` gets the current branches from GitHub through Intent{inside}. `git push` to GitHub is refused: {hand_back}")
         });
         [token, fetch]
             .into_iter()
@@ -2244,18 +2641,100 @@ impl Runner {
     /// (nodeProtocol 15): none for any other agent, so a sub-agent sharing
     /// its checkout never gets it.
     fn forge_helper_env(&self, agent: &Agent) -> Vec<(String, String)> {
-        let (Some(_), Some(socket)) = (&agent.forge, &self.inner.git_socket) else {
+        let (Some(forge), Some(socket)) = (&agent.forge, &self.inner.git_socket) else {
             return Vec::new();
         };
         let exe = self.inner.mcp_bridge_exe.to_string_lossy().into_owned();
         let inherited = std::env::var(intent_git::auth::GIT_CONFIG_PARAMETERS_ENV).ok();
-        intent_git::auth::node_helper_env(&exe, socket, inherited.as_deref())
+        match &forge.gitlab {
+            Some(root) => {
+                intent_git::auth::node_gitlab_helper_env(&exe, socket, root, inherited.as_deref())
+            }
+            None => intent_git::auth::node_helper_env(&exe, socket, inherited.as_deref()),
+        }
     }
 
-    /// Run or account for the setup of a prepared checkout: a fresh one
-    /// runs `command` (or records `skipped` without one) and journals
-    /// `setupFinished`; a kept one journals only a setup a stop or restart
-    /// interrupted (`failed`, no re-run).
+    /// Before a prepared launch makes the agent's own checkout, record its
+    /// setup `pending`, so a stop or restart before the script starts does
+    /// not leave a kept checkout whose setup never runs. A kept checkout
+    /// still `pending` is such a launch's partial checkout, where no agent
+    /// ran (every own launch drops `pending` before its agent starts, and
+    /// no sharer takes a `pending` checkout): it is removed, to be made
+    /// fresh.
+    async fn pend_setup(&self, agent: &Agent) {
+        let worktree = match self.inner.checkouts.worktree(&agent.id) {
+            Ok(worktree) => worktree,
+            Err(error) => {
+                tracing::warn!(agent = %agent.id, %error, "node: could not record the setup pending");
+                return;
+            }
+        };
+        // An earlier launch's removal may still run after its stop: wait
+        // for it, so it never deletes this launch's checkout.
+        let removal = lock(&self.inner.state)
+            .pending_removals
+            .entry(agent.id.clone())
+            .or_default()
+            .clone();
+        let held = removal.lock_owned().await;
+        let mut ready = true;
+        if self.inner.checkouts.existing(&agent.id).is_some() {
+            if setup::is_pending(&worktree) {
+                // Its own task, holding the removal lock: a stop ends the
+                // launch without waiting on the cache lock, and the
+                // removal still finishes before the next launch goes on.
+                let checkouts = self.inner.checkouts.clone();
+                let agent_id = agent.id.clone();
+                let _ = intent_core::spawn_daemon(async move {
+                    let _held = held;
+                    checkouts.discard_checkout(&agent_id).await;
+                })
+                .await;
+                ready = self.inner.checkouts.existing(&agent.id).is_none();
+            } else {
+                drop(held);
+                ready = false;
+            }
+        } else {
+            drop(held);
+        }
+        self.forget_pending_removal(&agent.id);
+        if ready {
+            setup::write_status(&worktree, &SetupStatus::pending());
+        }
+    }
+
+    /// A launch without `checkout` waits for a stopped launch's removal of
+    /// the agent's `pending` checkout, as [`Self::pend_setup`] does.
+    async fn await_pending_removal(&self, agent_id: &AgentId) {
+        let removal = lock(&self.inner.state)
+            .pending_removals
+            .get(agent_id)
+            .cloned();
+        if let Some(removal) = removal {
+            drop(removal.lock().await);
+            drop(removal);
+            self.forget_pending_removal(agent_id);
+        }
+    }
+
+    /// Drop the agent's removal lock once nothing holds or waits on it.
+    fn forget_pending_removal(&self, agent_id: &AgentId) {
+        let mut state = lock(&self.inner.state);
+        if state
+            .pending_removals
+            .get(agent_id)
+            .is_some_and(|removal| Arc::strong_count(removal) == 1)
+        {
+            state.pending_removals.remove(agent_id);
+        }
+    }
+
+    /// Run or account for the setup of a prepared checkout: a fresh one (or
+    /// a kept own checkout still `pending`) runs `command` (or records
+    /// `skipped` without one) and journals `setupFinished`; any other kept
+    /// one journals only a setup a stop or restart interrupted (`failed`,
+    /// no re-run).
     async fn settle_setup(
         &self,
         agent: &Agent,
@@ -2265,10 +2744,15 @@ impl Runner {
         output: &Arc<SetupOutput>,
         stop: &mut oneshot::Receiver<()>,
     ) -> Settled {
+        let own = agent.checkout_of.is_none() && agent.home.is_none();
+        let fresh = fresh || (own && setup::is_pending(cwd));
         let status = match (fresh, command) {
             (false, _) => match setup::read_status(cwd) {
                 Some(status) if status.state == setup::Recorded::Running => {
-                    setup::exclude_interrupted(cwd, &agent.submodules).await;
+                    // A retry adds no excludes; the agent's files are its own.
+                    if !status.retry {
+                        setup::exclude_interrupted(cwd, &agent.submodules).await;
+                    }
                     status.interrupted()
                 }
                 Some(kept) => {
@@ -2299,25 +2783,11 @@ impl Runner {
                 }
             }
         };
-        setup::write_status(cwd, &status);
-        if let Some(state) = status.finished_state() {
-            self.append(agent_entry(
-                agent,
-                JournalBody::SetupFinished {
-                    state,
-                    exit_code: status.exit_code,
-                    error: status.error.clone(),
-                    finished_at: status
-                        .finished_at
-                        .clone()
-                        .unwrap_or_else(intent_core::now_iso),
-                },
-            ))
-            .await;
-        }
+        self.record_setup(agent, cwd, &status).await;
         let (tail, _) = output.tail();
+        let can_retry = own && self.inner.head.last_protocol() >= SETUP_RETRY_PROTOCOL;
         Settled {
-            notice: setup::failed_notice(&status, cwd, &tail),
+            notice: setup::failed_notice(&status, cwd, &tail, can_retry),
             overlay: Some(status.overlay()),
             stopped: false,
         }
@@ -2337,29 +2807,13 @@ impl Runner {
         let main_checkout = match self.inner.checkouts.main_checkout(&agent.repo_key) {
             Ok(dir) => dir,
             Err(error) => {
-                return setup::Ran::Finished(SetupStatus {
-                    state: setup::Recorded::Failed,
-                    exit_code: None,
-                    error: Some(format!(
-                        "{}: could not create MAIN_CHECKOUT: {error:#}",
-                        setup::codes::FAILED
-                    )),
-                    started_at: None,
-                    finished_at: Some(intent_core::now_iso()),
-                });
+                return setup::Ran::Finished(SetupStatus::could_not_start(&format!(
+                    "could not create MAIN_CHECKOUT: {error:#}"
+                )));
             }
         };
         let started_at = intent_core::now_iso();
-        setup::write_status(
-            cwd,
-            &SetupStatus {
-                state: setup::Recorded::Running,
-                exit_code: None,
-                error: None,
-                started_at: Some(started_at.clone()),
-                finished_at: None,
-            },
-        );
+        setup::write_status(cwd, &SetupStatus::running(started_at.clone(), false));
         self.append(agent_entry(
             agent,
             JournalBody::SetupStarted {
@@ -2375,6 +2829,7 @@ impl Runner {
                 tmp,
                 main_checkout: &main_checkout,
                 pins: &agent.submodules,
+                retry: false,
             },
             output,
             started_at,
@@ -2383,13 +2838,164 @@ impl Runner {
         .await
     }
 
+    /// Run `retry.agent_id`'s setup script again in its own kept checkout
+    /// (`setupRetry`, nodeProtocol 22): answered `started` once the run is
+    /// recorded running and `setupStarted` is journaled; the script runs on
+    /// and journals `setupFinished`. A retry under way is joined.
+    pub(super) async fn setup_retry(&self, retry: SetupRetry) -> SetupRetryReply {
+        use intent_core::node_link::setup_retry_codes as refused;
+        let SetupRetry {
+            request_id,
+            agent_id,
+            setup: command,
+        } = retry;
+        let reply = |outcome, started_at, error| SetupRetryReply {
+            request_id,
+            agent_id: agent_id.clone(),
+            outcome,
+            started_at,
+            error,
+        };
+        let refuse = |code: &str, detail: &str| {
+            reply(
+                SetupRetryOutcome::Refused,
+                None,
+                Some(format!("{code}: {detail}")),
+            )
+        };
+        let agent = lock(&self.inner.state).agents.get(&agent_id).cloned();
+        let Some(agent) = agent else {
+            return refuse(
+                refused::NOT_RUNNING,
+                "the agent does not run on this machine",
+            );
+        };
+        if agent.checkout_of.is_some() || agent.home.is_some() {
+            return refuse(
+                refused::SHARED,
+                "the agent works in another agent's checkout or in a home",
+            );
+        }
+        if !agent.prepared {
+            return refuse(refused::NOT_FAILED, "the agent's launch has no setup");
+        }
+        let (cwd, tmp) = (lock(&agent.worktree).clone(), lock(&agent.tmp).clone());
+        let (Some(cwd), Some(tmp)) = (cwd, tmp) else {
+            return refuse(refused::NOT_RUNNING, "the agent is still starting");
+        };
+        if lock(&agent.setup_output).is_some() || agent.setup_view.overlay().is_none() {
+            return refuse(refused::NOT_RUNNING, "the agent is still starting");
+        }
+        if let Some(started_at) = agent.setup_view.running_retry() {
+            return reply(SetupRetryOutcome::Started, Some(started_at), None);
+        }
+        let recorded = setup::read_status(&cwd);
+        if !recorded
+            .as_ref()
+            .is_some_and(|status| status.state == setup::Recorded::Failed)
+        {
+            return refuse(refused::NOT_FAILED, "the checkout's setup has not failed");
+        }
+        let started_at = intent_core::now_iso();
+        let running = SetupStatus::running(started_at.clone(), true);
+        let output = SetupOutput::new(agent.id.clone(), self.inner.head.clone());
+        let (stop, mut stopped) = oneshot::channel();
+        let (finished, done) = watch::channel(false);
+        match agent.setup_view.begin_retry(setup::RetryRun {
+            started_at: started_at.clone(),
+            output: output.clone(),
+            stop: Some(stop),
+            done,
+        }) {
+            Err(setup::Closed) => return refuse(refused::NOT_RUNNING, "the agent is stopping"),
+            // Another call started one meanwhile: join it.
+            Ok(Some(joined)) => return reply(SetupRetryOutcome::Started, Some(joined), None),
+            Ok(None) => {}
+        }
+        // Sent as `seq` 0 ahead of `setupStarted`, so head drops the last
+        // run's output even if this run fails before the script spawns.
+        output.line("Running the setup script again.");
+        setup::write_status(&cwd, &running);
+        agent.setup_view.show(&running);
+        self.append(agent_entry(
+            &agent,
+            JournalBody::SetupStarted {
+                started_at: started_at.clone(),
+            },
+        ))
+        .await;
+        let runner = self.clone();
+        let run_agent = agent.clone();
+        let run_started = started_at.clone();
+        drop(intent_core::spawn_daemon(async move {
+            let agent = run_agent;
+            let status = match runner.inner.checkouts.main_checkout(&agent.repo_key) {
+                Err(error) => SetupStatus::could_not_start(&format!(
+                    "could not create MAIN_CHECKOUT: {error:#}"
+                )),
+                Ok(main_checkout) => {
+                    let ran = setup::run(
+                        &runner.inner.pty,
+                        setup::SetupRun {
+                            command: &command,
+                            worktree: &cwd,
+                            tmp: &tmp,
+                            main_checkout: &main_checkout,
+                            pins: &agent.submodules,
+                            retry: true,
+                        },
+                        &output,
+                        run_started.clone(),
+                        &mut stopped,
+                    )
+                    .await;
+                    match ran {
+                        setup::Ran::Finished(status) => status,
+                        setup::Ran::Stopped => {
+                            SetupStatus::running(run_started, true).interrupted()
+                        }
+                    }
+                }
+            };
+            runner.record_setup(&agent, &cwd, &status).await;
+            finished.send_replace(true);
+        }));
+        reply(SetupRetryOutcome::Started, Some(started_at), None)
+    }
+
+    /// Record a finished setup with the checkout, show it to the agent and
+    /// journal `setupFinished`.
+    async fn record_setup(&self, agent: &Agent, cwd: &Path, status: &SetupStatus) {
+        setup::write_status(cwd, status);
+        agent.setup_view.show(status);
+        if let Some(state) = status.finished_state() {
+            self.append(agent_entry(
+                agent,
+                JournalBody::SetupFinished {
+                    state,
+                    exit_code: status.exit_code,
+                    error: status.error.clone(),
+                    finished_at: status
+                        .finished_at
+                        .clone()
+                        .unwrap_or_else(intent_core::now_iso),
+                },
+            ))
+            .await;
+        }
+    }
+
     /// A new link to head is up: resend the kept output of every setup
     /// still under way, from `seq` 0.
     pub(super) fn resend_setup_output(&self, link: &intent_transport::node_link::NodeLink) {
         let outputs: Vec<Arc<SetupOutput>> = lock(&self.inner.state)
             .agents
             .values()
-            .filter_map(|agent| lock(&agent.setup_output).clone())
+            .filter_map(|agent| {
+                lock(&agent.setup_output)
+                    .clone()
+                    .or_else(|| agent.setup_view.retry_output())
+            })
             .collect();
         for output in outputs {
             output.resend(link);
@@ -2450,13 +3056,27 @@ impl Runner {
         // The backend's GitHub token (nodeProtocol 15) for every agent:
         // Intent wiring, so it beats a profile's value. The lease keeps it
         // masked in every journal while this process may hold it.
+        // Its GitLab token (nodeProtocol 24) the same way, with the
+        // instance for `glab`.
         let spawned_with = self.inner.head.forge().spawn();
-        if let Some((token, _)) = &spawned_with {
-            options
-                .extra_env
-                .insert(GH_TOKEN_ENV.to_owned(), token.as_str().to_owned());
+        if let Some(spawned) = &spawned_with {
+            if let Some(token) = &spawned.github {
+                options
+                    .extra_env
+                    .insert(GH_TOKEN_ENV.to_owned(), token.as_str().to_owned());
+            }
+            // Always with its instance, gitlab.com too: an inherited
+            // `GITLAB_HOST` for another instance must not get this token.
+            if let Some((root, token)) = &spawned.gitlab {
+                options
+                    .extra_env
+                    .insert(GITLAB_TOKEN_ENV.to_owned(), token.as_str().to_owned());
+                options
+                    .extra_env
+                    .insert(GITLAB_HOST_ENV.to_owned(), format!("https://{root}"));
+            }
         }
-        *lock(&agent.forge_lease) = spawned_with.map(|(_, lease)| lease);
+        *lock(&agent.forge_lease) = spawned_with.map(|spawned| spawned.lease);
         // A top-level agent's git asks the machine for the live token
         // (nodeProtocol 15); only its own process gets the helper.
         options.extra_env.extend(helper_env);
@@ -2495,6 +3115,10 @@ impl Runner {
 
     /// Supervise one start of the provider, then clean up after it: its
     /// process tree, and whatever it left behind.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "private step of run_agent over its locals"
+    )]
     async fn attempt(
         &self,
         agent: &Agent,
@@ -2503,6 +3127,7 @@ impl Runner {
         stop: &mut oneshot::Receiver<()>,
         ready: &watch::Sender<Option<Arc<Ready>>>,
         (cwd, mcp): (&std::path::Path, Vec<intent_acp::session::McpServer>),
+        timing: (tokio::time::Instant, u8),
     ) -> Outcome {
         // Read before waiting: a reaped child no longer reports it, and its
         // process group can outlive it.
@@ -2532,6 +3157,7 @@ impl Runner {
                 ready,
                 (cwd, mcp),
                 (pid, &agent.descendants),
+                timing,
             )
             .await;
         if let Some(tracker) = tracker {
@@ -2562,6 +3188,7 @@ impl Runner {
         ready: &watch::Sender<Option<Arc<Ready>>>,
         (cwd, mcp): (&std::path::Path, Vec<intent_acp::session::McpServer>),
         (pid, descendants): (Option<u32>, &Descendants),
+        (launch_started, attempt_num): (tokio::time::Instant, u8),
     ) -> Outcome {
         // The agent's workspace MCP server and its proxied user servers ride
         // `session/new`, which every ACP agent accepts stdio servers on.
@@ -2577,26 +3204,103 @@ impl Runner {
                 recorded.provider == agent.provider && recorded.model == agent.model
             });
         let setup = async {
+            let init_started = tokio::time::Instant::now();
+            tracing::info!(
+                agent = %agent.id,
+                provider = %agent.provider,
+                attempt = attempt_num,
+                pid,
+                timeout_ms = duration_ms(initialize_timeout),
+                elapsed_ms = elapsed_ms(launch_started),
+                "node: agent start step initialize sent"
+            );
             let handshake =
-                intent_acp::handshake_within(connection, &launch.config, initialize_timeout)
-                    .await?;
+                match intent_acp::handshake_within(connection, &launch.config, initialize_timeout)
+                    .await
+                {
+                    Ok(handshake) => {
+                        tracing::info!(
+                            agent = %agent.id,
+                            provider = %agent.provider,
+                            attempt = attempt_num,
+                            pid,
+                            elapsed_ms = elapsed_ms(launch_started),
+                            step_ms = elapsed_ms(init_started),
+                            "node: agent start step initialize answered"
+                        );
+                        handshake
+                    }
+                    Err(error) => {
+                        let stderr = redacted_recent_stderr(connection, &agent.redactor);
+                        let timed_out = matches!(&error, intent_acp::AcpError::Timeout(_));
+                        let error_summary = intent_git::redact::redact_credentials(
+                            &agent.redactor.text(error.to_string()),
+                        );
+                        tracing::warn!(
+                            agent = %agent.id,
+                            provider = %agent.provider,
+                            attempt = attempt_num,
+                            pid,
+                            timed_out,
+                            error = %error_summary,
+                            elapsed_ms = elapsed_ms(launch_started),
+                            step_ms = elapsed_ms(init_started),
+                            stderr_lines = stderr.len(),
+                            stderr = ?stderr,
+                            "node: agent start step handshake failed"
+                        );
+                        return Err(error);
+                    }
+                };
+            let session_started = tokio::time::Instant::now();
             if let Some(recorded) = recorded
                 .filter(|_| intent_acp::session::supports_load_session(&handshake.initialize))
             {
                 match load_recorded(agent, connection, cwd, mcp.clone(), &recorded.session_id).await
                 {
-                    Ok(()) => return Ok(recorded.session_id),
+                    Ok(options) => {
+                        tracing::info!(
+                            agent = %agent.id,
+                            provider = %agent.provider,
+                            attempt = attempt_num,
+                            pid,
+                            elapsed_ms = elapsed_ms(launch_started),
+                            step_ms = elapsed_ms(session_started),
+                            "node: agent start step session/load done"
+                        );
+                        return Ok((recorded.session_id, options, Some(recorded.effort_default)));
+                    }
                     Err(error) => {
                         tracing::warn!(agent = %agent.id, %error, "node: could not load the agent's provider session; starting a new one");
                     }
                 }
             }
-            let session = intent_acp::session::new_session(connection, cwd, mcp, None).await?;
-            Ok::<_, intent_acp::AcpError>(session.session_id.to_string())
+            let session_new_started = tokio::time::Instant::now();
+            let session = intent_acp::session::new_session(
+                connection,
+                cwd,
+                mcp,
+                agent.session_meta.new.clone(),
+            )
+            .await?;
+            tracing::info!(
+                agent = %agent.id,
+                provider = %agent.provider,
+                attempt = attempt_num,
+                pid,
+                elapsed_ms = elapsed_ms(launch_started),
+                step_ms = elapsed_ms(session_new_started),
+                "node: agent start step session/new done"
+            );
+            let options = session
+                .config_options
+                .map(|options| serde_json::json!(options));
+            Ok::<_, intent_acp::AcpError>((session.session_id.to_string(), options, None))
         };
-        let session = tokio::select! {
+        // `loaded` holds a loaded session's recorded default effort.
+        let (session, options, loaded) = tokio::select! {
             result = setup => match result {
-                Ok(session) => session,
+                Ok(opened) => opened,
                 Err(error) => {
                     agent.note_auth_failure(&error);
                     if intent_services::provider_auth::is_auth_required(&error) {
@@ -2622,7 +3326,75 @@ impl Runner {
                 }
             },
             status = child.wait() => {
-                return Outcome::ExitedAtStart(status.ok().and_then(|s| s.code()), None);
+                let code = status.ok().and_then(|s| s.code());
+                let stderr = redacted_recent_stderr(connection, &agent.redactor);
+                tracing::warn!(
+                    agent = %agent.id,
+                    provider = %agent.provider,
+                    attempt = attempt_num,
+                    pid,
+                    exit_code = ?code,
+                    elapsed_ms = elapsed_ms(launch_started),
+                    stderr_lines = stderr.len(),
+                    stderr = ?stderr,
+                    "node: provider exited during agent start"
+                );
+                return Outcome::ExitedAtStart(code, None);
+            }
+            _ = &mut *stop => return Outcome::Stopped,
+        };
+        // A provider without a CLI model flag takes the model on its session,
+        // then the effort, as a local spawn's does (intent-hq/intent#10197).
+        let applied = async {
+            let response = intent_services::apply_session_model(
+                connection,
+                &launch.config,
+                &session,
+                agent.model.as_deref(),
+                options.as_ref(),
+            )
+            .await?;
+            let effort = intent_services::AgentManager::session_model_effort(
+                &launch.config,
+                agent.model.as_deref(),
+                agent.reasoning_effort.as_deref(),
+            );
+            let baseline = match &loaded {
+                None => intent_services::EffortBaseline::Opening,
+                Some(recorded) => intent_services::EffortBaseline::Recorded(recorded.as_deref()),
+            };
+            Ok::<_, intent_core::Error>(
+                intent_services::apply_session_effort(
+                    connection,
+                    &session,
+                    options.as_ref(),
+                    response.as_ref(),
+                    effort.as_deref(),
+                    baseline,
+                )
+                .await,
+            )
+        };
+        let effort_default = tokio::select! {
+            result = applied => match result {
+                Ok(default) => default,
+                Err(error) => return Outcome::StartFailed(error.to_string(), false),
+            },
+            status = child.wait() => {
+                let code = status.ok().and_then(|s| s.code());
+                let stderr = redacted_recent_stderr(connection, &agent.redactor);
+                tracing::warn!(
+                    agent = %agent.id,
+                    provider = %agent.provider,
+                    attempt = attempt_num,
+                    pid,
+                    exit_code = ?code,
+                    elapsed_ms = elapsed_ms(launch_started),
+                    stderr_lines = stderr.len(),
+                    stderr = ?stderr,
+                    "node: provider exited during agent start"
+                );
+                return Outcome::ExitedAtStart(code, None);
             }
             _ = &mut *stop => return Outcome::Stopped,
         };
@@ -2641,6 +3413,7 @@ impl Runner {
             session_id: session.clone(),
             provider: agent.provider.clone(),
             model: agent.model.clone(),
+            effort_default,
         };
         if let Err(error) = self
             .inner
@@ -2670,7 +3443,7 @@ impl Runner {
         })?;
         profile
             .for_node(self.inner.home.as_deref())
-            .map(|profile| profile.with_codex_api_key_home(self.inner.home.as_deref()))
+            .map(|profile| profile.with_api_key_home(self.inner.home.as_deref()))
             .map_err(|missing| missing.to_string())
     }
 
@@ -2678,7 +3451,7 @@ impl Runner {
     /// could not run) is journaled as a turn end, a refusal before this
     /// returns.
     pub(super) async fn prompt(&self, agent_id: &AgentId, turn_id: String, prompt: Vec<Value>) {
-        if let Some(refusal) = self.begin_prompt(agent_id, turn_id, prompt) {
+        if let Some(refusal) = self.begin_prompt(agent_id, turn_id, prompt, true) {
             self.append(refusal).await;
         }
     }
@@ -2689,6 +3462,7 @@ impl Runner {
         agent_id: &AgentId,
         turn_id: String,
         prompt: Vec<Value>,
+        wait_for_cancel: bool,
     ) -> Option<JournalEntry> {
         let (agent, workspace) = {
             let state = lock(&self.inner.state);
@@ -2718,28 +3492,65 @@ impl Runner {
                 .unwrap_or_else(|| exit_detail(None, None));
             return workspace.map(|workspace| refuse(workspace, codes::NOT_RUNNING, &detail));
         };
-        {
-            let mut busy = lock(&agent.busy);
-            if *busy {
-                drop(busy);
+        let claimed = agent
+            .busy
+            .send_if_modified(|busy| !std::mem::replace(busy, true));
+        if !claimed {
+            let ordering = std::sync::atomic::Ordering::SeqCst;
+            if !(wait_for_cancel && agent.cancelled.load(ordering)) {
                 return Some(refuse(
                     agent.workspace_id.clone(),
                     codes::BUSY,
                     "a turn is already running",
                 ));
             }
-            *busy = true;
+            // An interrupt: the cancelled turn is still ending.
+            let runner = self.clone();
+            let agent_id = agent_id.clone();
+            let mut busy = agent.busy.subscribe();
+            let accepted = agent.cancels.load(std::sync::atomic::Ordering::SeqCst);
+            // caller-binding: allow — node-local wait for a cancelled ACP turn to end
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(CANCEL_SETTLE, busy.wait_for(|busy| !*busy)).await;
+                if agent.cancels.load(std::sync::atomic::Ordering::SeqCst) != accepted {
+                    // Cancelled (a stop, an archive) before it started.
+                    runner
+                        .append(JournalEntry {
+                            owner: agent_id.into(),
+                            workspace_id: agent.workspace_id.clone(),
+                            turn_id: Some(turn_id),
+                            recorded_at: intent_core::now_iso(),
+                            body: JournalBody::TurnEnded {
+                                stop_reason: "cancelled".into(),
+                                error: None,
+                            },
+                        })
+                        .await;
+                    return;
+                }
+                if let Some(refusal) = runner.begin_prompt(&agent_id, turn_id, prompt, false) {
+                    runner.append(refusal).await;
+                }
+            });
+            return None;
         }
+        agent
+            .cancelled
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let accepted = agent.cancels.load(std::sync::atomic::Ordering::SeqCst);
         let runner = self.clone();
         // caller-binding: allow — node-local ACP turn; the node has no service layer
         tokio::spawn(async move {
-            let (stop_reason, error) = run_turn(&agent, &turn_id, prompt).await;
+            let (stop_reason, error) = run_turn(&agent, &turn_id, prompt, accepted).await;
             let _ = agent.marks.send(Mark::TurnEnded {
                 turn_id,
                 stop_reason,
                 error,
             });
-            *lock(&agent.busy) = false;
+            agent
+                .cancelled
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            agent.busy.send_replace(false);
             // The agent is idle: send its work back.
             runner.push_wip(&agent, Push::TurnEnd).await;
         });
@@ -2976,7 +3787,9 @@ impl Runner {
             state.sweeping.contains(owner) || state.finalizing.contains_key(owner)
         };
         match self.inner.checkouts.existing(owner) {
-            Some(worktree) if !removing => Ok(Prepared {
+            // A checkout still `pending` is a partial one its owner's next
+            // launch replaces.
+            Some(worktree) if !removing && !setup::is_pending(&worktree) => Ok(Prepared {
                 worktree,
                 tmp: self.inner.checkouts.agent_tmp(agent_id)?,
                 unrestored: Vec::new(),
@@ -2989,15 +3802,20 @@ impl Runner {
     }
 
     /// Stop every agent working in `owner`'s checkout, their script runs
-    /// first, and wait until each one's exit is journaled. `false` when one
-    /// could not be confirmed stopped.
+    /// first (a stopped sharer's too), and wait until each one's exit is
+    /// journaled. `false` when one could not be confirmed stopped.
     async fn stop_sharers(&self, owner: &AgentId) -> bool {
-        let sharers = lock(&self.inner.state).live_sharers(owner);
+        let (sharers, live) = {
+            let state = lock(&self.inner.state);
+            (state.sharers(owner), state.live_sharers(owner))
+        };
         let mut stopped = true;
-        for sharer in sharers {
-            if !self.inner.scripts.stop_agent(&sharer).await {
+        for sharer in &sharers {
+            if !self.inner.scripts.stop_agent(sharer).await {
                 stopped = false;
             }
+        }
+        for sharer in live {
             stopped &= self.stop(&sharer).wait().await.is_some();
         }
         stopped
@@ -3238,6 +4056,14 @@ impl Runner {
     pub(super) async fn cancel(&self, agent_id: &AgentId) {
         let agent = lock(&self.inner.state).agents.get(agent_id).cloned();
         let Some(agent) = agent else { return };
+        agent
+            .cancels
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if *agent.busy.borrow() {
+            agent
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let ready = agent.ready.borrow().clone();
         if let Some(ready) = ready {
             if let Err(error) =
@@ -3266,12 +4092,12 @@ impl Runner {
     /// killed, its shared slot freed and its exit record journaled;
     /// `not-running` when no such agent runs, once any exit record still
     /// being written for it is journaled. Repeating a stop is harmless.
+    ///
+    /// The agent's script runs keep going, as a local agent's do when its
+    /// process is reaped (intent-hq/intent#10384): a plain stop is the
+    /// backend's idle reap or an eviction, and a run's exit wakes the agent
+    /// again. A final stop, a sharer stop and shutdown end them first.
     pub(super) fn stop(&self, agent_id: &AgentId) -> StopWait {
-        // The agent's scripts stop with it.
-        let scripts = self.inner.scripts.clone();
-        let agent = agent_id.clone();
-        // caller-binding: allow — node-local script teardown for a stopped agent
-        tokio::spawn(async move { scripts.stop_agent(&agent).await });
         let state = lock(&self.inner.state);
         if let Some(agent) = state.agents.get(agent_id).cloned() {
             drop(state);
@@ -3407,21 +4233,33 @@ const EXIT_DETAIL_MAX: usize = 512;
 /// this machine's own sign-in, which the user can fix by signing in here or
 /// marking a configuration for remote machines.
 pub(super) fn signs_in_on_the_machine(provider: &str) -> bool {
-    matches!(provider, "claude-code" | "codex")
+    intent_providers::PROFILE_BASE_PROVIDERS.contains(&provider)
 }
 
 /// The `node-provider-signed-out` start failure: names the provider and the
 /// fix, never the provider's own error text (it can echo a credential).
 fn signed_out_error(provider: &str) -> String {
-    let name = match provider {
-        "claude-code" => "Claude Code",
-        "codex" => "Codex",
-        other => other,
-    };
+    let name = intent_providers::find_provider(provider).map_or(provider, |p| p.short_name);
     format!(
         "{}: {name} isn't signed in on this machine, and Default sends no sign-in of its own. Sign in to {name} on this machine, or pick a profile with an API key or token that is marked for remote machines.",
         codes::SIGNED_OUT
     )
+}
+
+/// Redact and cap recent provider stderr lines for start-failure diagnostics.
+fn redacted_recent_stderr(connection: &Connection, redactor: &Redactor) -> Vec<String> {
+    connection
+        .recent_stderr()
+        .into_iter()
+        .map(|line| {
+            let line = intent_git::redact::redact_credentials(&redactor.text(line));
+            let mut end = line.len().min(EXIT_DETAIL_MAX);
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line[..end].to_owned()
+        })
+        .collect()
 }
 
 /// Why an agent exited, as a turn refused after it says: the start failure
@@ -3454,7 +4292,7 @@ async fn load_recorded(
     cwd: &std::path::Path,
     mcp: Vec<intent_acp::session::McpServer>,
     session_id: &str,
-) -> Result<(), intent_acp::AcpError> {
+) -> Result<Option<Value>, intent_acp::AcpError> {
     let (ack, acked) = oneshot::channel();
     if agent.marks.send(Mark::Replaying { ack }).is_err() {
         return Err(intent_acp::AcpError::Protocol(
@@ -3465,9 +4303,19 @@ async fn load_recorded(
     // ends the replay, so a retried start's output is journaled.
     let mut replay = ReplayGuard(Some(&agent.marks));
     let _ = acked.await;
-    let loaded = intent_acp::session::load_session(connection, session_id, cwd, mcp, None)
-        .await
-        .map(drop);
+    let loaded = intent_acp::session::load_session(
+        connection,
+        session_id,
+        cwd,
+        mcp,
+        agent.session_meta.load.clone(),
+    )
+    .await
+    .map(|loaded| {
+        loaded
+            .config_options
+            .map(|options| serde_json::json!(options))
+    });
     let (ack, acked) = oneshot::channel();
     if replay.end(Some(ack)) {
         let _ = acked.await;
@@ -3513,7 +4361,14 @@ async fn settle_replay(notes: &mut mpsc::UnboundedReceiver<IncomingNotification>
 
 /// Wait for the session, then run one ACP prompt and report its stop reason
 /// and any error.
-async fn run_turn(agent: &Agent, turn_id: &str, prompt: Vec<Value>) -> (String, Option<String>) {
+/// `accepted`: [`Agent::cancels`] when the turn was accepted; a cancel since
+/// then ends it before the provider sees it.
+async fn run_turn(
+    agent: &Agent,
+    turn_id: &str,
+    prompt: Vec<Value>,
+    accepted: u64,
+) -> (String, Option<String>) {
     let failed = |detail: String| ("refusal".to_owned(), Some(detail));
     let Ok(mut blocks) = prompt
         .into_iter()
@@ -3536,6 +4391,21 @@ async fn run_turn(agent: &Agent, turn_id: &str, prompt: Vec<Value>) -> (String, 
     let Some(session) = session else {
         return not_running();
     };
+    // Switch the pump to this turn before anything the prompt causes can
+    // arrive.
+    let (ack, switched) = oneshot::channel();
+    let started = Mark::TurnStarted {
+        turn_id: turn_id.to_owned(),
+        ack,
+    };
+    if agent.marks.send(started).is_err() || switched.await.is_err() {
+        return not_running();
+    }
+    // A cancel since the turn was accepted (while it waited for the
+    // provider or for the pump) ends it before the provider sees it.
+    if agent.cancels.load(std::sync::atomic::Ordering::SeqCst) != accepted {
+        return ("cancelled".to_owned(), None);
+    }
     // Set before the agent is ready, so the first turn takes it.
     if let Some(catalog) = lock(&agent.skills_catalog).take() {
         match serde_json::from_value(serde_json::json!({ "type": "text", "text": catalog })) {
@@ -3553,16 +4423,6 @@ async fn run_turn(agent: &Agent, turn_id: &str, prompt: Vec<Value>) -> (String, 
                 tracing::warn!(error = %error, "node: the checkout notice is not a prompt block");
             }
         }
-    }
-    // Switch the pump to this turn before anything the prompt causes can
-    // arrive.
-    let (ack, switched) = oneshot::channel();
-    let started = Mark::TurnStarted {
-        turn_id: turn_id.to_owned(),
-        ack,
-    };
-    if agent.marks.send(started).is_err() || switched.await.is_err() {
-        return not_running();
     }
     agent.activity.touch();
     match intent_acp::session::prompt(

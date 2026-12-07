@@ -24,6 +24,9 @@ use intent_core::{
     PROPOSAL_OUTCOME_APPLIED, PROPOSAL_OUTCOME_DISMISSED, SLIM_PAGE_BUDGET_BYTES,
 };
 use intent_sourcecontrol::RepoRef;
+
+use crate::pr_hints::{self, LocalCheckouts, PrBlockReason, PrGroup};
+use crate::pr_monitor::PrMonitorSnapshot;
 use intent_store::AgentSessionSummary;
 /// Default `agent.diagnostics` stale-responding threshold (10 minutes), matching
 /// the TS `DEFAULT_STALE_RESPONDING_AFTER_MS`.
@@ -157,6 +160,7 @@ fn bounded_diagnostics(mut header: Value, sections: &DiagnosticsSections, limit:
 pub(crate) const MAX_MESSAGE_ID_LEN: usize = 256;
 
 use crate::agent_subscriptions::CompletionWatch;
+use crate::provider_enablement::ProviderEnablement;
 
 /// `waitMode` value that defers the completion watch into an `after_all`
 /// delegation group (AS-4) rather than registering a standalone ungrouped
@@ -171,6 +175,7 @@ const WAKE_OR_CREATE_SOURCE: &str = "wake_or_create_task_agent";
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::waiting_reasons::{WaitPolicy, WaitingProbe};
 use crate::Services;
 
 /// Row scope selecting which sessions an `agent.list` read serves (§5.5).
@@ -204,6 +209,81 @@ pub(crate) fn copy_remote_launch_fields(created: &Value, result: &mut Value) {
         if let Some(value) = created["agent"].get(key).filter(|v| v.is_string()) {
             out.insert(key.to_string(), value.clone());
         }
+    }
+}
+
+/// `agent:queue:updated` data: the queue snapshot and, on a store other
+/// processes share, the stored queue version it shows (at least), so a
+/// client can drop a snapshot older than one it already applied.
+fn queue_updated_data(agent_id: &AgentId, queue: &[Value], version: Option<u64>) -> Value {
+    let mut data = json!({
+        "agentId": agent_id.0,
+        "queue": queue,
+    });
+    if let Some(version) = version {
+        data["queueVersion"] = json!(version);
+    }
+    data
+}
+
+/// `agent:updated` announcing that `agent_id`'s attention request cleared.
+pub(crate) fn attention_cleared_event(
+    workspace_id: &WorkspaceId,
+    agent_id: &AgentId,
+) -> intent_store::NewEvent {
+    agent_mutation_event(
+        workspace_id,
+        agent_id,
+        intent_core::events::AGENT_UPDATED,
+        json!({ "agentId": agent_id.0, "attentionRequestCleared": true }),
+    )
+}
+
+/// An agent's change event, as [`Services::publish_agent_mutation_event`]
+/// publishes it (system actor, the agent as session).
+pub(crate) fn agent_mutation_event(
+    workspace_id: &WorkspaceId,
+    agent_id: &AgentId,
+    event_type: &str,
+    data: Value,
+) -> intent_store::NewEvent {
+    intent_store::NewEvent {
+        workspace_id: workspace_id.clone(),
+        timestamp: now_iso(),
+        event_type: event_type.to_string(),
+        actor: crate::system_actor(),
+        session_id: Some(agent_id.0.clone()),
+        correlation_id: None,
+        parent_event_id: None,
+        metadata: None,
+        data,
+    }
+}
+
+/// The metadata write and `agent:updated` data of a rewritten
+/// pending-proposals list.
+fn pending_proposals_write(proposals: &[intent_core::PendingProposal]) -> (MetadataKeys, Value) {
+    (
+        MetadataKeys::default()
+            .set_metadata_key(intent_core::PENDING_PROPOSALS_KEY, json!(proposals)),
+        json!({ "pendingProposals": proposals }),
+    )
+}
+
+/// The top-level session metadata keys an announced edit writes
+/// ([`Services::edit_agent_metadata_announced`]), in write order. Each key
+/// goes through [`Self::set_metadata_key`], which
+/// `intent-store/tests/daemon_owned_metadata_key_lint.rs` scans like the
+/// store's single-key writers.
+#[derive(Debug, Default)]
+pub(crate) struct MetadataKeys(Vec<(&'static str, Value)>);
+
+impl MetadataKeys {
+    /// Also set `key` (a top-level key) to `value`.
+    #[must_use]
+    pub(crate) fn set_metadata_key(mut self, key: &'static str, value: Value) -> Self {
+        self.0.push((key, value));
+        self
     }
 }
 
@@ -249,6 +329,11 @@ impl TurnStartGates {
 /// archive fence. Never wait on one of these gates while holding a turn-start
 /// gate or an archive fence; debug builds panic when code does (see
 /// [`crate::lock_order`]).
+///
+/// On a store that other processes share (Postgres), each hold also holds a
+/// lease after the local lock (scope `agent-retirement` per agent,
+/// `workspace-retirement` per workspace), so the same transition in another
+/// process waits too (`intent_store::lifecycle_leases`).
 #[derive(Clone, Default)]
 pub(crate) struct AgentRetirementGates {
     gates: Arc<Mutex<HashMap<AgentId, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
@@ -257,6 +342,7 @@ pub(crate) struct AgentRetirementGates {
     /// [`Services::agent_retire_op`] cannot be raced by two top-level agents
     /// retiring at once (each would otherwise see the other still active).
     workspaces: Arc<Mutex<HashMap<WorkspaceId, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
+    store: Option<intent_store::Store>,
 }
 
 /// How long deleting a remote agent waits for its machine to acknowledge
@@ -264,17 +350,43 @@ pub(crate) struct AgentRetirementGates {
 const REMOTE_SCRIPT_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl AgentRetirementGates {
-    pub(crate) fn for_agent(&self, agent_id: &AgentId) -> crate::OrderedGate {
-        crate::OrderedGate::new(
-            crate::lock_order::Rank::RetirementGate,
-            weak_gate(&self.gates, agent_id),
+    /// Gates that also hold `store`'s lifecycle leases.
+    pub(crate) fn with_store(store: intent_store::Store) -> Self {
+        Self {
+            store: Some(store),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn for_agent(&self, agent_id: &AgentId) -> crate::RetirementGate {
+        crate::RetirementGate::new(
+            crate::OrderedGate::new(
+                crate::lock_order::Rank::RetirementGate,
+                weak_gate(&self.gates, agent_id),
+            ),
+            self.store.clone().map(|store| {
+                (
+                    store,
+                    intent_store::AGENT_RETIREMENT_SCOPE,
+                    agent_id.as_str().to_owned(),
+                )
+            }),
         )
     }
 
-    pub(crate) fn for_workspace(&self, workspace_id: &WorkspaceId) -> crate::OrderedGate {
-        crate::OrderedGate::new(
-            crate::lock_order::Rank::RetirementGate,
-            weak_gate(&self.workspaces, workspace_id),
+    pub(crate) fn for_workspace(&self, workspace_id: &WorkspaceId) -> crate::RetirementGate {
+        crate::RetirementGate::new(
+            crate::OrderedGate::new(
+                crate::lock_order::Rank::RetirementGate,
+                weak_gate(&self.workspaces, workspace_id),
+            ),
+            self.store.clone().map(|store| {
+                (
+                    store,
+                    intent_store::WORKSPACE_RETIREMENT_SCOPE,
+                    workspace_id.as_str().to_owned(),
+                )
+            }),
         )
     }
 }
@@ -332,7 +444,7 @@ pub(crate) struct PendingQuestionMutationLocks {
 }
 
 impl PendingQuestionMutationLocks {
-    fn lock_for(&self, agent_id: &AgentId) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn lock_for(&self, agent_id: &AgentId) -> Arc<tokio::sync::Mutex<()>> {
         self.locks
             .lock()
             .expect("pending-question lock map poisoned")
@@ -434,10 +546,13 @@ pub(crate) struct AgentSnapshot {
 }
 
 /// The snapshot's `prs` object: tracked open PRs grouped by state, built
-/// from persisted columns only (the workspace row's discovered
-/// `pull_requests` plus each registered git root's) — no forge calls, no
+/// from persisted state only (the workspace row's discovered
+/// `pull_requests`, each registered git root's, and the workspace's active
+/// PR monitors' last checklists) plus local refs — no forge calls, no
 /// per-PR statements. Group precedence per PR: `draft` > `blocked` >
-/// `mergeable` > `unknown`; empty groups are omitted from the wire.
+/// `mergeable` > `unknown`; empty groups are omitted from the wire. A
+/// blocked label names its reasons and any label notes unpushed local
+/// commits, e.g. `o/r#1 (conflicts, 2 unpushed)` ([`pr_hints::annotate`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct AgentSnapshotPrs {
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -451,86 +566,175 @@ pub(crate) struct AgentSnapshotPrs {
 }
 
 impl AgentSnapshotPrs {
-    fn is_empty(&self) -> bool {
-        self.draft.is_empty()
-            && self.blocked.is_empty()
-            && self.mergeable.is_empty()
-            && self.unknown.is_empty()
-    }
-
-    /// The group vec `pr` belongs to, or `None` when the PR is merged or
-    /// closed (excluded from the snapshot entirely).
-    fn group_for(&mut self, pr: &PullRequestInfo) -> Option<&mut Vec<String>> {
-        if matches!(
-            pr.status,
-            PullRequestStatus::Merged | PullRequestStatus::Closed
-        ) {
-            return None;
+    fn group_mut(&mut self, group: PrGroup) -> &mut Vec<String> {
+        match group {
+            PrGroup::Draft => &mut self.draft,
+            PrGroup::Blocked => &mut self.blocked,
+            PrGroup::Mergeable => &mut self.mergeable,
+            PrGroup::Unknown => &mut self.unknown,
         }
-        let state = pr.mergeable_state.as_deref();
-        if pr.is_draft == Some(true)
-            || pr.status == PullRequestStatus::Draft
-            || state == Some("draft")
-        {
-            return Some(&mut self.draft);
-        }
-        if matches!(state, Some("blocked" | "dirty" | "behind")) || pr.mergeable == Some(false) {
-            return Some(&mut self.blocked);
-        }
-        if matches!(state, Some("clean" | "unstable" | "has_hooks")) || pr.mergeable == Some(true) {
-            return Some(&mut self.mergeable);
-        }
-        Some(&mut self.unknown)
     }
 }
 
-/// Group tracked PR pools into the snapshot's `prs` object. `pools` yields
-/// `(repo, prs)` per repo; a pool with a blank (empty/whitespace) owner or
-/// name is skipped entirely — no meaningful label can be formed — matching
-/// the identity-less-root skip upstream. A merged/closed entry in ANY pool
-/// suppresses that `(repo, number)` entirely: the freshest terminal state
-/// wins over a stale open duplicate regardless of which pool carries it.
-/// Among surviving open duplicates the workspace pool (yielded first) wins
-/// the grouping. The repo half of the key is the case-insensitive
-/// [`RepoRef`] identity, so case-variant pools of one repository dedupe
-/// together. Returns `None` when no open PR survives (the field is then
-/// omitted).
-fn grouped_open_prs<'a>(
+/// The group of a saved PR from its persisted fields, or `None` when it is
+/// merged or closed (excluded from the snapshot entirely).
+fn info_group(pr: &PullRequestInfo) -> Option<PrGroup> {
+    if matches!(
+        pr.status,
+        PullRequestStatus::Merged | PullRequestStatus::Closed
+    ) {
+        return None;
+    }
+    let state = pr.mergeable_state.as_deref();
+    if pr.is_draft == Some(true) || pr.status == PullRequestStatus::Draft || state == Some("draft")
+    {
+        return Some(PrGroup::Draft);
+    }
+    if matches!(state, Some("blocked" | "dirty" | "behind")) || pr.mergeable == Some(false) {
+        return Some(PrGroup::Blocked);
+    }
+    if matches!(state, Some("clean" | "unstable" | "has_hooks")) || pr.mergeable == Some(true) {
+        return Some(PrGroup::Mergeable);
+    }
+    Some(PrGroup::Unknown)
+}
+
+/// An active monitor's PR identity and last persisted checklist.
+struct MonitoredPr {
+    repo: RepoRef,
+    number: u64,
+    snapshot: PrMonitorSnapshot,
+}
+
+/// One open PR the snapshot lists, before its label is rendered.
+#[derive(Debug)]
+struct OpenPr {
+    repo: RepoRef,
+    number: u64,
+    group: PrGroup,
+    reasons: Vec<PrBlockReason>,
+    head_ref: Option<String>,
+    head_sha: Option<String>,
+}
+
+/// Collect the open PRs of `pools` and `monitors`. `pools` yields
+/// `(repo, prs)` per repo; a pool (or monitor) with a blank (empty/
+/// whitespace) owner or name is skipped entirely — no meaningful label can
+/// be formed — matching the identity-less-root skip upstream. A merged/closed
+/// entry in ANY pool or monitor suppresses that `(repo, number)` entirely:
+/// the freshest terminal state wins over a stale open duplicate regardless
+/// of which source carries it. Among surviving open duplicates the
+/// workspace pool (yielded first) wins the ordering. An active monitor's
+/// checklist is the freshest read of its PR, so it decides the group and
+/// reasons where present; PRs only a monitor tracks follow the pools. The
+/// repo half of the key is the case-insensitive [`RepoRef`] identity, so
+/// case-variant sources of one repository dedupe together.
+fn collect_open_prs<'a>(
     pools: impl IntoIterator<Item = (RepoRef, &'a [PullRequestInfo])>,
-) -> Option<AgentSnapshotPrs> {
-    let pools: Vec<(RepoRef, &[PullRequestInfo])> = pools
-        .into_iter()
-        .filter(|(repo, _)| !repo.owner.trim().is_empty() && !repo.name.trim().is_empty())
-        .collect();
+    monitors: &[MonitoredPr],
+) -> Vec<OpenPr> {
+    let named = |repo: &RepoRef| !repo.owner.trim().is_empty() && !repo.name.trim().is_empty();
+    let pools: Vec<(RepoRef, &[PullRequestInfo])> =
+        pools.into_iter().filter(|(repo, _)| named(repo)).collect();
+    let monitors: Vec<&MonitoredPr> = monitors.iter().filter(|m| named(&m.repo)).collect();
+    let monitor_for = |repo: &RepoRef, number: u64| {
+        monitors
+            .iter()
+            .find(|m| m.number == number && m.repo == *repo)
+            .map(|m| &m.snapshot)
+    };
     // Seed the seen-set with every merged/closed key so a terminal state in
-    // any pool suppresses stale open duplicates of the same PR.
+    // any source suppresses stale open duplicates of the same PR.
     let mut seen: HashSet<(RepoRef, u64)> = HashSet::new();
     for (repo, prs) in &pools {
         for pr in *prs {
-            if matches!(
-                pr.status,
-                PullRequestStatus::Merged | PullRequestStatus::Closed
-            ) {
+            if info_group(pr).is_none() {
                 seen.insert((repo.clone(), pr.number));
             }
         }
     }
-    let mut groups = AgentSnapshotPrs::default();
+    for m in &monitors {
+        if pr_hints::monitor_group(&m.snapshot).is_none() {
+            seen.insert((m.repo.clone(), m.number));
+        }
+    }
+    let mut out = Vec::new();
     for (repo, prs) in &pools {
         for pr in *prs {
             if !seen.insert((repo.clone(), pr.number)) {
                 continue;
             }
-            if let Some(group) = groups.group_for(pr) {
-                group.push(crate::harness::latest().pr_monitor_label(
-                    &repo.owner,
-                    &repo.name,
-                    pr.number.cast_signed(),
-                ));
-            }
+            let monitored = monitor_for(repo, pr.number);
+            let (group, reasons) = match monitored {
+                Some(s) => (
+                    pr_hints::monitor_group(s),
+                    pr_hints::monitor_block_reasons(s),
+                ),
+                None => (info_group(pr), pr_hints::info_block_reasons(pr)),
+            };
+            let Some(group) = group else { continue };
+            out.push(OpenPr {
+                repo: repo.clone(),
+                number: pr.number,
+                group,
+                reasons,
+                head_ref: pr
+                    .head_ref
+                    .clone()
+                    .or_else(|| monitored.and_then(|s| s.head_ref.clone())),
+                head_sha: monitored
+                    .and_then(|s| s.head_sha.clone())
+                    .or_else(|| pr.head_sha.clone()),
+            });
         }
     }
-    (!groups.is_empty()).then_some(groups)
+    for m in &monitors {
+        if !seen.insert((m.repo.clone(), m.number)) {
+            continue;
+        }
+        let Some(group) = pr_hints::monitor_group(&m.snapshot) else {
+            continue;
+        };
+        out.push(OpenPr {
+            repo: m.repo.clone(),
+            number: m.number,
+            group,
+            reasons: pr_hints::monitor_block_reasons(&m.snapshot),
+            head_ref: m.snapshot.head_ref.clone(),
+            head_sha: m.snapshot.head_sha.clone(),
+        });
+    }
+    out
+}
+
+/// Render `prs` into the snapshot's groups: block reasons on blocked labels
+/// only, and the local-branch lead from `checkouts` on any label. Blocking
+/// when `checkouts` holds a checkout of a listed PR's repository (local Git
+/// reads). Returns `None` when no open PR survives (the field is then
+/// omitted).
+fn render_open_prs(prs: Vec<OpenPr>, checkouts: &LocalCheckouts) -> Option<AgentSnapshotPrs> {
+    let mut groups = AgentSnapshotPrs::default();
+    let empty = prs.is_empty();
+    for pr in prs {
+        let lead = match (&pr.head_ref, &pr.head_sha) {
+            (Some(branch), Some(sha)) => checkouts.lead(&pr.repo, branch, sha),
+            _ => None,
+        };
+        let reasons: &[PrBlockReason] = if pr.group == PrGroup::Blocked {
+            &pr.reasons
+        } else {
+            &[]
+        };
+        let label = crate::harness::latest().pr_monitor_label(
+            &pr.repo.owner,
+            &pr.repo.name,
+            pr.number.cast_signed(),
+        );
+        groups
+            .group_mut(pr.group)
+            .push(pr_hints::annotate(label, reasons, lead));
+    }
+    (!empty).then_some(groups)
 }
 
 // serde's `skip_serializing_if` requires a `fn(&T) -> bool` signature.
@@ -623,6 +827,45 @@ fn decode_user_message_index_token(token: &str) -> Result<i64> {
 // helper the delivery paths render fresh at flush time.
 pub(crate) mod ready_delta;
 
+/// A new queue entry of a guarded enqueue (`Services::enqueue_under_claim`)
+/// whose guarded write has not committed: while armed, dropping it removes
+/// the entry from memory, and a recovery-send marker naming it.
+struct PendingGuardedEntry<'a> {
+    services: &'a Services,
+    agent_id: &'a AgentId,
+    entry_id: String,
+    armed: bool,
+}
+
+impl Drop for PendingGuardedEntry<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        {
+            let mut queues = self
+                .services
+                .agent_queues
+                .lock()
+                .expect("agent queue registry poisoned");
+            if let Some(queue) = queues.get_mut(self.agent_id) {
+                queue.retain(|m| m.id != self.entry_id);
+                if queue.is_empty() {
+                    queues.remove(self.agent_id);
+                }
+            }
+        }
+        let mut parked = self
+            .services
+            .parked_recovery_sends
+            .lock()
+            .expect("parked recovery send registry poisoned");
+        if parked.get(self.agent_id) == Some(&self.entry_id) {
+            parked.remove(self.agent_id);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -630,6 +873,8 @@ mod tests;
 mod queue_merge_tests;
 #[cfg(test)]
 mod queue_visibility_contract_tests;
+#[cfg(test)]
+mod shared_queue_tests;
 #[cfg(test)]
 mod shutdown_queue_tests;
 
@@ -650,6 +895,9 @@ mod tests_specialist_frontmatter;
 
 #[cfg(test)]
 mod tests_creation_preferences;
+
+#[cfg(test)]
+mod tests_conversation_goal;
 #[cfg(test)]
 mod tests_identity_pin;
 #[cfg(test)]
@@ -660,6 +908,12 @@ mod tests_delegate_provider_resolution;
 
 #[cfg(test)]
 mod tests_settings_default_effort;
+
+#[cfg(test)]
+mod tests_compact;
+
+#[cfg(test)]
+mod tests_hand_off;
 
 #[cfg(test)]
 mod tests_catalog_default_model;
@@ -678,6 +932,9 @@ mod tests_proposal_origin;
 
 #[cfg(test)]
 mod tests_proposal_invariant;
+
+#[cfg(test)]
+mod tests_proposal_stale_writes;
 
 #[cfg(test)]
 mod tests_parent_provider;
@@ -837,6 +1094,9 @@ pub(crate) struct AgentCreatePlan {
     /// The caller's `placement`, validated by the create seam before any
     /// effect (only `agent.create` / delegate / wakeOrCreate carry one).
     pub(crate) placement: Option<intent_core::placement::AgentPlacement>,
+    /// `isolated: true`: never placed in a shared checkout (nodes.md
+    /// "Isolated sub-agents"), validated against `placement` by the plan.
+    pub(crate) isolated: bool,
     /// Where the admitted remote agent runs, persisted as its daemon-owned
     /// `remotePlacement` metadata. Set only after admission.
     pub(crate) remote: Option<intent_core::remote_launch::RemotePlacementView>,
@@ -1042,6 +1302,24 @@ fn default_model_belongs_to_provider(
     let Some(effective_provider) = effective_provider else {
         return false;
     };
+    // `"default"` is the provider-local CLI-default sentinel, not an ownership
+    // claim; it belongs to every provider.
+    if model.eq_ignore_ascii_case("default") {
+        return true;
+    }
+    // DSH's model select values are opaque `[provider, model]` JSON pairs, so a
+    // bare model id a warm DSH catalog lacks is never a DSH model — a stale
+    // claude-code "sonnet" default must not leak through once the default
+    // provider is dsh (intent-hq/intent#10394). Every other provider keeps the
+    // asymmetric cross-provider rule.
+    if effective_provider == intent_providers::dsh::PROVIDER_ID
+        && services
+            .cached_models()
+            .cached_catalog_claims(effective_provider, model)
+            == Some(false)
+    {
+        return false;
+    }
     ensure_bare_model_matches_provider(
         "agent.create",
         &services.cached_models(),
@@ -1342,11 +1620,7 @@ fn resolve_delegate_provider(
     match crate::agent_session::derived_default_provider(&settings) {
         Some(derived) => {
             services.ensure_selectable_provider("agent.delegate", &derived)?;
-            services.ensure_provider_available_for(
-                "agent.delegate",
-                &derived,
-                &settings.providers,
-            )?;
+            services.ensure_provider_available_for("agent.delegate", &derived, &settings)?;
             Ok(Some(derived))
         }
         None => Err(crate::agent_session::no_default_provider_error(
@@ -1372,11 +1646,7 @@ fn resolve_specialist_provider(
     });
     if let Some(provider) = provider.as_deref() {
         services.ensure_selectable_provider(method, provider)?;
-        services.ensure_provider_available_for(
-            method,
-            provider,
-            &services.effective_settings().providers,
-        )?;
+        services.ensure_provider_available_for(method, provider, &services.effective_settings())?;
     }
     Ok(provider)
 }
@@ -1420,7 +1690,7 @@ impl Services {
             services.ensure_provider_available_for(
                 method,
                 &candidate,
-                &services.effective_settings().providers,
+                &services.effective_settings(),
             )
         })
         .await
@@ -1479,19 +1749,17 @@ pub(crate) fn resolve_delegate_provider_preview(
     crate::agent_session::derived_default_provider(&services.effective_settings())
 }
 
-/// Reject a known provider id that the user explicitly disabled in the
-/// `providers.enabled` settings map (`enabled[id] == false`, for providers
-/// with [`intent_providers::ProviderConfig::can_be_disabled`]) with a
-/// distinct "not enabled" `-32602` (monorepo#3178). Disabled beats installed:
-/// a disabled provider must fail fast at every create/delegate front door
-/// regardless of whether its binary (or npx) would resolve. An absent map or
-/// absent entry means enabled (the settings default).
+/// Reject a known provider id that settings turn off
+/// ([`ProviderEnablement`], PROTOCOL §5.12 "Effective provider enablement")
+/// with a distinct "not enabled" `-32602` (monorepo#3178). Disabled beats
+/// installed: a disabled provider must fail fast at every create/delegate
+/// front door regardless of whether its binary (or npx) would resolve.
 pub(crate) fn ensure_provider_enabled(
     method: &str,
     provider_id: &str,
-    enabled: Option<&std::collections::BTreeMap<String, bool>>,
+    enablement: ProviderEnablement<'_>,
 ) -> Result<()> {
-    if provider_is_disabled(provider_id, enabled) {
+    if enablement.is_disabled(provider_id) {
         let display = intent_providers::provider_config(provider_id).display_name;
         return Err(Error::InvalidParams(format!(
             "{method}: provider \"{provider_id}\" ({display}) is not enabled — enable it in \
@@ -1501,24 +1769,10 @@ pub(crate) fn ensure_provider_enabled(
     Ok(())
 }
 
-/// The predicate half of [`ensure_provider_enabled`]: a registered provider
-/// with [`intent_providers::ProviderConfig::can_be_disabled`] whose
-/// `providers.enabled[id]` entry is `false`. An absent map or absent entry
-/// means enabled (the settings default); providers that cannot be disabled
-/// and unregistered ids are never disabled.
-pub(crate) fn provider_is_disabled(
-    provider_id: &str,
-    enabled: Option<&std::collections::BTreeMap<String, bool>>,
-) -> bool {
-    intent_providers::find_provider(intent_providers::base_provider_id(provider_id))
-        .is_some_and(|provider| provider_config_is_disabled(provider, enabled))
-}
-
-fn provider_config_is_disabled(
-    provider: &intent_providers::ProviderConfig,
-    enabled: Option<&std::collections::BTreeMap<String, bool>>,
-) -> bool {
-    provider.can_be_disabled && enabled.is_some_and(|m| m.get(provider.id) == Some(&false))
+/// The predicate half of [`ensure_provider_enabled`]; see
+/// [`ProviderEnablement::is_disabled`].
+pub(crate) fn provider_is_disabled(provider_id: &str, enablement: ProviderEnablement<'_>) -> bool {
+    enablement.is_disabled(provider_id)
 }
 
 /// Where a turn-start re-home lands (intent-hq/intent#5737): the target
@@ -1552,7 +1806,7 @@ pub(crate) fn resolve_disabled_provider_rehome(
 ) -> Option<DisabledProviderRehome> {
     let provider = crate::agent_session::derived_default_provider(settings)?;
     services
-        .ensure_provider_available_for(method, &provider, &settings.providers)
+        .ensure_provider_available_for(method, &provider, settings)
         .ok()?;
     // Create-seam parity: a settings-chain model that provably belongs to
     // another provider is dropped to the CLI default, never an error the
@@ -1595,9 +1849,9 @@ pub(crate) fn resolve_disabled_provider_rehome(
 pub(crate) fn ensure_provider_available(
     method: &str,
     provider_id: &str,
-    providers: &intent_core::settings_file::ProvidersSettings,
+    settings: &intent_core::settings_file::SettingsFile,
 ) -> Result<()> {
-    ensure_provider_available_checked(method, provider_id, providers, true)
+    ensure_provider_available_checked(method, provider_id, settings, true)
 }
 
 /// [`ensure_provider_available`] with the bare auth-verdict gate optional:
@@ -1607,10 +1861,11 @@ pub(crate) fn ensure_provider_available(
 pub(crate) fn ensure_provider_available_checked(
     method: &str,
     provider_id: &str,
-    providers: &intent_core::settings_file::ProvidersSettings,
+    settings: &intent_core::settings_file::SettingsFile,
     check_bare_verdict: bool,
 ) -> Result<()> {
-    ensure_provider_enabled(method, provider_id, providers.enabled.as_ref())?;
+    ensure_provider_enabled(method, provider_id, ProviderEnablement::of(settings))?;
+    let providers = &settings.providers;
     if check_bare_verdict {
         ensure_provider_authenticated(
             method,
@@ -1792,6 +2047,18 @@ impl QueueEntryGate {
 /// Reserved metadata containing the original metadata of merged submissions.
 pub(crate) const MERGED_MESSAGE_METADATA_KEY: &str = "mergedMessageMetadata";
 
+/// A secret notice (PROTOCOL §5.56) carries the answering user's stamp, yet
+/// must stay its own row: merged, one side's metadata hides the other's.
+fn is_secret_notice(metadata: Option<&Value>) -> bool {
+    metadata
+        .and_then(|m| m.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| {
+            t == crate::secret_requests::SECRET_PROVIDED_METADATA_TYPE
+                || t == crate::secret_requests::SECRET_DECLINED_METADATA_TYPE
+        })
+}
+
 fn merge_queue_metadata(existing: &mut Option<Value>, incoming: Option<Value>) {
     let Some(Value::Object(metadata)) = existing else {
         return;
@@ -1915,6 +2182,11 @@ pub struct QueuedMessage {
     /// True on a draining overlay until its transcript row is durable.
     #[serde(skip)]
     pub provisional: bool,
+    /// A parent wake queued under a delivery claim whose guarded queue
+    /// write has not committed yet: no drain may take it until the write
+    /// decides (see `Services::enqueue_under_claim`). Never persisted.
+    #[serde(skip)]
+    pub(crate) write_pending: bool,
     pub content: String,
     pub image_blocks: Option<Value>,
     pub file_blocks: Option<Value>,
@@ -2204,7 +2476,9 @@ impl QueuedMessage {
     }
 
     fn can_merge_pending(&self, incoming: &Self) -> bool {
-        !crate::discussion_activity::is_discussion(self.message_metadata.as_ref())
+        !is_secret_notice(self.message_metadata.as_ref())
+            && !is_secret_notice(incoming.message_metadata.as_ref())
+            && !crate::discussion_activity::is_discussion(self.message_metadata.as_ref())
             && !crate::discussion_activity::is_discussion(incoming.message_metadata.as_ref())
             && !self.persisted
             && !incoming.persisted
@@ -2357,6 +2631,7 @@ impl QueuedMessage {
     )]
     pub fn ready_to_send(&self) -> bool {
         !self.editing
+            && !self.write_pending
             && !self.is_held()
             && !intent_core::human_author::is_unbound_historical_human(
                 self.message_metadata.as_ref(),
@@ -2372,11 +2647,31 @@ impl QueuedMessage {
 /// hand-back / failure path at scope exit, and when an aborted worker's
 /// future is dropped mid-drain. Shutdown freezes this overlay first so
 /// cancelled owners leave their payloads available for durable recovery.
+///
+/// On a store other processes share (Postgres) a drain's claim keeps the
+/// entries' rows stored, claimed by this process ([`Services::claim_queue_pop`]);
+/// the guard then also ends the claim when it drops: rows of entries that
+/// are not back in the live queue (delivered, or dropped) are deleted
+/// ([`intent_store::Store::finish_agent_queue_claims`]). An entry put back
+/// keeps its row, which its next write-through rewrites as a plain row.
+/// Shutdown leaves the claims to its reconcile, which rewrites them.
 #[must_use = "drop the guard only once the drained rows are persisted"]
 pub(crate) struct DrainingGuard {
     overlay: Arc<Mutex<HashMap<AgentId, Vec<QueuedMessage>>>>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     agent_id: AgentId,
+    ids: Vec<String>,
+    /// The claim to end on drop, once a claim write kept these entries.
+    claim: Option<QueueClaim>,
+    /// On a shared store: where these entries are listed as popped but
+    /// not yet claimed ([`DrainingGuard::mark_claimed`] or drop retires them).
+    unclaimed: Option<Arc<crate::DeliveryGuards>>,
+}
+
+/// This process's store claim on drained entries (see [`DrainingGuard`]).
+struct QueueClaim {
+    store: intent_store::Store,
+    queues: Arc<Mutex<HashMap<AgentId, Vec<QueuedMessage>>>>,
     ids: Vec<String>,
 }
 
@@ -2386,6 +2681,95 @@ impl DrainingGuard {
     pub(crate) fn merge(&mut self, mut other: DrainingGuard) {
         debug_assert_eq!(self.agent_id, other.agent_id);
         self.ids.append(&mut other.ids);
+        if let Some(mut theirs) = other.claim.take() {
+            match self.claim.as_mut() {
+                Some(ours) => ours.ids.append(&mut theirs.ids),
+                None => self.claim = Some(theirs),
+            }
+        }
+    }
+
+    /// Retire `ids` now: entries this drain will not deliver because another
+    /// process claimed them first ([`Services::claim_queue_pop`]).
+    pub(crate) fn release(&mut self, ids: &[String]) {
+        let mut overlay = self
+            .overlay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entries) = overlay.get_mut(&self.agent_id) {
+            entries.retain(|m| !ids.contains(&m.id));
+            if entries.is_empty() {
+                overlay.remove(&self.agent_id);
+            }
+        }
+        self.ids.retain(|id| !ids.contains(id));
+        if let Some(claim) = self.claim.as_mut() {
+            claim.ids.retain(|id| !ids.contains(id));
+        }
+        drop(overlay);
+        self.mark_claimed(ids);
+    }
+
+    /// Stop listing `ids` as popped and not yet claimed: a claim write is
+    /// about to name them (or the drain gave them up).
+    fn mark_claimed(&self, ids: &[String]) {
+        let Some(guards) = self.unclaimed.as_ref() else {
+            return;
+        };
+        let mut unclaimed = guards
+            .unclaimed_pops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(set) = unclaimed.get_mut(&self.agent_id) {
+            for id in ids {
+                set.remove(id);
+            }
+            if set.is_empty() {
+                unclaimed.remove(&self.agent_id);
+            }
+        }
+    }
+
+    /// Drop what [`Services::note_lost_pops`] remembered about `ids`.
+    fn forget_lost(&self, ids: &[String]) {
+        let Some(guards) = self.unclaimed.as_ref() else {
+            return;
+        };
+        let mut lost = guards
+            .lost_pops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(set) = lost.get_mut(&self.agent_id) {
+            for id in ids {
+                set.remove(id);
+            }
+            if set.is_empty() {
+                lost.remove(&self.agent_id);
+            }
+        }
+    }
+
+    /// Record the store claim a claim write made on `ids` of this guard's
+    /// entries, to end when the guard drops.
+    fn hold_claim(
+        &mut self,
+        store: &intent_store::Store,
+        queues: &Arc<Mutex<HashMap<AgentId, Vec<QueuedMessage>>>>,
+        ids: Vec<String>,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        match self.claim.as_mut() {
+            Some(claim) => claim.ids.extend(ids),
+            None => {
+                self.claim = Some(QueueClaim {
+                    store: store.clone(),
+                    queues: Arc::clone(queues),
+                    ids,
+                });
+            }
+        }
     }
 }
 
@@ -2404,6 +2788,97 @@ impl Drop for DrainingGuard {
                 overlay.remove(&self.agent_id);
             }
         }
+        drop(overlay);
+        self.mark_claimed(&self.ids);
+        self.forget_lost(&self.ids);
+        let Some(claim) = self.claim.take() else {
+            return;
+        };
+        // Entries put back keep their claimed rows for their next
+        // write-through to rewrite; the rest were delivered or dropped.
+        let done: Vec<String> = {
+            let queues = claim
+                .queues
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let live = queues.get(&self.agent_id);
+            claim
+                .ids
+                .into_iter()
+                .filter(|id| !live.is_some_and(|queue| queue.iter().any(|m| m.id == *id)))
+                .collect()
+        };
+        if done.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let (store, agent_id) = (claim.store, self.agent_id.clone());
+        intent_core::spawn_daemon(async move {
+            if let Err(e) = store.finish_agent_queue_claims(&agent_id, &done).await {
+                tracing::warn!(agent = %agent_id, error = %e, "ending a queue claim failed; the claim lapses after its TTL");
+            }
+        });
+    }
+}
+
+/// First delay of a drain retry after a failed queue claim write
+/// ([`Services::schedule_queue_claim_retry`]); each retry doubles it.
+pub(crate) const QUEUE_CLAIM_RETRY_BASE: std::time::Duration =
+    std::time::Duration::from_millis(250);
+
+/// Drain retries after failed queue claim writes, per agent, until a claim
+/// write succeeds again.
+pub(crate) const QUEUE_CLAIM_RETRY_LIMIT: u32 = 5;
+
+/// What a claimed pop ([`Services::claim_queue_pop_outcome`]) did.
+pub(crate) enum QueuePop<T> {
+    /// Popped and claimed, with the ids another process took first (lost:
+    /// not to deliver).
+    Claimed(T, Vec<String>),
+    /// Nothing to pop.
+    Empty,
+    /// The claim write failed: the entries are back in place and a drain
+    /// retry is scheduled.
+    ClaimFailed,
+}
+
+/// A pop of queue entries with its [`DrainingGuard`], as a claim needs it.
+pub(crate) trait DrainedPop {
+    /// The popped entries.
+    fn drained_entries(&self) -> Vec<QueuedMessage>;
+    /// The guard that retires them.
+    fn draining_guard(&mut self) -> &mut DrainingGuard;
+}
+
+impl DrainedPop for (QueuedMessage, DrainingGuard) {
+    fn drained_entries(&self) -> Vec<QueuedMessage> {
+        vec![self.0.clone()]
+    }
+
+    fn draining_guard(&mut self) -> &mut DrainingGuard {
+        &mut self.1
+    }
+}
+
+impl DrainedPop for (Vec<QueuedMessage>, DrainingGuard) {
+    fn drained_entries(&self) -> Vec<QueuedMessage> {
+        self.0.clone()
+    }
+
+    fn draining_guard(&mut self) -> &mut DrainingGuard {
+        &mut self.1
+    }
+}
+
+/// Reset a migrated queue entry's per-session flags in its stored payload,
+/// as [`Services::migrate_queue_and_gc_poisoned_session`] does for the
+/// entries it holds: the editing hold, the old transcript row and the old
+/// failure die with the old session.
+fn reset_migrated_payload(payload: &mut Value) {
+    if let Some(entry) = payload.as_object_mut() {
+        for flag in ["editing", "persisted", "requeuedAfterFailure"] {
+            entry.insert(flag.to_owned(), Value::Bool(false));
+        }
+        entry.remove("editingMessageId");
     }
 }
 
@@ -2922,6 +3397,15 @@ where
     auggie_bin.or_else(discover)
 }
 
+/// Resolve an already-installed auggie binary (override seam, then discovery)
+/// without falling back to `npx`.
+fn resolve_installed_auggie_bin(
+    auggie_bin: Option<std::path::PathBuf>,
+) -> Option<crate::provider_cli_launch::ProviderCli> {
+    resolve_auggie_bin_with(auggie_bin, intent_context::discovery::find_auggie)
+        .map(crate::provider_cli_launch::ProviderCli::Installed)
+}
+
 /// Resolve the auggie binary for daemon-side CLI fetches: the explicit
 /// override (the [`crate::Services::with_auggie_bin`] test seam) wins, else
 /// canonical discovery ([`intent_context::discovery::find_auggie`] —
@@ -2929,8 +3413,12 @@ where
 /// enhanced-PATH scan) so a packaged app with a minimal process PATH still
 /// finds the CLI. Returns `None` when discovery fails, so callers keep
 /// their static/transcript fallbacks.
-fn resolve_auggie_bin(auggie_bin: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+fn resolve_auggie_bin(
+    auggie_bin: Option<std::path::PathBuf>,
+) -> Option<crate::provider_cli_launch::ProviderCli> {
     resolve_auggie_bin_with(auggie_bin, intent_context::discovery::find_auggie)
+        .map(crate::provider_cli_launch::ProviderCli::Installed)
+        .or_else(|| crate::provider_cli_launch::ProviderCli::npx("auggie"))
 }
 
 /// Best-effort `agent.getModels` dynamic fetch: run `auggie model list`, parse
@@ -2946,7 +3434,7 @@ pub(crate) async fn fetch_auggie_models(
     let Some(auggie) = resolve_auggie_bin(auggie_bin) else {
         return Ok(None);
     };
-    let Some(output) = auggie_output(&auggie, &["model", "list"]).await else {
+    let Some(output) = auggie_output(&auggie, &["model", "list"], None).await else {
         return Ok(None);
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -3054,12 +3542,20 @@ const AUGGIE_MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// runs with the exec PATH (`intent_context::discovery::exec_path`) so the
 /// `.mjs` shim's `#!/usr/bin/env node` resolves in a packaged-app
 /// environment.
-async fn auggie_output(auggie: &std::path::Path, args: &[&str]) -> Option<std::process::Output> {
-    tokio::time::timeout(AUGGIE_MODELS_TIMEOUT, {
-        let mut command = tokio::process::Command::new(auggie);
+async fn auggie_output(
+    auggie: &crate::provider_cli_launch::ProviderCli,
+    args: &[&str],
+    overlay: Option<&intent_acp::ProfileEnv>,
+) -> Option<std::process::Output> {
+    tokio::time::timeout(auggie.timeout(AUGGIE_MODELS_TIMEOUT), {
+        let mut command = auggie.command(args);
+        if let Some(overlay) = overlay {
+            overlay.apply_to_command(&mut command);
+        }
+        if let crate::provider_cli_launch::ProviderCli::Installed(bin) = auggie {
+            command.env("PATH", intent_context::discovery::exec_path(bin));
+        }
         command
-            .args(args)
-            .env("PATH", intent_context::discovery::exec_path(auggie))
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
         // The Auggie CLI is an agent process like any other: keep it from
@@ -3084,14 +3580,25 @@ async fn auggie_output(auggie: &std::path::Path, args: &[&str]) -> Option<std::p
 pub(crate) async fn fetch_auggie_models_rich(
     auggie_bin: Option<std::path::PathBuf>,
 ) -> Option<Vec<Value>> {
+    fetch_auggie_models_for(auggie_bin, None).await
+}
+
+/// [`fetch_auggie_models_rich`] under a named profile's launch overlay
+/// (its `AUGMENT_SESSION_AUTH`); `None` = Default.
+pub(crate) async fn fetch_auggie_models_for(
+    auggie_bin: Option<std::path::PathBuf>,
+    profile: Option<&intent_acp::ProfileEnv>,
+) -> Option<Vec<Value>> {
     let auggie = resolve_auggie_bin(auggie_bin)?;
+    let overlay = profile.map(crate::agent_manager::local_launch_overlay);
+    let overlay = overlay.as_ref();
     let mut rows: Option<Vec<Value>> = None;
-    if let Some(output) = auggie_output(&auggie, &["model", "list", "--json"]).await {
+    if let Some(output) = auggie_output(&auggie, &["model", "list", "--json"], overlay).await {
         rows = parse_model_list_json(&String::from_utf8_lossy(&output.stdout))
             .filter(|r| !r.is_empty());
     }
     if rows.is_none() {
-        let output = auggie_output(&auggie, &["model", "list"]).await?;
+        let output = auggie_output(&auggie, &["model", "list"], overlay).await?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut parsed = parse_model_list_output(&stdout);
         if parsed.is_empty() {
@@ -3148,12 +3655,13 @@ pub(crate) fn parse_session_stats_output(stdout: &str) -> Option<SessionStats> {
 /// [`auggie_output`] (bounded, exec PATH) so its co-located `node` resolves.
 pub(crate) async fn fetch_session_stats(
     auggie_bin: Option<std::path::PathBuf>,
-    session_id: &AgentId,
+    acp_session_id: &str,
 ) -> Option<SessionStats> {
-    let auggie = resolve_auggie_bin(auggie_bin)?;
+    let auggie = resolve_installed_auggie_bin(auggie_bin)?;
     let output = auggie_output(
         &auggie,
-        &["session", "stats", session_id.0.as_str(), "--json"],
+        &["session", "stats", acp_session_id, "--json"],
+        None,
     )
     .await?;
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -3271,6 +3779,12 @@ pub(crate) fn is_interrupt_priority(priority: Option<&str>) -> bool {
     priority == Some("interrupt")
 }
 
+/// Whether a wire `priority` requests steer delivery (PROTOCOL §5.5,
+/// "Steering a running turn"): add the message to the running turn.
+pub(crate) fn is_steer_priority(priority: Option<&str>) -> bool {
+    priority == Some("steer")
+}
+
 /// A2A sender-attribution header (intent-hq/intent#3721, monorepo#1015): prepends
 /// [`crate::harness::Harness::a2a_sender_note`] (+ blank line) to an
 /// agent-origin send's content when `message_metadata` is an object carrying
@@ -3353,6 +3867,69 @@ fn is_placement_refusal(error: &Error) -> bool {
         Error::ProviderProfile(failure) | Error::RemoteMachine(failure) => !failure.internal,
         _ => false,
     }
+}
+
+/// Refuse `isolated: true` with a placement that asks for a shared
+/// checkout (nodes.md "Isolated sub-agents"), before any effect.
+fn check_isolated_placement(
+    placement: Option<&intent_core::placement::AgentPlacement>,
+) -> Result<()> {
+    use intent_core::placement::{PlacementCheckout, PlacementTarget};
+    let Some(placement) = placement else {
+        return Ok(());
+    };
+    if placement.target == Some(PlacementTarget::Local) {
+        return Err(Error::IsolatedConflict("placement.target \"local\""));
+    }
+    if matches!(
+        placement.checkout,
+        Some(PlacementCheckout::Shared | PlacementCheckout::Worktree)
+    ) {
+        return Err(Error::IsolatedConflict("a shared placement.checkout"));
+    }
+    Ok(())
+}
+
+/// Mark a placement an isolated create tries with an explicit
+/// `checkout: "isolated"`, so admission never puts it in a shared checkout
+/// (such as a workspace home's).
+fn isolate_placement(placement: &mut intent_core::placement::AgentPlacement, isolated: bool) {
+    if isolated && placement.checkout.is_none() {
+        placement.checkout = Some(intent_core::placement::PlacementCheckout::Isolated);
+    }
+}
+
+/// What the local runner is called in hints (its machine row's name).
+const LOCAL_RUNNER_NAME: &str = "This computer (isolated)";
+
+/// `placement-unavailable` reason `no-isolated-place`: no row of an
+/// isolated walk passed or refused.
+fn no_isolated_place() -> Error {
+    let failure = intent_core::placement::PlatformAvailability::none(intent_core::now_iso())
+        .unavailable(intent_core::placement::AgentPlacement::default());
+    Error::PlacementUnavailable(Box::new(intent_core::placement::PlacementUnavailable {
+        reason: intent_core::placement::PlacementUnavailableReason::NoIsolatedPlace,
+        ..failure
+    }))
+}
+
+/// Where an open sub-agent tries first ([`Services::parent_place`]).
+enum ParentPlace {
+    /// No parent place applies: the ordered list decides.
+    None,
+    /// The backend, where its local parent runs.
+    Here,
+    /// The parent's machine or sandbox, if admission there passes.
+    Machine {
+        placement: intent_core::placement::AgentPlacement,
+        node_name: String,
+        /// This computer's local runner, standing in for a local parent's
+        /// place in an isolated create.
+        local_runner: bool,
+    },
+    /// The parent's place refused before admission: the local runner of an
+    /// isolated create did not start. The ordered list decides.
+    Refused(Error),
 }
 
 /// The sentence a sub-agent's inherited-placement failure ends with: why
@@ -3577,6 +4154,17 @@ pub(crate) fn question_block_count_in(blocks: &[Value]) -> usize {
                     == Some(intent_acp::mcp_server::QUESTION_RESOURCE_MIME_TYPE)
         })
         .count()
+}
+
+/// One `ws.app.question.list` entry from a question resource payload (the
+/// canonical JSON `ws.app.question.ask` stored), tagged with its `state`.
+fn question_list_entry(text: &str, state: &str) -> Value {
+    let mut entry = serde_json::from_str::<Value>(text)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    entry["state"] = json!(state);
+    entry
 }
 
 /// `true` iff a message's content-block array carries at least one pending
@@ -4582,17 +5170,7 @@ impl Services {
         session
             .harness_features
             .as_ref()
-            .and_then(|v| {
-                let mut snapshot = v.clone();
-                // Older snapshots without peerAgents captured that capability
-                // as off; do not inherit the new configuration default.
-                if let Some(fields) = snapshot.as_object_mut() {
-                    fields
-                        .entry("peerAgents")
-                        .or_insert(serde_json::Value::Bool(false));
-                }
-                serde_json::from_value(snapshot).ok()
-            })
+            .and_then(decode_agent_features_snapshot)
             .unwrap_or_else(|| self.effective_settings().agent_features)
     }
 
@@ -4708,11 +5286,21 @@ impl Services {
         lite.waiting_for_agent_ids = waiting_for_agent_ids;
         lite.turn_in_flight = turn_in_flight;
         lite.last_stream_activity_at = last_stream_activity_at;
+        // Agent steer overlay (PROTOCOL §5.5): set at the provider handshake,
+        // cleared when the provider process stops.
+        lite.steerable = self.agent_steer().steerable(&lite.id);
         // Context-occupancy overlay (intent-hq/intent#3797): the latest ACP
-        // `usage_update` `used`/`size` for this agent, from the in-memory
-        // registry (O(1) map lookup, never persisted). Omitted when no live
-        // report exists (fresh session, daemon restart).
-        lite.context_usage = self.context_usage_for(&lite.id);
+        // `usage_update` `used`/`size` for this agent from the write-through
+        // registry (O(1) map lookup), with the provider's prompt-cache expiry
+        // and the advertised compact command (intent-hq/intent#10787).
+        lite.context_usage = self.context_usage_for(&lite.id).map(|usage| {
+            crate::agent_session::with_cache_expiry(
+                usage,
+                lite.provider.as_deref(),
+                lite.model.as_deref(),
+            )
+        });
+        lite.compactable = self.compactable_for(&lite.id);
         // Liveness overlay on `lastActivity` (monorepo#3647): the persisted
         // `updated_at` freezes at turn start (nothing persists until the turn
         // ends), so mid-turn the live-turn slot's stream stamp is the newer
@@ -5633,19 +6221,99 @@ impl Services {
     ) {
         crate::publish_event(
             self.event_bus.as_ref(),
-            intent_store::NewEvent {
-                workspace_id: workspace_id.clone(),
-                timestamp: now_iso(),
-                event_type: event_type.to_string(),
-                actor: crate::system_actor(),
-                session_id: Some(agent_id.0.clone()),
-                correlation_id: None,
-                parent_event_id: None,
-                metadata: None,
-                data,
-            },
+            agent_mutation_event(workspace_id, agent_id, event_type, data),
         )
         .await;
+    }
+
+    /// The plan for appending `agent_id`'s mutation events in their write's
+    /// transaction ([`crate::tx_events`]), or `None` when they go through
+    /// [`Self::publish_agent_mutation_event`] after it: no bus, or a
+    /// workspace whose events the bus routes specially (a machine home
+    /// record's are never stored).
+    pub(crate) async fn agent_event_plan(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Option<crate::tx_events::TxEventPlan> {
+        let probe = agent_mutation_event(
+            workspace_id,
+            &AgentId(String::new()),
+            AGENT_UPDATED,
+            Value::Null,
+        );
+        if crate::events::EventBus::routes_specially(&probe) {
+            return None;
+        }
+        self.tx_event_plan().await
+    }
+
+    /// Read-modify-write of `agent_id`'s session metadata in one store
+    /// transaction ([`intent_store::Store::edit_agent_session_metadata`]),
+    /// announced by one `agent:updated` appended in that transaction, so two
+    /// processes neither lose each other's change nor publish their events
+    /// out of commit order. `edit` gets the session as stored (only `id`,
+    /// `workspace_id` and `metadata` are set) and returns the top-level keys
+    /// to write and the event's `data` (`agentId` is added), or `None` to
+    /// write nothing. It runs inside the transaction: no waiting. Returns
+    /// whether something was written.
+    ///
+    /// # Errors
+    ///
+    /// The store's: `NotFound` for an unknown session, `Internal` for a
+    /// database failure or malformed stored metadata.
+    pub(crate) async fn edit_agent_metadata_announced<F>(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        edit: F,
+    ) -> Result<bool>
+    where
+        F: Fn(&AgentSession) -> Option<(MetadataKeys, Value)> + Send + Sync,
+    {
+        let plan = self.agent_event_plan(workspace_id).await;
+        let store_edit = |metadata: Option<&Value>| {
+            let session = AgentSession {
+                id: agent_id.clone(),
+                workspace_id: workspace_id.clone(),
+                metadata: metadata.cloned(),
+                ..AgentSession::default()
+            };
+            Ok(edit(&session).map(|(writes, mut data)| {
+                data["agentId"] = json!(agent_id.0);
+                let event = agent_mutation_event(workspace_id, agent_id, AGENT_UPDATED, data);
+                let events = match &plan {
+                    Some(plan) => plan.appendable(vec![event]),
+                    None => vec![event],
+                };
+                intent_store::MetadataEdit {
+                    writes: writes
+                        .0
+                        .into_iter()
+                        .map(|(key, value)| (key.to_owned(), value))
+                        .collect(),
+                    events,
+                }
+            }))
+        };
+        let edited = self
+            .store
+            .edit_agent_session_metadata(
+                workspace_id,
+                agent_id,
+                &now_iso(),
+                &store_edit,
+                plan.as_ref().map(crate::tx_events::TxEventPlan::hand_off),
+            )
+            .await?;
+        let Some(edited) = edited else {
+            return Ok(false);
+        };
+        if plan.is_none() {
+            for event in edited.events {
+                crate::publish_event(self.event_bus.as_ref(), event).await;
+            }
+        }
+        Ok(true)
     }
 
     /// Publish the persisted-row event pair (PROTOCOL §6.5): the lean
@@ -5666,6 +6334,10 @@ impl Services {
         // the body nor its metadata may be copied into a general event envelope.
         if is_qualified_monitor_message(message) {
             return;
+        }
+        if message.role == "user" {
+            intent_core::browser_message::accept_browser_message(agent_id, &message.id);
+            self.persist_browser_sender(agent_id).await;
         }
         let mut payload = agent_message_event_payload(agent_id, message, turn_id);
         let mut last_payload = agent_last_message_event_payload(agent_id, message, turn_id);
@@ -5859,7 +6531,7 @@ impl Services {
             ensure_provider_enabled(
                 method,
                 p,
-                self.effective_settings().providers.enabled.as_ref(),
+                ProviderEnablement::of(&self.effective_settings()),
             )?;
             // A profile is gated on its own saved settings' verdict, never
             // the base provider's Default verdict.
@@ -6095,7 +6767,10 @@ impl Services {
                 model_origin,
             )
             .await?;
-        let requested = plan.placement.take();
+        let mut requested = plan.placement.take();
+        if let Some(placement) = requested.as_mut() {
+            isolate_placement(placement, plan.isolated);
+        }
         let on_backend = match &requested {
             Some(placement) => placement.runs_on_backend()?,
             None => false,
@@ -6103,86 +6778,157 @@ impl Services {
         if on_backend {
             self.refuse_in_orchestrator_mode("placement target \"local\"")?;
         }
-        let unplaced = requested.is_none();
-        let (placement, inherited_from) = match requested {
-            Some(_) if on_backend => (None, None),
-            Some(placement) => (Some(placement), None),
-            None => match self
-                .inherited_placement(plan.parent_agent_id.as_ref())
+        // An open placement (none, or only os / arch / target "remote") is
+        // matched against the parent's place first, then the ordered list in
+        // the strategy's order (nodes.md "Ordered machine list"); an explicit
+        // one is honored as given.
+        let open = requested
+            .as_ref()
+            .is_none_or(intent_core::placement::AgentPlacement::is_open);
+        let mut runs_here = on_backend;
+        let mut first_refusal: Option<Error> = None;
+        let mut admitted = None;
+        if open && !on_backend {
+            match self
+                .parent_place(
+                    plan.parent_agent_id.as_ref(),
+                    requested.as_ref(),
+                    &plan.provider,
+                    plan.isolated,
+                )
                 .await?
             {
-                Some((placement, node_name)) => (Some(placement), Some(node_name)),
-                None => (None, None),
-            },
-        };
-        let walked = if unplaced
-            && placement.is_none()
-            && !(self.may_run_agents_locally()
-                && Self::created_by_local_parent(plan.parent_agent_id.as_ref()))
-        {
-            self.walk_machine_order(&plan.provider, |placement| {
-                let workspace_id = &workspace_id;
-                let provider = plan.provider.clone();
-                let model = plan.model.clone();
-                async move {
-                    self.admit_remote_agent(
-                        workspace_id,
-                        &provider,
-                        model.as_deref(),
-                        &placement,
+                ParentPlace::Here => runs_here = true,
+                ParentPlace::Machine {
+                    mut placement,
+                    node_name,
+                    local_runner,
+                } => {
+                    isolate_placement(&mut placement, plan.isolated);
+                    match self
+                        .admit_remote_agent(
+                            &workspace_id,
+                            &plan.provider,
+                            plan.model.as_deref(),
+                            &placement,
+                            true,
+                        )
+                        .await
+                    {
+                        Ok(placed) => admitted = Some(placed),
+                        Err(error) if is_placement_refusal(&error) => {
+                            let hint = if local_runner {
+                                format!(
+                                    "An isolated sub-agent of an agent on this computer runs on \"{LOCAL_RUNNER_NAME}\", in its own checkout."
+                                )
+                            } else {
+                                inherited_placement_hint(
+                                    &node_name,
+                                    self.may_run_agents_locally() && !plan.isolated,
+                                )
+                            };
+                            first_refusal = Some(error.with_hint(&hint));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                ParentPlace::Refused(error) => first_refusal = Some(error),
+                ParentPlace::None => {}
+            }
+        }
+        if !runs_here && admitted.is_none() {
+            let walks = requested
+                .as_ref()
+                .is_none_or(|placement| placement.is_open() && placement.target.is_none());
+            if walks {
+                let constraints = requested.clone().unwrap_or_default();
+                let walked = self
+                    .walk_machine_order(&plan.provider, &constraints, plan.isolated, |placement| {
+                        let workspace_id = &workspace_id;
+                        let provider = plan.provider.clone();
+                        let model = plan.model.clone();
+                        async move {
+                            self.admit_remote_agent(
+                                workspace_id,
+                                &provider,
+                                model.as_deref(),
+                                &placement,
+                                false,
+                            )
+                            .await
+                        }
+                    })
+                    .await;
+                match walked {
+                    Ok(Some(placed)) => admitted = Some(placed),
+                    // "This computer" passed, or was passed over only for a
+                    // disabled provider with nothing refusing: the parent's
+                    // machine's refusal wins over that local failure.
+                    Ok(None) => match first_refusal.take() {
+                        Some(refusal) if self.local_provider_disabled(&plan.provider) => {
+                            return Err(refusal)
+                        }
+                        _ => runs_here = true,
+                    },
+                    Err(error) => return Err(first_refusal.unwrap_or(error)),
+                }
+            } else if let Some(placement) = &requested {
+                match self
+                    .admit_remote_agent(
+                        &workspace_id,
+                        &plan.provider,
+                        plan.model.as_deref(),
+                        placement,
                         false,
                     )
                     .await
-                }
-            })
-            .await?
-        } else {
-            None
-        };
-        let admitted = match (walked, placement) {
-            (Some(walked), _) => Some(Ok(walked)),
-            (None, Some(placement)) => Some(
-                self.admit_remote_agent(
-                    &workspace_id,
-                    &plan.provider,
-                    plan.model.as_deref(),
-                    &placement,
-                    inherited_from.is_some(),
-                )
-                .await,
-            ),
-            (None, None) => None,
-        };
-        if let Some(admitted) = admitted {
-            let mut view = match (admitted, inherited_from) {
-                (Ok((view, picked)), _) => {
-                    if let Some(picked) = picked {
-                        plan.provider.clone_from(&picked.provider_ref);
-                        plan.auto_selected = Some(picked);
+                {
+                    Ok(placed) => admitted = Some(placed),
+                    Err(error) => {
+                        return Err(match first_refusal {
+                            Some(refusal) if is_placement_refusal(&error) => refusal,
+                            _ => error,
+                        })
                     }
-                    view
                 }
-                (Err(error), Some(node_name)) => {
-                    return Err(error.with_hint(&inherited_placement_hint(
-                        &node_name,
-                        self.may_run_agents_locally(),
-                    )))
-                }
-                (Err(error), None) => return Err(error),
-            };
+            }
+        }
+        if let Some((view, picked)) = admitted {
+            let mut view = view;
+            if let Some(picked) = picked {
+                plan.provider.clone_from(&picked.provider_ref);
+                plan.auto_selected = Some(picked);
+            }
             if let Some((parent, parent_view)) =
                 self.remote_parent(plan.parent_agent_id.as_ref()).await?
             {
                 self.ports
                     .remote_launch()
-                    .place_sub_agent(self, (&parent, &parent_view), &mut view)
+                    .place_sub_agent(self, (&parent, &parent_view), &mut view, plan.isolated)
                     .await?;
+            } else if let Some(parent) = plan
+                .parent_agent_id
+                .as_ref()
+                .filter(|parent| plan.isolated && Self::created_by_local_parent(Some(parent)))
+            {
+                // A local parent works in the workspace checkout: its
+                // isolated child starts from that checkout's commit and
+                // uncommitted changes.
+                view.parent_work = Some(intent_core::remote_launch::ParentWork {
+                    agent_id: parent.clone(),
+                    copied: None,
+                    workspace: true,
+                    home: None,
+                });
             }
             plan.remote = Some(view);
             self.ensure_fits_planned_prompt("agent.create", &plan)
                 .await?;
         }
-        if on_backend {
+        if runs_here && plan.isolated {
+            return Err(no_isolated_place());
+        }
+        if runs_here {
             plan.backend_parent_work = self
                 .backend_parent_work(&workspace_id, plan.parent_agent_id.as_ref())
                 .await;
@@ -6240,6 +6986,98 @@ impl Services {
         }))
     }
 
+    /// Where an open sub-agent should try first: its parent's own place,
+    /// when the caller is that parent and the place can satisfy the
+    /// constraints (nodes.md "Ordered machine list", precedence 2.1). A
+    /// remote parent's machine is only a candidate: admission there decides.
+    /// A failed read of the parent's session is an error, never a silent
+    /// fallback.
+    async fn parent_place(
+        &self,
+        parent: Option<&AgentId>,
+        requested: Option<&intent_core::placement::AgentPlacement>,
+        provider: &str,
+        isolated: bool,
+    ) -> Result<ParentPlace> {
+        use intent_core::placement::{AgentPlacement, AgentPlatform, PlacementTarget};
+        if !Self::created_by_local_parent(parent) {
+            return Ok(ParentPlace::None);
+        }
+        let constraints = requested.cloned().unwrap_or_default();
+        if let Some((_, view)) = self.remote_parent(parent).await? {
+            if view.is_cloud() {
+                // A cloud parent's sandbox has no known platform: only an
+                // unconstrained sub-agent shares it.
+                if requested.is_some() {
+                    return Ok(ParentPlace::None);
+                }
+                return Ok(ParentPlace::Machine {
+                    placement: AgentPlacement {
+                        target: Some(PlacementTarget::E2b),
+                        ..Default::default()
+                    },
+                    node_name: view.node_name,
+                    local_runner: false,
+                });
+            }
+            return Ok(ParentPlace::Machine {
+                placement: AgentPlacement {
+                    target: Some(PlacementTarget::Remote),
+                    node_id: Some(view.node_id),
+                    os: constraints.os,
+                    arch: constraints.arch,
+                    ..Default::default()
+                },
+                node_name: view.node_name,
+                local_runner: false,
+            });
+        }
+        let host_matches = AgentPlatform::host()
+            .map_or(!constraints.constrains_platform(), |host| {
+                constraints.matches_platform(host)
+            });
+        if self.may_run_agents_locally()
+            && constraints.target != Some(PlacementTarget::Remote)
+            && host_matches
+            && !self.local_provider_disabled(provider)
+        {
+            if !isolated {
+                return Ok(ParentPlace::Here);
+            }
+            // The backend's own place is the shared workspace checkout: an
+            // isolated child runs on this computer's local runner instead.
+            return Ok(match self.ports.remote_launch().local_runner(self).await {
+                Ok(Some(node_id)) => ParentPlace::Machine {
+                    placement: AgentPlacement {
+                        target: Some(PlacementTarget::Remote),
+                        node_id: Some(node_id),
+                        os: constraints.os,
+                        arch: constraints.arch,
+                        ..Default::default()
+                    },
+                    node_name: LOCAL_RUNNER_NAME.to_owned(),
+                    local_runner: true,
+                },
+                Ok(None) => ParentPlace::None,
+                Err(error) if is_placement_refusal(&error) => ParentPlace::Refused(error),
+                Err(error) => return Err(error),
+            });
+        }
+        Ok(ParentPlace::None)
+    }
+
+    /// Whether `provider` (a base id or profile reference) is switched off
+    /// in this backend's own `providers.enabled`.
+    fn local_provider_disabled(&self, provider: &str) -> bool {
+        let base = crate::provider_profiles::parse_profile_ref(provider)
+            .map_or(provider, |(base, _)| base);
+        let settings = self.effective_settings();
+        provider_is_disabled(
+            base,
+            crate::provider_enablement::ProviderEnablement::of(&settings),
+        )
+    }
+
     /// Whether the caller is `parent` itself, an agent running on this
     /// backend: its unplaced sub-agents stay here too, so reordering the
     /// machine list never splits a local agent tree across machines (a
@@ -6267,6 +7105,8 @@ impl Services {
     pub(crate) async fn walk_machine_order<F, Fut, T>(
         &self,
         provider: &str,
+        constraints: &intent_core::placement::AgentPlacement,
+        isolated: bool,
         admit: F,
     ) -> Result<Option<T>>
     where
@@ -6274,17 +7114,44 @@ impl Services {
         Fut: std::future::Future<Output = Result<T>>,
     {
         use intent_core::machine_order::MachineOrderKey;
-        use intent_core::placement::{AgentPlacement, PlacementTarget};
+        use intent_core::placement::{AgentPlacement, AgentPlatform, PlacementTarget};
         let order = self.ports.remote_launch().machine_order(self).await?;
-        let base = crate::provider_profiles::parse_profile_ref(provider)
-            .map_or(provider, |(base, _)| base);
         let mut first_refusal = None;
         let mut local_disabled = false;
+        let constrained = constraints.constrains_platform();
         for key in order {
             let placement = match key {
+                // "This computer" runs agents in the shared workspace
+                // checkout: an isolated agent runs on its local runner.
+                MachineOrderKey::Local if isolated => {
+                    let host_matches = AgentPlatform::host()
+                        .map_or(!constrained, |host| constraints.matches_platform(host));
+                    if !host_matches || self.local_provider_disabled(provider) {
+                        continue;
+                    }
+                    match self.ports.remote_launch().local_runner(self).await {
+                        Ok(Some(node_id)) => AgentPlacement {
+                            target: Some(PlacementTarget::Remote),
+                            node_id: Some(node_id),
+                            os: constraints.os,
+                            arch: constraints.arch,
+                            ..Default::default()
+                        },
+                        Ok(None) => continue,
+                        Err(error) if is_placement_refusal(&error) => {
+                            first_refusal.get_or_insert(error);
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
                 MachineOrderKey::Local => {
-                    let settings = self.effective_settings();
-                    if provider_is_disabled(base, settings.providers.enabled.as_ref()) {
+                    let host_matches = AgentPlatform::host()
+                        .map_or(!constrained, |host| constraints.matches_platform(host));
+                    if !host_matches {
+                        continue;
+                    }
+                    if self.local_provider_disabled(provider) {
                         local_disabled = true;
                         continue;
                     }
@@ -6293,14 +7160,20 @@ impl Services {
                 MachineOrderKey::Machine { node_id } => AgentPlacement {
                     target: Some(PlacementTarget::Remote),
                     node_id: Some(node_id),
+                    os: constraints.os,
+                    arch: constraints.arch,
                     ..Default::default()
                 },
+                // A sandbox reports its platform only once it starts.
+                MachineOrderKey::Cloud { .. } if constrained => continue,
                 MachineOrderKey::Cloud { cloud_machine_id } => AgentPlacement {
                     target: Some(PlacementTarget::Cloud),
                     cloud_machine_id: Some(cloud_machine_id),
                     ..Default::default()
                 },
             };
+            let mut placement = placement;
+            isolate_placement(&mut placement, isolated);
             match admit(placement).await {
                 Ok(admitted) => return Ok(Some(admitted)),
                 // Only a row that refuses the placement is passed over; a
@@ -6316,6 +7189,7 @@ impl Services {
             Some(refusal) => Err(refusal),
             // Here the local create reports the disabled provider itself.
             None if local_disabled => Ok(None),
+            None if isolated => Err(no_isolated_place()),
             None => {
                 let failure =
                     intent_core::placement::PlatformAvailability::none(intent_core::now_iso())
@@ -6415,7 +7289,7 @@ impl Services {
     /// machine (one that sets an account folder is
     /// `profile-not-remote-compatible`), then a machine that runs the
     /// platform, offers the provider and `model` and has capacity.
-    async fn admit_remote_agent(
+    pub(crate) async fn admit_remote_agent(
         &self,
         workspace_id: &WorkspaceId,
         provider: &str,
@@ -6556,27 +7430,33 @@ impl Services {
             let model = plan.model.clone();
             let provider = plan.provider.clone();
             let walked = self
-                .walk_machine_order(&provider, |placement| {
-                    let model = model.clone();
-                    let provider = &provider;
-                    async move {
-                        let admit = |reference: String, profile_fallback: bool| {
-                            let placement = &placement;
-                            let model = model.as_deref();
-                            async move {
-                                let mut needs = self
-                                    .remote_launch_needs(&reference, model, placement)
-                                    .await?;
-                                needs.profile_fallback = profile_fallback && needs.machine_sign_in;
-                                self.ports
-                                    .remote_launch()
-                                    .admit_new_workspace(self, placement, &needs)
-                                    .await
-                            }
-                        };
-                        self.admit_with_auto_pick(provider, &placement, admit).await
-                    }
-                })
+                .walk_machine_order(
+                    &provider,
+                    &intent_core::placement::AgentPlacement::default(),
+                    false,
+                    |placement| {
+                        let model = model.clone();
+                        let provider = &provider;
+                        async move {
+                            let admit = |reference: String, profile_fallback: bool| {
+                                let placement = &placement;
+                                let model = model.as_deref();
+                                async move {
+                                    let mut needs = self
+                                        .remote_launch_needs(&reference, model, placement)
+                                        .await?;
+                                    needs.profile_fallback =
+                                        profile_fallback && needs.machine_sign_in;
+                                    self.ports
+                                        .remote_launch()
+                                        .admit_new_workspace(self, placement, &needs)
+                                        .await
+                                }
+                            };
+                            self.admit_with_auto_pick(provider, &placement, admit).await
+                        }
+                    },
+                )
                 .await?;
             let Some((view, picked)) = walked else {
                 return Ok(());
@@ -6961,7 +7841,12 @@ impl Services {
             is_background,
             name_explicitly_set: _,
             placement,
+            isolated,
         } = extra;
+        let isolated = isolated.unwrap_or(false);
+        if isolated {
+            check_isolated_placement(placement.as_ref())?;
+        }
         // Harvest the persistence-gap fields the FE writer kept under
         // `metadata` (P3-1.2b). Top-level params win over the metadata copy.
         let meta = metadata.as_ref().and_then(Value::as_object);
@@ -7092,6 +7977,7 @@ impl Services {
             file_blocks,
             is_background,
             placement,
+            isolated,
             remote: None,
             backend_parent_work: None,
             auto_selected: None,
@@ -7147,6 +8033,7 @@ impl Services {
             file_blocks,
             is_background,
             placement: _,
+            isolated: _,
             remote,
             backend_parent_work,
             auto_selected,
@@ -7383,6 +8270,8 @@ impl Services {
             notifications_muted: false,
             pinned: false,
             permission_policy: None,
+            goal: None,
+            goal_set_by: None,
             harness_version: harness_version.to_string(),
             harness_features: Some(harness_features),
             created_at: now.clone(),
@@ -7405,11 +8294,14 @@ impl Services {
         // falling back to the provider id when no model is resolved yet;
         // "unknown" only when the provider is unknowable too — D13).
         // Best-effort — never fails agent.create.
+        // A session with a parent counts as a sub-agent (§5.36).
+        self.ensure_usage_activity_tracked_since().await;
         crate::usage_stats::record_session_started(
             &self.store,
             session.model.as_deref(),
             session.provider.as_deref(),
             crate::agent_session::derived_default_provider(&settings).as_deref(),
+            session.parent_agent_id.is_some(),
         )
         .await;
         self.publish_agent_mutation_event(
@@ -7444,7 +8336,7 @@ impl Services {
     /// failover switch is: one system row with `provider_auto_selected`
     /// metadata and the standard `agent:message` event. Best-effort: the
     /// agent already runs on the picked profile.
-    async fn persist_auto_selected_notice(
+    pub(crate) async fn persist_auto_selected_notice(
         &self,
         workspace_id: &WorkspaceId,
         agent_id: &AgentId,
@@ -7633,7 +8525,7 @@ impl Services {
                 self.ensure_provider_available_for(
                     "agent.setModel",
                     &pid,
-                    &self.effective_settings().providers,
+                    &self.effective_settings(),
                 )?;
             }
             Some(pid)
@@ -7982,14 +8874,17 @@ impl Services {
         // with a concurrent workspace move.
         if let Some(session_ws) = session_workspace_id.as_ref() {
             let retirement = self.agent_retirement_gates.for_agent(&agent_id);
-            let _retirement = retirement.lock().await;
-            self.ports
-                .runtime()
-                .cancel_script_monitors(self, session_ws, Some(&agent_id), "owner-deleted")
-                .await?;
-            let deleted = self
-                .store
-                .delete_agent_session(session_ws, &agent_id)
+            let retirement = retirement.lock().await?;
+            // Fenced by the retirement lease (`lifecycle_fence`).
+            let deleted = retirement
+                .guard_writes(async {
+                    self.ports
+                        .runtime()
+                        .cancel_script_monitors(self, session_ws, Some(&agent_id), "owner-deleted")
+                        .await?;
+                    retirement.check()?;
+                    self.store.delete_agent_session(session_ws, &agent_id).await
+                })
                 .await?;
             known_completion &= deleted;
             self.invalidate_agent_list_cache(session_ws);
@@ -8044,6 +8939,41 @@ impl Services {
         Ok(json!({ "success": true }))
     }
 
+    /// Re-arms an agent delete whose grace deadline a previous process stored
+    /// (Postgres): the same commit as `agent.delete` with `undoDelayMs`, at
+    /// the stored deadline, with no new `delete-scheduled` event.
+    pub(crate) async fn rearm_agent_delete(
+        &self,
+        agent_id: AgentId,
+        workspace_id: WorkspaceId,
+        delete_at: String,
+    ) -> Result<()> {
+        let timer_services = self.clone();
+        let timer_id = agent_id.clone();
+        let timer_ws = workspace_id.clone();
+        self.pending_agent_deletes
+            .rearm_owned(
+                crate::delete_grace::PendingDeleteSubject::Agent {
+                    workspace_id,
+                    agent_id,
+                },
+                delete_at,
+                move |claim| {
+                    intent_core::with_caller(intent_core::Caller::Daemon, async move {
+                        let result = timer_services
+                            .agent_delete_with_claim(timer_id.clone(), Some(timer_ws), Some(claim))
+                            .await;
+                        if let Err(e) = &result {
+                            tracing::warn!(agent = %timer_id.0, error = %e, "re-armed agent delete failed at commit");
+                        }
+                        crate::delete_grace::commit_outcome(&result)
+                    })
+                },
+            )
+            .await
+            .map(|_| ())
+    }
+
     /// `agent.delete` with `undoDelayMs > 0` (PROTOCOL §5.5): register an
     /// in-memory pending deletion with deadline `now + undo_delay_ms`
     /// (clamped to the 60s cap) and return the ISO `deleteAt` deadline.
@@ -8079,9 +9009,11 @@ impl Services {
             crate::delete_grace::PendingDeleteSubject::Agent { workspace_id: session_ws.clone(), agent_id: agent_id.clone() },
             undo_delay_ms,
             move |claim| intent_core::with_caller(intent_core::Caller::Daemon, async move {
-                if let Err(e) = timer_services.agent_delete_with_claim(timer_id.clone(), Some(timer_ws), Some(claim)).await {
+                let result = timer_services.agent_delete_with_claim(timer_id.clone(), Some(timer_ws), Some(claim)).await;
+                if let Err(e) = &result {
                     tracing::warn!(agent = %timer_id.0, error = %e, "scheduled agent delete failed at commit");
                 }
+                crate::delete_grace::commit_outcome(&result)
             }),
         ).await?;
         let delete_at = scheduled.delete_at;
@@ -8192,14 +9124,20 @@ impl Services {
         let session = {
             // An idempotent retry also waits for the winning retire's cleanup.
             let gate = self.agent_retirement_gates.for_agent(&agent_id);
-            let _retirement = gate.lock().await;
-            self.store.get_agent_session_summary(&agent_id).await?
-        };
-        if let Some(ws) = workspace_id.as_ref() {
-            if session.workspace_id != *ws {
-                return Err(Error::NotFound(format!("agent session {agent_id}")));
+            let retirement = gate.lock().await?;
+            let session = self.store.get_agent_session_summary(&agent_id).await?;
+            if let Some(ws) = workspace_id.as_ref() {
+                if session.workspace_id != *ws {
+                    return Err(Error::NotFound(format!("agent session {agent_id}")));
+                }
             }
-        }
+            if session.retired_at.is_some() {
+                // Under the same hold as the read, so a restore cannot land
+                // in between and have its agent swept.
+                self.finish_retired_cleanup(&agent_id, &retirement).await?;
+            }
+            session
+        };
         if let Some(existing) = session.retired_at.clone() {
             return Ok(json!({ "success": true, "retiredAt": existing, "alreadyRetired": true }));
         }
@@ -8224,11 +9162,11 @@ impl Services {
             Some(intent_core::Caller::Wire { .. }) => (true, None),
             _ => (false, None),
         };
-        let _last_top_level_gate = if gated && is_active_top_level(&session) {
+        let last_top_level_gate = if gated && is_active_top_level(&session) {
             let gate = self
                 .agent_retirement_gates
                 .for_workspace(&session.workspace_id);
-            let guard = gate.lock().await;
+            let guard = gate.lock().await?;
             // A concurrent retire of this same target may have won while
             // this call waited for the workspace gate: report it as an
             // idempotent retry, not as a last-agent refusal.
@@ -8259,13 +9197,37 @@ impl Services {
         } else {
             None
         };
+        // The workspace gate's lease fences the retire below too
+        // (`lifecycle_fence`): a retire that lost it writes nothing.
+        // Boxed: keeps this future (and every caller's) small.
+        let retire = Box::pin(self.agent_retire_guarded(
+            &agent_id,
+            session,
+            reason.as_deref(),
+            last_top_level_gate.as_ref(),
+        ));
+        match &last_top_level_gate {
+            Some(gate) => gate.guard_writes(retire).await,
+            None => retire.await,
+        }
+    }
+
+    /// The fenced part of [`Self::agent_retire_op`]: the descendant guard,
+    /// the retire transition and its cascade.
+    async fn agent_retire_guarded(
+        &self,
+        agent_id: &AgentId,
+        session: AgentSessionSummary,
+        reason: Option<&str>,
+        last_top_level_gate: Option<&crate::RetirementGuard>,
+    ) -> Result<Value> {
         // Guard (confirmed decision): retire fails while any descendant —
         // grandchildren included — is still running a turn
         // (pending/active/Processing). NOTHING is mutated on rejection (no
         // partial cascade). Retired descendants are inert and never count;
         // idle/waiting children pass the guard and are cascade-retired
         // below.
-        let descendants = self.collect_retire_descendants(&agent_id).await?;
+        let descendants = self.collect_retire_descendants(agent_id).await?;
         let active: Vec<String> = descendants
             .iter()
             .filter(|c| c.retired_at.is_none() && c.status.is_running_turn())
@@ -8279,9 +9241,12 @@ impl Services {
                 active.join(", ")
             )));
         }
+        if let Some(gate) = last_top_level_gate {
+            gate.check()?;
+        }
         let mut session = session;
         let now = loop {
-            if let Some(now) = self.retire_one_session(&session, reason.as_deref()).await? {
+            if let Some(now) = self.retire_one_session(&session, reason).await? {
                 break now;
             }
             // Lost the CAS to a concurrent retire: re-read. While the
@@ -8289,7 +9254,7 @@ impl Services {
             // timestamp; if a concurrent restore already cleared it again,
             // retry the retire instead of fabricating a timestamp for an
             // agent that is not actually retired.
-            session = self.store.get_agent_session_summary(&agent_id).await?;
+            session = self.store.get_agent_session_summary(agent_id).await?;
             if let Some(existing) = session.retired_at.clone() {
                 return Ok(
                     json!({ "success": true, "retiredAt": existing, "alreadyRetired": true }),
@@ -8338,7 +9303,21 @@ impl Services {
     /// still traversed, so grandchildren under a deleted intermediary are
     /// found. Cycle-safe via a visited set (parent links cannot cycle in
     /// practice, but a corrupt row must not hang the retire).
-    async fn collect_retire_descendants(&self, root: &AgentId) -> Result<Vec<AgentSessionSummary>> {
+    /// Whether any non-retired descendant of `root` (transitively) is still
+    /// running a turn: the condition under which `agent.retire` refuses and
+    /// `agent.handOff` skips the retirement.
+    pub(crate) async fn has_running_descendant(&self, root: &AgentId) -> Result<bool> {
+        Ok(self
+            .collect_retire_descendants(root)
+            .await?
+            .iter()
+            .any(|c| c.retired_at.is_none() && c.status.is_running_turn()))
+    }
+
+    pub(crate) async fn collect_retire_descendants(
+        &self,
+        root: &AgentId,
+    ) -> Result<Vec<AgentSessionSummary>> {
         let mut seen: HashSet<String> = HashSet::from([root.0.clone()]);
         let mut frontier = vec![root.clone()];
         let mut out = Vec::new();
@@ -8366,7 +9345,26 @@ impl Services {
         reason: Option<&str>,
     ) -> Result<Option<String>> {
         let gate = self.agent_retirement_gates.for_agent(&session.id);
-        let _retirement = gate.lock().await;
+        let retirement = gate.lock().await?;
+        // Fenced by the retirement lease (`lifecycle_fence`).
+        retirement
+            .guard_writes(Box::pin(self.retire_one_session_fenced(
+                session,
+                reason,
+                &retirement,
+            )))
+            .await
+    }
+
+    /// [`Self::retire_one_session`] under the agent's retirement gate. A
+    /// lease lost after the mark committed fails it with `LeaseLost`; the
+    /// retry finishes the cleanup ([`Self::finish_retired_cleanup`]).
+    async fn retire_one_session_fenced(
+        &self,
+        session: &AgentSession,
+        reason: Option<&str>,
+        retirement: &crate::RetirementGuard,
+    ) -> Result<Option<String>> {
         let now = now_iso();
         // Unread state observed BEFORE the retire write (derived + stored
         // flag): a retired session drops out of the unread derivation, so
@@ -8384,6 +9382,12 @@ impl Services {
                 "owner-retired",
             )
             .await?;
+        crate::lifecycle_fence::park(
+            crate::lifecycle_fence::steps::RETIRE_BEFORE_MARK,
+            session.id.as_str(),
+        )
+        .await;
+        retirement.check()?;
         // CAS write: only the request that actually flips NULL → set emits
         // the event.
         let transitioned = self
@@ -8472,7 +9476,28 @@ impl Services {
         // cross-workspace watches only exist for chief parents, and the
         // recompute early-returns for chief.
         self.maybe_emit_waiting_changed(&session.workspace_id).await;
+        retirement.check()?;
         Ok(Some(now))
+    }
+
+    /// Re-runs the release of a retired agent's resources (idempotent
+    /// sweeps) for an idempotent retire retry: a retire whose lease was lost
+    /// after its mark committed stopped before its cleanup was done. Call
+    /// it under the retirement hold that read the retired mark.
+    async fn finish_retired_cleanup(
+        &self,
+        agent_id: &AgentId,
+        retirement: &crate::RetirementGuard,
+    ) -> Result<()> {
+        crate::lifecycle_fence::park(
+            crate::lifecycle_fence::steps::RETIRE_RETRY_CLEANUP,
+            agent_id.as_str(),
+        )
+        .await;
+        retirement
+            .guard_writes(Box::pin(self.release_retired_agent(agent_id)))
+            .await;
+        retirement.check()
     }
 
     /// `agent.restore` (wire-only; PROTOCOL §5.5): clear `retired_at`,
@@ -8487,7 +9512,19 @@ impl Services {
         workspace_id: Option<WorkspaceId>,
     ) -> Result<Value> {
         let gate = self.agent_retirement_gates.for_agent(&agent_id);
-        let _retirement = gate.lock().await;
+        let retirement = gate.lock().await?;
+        // Fenced by the retirement lease (`lifecycle_fence`).
+        retirement
+            .guard_writes(Box::pin(self.agent_restore_fenced(agent_id, workspace_id)))
+            .await
+    }
+
+    /// [`Self::agent_restore_op`] under the agent's retirement gate.
+    async fn agent_restore_fenced(
+        &self,
+        agent_id: AgentId,
+        workspace_id: Option<WorkspaceId>,
+    ) -> Result<Value> {
         let session = self.store.get_agent_session_summary(&agent_id).await?;
         if let Some(ws) = workspace_id.as_ref() {
             if session.workspace_id != *ws {
@@ -8613,6 +9650,11 @@ impl Services {
             None
         };
         if let Value::Object(map) = &mut out {
+            // Agent steer (PROTOCOL §5.5): the live session's steer support.
+            map.insert(
+                "steerable".to_string(),
+                json!(self.agent_steer().steerable(&session.id)),
+            );
             map.insert(
                 "promptBreakdown".to_string(),
                 intent_core::prompt_breakdown::prompt_breakdown_wire(
@@ -9390,6 +10432,10 @@ impl Services {
                 Some(v) => {
                     let mut metadata = v.clone();
                     intent_core::human_author::strip_historical_human_author(&mut metadata);
+                    intent_core::daemon_only_metadata::strip(
+                        &mut metadata,
+                        intent_core::daemon_only_metadata::MetadataSource::History,
+                    );
                     Some(metadata)
                 }
             };
@@ -9585,8 +10631,29 @@ impl Services {
             return Ok(empty);
         }
         let Some(provider_id) = provider_id else {
+            // The legacy no-`providerId` call is the auggie catalog: an
+            // overridden auggie Default lists with its overrides and
+            // fingerprint, as `providerId: "auggie"` does, in the legacy
+            // shape (no `providerId`; `auggie` or `static`, empty on failure).
+            if self.default_has_overrides("auggie") {
+                let out = self
+                    .models_list_profile_op("auggie".to_owned(), force_refresh)
+                    .await?;
+                return Ok(legacy_auggie_shape(out));
+            }
             return self.models_list_auggie_op(force_refresh, false).await;
         };
+        // The Default of a base without an installed context (Grok, Droid,
+        // Auggie, Cursor) with saved overrides: its catalog runs with them,
+        // cached under its fingerprint, like a profile's (PROTOCOL §5.54).
+        if crate::provider_profiles::is_default_config_ref(&provider_id)
+            && intent_providers::installed_cli::InstalledCli::for_provider(&provider_id).is_none()
+            && self.default_has_overrides(&provider_id)
+        {
+            return self
+                .models_list_profile_op(provider_id, force_refresh)
+                .await;
+        }
         if provider_id == "auggie" {
             let mut response = self.models_list_auggie_op(force_refresh, true).await?;
             response["providerId"] = Value::String(provider_id);
@@ -9621,10 +10688,20 @@ impl Services {
                     .map(String::as_str),
             )
         });
+        let dsh = (source.provider_id == intent_providers::dsh::PROVIDER_ID).then(|| {
+            crate::model_catalog::DshModelSource::resolve(
+                self.effective_settings()
+                    .providers
+                    .paths
+                    .get(intent_providers::dsh::PROVIDER_ID)
+                    .map(String::as_str),
+            )
+        });
         let version_key = antigravity
             .as_ref()
             .map(|s| s.version_key.clone())
             .or_else(|| cursor.as_ref().map(|s| s.version_key.clone()))
+            .or_else(|| dsh.as_ref().map(|s| s.version_key.clone()))
             .unwrap_or_else(|| (source.version_key)());
         let resolved = if intent_providers::installed_cli::InstalledCli::for_provider(&provider_id)
             .is_some()
@@ -9662,6 +10739,12 @@ impl Services {
                         Box::pin(async move {
                             crate::model_catalog::from_provider_fetch(
                                 crate::provider_models::fetch_cursor_models_at(cursor.binary).await,
+                            )
+                        })
+                    } else if let Some(dsh) = dsh {
+                        Box::pin(async move {
+                            crate::model_catalog::from_provider_fetch(
+                                crate::provider_models::fetch_dsh_models_at(dsh.binary).await,
                             )
                         })
                     } else {
@@ -9708,10 +10791,58 @@ impl Services {
         force_refresh: bool,
     ) -> Result<Value> {
         let profile = self.resolve_selected_profile(&reference).await?.overlay;
-        let resolved = self
-            .models_catalog
-            .resolve_installed_for(&reference, profile, force_refresh)
-            .await;
+        let base = intent_providers::base_provider_id(&reference).to_owned();
+        let resolved = if intent_providers::installed_cli::InstalledCli::for_provider(&base)
+            .is_some()
+        {
+            self.models_catalog
+                .resolve_installed_for(&reference, profile, force_refresh)
+                .await
+        } else {
+            // Grok, Droid, Auggie, Cursor, DSH: the base's own probe under the
+            // profile's overlay, cached under the reference plus the base
+            // source's version and the profile's settings fingerprint, so a
+            // catalog never crosses profiles, the Default or saved edits.
+            let override_path = self
+                .effective_settings()
+                .providers
+                .paths
+                .get(base.as_str())
+                .cloned();
+            let base_version =
+                crate::model_catalog::profile_base_version_key(&base, override_path.as_deref());
+            let version_key = format!(
+                "{base_version}#{}",
+                profile.as_ref().map(|p| p.cache_key()).unwrap_or_default()
+            );
+            crate::model_catalog::resolve_with_cache(
+                &self.models_catalog,
+                &reference,
+                &version_key,
+                force_refresh,
+                crate::model_catalog::ModelCatalogCache::now_ms(),
+                move || {
+                    Box::pin(async move {
+                        let Some(profile) = profile else {
+                            return crate::model_catalog::ModelFetchResult {
+                                models: None,
+                                warning: Some("the profile's settings could not be read".into()),
+                                warning_kind: None,
+                            };
+                        };
+                        crate::model_catalog::from_provider_fetch(
+                            crate::provider_models::fetch_profile_models(
+                                &base,
+                                profile,
+                                override_path,
+                            )
+                            .await,
+                        )
+                    })
+                },
+            )
+            .await
+        };
         let kind = resolved.warning_kind;
         let Some(models) = resolved.models else {
             let mut out = static_provider_response(
@@ -9953,6 +11084,8 @@ impl Services {
                 return Err(Error::NotFound(format!("agent session {agent_id}")));
             }
         }
+        // Another process may have changed the queue (shared store).
+        self.refresh_queue_from_store(&agent_id).await;
         let mut queue = self.queue_snapshot(&agent_id);
         if !intent_core::queue_contents_visible_to(
             intent_core::current_caller().as_ref(),
@@ -10068,8 +11201,7 @@ impl Services {
     /// callers (`gate` is `None`) never park.
     pub(crate) async fn park_queue_mutation_gate(&self, gate: Option<&QueueEntryGate>) {
         if let (Some(park), Some(_)) = (&self.queue_mutation_gate_park, gate) {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
     }
 
@@ -10123,27 +11255,9 @@ impl Services {
         editing: Option<bool>,
     ) -> Result<Value> {
         let gate = self.queue_entry_gate(&agent_id, true).await?;
-        // Principal stamp (multiplayer w2): an edit by a wire caller makes
-        // the editor the author of a human-authored entry; an agent /
-        // daemon edit leaves the original stamp alone. Human authorship is
-        // the entry's principal stamp (or a user-origin lifecycle) — NOT
-        // `user_origin` alone: a human wake parked by `deliver_wake_message`
-        // and a direct send that fell into the append-failure auto-queue are
-        // both enqueued as `Automatic` yet carry the author's stamp.
-        let restamp = matches!(
-            intent_core::current_caller(),
-            Some(intent_core::Caller::Wire { .. })
-        );
-        // Collaborator sender preamble (multiplayer): the editor's, on the
-        // same human-authored entries the restamp re-attributes. Resolved
-        // (one store read, collaborator callers only) BEFORE the queue lock
-        // is taken; applied to the replacement content below.
-        let preamble = if restamp {
-            self.collaborator_sender_preamble_for_agent(&agent_id)
-                .await?
-        } else {
-            None
-        };
+        // The editor's sender (stamp + preamble), resolved before the queue
+        // lock and applied to the entry under it.
+        let sender = self.queued_edit_sender(&agent_id).await?;
         self.park_queue_mutation_gate(gate.as_ref()).await;
         let (edited, was_editing, now_editing) = {
             let mut guard = self
@@ -10178,36 +11292,9 @@ impl Services {
             if message_id != *edit_id {
                 return Err(Error::InvalidParams("queued edit conflict: this draft was combined into another queued message; refresh before editing".into()));
             }
-            let human_authored = queue[position].user_origin
-                || crate::principal_ops::carries_principal_stamp(
-                    queue[position].message_metadata.as_ref(),
-                );
-            // The restamp is the one fallible step (a durable pre-attribution
-            // entry may carry scalar metadata, which the stamp rejects), so
-            // it is computed on a copy BEFORE anything on the entry moves: a
-            // rejected edit leaves content and metadata exactly as they were
-            // instead of a mutated entry that never published and that a
-            // later queue write would persist.
-            let restamped = if restamp && human_authored {
-                let mut metadata = crate::principal_ops::stamp_principal_attribution(
-                    queue[position].message_metadata.clone(),
-                )?;
-                if let Some(contributions) = queue[position]
-                    .message_metadata
-                    .as_ref()
-                    .and_then(|m| m.get(MERGED_MESSAGE_METADATA_KEY))
-                {
-                    if let Some(Value::Object(ref mut md)) = metadata {
-                        md.insert(MERGED_MESSAGE_METADATA_KEY.into(), contributions.clone());
-                    }
-                }
-                Some(metadata)
-            } else {
-                None
-            };
-            if let Some(preamble) = preamble.as_deref().filter(|_| human_authored) {
-                crate::principal_ops::prepend_collaborator_preamble(&mut content, preamble);
-            }
+            // Computed BEFORE anything on the entry moves: a rejected
+            // restamp leaves content and metadata exactly as they were.
+            let restamped = sender.attribute(&queue[position], &mut content)?;
             // A second client may have read the combined row while the first
             // still holds its original draft. Without an editor token there is
             // only one represented baseline: accepting a rebased acquisition
@@ -10279,7 +11366,7 @@ impl Services {
                 }
             }
             queue[position].content = content;
-            if let Some(metadata) = restamped {
+            if let crate::principal_ops::QueuedEditMetadata::Replace(metadata) = restamped {
                 queue[position].message_metadata = metadata;
             }
             if let Some(flag) = editing {
@@ -10345,6 +11432,9 @@ impl Services {
             }
         }
         self.park_queue_mutation_gate(gate.as_ref()).await;
+        // On a store other processes share, the entry may have been queued
+        // by another process: read the stored queue first.
+        self.refresh_queue_from_store(&agent_id).await;
         // Serialize suppression with notification dispatch/admission. Commit
         // cancellation before removing the local row or acknowledging success.
         let monitor_lane = self.ports.runtime().script_monitor_lane(self).lock().await;
@@ -10386,13 +11476,16 @@ impl Services {
                         if let Some(gate) = gate.as_ref() {
                             gate.check(&queue[position])?;
                         }
-                        queue.remove(position);
-                        true
+                        Some(queue.remove(position).id)
                     }
-                    None => false,
+                    None => None,
                 },
-                None => false,
+                None => None,
             }
+        };
+        let removed = match removed {
+            Some(id) => self.commit_queue_removal(&agent_id, &id).await,
+            None => false,
         };
         drop(monitor_lane);
         if removed {
@@ -10420,7 +11513,9 @@ impl Services {
         message_id: String,
         caller_agent_id: AgentId,
     ) -> Result<Value> {
-        {
+        // As the FE removal: the entry may be another process's.
+        self.refresh_queue_from_store(&agent_id).await;
+        let removed = {
             let mut guard = self
                 .agent_queues
                 .lock()
@@ -10448,7 +11543,12 @@ impl Services {
                     "use discussion.stopAgent to cancel a discussion request".into(),
                 ));
             }
-            queue.remove(position);
+            queue.remove(position).id
+        };
+        if !self.commit_queue_removal(&agent_id, &removed).await {
+            // Another process delivered or removed it first.
+            self.publish_queue_updated(&agent_id).await;
+            return Err(Error::NotFound(format!("queued message {message_id}")));
         }
         self.publish_queue_updated(&agent_id).await;
         // monorepo#1280: same strand guard as the FE removal op above.
@@ -10916,15 +12016,13 @@ impl Services {
         // drain ordering) until `draining` is dropped right before the shrunk
         // publish below.
         let (mut entry, draining) = self
-            .take_queued_message_draining_gated(
+            .take_queued_message_for_send(
                 &agent_id,
                 &message_id,
                 gate.as_ref(),
                 destination_owner.as_ref(),
-            )?
-            .ok_or_else(|| {
-                Error::InvalidParams(format!("queued message not found: {message_id}"))
-            })?;
+            )
+            .await?;
         drop(destination_owner);
         // Identity link: parity with the runtime path.
         crate::agent_manager::stamp_queued_message_id(&mut entry);
@@ -11151,6 +12249,19 @@ impl Services {
         &self,
         agent_id: &AgentId,
     ) -> Result<usize> {
+        Ok(self
+            .try_pending_question_message(agent_id)
+            .await?
+            .map_or(0, |msg| question_block_count(&msg.content)))
+    }
+
+    /// The assistant message whose shown questions are still pending — the
+    /// persisted marker (or its legacy tail derivation) minus the dismissal
+    /// marker. A marker naming a message that no longer exists is `None`.
+    async fn try_pending_question_message(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<Option<AgentMessage>> {
         let session = self.store.get_agent_session_summary(agent_id).await?;
         let pending = if session.pending_questions_marker_written() {
             session.pending_questions_message_id().map(str::to_string)
@@ -11163,19 +12274,12 @@ impl Services {
             pending
         };
         let Some(pending) = pending else {
-            return Ok(0);
+            return Ok(None);
         };
         if session.dismissed_questions_message_id() == Some(pending.as_str()) {
-            return Ok(0);
+            return Ok(None);
         }
-        let Some(msg) = self
-            .store
-            .get_agent_message_by_id(agent_id, &pending)
-            .await?
-        else {
-            return Ok(0);
-        };
-        Ok(question_block_count(&msg.content))
+        self.store.get_agent_message_by_id(agent_id, &pending).await
     }
 
     /// This agent's structured questions currently pending — the
@@ -11256,6 +12360,9 @@ impl Services {
         agent_id: &AgentId,
         message_id: &str,
     ) -> bool {
+        /// Reads of the marker before giving up when other writers keep
+        /// moving it between this call's read and its compare-and-set.
+        const MARKER_CAS_ATTEMPTS: usize = 3;
         self.park_pending_marker_mutation("set", message_id).await;
         let lock = self.pending_question_mutation_locks.lock_for(agent_id);
         let _guard = lock.lock().await;
@@ -11272,77 +12379,122 @@ impl Services {
                 return false;
             }
         };
-        let session = match self.store.get_agent_session_summary(agent_id).await {
-            Ok(session) => session,
-            Err(e) => {
-                tracing::warn!(agent = %agent_id, error = %e, "failed to read pending-questions marker");
+        let plan = self.agent_event_plan(workspace_id).await;
+        let event = || {
+            agent_mutation_event(
+                workspace_id,
+                agent_id,
+                AGENT_UPDATED,
+                json!({
+                    "agentId": agent_id.0,
+                    "pendingQuestionsMessageId": message_id,
+                }),
+            )
+        };
+        for _ in 0..MARKER_CAS_ATTEMPTS {
+            let session = match self.store.get_agent_session_summary(agent_id).await {
+                Ok(session) => session,
+                Err(e) => {
+                    tracing::warn!(agent = %agent_id, error = %e, "failed to read pending-questions marker");
+                    return false;
+                }
+            };
+            if session.pending_questions_message_id() == Some(message_id) {
                 return false;
             }
-        };
-        if session.pending_questions_message_id() == Some(message_id) {
-            return false;
-        }
-        if let Some(current_id) = session.pending_questions_message_id() {
-            match self
-                .store
-                .get_agent_message_by_id(agent_id, current_id)
-                .await
-            {
-                Ok(Some(current)) if current.seq >= candidate.seq => return false,
-                Ok(_) => {}
+            if let Some(current_id) = session.pending_questions_message_id() {
+                match self
+                    .store
+                    .get_agent_message_by_id(agent_id, current_id)
+                    .await
+                {
+                    Ok(Some(current)) if current.seq >= candidate.seq => return false,
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(agent = %agent_id, error = %e, "failed to order pending-questions marker");
+                        return false;
+                    }
+                }
+            }
+            let current_value = session
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get(intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY));
+            if current_value.is_some_and(|value| !value.is_string()) {
+                tracing::warn!(
+                    agent = %agent_id,
+                    "pending-questions marker has a non-string value"
+                );
+                return false;
+            }
+            let raw_marker = current_value.cloned();
+            let current_value = current_value.and_then(Value::as_str).map(str::to_string);
+            let expected = if session.pending_questions_marker_written() {
+                current_value.as_deref().map(Some)
+            } else {
+                Some(None)
+            };
+            // The marker and its `agent:updated` commit together, so the
+            // event log's marker order is the writes' order in every process.
+            let written = match &plan {
+                Some(plan) => {
+                    let build = |written: &bool| {
+                        Ok(if *written {
+                            plan.appendable(vec![event()])
+                        } else {
+                            Vec::new()
+                        })
+                    };
+                    self.store
+                        .set_pending_questions_marker_if_unanswered_with_events(
+                            workspace_id,
+                            agent_id,
+                            expected,
+                            &candidate,
+                            &now_iso(),
+                            intent_store::TxEvents::new(&build, plan.hand_off()),
+                        )
+                        .await
+                }
+                None => {
+                    self.store
+                        .set_pending_questions_marker_if_unanswered(
+                            workspace_id,
+                            agent_id,
+                            expected,
+                            &candidate,
+                            &now_iso(),
+                        )
+                        .await
+                }
+            };
+            match written {
+                Ok(true) => {
+                    self.park_write_step("pending_questions_marker").await;
+                    if plan.is_none() {
+                        crate::publish_event(self.event_bus.as_ref(), event()).await;
+                    }
+                    return true;
+                }
+                Ok(false) => {
+                    // Answered, or the marker moved since the read (set,
+                    // cleared, or first written as a clear): only the
+                    // latter is worth another look.
+                    match self.store.get_agent_session_summary(agent_id).await {
+                        Ok(now)
+                            if now.metadata.as_ref().and_then(|metadata| {
+                                metadata.get(intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY)
+                            }) != raw_marker.as_ref() => {}
+                        _ => return false,
+                    }
+                }
                 Err(e) => {
-                    tracing::warn!(agent = %agent_id, error = %e, "failed to order pending-questions marker");
+                    tracing::warn!(agent = %agent_id, error = %e, "failed to persist pending-questions marker");
                     return false;
                 }
             }
         }
-        let current_value = session
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY));
-        if current_value.is_some_and(|value| !value.is_string()) {
-            tracing::warn!(
-                agent = %agent_id,
-                "pending-questions marker has a non-string value"
-            );
-            return false;
-        }
-        let current_value = current_value.and_then(Value::as_str).map(str::to_string);
-        let expected = if session.pending_questions_marker_written() {
-            current_value.as_deref().map(Some)
-        } else {
-            Some(None)
-        };
-        match self
-            .store
-            .set_pending_questions_marker_if_unanswered(
-                workspace_id,
-                agent_id,
-                expected,
-                &candidate,
-                &now_iso(),
-            )
-            .await
-        {
-            Ok(true) => {
-                self.publish_agent_mutation_event(
-                    workspace_id,
-                    agent_id,
-                    AGENT_UPDATED,
-                    json!({
-                        "agentId": agent_id.0,
-                        "pendingQuestionsMessageId": message_id,
-                    }),
-                )
-                .await;
-                true
-            }
-            Ok(false) => false,
-            Err(e) => {
-                tracing::warn!(agent = %agent_id, error = %e, "failed to persist pending-questions marker");
-                false
-            }
-        }
+        false
     }
 
     /// Clear the pending-questions marker (written as the empty string, which
@@ -11371,60 +12523,36 @@ impl Services {
         agent_id: &AgentId,
         expected: Option<&str>,
     ) -> bool {
-        let expected_owned = match expected {
-            Some(value) => Some(Some(value.to_string())),
-            None => match self.store.get_agent_session_summary(agent_id).await {
-                Ok(session) => {
-                    let current = session
-                        .metadata
-                        .as_ref()
-                        .and_then(|metadata| {
-                            metadata.get(intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY)
-                        })
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    if current.as_deref() == Some("") {
-                        return false;
-                    }
-                    if session.pending_questions_marker_written() {
-                        current.map(Some)
-                    } else {
-                        Some(None)
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(agent = %agent_id, error = %e, "failed to read pending-questions marker");
-                    return false;
-                }
-            },
+        // Read and write in one store transaction, with the event: a set or
+        // clear in another process commits wholly before or after this one.
+        let clear = |session: &AgentSession| {
+            let current = session
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get(intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY));
+            let clears = match (expected, current) {
+                // Only that exact marker.
+                (Some(expected), current) => current.and_then(Value::as_str) == Some(expected),
+                // Already cleared, or a value that is not a marker.
+                (None, Some(Value::String(current))) => !current.is_empty(),
+                // A legacy marker-less session (absent or JSON null): write
+                // the clear so the session reads as marker-aware.
+                (None, None | Some(Value::Null)) => true,
+                (None, Some(_)) => false,
+            };
+            clears.then(|| {
+                (
+                    MetadataKeys::default()
+                        .set_metadata_key(intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY, json!("")),
+                    json!({ "pendingQuestionsMessageId": "" }),
+                )
+            })
         };
-        let expected_guard = expected_owned.as_ref().map(|value| value.as_deref());
         match self
-            .store
-            .set_agent_session_metadata_key(
-                workspace_id,
-                agent_id,
-                intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY,
-                "",
-                expected_guard,
-                Some(&now_iso()),
-            )
+            .edit_agent_metadata_announced(workspace_id, agent_id, clear)
             .await
         {
-            Ok(true) => {
-                self.publish_agent_mutation_event(
-                    workspace_id,
-                    agent_id,
-                    AGENT_UPDATED,
-                    json!({
-                        "agentId": agent_id.0,
-                        "pendingQuestionsMessageId": "",
-                    }),
-                )
-                .await;
-                true
-            }
-            Ok(false) => false,
+            Ok(cleared) => cleared,
             Err(e) => {
                 tracing::warn!(agent = %agent_id, error = %e, "failed to clear pending-questions marker");
                 false
@@ -11470,43 +12598,62 @@ impl Services {
         }
         let lock = self.pending_question_mutation_locks.lock_for(agent_id);
         let _guard = lock.lock().await;
-
-        let session = match self.store.get_agent_session_summary(agent_id).await {
-            Ok(session) => session,
-            Err(e) => {
-                tracing::warn!(agent = %agent_id, error = %e, "failed to read pending proposals");
-                return false;
+        self.park_write_step("pending_proposals").await;
+        // The list is read, merged and written in one store transaction, so
+        // a concurrent writer in another process is merged, not lost.
+        let record = |session: &AgentSession| {
+            let existing = session.pending_proposals_raw();
+            let previous_resolutions = session.proposal_resolutions();
+            let mut merged: Vec<intent_core::PendingProposal> = existing
+                .iter()
+                .filter(|entry| {
+                    !proposal_ids.contains(&entry.proposal_id)
+                        && !previous_resolutions.contains_key(&entry.proposal_id)
+                })
+                .cloned()
+                .collect();
+            for id in proposal_ids {
+                merged.push(intent_core::PendingProposal {
+                    proposal_id: id.clone(),
+                    message_id: message_id.to_string(),
+                });
             }
+            let mut resolutions = previous_resolutions.clone();
+            resolutions.retain(|id, _| !proposal_ids.contains(id));
+            let reopened = resolutions.len() != previous_resolutions.len();
+            if merged == existing && !reopened {
+                return None;
+            }
+            let mut writes = MetadataKeys::default()
+                .set_metadata_key(intent_core::PENDING_PROPOSALS_KEY, json!(merged));
+            let mut data = json!({ "pendingProposals": merged });
+            if reopened {
+                let mut created = session.proposal_created_workspaces();
+                created.retain(|id, _| resolutions.contains_key(id));
+                writes = writes
+                    .set_metadata_key(
+                        intent_core::PROPOSAL_RESOLUTIONS_KEY,
+                        Value::Object(resolutions.clone()),
+                    )
+                    .set_metadata_key(
+                        intent_core::PROPOSAL_CREATED_WORKSPACES_KEY,
+                        Value::Object(created.clone()),
+                    );
+                data["proposalResolutions"] = Value::Object(resolutions);
+                data["proposalCreatedWorkspaces"] = Value::Object(created);
+            }
+            Some((writes, data))
         };
-        let existing = session.pending_proposals_raw();
-        let previous_resolutions = session.proposal_resolutions();
-        let mut merged: Vec<intent_core::PendingProposal> = existing
-            .iter()
-            .filter(|entry| {
-                !proposal_ids.contains(&entry.proposal_id)
-                    && !previous_resolutions.contains_key(&entry.proposal_id)
-            })
-            .cloned()
-            .collect();
-        for id in proposal_ids {
-            merged.push(intent_core::PendingProposal {
-                proposal_id: id.clone(),
-                message_id: message_id.to_string(),
-            });
-        }
-        let mut resolutions = previous_resolutions.clone();
-        resolutions.retain(|id, _| !proposal_ids.contains(id));
-        let reopened = resolutions.len() != previous_resolutions.len();
-        if merged == existing && !reopened {
-            return false;
-        }
-        let cleared = reopened.then(|| {
-            let mut created = session.proposal_created_workspaces();
-            created.retain(|id, _| resolutions.contains_key(id));
-            (resolutions, created)
-        });
-        self.persist_pending_proposals_with(workspace_id, agent_id, &merged, cleared)
+        match self
+            .edit_agent_metadata_announced(workspace_id, agent_id, record)
             .await
+        {
+            Ok(written) => written,
+            Err(e) => {
+                tracing::warn!(agent = %agent_id, error = %e, "failed to persist pending proposals");
+                false
+            }
+        }
     }
 
     /// Rebuild the pending-proposals list after a transcript swap that
@@ -11528,21 +12675,6 @@ impl Services {
     ) {
         let lock = self.pending_question_mutation_locks.lock_for(agent_id);
         let _guard = lock.lock().await;
-
-        let session = match self.store.get_agent_session_summary(agent_id).await {
-            Ok(session) => session,
-            Err(e) => {
-                tracing::warn!(agent = %agent_id, error = %e, "failed to read pending proposals");
-                return;
-            }
-        };
-        let existing = session.pending_proposals_raw();
-        if existing.is_empty() {
-            return;
-        }
-        // Raw entries contradicted by a recorded resolution (legacy data)
-        // read as resolved and are dropped from the rebuilt list.
-        let resolutions = session.proposal_resolutions();
         // Newest carrying assistant row per proposal id in the post-swap
         // transcript (later rows overwrite earlier ones).
         let mut carriers: std::collections::HashMap<String, &str> =
@@ -11556,137 +12688,70 @@ impl Services {
                 }
             }
         }
-        let reconciled: Vec<intent_core::PendingProposal> = existing
-            .iter()
-            .filter(|entry| !resolutions.contains_key(&entry.proposal_id))
-            .filter_map(|entry| {
-                carriers
-                    .get(&entry.proposal_id)
-                    .map(|mid| intent_core::PendingProposal {
-                        proposal_id: entry.proposal_id.clone(),
-                        message_id: (*mid).to_string(),
-                    })
-            })
-            .collect();
-        if reconciled == existing {
-            return;
-        }
-        self.persist_pending_proposals(workspace_id, agent_id, &reconciled)
-            .await;
-    }
-
-    /// Shared persist+emit tail of the pending-proposals writers: atomic
-    /// single-key `json_set` (sibling metadata keys preserved) and, on
-    /// success, `agent:updated` carrying the new list so clients re-read the
-    /// `AgentLite` projection. Callers hold the per-agent mutation lock and
-    /// have already established the list changed. Returns `true` only when
-    /// the write committed; a failure is logged and swallowed.
-    async fn persist_pending_proposals(
-        &self,
-        workspace_id: &WorkspaceId,
-        agent_id: &AgentId,
-        proposals: &[intent_core::PendingProposal],
-    ) -> bool {
-        self.persist_pending_proposals_with(workspace_id, agent_id, proposals, None)
-            .await
-    }
-
-    /// [`Services::persist_pending_proposals`], optionally also rewriting the
-    /// `(proposalResolutions, proposalCreatedWorkspaces)` maps AFTER the
-    /// pending list (re-recording a resolved id drops its stale outcome). The
-    /// map writes are best-effort: a failure is logged, the pending write
-    /// still counts as committed, and the event carries only what persisted.
-    async fn persist_pending_proposals_with(
-        &self,
-        workspace_id: &WorkspaceId,
-        agent_id: &AgentId,
-        proposals: &[intent_core::PendingProposal],
-        cleared: Option<(
-            serde_json::Map<String, Value>,
-            serde_json::Map<String, Value>,
-        )>,
-    ) -> bool {
-        let value = match serde_json::to_string(proposals) {
-            Ok(value) => value,
-            Err(e) => {
-                tracing::warn!(agent = %agent_id, error = %e, "failed to serialize pending proposals");
-                return false;
+        let reconcile = |session: &AgentSession| {
+            let existing = session.pending_proposals_raw();
+            if existing.is_empty() {
+                return None;
             }
+            // Raw entries contradicted by a recorded resolution (legacy
+            // data) read as resolved and are dropped from the rebuilt list.
+            let resolutions = session.proposal_resolutions();
+            let reconciled: Vec<intent_core::PendingProposal> = existing
+                .iter()
+                .filter(|entry| !resolutions.contains_key(&entry.proposal_id))
+                .filter_map(|entry| {
+                    carriers
+                        .get(&entry.proposal_id)
+                        .map(|mid| intent_core::PendingProposal {
+                            proposal_id: entry.proposal_id.clone(),
+                            message_id: (*mid).to_string(),
+                        })
+                })
+                .collect();
+            (reconciled != existing).then(|| pending_proposals_write(&reconciled))
         };
-        match self
-            .store
-            .set_agent_session_metadata_key_json(
-                workspace_id,
-                agent_id,
-                intent_core::PENDING_PROPOSALS_KEY,
-                &value,
-                &now_iso(),
-            )
+        if let Err(e) = self
+            .edit_agent_metadata_announced(workspace_id, agent_id, reconcile)
             .await
         {
-            Ok(()) => {
-                let mut payload = json!({
-                    "agentId": agent_id.0,
-                    "pendingProposals": proposals,
-                });
-                if let Some((resolutions, created)) = cleared {
-                    if self
-                        .persist_proposal_maps(workspace_id, agent_id, &resolutions, &created)
-                        .await
-                    {
-                        payload["proposalResolutions"] = Value::Object(resolutions);
-                        payload["proposalCreatedWorkspaces"] = Value::Object(created);
-                    }
-                }
-                self.publish_agent_mutation_event(workspace_id, agent_id, AGENT_UPDATED, payload)
-                    .await;
-                true
-            }
-            Err(e) => {
-                tracing::warn!(agent = %agent_id, error = %e, "failed to persist pending proposals");
-                false
-            }
+            tracing::warn!(agent = %agent_id, error = %e, "failed to persist pending proposals");
         }
     }
 
-    /// Write the `proposalResolutions` and `proposalCreatedWorkspaces` maps
-    /// (two atomic single-key `json_set`s, resolutions first). Callers hold
-    /// the per-agent mutation lock. Returns `true` only when both committed;
-    /// a failure is logged and swallowed.
-    async fn persist_proposal_maps(
+    /// `agent.resolveProposal` for a proposal no longer pending: idempotent
+    /// success echoing the persisted outcome when it was resolved (no
+    /// rewrite, no duplicate notice), `NotFound` when the id was never
+    /// tracked. Self-heals legacy metadata that still lists a resolved id as
+    /// pending (it already reads as resolved) by dropping the stale raw
+    /// entries — best-effort, no notice, since the outcome was recorded
+    /// earlier.
+    async fn resolved_proposal_outcome(
         &self,
         workspace_id: &WorkspaceId,
         agent_id: &AgentId,
-        resolutions: &serde_json::Map<String, Value>,
-        created: &serde_json::Map<String, Value>,
-    ) -> bool {
-        for (key, map) in [
-            (intent_core::PROPOSAL_RESOLUTIONS_KEY, resolutions),
-            (intent_core::PROPOSAL_CREATED_WORKSPACES_KEY, created),
-        ] {
-            let value = match serde_json::to_string(map) {
-                Ok(value) => value,
-                Err(e) => {
-                    tracing::warn!(agent = %agent_id, key, error = %e, "failed to serialize proposal map");
-                    return false;
-                }
-            };
-            if let Err(e) = self
-                .store
-                .set_agent_session_metadata_key_json(
-                    workspace_id,
-                    agent_id,
-                    key,
-                    &value,
-                    &now_iso(),
-                )
-                .await
-            {
-                tracing::warn!(agent = %agent_id, key, error = %e, "failed to persist proposal map");
-                return false;
-            }
+        proposal_id: &str,
+    ) -> Result<Value> {
+        let session = self.store.get_agent_session_summary(agent_id).await?;
+        let resolutions = session.proposal_resolutions();
+        let Some(existing) = resolutions.get(proposal_id).and_then(Value::as_str) else {
+            return Err(Error::NotFound(format!("proposal {proposal_id}")));
+        };
+        let heal = |session: &AgentSession| {
+            let pending = session.pending_proposals();
+            (session.pending_proposals_raw().len() != pending.len())
+                .then(|| pending_proposals_write(&pending))
+        };
+        if let Err(e) = self
+            .edit_agent_metadata_announced(workspace_id, agent_id, heal)
+            .await
+        {
+            tracing::warn!(agent = %agent_id, error = %e, "failed to persist pending proposals");
         }
-        true
+        Ok(json!({
+            "success": true,
+            "proposalId": proposal_id,
+            "outcome": existing,
+        }))
     }
 
     /// Re-derive the pending-questions marker after a transcript swap that
@@ -11822,98 +12887,42 @@ impl Services {
         }
         // Idempotency for the notice below: a repeat dismissal of the same
         // messageId re-persists the marker (harmless) but must NOT deliver a
-        // duplicate dismissal notice. The claim is atomic — a check-and-insert
-        // into the per-agent notice registry under one lock acquisition — so
-        // concurrent dismissals of the same id race to a single winner, and
-        // the registry remembers OLDER ids the single-slot persisted marker
-        // has since been overwritten by (A -> B -> A). The persisted marker
-        // still short-circuits ids dismissed before a daemon restart.
-        let already_dismissed = {
-            let persisted = session.dismissed_questions_message_id() == Some(message_id.as_str());
-            let mut guard = self
-                .dismissal_notices_sent
-                .lock()
-                .expect("dismissal notice registry poisoned");
-            let claimed = !guard
-                .entry(agent_id.clone())
-                .or_default()
-                .insert(message_id.clone());
-            persisted || claimed
+        // duplicate dismissal notice. The claim is a unique key in the store
+        // (`claim_dismissal_notice`, insert-or-ignore on (agent, messageId)),
+        // so concurrent dismissals of the same id race to a single winner in
+        // any number of processes, and an OLDER id the single-slot persisted
+        // marker has since been overwritten by (A -> B -> A) stays claimed,
+        // also across a restart. The persisted marker still short-circuits
+        // ids dismissed before the claims existed.
+        // The claim is held by a guard until the notice is delivered: an
+        // error, a failed delivery or a cancelled call releases it, so a
+        // retried dismissal still notifies.
+        let persisted = session.dismissed_questions_message_id() == Some(message_id.as_str());
+        let mut claim = if persisted {
+            None
+        } else {
+            DismissalNoticeClaim::claim(&self.store, &agent_id, &message_id).await?
         };
-        // Atomic single-key write (store-side `json_set`): sibling metadata
-        // keys — e.g. a concurrently-advanced `lastSeenMessageId`
-        // (`agent.markSeen`) — are preserved rather than clobbered by a
-        // whole-column replacement, non-object metadata is preserved under
-        // `priorNonObjectMetadata` (monorepo#751 review), and only
-        // `metadata`+`updated_at` are touched so the stored `system_prompt`
-        // (absent from the summary projection above) survives. Unconditional
-        // (no CAS guard): the last dismissal wins, matching the single-slot
-        // marker semantics.
-        if let Err(e) = self
-            .store
-            .set_agent_session_metadata_key(
-                &workspace_id,
-                &agent_id,
-                intent_core::DISMISSED_QUESTIONS_MESSAGE_ID_KEY,
-                &message_id,
-                None,
-                Some(&now_iso()),
-            )
-            .await
-        {
+        // The dismissal marker and its self-contained `agent:updated`
+        // (monorepo#3180) commit in one store transaction that reads the
+        // session: sibling metadata keys (a concurrently-advanced
+        // `lastSeenMessageId`) are kept, and the event carries the
+        // pending-questions marker as stored at that commit, so clients can
+        // re-derive the pending set from this one event in commit order.
+        // Same projection rule as `AgentLite`: present when the marker was
+        // ever written (the empty string is the authoritative clear),
+        // omitted for legacy marker-less sessions. Unconditional: the last
+        // dismissal wins, matching the single-slot marker semantics.
+        let dismissed = self
+            .persist_questions_dismissal(&workspace_id, &agent_id, &message_id, false)
+            .await;
+        if let Err(e) = dismissed {
             // Release the notice claim so a retried dismissal (after this
             // store failure) still delivers the notice.
-            if !already_dismissed {
-                let mut guard = self
-                    .dismissal_notices_sent
-                    .lock()
-                    .expect("dismissal notice registry poisoned");
-                if let Some(sent) = guard.get_mut(&agent_id) {
-                    sent.remove(&message_id);
-                }
+            if let Some(claim) = claim.take() {
+                claim.release().await;
             }
             return Err(e);
-        }
-        // Self-contained event (monorepo#3180): carry the session's
-        // pending-questions marker alongside the dismissal marker so clients
-        // can re-derive the pending set from this one event without an extra
-        // `agent.get` round-trip. Same projection rule as `AgentLite`:
-        // present when the marker was ever written (the empty string is the
-        // authoritative clear), omitted for legacy marker-less sessions. The
-        // marker is RE-READ and the event published under the per-agent
-        // mutation lock — marker set/clear paths hold that lock across their
-        // write + event, so the value emitted here is coherent with the event
-        // order a client observes; the top-of-op snapshot could be stale by
-        // emit time and would let a client re-derive an already-cleared set
-        // (PR #1496 review).
-        {
-            let lock = self.pending_question_mutation_locks.lock_for(&agent_id);
-            let _guard = lock.lock().await;
-            let marker_session = match self.store.get_agent_session_summary(&agent_id).await {
-                Ok(fresh) => fresh,
-                Err(e) => {
-                    // Best-effort: the dismissal marker is already persisted,
-                    // so keep the event flowing with the top-of-op snapshot
-                    // rather than failing the dismissal.
-                    tracing::warn!(
-                        agent = %agent_id,
-                        error = %e,
-                        "failed to re-read pending-questions marker for dismiss event"
-                    );
-                    session
-                }
-            };
-            let mut event_data = json!({
-                "agentId": agent_id.0,
-                "dismissedQuestionsMessageId": message_id,
-            });
-            if marker_session.pending_questions_marker_written() {
-                event_data["pendingQuestionsMessageId"] = json!(marker_session
-                    .pending_questions_message_id()
-                    .unwrap_or_default());
-            }
-            self.publish_agent_mutation_event(&workspace_id, &agent_id, AGENT_UPDATED, event_data)
-                .await;
         }
         // Dismissing the questions resolves the pending marker, which can
         // retire the workspace's needs_attention displayStatus (§6.5 step 0):
@@ -11928,9 +12937,15 @@ impl Services {
         // or lost are skipped, so a repeat dismissal sends no duplicate notices.
         self.decline_secret_requests_on_message(&workspace_id, &agent_id, &message_id)
             .await;
-        if !already_dismissed {
-            self.notify_questions_dismissed(&workspace_id, &agent_id, &message_id)
-                .await;
+        if let Some(claim) = claim.take() {
+            if self
+                .notify_questions_dismissed(&workspace_id, &agent_id, &message_id)
+                .await
+            {
+                claim.keep();
+            } else {
+                claim.release().await;
+            }
         }
         // Kick the drain so entries parked for other reasons (busy race,
         // notice enqueued above) resume without waiting for the next
@@ -11944,6 +12959,138 @@ impl Services {
             "success": true,
             "dismissedQuestionsMessageId": message_id,
         }))
+    }
+
+    /// Persist the dismissal marker for `message_id` together with its
+    /// self-contained `agent:updated` (one store transaction; see
+    /// [`Services::agent_dismiss_questions_op`]), under the per-agent
+    /// pending-question mutation lock. With `only_if_pending`, nothing is
+    /// written (`Ok(false)`) unless `message_id` is still the pending marker
+    /// at commit time, so a stale read cannot overwrite a newer set's state.
+    async fn persist_questions_dismissal(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        message_id: &str,
+        only_if_pending: bool,
+    ) -> Result<bool> {
+        let lock = self.pending_question_mutation_locks.lock_for(agent_id);
+        let _guard = lock.lock().await;
+        let dismiss = |session: &AgentSession| {
+            if only_if_pending
+                && session.pending_questions_marker_written()
+                && session.pending_questions_message_id() != Some(message_id)
+            {
+                return None;
+            }
+            let mut data = json!({ "dismissedQuestionsMessageId": message_id });
+            if session.pending_questions_marker_written() {
+                data["pendingQuestionsMessageId"] =
+                    json!(session.pending_questions_message_id().unwrap_or_default());
+            }
+            Some((
+                MetadataKeys::default().set_metadata_key(
+                    intent_core::DISMISSED_QUESTIONS_MESSAGE_ID_KEY,
+                    json!(message_id),
+                ),
+                data,
+            ))
+        };
+        self.edit_agent_metadata_announced(workspace_id, agent_id, dismiss)
+            .await
+    }
+
+    /// `ws.app.question.list` (PROTOCOL §5.5): the caller's own pending
+    /// structured questions. `queued` ones were asked earlier in this turn and
+    /// wait for the turn-end drain; `shown` ones sit on the pending question
+    /// message (`messageId`) awaiting an answer or dismissal.
+    pub(crate) async fn agent_question_list_op(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> Result<Value> {
+        self.require_own_session(&workspace_id, &agent_id).await?;
+        let shown = self.try_pending_question_message(&agent_id).await?;
+        let mut questions: Vec<Value> = shown
+            .as_ref()
+            .and_then(|msg| msg.content.as_array())
+            .into_iter()
+            .flatten()
+            .filter(|b| {
+                b.pointer("/resource/mimeType").and_then(Value::as_str)
+                    == Some(intent_acp::mcp_server::QUESTION_RESOURCE_MIME_TYPE)
+            })
+            .filter_map(|b| b.pointer("/resource/text").and_then(Value::as_str))
+            .map(|text| question_list_entry(text, "shown"))
+            .collect();
+        questions.extend(
+            self.turn_attachments
+                .pending_by_mime(
+                    &agent_id,
+                    intent_acp::mcp_server::QUESTION_RESOURCE_MIME_TYPE,
+                )
+                .iter()
+                .map(|a| question_list_entry(&a.text, "queued")),
+        );
+        let mut out = json!({ "ok": true, "questions": questions });
+        if let Some(msg) = shown {
+            out["messageId"] = json!(msg.id);
+        }
+        Ok(out)
+    }
+
+    /// `ws.app.question.dismiss` (PROTOCOL §5.5): withdraw ALL of the caller's
+    /// pending structured questions — drop the ones queued in this turn and
+    /// write the existing dismissal marker on the shown set, so clients hide
+    /// the cards on the same `agent:updated` a user Dismiss emits. The agent
+    /// withdrew them itself, so no questions-dismissed notice is delivered and
+    /// the message's secret requests stay pending; the notice claim is taken
+    /// so a later stale user Dismiss of the same set stays silent too.
+    pub(crate) async fn agent_question_dismiss_op(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> Result<Value> {
+        self.require_own_session(&workspace_id, &agent_id).await?;
+        let mut dismissed = self.turn_attachments.remove_by_mime(
+            &agent_id,
+            intent_acp::mcp_server::QUESTION_RESOURCE_MIME_TYPE,
+        );
+        let shown = self.try_pending_question_message(&agent_id).await?;
+        let mut out = json!({ "ok": true });
+        if let Some(msg) = shown {
+            self.park_pending_marker_mutation("model-dismiss", &msg.id)
+                .await;
+            if !self
+                .persist_questions_dismissal(&workspace_id, &agent_id, &msg.id, true)
+                .await?
+            {
+                out["dismissed"] = json!(dismissed);
+                return Ok(out);
+            }
+            if let Err(e) = self.store.claim_dismissal_notice(&agent_id, &msg.id).await {
+                tracing::warn!(agent_id = %agent_id, error = %e, "model question dismissal: notice claim failed");
+            }
+            self.maybe_emit_display_status_changed(&workspace_id).await;
+            dismissed += question_block_count(&msg.content);
+            out["messageId"] = json!(msg.id);
+        }
+        out["dismissed"] = json!(dismissed);
+        Ok(out)
+    }
+
+    /// The caller's session must belong to `workspace_id` (`NotFound`
+    /// otherwise — defense-in-depth against bare-id probes).
+    async fn require_own_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+    ) -> Result<()> {
+        let session = self.store.get_agent_session_summary(agent_id).await?;
+        if &session.workspace_id != workspace_id {
+            return Err(Error::NotFound(format!("agent session {agent_id}")));
+        }
+        Ok(())
     }
 
     /// `agent.markSeen` (PROTOCOL §5.5): persist the per-conversation seen
@@ -12000,7 +13147,16 @@ impl Services {
             if session.workspace_id != workspace_id {
                 return Err(Error::NotFound(format!("agent session {agent_id}")));
             }
+            let raw_marker = session
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get(intent_core::LAST_SEEN_MESSAGE_ID_KEY));
             let current = session.last_seen_message_id().map(str::to_string);
+            let expected_cas: Option<Option<&str>> = match raw_marker {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::String(s)) => Some(Some(s.as_str())),
+                Some(_) => None,
+            };
             if current.as_deref() == Some(message_id.as_str()) {
                 // Already the persisted marker: no write, no duplicate event —
                 // the FE trigger is debounced but can still repeat.
@@ -12036,23 +13192,36 @@ impl Services {
             // `dismissedQuestionsMessageId` — are preserved; only
             // `metadata` is touched so the stored `system_prompt`
             // survives), conditioned on the marker still holding the value
-            // the gate above was computed against. `updated_at` is
-            // deliberately NOT refreshed: reading a conversation is not
+            // the gate above was computed against. For a malformed non-string
+            // marker, repair conditionally on the key still being non-string
+            // so a concurrent valid advance is never overwritten. `updated_at`
+            // is deliberately NOT refreshed: reading a conversation is not
             // activity, and a bump here would move the session's served
             // `lastActivity` and the derived workspace `lastActivity`,
             // re-sorting the workspace merely for being opened
             // (intent-hq/intent#1466).
-            let wrote = self
-                .store
-                .set_agent_session_metadata_key(
-                    &workspace_id,
-                    &agent_id,
-                    intent_core::LAST_SEEN_MESSAGE_ID_KEY,
-                    &message_id,
-                    Some(current.as_deref()),
-                    None,
-                )
-                .await?;
+            let wrote = if let Some(expected) = expected_cas {
+                self.store
+                    .set_agent_session_metadata_key(
+                        &workspace_id,
+                        &agent_id,
+                        intent_core::LAST_SEEN_MESSAGE_ID_KEY,
+                        &message_id,
+                        Some(expected),
+                        None,
+                    )
+                    .await?
+            } else {
+                self.store
+                    .set_agent_session_metadata_key_if_non_string(
+                        &workspace_id,
+                        &agent_id,
+                        intent_core::LAST_SEEN_MESSAGE_ID_KEY,
+                        &message_id,
+                        None,
+                    )
+                    .await?
+            };
             if !wrote {
                 // Marker moved underneath us: re-read and re-gate.
                 continue;
@@ -12124,12 +13293,13 @@ impl Services {
     /// is already gone. Fail-soft: delivery problems are logged, never
     /// surfaced to the RPC — the durable dismissal marker is the source of
     /// truth.
+    /// `false` when the notice could not be delivered.
     async fn notify_questions_dismissed(
         &self,
         workspace_id: &WorkspaceId,
         agent_id: &AgentId,
         dismissed_message_id: &str,
-    ) {
+    ) -> bool {
         let count = self
             .dismissed_question_count(agent_id, dismissed_message_id)
             .await;
@@ -12151,6 +13321,7 @@ impl Services {
                         }
                     }
                 }
+                true
             }
             Err(e) => {
                 tracing::warn!(
@@ -12158,6 +13329,7 @@ impl Services {
                     error = %e,
                     "questions-dismissed notice delivery failed"
                 );
+                false
             }
         }
     }
@@ -12192,6 +13364,32 @@ impl Services {
         detail: Option<String>,
         created_workspace_id: Option<WorkspaceId>,
     ) -> Result<Value> {
+        self.resolve_proposal_with_detail_cap(
+            workspace_id,
+            agent_id,
+            proposal_id,
+            outcome,
+            detail,
+            created_workspace_id,
+            MAX_DETAIL_LEN,
+        )
+        .await
+    }
+
+    /// [`Services::agent_resolve_proposal_op`] with a daemon-chosen `detail`
+    /// cap: the Assistant's approved `rpc-call` proposals report bounded
+    /// per-call results, which exceed the caller-supplied cap.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn resolve_proposal_with_detail_cap(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        proposal_id: String,
+        outcome: String,
+        detail: Option<String>,
+        created_workspace_id: Option<WorkspaceId>,
+        max_detail: usize,
+    ) -> Result<Value> {
         // The id is matched VERBATIM against the recorded pending entries —
         // recording preserves `applyToolCallId` / `preview.title` exactly as
         // proposed (including any incidental whitespace), so normalizing here
@@ -12213,14 +13411,14 @@ impl Services {
         let detail = detail
             .map(|d| d.trim().to_string())
             .filter(|d| !d.is_empty());
-        if detail.as_ref().is_some_and(|d| d.len() > MAX_DETAIL_LEN) {
+        if detail.as_ref().is_some_and(|d| d.len() > max_detail) {
             return Err(Error::InvalidParams(format!(
-                "detail exceeds maximum length of {MAX_DETAIL_LEN}"
+                "detail exceeds maximum length of {max_detail}"
             )));
         }
-        // Serialize with the pending-proposals writers (turn-end recording,
-        // transcript-swap reconciliation) so the remove-and-persist below
-        // cannot interleave with a concurrent list rewrite.
+        // Serialize with this process's pending-proposals writers; the
+        // remove-and-persist below reads and writes in one store
+        // transaction, so another process's list rewrite is never lost.
         let lock = self.pending_question_mutation_locks.lock_for(&agent_id);
         let _guard = lock.lock().await;
 
@@ -12230,32 +13428,14 @@ impl Services {
         if session.workspace_id != workspace_id {
             return Err(Error::NotFound(format!("agent session {agent_id}")));
         }
-        let pending = session.pending_proposals();
-        let entry = pending
-            .iter()
+        let Some(entry) = session
+            .pending_proposals()
+            .into_iter()
             .find(|p| p.proposal_id == proposal_id)
-            .cloned();
-        let mut resolutions = session.proposal_resolutions();
-        let Some(entry) = entry else {
-            // Not pending: idempotent success when already resolved (echo the
-            // persisted outcome — no rewrite, no duplicate notice), NotFound
-            // when the id was never tracked.
-            if let Some(existing) = resolutions.get(&proposal_id).and_then(Value::as_str) {
-                // Self-heal legacy metadata that still lists a resolved id
-                // as pending (it already reads as resolved): drop the stale
-                // raw entries — best-effort, no notice, since the outcome was
-                // recorded earlier.
-                if session.pending_proposals_raw().len() != pending.len() {
-                    self.persist_pending_proposals(&workspace_id, &agent_id, &pending)
-                        .await;
-                }
-                return Ok(json!({
-                    "success": true,
-                    "proposalId": proposal_id,
-                    "outcome": existing,
-                }));
-            }
-            return Err(Error::NotFound(format!("proposal {proposal_id}")));
+        else {
+            return self
+                .resolved_proposal_outcome(&workspace_id, &agent_id, &proposal_id)
+                .await;
         };
         // Resolve the human-readable title from the carrying message's
         // proposal resource block BEFORE mutating anything (best-effort —
@@ -12265,104 +13445,80 @@ impl Services {
             .await
             .unwrap_or_else(|| proposal_id.clone());
 
-        let remaining: Vec<intent_core::PendingProposal> = pending
-            .iter()
-            .filter(|p| p.proposal_id != proposal_id)
-            .cloned()
-            .collect();
-        let remaining_json = serde_json::to_string(&remaining)
-            .map_err(|e| Error::Internal(format!("serialize pending proposals: {e}")))?;
-        resolutions.insert(proposal_id.clone(), json!(outcome));
-        // Retention cap: evict the OLDEST entries (the map is
-        // insertion-ordered — serde_json's `preserve_order` rides the
-        // workspace dependency tree) so the persisted blob and the AgentLite
-        // projection lifting it into hot list payloads stay bounded.
-        while resolutions.len() > MAX_PROPOSAL_RESOLUTIONS {
-            let Some(oldest) = resolutions.keys().next().cloned() else {
-                break;
-            };
-            resolutions.shift_remove(&oldest);
-        }
-        let resolutions_json = serde_json::to_string(&resolutions)
-            .map_err(|e| Error::Internal(format!("serialize proposal resolutions: {e}")))?;
-        // The created-workspace map follows the resolutions map: an applied
-        // create records (or replaces) its workspace, an applied resolution
-        // WITHOUT an id keeps any existing link — a client
-        // `agent.resolveProposal` retry after a partially failed
-        // origin-resolve wrote the link must not drop it — a dismissal drops
-        // the link, and entries whose resolution was evicted go with it.
-        let previous_created = session.proposal_created_workspaces();
-        let mut created_workspaces = previous_created.clone();
-        if outcome == PROPOSAL_OUTCOME_APPLIED {
-            if let Some(created) = created_workspace_id.as_ref() {
-                created_workspaces.insert(proposal_id.clone(), json!(created.as_str()));
+        // The pending list, the outcome and the created-workspace link are
+        // written together, with their event, from the session as stored in
+        // the transaction: no window where the entry reads as neither
+        // pending nor resolved, and no other writer's change is lost.
+        let resolve = |session: &AgentSession| {
+            let pending = session.pending_proposals();
+            if !pending.iter().any(|p| p.proposal_id == proposal_id) {
+                // Resolved or dropped by another writer since the read above.
+                return None;
             }
-        } else {
-            created_workspaces.shift_remove(&proposal_id);
-        }
-        created_workspaces.retain(|id, _| resolutions.contains_key(id));
-        let created_changed = created_workspaces != previous_created;
-        // Persist the resolution FIRST (it doubles as the durable idempotency
-        // marker), then shrink the pending list. A failure between the two
-        // writes leaves the entry listed pending WITH its outcome recorded:
-        // it already reads as resolved (`AgentSession::pending_proposals`),
-        // the RPC errors, and a retry takes the idempotent path, which drops
-        // the stale entry. No notice was sent (the notice follows both
-        // writes), so none can duplicate; that rare retry delivers none
-        // either — the persisted outcome stays the source of truth, as for a
-        // failed notice delivery. The reverse order could
-        // permanently lose the resolution: pending entry gone, no recorded
-        // outcome, every retry NotFound.
-        if created_changed {
-            let created_json = serde_json::to_string(&created_workspaces).map_err(|e| {
-                Error::Internal(format!("serialize proposal created workspaces: {e}"))
-            })?;
-            self.store
-                .set_agent_session_metadata_key_json(
-                    &workspace_id,
-                    &agent_id,
-                    intent_core::PROPOSAL_CREATED_WORKSPACES_KEY,
-                    &created_json,
-                    &now_iso(),
-                )
-                .await?;
-        }
-        self.store
-            .set_agent_session_metadata_key_json(
-                &workspace_id,
-                &agent_id,
-                intent_core::PROPOSAL_RESOLUTIONS_KEY,
-                &resolutions_json,
-                &now_iso(),
-            )
-            .await?;
-        self.store
-            .set_agent_session_metadata_key_json(
-                &workspace_id,
-                &agent_id,
-                intent_core::PENDING_PROPOSALS_KEY,
-                &remaining_json,
-                &now_iso(),
-            )
-            .await?;
-        // Always carry the CURRENT created-workspace map (empty when
-        // cleared), not only when this invocation wrote it: a retry after a
-        // partial failure reads the already-persisted map, so the first
-        // successful event would otherwise omit the link and hydrated
-        // clients that consume these fields directly (skipping `agent.get`)
-        // would show the card applied without its workspace link.
-        self.publish_agent_mutation_event(
-            &workspace_id,
-            &agent_id,
-            AGENT_UPDATED,
-            json!({
-                "agentId": agent_id.0,
+            let remaining: Vec<intent_core::PendingProposal> = pending
+                .into_iter()
+                .filter(|p| p.proposal_id != proposal_id)
+                .collect();
+            let mut resolutions = session.proposal_resolutions();
+            resolutions.insert(proposal_id.clone(), json!(outcome));
+            // Retention cap: evict the OLDEST entries (the map is
+            // insertion-ordered — serde_json's `preserve_order` rides the
+            // workspace dependency tree) so the persisted blob and the
+            // AgentLite projection lifting it into hot list payloads stay
+            // bounded.
+            while resolutions.len() > MAX_PROPOSAL_RESOLUTIONS {
+                let Some(oldest) = resolutions.keys().next().cloned() else {
+                    break;
+                };
+                resolutions.shift_remove(&oldest);
+            }
+            // The created-workspace map follows the resolutions map: an
+            // applied create records (or replaces) its workspace, an applied
+            // resolution WITHOUT an id keeps any existing link — a client
+            // `agent.resolveProposal` retry after a partially failed
+            // origin-resolve wrote the link must not drop it — a dismissal
+            // drops the link, and entries whose resolution was evicted go
+            // with it.
+            let mut created_workspaces = session.proposal_created_workspaces();
+            if outcome == PROPOSAL_OUTCOME_APPLIED {
+                if let Some(created) = created_workspace_id.as_ref() {
+                    created_workspaces.insert(proposal_id.clone(), json!(created.as_str()));
+                }
+            } else {
+                created_workspaces.shift_remove(&proposal_id);
+            }
+            created_workspaces.retain(|id, _| resolutions.contains_key(id));
+            // Always carry the CURRENT created-workspace map (empty when
+            // cleared): hydrated clients consume these fields directly
+            // (skipping `agent.get`), so an event without the link would
+            // show the card applied without its workspace link.
+            let data = json!({
                 "pendingProposals": remaining,
                 "proposalResolutions": resolutions,
-                "proposalCreatedWorkspaces": Value::Object(created_workspaces),
-            }),
-        )
-        .await;
+                "proposalCreatedWorkspaces": created_workspaces,
+            });
+            Some((
+                MetadataKeys::default()
+                    .set_metadata_key(
+                        intent_core::PROPOSAL_CREATED_WORKSPACES_KEY,
+                        Value::Object(created_workspaces),
+                    )
+                    .set_metadata_key(
+                        intent_core::PROPOSAL_RESOLUTIONS_KEY,
+                        Value::Object(resolutions),
+                    )
+                    .set_metadata_key(intent_core::PENDING_PROPOSALS_KEY, json!(remaining)),
+                data,
+            ))
+        };
+        if !self
+            .edit_agent_metadata_announced(&workspace_id, &agent_id, resolve)
+            .await?
+        {
+            return self
+                .resolved_proposal_outcome(&workspace_id, &agent_id, &proposal_id)
+                .await;
+        }
         // Deliver the proposal-resolved system notice — fail-soft, the
         // persisted resolution is the source of truth.
         self.notify_proposal_resolved(
@@ -12743,17 +13899,32 @@ impl Services {
                 return Err(Error::NotFound(format!("agent session {session_id}")));
             }
         }
-        let stats =
-            if let Some(cli) = fetch_session_stats(self.auggie_bin.clone(), &session_id).await {
-                cli
-            } else {
-                let (message_count, tool_count) = transcript_counts(&session.messages);
-                SessionStats {
-                    credits_used: None,
-                    message_count,
-                    tool_count,
-                }
-            };
+        let is_auggie =
+            crate::agent_session::resolve_base_provider_id(session.provider.as_deref(), None)
+                .as_deref()
+                == Some("auggie");
+        let cli_stats = if is_auggie {
+            match session
+                .acp_session_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+            {
+                Some(acp_id) => fetch_session_stats(self.auggie_bin.clone(), acp_id).await,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let stats = if let Some(cli) = cli_stats {
+            cli
+        } else {
+            let (message_count, tool_count) = transcript_counts(&session.messages);
+            SessionStats {
+                credits_used: None,
+                message_count,
+                tool_count,
+            }
+        };
         self.cache_and_emit_session_stats(&session, &stats).await;
         Ok(json!({ "stats": stats }))
     }
@@ -13150,17 +14321,43 @@ impl Services {
         let caller = caller.clone();
         let gate = self.attention_mutation_gates.for_agent(&caller);
         let _guard = gate.lock().await;
-        if !self
-            .store
-            .clear_blocker_request_if_matches(
-                &workspace_id,
-                &caller,
-                blocker_reason,
-                saved_at,
-                &now_iso(),
-            )
-            .await?
-        {
+        // The clear and its `agent:updated` commit together: a raise in
+        // another process lands wholly before or after them in the log.
+        let plan = self.agent_event_plan(&workspace_id).await;
+        let cleared_event = || attention_cleared_event(&workspace_id, &caller);
+        let cleared = match &plan {
+            Some(plan) => {
+                let build = |cleared: &bool| {
+                    Ok(if *cleared {
+                        plan.appendable(vec![cleared_event()])
+                    } else {
+                        Vec::new()
+                    })
+                };
+                self.store
+                    .clear_blocker_request_if_matches_with_events(
+                        &workspace_id,
+                        &caller,
+                        blocker_reason,
+                        saved_at,
+                        &now_iso(),
+                        intent_store::TxEvents::new(&build, plan.hand_off()),
+                    )
+                    .await?
+            }
+            None => {
+                self.store
+                    .clear_blocker_request_if_matches(
+                        &workspace_id,
+                        &caller,
+                        blocker_reason,
+                        saved_at,
+                        &now_iso(),
+                    )
+                    .await?
+            }
+        };
+        if !cleared {
             return Ok(false);
         }
         // Retire this blocker and older blocker raises only. Discussions
@@ -13176,13 +14373,9 @@ impl Services {
                 }
             }
         }
-        self.publish_agent_mutation_event(
-            &workspace_id,
-            &caller,
-            intent_core::events::AGENT_UPDATED,
-            json!({ "agentId": caller.0, "attentionRequestCleared": true }),
-        )
-        .await;
+        if plan.is_none() {
+            crate::publish_event(self.event_bus.as_ref(), cleared_event()).await;
+        }
         // Read the current task, then condition its write on both that
         // revision and the session link in one SQLite statement. A note
         // transition or a session-only relink wins before the write.
@@ -13373,6 +14566,7 @@ impl Services {
         self.store
             .set_attention_request(&workspace_id, &caller, &kind, &reason, &saved_at)
             .await?;
+        self.park_write_step("attention_raise").await;
         // The attention payload rides both the surfacing events and the
         // (always-immediate) parent/watcher wakes below. `parentAgentId` is
         // present only for delegated callers — OMITTED entirely (never
@@ -13600,17 +14794,16 @@ impl Services {
             .get("kind")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        self.publish_agent_mutation_event(
-            workspace_id,
-            caller,
-            intent_core::events::AGENT_UPDATED,
-            json!({
-                "agentId": caller.0,
-                "attentionRequestKind": kind,
-                "attentionRequestTimestamp": saved_at,
-            }),
-        )
-        .await;
+        if self
+            .surface_attention_update(workspace_id, caller, kind, saved_at)
+            .await
+            == intent_store::AttentionRequestState::Cleared
+        {
+            // Cleared since the raise (a user delivery or a resolve, in any
+            // process): a superseded notice must not re-arm client
+            // attention, as the turn-end flush already rules.
+            return;
+        }
         let notice_content = json!([{
             "type": "text",
             "text": reason,
@@ -13648,6 +14841,132 @@ impl Services {
         // Schedule debounced lastActivity event (§10.1).
         self.schedule_last_activity_event(workspace_id.clone());
         self.maybe_emit_display_status_changed(workspace_id).await;
+    }
+
+    /// Clear `agent_id`'s pending attention request, appending its
+    /// `agent:updated { attentionRequestCleared }` in the same store
+    /// transaction (a raise in another process lands wholly before or after
+    /// it in the log). Returns whether a request was pending.
+    ///
+    /// # Errors
+    ///
+    /// The store's (`NotFound` for an unknown session or workspace
+    /// mismatch).
+    pub(crate) async fn clear_attention_request_announced(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+    ) -> Result<bool> {
+        // Every turn start comes here: keep the plan and the write off the
+        // turn's stack (`crate::stack_frame`).
+        crate::stack_frame::boxed_await(|| async {
+            let plan = self.agent_event_plan(workspace_id).await;
+            let Some(plan) = plan else {
+                let cleared = self
+                    .store
+                    .clear_attention_request(workspace_id, agent_id, &now_iso())
+                    .await?;
+                if cleared {
+                    crate::publish_event(
+                        self.event_bus.as_ref(),
+                        attention_cleared_event(workspace_id, agent_id),
+                    )
+                    .await;
+                }
+                return Ok(cleared);
+            };
+            let build = |cleared: &bool| {
+                Ok(if *cleared {
+                    plan.appendable(vec![attention_cleared_event(workspace_id, agent_id)])
+                } else {
+                    Vec::new()
+                })
+            };
+            self.store
+                .clear_attention_request_with_events(
+                    workspace_id,
+                    agent_id,
+                    &now_iso(),
+                    intent_store::TxEvents::new(&build, plan.hand_off()),
+                )
+                .await
+        })
+        .await
+    }
+
+    /// The `agent:updated` that surfaces the attention request raised at
+    /// `saved_at`, appended in a store transaction that reads the request
+    /// ([`intent_store::Store::surface_attention_request`]), and only while
+    /// it is still the pending request: a clear or a newer raise in another
+    /// process then commits wholly before or after it, so the log's last
+    /// attention event matches the row. Returns where the request stands. A
+    /// store failure publishes nothing (the stored fields still surface
+    /// through list/get reads) and reads as superseded, so the notice still
+    /// goes out but no event can re-arm a request another process cleared.
+    async fn surface_attention_update(
+        &self,
+        workspace_id: &WorkspaceId,
+        caller: &AgentId,
+        kind: &str,
+        saved_at: &str,
+    ) -> intent_store::AttentionRequestState {
+        use intent_store::AttentionRequestState as State;
+        let event = || {
+            agent_mutation_event(
+                workspace_id,
+                caller,
+                intent_core::events::AGENT_UPDATED,
+                json!({
+                    "agentId": caller.0,
+                    "attentionRequestKind": kind,
+                    "attentionRequestTimestamp": saved_at,
+                }),
+            )
+        };
+        let surfaced = match self.agent_event_plan(workspace_id).await {
+            Some(plan) => {
+                let build = |state: &State| {
+                    Ok(if *state == State::Current {
+                        plan.appendable(vec![event()])
+                    } else {
+                        Vec::new()
+                    })
+                };
+                self.store
+                    .surface_attention_request(
+                        workspace_id,
+                        caller,
+                        saved_at,
+                        intent_store::TxEvents::new(&build, plan.hand_off()),
+                    )
+                    .await
+            }
+            None => match self.store.get_agent_session_summary(caller).await {
+                Ok(session) => {
+                    let state = match session.attention_request_kind {
+                        None => State::Cleared,
+                        Some(_)
+                            if session.attention_request_timestamp.as_deref() == Some(saved_at) =>
+                        {
+                            State::Current
+                        }
+                        Some(_) => State::Superseded,
+                    };
+                    if state == State::Current {
+                        crate::publish_event(self.event_bus.as_ref(), event()).await;
+                    }
+                    Ok(state)
+                }
+                Err(e) => Err(e),
+            },
+        };
+        match surfaced {
+            Ok(state) => state,
+            Err(e) => {
+                tracing::warn!(agent = %caller.0, error = %e, "attention surfacing: request read failed");
+                State::Superseded
+            }
+        }
     }
 
     /// Turn-end flush of the mid-turn attention raises: if `agent_id` holds
@@ -13781,6 +15100,17 @@ impl Services {
         if input.isolation.as_deref() == Some("cow") {
             return Err(Error::IsolationRemoved);
         }
+        // `isolated: true` is not the retired `isolation` selector: the two
+        // together are refused (nodes.md "Isolated sub-agents").
+        let any_isolated = input.isolated == Some(true)
+            || input.tasks.as_ref().is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    matches!(entry, intent_core::BatchTaskEntry::Options(opts) if opts.isolated == Some(true))
+                })
+            });
+        if any_isolated && input.isolation.is_some() {
+            return Err(Error::IsolatedConflict("isolation"));
+        }
         // `greedy` was a batch-level conflict override; it is REMOVED. Any
         // supplied value — `true`, `false`, or an explicit `null` — rejects
         // on BOTH forms (the check sits before the batch routing so a
@@ -13891,23 +15221,25 @@ impl Services {
             .as_deref()
             .and_then(first_nonempty)
             .or_else(|| task_text_msg.clone());
-        // Collaborator sender preamble (multiplayer): `agentInstructions` /
-        // `taskText` are caller-supplied free text that reaches the child's
-        // model verbatim, so a collaborator's text is annotated like every
-        // other human-authored front door — BEFORE the TASK-C wrapper below,
-        // so the preamble heads the first message. The task-note fallback is
-        // note content, not the caller's text, and stays byte-identical; the
-        // helper is a no-op for owner / administrator / agent / absent callers.
-        // The same caller-supplied text also carries the caller's principal
-        // stamp (`fromPrincipalId`, exactly what the `agent.sendMessage` front
-        // door stamps) so the served row's author resolves to the sender, not
-        // the workspace owner; the note-content fallback is left unstamped.
-        let mut message_metadata = None;
-        if let Some(text) = message.as_mut() {
-            self.annotate_collaborator_sender(&workspace_id, text)
-                .await?;
-            message_metadata = crate::principal_ops::stamp_principal_attribution(None)?;
-        }
+        // The kickoff names its full sender BEFORE the TASK-C wrapper below,
+        // so a person's preamble heads the first message. An agent's
+        // delegation is from the delegating parent, a person's from that
+        // person (instructions or note fallback alike). Only a person's own
+        // `agentInstructions` / `taskText` get the preamble: the task-note
+        // fallback is note content.
+        let sender = crate::principal_ops::TurnSender::delegation(parent_agent_id.as_ref());
+        let text = match message.as_mut() {
+            Some(text) => crate::principal_ops::TurnText::Caller(text),
+            None => crate::principal_ops::TurnText::Derived,
+        };
+        let message_metadata = self
+            .attribute_turn_sender(
+                &sender,
+                crate::principal_ops::TurnTarget::Workspace(&workspace_id),
+                text,
+                None,
+            )
+            .await?;
         // Load the linked task note whenever the delegation names one: the
         // note's title/body feeds the message fallback, the child name
         // derivation, and the TASK-C reference preamble that prefixes the
@@ -14095,7 +15427,7 @@ impl Services {
                         services.ensure_provider_available_for(
                             "agent.delegate",
                             provider_param,
-                            &services.effective_settings().providers,
+                            &services.effective_settings(),
                         )?;
                     }
                     Some(provider_param.to_string())
@@ -14195,6 +15527,7 @@ impl Services {
             // does not set `nameExplicitlySet` at delegate-time creation.
             name_explicitly_set: Some(false),
             placement: input.placement.clone(),
+            isolated: input.isolated,
             ..AgentCreateExtra::default()
         };
         let created = self
@@ -14558,7 +15891,7 @@ impl Services {
                 self.ensure_provider_available_for(
                     "agent.delegate",
                     provider_param,
-                    &self.effective_settings().providers,
+                    &self.effective_settings(),
                 )?;
             }
         }
@@ -14684,6 +16017,7 @@ impl Services {
                         placement: opts
                             .and_then(|o| o.placement.clone())
                             .or_else(|| input.placement.clone()),
+                        isolated: opts.and_then(|o| o.isolated).or(input.isolated),
                         ..Default::default()
                     };
                     match Box::pin(self.agent_delegate_op(
@@ -14726,7 +16060,7 @@ impl Services {
                     obj.insert(
                         "reason".into(),
                         json!(format!(
-                            "conflictsWith intersects the running/starting set ({}); delegate it individually to force it",
+                            "conflictsWith intersects the running/starting set ({}); delegate it individually to force it, with isolated: true to run it in parallel in its own checkout",
                             conflicts_with.join(", ")
                         )),
                     );
@@ -15129,24 +16463,13 @@ impl Services {
             return Ok(());
         }
         let target_id = &target_session.id;
-        match self
-            .agent_has_non_monitor_waiting_reason(target_session)
+        if self
+            .agent_waiting_reasons(
+                WaitingProbe::session(target_session),
+                WaitPolicy::IdleTargetWatch,
+            )
             .await
-        {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(e) => {
-                tracing::warn!(
-                    "idle-target watch guard: waiting-reason probe failed for {}: {e}",
-                    target_id.0
-                );
-                return Ok(());
-            }
-        }
-        if !self
-            .active_pr_monitors_for_agent(target_id)
-            .await
-            .is_empty()
+            .is_waiting()
         {
             return Ok(());
         }
@@ -15161,55 +16484,20 @@ impl Services {
         )))
     }
 
-    /// Every waiting reason [`Services::check_idle_target_watchable`] counts
-    /// EXCEPT active PR monitors: a ready-to-send queue entry, a busy
-    /// worker, an unresolved attention request, live outgoing completion
-    /// watches, live event subscriptions, pending structured questions, an
-    /// interrupted row, or active hooks. Shared with the PR-monitor
-    /// parent-takeover predicate (`pr_monitor.rs`), whose "the child has
-    /// nothing left to do but hold the monitor" test is exactly this set
-    /// being empty. The interrupted-row and hook probe failures are
-    /// propagated so each caller picks its own fail-open/fail-closed policy;
-    /// the pending-question probe keeps the convenience API's fail-open
-    /// `0`, so a fail-closed caller pre-checks with
-    /// [`Services::try_pending_question_count`].
+    /// Whether the PR-monitor parent takeover (`pr_monitor.rs`) finds the
+    /// child holding anything besides the PR monitor being taken over — the
+    /// [`WaitPolicy::PrMonitorTakeover`] set. A failed store probe counts as
+    /// waiting, so the takeover refuses on uncertainty.
     pub(crate) async fn agent_has_non_monitor_waiting_reason(
         &self,
         session: &AgentSession,
-    ) -> Result<bool> {
-        let agent_id = &session.id;
-        if self
-            .store
-            .script_monitor_pending_for_agent(agent_id)
-            .await?
-        {
-            return Ok(true);
-        }
-        if !self
-            .ports
-            .runtime()
-            .active_script_monitors_for_agent(self, agent_id)
-            .await
-            .is_empty()
-        {
-            return Ok(true);
-        }
-        if self.has_ready_to_send(agent_id)
-            || self.agent_is_busy(agent_id.clone())
-            || session.attention_request_kind.is_some()
-            || self.agent_is_waiting_on_agents(agent_id)
-            || !self.list_event_subscriptions_for_agent(agent_id).is_empty()
-            || self.pending_question_count(agent_id).await > 0
-            || self
-                .secret_vault
-                .has_pending(&session.workspace_id, agent_id)
-        {
-            return Ok(true);
-        }
-        if self.store.get_interrupted_agent(agent_id).await?.is_some() {
-            return Ok(true);
-        }
-        Ok(self.store.count_active_hooks_by_agent(agent_id).await? > 0)
+    ) -> bool {
+        self.agent_waiting_reasons(
+            WaitingProbe::session(session),
+            WaitPolicy::PrMonitorTakeover,
+        )
+        .await
+        .is_waiting()
     }
 
     /// The registration-time mutual-wait guard: rejects an explicit watch
@@ -15496,7 +16784,10 @@ impl Services {
             "sourceMessageId": source_message_id,
             "sourceUrl": source_url,
         });
-        let outcome = WorkspaceApi::agent_send_message(
+        // The daemon composed this sender (the chief as "Assistant", with
+        // its source link) after checking the caller, so the send is not
+        // re-attributed to the chief's session name.
+        let outcome = crate::principal_ops::with_composed_sender(WorkspaceApi::agent_send_message(
             self,
             target.workspace_id.clone(),
             target_agent_id.clone(),
@@ -15510,7 +16801,7 @@ impl Services {
             None,
             Some(metadata),
             intent_core::MessageOrigin::Automatic,
-        )
+        ))
         .await?;
 
         let mut result = json!({
@@ -16207,14 +17498,17 @@ impl Services {
     }
 
     /// The snapshot's `prs` field: the workspace's tracked open PRs grouped
-    /// by state (see [`AgentSnapshotPrs`]), read from persisted columns only
+    /// by state (see [`AgentSnapshotPrs`]), read from persisted state only
     /// — the workspace row's `pull_requests` under its
-    /// `repository_owner`/`repository_name`, plus each registered git root's
+    /// `repository_owner`/`repository_name`, each registered git root's
     /// `pull_requests` under its `repo_owner`/`repo_name` (a pool whose repo
-    /// identity is missing or blank is skipped: no label can be formed). No
-    /// forge calls and
-    /// no per-PR statements (RPC cost contract); best-effort — a store
-    /// failure reads as `None` so a snapshot build never fails on it.
+    /// identity is missing or blank is skipped: no label can be formed), and
+    /// the workspace's ACTIVE PR monitors' last checklists (one indexed
+    /// statement) — plus local refs of the worktree, registered roots and
+    /// their submodules for the unpushed-commit hint. No forge calls, no fetch and no per-PR
+    /// statements (RPC cost contract); best-effort — a store failure skips
+    /// that source and an unreadable checkout gives no hint, so a snapshot
+    /// build never fails on it.
     async fn tracked_open_prs_grouped(
         &self,
         workspace_id: &WorkspaceId,
@@ -16241,6 +17535,32 @@ impl Services {
                 Vec::new()
             }
         };
+        let monitors = match self
+            .store
+            .list_active_pr_monitors_by_workspace(workspace_id)
+            .await
+        {
+            Ok(monitors) => monitors,
+            Err(e) => {
+                tracing::warn!(
+                    workspace = %workspace_id.0,
+                    error = %e,
+                    "pr-monitor lookup failed; snapshot prs skips monitor checklists"
+                );
+                Vec::new()
+            }
+        };
+        let monitors: Vec<MonitoredPr> = monitors
+            .iter()
+            .filter_map(|m| {
+                let snapshot = serde_json::from_str(m.last_snapshot.as_deref()?).ok()?;
+                Some(MonitoredPr {
+                    repo: m.repo(),
+                    number: u64::try_from(m.pr_number).ok()?,
+                    snapshot,
+                })
+            })
+            .collect();
         let mut pools: Vec<(RepoRef, &[PullRequestInfo])> = Vec::new();
         if let Some(ws) = &workspace {
             if let (Some(repo), Some(prs)) = (ws.repo(), ws.pull_requests.as_deref()) {
@@ -16252,7 +17572,27 @@ impl Services {
                 pools.push((repo, prs));
             }
         }
-        grouped_open_prs(pools)
+        let prs = collect_open_prs(pools, &monitors);
+        if prs.is_empty() {
+            return None;
+        }
+        let mut checkouts = LocalCheckouts::new(workspace.as_ref(), &roots);
+        if checkouts.is_empty() {
+            return render_open_prs(prs, &checkouts);
+        }
+        tokio::task::spawn_blocking(move || {
+            checkouts.add_submodules_for(
+                prs.iter()
+                    .filter(|pr| pr.head_ref.is_some() && pr.head_sha.is_some())
+                    .map(|pr| &pr.repo),
+            );
+            render_open_prs(prs, &checkouts)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "snapshot prs render failed");
+            None
+        })
     }
 
     /// `ws.agent.snapshot()` (MCP-only, PROTOCOL §7.1): the caller's own
@@ -17118,7 +18458,8 @@ impl Services {
     /// `agent.sendToTask`: deliver to the agent assigned to a task note (PROTOCOL §5.5).
     /// `priority: "interrupt"` preempts the assignee's in-flight turn keep-alive
     /// (never killing the child) and delivers immediately when the runtime
-    /// manager is attached; other priorities keep the existing delivery.
+    /// manager is attached; `priority: "steer"` adds the message to the
+    /// running turn; other priorities keep the existing delivery.
     /// The target resolution (`task.assigned_agents.first()`) is mirrored by
     /// the MCP `ws.agent.sendToTask` single-pending guard in
     /// `intent-acp/src/mcp_server/bindings/agent.rs` — if this resolution
@@ -17158,6 +18499,11 @@ impl Services {
             (Some(manager), true) => {
                 manager
                     .interrupt_send_message(agent.clone(), workspace_id, message, None, options)
+                    .await?
+            }
+            (Some(manager), false) if is_steer_priority(priority.as_deref()) => {
+                manager
+                    .steer_send_message(agent.clone(), workspace_id, message, None, options)
                     .await?
             }
             (Some(manager), false) => {
@@ -17690,6 +19036,7 @@ impl Services {
             is_background: None,
             name_explicitly_set: None,
             placement: create_opts.placement.clone(),
+            isolated: create_opts.isolated,
         };
         // monorepo#3442: the resolved live caller (`caller_parent`, derived
         // from the single `caller_session` lookup — never the raw wire
@@ -17908,12 +19255,26 @@ impl Services {
             // obligation. Public metadata cannot supply that permission.
             return Err(crate::repository_read_source::unsupported());
         }
-        crate::workspace_mutations::boxed(self.deliver_wake_message_admitted(
-            workspace_id,
-            agent_id,
-            content,
-            message_metadata,
-        ))
+        // Detached like `AgentManager::send_message`'s claim (intent-hq/intent#9927):
+        // a `wakeOrCreate` caller cancelled between the slot claim and the
+        // worker spawn must not leave the target busy with no turn.
+        let (services, workspace_id, agent_id) =
+            (self.clone(), workspace_id.clone(), agent_id.clone());
+        let (content, message_metadata) = (content.to_string(), message_metadata.cloned());
+        crate::workspace_mutations::run_detached(
+            &self.turn_start_tasks,
+            None,
+            Box::pin(async move {
+                services
+                    .deliver_wake_message_admitted(
+                        &workspace_id,
+                        &agent_id,
+                        &content,
+                        message_metadata.as_ref(),
+                    )
+                    .await
+            }),
+        )
         .await
     }
 
@@ -18026,8 +19387,7 @@ impl Services {
                     // concurrent `workspace.unarchive` between the gate's
                     // read above and the enqueue below.
                     if let Some(park) = &self.wake_archived_park {
-                        park.entered.notify_one();
-                        park.release.notified().await;
+                        park.pause().await;
                     }
                     let (queued, position) = self.enqueue_message(
                         agent_id,
@@ -18187,7 +19547,7 @@ impl Services {
                 msg
             }
             Err(append_err) => {
-                manager.release_slot(agent_id, admission).await;
+                manager.release_slot(admission).await;
                 // Fail closed on a vanished session (intent-hq/monorepo#2762):
                 // the only FK on `agent_message` is `agent_id →
                 // agent_session(id)`, so an append failure against a gone row
@@ -18360,6 +19720,73 @@ impl Services {
         }
     }
 
+    /// Put `to` in `from`'s place in `assignedAgentIds` on every task note of
+    /// the workspace that lists `from` (`agent.handOff`), returning the notes
+    /// rewritten. Like [`Self::strip_agents_from_workspace_tasks`], each note
+    /// is re-read and rewritten under its write lane.
+    pub(crate) async fn replace_agent_in_workspace_tasks(
+        &self,
+        workspace_id: &WorkspaceId,
+        from: &AgentId,
+        to: &AgentId,
+    ) -> Result<Vec<intent_core::Note>> {
+        let lists_from = |note: &intent_core::Note| {
+            note.metadata
+                .task
+                .as_ref()
+                .is_some_and(|t| t.assigned_agent_ids.contains(from))
+        };
+        let mut updated = Vec::new();
+        for listed in self.store.list_notes(workspace_id).await? {
+            if !lists_from(&listed) {
+                continue;
+            }
+            let write_lane = self.lock_note_content(workspace_id, &listed.id).await;
+            let mut attempt = 0;
+            let note = loop {
+                attempt += 1;
+                let mut note = match self.store.get_note_metadata(workspace_id, &listed.id).await {
+                    Ok(note) => note,
+                    Err(intent_core::Error::NotFound(_)) => break None,
+                    Err(e) => return Err(e),
+                };
+                if !lists_from(&note) {
+                    break None;
+                }
+                if let Some(task) = note.metadata.task.as_mut() {
+                    let mut seen = false;
+                    task.assigned_agent_ids.retain_mut(|a| {
+                        if a == from || a == to {
+                            let keep = !seen;
+                            seen = true;
+                            *a = to.clone();
+                            keep
+                        } else {
+                            true
+                        }
+                    });
+                }
+                note.updated_at = now_iso();
+                self.park_note_metadata_write(attempt).await;
+                match self.store.update_note_metadata(&write_lane, &note).await {
+                    Ok(_) => break Some(note),
+                    Err(e)
+                        if crate::retry_metadata_conflict(
+                            &e,
+                            false,
+                            attempt,
+                            "agent.handOff",
+                            &listed.id,
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
+            };
+            drop(write_lane);
+            updated.extend(note);
+        }
+        Ok(updated)
+    }
+
     /// Daemon-side equivalent of the FE `task.removeAgentFromAllTasks`: strip
     /// the given agent ids from every task note in the workspace and emit
     /// `note:updated` for each note it rewrites. Silent on notes/tasks that
@@ -18414,21 +19841,39 @@ impl Services {
                 continue;
             }
             let write_lane = self.lock_note_content(workspace_id, &listed.id).await;
-            let mut note = match self.store.get_note_metadata(workspace_id, &listed.id).await {
-                Ok(note) => note,
-                Err(intent_core::Error::NotFound(_)) => continue,
-                Err(e) => return Err(e),
+            // Another process's write between the read and the write is
+            // re-read and the strip re-applied (`retry_metadata_conflict`).
+            let mut attempt = 0;
+            let note = loop {
+                attempt += 1;
+                let mut note = match self.store.get_note_metadata(workspace_id, &listed.id).await {
+                    Ok(note) => note,
+                    Err(intent_core::Error::NotFound(_)) => break None,
+                    Err(e) => return Err(e),
+                };
+                if !lists_stale(&note) {
+                    break None;
+                }
+                if let Some(task) = note.metadata.task.as_mut() {
+                    task.assigned_agent_ids.retain(|a| !stale.contains(a));
+                }
+                note.updated_at = now_iso();
+                self.park_note_metadata_write(attempt).await;
+                match self.store.update_note_metadata(&write_lane, &note).await {
+                    Ok(_) => break Some(note),
+                    Err(e)
+                        if crate::retry_metadata_conflict(
+                            &e,
+                            false,
+                            attempt,
+                            "task.removeAgentFromAllTasks",
+                            &listed.id,
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
             };
-            if !lists_stale(&note) {
-                continue;
-            }
-            if let Some(task) = note.metadata.task.as_mut() {
-                task.assigned_agent_ids.retain(|a| !stale.contains(a));
-            }
-            note.updated_at = now_iso();
-            self.store.update_note_metadata(&write_lane, &note).await?;
             drop(write_lane);
-            updated.push(note);
+            updated.extend(note);
         }
         Ok(updated)
     }
@@ -18608,6 +20053,125 @@ impl Services {
         ))
     }
 
+    /// Runs `enqueue` (an in-memory insert of `message_id` into
+    /// `agent_id`'s queue) for a parent wake sent under the delivery claim
+    /// `claim` (see `TurnOptions::delivery_claim`); without one it is just
+    /// `enqueue()`. With one, the queue row is the wake's durable write, so
+    /// it must not land once the claim is lost:
+    ///
+    /// - Shared store (Postgres): under the persist gate, which every
+    ///   claimed drain takes (`claim_queue_pop`), so no other drain in this
+    ///   process pops the entry before the write decides, the queue is
+    ///   written by a sync that guards the claim's lease. On any failure the
+    ///   new entry leaves memory again and the error is returned: the wake
+    ///   is not durable, the caller retries.
+    /// - `SQLite` (one process): the claim is checked, then the entry is
+    ///   queued and persisted by the usual write-through.
+    ///
+    /// Boxed: every `send_message` branch awaits it, and an inline future
+    /// there overflows the test stack of deep callers.
+    pub(crate) fn enqueue_under_claim<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        message_id: &'a str,
+        claim: Option<&'a crate::agent_manager::DeliveryClaim>,
+        enqueue: impl FnOnce() -> Result<(QueuedMessage, usize)> + Send + 'a,
+    ) -> intent_core::BoxFuture<'a, Result<(QueuedMessage, usize)>> {
+        Box::pin(self.enqueue_under_claim_inner(agent_id, message_id, claim, enqueue))
+    }
+
+    async fn enqueue_under_claim_inner(
+        &self,
+        agent_id: &AgentId,
+        message_id: &str,
+        claim: Option<&crate::agent_manager::DeliveryClaim>,
+        enqueue: impl FnOnce() -> Result<(QueuedMessage, usize)>,
+    ) -> Result<(QueuedMessage, usize)> {
+        let Some(claim) = claim else {
+            return enqueue();
+        };
+        if !self.store.agent_queues_shared() {
+            let held = {
+                let lease = claim.0.lease().await;
+                match lease.as_ref() {
+                    Some(lease) => Box::pin(self.store.lease_is_held(lease)).await?,
+                    None => false,
+                }
+            };
+            if !held {
+                return Err(Error::LeaseLost(format!(
+                    "delivery claim {}/{} lost before the wake was queued",
+                    claim.0.scope(),
+                    claim.0.key()
+                )));
+            }
+            return enqueue();
+        }
+        let _gate = self.agent_queue_persist_gate.lock().await;
+        let existed = self
+            .agent_queues
+            .lock()
+            .expect("agent queue registry poisoned")
+            .get(agent_id)
+            .is_some_and(|queue| queue.iter().any(|m| m.matches_submission(message_id)));
+        // A new entry is inserted with `write_pending` set (read under the
+        // queue lock that inserts it), so no drain takes it before the
+        // guarded write decides: not one that takes the persist gate held
+        // here, and not one that does not (`agent.sendQueuedMessageNow`,
+        // the worker's drains), which skip or refuse a pending entry.
+        self.delivery_guards
+            .guarded_enqueues
+            .lock()
+            .expect("guarded enqueue registry poisoned")
+            .insert(message_id.to_owned());
+        let enqueued = enqueue();
+        self.delivery_guards
+            .guarded_enqueues
+            .lock()
+            .expect("guarded enqueue registry poisoned")
+            .remove(message_id);
+        let enqueued = enqueued?;
+        // Until the guarded write commits, the new entry is provisional:
+        // dropping this guard (the write failed, or this future was
+        // cancelled, e.g. by shutdown cancelling the delivery task) removes
+        // it from memory before the persist gate is released, so no later
+        // unguarded write (a write-through, the shutdown queue save) can
+        // store it. Declared after the gate, so it drops first.
+        let mut pending = PendingGuardedEntry {
+            services: self,
+            agent_id,
+            entry_id: enqueued.0.id.clone(),
+            armed: !existed,
+        };
+        let rows = self.queue_rows(agent_id);
+        if let Some(park) = self.delivery_guards.enqueue_park.get() {
+            park.pause().await;
+        }
+        // Boxed: this awaits inside every send_message branch.
+        let sync = Box::pin(
+            self.store
+                .sync_agent_queue_guarded(agent_id, &rows, &[], &claim.0),
+        )
+        .await?;
+        pending.armed = false;
+        if let Some(merged) = sync.merged {
+            self.adopt_stored_queue(agent_id, &rows, merged);
+        }
+        self.note_queue_version_shown(agent_id);
+        if let Some(entry) = self
+            .agent_queues
+            .lock()
+            .expect("agent queue registry poisoned")
+            .get_mut(agent_id)
+            .and_then(|queue| queue.iter_mut().find(|m| m.id == enqueued.0.id))
+        {
+            entry.write_pending = false;
+        }
+        let (mut queued, position) = enqueued;
+        queued.write_pending = false;
+        Ok((queued, position))
+    }
+
     fn submission_replay_locked(
         &self,
         agent_id: &AgentId,
@@ -18724,6 +20288,15 @@ impl Services {
         {
             return (existing.clone(), position);
         }
+        // The receipt is scoped to human wire front doors, including
+        // sendToTask (whose legacy runtime delivery uses Automatic origin).
+        intent_core::browser_message::accept_browser_message(agent_id, &id);
+        let write_pending = self
+            .delivery_guards
+            .guarded_enqueues
+            .lock()
+            .expect("guarded enqueue registry poisoned")
+            .contains(&id);
         let queued = QueuedMessage {
             monitor_turn,
             delivery_groups: None,
@@ -18754,10 +20327,8 @@ impl Services {
             editing_message_id: None,
             latest_human_submission_at: None,
             provisional: false,
-            submission_order: self
-                .queue_submission_order
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                + 1,
+            write_pending,
+            submission_order: self.next_submission_order(),
         };
         // Selection and append share the mutation/drain lock.
         if let Some((position, previous)) = queue
@@ -18900,6 +20471,7 @@ impl Services {
                     editing_message_id: None,
                     latest_human_submission_at: None,
                     provisional: false,
+                    write_pending: false,
                     submission_order: 0,
                 };
                 queue.push(queued.clone());
@@ -19131,6 +20703,10 @@ impl Services {
         agent_id: &AgentId,
         entry: QueuedMessage,
     ) {
+        // A handback like `requeue_front_batch`: never a known-lost entry.
+        let Some(entry) = self.without_known_lost(agent_id, vec![entry]).pop() else {
+            return;
+        };
         let restored = {
             let mut guard = self
                 .agent_queues
@@ -19421,6 +20997,9 @@ impl Services {
     /// the batch-flush persist-failure path to hand back the undelivered
     /// remainder in original order (never-lost).
     pub(crate) fn requeue_front_batch(&self, agent_id: &AgentId, messages: Vec<QueuedMessage>) {
+        // Every handback goes through here or `requeue_front`: an entry
+        // another process is known to have taken is never put back.
+        let messages = self.without_known_lost(agent_id, messages);
         if messages.is_empty() {
             return;
         }
@@ -19521,6 +21100,13 @@ impl Services {
         message: QueuedMessage,
     ) -> (QueuedMessage, usize) {
         let id = message.id.clone();
+        // As `requeue_front_batch`: a known-lost entry is not put back.
+        if self
+            .without_known_lost(agent_id, vec![message.clone()])
+            .is_empty()
+        {
+            return (message, 0);
+        }
         let draining = self
             .draining_queue_entries
             .lock()
@@ -19727,6 +21313,19 @@ impl Services {
                             .runtime()
                             .script_monitor_export_blocked(self, m.message_metadata.as_ref())
                 })
+            })
+    }
+
+    /// Whether a failed turn's message waits ready-to-send in the queue for
+    /// a retry (`requeued_after_failure`).
+    pub(crate) fn has_ready_failed_turn(&self, agent_id: &AgentId) -> bool {
+        self.agent_queues
+            .lock()
+            .expect("agent queue registry poisoned")
+            .get(agent_id)
+            .is_some_and(|q| {
+                q.iter()
+                    .any(|m| m.requeued_after_failure && m.ready_to_send())
             })
     }
 
@@ -20141,6 +21740,12 @@ impl Services {
                     ));
                     return None;
                 }
+                if queue[idx].write_pending {
+                    refused = Some(Error::StoreBusy(
+                        "the queued message is still being written; retry".into(),
+                    ));
+                    return None;
+                }
                 if let Some(gate) = gate {
                     if let Err(e) = gate.check(&queue[idx]) {
                         refused = Some(e);
@@ -20164,6 +21769,63 @@ impl Services {
         match refused {
             Some(e) => Err(e),
             None => Ok(popped),
+        }
+    }
+
+    /// [`Services::take_queued_message_draining_gated`] for an explicit send
+    /// (`agent.sendQueuedMessageNow`): on a store other processes share it
+    /// is a claimed pop ([`Services::claim_queue_pop_outcome`]), so the
+    /// entry is read from the store first (another process may have queued
+    /// it) and two processes never both send it.
+    ///
+    /// # Errors
+    ///
+    /// The gate's refusal; `InvalidParams` ("queued message not found")
+    /// when the entry is absent or another process took it first;
+    /// `StoreBusy` when the claim write failed (the entry stays queued).
+    pub(crate) async fn take_queued_message_for_send(
+        &self,
+        agent_id: &AgentId,
+        message_id: &str,
+        gate: Option<&QueueEntryGate>,
+        destination_owner: Option<&DestinationOwnerQueueAuthorization>,
+    ) -> Result<(QueuedMessage, DrainingGuard)> {
+        // A guarded enqueue holds the persist gate until its write settles,
+        // so refuse its pending entry now instead of waiting on the gate.
+        if self
+            .find_queued_message(agent_id, message_id)
+            .is_some_and(|m| m.write_pending)
+        {
+            return Err(Error::StoreBusy(
+                "the queued message is still being written; retry".into(),
+            ));
+        }
+        let mut refused = None;
+        let outcome = self
+            .claim_queue_pop_outcome(agent_id, || {
+                match self.take_queued_message_draining_gated(
+                    agent_id,
+                    message_id,
+                    gate,
+                    destination_owner,
+                ) {
+                    Ok(popped) => popped,
+                    Err(e) => {
+                        refused = Some(e);
+                        None
+                    }
+                }
+            })
+            .await;
+        let not_found = || Error::InvalidParams(format!("queued message not found: {message_id}"));
+        match outcome {
+            QueuePop::Claimed(popped, lost) if lost.is_empty() => Ok(popped),
+            // Another process sent or removed it first.
+            QueuePop::Claimed(..) => Err(not_found()),
+            QueuePop::Empty => Err(refused.unwrap_or_else(not_found)),
+            QueuePop::ClaimFailed => Err(Error::StoreBusy(
+                "the queued message could not be claimed; retry".into(),
+            )),
         }
     }
 
@@ -20294,11 +21956,26 @@ impl Services {
                 entry.provisional = !entry.persisted;
                 entry
             }));
+        let ids: Vec<String> = entries.iter().map(|m| m.id.clone()).collect();
+        // On a shared store the pop's claim comes after it (another await):
+        // until then its entries stay in this process's queue writes.
+        let unclaimed = self.store.agent_queues_shared().then(|| {
+            self.delivery_guards
+                .unclaimed_pops
+                .lock()
+                .unwrap()
+                .entry(agent_id.clone())
+                .or_default()
+                .extend(ids.iter().cloned());
+            Arc::clone(&self.delivery_guards)
+        });
         DrainingGuard {
             overlay: Arc::clone(&self.draining_queue_entries),
             shutdown: Arc::clone(&self.draining_shutdown),
             agent_id: agent_id.clone(),
-            ids: entries.iter().map(|m| m.id.clone()).collect(),
+            ids,
+            claim: None,
+            unclaimed,
         }
     }
 
@@ -20336,6 +22013,33 @@ impl Services {
         entries
     }
 
+    /// The next queue submission order this process assigns. On a store
+    /// other processes share, the process's queue order tag fills the low
+    /// [`intent_store::QUEUE_ORDER_TAG_BITS`] bits under its own count, so
+    /// two processes never assign the same order; `SQLite` (one process)
+    /// keeps the plain count.
+    pub(crate) fn next_submission_order(&self) -> u64 {
+        let count = self
+            .queue_submission_order
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        match self.store.queue_order_tag() {
+            Some(tag) => (count << intent_store::QUEUE_ORDER_TAG_BITS) | tag,
+            None => count,
+        }
+    }
+
+    /// Raise this process's count past `order`, an order seen on an entry
+    /// (rehydrated, or another process's), so later orders sort after it.
+    pub(crate) fn observe_submission_order(&self, order: u64) {
+        let count = match self.store.queue_order_tag() {
+            Some(_) => order >> intent_store::QUEUE_ORDER_TAG_BITS,
+            None => order,
+        };
+        self.queue_submission_order
+            .fetch_max(count, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Write-through persistence of an agent's queue: snapshot the in-memory
     /// queue (brief lock, dropped before the await) and replace the agent's
     /// `agent_queue` rows with it. Best-effort — a store failure is logged at
@@ -20348,11 +22052,571 @@ impl Services {
     /// later re-reads the live queue (which already includes the earlier
     /// mutation). Once this returns, the DB holds this mutation's state or a
     /// newer superset — never an older snapshot.
+    ///
+    /// When another process shares the store (Postgres) and wrote the queue
+    /// since, the write merges this process's change onto the stored queue
+    /// instead of replacing it ([`intent_store::Store::sync_agent_queue`]),
+    /// and the in-memory queue is refreshed from the merged result.
     pub(crate) async fn persist_queue_snapshot(&self, agent_id: &AgentId) {
         let _gate = self.agent_queue_persist_gate.lock().await;
-        let rows = self.queue_rows(agent_id);
-        if let Err(e) = self.store.replace_agent_queue(agent_id, &rows).await {
+        if let Err(e) = self.sync_queue_locked(agent_id, &[]).await {
             tracing::warn!(agent = %agent_id, error = %e, "agent queue write-through failed");
+        }
+    }
+
+    /// The write of [`Services::persist_queue_snapshot`]; the caller holds
+    /// `agent_queue_persist_gate`. Returns the `claims` another process
+    /// removed from the stored queue first (always empty on `SQLite`).
+    ///
+    /// # Errors
+    ///
+    /// The store write failed: nothing was written, so a claim made by this
+    /// write did not happen.
+    async fn sync_queue_locked(
+        &self,
+        agent_id: &AgentId,
+        claims: &[String],
+    ) -> Result<Vec<String>> {
+        let rows = self.queue_rows(agent_id);
+        let sync = self.store.sync_agent_queue(agent_id, &rows, claims).await?;
+        if let Some(merged) = sync.merged {
+            self.adopt_stored_queue(agent_id, &rows, merged);
+        }
+        self.note_queue_version_shown(agent_id);
+        Ok(sync.lost)
+    }
+
+    /// Bring the in-memory queue up to date with the stored one when another
+    /// process wrote it ([`intent_store::Store::refresh_agent_queue`]). A
+    /// no-op on a store no other process writes (`SQLite`), where memory is
+    /// always current.
+    pub(crate) async fn refresh_queue_from_store(&self, agent_id: &AgentId) {
+        if !self.store.agent_queues_shared() {
+            return;
+        }
+        let _gate = self.agent_queue_persist_gate.lock().await;
+        self.refresh_queue_locked(agent_id).await;
+    }
+
+    /// Commit the removal of entry `id`, already taken out of memory, to a
+    /// store other processes share: a write naming it as removed. Returns
+    /// whether this removal took it, `false` when another process removed
+    /// or drained it first (the caller answers as for an absent entry). On
+    /// a store no other process writes, and when the write fails (memory
+    /// stays the change; the next write-through carries it), `true`.
+    pub(crate) async fn commit_queue_removal(&self, agent_id: &AgentId, id: &str) -> bool {
+        if !self.store.agent_queues_shared() {
+            return true;
+        }
+        let _gate = self.agent_queue_persist_gate.lock().await;
+        let rows = self.queue_rows(agent_id);
+        match self
+            .store
+            .remove_from_agent_queue(agent_id, &rows, &[id.to_owned()])
+            .await
+        {
+            Ok(sync) => {
+                if let Some(merged) = sync.merged {
+                    self.adopt_stored_queue(agent_id, &rows, merged);
+                }
+                self.note_queue_version_shown(agent_id);
+                !sync.lost.iter().any(|lost| lost == id)
+            }
+            Err(e) => {
+                tracing::warn!(agent = %agent_id, error = %e, "agent queue removal write failed; the next write-through carries it");
+                true
+            }
+        }
+    }
+
+    /// [`Services::refresh_queue_from_store`] under the held persist gate.
+    async fn refresh_queue_locked(&self, agent_id: &AgentId) {
+        let rows = self.queue_rows(agent_id);
+        match self.store.refresh_agent_queue(agent_id, &rows).await {
+            Ok(Some(merged)) => {
+                self.park_write_step("queue_adopt").await;
+                self.adopt_stored_queue(agent_id, &rows, merged);
+                self.note_queue_version_shown(agent_id);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(agent = %agent_id, error = %e, "agent queue refresh failed");
+            }
+        }
+    }
+
+    /// Pop entries to deliver them so that, of several processes sharing
+    /// the store, exactly one delivers each entry: under the persist gate,
+    /// refresh the queue from the store, `pop`, then write the shrunk queue
+    /// claiming the popped entries ([`Services::claim_queue_pop_outcome`]).
+    /// Returns the popped value with the claimed ids another process removed
+    /// first (lost: the caller must not deliver them), or `None` when
+    /// nothing was popped or the claim write failed (the entries are back
+    /// in place and a drain retry is scheduled). On a store no other
+    /// process writes this is just `pop()` and nothing is lost; the caller
+    /// persists the shrink as before.
+    pub(crate) async fn claim_queue_pop<T: DrainedPop>(
+        &self,
+        agent_id: &AgentId,
+        pop: impl FnOnce() -> Option<T>,
+    ) -> Option<(T, Vec<String>)> {
+        match self.claim_queue_pop_outcome(agent_id, pop).await {
+            QueuePop::Claimed(popped, lost) => Some((popped, lost)),
+            QueuePop::Empty | QueuePop::ClaimFailed => None,
+        }
+    }
+
+    /// [`Services::claim_queue_pop`], telling an empty pop from a failed
+    /// claim write. When the claim write fails (writer lock busy, not the
+    /// owner, I/O), nothing is claimed: the popped entries go back to their
+    /// place in memory, still stored, and a bounded retry of the agent's
+    /// drain is scheduled ([`Services::schedule_queue_claim_retry`]). On a
+    /// shared store the kept entries' rows stay stored, claimed by this
+    /// process, until the popped value's [`DrainingGuard`] drops.
+    pub(crate) async fn claim_queue_pop_outcome<T: DrainedPop>(
+        &self,
+        agent_id: &AgentId,
+        pop: impl FnOnce() -> Option<T>,
+    ) -> QueuePop<T> {
+        if !self.store.agent_queues_shared() {
+            return match pop() {
+                Some(popped) => QueuePop::Claimed(popped, Vec::new()),
+                None => QueuePop::Empty,
+            };
+        }
+        let _gate = self.agent_queue_persist_gate.lock().await;
+        self.refresh_queue_locked(agent_id).await;
+        // Only an ordering hint for a rollback: an enqueue may land between
+        // this snapshot and the pop (enqueues do not take the gate), so the
+        // entries put back are the popped ones, never these copies.
+        let before: Vec<String> = self
+            .agent_queues
+            .lock()
+            .unwrap()
+            .get(agent_id)
+            .map(|queue| queue.iter().map(|m| m.id.clone()).collect())
+            .unwrap_or_default();
+        let Some(mut popped) = pop() else {
+            return QueuePop::Empty;
+        };
+        let taken = popped.drained_entries();
+        let taken_ids: Vec<String> = taken.iter().map(|m| m.id.clone()).collect();
+        popped.draining_guard().mark_claimed(&taken_ids);
+        match self.claim_taken_locked(agent_id, &taken).await {
+            Ok(lost) => {
+                let kept = taken
+                    .iter()
+                    .map(|m| m.id.clone())
+                    .filter(|id| !lost.contains(id))
+                    .collect();
+                popped
+                    .draining_guard()
+                    .hold_claim(&self.store, &self.agent_queues, kept);
+                QueuePop::Claimed(popped, lost)
+            }
+            Err(e) => {
+                tracing::warn!(agent = %agent_id, error = %e, "queue claim write failed; leaving the entries queued");
+                // Retire the draining overlay first, then put the entries back.
+                drop(popped);
+                let taken = self.without_known_lost(agent_id, taken);
+                self.restore_unclaimed(agent_id, &before, &taken);
+                self.schedule_queue_claim_retry(agent_id);
+                QueuePop::ClaimFailed
+            }
+        }
+    }
+
+    /// Claim `taken`, entries already popped from memory, with the persist
+    /// gate held: the write of [`Services::persist_queue_snapshot`] naming
+    /// them as claims. Returns the ids another process removed first.
+    async fn claim_taken_locked(
+        &self,
+        agent_id: &AgentId,
+        taken: &[QueuedMessage],
+    ) -> Result<Vec<String>> {
+        let claims: Vec<String> = taken.iter().map(|m| m.id.clone()).collect();
+        let mut lost = self.sync_queue_locked(agent_id, &claims).await?;
+        // Entries an earlier write of this process saw another process take
+        // while they waited for this claim.
+        {
+            let mut lost_pops = self.delivery_guards.lost_pops.lock().unwrap();
+            if let Some(gone) = lost_pops.get_mut(agent_id) {
+                for id in &claims {
+                    if gone.remove(id) && !lost.contains(id) {
+                        lost.push(id.clone());
+                    }
+                }
+                if gone.is_empty() {
+                    lost_pops.remove(agent_id);
+                }
+            }
+        }
+        if !lost.is_empty() {
+            tracing::info!(agent = %agent_id, lost = ?lost, "queue entries were drained or removed by another process; not delivering them");
+        }
+        self.delivery_guards
+            .queue_claim_retries
+            .lock()
+            .unwrap()
+            .remove(agent_id);
+        Ok(lost)
+    }
+
+    /// Claim entries a path popped where it could not await (inside the
+    /// in-flight slot claim: the recovery-send redrive, the worker's raced
+    /// pop). On a store no other process writes, every entry is kept.
+    /// Returns the ids another process removed first (not to deliver); on
+    /// a failed claim write the caller puts the entries back (a drain retry
+    /// is already scheduled).
+    ///
+    /// # Errors
+    ///
+    /// The claim write failed: nothing was claimed.
+    pub(crate) async fn claim_drained(
+        &self,
+        agent_id: &AgentId,
+        popped: &mut impl DrainedPop,
+    ) -> Result<Vec<String>> {
+        if !self.store.agent_queues_shared() {
+            return Ok(Vec::new());
+        }
+        let taken = popped.drained_entries();
+        let claimed = {
+            let _gate = self.agent_queue_persist_gate.lock().await;
+            // From here the claim write names them; until now this
+            // process's writes kept their rows.
+            let ids: Vec<String> = taken.iter().map(|m| m.id.clone()).collect();
+            popped.draining_guard().mark_claimed(&ids);
+            self.claim_taken_locked(agent_id, &taken).await
+        };
+        match claimed {
+            Ok(lost) => {
+                let kept = taken
+                    .iter()
+                    .map(|m| m.id.clone())
+                    .filter(|id| !lost.contains(id))
+                    .collect();
+                let guard = popped.draining_guard();
+                guard.release(&lost);
+                guard.hold_claim(&self.store, &self.agent_queues, kept);
+                Ok(lost)
+            }
+            Err(e) => {
+                tracing::warn!(agent = %agent_id, error = %e, "queue claim write failed; putting the entries back");
+                self.schedule_queue_claim_retry(agent_id);
+                Err(e)
+            }
+        }
+    }
+
+    /// Start queue claim retries after `base` (doubling), each parked at
+    /// `park` before its drain (tests).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub(crate) fn with_queue_claim_retry_park(
+        self,
+        base: std::time::Duration,
+        park: Arc<crate::CompletionClassifyPark>,
+    ) -> Self {
+        let _ = self.delivery_guards.queue_claim_retry_base.set(base);
+        let _ = self.delivery_guards.queue_claim_retry_park.set(park);
+        self
+    }
+
+    /// The raced pop's order (tests): pop the queue head first, run
+    /// `between` (another writer's window), then claim it
+    /// ([`Services::claim_drained`]). Returns the popped id and the lost ids,
+    /// or `None` when nothing was queued or the claim write failed.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) async fn pop_then_claim(
+        &self,
+        agent_id: &AgentId,
+        between: impl std::future::Future<Output = ()>,
+    ) -> Option<(String, Vec<String>)> {
+        let mut popped = self.dequeue_message_draining_provisional(agent_id)?;
+        between.await;
+        let claimed = self.claim_drained(agent_id, &mut popped).await;
+        let Ok(lost) = claimed else {
+            // The worker's raced-pop handback.
+            let (entry, draining) = popped;
+            self.requeue_front_batch(agent_id, vec![entry]);
+            drop(draining);
+            return None;
+        };
+        Some((popped.0.id.clone(), lost))
+    }
+
+    /// The worker's abandoned raced pop (tests): pop the queue head, run
+    /// `between`, then hand the entry back unclaimed as the worker does when
+    /// it loses its slot or the workspace is archived.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) async fn pop_then_abandon(
+        &self,
+        agent_id: &AgentId,
+        between: impl std::future::Future<Output = ()>,
+    ) -> Option<String> {
+        let (entry, draining) = self.dequeue_message_draining_provisional(agent_id)?;
+        between.await;
+        let id = entry.id.clone();
+        self.requeue_front_batch(agent_id, vec![entry]);
+        drop(draining);
+        Some(id)
+    }
+
+    /// Resolves once a queue claim retry ran its drain (tests).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) async fn queue_claim_retried(&self) {
+        self.delivery_guards.queue_claim_retried.notified().await;
+    }
+
+    /// After a failed claim write the entries stay queued, but no new
+    /// trigger may come: re-kick the agent's drain after a backoff
+    /// ([`QUEUE_CLAIM_RETRY_BASE`] doubling per attempt), at most
+    /// [`QUEUE_CLAIM_RETRY_LIMIT`] times until a claim write succeeds again.
+    pub(crate) fn schedule_queue_claim_retry(&self, agent_id: &AgentId) {
+        let attempt = {
+            let mut retries = self.delivery_guards.queue_claim_retries.lock().unwrap();
+            let attempts = retries.entry(agent_id.clone()).or_insert(0);
+            if *attempts >= QUEUE_CLAIM_RETRY_LIMIT {
+                tracing::warn!(agent = %agent_id, "queue claim retries exhausted; the entries wait for the next drain trigger");
+                return;
+            }
+            *attempts += 1;
+            *attempts
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let base = self
+            .delivery_guards
+            .queue_claim_retry_base
+            .get()
+            .copied()
+            .unwrap_or(QUEUE_CLAIM_RETRY_BASE);
+        let delay = base.saturating_mul(1 << (attempt - 1));
+        let services = self.clone();
+        let agent_id = agent_id.clone();
+        intent_core::spawn_daemon(async move {
+            tokio::time::sleep(delay).await;
+            if let Some(park) = services.delivery_guards.queue_claim_retry_park.get() {
+                park.pause().await;
+            }
+            if let Some(manager) = services.agent_manager() {
+                match services.store.get_agent_session_summary(&agent_id).await {
+                    Ok(session) => {
+                        // A parked recovery send first (its marker is put
+                        // back with the entry), then the ordinary drain.
+                        manager
+                            .redrive_parked_recovery_send(&agent_id, &session.workspace_id)
+                            .await;
+                        manager
+                            .try_drain_queue(agent_id.clone(), session.workspace_id.clone())
+                            .await;
+                    }
+                    Err(e) => {
+                        tracing::debug!(agent = %agent_id, error = %e, "queue claim retry: agent session lookup failed");
+                    }
+                }
+            }
+            services.delivery_guards.queue_claim_retried.notify_one();
+        });
+    }
+
+    /// Put back `popped`, the entries a failed claim took, as popped (their
+    /// payloads, not an earlier copy). Their order comes from `before` (the
+    /// queue's ids just before the pop) with any popped entry `before` lacks
+    /// (enqueued between that snapshot and the pop) placed right after the
+    /// popped entry ahead of it. Each goes right after its nearest
+    /// predecessor in that order that memory holds now, so a mutation that
+    /// landed meanwhile is kept. Entries already back are skipped.
+    fn restore_unclaimed(&self, agent_id: &AgentId, before: &[String], popped: &[QueuedMessage]) {
+        let mut order: Vec<&str> = before.iter().map(String::as_str).collect();
+        let mut previous: Option<&str> = None;
+        for entry in popped {
+            if !order.contains(&entry.id.as_str()) {
+                let at = previous
+                    .and_then(|prev| order.iter().position(|id| *id == prev))
+                    .map_or(0, |position| position + 1);
+                order.insert(at, entry.id.as_str());
+            }
+            previous = Some(entry.id.as_str());
+        }
+        let mut queues = self.agent_queues.lock().unwrap();
+        let queue = queues.entry(agent_id.clone()).or_default();
+        for (index, id) in order.iter().enumerate() {
+            let Some(entry) = popped.iter().find(|m| m.id == *id) else {
+                continue;
+            };
+            if queue.iter().any(|m| m.id == entry.id) {
+                continue;
+            }
+            let at = order[..index]
+                .iter()
+                .rev()
+                .find_map(|prev| queue.iter().position(|m| m.id == *prev))
+                .map_or(0, |position| position + 1);
+            queue.insert(at, entry.clone());
+        }
+        if queue.is_empty() {
+            queues.remove(agent_id);
+        }
+    }
+
+    /// `entries` without those a write of this process saw another process
+    /// take while they waited for their claim (see
+    /// [`Services::note_lost_pops`]): a failed claim must not hand them back
+    /// to the live queue, where the next write would store them again for
+    /// the other process to deliver a second time.
+    pub(crate) fn without_known_lost(
+        &self,
+        agent_id: &AgentId,
+        mut entries: Vec<QueuedMessage>,
+    ) -> Vec<QueuedMessage> {
+        let lost = self.delivery_guards.lost_pops.lock().unwrap();
+        if let Some(gone) = lost.get(agent_id) {
+            entries.retain(|m| !gone.contains(&m.id));
+        }
+        entries
+    }
+
+    /// A popped entry still waiting for its claim that a write wrote out
+    /// (`from`) but the store's merge dropped (`merged`) was removed or
+    /// claimed by another process meanwhile. Remember it: the late claim
+    /// reports it lost, since this write moved the base and version past
+    /// the removal, where the claim's own write can no longer see it.
+    fn note_lost_pops(
+        &self,
+        agent_id: &AgentId,
+        from: &[intent_store::AgentQueueRow],
+        merged: &[intent_store::AgentQueueRow],
+    ) {
+        let gone: Vec<String> = {
+            let mut unclaimed = self.delivery_guards.unclaimed_pops.lock().unwrap();
+            let Some(held) = unclaimed.get_mut(agent_id) else {
+                return;
+            };
+            let gone: Vec<String> = from
+                .iter()
+                .filter(|row| held.contains(&row.id) && !merged.iter().any(|m| m.id == row.id))
+                .map(|row| row.id.clone())
+                .collect();
+            // No longer this process's to keep stored: a later write must
+            // not write it back for the other process to deliver again.
+            for id in &gone {
+                held.remove(id);
+            }
+            if held.is_empty() {
+                unclaimed.remove(agent_id);
+            }
+            gone
+        };
+        if !gone.is_empty() {
+            self.delivery_guards
+                .lost_pops
+                .lock()
+                .unwrap()
+                .entry(agent_id.clone())
+                .or_default()
+                .extend(gone);
+        }
+    }
+
+    /// Replace the in-memory queue with `merged`, the store's queue, after a
+    /// sync or refresh that started from `from` (this process's rows then).
+    /// A mutation that landed in memory meanwhile is merged on top, so it is
+    /// kept and still persisted by its own write-through. Entries that are
+    /// never persisted (monitor turns) keep their place. Skipped once
+    /// shutdown froze the drains: memory is only flushed from then on.
+    /// Note the stored version of `agent_id`'s queue as this process last
+    /// wrote or read it, once memory holds those rows (after the write or
+    /// the adoption, under the persist gate), for the `queueVersion` of
+    /// later snapshots. A no-op on `SQLite`.
+    fn note_queue_version_shown(&self, agent_id: &AgentId) {
+        if let Some(version) = self.store.agent_queue_version(agent_id) {
+            self.queue_versions_shown
+                .lock()
+                .expect("queue versions poisoned")
+                .insert(agent_id.clone(), version);
+        }
+    }
+
+    fn adopt_stored_queue(
+        &self,
+        agent_id: &AgentId,
+        from: &[intent_store::AgentQueueRow],
+        merged: Vec<intent_store::AgentQueueRow>,
+    ) {
+        self.note_lost_pops(agent_id, from, &merged);
+        if self
+            .draining_shutdown
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let draining = self.draining_queue_entries.lock().unwrap();
+        let mut queues = self.agent_queues.lock().unwrap();
+        let live = queues.get(agent_id).cloned().unwrap_or_default();
+        let now = {
+            let unclaimed = self.delivery_guards.unclaimed_pops.lock().unwrap();
+            let lost = self.delivery_guards.lost_pops.lock().unwrap();
+            Self::rows_of(
+                &draining,
+                &live,
+                false,
+                unclaimed.get(agent_id),
+                lost.get(agent_id),
+                agent_id,
+            )
+        };
+        // Entries being drained stay out of the live queue even when the
+        // stored queue still lists them (their claim is still to come).
+        let drained: HashSet<&str> = draining
+            .get(agent_id)
+            .into_iter()
+            .flatten()
+            .map(|m| m.id.as_str())
+            .collect();
+        let merged = if same_queue_rows(from, &now) {
+            merged
+        } else {
+            intent_store::merge_agent_queue(
+                agent_id,
+                &intent_store::agent_queue_base(from),
+                &now,
+                &merged,
+            )
+        };
+        let mut next: Vec<QueuedMessage> = Vec::with_capacity(merged.len());
+        for row in merged {
+            if drained.contains(row.id.as_str()) {
+                continue;
+            }
+            let same = live.iter().find(|m| {
+                m.id == row.id && serde_json::to_value(m).is_ok_and(|v| v == row.payload)
+            });
+            if let Some(entry) = same {
+                next.push(entry.clone());
+                continue;
+            }
+            match serde_json::from_value::<QueuedMessage>(row.payload) {
+                Ok(entry) => next.push(entry),
+                Err(e) => {
+                    tracing::warn!(agent = %agent_id, id = %row.id, error = %e, "skipping undecodable stored queue entry");
+                }
+            }
+        }
+        for (index, entry) in live.iter().enumerate() {
+            if entry.monitor_turn.is_some() {
+                next.insert(index.min(next.len()), entry.clone());
+            }
+        }
+        if let Some(order) = next.iter().map(|m| m.submission_order).max() {
+            self.observe_submission_order(order);
+        }
+        if next.is_empty() {
+            queues.remove(agent_id);
+        } else {
+            queues.insert(agent_id.clone(), next);
         }
     }
 
@@ -20366,11 +22630,39 @@ impl Services {
         let frozen = self
             .draining_shutdown
             .load(std::sync::atomic::Ordering::Relaxed);
+        let unclaimed = self.delivery_guards.unclaimed_pops.lock().unwrap();
+        let lost = self.delivery_guards.lost_pops.lock().unwrap();
+        Self::rows_of(
+            &draining,
+            live,
+            frozen,
+            unclaimed.get(agent_id),
+            lost.get(agent_id),
+            agent_id,
+        )
+    }
+
+    /// [`Services::queue_rows`] over already-locked maps.
+    ///
+    /// `unclaimed` are popped entries whose store claim is still to come
+    /// (on a shared store): they stay in the written queue, so a write in
+    /// between keeps their rows for the claim to take.
+    fn rows_of(
+        draining: &HashMap<AgentId, Vec<QueuedMessage>>,
+        live: &[QueuedMessage],
+        frozen: bool,
+        unclaimed: Option<&HashSet<String>>,
+        lost: Option<&HashSet<String>>,
+        agent_id: &AgentId,
+    ) -> Vec<intent_store::AgentQueueRow> {
         let retained: Vec<_> = draining
             .get(agent_id)
             .into_iter()
             .flatten()
-            .filter(|_| frozen)
+            .filter(|d| frozen || unclaimed.is_some_and(|ids| ids.contains(&d.id)))
+            // Popped entries another process is known to have taken are
+            // never written back, the shutdown recovery included.
+            .filter(|d| !lost.is_some_and(|ids| ids.contains(&d.id)))
             .collect();
         let mut seen_ids = HashSet::new();
         // Frozen order is authoritative even when a partially persisted batch
@@ -20475,7 +22767,9 @@ impl Services {
             if unchanged {
                 continue;
             }
-            if let Err(e) = self.store.replace_agent_queue(&agent_id, &rows).await {
+            // A sync, not a replace: another process's newer queue is merged
+            // with, not refused or overwritten (memory is not refreshed).
+            if let Err(e) = self.store.sync_agent_queue(&agent_id, &rows, &[]).await {
                 tracing::warn!(agent = %agent_id, error = %e, "shutdown queue reconcile failed");
             }
         }
@@ -20513,8 +22807,7 @@ impl Services {
             .filter_map(|row| row.payload.get("submissionOrder").and_then(Value::as_u64))
             .max()
             .unwrap_or(0);
-        self.queue_submission_order
-            .fetch_max(max_order, std::sync::atomic::Ordering::Relaxed);
+        self.observe_submission_order(max_order);
         let mut map: HashMap<AgentId, Vec<QueuedMessage>> = HashMap::new();
         let mut recover = HashSet::new();
         for row in rows {
@@ -20535,10 +22828,7 @@ impl Services {
                 Ok(mut message) => {
                     message.correlation_order_known = order_known;
                     if message.submission_order == 0 {
-                        message.submission_order = self
-                            .queue_submission_order
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                            + 1;
+                        message.submission_order = self.next_submission_order();
                     }
                     message.editing = false;
                     message.editing_message_id = None;
@@ -20586,6 +22876,7 @@ impl Services {
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     guard.entry(agent_id.clone())
                 {
+                    self.note_queue_version_shown(&agent_id);
                     count += queue.len();
                     for m in &queue {
                         if m.hold_kind.is_some() {
@@ -20607,6 +22898,20 @@ impl Services {
         }
         count += self.dispatch_discussion_deliveries(None, false).await?;
         Ok(count)
+    }
+
+    pub(crate) async fn persist_browser_sender(&self, agent_id: &AgentId) {
+        if let Some((submission, received_order, client)) =
+            intent_core::browser_message::accepted_browser_message(agent_id)
+        {
+            if let Err(error) = self
+                .store
+                .record_browser_sender(agent_id, &submission, &received_order, client.as_ref())
+                .await
+            {
+                tracing::warn!(%agent_id, %error, "could not persist browser sender preference");
+            }
+        }
     }
 
     /// Publish `agent:queue:updated` with the **current** queue snapshot.
@@ -20645,6 +22950,7 @@ impl Services {
         workspace_id: &WorkspaceId,
     ) {
         self.persist_queue_snapshot(agent_id).await;
+        self.persist_browser_sender(agent_id).await;
         self.publish_queue_event(agent_id, workspace_id).await;
     }
 
@@ -20693,7 +22999,21 @@ impl Services {
     /// principal read per publish, see
     /// [`crate::principal_ops::MessageAuthorResolver::attach_queue`]).
     async fn publish_queue_event(&self, agent_id: &AgentId, workspace_id: &WorkspaceId) {
+        self.park_write_step("queue_publish").await;
         let _gate = self.agent_queue_publish_gate.lock().await;
+        // The version memory shows, read before the snapshot: the snapshot
+        // is at least as new as the version, never older, so a client that
+        // keeps the highest version drops only snapshots another process
+        // superseded. Not the store's: a refresh records the stored version
+        // before memory adopts its rows.
+        let queue_version = self.store.agent_queues_shared().then(|| {
+            self.queue_versions_shown
+                .lock()
+                .expect("queue versions poisoned")
+                .get(agent_id)
+                .copied()
+                .unwrap_or(0)
+        });
         let mut queue = self.queue_snapshot(agent_id);
         crate::principal_ops::MessageAuthorResolver::new(self, workspace_id)
             .attach_queue(&mut queue)
@@ -20711,10 +23031,7 @@ impl Services {
             correlation_id: None,
             parent_event_id: None,
             metadata: None,
-            data: json!({
-                "agentId": agent_id.0,
-                "queue": queue,
-            }),
+            data: queue_updated_data(agent_id, &queue, queue_version),
         };
         crate::publish_event(self.event_bus.as_ref(), event).await;
     }
@@ -20892,14 +23209,18 @@ impl Services {
             Err(Error::NotFound(_)) => {}
             Err(e) => return Err(e),
         }
-        // Drain in-memory, keeping the original entries for rollback should
-        // the durable move fail below. The append onto the target happens
-        // OUTSIDE the persist gate: a concurrent enqueue to the target in the
-        // window before the move commits can write-through a snapshot that
-        // already carries the migrated ids while the poisoned rows still
-        // exist — a global-PK conflict that fails that best-effort
-        // write-through with a benign WARN (the move right below commits the
-        // correct snapshot).
+        // The whole migration (in-memory drain, durable move, rollback) runs
+        // under the persist gate. A guarded enqueue holds that gate from its
+        // in-memory insert until its guarded write settles, so this never
+        // moves an entry whose write is still pending: it waits until the
+        // entry is committed (and drainable) or gone (rejected or
+        // cancelled). Test seam: park right before taking the gate.
+        if let Some(park) = self.delivery_guards.migration_park.get() {
+            park.pause().await;
+        }
+        let gate = self.agent_queue_persist_gate.lock().await;
+        // Keep the original entries for rollback should the durable move
+        // fail below.
         let drained: Vec<QueuedMessage> = {
             let mut guard = self
                 .agent_queues
@@ -20918,44 +23239,68 @@ impl Services {
             }
             drained
         };
-        let migrated = drained.len();
-        if migrated > 0 {
+        let mut migrated = drained.len();
+        let mut target_changed = migrated > 0;
+        // On a store other processes share the stored queue may hold entries
+        // this process never saw, so the move runs even with none here.
+        if migrated > 0 || self.store.agent_queues_shared() {
             // Atomic durable hand-off: one transaction clears BOTH agents'
             // persisted rows and inserts the target snapshot. (The migrated
             // entries keep their ids and `agent_queue.id` is a GLOBAL
             // primary key, so a non-atomic clear-then-replace pair risks a
             // crash window with the messages on NEITHER queue.) The snapshot
             // is taken inside the persist gate, same ordering contract as
-            // `persist_queue_snapshot`.
-            let moved = {
-                let _gate = self.agent_queue_persist_gate.lock().await;
-                let rows = self.queue_rows(target_id);
-                self.store
-                    .move_agent_queue(poisoned_id, target_id, &rows)
-                    .await
-            };
-            if let Err(e) = moved {
-                // Roll back the in-memory drain and skip GC: the messages
-                // remain durable on the poisoned queue (rows untouched) and
-                // in its in-memory queue, so the caller can retry. The
-                // restore SPLICES the drained entries back at the front of
-                // any existing entry rather than overwriting it — a
-                // quarantined send racing this window may have re-created
-                // the poisoned entry with new messages, which must survive.
-                let migrated_ids: HashSet<&str> = drained.iter().map(|m| m.id.as_str()).collect();
-                let mut guard = self
-                    .agent_queues
-                    .lock()
-                    .expect("agent queue registry poisoned");
-                if let Some(queue) = guard.get_mut(target_id) {
-                    queue.retain(|m| !migrated_ids.contains(m.id.as_str()));
+            // `persist_queue_snapshot`. On a shared store the move merges
+            // with other processes' changes: entries one of them removed
+            // first are lost (not moved), and its own entries move too.
+            let rows = self.queue_rows(target_id);
+            let moved_ids: Vec<String> = drained.iter().map(|m| m.id.clone()).collect();
+            let moved = self
+                .store
+                .move_agent_queue(poisoned_id, target_id, &rows, &moved_ids, &|row| {
+                    reset_migrated_payload(&mut row.payload);
+                })
+                .await;
+            match moved {
+                Ok(sync) => {
+                    migrated -= sync.lost.len();
+                    if let Some(merged) = sync.merged {
+                        self.adopt_stored_queue(target_id, &rows, merged);
+                        target_changed = true;
+                    }
+                    self.note_queue_version_shown(poisoned_id);
+                    self.note_queue_version_shown(target_id);
                 }
-                guard
-                    .entry(poisoned_id.clone())
-                    .or_default()
-                    .splice(0..0, drained);
-                return Err(e);
+                Err(e) => {
+                    // Roll back the in-memory drain and skip GC: the
+                    // messages remain durable on the poisoned queue (rows
+                    // untouched) and in its in-memory queue, so the caller
+                    // can retry. The restore SPLICES the drained entries
+                    // back at the front of any existing entry rather than
+                    // overwriting it — a quarantined send racing this
+                    // window may have re-created the poisoned entry with
+                    // new messages, which must survive.
+                    let migrated_ids: HashSet<&str> =
+                        drained.iter().map(|m| m.id.as_str()).collect();
+                    let mut guard = self
+                        .agent_queues
+                        .lock()
+                        .expect("agent queue registry poisoned");
+                    if let Some(queue) = guard.get_mut(target_id) {
+                        queue.retain(|m| !migrated_ids.contains(m.id.as_str()));
+                    }
+                    guard
+                        .entry(poisoned_id.clone())
+                        .or_default()
+                        .splice(0..0, drained);
+                    return Err(e);
+                }
             }
+        }
+        // Released before the publish and the poisoned agent's delete,
+        // which persist queues themselves.
+        drop(gate);
+        if target_changed {
             // Re-arm release timers for migrated held entries against the
             // TARGET agent (mirrors the boot-rehydration re-arm): the timer
             // armed at enqueue time captured the poisoned agent id, so left
@@ -21652,7 +23997,10 @@ impl Services {
                     .flatten()?
             }
         };
-        if provider_is_disabled(&provider, settings.providers.enabled.as_ref()) {
+        if provider_is_disabled(
+            &provider,
+            crate::provider_enablement::ProviderEnablement::of(&settings),
+        ) {
             let display = intent_providers::provider_config(&provider).display_name;
             return Some(format!(
                 "provider \"{provider}\" ({display}) is not enabled"
@@ -21743,7 +24091,7 @@ impl Services {
             .extend(ids.iter().cloned());
         Ok(StartupResumeCandidates {
             ids,
-            reserved: self.startup_resume_candidates.clone(),
+            reserved: (*self.startup_resume_candidates).clone(),
         })
     }
 }
@@ -22155,8 +24503,7 @@ impl Services {
         // prompt, so there is no context to repair.
         #[cfg(test)]
         if let Some(park) = &self.interrupted_resume_park {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         let send_result = match self.agent_manager() {
             Some(manager) => {
@@ -22379,10 +24726,10 @@ pub(crate) fn stamp_direct_correlation(metadata: &mut Option<Value>, id: &str) {
 }
 
 /// The per-session `agentFeatures` snapshot JSON (intent-hq/monorepo#2459).
-/// The off-by-default `secretRequests` toggle (PROTOCOL §5.56) is written
-/// only when on: an absent key decodes as `false`, so default sessions keep
-/// the exact snapshot shape older daemons and the shared transfer-selection
-/// fixtures expect.
+/// The `secretRequests` toggle (PROTOCOL §5.56) is written only when on: an
+/// absent key decodes as `false` (see [`decode_agent_features_snapshot`]), so
+/// sessions without it keep the snapshot shape older daemons and the shared
+/// transfer-selection fixtures expect.
 pub(crate) fn agent_features_snapshot(
     features: &intent_core::settings_file::AgentFeaturesSettings,
 ) -> serde_json::Result<serde_json::Value> {
@@ -22395,8 +24742,142 @@ pub(crate) fn agent_features_snapshot(
     Ok(snapshot)
 }
 
+/// Decodes a persisted [`agent_features_snapshot`]. A toggle that was added
+/// or turned on by default after a snapshot was written keeps the value the
+/// session was created with: an absent `peerAgents` or `secretRequests` key
+/// reads as off, not as the current configuration default.
+pub(crate) fn decode_agent_features_snapshot(
+    snapshot: &serde_json::Value,
+) -> Option<intent_core::settings_file::AgentFeaturesSettings> {
+    let mut snapshot = snapshot.clone();
+    if let Some(fields) = snapshot.as_object_mut() {
+        for key in ["peerAgents", "secretRequests"] {
+            fields.entry(key).or_insert(serde_json::Value::Bool(false));
+        }
+    }
+    serde_json::from_value(snapshot).ok()
+}
+
 /// Remote agents' accepted `agent.setModel` switches (provider, model as
 /// written) awaiting the next start, which replaces the run on the agent's
 /// machine. In-memory: after a restart there is no live run to replace.
 pub(crate) type RemoteModelSwitches =
     Arc<Mutex<HashMap<AgentId, (Option<String>, Option<String>)>>>;
+
+/// A provider-scoped auggie `models.list` response in the legacy
+/// no-`providerId` shape: no `providerId`, `source` `auggie` with models or
+/// `static` with an empty list.
+fn legacy_auggie_shape(mut out: Value) -> Value {
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("providerId");
+        obj.remove("warningKind");
+        let has_models = obj
+            .get("models")
+            .and_then(Value::as_array)
+            .is_some_and(|m| !m.is_empty());
+        if has_models {
+            obj.insert("source".into(), json!("auggie"));
+        } else {
+            obj.insert("models".into(), json!([]));
+            obj.insert("source".into(), json!("static"));
+            obj.remove("warning");
+        }
+    }
+    out
+}
+
+/// A won questions-dismissed notice claim (`Store::claim_dismissal_notice`).
+/// [`Self::keep`] once the notice is delivered; [`Self::release`] or a drop
+/// (a cancelled dismissal) gives it back, so a retried dismissal notifies.
+struct DismissalNoticeClaim {
+    store: intent_store::Store,
+    agent_id: AgentId,
+    message_id: String,
+    armed: bool,
+}
+
+impl DismissalNoticeClaim {
+    /// `None` when the notice was already claimed.
+    async fn claim(
+        store: &intent_store::Store,
+        agent_id: &AgentId,
+        message_id: &str,
+    ) -> Result<Option<Self>> {
+        Ok(store
+            .claim_dismissal_notice(agent_id, message_id)
+            .await?
+            .then(|| Self {
+                store: store.clone(),
+                agent_id: agent_id.clone(),
+                message_id: message_id.to_owned(),
+                armed: true,
+            }))
+    }
+
+    fn keep(mut self) {
+        self.armed = false;
+    }
+
+    async fn release(mut self) {
+        self.armed = false;
+        release_dismissal_notice(&self.store, &self.agent_id, &self.message_id).await;
+    }
+}
+
+impl Drop for DismissalNoticeClaim {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (store, agent_id, message_id) = (
+            self.store.clone(),
+            self.agent_id.clone(),
+            std::mem::take(&mut self.message_id),
+        );
+        // caller-binding: allow — a Drop guard releasing its own dismissal notice; binds no caller, as the runtime.spawn it replaces
+        intent_core::caller::spawn_detached_on(&runtime, async move {
+            release_dismissal_notice(&store, &agent_id, &message_id).await;
+        });
+    }
+}
+
+async fn release_dismissal_notice(
+    store: &intent_store::Store,
+    agent_id: &AgentId,
+    message_id: &str,
+) {
+    if let Err(e) = store.release_dismissal_notice(agent_id, message_id).await {
+        tracing::warn!(
+            agent = %agent_id,
+            error = %e,
+            "failed to release the dismissal notice claim; a retry will not notify"
+        );
+    }
+}
+
+#[cfg(test)]
+mod legacy_auggie_shape_tests {
+    use super::legacy_auggie_shape;
+    use serde_json::json;
+
+    /// An overridden auggie Default's catalog answers the legacy call in the
+    /// legacy shape, never with a provider-scoped field.
+    #[test]
+    fn keeps_the_legacy_shape() {
+        let ok = legacy_auggie_shape(json!({
+            "providerId": "auggie", "models": [{ "id": "m" }], "source": "auggie", "stale": true,
+        }));
+        assert_eq!(
+            ok,
+            json!({ "models": [{ "id": "m" }], "source": "auggie", "stale": true })
+        );
+        let failed = legacy_auggie_shape(json!({
+            "providerId": "auggie", "models": [], "source": "static",
+            "warning": "auggie CLI unavailable", "warningKind": "cli-missing",
+        }));
+        assert_eq!(failed, json!({ "models": [], "source": "static" }));
+    }
+}

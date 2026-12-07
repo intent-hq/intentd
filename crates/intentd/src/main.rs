@@ -10,17 +10,17 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use intent_app::RuntimeServicesExt as _;
+use intent_app::tenant::Admission as _;
 use intent_app::StartupExt as _;
 #[cfg(test)]
 use intent_core::config::DEFAULT_STREAM_RETENTION_HOURS;
+use intent_core::fd_limit;
 use intent_core::{AgentId, Config, ServerControl, WorkspaceApi};
 use intent_services::{
-    agent_memory_budget_bytes, default_process_cap, host_total_memory_bytes, init_adapter_slots,
-    live_adapters, max_concurrent_adapters, max_concurrent_agents, recommended_memory_budget_bytes,
-    AgentManager, AgentMemorySnapshot, BusEventSink, EventBus, GitStatusRefresher,
-    PermissionPolicy, ProcessSample, RemoteAgentMemory, RemoteAgentRoot, Services, TreeMemoryProbe,
-    TreeSample, WatcherRegistry, WorkspaceSetupStates,
+    agent_memory_budget_bytes, host_total_memory_bytes, init_adapter_slots, live_adapters,
+    max_concurrent_adapters, recommended_memory_budget_bytes, AgentManager, AgentMemorySnapshot,
+    EventBus, GitStatusRefresher, PermissionPolicy, ProcessSample, RemoteAgentMemory,
+    RemoteAgentRoot, Services, TreeMemoryProbe, TreeSample, WatcherRegistry, WorkspaceSetupStates,
 };
 use intent_store::Store;
 use intent_transport::{
@@ -49,6 +49,7 @@ mod plugin_exec;
 mod rpc_profile;
 mod shutdown;
 mod startup;
+mod store_backend;
 mod suspend;
 mod tunnel;
 use client::rpc_call;
@@ -186,7 +187,9 @@ enum Command {
     },
     /// Offline repair of the derived search indexes (note and chat-message
     /// full-text search) that `intentd doctor` reports as damaged; a damaged
-    /// index makes writes fail with a database corruption error (code 267). Requires intentd to be stopped. Checks the database
+    /// index makes writes fail with a corruption error (code 267), and a copy
+    /// or restore that left the message search tables out of step gives
+    /// wrong search results. Requires intentd to be stopped. Checks the database
     /// read-only first and changes nothing when its schema version differs
     /// from this build, when the check finds damage outside the search
     /// indexes, or when no index is damaged. Otherwise copies the database and
@@ -253,11 +256,14 @@ enum Command {
     /// sources the daemon serves. When external connections (the WSS listener)
     /// are disabled, offers to enable them on the spot (persisting
     /// `server.wsApi.enabled = true` via `settings.update`, which also starts
-    /// the listener) — interactively via a [Y/n] prompt followed by a
-    /// multi-select bind-address picker (persisted to `server.bindAddress`:
-    /// a single IP as a string, several as a list), or unattended with
-    /// `--yes` (keeps the persisted bind address; default loopback);
-    /// non-interactive runs without `--yes` refuse instead. `--host` names
+    /// the listener) — interactively via a [Y/n] prompt, then a Tailcat
+    /// tunnel prompt (default yes with `--tunnel` or a loopback-only bind,
+    /// otherwise the saved choice), then a multi-select bind-address picker
+    /// pre-checked with the saved addresses (persisted to
+    /// `server.bindAddress`: a single IP as a string, several as a list), or
+    /// unattended with `--yes` (the same defaults; the saved bind is kept,
+    /// loopback on a fresh install); non-interactive runs without `--yes`
+    /// refuse instead. `--host` names
     /// the address clients dial instead, which also pairs a loopback-only
     /// daemon (e.g. `--host localhost` for the Windows app and a daemon in
     /// WSL).
@@ -269,25 +275,25 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         svg: Option<PathBuf>,
         /// Enable external connections without prompting when they are
-        /// disabled (persists `server.wsApi.enabled = true`), and turn the
-        /// Tailcat tunnel on when the listener is bound to loopback only (a
-        /// fresh install), the one route other devices can then dial; the
-        /// picker pre-checks it in the same case.
+        /// disabled (persists `server.wsApi.enabled = true`) with the
+        /// interactive defaults: the saved bind address (loopback on a fresh
+        /// install), and the Tailcat tunnel on with `--tunnel` or a
+        /// loopback-only bind, otherwise as saved.
         #[arg(long, short = 'y')]
         yes: bool,
-        /// Re-run ONLY the endpoint selection: show the bind-address
+        /// Re-run ONLY the endpoint selection: ask the Tailcat tunnel
+        /// question (default: its current state), then show the bind-address
         /// multi-select pre-checked from the persisted `server.bindAddress`,
         /// persist the new set via `settings.update`, and report the
         /// effective posture. Never re-pairs (no new token, no QR); requires
-        /// a running daemon. Reads the selection from stdin (one line), so
-        /// it also works piped.
+        /// a running daemon. Reads one line per question from stdin, so it
+        /// also works piped.
         #[arg(long, conflicts_with_all = ["png", "svg", "yes", "rotate", "host", "tunnel"])]
         select_endpoints: bool,
         /// Pair through the Tailcat tunnel: turn it on
-        /// (`server.tunnel.enabled = true`) — pre-checked in the
-        /// listen-target picker, enabled outright with `--yes` or when the
-        /// listener is already up — then wait for its `tc` address so the
-        /// link carries it. Node setup uses this.
+        /// (`server.tunnel.enabled = true`) — enabled outright when the
+        /// listener is already up, otherwise with the listener — then wait
+        /// for its `tc` address so the link carries it. Node setup uses this.
         #[arg(long)]
         tunnel: bool,
         /// Mint and persist a NEW bearer token (replacing the old one) before
@@ -340,6 +346,11 @@ enum Command {
         /// The machine's per-backend helper socket, with `--node`.
         #[arg(long, value_name = "PATH")]
         socket: Option<std::path::PathBuf>,
+        /// With `--node` (nodeProtocol 24): the GitLab instance root this
+        /// helper was configured for; the machine answers only while it
+        /// holds the token for exactly that root.
+        #[arg(long, value_name = "ROOT", requires = "node")]
+        gitlab_root: Option<String>,
     },
     /// WSAPI-1 spike: evaluate an `(async () => { <code> })()` snippet in an
     /// isolated QuickJS context with a wall-clock timeout, and print the
@@ -356,6 +367,11 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    // The PTY workload shim (#9809) runs before anything else: it joins a
+    // leaf cgroup and execs the workload.
+    if let Some(code) = intent_core::workload::dispatch_shim() {
+        return code;
+    }
     #[cfg(target_os = "linux")]
     if let Some(code) = intent_services::dispatch_diagnostic_owner() {
         return code;
@@ -385,6 +401,10 @@ fn main() -> ExitCode {
         std::sync::atomic::Ordering::Relaxed,
     );
     std::env::remove_var(SITTER_IDLE_RESTART_ENV);
+    // Strip macOS launchd's `XPC_FLAGS` while single-threaded so no daemon
+    // subprocess (`npx`, provider CLIs, MCP servers, scripts, git/gh helpers)
+    // inherits it and suffers `ENOTFOUND` DNS failures.
+    std::env::remove_var(intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV);
     exact_update::capture_sitter_handshake();
     // Parse the CLI here too — before the tokio runtime — so `serve
     // --specialists-dir` can fold into INTENTD_SPECIALISTS_DIR while
@@ -411,9 +431,25 @@ fn main() -> ExitCode {
     {
         std::env::set_var("INTENTD_SPECIALISTS_DIR", dir);
     }
+    // Postgres runs only in orchestrator mode. Decide the store before
+    // anything writes to the data dir: tracing creates the log file, and
+    // `serve` then takes the data-dir lock and the pidfile. Single-threaded
+    // here, so the URL can leave the environment children inherit.
+    let store_backend = match &cli.command {
+        Command::Serve {
+            node, orchestrator, ..
+        } => match store_backend::choose_for_serve(mode_flag(*node, *orchestrator)) {
+            Ok(backend) => Some(backend),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        _ => None,
+    };
     let serving = matches!(cli.command, Command::Serve { .. });
     let runtime = build_runtime();
-    let result = runtime.block_on(async_main(cli));
+    let result = runtime.block_on(async_main(cli, store_backend));
     if serving {
         shutdown::drop_runtime(runtime);
     } else {
@@ -442,7 +478,7 @@ fn build_runtime() -> tokio::runtime::Runtime {
         .expect("build tokio runtime")
 }
 
-async fn async_main(cli: Cli) -> ExitCode {
+async fn async_main(cli: Cli, store_backend: Option<store_backend::StoreBackend>) -> ExitCode {
     let command = cli.command;
     init_tracing(matches!(command, Command::Serve { .. }));
     install_panic_hook();
@@ -484,11 +520,14 @@ async fn async_main(cli: Cli) -> ExitCode {
                 // This measures the entire serve call, including startup and local
                 // destruction on return; cleanup has its own shutdown-only timer.
                 let serve = shutdown::Phase::start("serve_lifetime");
+                let store_backend =
+                    store_backend.expect("main chooses the store backend for every serve");
                 match cmd_serve(
                     mode.as_deref(),
                     insecure,
                     resume_all,
                     mode_flag(node, orchestrator),
+                    store_backend,
                 )
                 .await
                 {
@@ -584,9 +623,10 @@ async fn async_main(cli: Cli) -> ExitCode {
                 operation,
                 node,
                 socket,
+                gitlab_root,
             } => match socket.filter(|_| node) {
                 Some(socket) => {
-                    git_credential::run_node(&operation, &socket).await;
+                    git_credential::run_node(&operation, &socket, gitlab_root.as_deref()).await;
                     ExitCode::SUCCESS
                 }
                 None => cmd_git_credential(&operation).await,
@@ -975,40 +1015,27 @@ fn same_addr_set(a: &[std::net::IpAddr], b: &[std::net::IpAddr]) -> bool {
     a.len() == b.len() && a.iter().all(|addr| b.contains(addr))
 }
 
-/// The `intentd pair` picker result: the chosen bind address set plus
-/// whether the tailcat tunnel target was selected.
+/// The `intentd pair` prompts' result: the chosen bind address set plus
+/// whether the tailcat tunnel was turned on.
 struct ListenSelection {
     addresses: Vec<std::net::IpAddr>,
     tailcat: bool,
 }
 
-/// Label for the tailcat tunnel picker entry (always appended after the
-/// address entries).
-const TAILCAT_CHOICE_LABEL: &str =
-    "Tailcat tunnel — stable tc… address, reachable from other networks (server.tunnel.*)";
-
-/// One-line context printed under the tailcat picker entry: what the tunnel
-/// provides plus the upstream project URL.
+/// What the tailcat tunnel provides plus the upstream project URL, printed
+/// above the tunnel question.
 const TAILCAT_CHOICE_NOTE: &str =
     "Secure, encrypted traffic between your devices — https://github.com/tailscale/tailcat";
 
-/// Map selected picker indices — over the address `choices` plus the
-/// trailing tailcat entry at index `choices.len()` — to a
-/// [`ListenSelection`]. The exclusive all-interfaces rule applies among the
-/// address entries only ([`resolve_bind_selection`]); the tailcat entry
-/// combines with any address set. `Err` carries the re-prompt message.
-fn resolve_listen_selection(
-    choices: &[BindChoice],
-    indices: &[usize],
-) -> Result<ListenSelection, String> {
-    let tailcat = indices.contains(&choices.len());
-    let addr_indices: Vec<usize> = indices
-        .iter()
-        .copied()
-        .filter(|&i| i < choices.len())
-        .collect();
-    let addresses = resolve_bind_selection(choices, &addr_indices)?;
-    Ok(ListenSelection { addresses, tailcat })
+/// Parse a yes/no answer: empty (plain Enter) takes `default`; `y`/`yes`
+/// and `n`/`no` in any case. `Err` carries the re-prompt message.
+fn parse_yes_no(input: &str, default: bool) -> Result<bool, String> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(default),
+        "y" | "yes" => Ok(true),
+        "n" | "no" => Ok(false),
+        other => Err(format!("answer y or n (got {other:?})")),
+    }
 }
 
 /// Map the picker selection to the `settings.update` changes it implies,
@@ -1091,62 +1118,77 @@ async fn current_bool_setting(socket: &Path, path: &str) -> anyhow::Result<bool>
     Ok(response["result"]["value"].as_bool().unwrap_or(false))
 }
 
-/// Default (pre-checked) picker indices for [`prompt_listen_targets`]. In
-/// tunnel-only mode ONLY the tailcat entry is pre-checked — the loopback
-/// bind is an implementation detail of that posture, and pre-checking it
-/// too would make Enter ("keep current selection") resolve to
-/// loopback+tailcat, silently writing `server.tunnel.only = false` and
-/// restarting the listener. Otherwise: the current non-loopback addresses,
-/// plus the tailcat entry when the tunnel is enabled. A persisted
-/// `127.0.0.1` matches no choice (its row is gone — always bound), so an
-/// empty or `127.0.0.1`-only persisted set pre-checks nothing and Enter
-/// round-trips to the unchanged loopback bind; other persisted loopback
+/// Default (pre-checked) address indices for [`prompt_listen_targets`]: the
+/// `precheck` addresses in display order. With the tunnel kept on in
+/// tunnel-only mode nothing is pre-checked — the loopback bind is that
+/// posture, and pre-checking a saved (ignored) address would make Enter
+/// ("keep current selection") write `server.tunnel.only = false` and restart
+/// the listener. A persisted `127.0.0.1` matches no choice (its row is gone —
+/// always bound), so an empty or `127.0.0.1`-only set pre-checks nothing and
+/// Enter round-trips to the unchanged loopback bind; other persisted loopback
 /// addresses (`::1`) keep merged rows and pre-check normally. Pure so the
 /// round-trip is unit-testable.
 fn listen_default_indices(
     choices: &[BindChoice],
-    current: &[std::net::IpAddr],
-    tunnel_enabled: bool,
+    precheck: &[std::net::IpAddr],
     tunnel_only: bool,
 ) -> Vec<usize> {
     if tunnel_only {
-        return vec![choices.len()];
+        return Vec::new();
     }
-    // Every current non-loopback entry has a choice (merged above); collect
-    // in display order so the default echo reads naturally.
-    let mut default_set: Vec<usize> = (0..choices.len())
-        .filter(|&i| current.contains(&choices[i].addr))
-        .collect();
-    if tunnel_enabled {
-        default_set.push(choices.len());
-    }
-    default_set
+    (0..choices.len())
+        .filter(|&i| precheck.contains(&choices[i].addr))
+        .collect()
 }
 
-/// Interactive multi-select listen-target picker: this machine's
-/// non-loopback interfaces plus the explicit all-interfaces option (and any
-/// persisted non-loopback addresses matching no enumerated entry), then the
-/// tailcat tunnel entry — pre-checked per [`listen_default_indices`] (the
-/// effective `server.bindAddress` set and tunnel state; tunnel-only
-/// pre-checks the tailcat entry alone so Enter round-trips to an empty
-/// changeset). Loopback is not offered — it is always bound
-/// ([`ensure_loopback_bind`]) and the header says so; `none` selects no
-/// additional endpoint (loopback-only bind). Selecting ONLY the tunnel
-/// turns on tunnel-only mode; an all-interfaces address stays exclusive
-/// among the addresses. Reads one selection line from stdin, so a piped run
+/// Ask whether to turn the tailcat tunnel on, defaulting to `default`.
+/// Reads one line from stdin (re-asking on an answer it cannot read), so a
+/// piped run works without a TTY.
+fn prompt_tunnel(default: bool) -> anyhow::Result<bool> {
+    use std::io::{BufRead, Write};
+    eprintln!(
+        "The Tailcat tunnel gives this machine a stable tc… address that your other \
+         devices reach from any network (server.tunnel.*)."
+    );
+    eprintln!("  {TAILCAT_CHOICE_NOTE}");
+    let hint = if default { "Y/n" } else { "y/N" };
+    loop {
+        eprint!("Turn on the Tailcat tunnel? [{hint}] ");
+        std::io::stderr().flush()?;
+        let mut line = String::new();
+        if std::io::stdin().lock().read_line(&mut line)? == 0 {
+            anyhow::bail!("no tunnel choice made (EOF before an answer)");
+        }
+        match parse_yes_no(&line, default) {
+            Ok(answer) => return Ok(answer),
+            Err(msg) => eprintln!("{msg}"),
+        }
+    }
+}
+
+/// The interactive listen-target prompts: first whether to turn the tailcat
+/// tunnel on ([`prompt_tunnel`], defaulting to `tunnel_default`), then a
+/// multi-select of this machine's non-loopback interfaces plus the explicit
+/// all-interfaces option (and any `precheck` address matching no enumerated
+/// entry), pre-checked per [`listen_default_indices`]. Loopback is not
+/// offered — it is always bound ([`ensure_loopback_bind`]) and the header
+/// says so; `none` selects no additional endpoint (loopback-only bind), which
+/// with the tunnel on turns on tunnel-only mode. An all-interfaces address
+/// stays exclusive. Reads one line per prompt from stdin, so a piped run
 /// works without a TTY.
 fn prompt_listen_targets(
-    current: &[std::net::IpAddr],
-    tunnel_enabled: bool,
+    precheck: &[std::net::IpAddr],
+    tunnel_default: bool,
     tunnel_only: bool,
 ) -> anyhow::Result<ListenSelection> {
     use std::io::{BufRead, Write};
+    let tailcat = prompt_tunnel(tunnel_default)?;
     let choices = merge_current_into_bind_choices(
         build_bind_choices(&intent_transport::collect_bind_interfaces()),
-        current,
+        precheck,
     );
-    let count = choices.len() + 1;
-    let default_set = listen_default_indices(&choices, current, tunnel_enabled, tunnel_only);
+    let count = choices.len();
+    let default_set = listen_default_indices(&choices, precheck, tailcat && tunnel_only);
     eprintln!("Where should the daemon accept connections?");
     eprintln!(
         "Loopback (127.0.0.1) is always enabled — clients on this machine reach the \
@@ -1156,18 +1198,15 @@ fn prompt_listen_targets(
         let mark = if default_set.contains(&i) { "x" } else { " " };
         eprintln!("  {}) [{mark}] {}", i + 1, choice.label);
     }
-    let mark = if default_set.contains(&choices.len()) {
-        "x"
+    let none_note = if tailcat {
+        " (with the tunnel on, that accepts tunnel traffic only)"
     } else {
-        " "
+        ""
     };
-    eprintln!("  {count}) [{mark}] {TAILCAT_CHOICE_LABEL}");
-    eprintln!("         {TAILCAT_CHOICE_NOTE}");
     eprintln!(
-        "Enter numbers separated by commas (e.g. 1,3), 'none' for loopback only, or \
-         press Enter to keep the current selection; an all-interfaces address \
-         (0.0.0.0 / ::) must be selected alone. Selecting only the tunnel accepts \
-         tunnel traffic only."
+        "Enter numbers separated by commas (e.g. 1,3), 'none' for loopback only{none_note}, \
+         or press Enter to keep the pre-checked selection; an all-interfaces address \
+         (0.0.0.0 / ::) must be selected alone."
     );
     let default_display = if default_set.is_empty() {
         "none".to_string()
@@ -1186,9 +1225,9 @@ fn prompt_listen_targets(
             anyhow::bail!("no listen target selected (EOF before a choice was made)");
         }
         let selection = parse_bind_multi_selection(&line, count, &default_set)
-            .and_then(|indices| resolve_listen_selection(&choices, &indices));
+            .and_then(|indices| resolve_bind_selection(&choices, &indices));
         match selection {
-            Ok(sel) => return Ok(sel),
+            Ok(addresses) => return Ok(ListenSelection { addresses, tailcat }),
             Err(msg) => eprintln!("{msg}"),
         }
     }
@@ -1323,15 +1362,6 @@ struct PairOptions {
 /// background).
 const PAIR_TUNNEL_WAIT: Duration = Duration::from_secs(60);
 
-/// Whether pairing that turns the listener on should also turn the tunnel
-/// on: `--tunnel` always does; so does a listener bound to loopback only (a
-/// fresh install's default), which offers no route another device could
-/// dial, so without the tunnel that pairing could only fail. A daemon that
-/// listens on a LAN address keeps its saved tunnel choice.
-fn pair_wants_tunnel(tunnel_flag: bool, tunnel_enabled: bool, loopback_only: bool) -> bool {
-    !tunnel_enabled && (tunnel_flag || loopback_only)
-}
-
 /// Turn the tunnel on with the listener already up, in its own
 /// `settings.update`, so a tunnel that cannot start is a warning: pairing
 /// still goes ahead over the LAN hosts, if any.
@@ -1348,23 +1378,32 @@ async fn enable_tunnel_for_pairing(socket: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Enable external connections for pairing when the listener is down:
-/// `--yes` (or an unattended run) keeps the persisted server.bindAddress
-/// (default: loopback) and then turns the tunnel on per
-/// [`pair_wants_tunnel`]; otherwise a consent prompt, then the listen-target
-/// picker, with the tunnel pre-checked in the same cases. Returns whether
-/// this run turned the tunnel on, so the caller waits for its route.
-async fn enable_listener_for_pairing(socket: &Path, opts: PairOptions) -> anyhow::Result<bool> {
+/// Whether turning remote access on for pairing should also turn the tunnel
+/// on (the default answer of the tunnel question, and what `--yes` does):
+/// `--tunnel` always does — the installers pass it on a first install; so
+/// does a listener bound to loopback only, which offers no route another
+/// device could dial. A saved LAN bind keeps its saved tunnel choice, so a
+/// re-install defaults to what was set on the machine before.
+fn pair_wants_tunnel(tunnel_flag: bool, tunnel_enabled: bool, loopback_only: bool) -> bool {
+    tunnel_enabled || tunnel_flag || loopback_only
+}
+
+/// Enable external connections for pairing when the listener is down.
+/// `--yes` (or an unattended run) keeps the saved `server.bindAddress`
+/// (default: loopback) and turns the tunnel on per [`pair_wants_tunnel`];
+/// otherwise a consent prompt, then the tunnel question (defaulting the same
+/// way) and the address picker pre-checked with the saved addresses.
+async fn enable_listener_for_pairing(socket: &Path, opts: PairOptions) -> anyhow::Result<()> {
     let tunnel_enabled = current_bool_setting(socket, "server.tunnel.enabled").await?;
     let current = current_bind_addresses(socket).await;
     let loopback_only = current.iter().all(std::net::IpAddr::is_loopback);
     let wants_tunnel = pair_wants_tunnel(opts.tunnel, tunnel_enabled, loopback_only);
     if opts.yes {
         enable_wss_listener(socket, &[]).await?;
-        if wants_tunnel {
+        if wants_tunnel && !tunnel_enabled {
             enable_tunnel_for_pairing(socket).await?;
         }
-        return Ok(wants_tunnel);
+        return Ok(());
     }
     if !confirm_enable_wss()? {
         anyhow::bail!(
@@ -1373,21 +1412,29 @@ async fn enable_listener_for_pairing(socket: &Path, opts: PairOptions) -> anyhow
              config.toml"
         );
     }
-    // Multi-select pre-checked from the persisted state; an unchanged
-    // selection writes nothing so the stored shapes stay untouched.
+    // Pre-checked from the saved state; an unchanged selection writes
+    // nothing so the stored shapes stay untouched.
     let tunnel_only = current_bool_setting(socket, "server.tunnel.only").await?;
-    let selection = prompt_listen_targets(&current, tunnel_enabled || wants_tunnel, tunnel_only)?;
+    let selection = prompt_listen_targets(&current, wants_tunnel, tunnel_only)?;
     let changes = listen_selection_changes(&selection, &current, tunnel_enabled, tunnel_only);
-    enable_wss_listener(socket, &changes).await?;
-    Ok(selection.tailcat && !tunnel_enabled)
+    enable_wss_listener(socket, &changes).await
 }
 
-/// `--tunnel` with the listener already up: no picker runs, so turn the
-/// tunnel on directly. With the listener down the enable flow handles it.
-async fn enable_requested_tunnel(socket: &Path) -> anyhow::Result<()> {
-    if current_bool_setting(socket, "server.wsApi.enabled").await?
-        && !current_bool_setting(socket, "server.tunnel.enabled").await?
+/// With the listener already up no picker runs, so turn the tunnel on
+/// directly when [`pair_wants_tunnel`] says so: `--tunnel`, or — for an
+/// unattended `--yes` — a loopback-only bind with no other route to pair
+/// over. With the listener down the enable flow handles it.
+async fn enable_requested_tunnel(socket: &Path, opts: PairOptions) -> anyhow::Result<()> {
+    if !current_bool_setting(socket, "server.wsApi.enabled").await?
+        || current_bool_setting(socket, "server.tunnel.enabled").await?
     {
+        return Ok(());
+    }
+    let loopback_only = current_bind_addresses(socket)
+        .await
+        .iter()
+        .all(std::net::IpAddr::is_loopback);
+    if opts.tunnel || (opts.yes && loopback_only) {
         enable_tunnel_for_pairing(socket).await?;
     }
     Ok(())
@@ -1448,18 +1495,18 @@ async fn fetch_pairing_result(
     opts: PairOptions,
     listener_down: fn(&Value) -> bool,
 ) -> anyhow::Result<Value> {
-    if opts.tunnel {
-        enable_requested_tunnel(socket).await?;
+    if opts.tunnel || opts.yes {
+        enable_requested_tunnel(socket, opts).await?;
     }
     let mut response = rpc_call(socket, method, json!({})).await?;
-    let mut tunnel_turned_on = false;
     if listener_down(&response) {
-        tunnel_turned_on = enable_listener_for_pairing(socket, opts).await?;
+        enable_listener_for_pairing(socket, opts).await?;
         response = rpc_call(socket, method, json!({})).await?;
     }
-    if opts.tunnel || tunnel_turned_on {
-        response = await_tunnel_route(socket, method, response, listener_down).await?;
-    }
+    // Always: a saved tunnel may still be coming up after a restart (a
+    // re-install pairs right after restarting the daemon); this returns at
+    // once when the tunnel is off or its route is already there.
+    response = await_tunnel_route(socket, method, response, listener_down).await?;
     if let Some(error) = response.get("error") {
         anyhow::bail!("{method} failed: {}", rpc_error_text(error));
     }
@@ -1974,6 +2021,11 @@ const STAGED_RESTART_SCRIPT_WAIT_CAP: Duration = Duration::from_secs(90 * 60);
 /// stays testable without a script registry.
 type CommandScriptsProbe = Arc<dyn Fn() -> intent_services::CommandScriptActivity + Send + Sync>;
 
+/// Probe for other backends' work on this machine
+/// (`executor::ExecutorSlot::work`); injected like [`CommandScriptsProbe`].
+#[cfg(unix)]
+type RemoteWorkProbe = Arc<dyn Fn() -> executor::RemoteWork + Send + Sync>;
+
 /// Exit status mirroring a default-disposition SIGPIPE death (128 + 13), the
 /// code shells report for standard Unix tools whose output pipe closes early.
 const SIGPIPE_EXIT_CODE: i32 = 141;
@@ -2059,6 +2111,7 @@ async fn cmd_serve(
     insecure: bool,
     resume_all: bool,
     node: Option<intent_core::settings_file::DaemonMode>,
+    store_backend: store_backend::StoreBackend,
 ) -> anyhow::Result<ExitCode> {
     // Build-identity banner on entering serve so every startup records
     // which build produced it (monorepo#3649). Same identity
@@ -2111,8 +2164,14 @@ async fn cmd_serve(
     // UDS or a live pid holds the pidfile; clean a stale socket/pidfile whose
     // owner is gone. The returned guard removes our pidfile on shutdown.
     let _pidfile = acquire_single_instance(&config, Some(&datadir_lock)).await?;
-    let prepared =
-        Store::prepare_for_daemon(&config.db_path).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    // The store open. `main` chose Postgres only in orchestrator mode. When
+    // the open is wired, `cmd_serve_owned` must run in that mode
+    // (`PostgresBackend::mode`) rather than resolve `config.toml` again.
+    let prepared = match store_backend {
+        store_backend::StoreBackend::Sqlite => Store::prepare_for_daemon(&config.db_path)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?,
+        store_backend::StoreBackend::Postgres(postgres) => return Err(postgres.unavailable()),
+    };
     let mut bootstrap = startup::Bootstrap::new(&config);
     // A frozen sitter can send a staged-update signal as soon as our protected
     // liveness endpoint appears. Reserve its receiver before exposing that
@@ -2394,7 +2453,7 @@ async fn cmd_serve_owned(
     #[cfg(all(unix, debug_assertions))]
     startup::preparing_test_gate().await?;
     let store = prepared
-        .open()
+        .open_observed(Some(bootstrap.dispatch.status().clone()))
         .await
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     bootstrap.cancellation.own_services();
@@ -2456,11 +2515,29 @@ async fn cmd_serve_owned(
             .await
             .err()
             .map(|e| anyhow::anyhow!(e.to_string()));
+    // Workload memory containment (#9809), before the first workload spawn:
+    // agents, scripts, terminals and host.exec run in a memory-limited
+    // cgroup, or with a raised oom_score_adj when no cgroup is usable.
+    // Applies on restart, like `agents.maxConcurrent`.
+    let containment = intent_core::workload::init(&intent_core::workload::ContainmentConfig {
+        ceiling: intent_services::workload_memory_ceiling(&boot_settings.effective),
+        instance_key: config.data_dir.display().to_string(),
+    });
+    match containment.mode {
+        intent_core::workload::ContainmentMode::Cgroup => tracing::info!(
+            memory_max_bytes = containment.memory_max_bytes,
+            "workload memory containment on"
+        ),
+        mode => tracing::warn!(
+            ?mode,
+            reason = containment.reason.as_deref().unwrap_or(""),
+            "workload memory containment unavailable"
+        ),
+    }
     // Resolve the concurrent agent cap: positive effective value → explicit
     // override; 0 (the schema default) → auto (RAM-based default_process_cap).
     // The setting applies on daemon restart (§9.8 agents.maxConcurrent).
-    let process_cap =
-        max_concurrent_agents(&boot_settings.effective).unwrap_or_else(default_process_cap);
+    let process_cap = intent_app::agents::process_cap(&boot_settings.effective);
     // Install the daemon-wide ephemeral-adapter bound before anything can
     // spawn one. One-shot completions and model probes hold no agent slot, so
     // this — not `process_cap` — is what stops a quick-action fan-out from
@@ -2503,6 +2580,7 @@ async fn cmd_serve_owned(
         .with_models_cache_dir(&config.data_dir.clone())
         // Named provider profile metadata lives next to config.toml (§5.54).
         .with_provider_profiles_dir(&config.data_dir)
+        .with_apps_dir(&config.data_dir)
         // Script output logs, one file per run (`<data_dir>/script-output`).
         .with_script_output_dir(&config.data_dir)
         .with_event_bus(bus.clone())
@@ -2576,59 +2654,21 @@ async fn cmd_serve_owned(
     // here because the budget is installed on the registry right after the
     // manager exists, while the sampler task that fills it needs that manager.
     let child_usage = Arc::new(ChildTreeUsage::default());
-    let manager = Arc::new(
-        AgentManager::new(
-            services.clone(),
-            Arc::new(BusEventSink::new(bus.clone())),
+    // Built and attached by the shared builder the orchestrator also uses
+    // (`intent_app::agents`), so the `agent.*` RPC handlers drive the live
+    // spawn/turn/MCP loop: logs, generated configs, temp folders and the
+    // chief cwd under the data dir, each swept first.
+    let manager = intent_app::agents::start_agent_manager(
+        &services,
+        &bus,
+        intent_app::agents::AgentManagerSetup {
+            data_dir: &config.data_dir,
+            chief_cwd_root,
             process_cap,
-        )
-        .with_policy_override(permission_policy)
-        // STAB-53: capture each spawned child's stderr under
-        // `<data_dir>/agent-logs/<agent-id>/<YYYY-MM-DD>.log`.
-        .with_agent_log_root(intent_core::agent_logs_root(&config.data_dir))
-        // Per-agent generated config files (`--mcp-config`, `--rules`,
-        // pi-extension delivery) are written under the daemon-owned
-        // `<data_dir>/agent-configs` instead of the global OS temp dir
-        // (monorepo#1302). Swept at startup (no agent child is live yet)
-        // so files leaked by a killed daemon don't accumulate.
-        .with_agent_config_root({
-            let root = intent_core::agent_configs_root(&config.data_dir);
-            if let Err(e) = intent_core::sweep_agent_configs(&root) {
-                tracing::warn!(error = %e, path = %root.display(), "agent-configs sweep failed");
-            }
-            root
-        })
-        // Every agent gets a private temp folder (`TMPDIR` / `TMP` / `TEMP`)
-        // under a per-daemon root in the OS temp dir, so agents never share
-        // fixed temp file names. Folders outlive each launch so a restarted
-        // agent finds its files; the startup sweep (and the hourly one below)
-        // reclaims only folders unused for `AGENT_TMP_MAX_IDLE`.
-        .with_agent_tmp_root({
-            let root = intent_core::agent_tmp_root(&config.data_dir);
-            if let Err(e) =
-                intent_core::sweep_agent_tmp_root(&root, intent_core::AGENT_TMP_MAX_IDLE)
-            {
-                tracing::warn!(error = %e, path = %root.display(), "agent temp sweep failed");
-            }
-            root
-        })
-        // STAB-50: chief provider children spawn in the dedicated, empty
-        // `<data_dir>/chief-cwd` directory instead of `/tmp`. Swept at
-        // startup (no chief child is live yet) so leftovers a provider
-        // scribbled into its cwd don't accumulate across daemon runs and
-        // get re-indexed.
-        .with_chief_cwd_root({
-            let root = chief_cwd_root;
-            if let Err(e) = intent_core::sweep_chief_cwd(&root) {
-                tracing::warn!(error = %e, path = %root.display(), "chief-cwd sweep failed");
-            }
-            root
-        }),
+            policy_override: permission_policy,
+        },
     );
-    // Attach the manager to the services surface so the `agent.*` RPC handlers
-    // drive the live spawn/turn/MCP loop at runtime (the shared `OnceLock` is
-    // visible to every clone, including the api handed to the transport below).
-    services.attach_agent_manager(&manager);
+    manager.start_unsloth_idle_reaper();
     // Read-only tree probe for `agent.diagnostics` per-agent subtree memory
     // attribution (monorepo#2063 A2): installed unconditionally, unlike the
     // budget below, which only exists when the budget resolves positive.
@@ -2688,8 +2728,55 @@ async fn cmd_serve_owned(
             }
             Err(e) => tracing::warn!(error = %e, "stale agent session heal sweep failed"),
         }
+        // Usage-stats activity counters (§5.36) start at this daemon's first
+        // start: stamp the tracked-since date when absent. Best-effort.
+        services.ensure_usage_activity_tracked_since().await;
     }
 
+    // Exposed machines (daemon-to-daemon remote agents) are dialed on
+    // demand; hand the feature the tailcat binary for their tailcat routes.
+    // Node mode never starts a connector. Set before the pending-delete
+    // sweep below, whose deletes send home and remote-agent final stops.
+    services.configure_remote_machines(Some(tunnel::resolve_tailcat_bin()));
+    // A regular daemon gives isolated agents their own checkout on this
+    // computer through a local runner under its data dir (nodes.md "Local
+    // runners"); an orchestrator runs nothing here and a node has no machines.
+    if !services.node_mode() && !services.orchestrator_mode() {
+        services.configure_local_runner(&config.data_dir);
+    }
+    // The hook that checks machines' git pushes into agent refs, installed
+    // fresh under the data dir; without it every such push is refused.
+    if let Err(error) = intent_git::node_git::configure_receive_hooks(&config.data_dir) {
+        tracing::error!(%error, "remote machines: could not install the git receive hook; machine pushes will be refused");
+    }
+    // Finish workspace and agent deletes a previous run stopped part-way
+    // (Postgres `delete_purge` records; none on SQLite) through the full
+    // service delete, one at a time, BEFORE every restore below (queues,
+    // stop redeliveries, resume candidates, completion watches, event
+    // subscriptions, scripts, hooks, PR monitors): the restores then only
+    // see finished deletes. Startup waits for it, however long the
+    // remaining purge takes (progress is logged); this only happens after a
+    // crash mid-delete. A failed delete keeps its record for the next start
+    // and is restored like any live workspace; a daemon stop ends the sweep
+    // between records. Daemon orchestration only (closed in node mode);
+    // best-effort.
+    if startup_error.is_none() && !bootstrap.cancellation.stopping() && !node_mode {
+        if let Err(error) = services
+            .finish_pending_deletes(|| bootstrap.cancellation.stopping())
+            .await
+        {
+            tracing::warn!(%error, "pending delete sweep failed");
+        }
+        // Re-arm the delete grace deadlines a previous process stored
+        // (Postgres only; SQLite drops pending deletes on restart by
+        // design), so a delete still in its undo window commits once at its
+        // deadline instead of being lost with that process's timer.
+        match services.rearm_delete_graces().await {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "re-armed stored delete deadlines"),
+            Err(error) => tracing::warn!(%error, "re-arming stored delete deadlines failed"),
+        }
+    }
     // Rehydrate persisted agent send queues (write-through `agent_queue`
     // table) into the in-memory map before any listener serves RPCs, so
     // messages queued at the previous shutdown survive the restart. This only
@@ -2698,7 +2785,7 @@ async fn cmd_serve_owned(
     // error is fatal before listeners start: a new queue mutation must never
     // replace durable entries from an unreconciled, empty in-memory map.
     let rehydrated = if startup_error.is_none() && !bootstrap.cancellation.stopping() {
-        match restore_startup_queues(&services).await {
+        match intent_app::agents::restore_startup_queues(&services).await {
             Ok(count) => count,
             Err(error) => {
                 startup_error.get_or_insert(error.into());
@@ -2781,222 +2868,43 @@ async fn cmd_serve_owned(
     } else {
         None
     };
-    // Rehydrate persisted event subscriptions (monorepo#937) so `event.subscribe`
-    // registrations survive daemon restarts; rows whose subscriber agent is
-    // gone are pruned. Best-effort: a failure is logged but never aborts
-    // startup (agents can re-subscribe).
-    if orchestration.allowed() {
-        match services.heal_event_subscriptions_on_startup().await {
-            Ok(0) => {}
-            Ok(loaded) => tracing::info!(
-                loaded,
-                "rehydrated persisted event subscriptions on startup"
-            ),
-            Err(e) => tracing::warn!(error = %e, "event subscription startup rehydration failed"),
-        }
-    }
-
-    // Hydrate the script registry from the persisted definitions (§5.8) so
-    // `script.*` survives daemon restarts. Best-effort: a failure is logged
-    // but never aborts startup (scripts can still be re-created live).
-    if orchestration.allowed() {
-        match services.hydrate_scripts().await {
-            Ok(0) => {}
-            Ok(loaded) => tracing::info!(loaded, "hydrated persisted script definitions"),
-            Err(e) => tracing::warn!(error = %e, "script registry hydration failed"),
-        }
-    }
-
-    // Rehydrate active background hooks (`scheduled`/`running` rows) so their
-    // schedules resume after a restart; hooks whose owning agent is gone are
-    // cancelled instead. Best-effort: a failure is logged but never aborts
-    // startup (agents can re-schedule).
-    if orchestration.allowed() {
-        match services.rehydrate_hooks().await {
-            Ok(0) => {}
-            Ok(resumed) => tracing::info!(resumed, "rehydrated active background hooks on startup"),
-            Err(e) => tracing::warn!(error = %e, "background hook rehydration failed"),
-        }
-    }
-
-    // Rehydrate active PR monitors (`ws.pr.monitor`) so watches resume after a
-    // restart; monitors whose owning agent is gone are cancelled. Each resumed
-    // monitor is marked for catch-up, so its first poll delivers any change
-    // detected across the downtime immediately (no debounce). Best-effort: a
-    // failure is logged but never aborts startup.
-    if orchestration.allowed() {
-        match services.rehydrate_pr_monitors().await {
-            Ok(0) => {}
-            Ok(resumed) => tracing::info!(resumed, "rehydrated active PR monitors on startup"),
-            Err(e) => tracing::warn!(error = %e, "PR monitor rehydration failed"),
-        }
-    }
-
-    // Populate the primary principal's GitHub identity once at boot when the
-    // row still predates the GitHub connection (`login: null`), so roster
-    // reads do not wait for a `principal.me` (intent-hq/intent#5534).
-    // Fire-and-forget: only spawns the bounded off-path refresh (one refresh
-    // per IDENTITY_REFRESH_INTERVAL across all trigger sites); a no-op
-    // without GitHub auth and never a startup failure.
-    if startup_work.allowed() {
-        services.refresh_primary_identity_at_startup().await;
-    }
-    // Sweep orphaned `*.deleting-*` worktree trash dirs left behind when a
-    // prior daemon crashed between the locked detach rename and the unlocked
-    // recursive removal (monorepo#473). Spawned so the potentially multi-GB
-    // removal never blocks startup; best-effort throughout — a failure never
-    // aborts startup, and a missing workspaces root is a silent no-op.
-    let services_trash_sweep = services.clone();
-    startup_work.spawn(|| {
-        intent_core::spawn_daemon(async move {
-            let removed = services_trash_sweep.sweep_orphaned_worktree_trash().await;
-            if removed > 0 {
-                tracing::info!(
-                    removed,
-                    "startup sweep removed orphaned worktree trash dirs"
-                );
-            }
-        })
-    });
-    // Sweep stale export staging dirs (workspace.export.*): export sessions
-    // are in-memory only, so after a restart every leftover staging dir is an
-    // orphan. Spawned + best-effort like the worktree trash sweep above.
-    let services_export_sweep = services.clone();
-    startup_work.spawn(|| {
-        intent_core::spawn_daemon(async move {
-            services_export_sweep.sweep_stale_export_staging().await;
-        })
-    });
-    // Agent temp folders persist across an agent's relaunches, so a daemon
-    // that runs for days must also reclaim the ones left idle while it runs
-    // (deleted agents, agents nobody resumed). Folders a live launch holds
-    // are skipped.
-    let agent_tmp_sweep_root = intent_core::agent_tmp_root(&config.data_dir);
-    startup_work.spawn(|| {
-        intent_core::spawn_daemon(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(60 * 60));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // The first tick is immediate; startup already swept.
-            ticker.tick().await;
-            loop {
-                ticker.tick().await;
-                let root = agent_tmp_sweep_root.clone();
-                let swept = tokio::task::spawn_blocking(move || {
-                    intent_core::sweep_agent_tmp_root(&root, intent_core::AGENT_TMP_MAX_IDLE)
-                })
-                .await;
-                if let Ok(Err(e)) = swept {
-                    tracing::warn!(error = %e, "agent temp sweep failed");
-                }
-            }
-        })
-    });
-    // Exposed machines (daemon-to-daemon remote agents) are dialed on
-    // demand; hand the feature the tailcat binary for their tailcat routes.
-    // Node mode never starts a connector.
-    services.configure_remote_machines(Some(tunnel::resolve_tailcat_bin()));
-    // The hook that checks machines' git pushes into agent refs, installed
-    // fresh under the data dir; without it every such push is refused.
-    if let Err(error) = intent_git::node_git::configure_receive_hooks(&config.data_dir) {
-        tracing::error!(%error, "remote machines: could not install the git receive hook; machine pushes will be refused");
-    }
-    // Machines that may still run this backend's agents reconnect on their
-    // own after a restart, in the background, so a machine that is down
-    // never slows the start.
-    let services_remote_resume = services.clone();
-    startup_work.spawn(|| {
-        intent_core::spawn_daemon(async move {
-            services_remote_resume.resume_exposed_machines().await;
-        })
-    });
-    // Sweep expired attachment idempotency-key bindings (7-day retention,
-    // intent-hq/intent#4691); also swept lazily by keyed placements/begins.
-    let services_idempotency_sweep = services.clone();
-    let attachment_retention = startup_work.spawn(|| {
-        intent_core::spawn_daemon(async move {
-            services_idempotency_sweep
-                .sweep_expired_attachment_idempotency_keys()
-                .await;
-        })
-    });
-    // Background PR refresh (§7.6): periodically re-fetch linked PRs (and
-    // discover/link PRs for workspaces without one), persist any change, and
-    // emit `pr:*` events so clients update without polling.
-    // Tiered by workspace recency to trim forge load (§7.7): recently-active
-    // workspaces refresh every 180s tick, idle ones only on every 10th tick
-    // (~30 min). Safe when source control is unconfigured (a sweep with due
-    // workspaces logs and swallows the missing-provider error). Aborted on
-    // clean shutdown.
-    let pr_refresh =
-        orchestration.spawn(|| services.spawn_pr_refresh_loop(std::time::Duration::from_secs(60)));
-    // Centralized PR-monitor loop (`ws.pr.monitor`): every `[prMonitor]
-    // pollSeconds` (read live, floor 10s), poll the due active monitors —
-    // each PR on an effective interval stretched to fit the `[prMonitor]
-    // hourlyRequestBudget` cost model (a cadence planner, not a request
-    // limiter) and stretched further ahead of exhaustion when the tick's
-    // shared quota probe shows the remaining quota would not cover the
-    // projected spend to reset within `quotaSharePercent`, a capped
-    // oldest-first subset per tick — diff each
-    // against its persisted baseline, and deliver one consolidated wake once
-    // the PR has been quiet for the debounce window. Safe when source control
-    // is unconfigured (the tick logs and returns). Aborted on clean shutdown.
-    let pr_monitor_loop = orchestration.spawn(|| services.spawn_pr_monitor_loop());
-    // Daemon-internal token-usage scan (§5.23/§19.1): every 300s, re-tally each
-    // workspace's per-agent/per-model token usage, persist the durable
-    // `tokenUsage` field, and emit `workspace:tokenUsage-changed` on deltas.
-    // There is no scan RPC. Aborted on clean shutdown.
-    let token_usage_scan = orchestration
-        .spawn(|| services.spawn_token_usage_scan_loop(std::time::Duration::from_secs(300)));
-    // Completion-delivery worker (AS-3): wake parents holding a
-    // completion watch when their delegated child finishes. No-op-safe without
-    // an event bus. Held for the process lifetime and aborted on clean shutdown.
-    let completion_delivery = orchestration.spawn(|| services.spawn_completion_delivery_loop());
-    // Auto-commit-on-idle worker (LNI-1, §5.6): subscribe to `agent:idle` and
-    // commit each task-linked agent's changes with `Agent-Id:` and
-    // `Linked-Note-Id:` trailers via `git_agent_commit`. No-op-safe without an
-    // event bus. Aborted on clean shutdown.
-    let auto_commit_loop = orchestration.spawn(|| services.spawn_auto_commit_loop());
-    // Push relay publisher: idle until `push.relayEnabled` is on and a phone
-    // is linked. Aborted on clean shutdown.
-    let push_publisher = orchestration.spawn(|| services.spawn_push_publisher());
-    // Idle PR refresh worker: on `agent:idle`, check that workspace's branch
-    // PR, git roots, and stale PR monitors once, through the same automatic
-    // admission, rate-limit pause, and budgets as the 60 s sweep. No-op-safe
-    // without an event bus. Aborted on clean shutdown.
-    let idle_pr_refresh_loop = orchestration.spawn(|| services.spawn_idle_pr_refresh_loop());
-    // Agent-locks recompute worker (§5.19/§6.5): watch agent lifecycle, task
-    // status, auto-commit policy, and tracked-change events and publish the
-    // per-workspace `changes:agent-locks` snapshot when it changes. No-op-safe
-    // without an event bus. Aborted on clean shutdown.
-    let agent_locks_loop = orchestration.spawn(|| services.spawn_agent_locks_loop());
-    // Stale tracked-change sweep (intent-hq/intent#7266): shortly after
-    // startup and then periodically, delete working-stage attribution rows
-    // whose path git reports clean (ignored, deleted, reverted, committed
-    // outside the daemon). Aborted on clean shutdown.
-    let tracked_changes_sweep = orchestration.spawn(|| services.spawn_tracked_changes_sweep_loop());
-    // Script output cleanup: at startup delete the on-disk output of
-    // workspaces that no longer exist, then hourly delete run logs older than
-    // `scripts.outputRetentionHours` (read live; `0` disables), keeping the
-    // current run of any running script. Aborted on clean shutdown.
-    let script_output_sweep = orchestration.spawn(|| services.spawn_script_output_sweep_loop());
-    // Automatic purge (PROTOCOL §5.1): shortly after startup and then
-    // hourly, retire (purge the folders of) workspaces archived longer than
-    // `workspace.purgeArchivedAfterDays` (read live; absent = off).
-    // Aborted on clean shutdown.
-    let auto_retire_loop = orchestration.spawn(|| services.spawn_auto_retire_loop());
-    // Automatic archive (PROTOCOL §5.1): shortly after startup and then
-    // hourly, archive workspaces idle longer than
-    // `workspace.autoArchiveIdleAfterDays` (read live; default 0 = off).
-    // Aborted on clean shutdown.
-    let auto_archive_loop = orchestration.spawn(|| services.spawn_auto_archive_loop());
-    let execution_context_loop = startup_work.spawn(|| services.spawn_execution_context_loop());
+    intent_app::tenant::restore_registries(&services, &orchestration).await;
+    let mut tenant_background = intent_app::tenant::start_background(
+        &services,
+        &config.data_dir,
+        &startup_work,
+        &orchestration,
+    );
+    // Background jobs (`intent_services::jobs`), the same as an orchestrator
+    // tenant's shared jobs: the attachment idempotency-key sweep (7-day
+    // retention, intent-hq/intent#4691; daily, the first 30 s after its job
+    // row is first seeded) and the token-usage reconciliation scan
+    // (§5.23/§19.1; every 300 s, the first 300 s after its job row is first
+    // seeded). The rows keep their due times across restarts. The drain
+    // (`close_admission`) cancels a run in flight (it records nothing and is
+    // due again at its retry time) and the runner is joined before the loops
+    // stop, long before the store closes. Node mode runs only the attachment
+    // sweep.
+    let job_runner = intent_app::tenant::JobRunnerSlot::new(
+        intent_app::tenant::start_daemon_job_runner(
+            &services,
+            &startup_work,
+            &orchestration,
+            intent_services::retention::TenantSweepTiming::default(),
+        ),
+        &intent_services::jobs::JobLimits::default(),
+    );
     // Idle agent reaping (§5.6/§6.7): periodically evict agents idle past the
     // configured TTL, killing each one's whole process group — and, when an
     // aggregate memory budget is installed (monorepo#2063), drain idle agents
     // largest-first while over budget without waiting for the TTL. Disabled
     // entirely when `agents.idleReapMinutes == 0` AND no budget is installed.
     let reap_task = if startup_work.allowed() {
-        spawn_idle_reap_loop(manager.clone(), config.idle_reap_minutes, budget_enabled)
+        intent_app::agents::spawn_idle_reap_loop(
+            manager.clone(),
+            config.idle_reap_minutes,
+            budget_enabled,
+        )
     } else {
         None
     };
@@ -3031,6 +2939,17 @@ async fn cmd_serve_owned(
             intent_core::agent_logs_root(&config.data_dir),
         )
     });
+    // Repo cache upkeep: hourly, delete cached repos no live workspace uses
+    // and re-clone + warm (`cacheWarmScript`) the rest every
+    // `workspace.repoCacheRefreshHours`. Started here, never in the shared
+    // tenant startup, so the orchestrator binary (and its stateless replicas)
+    // never runs it; a finished no-op in orchestrator mode. Closed in node
+    // mode. Aborted on clean shutdown.
+    let repo_cache_upkeep_task = orchestration.spawn(|| {
+        use intent_app::RuntimeServicesExt as _;
+        services.spawn_repo_cache_upkeep_loop()
+    });
+    let storage_monitor_task = orchestration.spawn(|| services.spawn_storage_monitor_loop());
     // External MCP servers (§18.3): the health monitor (periodic ping +
     // auto-restart pushing `mcp.servers:status-changed`) starts immediately;
     // starting the enabled servers themselves is deferred to the background
@@ -3153,18 +3072,24 @@ async fn cmd_serve_owned(
     // applies to the sampler on restart. The non-panicking resolver returns
     // `None` under the hermetic test guard with no workspaces dir; the fields
     // then stay absent.
-    let workspaces_root_pinned =
-        boot_settings.origin("workspaces.root") == Some(intent_services::SettingOrigin::Flag);
-    let worktrees_location = boot_settings
-        .effective
-        .workspace
-        .worktrees_location
-        .clone()
-        .unwrap_or_default();
-    let workspaces_disk = match intent_services::try_workspaces_provisioning_parent(
-        workspaces_root_pinned,
-        &worktrees_location,
-    ) {
+    let workspaces_disk_root = if node_mode {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        intent_services::try_runner_work_dir(&boot_settings, home.as_deref())
+    } else {
+        let workspaces_root_pinned =
+            boot_settings.origin("workspaces.root") == Some(intent_services::SettingOrigin::Flag);
+        let worktrees_location = boot_settings
+            .effective
+            .workspace
+            .worktrees_location
+            .clone()
+            .unwrap_or_default();
+        intent_services::try_workspaces_provisioning_parent(
+            workspaces_root_pinned,
+            &worktrees_location,
+        )
+    };
+    let workspaces_disk = match workspaces_disk_root {
         Some(root) => spawn_workspaces_disk_sampler(root),
         None => Arc::new(WorkspacesDiskUsage::default()),
     };
@@ -3190,9 +3115,13 @@ async fn cmd_serve_owned(
         Arc::new(move || services.command_script_activity())
     };
     #[cfg(unix)]
-    let idle_update_state = Arc::new(IdleUpdateState::with_command_scripts(
+    let idle_update_state = Arc::new(IdleUpdateState::with_probes(
         SITTER_IDLE_RESTART.load(std::sync::atomic::Ordering::Relaxed),
         command_scripts.clone(),
+        {
+            let slot = executor_slot.clone();
+            Arc::new(move || slot.work())
+        },
     ));
 
     let remote_links: Arc<dyn Fn() -> intent_transport::RemoteLinks + Send + Sync> = {
@@ -3225,6 +3154,7 @@ async fn cmd_serve_owned(
         workspaces_disk,
         watch_health,
         settings_registry: settings_registry.clone(),
+        secret_source: services.secret_source(),
         sitter_pid_path: config.data_dir.join("sitter").join("sitter.pid"),
         exact_update: exact_update::ExactUpdate::default(),
         tunnel: tunnel_supervisor.clone(),
@@ -3467,6 +3397,19 @@ async fn cmd_serve_owned(
     // relies on (status/stop/doctor, FE sidecar, pairing RPCs).
     tracing::info!(socket = %config.socket_path.display(), "starting intentd");
     let system_control: Arc<dyn SystemControl> = control.clone();
+    // The Assistant's `ws.rpc` runs calls over an in-process connection with
+    // the UDS semantics, so it sees exactly what the desktop app sees.
+    services.attach_agent_rpc(Arc::new(
+        intent_transport::LoopbackAgentRpc::new(
+            &api,
+            bus.clone(),
+            Some(system_control.clone()),
+            pairing_info.clone(),
+            rpc_limiter.clone(),
+            env!("CARGO_PKG_VERSION"),
+        )
+        .with_reverse_registry(reverse_registry.clone()),
+    ));
     // Best-effort work waits for application readiness, not the early status
     // socket. Failed/stopped attempts never launch resume or metadata work.
     let repository_metadata_prewarm = {
@@ -3505,7 +3448,7 @@ async fn cmd_serve_owned(
                     .await;
             }
             if let Some(candidates) = startup_candidates {
-                run_startup_resume_sweep(&services, candidates, stopping).await;
+                intent_app::resume::run_startup_resume_sweep(&services, candidates, stopping).await;
             }
         })
     };
@@ -3612,10 +3555,11 @@ async fn cmd_serve_owned(
     let cleanup = shutdown::Phase::start("cleanup");
     // Also covers listener startup failure, where the signal future did not run.
     rpc_limiter.begin_shutdown();
-    services.begin_settings_shutdown();
-    manager.begin_shutdown();
-    host_exec_runtime.begin_shutdown();
-    intent_services::host_exec_stream::registry().begin_shutdown();
+    intent_app::shutdown::close_admission(
+        &services,
+        &manager,
+        Some(intent_services::host_exec_stream::registry()),
+    );
     reverse_registry.begin_shutdown();
     repository_metadata_prewarm.abort();
     let _ = repository_metadata_prewarm.await;
@@ -3637,6 +3581,10 @@ async fn cmd_serve_owned(
     // candidates, then let manager.shutdown capture any admitted turns.
     let _ = startup_stop.send(true);
     mcp_hub.begin_background_shutdown();
+    {
+        use intent_app::remote::RemoteServicesExt as _;
+        services.stop_local_runner();
+    }
     // A config reload can restart a listener. Finish its admitted hook before
     // the final listener teardown, while request admission is already fenced.
     let _ = stop_config.send(());
@@ -3657,13 +3605,11 @@ async fn cmd_serve_owned(
 
     let phase = shutdown::Phase::start("request_drain");
     rpc_limiter.drain().await;
-    host_exec_runtime.shutdown().await;
-    if let Err(error) = intent_services::host_exec_stream::registry()
-        .shutdown()
-        .await
-    {
-        tracing::error!(error = %error.message, "host command shutdown failed");
-    }
+    intent_app::shutdown::stop_host_commands(
+        &services,
+        Some(intent_services::host_exec_stream::registry()),
+    )
+    .await;
     phase.complete();
     // Cancelled response futures do not own settings runtime hooks. Join their
     // separate owners before the final tunnel/listener stops below.
@@ -3673,13 +3619,14 @@ async fn cmd_serve_owned(
     if let Some(tunnel_recycler) = tunnel_recycler {
         tunnel_recycler.abort();
     }
-    services.shutdown_settings().await;
-    let phase = shutdown::Phase::start("agent_checkpoint");
-    manager.checkpoint_shutdown().await;
-    phase.complete();
-    let phase = shutdown::Phase::start("agent_deliveries");
-    services.shutdown_agent_deliveries().await;
-    phase.complete();
+    let mut phase: Option<shutdown::Phase> = None;
+    intent_app::shutdown::checkpoint_agents(&services, &manager, |next| {
+        if let Some(done) = phase.take() {
+            done.complete();
+        }
+        phase = next.map(shutdown::Phase::start);
+    })
+    .await;
     let phase = shutdown::Phase::start("startup_recovery_join");
     match startup_recovery.await {
         Ok(()) => phase.complete(),
@@ -3712,32 +3659,10 @@ async fn cmd_serve_owned(
     phase.complete();
     // Only stop recurrence here. Each admitted refresh, monitor publication,
     // tally write, or Git commit retains its finite service writer owner.
-    pr_refresh.abort();
-    let _ = pr_refresh.await;
-    pr_monitor_loop.abort();
-    let _ = pr_monitor_loop.await;
-    token_usage_scan.abort();
-    let _ = token_usage_scan.await;
-    completion_delivery.abort();
-    let _ = completion_delivery.await;
-    auto_commit_loop.abort();
-    let _ = auto_commit_loop.await;
-    push_publisher.abort();
-    let _ = push_publisher.await;
-    idle_pr_refresh_loop.abort();
-    let _ = idle_pr_refresh_loop.await;
-    agent_locks_loop.abort();
-    let _ = agent_locks_loop.await;
-    tracked_changes_sweep.abort();
-    let _ = tracked_changes_sweep.await;
-    script_output_sweep.abort();
-    let _ = script_output_sweep.await;
-    auto_retire_loop.abort();
-    let _ = auto_retire_loop.await;
-    auto_archive_loop.abort();
-    let _ = auto_archive_loop.await;
-    execution_context_loop.abort();
-    let _ = execution_context_loop.await;
+    // The drain already stopped the job runner; this joins it (and frees
+    // its job leases) before the loops stop.
+    job_runner.stop(&services).await;
+    tenant_background.stop_loops().await;
     if let Some(reap_task) = reap_task {
         reap_task.abort();
         let _ = reap_task.await;
@@ -3748,6 +3673,10 @@ async fn cmd_serve_owned(
     let _ = note_paging_cleanup_task.await;
     idempotency_reap_task.abort();
     let _ = idempotency_reap_task.await;
+    repo_cache_upkeep_task.abort();
+    let _ = repo_cache_upkeep_task.await;
+    storage_monitor_task.abort();
+    let _ = storage_monitor_task.await;
     // Stop watcher lifecycle admission and flush its finite publishers, then
     // finish any admitted git-status branch reconciliation.
     let _ = stop_watchers.send(());
@@ -3772,9 +3701,6 @@ async fn cmd_serve_owned(
     // Stop the periodic WAL checkpoint task before closing the store.
     checkpoint_handle.abort();
     let _ = checkpoint_handle.await;
-
-    // The boot sweep is finite; join its admitted database write before close.
-    settle_startup_attachment_retention(attachment_retention).await;
 
     let phase = shutdown::Phase::start("writer_drain");
     services.shutdown_store_writers().await;
@@ -3842,6 +3768,9 @@ struct DaemonControl {
     /// Settings registry backing the `system.gitCredential` gate + token
     /// source (monorepo#884).
     settings_registry: Arc<intent_services::SettingsRegistry>,
+    /// The daemon's secrets (`Services::secret_source`) the
+    /// `system.gitCredential` token chain reads.
+    secret_source: intent_core::SharedSecretStore,
     /// `<data_dir>/sitter/sitter.pid` — the supervising sitter's pidfile,
     /// read by `system.requestUpdate` to find the process to SIGUSR1.
     sitter_pid_path: PathBuf,
@@ -3874,6 +3803,7 @@ struct ProcUsage {
     cpu_bits: std::sync::atomic::AtomicU32,
     memory_bytes: std::sync::atomic::AtomicU64,
     fd_count: std::sync::atomic::AtomicU64,
+    load_average: std::sync::RwLock<Option<intent_transport::LoadAverage>>,
 }
 
 impl ProcUsage {
@@ -3902,6 +3832,20 @@ impl ProcUsage {
     fn fd_count(&self) -> Option<u64> {
         let n = self.fd_count.load(std::sync::atomic::Ordering::Relaxed);
         (n > 0).then_some(n)
+    }
+
+    fn store_load_average(&self, load: Option<intent_transport::LoadAverage>) {
+        *self
+            .load_average
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = load;
+    }
+
+    fn load_average(&self) -> Option<intent_transport::LoadAverage> {
+        *self
+            .load_average
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -4093,13 +4037,20 @@ fn spawn_proc_usage_sampler() -> Arc<ProcUsage> {
         }
     };
     sample_fds(&usage);
+    let sample_load = |usage: &ProcUsage| {
+        usage.store_load_average(
+            intent_services::host_resources::sample_load_average().and_then(
+                |(one, five, fifteen)| intent_transport::LoadAverage::new(one, five, fifteen),
+            ),
+        );
+    };
+    sample_load(&usage);
 
     // Descriptor sampling does not need the pid, so a pid lookup failure only
     // disables the cpu/memory half of the tick.
-    let mut cpu_mem = match sysinfo::get_current_pid() {
-        Ok(pid) => {
+    let mut cpu_mem = match sysinfo::get_current_pid().and_then(|pid| Ok((pid, System::new()?))) {
+        Ok((pid, mut sys)) => {
             let refresh_kind = ProcessRefreshKind::nothing().with_cpu().with_memory();
-            let mut sys = System::new();
             let sample = move |sys: &mut System, usage: &ProcUsage| {
                 sys.refresh_processes_specifics(
                     ProcessesToUpdate::Some(&[pid]),
@@ -4114,7 +4065,7 @@ fn spawn_proc_usage_sampler() -> Arc<ProcUsage> {
             Some((sys, sample))
         }
         Err(e) => {
-            tracing::warn!(error = %e, "cannot resolve own pid; cpu/memory sampling disabled");
+            tracing::warn!(error = %e, "cannot sample own process; cpu/memory sampling disabled");
             None
         }
     };
@@ -4133,142 +4084,10 @@ fn spawn_proc_usage_sampler() -> Arc<ProcUsage> {
                 sample(sys, &task_usage);
             }
             sample_fds(&task_usage);
+            sample_load(&task_usage);
         }
     });
     usage
-}
-
-/// Process descriptor limit (`RLIMIT_NOFILE`) policy for `serve`
-/// (intent-hq/intent#4390): raise the soft limit as far as the OS allows at
-/// startup, log the result, and keep the sampled soft limit readable for
-/// `system.status`. Unix only; every entry point is a no-op elsewhere.
-mod fd_limit {
-    use std::sync::OnceLock;
-
-    /// macOS `setrlimit` rejects a soft `RLIMIT_NOFILE` above
-    /// `kern.maxfilesperproc` even when the hard limit is `RLIM_INFINITY`;
-    /// `OPEN_MAX` (10240) is the portable ceiling that always succeeds there.
-    /// Linux enforces the finite hard limit itself, so no extra cap applies.
-    #[cfg(target_os = "macos")]
-    pub(crate) const PLATFORM_CAP: Option<u64> = Some(10240);
-    #[cfg(not(target_os = "macos"))]
-    #[cfg_attr(not(unix), expect(dead_code))]
-    pub(crate) const PLATFORM_CAP: Option<u64> = None;
-
-    /// Soft limit in effect after the startup raise (or the untouched value
-    /// when no raise was needed/possible). Set once by `raise_at_startup`.
-    static SOFT_LIMIT: OnceLock<u64> = OnceLock::new();
-
-    /// The soft `RLIMIT_NOFILE` sampled at startup, for `system.status`
-    /// reporting. `None` before `raise_at_startup` ran or when the limit
-    /// could not be read (non-Unix, `getrlimit` failure).
-    pub(crate) fn soft_limit() -> Option<u64> {
-        SOFT_LIMIT.get().copied()
-    }
-
-    /// Pure raise decision: given the current `soft` limit, the `hard` limit
-    /// (`None` = `RLIM_INFINITY`) and the platform cap, return the soft value
-    /// to set, or `None` to leave the limit untouched. The target is the hard
-    /// limit bounded by the cap; an unlimited hard limit with no cap has no
-    /// finite target. The soft limit is never lowered.
-    ///
-    /// `(hard = None, cap = None)` is effectively unreachable on Linux: the
-    /// kernel refuses `RLIM_INFINITY` for `RLIMIT_NOFILE` (EPERM above
-    /// `fs.nr_open`), so the hard limit is always finite there. That branch
-    /// is macOS-without-cap territory only, and macOS always has a cap.
-    #[cfg_attr(all(not(unix), not(test)), expect(dead_code))]
-    pub(crate) fn target_soft(soft: u64, hard: Option<u64>, cap: Option<u64>) -> Option<u64> {
-        let target = match (hard, cap) {
-            (Some(hard), Some(cap)) => hard.min(cap),
-            (Some(hard), None) => hard,
-            (None, Some(cap)) => cap,
-            (None, None) => return None,
-        };
-        (target > soft).then_some(target)
-    }
-
-    /// Current `(soft, hard)` `RLIMIT_NOFILE`; `hard == None` means unlimited.
-    #[cfg(unix)]
-    pub(crate) fn read() -> std::io::Result<(u64, Option<u64>)> {
-        let mut lim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: `lim` is a valid, writable `rlimit` for the call's duration.
-        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut lim) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok((to_u64(lim.rlim_cur), finite(lim.rlim_max)))
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) fn read() -> std::io::Result<(u64, Option<u64>)> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "RLIMIT_NOFILE is not available on this platform",
-        ))
-    }
-
-    /// Render a hard limit for logs/doctor output.
-    pub(crate) fn fmt_hard(hard: Option<u64>) -> String {
-        hard.map_or_else(|| "unlimited".to_string(), |h| h.to_string())
-    }
-
-    /// Raise the soft limit per `target_soft` and log one INFO line with the
-    /// resulting limits. Failures are WARN-only; the limit is left untouched.
-    #[cfg(unix)]
-    pub(crate) fn raise_at_startup() {
-        let (soft, hard) = match read() {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(error = %e, "cannot read fd limit (getrlimit)");
-                return;
-            }
-        };
-        let mut raised_from = None;
-        if let Some(target) = target_soft(soft, hard, PLATFORM_CAP) {
-            let lim = libc::rlimit {
-                rlim_cur: target as libc::rlim_t,
-                rlim_max: hard.map_or(libc::RLIM_INFINITY, |h| h as libc::rlim_t),
-            };
-            // SAFETY: `lim` is a valid, initialized `rlimit` for the call's duration.
-            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const lim) } == 0 {
-                raised_from = Some(soft);
-            } else {
-                tracing::warn!(
-                    error = %std::io::Error::last_os_error(),
-                    soft,
-                    target,
-                    hard = %fmt_hard(hard),
-                    "cannot raise fd limit (setrlimit); leaving it unchanged"
-                );
-            }
-        }
-        // Re-read so the logged/stored value is what the kernel actually applied.
-        let (soft, hard) = read().unwrap_or((soft, hard));
-        let _ = SOFT_LIMIT.set(soft);
-        tracing::info!(
-            soft,
-            hard = %fmt_hard(hard),
-            raised_from = %raised_from.map_or_else(|| "none".to_string(), |s| s.to_string()),
-            "fd limit"
-        );
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) fn raise_at_startup() {}
-
-    #[cfg(unix)]
-    fn finite(v: libc::rlim_t) -> Option<u64> {
-        (v != libc::RLIM_INFINITY).then(|| to_u64(v))
-    }
-
-    /// `rlim_t` is `u64` on the tier-1 Unix targets but not universally.
-    #[cfg(unix)]
-    #[expect(clippy::unnecessary_cast)]
-    fn to_u64(v: libc::rlim_t) -> u64 {
-        v as u64
-    }
 }
 
 /// Latest workspaces-root disk sample (`available`, `total` bytes of the
@@ -4298,9 +4117,8 @@ impl WorkspacesDiskUsage {
 /// falls back to prefix-matching the raw path). `None` when no mount matches.
 fn workspaces_disk_sample(root: &Path) -> Option<(u64, u64)> {
     let target = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
     disks
-        .list()
         .iter()
         .filter(|d| target.starts_with(d.mount_point()))
         .max_by_key(|d| d.mount_point().as_os_str().len())
@@ -4857,8 +4675,14 @@ fn spawn_child_tree_sampler(
         tracing::warn!("cannot resolve own pid; child-process memory sampling disabled");
         return;
     };
+    let mut sys = match System::new() {
+        Ok(sys) => sys,
+        Err(e) => {
+            tracing::warn!(error = %e, "child-process memory sampling disabled");
+            return;
+        }
+    };
     let warn_threshold = {
-        let mut sys = System::new();
         sys.refresh_memory();
         match sys.total_memory() {
             0 => CHILD_TREE_WARN_FALLBACK_BYTES,
@@ -4885,7 +4709,6 @@ fn spawn_child_tree_sampler(
         // `/proc/<pid>/cmdline` read when it first appears), and never on a
         // burst sweep, which consumes only the aggregate.
         let publish_refresh_kind = refresh_kind.with_cmd(UpdateKind::OnlyIfNotSet);
-        let mut sys = System::new();
         let mut warned = false;
         let mut tick = tokio::time::interval(CHILD_TREE_BURST_PERIOD);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -4954,6 +4777,15 @@ fn spawn_child_tree_sampler(
                 // baseline from when the sweep *finished* would add its own
                 // ~12 ms to every period and let the published cadence drift.
                 last_full = Some(polled_at);
+                // The daemon cannot relabel an agent's own tool results, so
+                // an OOM kill inside an agent's leaf is reported here (#9809).
+                for report in intent_core::workload::poll_oom_kills() {
+                    tracing::warn!(
+                        workload = %report.label,
+                        oom_kills = report.new_kills,
+                        "workload memory limit killed a process in this agent's tree"
+                    );
+                }
             } else {
                 task_usage.observe_burst(bytes);
             }
@@ -5012,6 +4844,20 @@ struct WsRuntimeState {
     bind_addresses: Option<Vec<std::net::IpAddr>>,
 }
 
+/// The bind set pairing and status surfaces advertise: the addresses the
+/// running listener serves (without one that is not up yet, like Tailscale
+/// before it connects), else the configured set.
+fn advertised_bind_set(state: &WsRuntimeState) -> Option<Vec<std::net::IpAddr>> {
+    match state
+        .ws_server
+        .as_ref()
+        .map(intent_transport::WsApiServer::bound_addresses)
+    {
+        Some(bound) if !bound.is_empty() => Some(bound),
+        _ => state.bind_addresses.clone(),
+    }
+}
+
 /// Atomically check cancellation and publish the in-flight transport handle.
 /// Stop either finds this handle or its generation bump prevents publication.
 async fn publish_starting_ws_server(
@@ -5058,7 +4904,7 @@ impl intent_transport::ServerPairingInfo for DaemonPairingInfo {
             let state = self.ws_runtime.state.lock().await;
             intent_transport::PairingSnapshot {
                 port: state.port,
-                bind_addresses: state.bind_addresses.clone(),
+                bind_addresses: advertised_bind_set(&state),
                 tc_address,
             }
         })
@@ -5116,7 +4962,7 @@ impl SystemControl for DaemonControl {
                     .ws_server
                     .as_ref()
                     .map_or(0, intent_transport::WsApiServer::client_count);
-                (port, fingerprint, clients, state.bind_addresses.clone())
+                (port, fingerprint, clients, advertised_bind_set(&state))
             } else {
                 (None, None, 0, None)
             };
@@ -5185,6 +5031,7 @@ impl SystemControl for DaemonControl {
             device_kind: host_environment.device_kind,
             hardware_model: host_environment.hardware_model,
             cpu_percent,
+            load_average: self.proc_usage.load_average(),
             memory_bytes,
             child_processes: child_tree.as_ref().map(|s| s.count),
             child_memory_bytes: child_tree.as_ref().map(|s| s.memory_bytes),
@@ -5224,6 +5071,9 @@ impl SystemControl for DaemonControl {
             // Two in-memory reads: the executor's open inbound links and the
             // exposed-machine connectors' link state.
             remote_links: Some((self.remote_links)()),
+            // Two small sysfs reads in cgroup mode (memory.current,
+            // memory.events), none otherwise.
+            workload_containment: Some(intent_core::workload::status()),
         }
     }
 
@@ -5232,14 +5082,25 @@ impl SystemControl for DaemonControl {
     }
 
     fn request_shutdown(&self) {
-        // Decide the cause before waking the serve loop so a staged restart
-        // draining to idle in between cannot claim the exit code.
+        // Decide the cause before waking the serve loop, or before the stop
+        // travels through the sitter and back, so a staged restart draining
+        // to idle in between cannot claim the exit code.
         #[cfg(unix)]
         if self
             .idle_update_state
             .latch_shutdown_cause(ShutdownCause::Stop)
         {
             tracing::info!("shutdown cause latched: requested stop");
+        }
+        // The sitter forwards SIGTERM back to this daemon and then exits.
+        #[cfg(unix)]
+        if signal_sitter_stop_with_parent(
+            &self.sitter_pid_path,
+            std::os::unix::process::parent_id(),
+        )
+        .is_ok()
+        {
+            return;
         }
         // `notify_one` stores a permit if the serve loop is not yet awaiting, so
         // the shutdown is never lost to a race with a freshly-arrived RPC.
@@ -5271,8 +5132,11 @@ impl SystemControl for DaemonControl {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<(String, String)>> + Send + '_>>
     {
         Box::pin(async move {
-            let credential =
-                intent_services::github_git_credential(Some(&self.settings_registry)).await;
+            let credential = intent_services::github_git_credential(
+                Some(&self.settings_registry),
+                &self.secret_source,
+            )
+            .await;
             // Audit trail (monorepo#884): record every grant/denial with the
             // helper's self-reported pid. The token value is never logged.
             match &credential {
@@ -5789,6 +5653,15 @@ fn apply_startup_pins(
             "INTENTD_SPECIALISTS_DIR",
         )?;
     }
+    if let Some(dir) = std::env::var_os("INTENTD_EXECUTOR_WORK_DIR")
+        .filter(|d| !d.to_string_lossy().trim().is_empty())
+    {
+        pin(
+            "remoteAgents.workDir",
+            json!(dir.to_string_lossy()),
+            "INTENTD_EXECUTOR_WORK_DIR",
+        )?;
+    }
     Ok(())
 }
 
@@ -5978,7 +5851,9 @@ fn pid_is_sitter(pid: u32, expected_parent: u32) -> bool {
         return false;
     }
     let pid = sysinfo::Pid::from_u32(pid);
-    let mut sys = System::new();
+    let Ok(mut sys) = System::new() else {
+        return false;
+    };
     sys.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,
@@ -6011,20 +5886,44 @@ fn signal_sitter_update(pid_path: &Path) -> Result<(), String> {
 /// test harness as the actual parent.
 #[cfg(unix)]
 fn signal_sitter_update_with_parent(pid_path: &Path, expected_parent: u32) -> Result<(), String> {
+    let pid =
+        signal_supervising_sitter(pid_path, expected_parent, nix::sys::signal::Signal::SIGUSR1)?;
+    tracing::info!(
+        sitter_pid = pid,
+        "sent SIGUSR1 to intentd-sitter (update check requested)"
+    );
+    Ok(())
+}
+
+/// Send `signal` to the verified supervising sitter (see
+/// [`supervising_sitter_pid`]) and return its pid.
+#[cfg(unix)]
+fn signal_supervising_sitter(
+    pid_path: &Path,
+    expected_parent: u32,
+    signal: nix::sys::signal::Signal,
+) -> Result<u32, String> {
     let pid = supervising_sitter_pid(pid_path, expected_parent).ok_or_else(|| {
         format!(
             "daemon is not supervised by intentd-sitter (pid in {} is not the daemon's parent)",
             pid_path.display()
         )
     })?;
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(pid.cast_signed()),
-        nix::sys::signal::Signal::SIGUSR1,
-    )
-    .map_err(|e| format!("failed to signal intentd-sitter (pid {pid}): {e}"))?;
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid.cast_signed()), signal)
+        .map_err(|e| format!("failed to signal intentd-sitter (pid {pid}): {e}"))?;
+    Ok(pid)
+}
+
+/// `system.shutdown` under a sitter: the sitter respawns a daemon that exits
+/// on its own, so stop the sitter instead. It forwards SIGTERM back to this
+/// daemon and exits once the daemon has.
+#[cfg(unix)]
+fn signal_sitter_stop_with_parent(pid_path: &Path, expected_parent: u32) -> Result<(), String> {
+    let pid =
+        signal_supervising_sitter(pid_path, expected_parent, nix::sys::signal::Signal::SIGTERM)?;
     tracing::info!(
         sitter_pid = pid,
-        "sent SIGUSR1 to intentd-sitter (update check requested)"
+        "sent SIGTERM to intentd-sitter (stop requested)"
     );
     Ok(())
 }
@@ -6072,17 +5971,8 @@ fn signal_sitter_idle_update_with_parent(
     pid_path: &Path,
     expected_parent: u32,
 ) -> Result<(), String> {
-    let pid = supervising_sitter_pid(pid_path, expected_parent).ok_or_else(|| {
-        format!(
-            "daemon is not supervised by intentd-sitter (pid in {} is not the daemon's parent)",
-            pid_path.display()
-        )
-    })?;
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(pid.cast_signed()),
-        nix::sys::signal::Signal::SIGUSR2,
-    )
-    .map_err(|e| format!("failed to signal intentd-sitter (pid {pid}): {e}"))?;
+    let pid =
+        signal_supervising_sitter(pid_path, expected_parent, nix::sys::signal::Signal::SIGUSR2)?;
     tracing::info!(
         sitter_pid = pid,
         "sent SIGUSR2 to intentd-sitter (idle update check)"
@@ -6107,6 +5997,12 @@ struct IdleUpdateState {
     restart_pending: std::sync::atomic::AtomicBool,
     /// Running command-mode scripts count as busy for the handshake.
     command_scripts: CommandScriptsProbe,
+    /// Other backends' remote turns and machine script runs count as busy
+    /// too (intent-hq/intent#10372).
+    remote_work: RemoteWorkProbe,
+    /// When remote work was last seen running. The probe is sampled, so this
+    /// stands in for the settle edge local runs record.
+    remote_busy_at: std::sync::Mutex<Option<std::time::Instant>>,
     /// When a pending staged restart stops waiting for running command
     /// scripts ([`STAGED_RESTART_SCRIPT_WAIT_CAP`] after scripts first held
     /// it alone); `None` until then.
@@ -6174,12 +6070,24 @@ impl IdleUpdateState {
         Self::with_command_scripts(advertised, Arc::new(Default::default))
     }
 
+    /// Test constructor: no remote work.
+    #[cfg(test)]
     fn with_command_scripts(advertised: bool, command_scripts: CommandScriptsProbe) -> Self {
+        Self::with_probes(advertised, command_scripts, Arc::new(Default::default))
+    }
+
+    fn with_probes(
+        advertised: bool,
+        command_scripts: CommandScriptsProbe,
+        remote_work: RemoteWorkProbe,
+    ) -> Self {
         Self {
             advertised,
             boot_at: std::time::Instant::now(),
             restart_pending: std::sync::atomic::AtomicBool::new(false),
             command_scripts,
+            remote_work,
+            remote_busy_at: std::sync::Mutex::new(None),
             script_wait_deadline: std::sync::Mutex::new(None),
             shutdown_cause: std::sync::atomic::AtomicU8::new(ShutdownCause::Undecided as u8),
             timing: std::sync::Mutex::new(IdleUpdateTiming::default()),
@@ -6220,8 +6128,46 @@ impl IdleUpdateState {
         self.shutdown_cause() == ShutdownCause::RestartForUpdate
     }
 
+    /// Command runs in flight: this daemon's and other backends' machine
+    /// script runs. A remote run's settle is when remote work was last
+    /// seen.
     fn command_scripts(&self) -> intent_services::CommandScriptActivity {
-        (self.command_scripts)()
+        let local = (self.command_scripts)();
+        let remote = self.remote_work();
+        intent_services::CommandScriptActivity {
+            in_flight: local.in_flight + remote.scripts,
+            last_settled_at: local.last_settled_at.max(self.remote_busy_at()),
+        }
+    }
+
+    /// Turns in flight: `local` plus other backends' remote turns.
+    fn busy_turns(&self, local: usize) -> usize {
+        local + self.remote_work().turns
+    }
+
+    /// The local turns' idle start (`AgentManager::idle_since`), or `None`
+    /// while a remote turn runs.
+    fn turns_idle_since(&self, local: Option<std::time::Instant>) -> Option<std::time::Instant> {
+        local.filter(|_| self.busy_turns(0) == 0)
+    }
+
+    fn remote_work(&self) -> executor::RemoteWork {
+        let work = (self.remote_work)();
+        if work.turns > 0 || work.scripts > 0 {
+            *self
+                .remote_busy_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(std::time::Instant::now());
+        }
+        work
+    }
+
+    fn remote_busy_at(&self) -> Option<std::time::Instant> {
+        *self
+            .remote_busy_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn script_wait_deadline(&self) -> Option<std::time::Instant> {
@@ -6342,8 +6288,11 @@ impl DaemonControl {
             .effective
             .updates
             .check_on_idle;
+        let busy_turns = self
+            .idle_update_state
+            .busy_turns(self.manager.list_busy().len());
         self.idle_update_state
-            .status(enabled, supervised, self.manager.list_busy().len())
+            .status(enabled, supervised, busy_turns)
     }
 
     #[cfg(not(unix))]
@@ -6530,7 +6479,7 @@ fn spawn_idle_update_requester(
             let now = std::time::Instant::now();
             let mut timing = state.timing();
             timing.idle_since = combined_idle_since(
-                manager.idle_since(),
+                state.turns_idle_since(manager.idle_since()),
                 scripts_idle_since(state.command_scripts(), state.boot_at),
             );
             let policy = IdleUpdatePolicy::from_settings(
@@ -6658,7 +6607,7 @@ fn spawn_staged_restart_watcher(
                     );
                     return;
                 }
-                let busy = manager.list_busy().len();
+                let busy = state.busy_turns(manager.list_busy().len());
                 let scripts = state.command_scripts().in_flight;
                 let now = std::time::Instant::now();
                 if busy == 0 && scripts > 0 && script_deadline.is_none() {
@@ -6883,96 +6832,6 @@ fn acquire_data_dir_lock(config: &Config) -> anyhow::Result<DataDirLock> {
         .share_mode(0)
         .open(config.data_dir.join("intentd.lock"))?;
     Ok(DataDirLock { _lock: lock })
-}
-
-/// Spawn the periodic idle-reap sweep (§5.6/§6.7), or `None` when nothing to
-/// sweep (`idle_reap_minutes == 0` and no memory budget). The sweep interval
-/// is derived from the TTL (≈4×/TTL), clamped so long TTLs still sweep and
-/// short ones do not busy-loop.
-///
-/// With a memory budget installed (monorepo#2063 level 2), every tick also
-/// drains idle agents largest-attributed-first while charged > budget — no
-/// TTL, no spawn attempt required. TTL reaping off (`idleReapMinutes == 0`)
-/// keeps the budget drain alive on the interval-clamp floor cadence, and TTL
-/// reaping on caps the shared interval at that same floor so a long TTL
-/// cannot slow the budget drain's reaction time.
-fn spawn_idle_reap_loop(
-    manager: Arc<AgentManager>,
-    idle_reap_minutes: u32,
-    budget_enabled: bool,
-) -> Option<tokio::task::JoinHandle<()>> {
-    let timings = reap_timings(idle_reap_minutes);
-    if timings.is_none() && !budget_enabled {
-        tracing::info!("idle agent reaping disabled (agents.idleReapMinutes = 0)");
-        return None;
-    }
-    // TTL off but budget on: sweep at the same floor cadence the TTL clamp
-    // uses, running only the budget drain. With BOTH on, cap the shared
-    // interval at that floor — a long TTL may stretch its interval to 300s,
-    // and turning TTL reaping on must not slow the budget drain's reaction
-    // time below the budget-only cadence (an early TTL sweep is harmless: it
-    // just finds nothing old enough).
-    let budget_floor = Duration::from_secs(30);
-    let interval = if let Some((ttl, interval)) = timings {
-        let interval = if budget_enabled {
-            interval.min(budget_floor)
-        } else {
-            interval
-        };
-        tracing::info!(
-            ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX),
-            interval_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
-            "idle agent reaping enabled"
-        );
-        interval
-    } else {
-        tracing::info!(
-            interval_ms = u64::try_from(budget_floor.as_millis()).unwrap_or(u64::MAX),
-            "idle agent TTL reaping disabled; budget-triggered idle reap enabled"
-        );
-        budget_floor
-    };
-    Some(intent_core::spawn_daemon(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            if let Some((ttl, _)) = timings {
-                let reaped = manager.reap_idle_older_than(ttl).await;
-                if reaped > 0 {
-                    tracing::info!(reaped, "idle agent sweep evicted idle agents");
-                }
-            }
-            if budget_enabled {
-                let reaped = manager.reap_over_budget().await;
-                if reaped > 0 {
-                    tracing::info!(reaped, "over-budget sweep evicted idle agents");
-                }
-            }
-        }
-    }))
-}
-
-/// Compute the idle-reap `(ttl, sweep interval)`, or `None` when disabled
-/// (`idle_reap_minutes == 0`). Production rule: interval ≈ ttl/4, clamped to
-/// `[30s, 300s]`. The `INTENTD_IDLE_REAP_MS` env seam (§13.1 E2E, test-only)
-/// forces a sub-second TTL+interval so the E2E suite can assert reaping without
-/// a ≥30s wait; it is ignored in production deployments.
-fn reap_timings(idle_reap_minutes: u32) -> Option<(Duration, Duration)> {
-    if let Some(ms) = std::env::var("INTENTD_IDLE_REAP_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&m| m > 0)
-    {
-        let d = Duration::from_millis(ms);
-        return Some((d, d));
-    }
-    if idle_reap_minutes == 0 {
-        return None;
-    }
-    let ttl = Duration::from_secs(u64::from(idle_reap_minutes) * 60);
-    let interval = (ttl / 4).clamp(Duration::from_secs(30), Duration::from_secs(300));
-    Some((ttl, interval))
 }
 
 /// Spawn the periodic retention/compaction sweep (§10.2 / finding F4). When
@@ -7932,6 +7791,13 @@ fn print_status(config: &Config, r: &Value) {
         "  cpuPercent: {:.1}",
         r["cpuPercent"].as_f64().unwrap_or(0.0)
     );
+    if let (Some(one), Some(five), Some(fifteen)) = (
+        r["loadAverage"]["one"].as_f64(),
+        r["loadAverage"]["five"].as_f64(),
+        r["loadAverage"]["fifteen"].as_f64(),
+    ) {
+        println!("  loadAverage: {one:.2}, {five:.2}, {fifteen:.2}");
+    }
     println!("  memoryBytes: {}", r["memoryBytes"].as_u64().unwrap_or(0));
     if let Some(count) = r["fdCount"].as_u64() {
         match r["fdLimit"].as_u64() {
@@ -8280,6 +8146,7 @@ async fn cmd_doctor(codex_models: bool) -> ExitCode {
     report_host_capabilities();
     report_fd_limit();
     report_cow_support(&config);
+    report_workload_containment(&config).await;
 
     if ok {
         ExitCode::SUCCESS
@@ -8291,6 +8158,31 @@ async fn cmd_doctor(codex_models: bool) -> ExitCode {
 /// Process descriptor limit (`RLIMIT_NOFILE`), informational only: `serve`
 /// raises the soft limit at startup (intent-hq/intent#4390), so this reports
 /// the limit `doctor` itself inherited, never a failure.
+/// Workload memory containment (#9809) as the running daemon applied it: the
+/// mode, and the reason with the fix when its cgroup is not used. Never fatal.
+async fn report_workload_containment(config: &Config) {
+    let status =
+        client::rpc_call(&config.socket_path, "system.status", serde_json::json!({})).await;
+    let Some(containment) = status
+        .ok()
+        .and_then(|r| r.get("result")?.get("workloadContainment").cloned())
+    else {
+        println!("[--] workload memory containment: daemon not running (start it to check)");
+        return;
+    };
+    let reason = containment["reason"].as_str().unwrap_or("");
+    match containment["mode"].as_str() {
+        Some("cgroup") => println!(
+            "[ok] workload memory containment: cgroup, ceiling {} MB",
+            containment["memoryMaxBytes"].as_u64().unwrap_or(0) / (1024 * 1024)
+        ),
+        Some("oomScoreAdj") => println!(
+            "[--] workload memory containment: OOM score only ({reason}); for a memory box run intentd as root or in a systemd unit with Delegate=memory pids"
+        ),
+        _ => println!("[--] workload memory containment: none ({reason})"),
+    }
+}
+
 fn report_fd_limit() {
     match fd_limit::read() {
         Ok((soft, hard)) => println!(
@@ -8446,86 +8338,6 @@ fn should_resume_on_start(
         ResumeInterruptedOnStart::Off => false,
         ResumeInterruptedOnStart::Auto => !has_display,
     }
-}
-
-/// Queue restoration must succeed before serving any queue mutations.
-async fn restore_startup_queues(services: &Services) -> intent_core::Result<usize> {
-    let count = services.rehydrate_agent_queues().await?;
-    services.desktop_recover().await?;
-    Ok(count)
-}
-
-/// Run recovery off the listener path. Shutdown stops between operations;
-/// an admitted operation drains so its durable claim cannot be stranded by
-/// cancellation. Provider turns themselves remain owned by `AgentManager`.
-async fn run_startup_resume_sweep(
-    services: &Services,
-    candidates: intent_services::StartupResumeCandidates,
-    stopping: tokio::sync::watch::Receiver<bool>,
-) {
-    #[cfg(unix)]
-    let mut stopping = stopping;
-    let ids = candidates.ids().to_vec();
-    tracing::info!(
-        count = ids.len(),
-        "resume-on-start: resuming interrupted agents"
-    );
-    // Deterministic e2e seam, including release-mode tests. Holding a provider
-    // handshake would not hold the sweep, since provider turns are background.
-    #[cfg(unix)]
-    if let Some(path) = std::env::var_os("INTENTD_TEST_STARTUP_RESUME_GATE") {
-        use tokio::io::AsyncReadExt;
-        tokio::select! {
-            biased;
-            _ = stopping.wait_for(|stop| *stop) => return,
-            () = async {
-                let mut gate = tokio::net::UnixStream::connect(path).await.expect("resume test gate");
-                let _ = gate.read_u8().await;
-            } => {},
-        }
-    }
-    let candidates = &candidates;
-    resume_startup_candidates(ids, &stopping, |agent_id| async move {
-        services
-            .resume_startup_candidate(candidates, &agent_id)
-            .await
-    })
-    .await;
-}
-
-/// Never cancel the callback after admitting a candidate: it may already have
-/// claimed the interruption or persisted its continuation. A stop skips every
-/// later candidate, while the caller joins this loop before manager teardown.
-async fn resume_startup_candidates<F, Fut>(
-    ids: Vec<intent_core::AgentId>,
-    stopping: &tokio::sync::watch::Receiver<bool>,
-    mut resume: F,
-) where
-    F: FnMut(intent_core::AgentId) -> Fut,
-    Fut: std::future::Future<Output = intent_core::Result<()>>,
-{
-    let mut resumed = 0;
-    let mut failed = 0;
-    for agent_id in ids {
-        if *stopping.borrow() {
-            break;
-        }
-        match resume(agent_id.clone()).await {
-            Ok(()) => {
-                tracing::info!(%agent_id, "resume-on-start: resumed agent");
-                resumed += 1;
-            }
-            Err(error) => {
-                tracing::warn!(%agent_id, %error, "resume-on-start: failed to resume agent");
-                failed += 1;
-            }
-        }
-    }
-    tracing::info!(
-        resumed,
-        failed,
-        "resume-on-start: auto-resume sweep complete"
-    );
 }
 
 /// §5.7 / §12.3 host capabilities: display availability + derived locality. The
@@ -8839,6 +8651,12 @@ fn report_config_status(config: &Config) {
             "specialists.dir",
             std::env::var_os("INTENTD_SPECIALISTS_DIR").is_some_and(|d| !d.is_empty()),
         ),
+        (
+            "INTENTD_EXECUTOR_WORK_DIR",
+            "remoteAgents.workDir",
+            std::env::var_os("INTENTD_EXECUTOR_WORK_DIR")
+                .is_some_and(|d| !d.to_string_lossy().trim().is_empty()),
+        ),
     ];
     let mut any = false;
     for (env, path, pins) in env_pins {
@@ -8862,8 +8680,8 @@ fn check_data_dir_writable(config: &Config) -> anyhow::Result<()> {
 
 /// Report database health metrics for diagnostics (STAB-15 observability).
 /// Runs read-only integrity and space queries; never checkpoints the WAL.
-/// Returns false when `PRAGMA integrity_check` reports any problem or cannot
-/// run, so doctor exits non-zero: a damaged search index blocks writes until
+/// Returns false when `PRAGMA integrity_check` or the message search drift
+/// check reports any problem or cannot run, so doctor exits non-zero: a damaged search index blocks writes until
 /// `intentd repair-indexes` rebuilds it (intent-hq/intent#8592). The space
 /// and pool metrics stay informational.
 async fn report_db_health(
@@ -8940,12 +8758,6 @@ async fn shutdown_signal() {
 #[cfg(not(unix))]
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
-}
-
-async fn settle_startup_attachment_retention(handle: tokio::task::JoinHandle<()>) {
-    if let Err(error) = handle.await {
-        tracing::warn!(%error, "startup attachment retention worker failed");
-    }
 }
 
 /// Deliberate test composition only. Neither normal builds nor the private app
@@ -9100,86 +8912,6 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn startup_attachment_retention_settles_before_store_close() {
-        use std::future::{poll_fn, Future};
-        use std::task::Poll;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.db");
-        let store = Store::open(&path).await.unwrap();
-        let record = intent_store::AttachmentRecord {
-            id: "0193e001-0000-7000-8000-000000000011".into(),
-            workspace_id: intent_core::WorkspaceId::new(),
-            file_name: "held.txt".into(),
-            mime_type: None,
-            size: 1,
-            uploaded_at: "2000-01-02T00:00:00Z".into(),
-            stored_path: ".intent/attachments/held.txt".into(),
-        };
-        store
-            .insert_attachment_with_idempotency_key(
-                &record,
-                "expired",
-                "fingerprint",
-                "2000-01-01T00:00:00Z",
-            )
-            .await
-            .unwrap();
-        let sweep_store = store.clone();
-        let connection = store.write_pool().acquire().await.unwrap();
-        let (entered, entering) = tokio::sync::oneshot::channel();
-        let sweep = intent_core::spawn_daemon(async move {
-            let mut entered = Some(entered);
-            // Exercise the same database sweep used by the startup service
-            // wrapper without constructing unrelated credential backends.
-            let mut work = Box::pin(
-                sweep_store.sweep_expired_attachment_idempotency_keys("2001-01-01T00:00:00Z"),
-            );
-            poll_fn(move |cx| {
-                let result = work.as_mut().poll(cx);
-                if result.is_pending() {
-                    if let Some(entered) = entered.take() {
-                        let _ = entered.send(());
-                    }
-                }
-                result
-            })
-            .await
-            .unwrap();
-        });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
-            entering,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let mut settlement = Box::pin(settle_startup_attachment_retention(sweep));
-        let pending = poll_fn(|cx| Poll::Ready(settlement.as_mut().poll(cx).is_pending())).await;
-        // Always release the physical writer before asserting the regression.
-        drop(connection);
-        if pending {
-            settlement.await;
-        }
-        assert!(
-            pending,
-            "shutdown discarded an admitted attachment retention writer"
-        );
-        store.close().await;
-        let reopened = Store::open(&path).await.unwrap();
-        assert!(reopened
-            .get_attachment_by_idempotency_key(
-                &record.workspace_id,
-                "expired",
-                "1999-01-01T00:00:00Z"
-            )
-            .await
-            .unwrap()
-            .is_none());
-        assert_eq!(reopened.get_attachment(&record.id).await.unwrap(), record);
-        reopened.close().await;
-    }
-
-    #[tokio::test]
     async fn ws_stop_before_handle_publication_prevents_binding_and_assignment() {
         use std::future::{poll_fn, Future};
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9317,7 +9049,7 @@ for line in sys.stdin:
             .unwrap();
         let services = Services::new_isolated(store.clone());
         let startup: intent_core::Result<()> = async {
-            restore_startup_queues(&services).await?;
+            intent_app::agents::restore_startup_queues(&services).await?;
             // Models the first request after listeners are allowed to start:
             // an empty in-memory queue would replace the saved snapshot.
             store.replace_agent_queue(&agent, &[]).await?;
@@ -9337,7 +9069,12 @@ for line in sys.stdin:
             saved.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
             vec!["recovered-0", "recovered-1"]
         );
-        assert_eq!(restore_startup_queues(&services).await.unwrap(), 2);
+        assert_eq!(
+            intent_app::agents::restore_startup_queues(&services)
+                .await
+                .unwrap(),
+            2
+        );
         intent_core::with_caller(
             intent_core::Caller::Daemon,
             services.agent_queue_message(agent, "later send".into(), None, None, None),
@@ -9795,6 +9532,32 @@ for line in sys.stdin:
         }
     }
 
+    /// `system.shutdown` under a sitter stops the sitter (SIGTERM), since a
+    /// daemon exiting on its own is respawned; with no verified sitter it
+    /// signals nothing and the daemon stops itself.
+    #[cfg(unix)]
+    #[test]
+    fn signal_sitter_stop_terminates_only_a_verified_sitter() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sitter.pid");
+        let mut child = spawn_stand_in_sitter(dir.path(), "intentd");
+        std::fs::write(&path, format!("{}\n", child.id())).unwrap();
+
+        let err =
+            signal_sitter_stop_with_parent(&path, std::os::unix::process::parent_id()).unwrap_err();
+        assert!(err.contains("not supervised"), "non-parent sitter: {err}");
+
+        signal_sitter_stop_with_parent(&path, child.id()).unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(nix::sys::signal::Signal::SIGTERM as i32),
+            "the supervising sitter must get SIGTERM"
+        );
+    }
+
     /// Parent equality alone is not enough: a pidfile pid that matches the
     /// daemon's parent but is not a sitter-named process (here a plain
     /// `sleep`, standing in for a shell/service-manager parent next to a
@@ -10123,6 +9886,61 @@ for line in sys.stdin:
         assert_eq!(combined_idle_since(None, Some(boot)), None);
     }
 
+    /// intent-hq/intent#10372: a node restarted for an idle update while
+    /// another backend's agent ran a turn and a script on it. Remote turns
+    /// and machine script runs count as busy like local ones, and the idle
+    /// grace starts again when they end, not at boot.
+    #[cfg(unix)]
+    #[test]
+    fn remote_work_counts_as_busy_for_the_idle_update() {
+        let remote = Arc::new(std::sync::Mutex::new(executor::RemoteWork::default()));
+        let probe = remote.clone();
+        let state = IdleUpdateState::with_probes(
+            true,
+            Arc::new(Default::default),
+            Arc::new(move || *probe.lock().unwrap()),
+        );
+        assert_eq!(state.busy_turns(0), 0);
+        assert_eq!(
+            state.command_scripts(),
+            intent_services::CommandScriptActivity::default()
+        );
+
+        *remote.lock().unwrap() = executor::RemoteWork {
+            turns: 1,
+            scripts: 2,
+        };
+        let seen = std::time::Instant::now();
+        assert_eq!(state.busy_turns(3), 4, "remote turns add to local ones");
+        assert_eq!(
+            state.turns_idle_since(Some(state.boot_at)),
+            None,
+            "a remote turn holds the requester"
+        );
+        assert_eq!(state.command_scripts().in_flight, 2);
+        assert_eq!(state.status(true, true, 0).running_scripts, 2);
+        assert_eq!(
+            scripts_idle_since(state.command_scripts(), state.boot_at),
+            None
+        );
+
+        *remote.lock().unwrap() = executor::RemoteWork::default();
+        let after = state.command_scripts();
+        assert_eq!(after.in_flight, 0);
+        assert_eq!(
+            state.turns_idle_since(Some(state.boot_at)),
+            Some(state.boot_at)
+        );
+        assert!(
+            after.last_settled_at.is_some_and(|at| at >= seen),
+            "the grace restarts from the last remote work seen: {after:?}"
+        );
+        assert_eq!(
+            scripts_idle_since(after, state.boot_at),
+            after.last_settled_at
+        );
+    }
+
     /// `system.status` reports the in-flight command runs, and the script
     /// wait deadline only while it actually governs a pending restart.
     #[cfg(unix)]
@@ -10364,7 +10182,7 @@ for line in sys.stdin:
             assert_eq!(choices.len(), 1);
             assert!(choices[0].addr.is_unspecified());
             assert_eq!(
-                listen_default_indices(&choices, &[], false, false),
+                listen_default_indices(&choices, &[], false),
                 Vec::<usize>::new()
             );
         }
@@ -10537,9 +10355,9 @@ for line in sys.stdin:
         assert!(merged[2].addr.is_unspecified());
 
         // And it pre-checks + round-trips like any configured address.
-        let defaults = listen_default_indices(&merged, &[v6_lo], false, false);
+        let defaults = listen_default_indices(&merged, &[v6_lo], false);
         assert_eq!(defaults, vec![1]);
-        let sel = resolve_listen_selection(&merged, &defaults).unwrap();
+        let sel = selection(&merged, &defaults, false);
         assert!(listen_selection_changes(&sel, &[v6_lo], false, false).is_empty());
     }
 
@@ -10567,6 +10385,14 @@ for line in sys.stdin:
         );
     }
 
+    /// The prompts' result for picker `indices` plus the tunnel answer.
+    fn selection(choices: &[BindChoice], indices: &[usize], tailcat: bool) -> ListenSelection {
+        ListenSelection {
+            addresses: resolve_bind_selection(choices, indices).unwrap(),
+            tailcat,
+        }
+    }
+
     #[test]
     fn listen_default_indices_round_trip() {
         let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
@@ -10575,48 +10401,47 @@ for line in sys.stdin:
             ("lo".to_string(), std::net::Ipv4Addr::LOCALHOST),
             ("eth0".to_string(), std::net::Ipv4Addr::new(192, 168, 1, 5)),
         ]);
-        let tc_idx = choices.len();
 
-        // Tunnel-only mode: ONLY the tailcat entry is pre-checked, so
-        // accepting the default round-trips to an empty changeset instead
+        // Tunnel kept on in tunnel-only mode: nothing pre-checked, so
+        // accepting the defaults round-trips to an empty changeset instead
         // of writing server.tunnel.only = false.
-        let defaults = listen_default_indices(&choices, &[lo], true, true);
-        assert_eq!(defaults, vec![tc_idx]);
-        let sel = resolve_listen_selection(&choices, &defaults).unwrap();
+        let defaults = listen_default_indices(&choices, &[lo], true);
+        assert_eq!(defaults, Vec::<usize>::new());
+        let sel = selection(&choices, &defaults, true);
         assert!(listen_selection_changes(&sel, &[lo], true, true).is_empty());
 
-        // Tunnel enabled alongside a LAN bind: addresses + tailcat entry;
-        // the default still diffs to no changes.
+        // Tunnel enabled alongside a LAN bind: the LAN row pre-checks and
+        // the defaults still diff to no changes.
         let lan_pos = (0..choices.len())
             .find(|&i| choices[i].addr == lan)
             .unwrap();
-        let defaults = listen_default_indices(&choices, &[lan], true, false);
-        assert_eq!(defaults, vec![lan_pos, tc_idx]);
-        let sel = resolve_listen_selection(&choices, &defaults).unwrap();
+        let defaults = listen_default_indices(&choices, &[lan], false);
+        assert_eq!(defaults, vec![lan_pos]);
+        let sel = selection(&choices, &defaults, true);
         assert!(listen_selection_changes(&sel, &[lan], true, false).is_empty());
 
         // No persisted addresses, tunnel off: nothing pre-checked (loopback
         // is not selectable — always bound). Enter (the empty default)
         // round-trips to the unchanged loopback bind.
-        let defaults = listen_default_indices(&choices, &[], false, false);
+        let defaults = listen_default_indices(&choices, &[], false);
         assert_eq!(defaults, Vec::<usize>::new());
-        let sel = resolve_listen_selection(&choices, &defaults).unwrap();
+        let sel = selection(&choices, &defaults, false);
         assert!(listen_selection_changes(&sel, &[lo], false, false).is_empty());
 
         // A loopback-only persisted set (older versions offered the row)
         // matches no choice: same empty default, same clean round-trip.
-        let defaults = listen_default_indices(&choices, &[lo], false, false);
+        let defaults = listen_default_indices(&choices, &[lo], false);
         assert_eq!(defaults, Vec::<usize>::new());
-        let sel = resolve_listen_selection(&choices, &defaults).unwrap();
+        let sel = selection(&choices, &defaults, false);
         assert!(listen_selection_changes(&sel, &[lo], false, false).is_empty());
 
         // Mixed persisted set the previous selector could write
         // ([127.0.0.1, lan]): only the LAN row pre-checks, and Enter still
         // round-trips clean — the hidden 127.0.0.1 is carried forward by
         // listen_selection_changes instead of being diffed away.
-        let defaults = listen_default_indices(&choices, &[lo, lan], false, false);
+        let defaults = listen_default_indices(&choices, &[lo, lan], false);
         assert_eq!(defaults, vec![lan_pos]);
-        let sel = resolve_listen_selection(&choices, &defaults).unwrap();
+        let sel = selection(&choices, &defaults, false);
         assert!(listen_selection_changes(&sel, &[lo, lan], false, false).is_empty());
 
         // A persisted ::1 (alone or mixed) keeps a merged currently-configured
@@ -10627,47 +10452,36 @@ for line in sys.stdin:
             &[v6_lo, lan],
         );
         for current in [vec![v6_lo], vec![v6_lo, lan]] {
-            let defaults = listen_default_indices(&merged, &current, false, false);
+            let defaults = listen_default_indices(&merged, &current, false);
             assert_eq!(defaults.len(), current.len());
-            let sel = resolve_listen_selection(&merged, &defaults).unwrap();
+            let sel = selection(&merged, &defaults, false);
             assert!(listen_selection_changes(&sel, &current, false, false).is_empty());
         }
     }
 
     #[test]
-    fn resolve_listen_selection_maps_tailcat_entry() {
-        let choices = build_bind_choices(&[
-            ("eth0".to_string(), std::net::Ipv4Addr::new(192, 168, 1, 5)),
-            ("ts0".to_string(), std::net::Ipv4Addr::new(100, 64, 0, 3)),
-        ]);
-        // Tailcat entry is the index just past the address choices.
-        let tc_idx = choices.len();
+    fn parse_yes_no_takes_the_default_on_enter() {
+        for default in [true, false] {
+            assert_eq!(parse_yes_no("\n", default), Ok(default));
+        }
+        for yes in ["y", "Y", "yes", " YES \n"] {
+            assert_eq!(parse_yes_no(yes, false), Ok(true), "{yes:?}");
+        }
+        for no in ["n", "N", "no", "No\n"] {
+            assert_eq!(parse_yes_no(no, true), Ok(false), "{no:?}");
+        }
+        assert!(parse_yes_no("1", true).is_err());
+    }
 
-        // Address-only selection: tunnel off.
-        let sel = resolve_listen_selection(&choices, &[0]).unwrap();
-        assert_eq!(
-            sel.addresses,
-            vec!["192.168.1.5".parse::<std::net::IpAddr>().unwrap()]
-        );
-        assert!(!sel.tailcat);
-
-        // Tunnel combines with any address set.
-        let sel = resolve_listen_selection(&choices, &[0, 1, tc_idx]).unwrap();
-        assert_eq!(sel.addresses.len(), 2);
-        assert!(sel.tailcat);
-
-        // Tunnel-only: empty address set, tailcat on.
-        let sel = resolve_listen_selection(&choices, &[tc_idx]).unwrap();
-        assert!(sel.addresses.is_empty());
-        assert!(sel.tailcat);
-
-        // All-interfaces stays exclusive among the addresses even with the
-        // tunnel selected.
-        assert!(resolve_listen_selection(&choices, &[0, 2, tc_idx]).is_err());
-        // …but all-interfaces + tunnel alone is fine.
-        let sel = resolve_listen_selection(&choices, &[2, tc_idx]).unwrap();
-        assert!(sel.addresses[0].is_unspecified());
-        assert!(sel.tailcat);
+    #[test]
+    fn pair_wants_tunnel_keeps_a_saved_lan_choice() {
+        // First install (--tunnel), or nothing but loopback to dial: on.
+        assert!(pair_wants_tunnel(true, false, false));
+        assert!(pair_wants_tunnel(false, false, true));
+        // A re-install keeps what was saved: on stays on, a LAN bind with
+        // the tunnel off stays off.
+        assert!(pair_wants_tunnel(false, true, false));
+        assert!(!pair_wants_tunnel(false, false, false));
     }
 
     #[test]
@@ -11054,52 +10868,6 @@ for line in sys.stdin:
         assert!(!is_listener_down_error(&other));
         let no_message = json!({ "code": -32603 });
         assert!(!is_listener_down_error(&no_message));
-    }
-
-    #[tokio::test]
-    async fn startup_recovery_shutdown_drains_admitted_operation_and_skips_next() {
-        let (stop, stopping) = tokio::sync::watch::channel(false);
-        let (arrived, arrival) = tokio::sync::oneshot::channel();
-        let (release, released) = tokio::sync::oneshot::channel();
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let observed = calls.clone();
-        let sweep = tokio::spawn(async move {
-            let mut barriers = Some((arrived, released));
-            resume_startup_candidates(
-                vec![
-                    intent_core::AgentId::from("first"),
-                    intent_core::AgentId::from("second"),
-                ],
-                &stopping,
-                move |_| {
-                    let (arrived, released) =
-                        barriers.take().expect("no second admission after stop");
-                    let calls = calls.clone();
-                    async move {
-                        arrived.send(()).unwrap();
-                        released.await.unwrap();
-                        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        Ok(())
-                    }
-                },
-            )
-            .await;
-        });
-        arrival.await.unwrap();
-        stop.send(true).unwrap();
-        assert!(
-            !sweep.is_finished(),
-            "the admitted operation is still owned and draining"
-        );
-        release.send(()).unwrap();
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(1)),
-            sweep,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -12387,7 +12155,7 @@ for line in sys.stdin:
         // Refresh WITH tasks — the table shape the sampler saw before the
         // fix — so the walk itself must be what excludes the thread rows.
         let child_pid = sysinfo::Pid::from_u32(child.id());
-        let mut sys = sysinfo::System::new();
+        let mut sys = sysinfo::System::new().expect("sysinfo supports this host");
         sys.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::All,
             true,

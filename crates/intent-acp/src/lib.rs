@@ -17,12 +17,14 @@
 
 pub mod callback_registration;
 pub mod codex_sandbox;
+pub mod control_marker;
 #[cfg(unix)]
 pub mod descendant_sweep;
 pub mod error;
 pub mod fs;
 pub mod handler;
 pub mod handshake;
+pub mod intent_app_kit;
 pub mod io_priority;
 pub mod mcp_bridge;
 pub mod mcp_config;
@@ -34,6 +36,7 @@ pub mod review_monitoring;
 pub mod session;
 pub mod session_import;
 pub mod spawn;
+pub mod steering;
 pub mod terminal;
 pub(crate) mod tool_restrictions;
 pub mod transport;
@@ -51,7 +54,7 @@ pub use handler::{
     cursor_ask_question_skipped, ClientRequestHandler, EventSink, SinkEvent,
     CURSOR_ASK_QUESTION_METHOD, CURSOR_TASK_METHOD,
 };
-pub use handshake::{handshake, handshake_within, initialize_timeout};
+pub use handshake::{handshake, handshake_within, initialize_timeout, NPX_INITIALIZE_TIMEOUT};
 pub use mcp_bridge::{
     bridge_auth_line, run_stdio_bridge, serve_mcp_handler_tcp, serve_workspace_mcp_tcp, McpBridge,
     McpHandler, BRIDGE_TOKEN_ENV,
@@ -68,7 +71,7 @@ pub use mcp_server::bindings_prelude_for_workspace;
 pub use mcp_server::default_workspace_api_timeout;
 pub use mcp_server::dispatch_script_method;
 pub use mcp_server::workspace_api_docs::{
-    WorkspaceApiDocs, WORKSPACE_API_DOCS_V1, WORKSPACE_API_DOCS_V3_10,
+    WorkspaceApiDocs, WORKSPACE_API_DOCS_V1, WORKSPACE_API_DOCS_V3_10, WORKSPACE_API_DOCS_V3_21,
 };
 pub use mcp_server::{
     make_workspace_host_for_bridge, HostFrameRouter, SpecialistModelOption, SpecialistModelOptions,
@@ -97,6 +100,9 @@ mod tests_wsapi5;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod egress_registry;
 
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
+pub mod fake_npx;
+
 #[cfg(test)]
 mod tests_hidden_field_egress;
 
@@ -118,4 +124,6 @@ mod tests_call_ledger;
 #[ctor::ctor(unsafe)]
 fn disable_node_compile_cache() {
     std::env::set_var("NODE_DISABLE_COMPILE_CACHE", "1");
+    // Dead local proxy: see `intentd_test_support::block_test_egress`.
+    intentd_test_support::block_test_egress();
 }

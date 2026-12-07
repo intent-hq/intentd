@@ -18,8 +18,7 @@ use std::fmt::Write as _;
 use intent_core::{
     AgentId, AgentListRowScope, AgentMessage, AgentSession, Error, Result, WorkspaceId,
 };
-use sqlx::postgres::{PgConnection, PgRow, Postgres};
-use sqlx::Transaction;
+use sqlx::postgres::{PgConnection, PgRow};
 use uuid::Uuid;
 
 use super::agents::map_session;
@@ -31,8 +30,9 @@ use crate::agent_repo::{
     batch_content_cols_and_payload_rows, batch_preview_col_values, content_col_and_payload_rows,
     decode_last_tool_use_col, decode_preview_col, inferred_import_origin, last_tool_use_col_value,
     normalize_compound_model, preview_col_value, OwnedBatchMessage, PreparedContent,
-    SESSION_COLUMNS,
+    MESSAGE_PREVIEW_METADATA_MAX_BYTES, SESSION_COLUMNS,
 };
+use crate::lease_repo::Lease;
 use crate::message_payload::{
     self as payload, KIND_THUMBNAILS, KIND_TOOL_RESULT_OUTPUT, KIND_TOOL_RESULT_OUTPUT_REPLAY,
     KIND_TOOL_USE_INPUT, KIND_TOOL_USE_INPUT_REPLAY,
@@ -305,23 +305,6 @@ async fn update_session_previews(
 }
 
 impl PgStore {
-    /// A read-only transaction with one snapshot for all its statements.
-    async fn begin_read_snapshot(&self) -> Result<Transaction<'static, Postgres>> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            .await
-            .map_err(db)?;
-        if self.options.rls_guard {
-            sqlx::query("SELECT set_config('intent.tenant_id', $1, true)")
-                .bind(self.tenant())
-                .execute(&mut *tx)
-                .await
-                .map_err(db)?;
-        }
-        Ok(tx)
-    }
-
     pub async fn search_agent_messages_fts(
         &self,
         match_expr: &str,
@@ -335,7 +318,7 @@ impl PgStore {
             return Ok(Vec::new());
         };
         let sql = format!(
-            "SELECT m.id AS message_id, m.agent_id, m.role, m.content, m.created_at, \
+            "SELECT m.id AS message_id, m.agent_id, m.role, m.content, m.metadata, m.created_at, \
                     s.workspace_id, s.name AS agent_name, top.adjusted_rank \
              FROM (SELECT r.id, r.row_seq, \
                      (-ts_rank(r.search_tsv, q.query) \
@@ -378,6 +361,9 @@ impl PgStore {
                         Error::Internal(format!("decode message content failed: {e}"))
                     })?;
                 Ok(MessageFtsMatch {
+                    metadata: col::<Option<String>>(row, "metadata")?
+                        .filter(|raw| raw.len() <= MESSAGE_PREVIEW_METADATA_MAX_BYTES)
+                        .and_then(|raw| serde_json::from_str(&raw).ok()),
                     message_id: col(row, "message_id")?,
                     agent_id: col(row, "agent_id")?,
                     workspace_id: col(row, "workspace_id")?,
@@ -432,8 +418,9 @@ impl PgStore {
             content,
             metadata,
             created_at,
-            false,
+            None,
             role_origin(role),
+            None,
         )
         .await
     }
@@ -450,7 +437,36 @@ impl PgStore {
         origin: UsageMessageOrigin,
     ) -> Result<AgentMessage> {
         self.append_agent_message_inner(
-            agent_id, id, role, content, metadata, created_at, false, origin,
+            agent_id, id, role, content, metadata, created_at, None, origin, None,
+        )
+        .await
+    }
+
+    /// [`Self::append_agent_message_with_provenance`] in a transaction that
+    /// guards `lease` first: a lost lease fails with `LeaseLost` and writes
+    /// nothing.
+    #[expect(clippy::too_many_arguments)]
+    pub async fn append_agent_message_guarded(
+        &self,
+        agent_id: &AgentId,
+        id: &str,
+        role: &str,
+        content: &serde_json::Value,
+        metadata: Option<&serde_json::Value>,
+        created_at: &str,
+        origin: UsageMessageOrigin,
+        lease: &Lease,
+    ) -> Result<AgentMessage> {
+        self.append_agent_message_inner(
+            agent_id,
+            id,
+            role,
+            content,
+            metadata,
+            created_at,
+            None,
+            origin,
+            Some(lease),
         )
         .await
     }
@@ -511,8 +527,32 @@ impl PgStore {
             content,
             metadata,
             created_at,
-            true,
+            Some(&[]),
             role_origin(role),
+            None,
+        )
+        .await
+    }
+
+    pub async fn append_split_agent_message(
+        &self,
+        agent_id: &AgentId,
+        id: &str,
+        content: &serde_json::Value,
+        metadata: Option<&serde_json::Value>,
+        created_at: &str,
+        payload_moves: &[(usize, usize)],
+    ) -> Result<AgentMessage> {
+        self.append_agent_message_inner(
+            agent_id,
+            id,
+            "assistant",
+            content,
+            metadata,
+            created_at,
+            Some(payload_moves),
+            UsageMessageOrigin::Agent,
+            None,
         )
         .await
     }
@@ -534,7 +574,8 @@ impl PgStore {
     }
 
     /// Shared body of the appends; `prestaged` adopts payload rows staged
-    /// under `id` and deletes the ones the final content no longer uses.
+    /// under `id`, after moving the listed `(old, new)` ordinals, and deletes
+    /// the ones the final content no longer uses.
     #[expect(clippy::too_many_arguments)]
     async fn append_agent_message_inner(
         &self,
@@ -544,8 +585,9 @@ impl PgStore {
         content: &serde_json::Value,
         metadata: Option<&serde_json::Value>,
         created_at: &str,
-        prestaged: bool,
+        prestaged: Option<&[(usize, usize)]>,
         origin: UsageMessageOrigin,
+        guard: Option<&Lease>,
     ) -> Result<AgentMessage> {
         let metadata_json = encode_metadata(metadata)?;
         let preview_update = match role {
@@ -565,6 +607,15 @@ impl PgStore {
         } = content_col_and_payload_rows(content).await?;
         let tenant = self.tenant();
         let mut tx = self.begin_write().await?;
+        // A send into a workspace another process is deleting fails here.
+        if role == "user" {
+            self.refuse_if_agent_workspace_deleting(&mut tx, agent_id)
+                .await?;
+        }
+        if let Some(lease) = guard {
+            // Rolls back (drop) on `LeaseLost`: nothing is written.
+            self.guard_lease(&mut tx, lease).await?;
+        }
         let row = sqlx::query(
             "SELECT COALESCE(NULLIF(s.resolved_model, ''), NULLIF(s.model, ''), 'unknown') AS model, \
              (SELECT COALESCE(MAX(m.seq), -1) + 1 FROM agent_message m \
@@ -578,7 +629,20 @@ impl PgStore {
         .map_err(internal("message provenance read failed"))?;
         let seq: i64 = col(&row, "next")?;
         let usage_model: String = col(&row, "model")?;
-        let stale_keys: Vec<(i64, String)> = if prestaged {
+        let stale_keys: Vec<(i64, String)> = if let Some(moves) = prestaged {
+            for (old, new) in payload::ordinal_moves(moves) {
+                sqlx::query(
+                    "UPDATE agent_message_payload SET block_ordinal = $3 \
+                     WHERE tenant_id = $1 AND message_id = $2 AND block_ordinal = $4",
+                )
+                .bind(tenant)
+                .bind(id)
+                .bind(new)
+                .bind(old)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal("move prestaged payload failed"))?;
+            }
             let staged: Vec<(i64, String)> = sqlx::query_as(
                 "SELECT block_ordinal, kind FROM agent_message_payload \
                  WHERE tenant_id = $1 AND message_id = $2",
@@ -705,7 +769,8 @@ impl PgStore {
         let mut tx = self.begin().await?;
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM agent_message \
-             WHERE tenant_id = $1 AND agent_id = $2 AND role = 'assistant')",
+             WHERE tenant_id = $1 AND agent_id = $2 AND role = 'assistant' \
+             AND content <> '[]')",
         )
         .bind(self.tenant())
         .bind(&agent_id.0)

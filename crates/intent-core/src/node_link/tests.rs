@@ -94,8 +94,13 @@ fn the_daemon_to_daemon_link_speaks_protocols_7_to_16() {
     // agent secrets on the machine, 15 the backend's forge token, 16 reads
     // of an agent's checkout files, 17 sub-agent fetch through the backend,
     // 18 an orchestrator's quick actions on the machine, 19 workspace
-    // homes; a protocol-7 peer still binds and runs agents.
-    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 19 });
+    // homes, 20 run exit reasons, 21 the provider session `_meta`, 22 the
+    // setup retry, 23 `forge` in a home, 24 the GitLab token and forge; a
+    // protocol-7 peer still binds and runs agents.
+    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 24 });
+    assert_eq!(SETUP_RETRY_PROTOCOL, 22);
+    assert_eq!(HOME_FORGE_PROTOCOL, 23);
+    assert_eq!(GITLAB_FORGE_PROTOCOL, 24);
     assert_eq!(ONE_SHOT_PROTOCOL, 18);
     assert_eq!(SCRIPT_PROTOCOL, 8);
     assert_eq!(FINAL_STOP_PROTOCOL, 9);
@@ -108,9 +113,11 @@ fn the_daemon_to_daemon_link_speaks_protocols_7_to_16() {
     assert_eq!(FORGE_TOKEN_PROTOCOL, 15);
     assert_eq!(CHECKOUT_FILES_PROTOCOL, 16);
     assert_eq!(FORGE_FETCH_PROTOCOL, 17);
-    assert_eq!(HOMES_PROTOCOL, NODE_LINK_PROTOCOLS.max);
+    assert_eq!(HOMES_PROTOCOL, 19);
+    assert_eq!(EXIT_REASON_PROTOCOL, 20);
+    assert_eq!(SESSION_META_PROTOCOL, 21);
     assert!(offers_prepared_checkout());
-    for version in 7..=19 {
+    for version in 7..=21 {
         ensure_protocol(version).unwrap();
     }
     for peer in [0, 4, 5, 6, NODE_LINK_PROTOCOLS.max + 1] {
@@ -143,6 +150,7 @@ fn protocol_ranges_negotiate_the_highest_common_version() {
 
 fn capabilities() -> MachineCapabilities {
     MachineCapabilities {
+        resources: None,
         platform: AgentPlatform {
             os: NodeOs::Macos,
             arch: NodeArch::Aarch64,
@@ -153,6 +161,8 @@ fn capabilities() -> MachineCapabilities {
             agent_cap: 4,
             charged_memory_bytes: 1 << 30,
             memory_budget_bytes: Some(8 << 30),
+            reclaimable_agents: 0,
+            host_memory_short: None,
         },
         providers: vec![
             ProviderCapability {
@@ -160,6 +170,7 @@ fn capabilities() -> MachineCapabilities {
                 visible: true,
                 status: ProviderStatus::SignedIn,
                 models: vec!["opus".into(), "sonnet".into()],
+                model_labels: std::collections::BTreeMap::new(),
                 models_stale: false,
             },
             ProviderCapability {
@@ -167,6 +178,7 @@ fn capabilities() -> MachineCapabilities {
                 visible: true,
                 status: ProviderStatus::CliMissing,
                 models: vec![],
+                model_labels: std::collections::BTreeMap::new(),
                 models_stale: true,
             },
         ],
@@ -375,6 +387,7 @@ fn executor_link_requests_golden() {
             "secretForget",
             "secretList",
             "secretPut",
+            "setupRetry",
             "skills",
             "stop",
         ]
@@ -433,6 +446,7 @@ fn every_frame_is_classified_for_executors_consistently_with_the_list() {
             "scriptOutput",
             "scriptStarted",
             "secretReply",
+            "setupRetryReply",
             "skillsReply",
             "stopAck",
             "welcome"
@@ -474,11 +488,12 @@ fn every_frame() -> Vec<LinkFrame> {
         }),
         LinkFrame::Heartbeat { nonce: 1 },
         LinkFrame::HeartbeatReply { nonce: 1 },
-        LinkFrame::Launch(LaunchCommand {
+        LinkFrame::Launch(Box::new(LaunchCommand {
             agent_id: agent_id.clone(),
             workspace_id: WorkspaceId::new(),
             provider: "claude".into(),
             model: Some("opus".into()),
+            reasoning_effort: None,
             base_commit: "base".into(),
             repo_key: "repo".into(),
             profile_env: Some(LaunchProfileEnv(json!({
@@ -495,12 +510,15 @@ fn every_frame() -> Vec<LinkFrame> {
             forge: None,
             forge_fetch: None,
             forge_fetch_modules: Vec::new(),
+            forge_modules: Vec::new(),
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
             harness_version: None,
-            labels: Box::default(),
-        }),
+            session_meta: None,
+            warm: None,
+            labels: LaunchLabels::default(),
+        })),
         LinkFrame::Prompt {
             agent_id: agent_id.clone(),
             turn_id: "turn-1".into(),
@@ -602,6 +620,7 @@ fn every_frame() -> Vec<LinkFrame> {
             spawn_id: "r1".into(),
             exit_code: Some(0),
             error: None,
+            exit_reason: None,
         }),
         LinkFrame::Skills(SkillsQuery {
             query_id: request_id,
@@ -616,6 +635,23 @@ fn every_frame() -> Vec<LinkFrame> {
                 skills: vec![machine_skill("deploy", "project")],
             },
         )),
+        LinkFrame::SetupRetry(SetupRetry {
+            request_id,
+            agent_id: AgentId::from("a1"),
+            setup: SetupCommand {
+                script: "pnpm install".into(),
+                branch_name: "feat/x".into(),
+                source_branch: "main".into(),
+                timeout_secs: None,
+            },
+        }),
+        LinkFrame::SetupRetryReply(SetupRetryReply {
+            request_id,
+            agent_id: AgentId::from("a1"),
+            outcome: SetupRetryOutcome::Refused,
+            started_at: None,
+            error: Some(format!("{}: not running", setup_retry_codes::NOT_RUNNING)),
+        }),
         LinkFrame::PushWip(PushWipRequest {
             request_id,
             agent_id: AgentId::from("a1"),
@@ -796,6 +832,7 @@ fn every_frame() -> Vec<LinkFrame> {
             terminal_id: "t1".into(),
             exit_code: Some(0),
             error: None,
+            exit_reason: None,
         }),
         LinkFrame::HomeCall(home_call()),
         LinkFrame::HomeCallCancel(HomeCallCancel {
@@ -1116,9 +1153,10 @@ fn frames_are_routed_to_their_lane() {
             Control, Control, Control, Control, Control, Control, Control, Control, Control,
             Control, Journal, Journal, Journal, Journal, Journal, Rpc, Rpc, Rpc, Rpc, Control,
             Control, Script, Script, Script, Script, Script, Control, Control, Journal, Control,
-            Control, Control, Control, Control, Control, Control, Control, Control, Script, Script,
-            Script, Rpc, Rpc, Rpc, Control, Control, Control, Control, Control, Control, Control,
-            Control, Control, Control, Control, Script, Script, Rpc, Rpc, Rpc, Script,
+            Control, Control, Control, Control, Control, Control, Control, Control, Control,
+            Control, Script, Script, Script, Rpc, Rpc, Rpc, Control, Control, Control, Control,
+            Control, Control, Control, Control, Control, Control, Control, Script, Script, Rpc,
+            Rpc, Rpc, Script,
         ]
     );
 }
@@ -1314,6 +1352,7 @@ fn launch_profile_env_never_debug_renders_its_values() {
         workspace_id: WorkspaceId::from("ws-1"),
         provider: "codex".into(),
         model: None,
+        reasoning_effort: None,
         base_commit: "base".into(),
         repo_key: "repo".into(),
         agent_features: json!({}),
@@ -1330,16 +1369,22 @@ fn launch_profile_env_never_debug_renders_its_values() {
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
         harness_version: None,
-        labels: Box::default(),
+        session_meta: None,
+        warm: None,
+        labels: LaunchLabels::default(),
     };
-    let rendered = format!("{command:?} {:?}", LinkFrame::Launch(command.clone()));
+    let rendered = format!(
+        "{command:?} {:?}",
+        LinkFrame::Launch(Box::new(command.clone()))
+    );
     assert!(!rendered.contains("canary-secret-7f3a"), "{rendered}");
     assert!(rendered.contains("<redacted>"), "{rendered}");
-    let wire = serde_json::to_value(LinkFrame::Launch(command)).unwrap();
+    let wire = serde_json::to_value(LinkFrame::Launch(Box::new(command))).unwrap();
     assert_eq!(
         wire["profileEnv"]["env"][0]["value"], "canary-secret-7f3a",
         "the overlay itself crosses the authenticated link"
@@ -1353,6 +1398,7 @@ fn launch_without_a_profile_omits_profile_env() {
         workspace_id: WorkspaceId::from("ws-1"),
         provider: "codex".into(),
         model: None,
+        reasoning_effort: None,
         base_commit: "base".into(),
         repo_key: "repo".into(),
         agent_features: json!({}),
@@ -1365,11 +1411,14 @@ fn launch_without_a_profile_omits_profile_env() {
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
         harness_version: None,
-        labels: Box::default(),
+        session_meta: None,
+        warm: None,
+        labels: LaunchLabels::default(),
     };
     let wire = serde_json::to_value(&command).unwrap();
     assert!(wire.get("profileEnv").is_none(), "{wire}");
@@ -1554,6 +1603,7 @@ fn script_frames_match_the_documented_wire_shapes() {
         spawn_id: "r1".into(),
         exit_code: None,
         error: Some("node-script-invalid-cwd: /etc".into()),
+        exit_reason: None,
     });
     assert_eq!(
         serde_json::to_value(refused).unwrap(),
@@ -1643,7 +1693,13 @@ fn script_frames_need_protocol_8_skills_frames_12_and_push_frames_13() {
                 | LinkFrame::HomeCallReply(_)
                 | LinkFrame::HomeEvents(_)
         );
-        let expected = if home {
+        let retry = matches!(
+            frame,
+            LinkFrame::SetupRetry(_) | LinkFrame::SetupRetryReply(_)
+        );
+        let expected = if retry {
+            SETUP_RETRY_PROTOCOL
+        } else if home {
             HOMES_PROTOCOL
         } else if one_shot {
             ONE_SHOT_PROTOCOL
@@ -1664,6 +1720,59 @@ fn script_frames_need_protocol_8_skills_frames_12_and_push_frames_13() {
         };
         assert_eq!(frame.min_protocol(), expected, "{}", frame_tag(&frame));
     }
+}
+
+/// The wire shapes of the setup retry frames (`node-link.md` § Setup
+/// retry): closed bodies, `outcome` in camelCase, optional members omitted.
+#[test]
+fn setup_retry_frames_have_the_documented_shape() {
+    let id = LinkId::new_v4();
+    let retry = LinkFrame::SetupRetry(SetupRetry {
+        request_id: id,
+        agent_id: AgentId::from("a1"),
+        setup: SetupCommand {
+            script: "make".into(),
+            branch_name: "b".into(),
+            source_branch: "main".into(),
+            timeout_secs: Some(60),
+        },
+    });
+    assert_eq!(
+        serde_json::to_value(&retry).unwrap(),
+        json!({
+            "type": "setupRetry",
+            "requestId": id,
+            "agentId": "a1",
+            "setup": { "script": "make", "branchName": "b", "sourceBranch": "main", "timeoutSecs": 60 },
+        })
+    );
+    let started = LinkFrame::SetupRetryReply(SetupRetryReply {
+        request_id: id,
+        agent_id: AgentId::from("a1"),
+        outcome: SetupRetryOutcome::Started,
+        started_at: Some("2026-01-01T00:00:00Z".into()),
+        error: None,
+    });
+    assert_eq!(
+        serde_json::to_value(&started).unwrap(),
+        json!({
+            "type": "setupRetryReply",
+            "requestId": id,
+            "agentId": "a1",
+            "outcome": "started",
+            "startedAt": "2026-01-01T00:00:00Z",
+        })
+    );
+    let unknown = json!({
+        "type": "setupRetry",
+        "requestId": id,
+        "agentId": "a1",
+        "setup": { "script": "make", "branchName": "b", "sourceBranch": "main" },
+        "extra": true,
+    });
+    assert!(serde_json::from_value::<LinkFrame>(unknown).is_err());
+    assert!(retry.admitted_from_executor());
+    assert!(!started.admitted_from_executor());
 }
 
 fn machine_skill(name: &str, scope: &str) -> MachineSkill {
@@ -1723,12 +1832,13 @@ fn skills_frames_and_journal_body_have_the_documented_shape() {
 /// gate is explicit. Without `checkout` a launch travels on any link.
 #[test]
 fn a_launch_with_a_checkout_needs_protocol_10() {
-    let launch = |checkout: Option<Box<PreparedCheckout>>| {
-        LinkFrame::Launch(LaunchCommand {
+    let launch = |checkout: Option<PreparedCheckout>| {
+        LinkFrame::Launch(Box::new(LaunchCommand {
             agent_id: AgentId::from("a1"),
             workspace_id: WorkspaceId::from("ws-1"),
             provider: "codex".into(),
             model: None,
+            reasoning_effort: None,
             base_commit: "base".into(),
             repo_key: "repo".into(),
             agent_features: json!({}),
@@ -1741,16 +1851,19 @@ fn a_launch_with_a_checkout_needs_protocol_10() {
             forge: None,
             forge_fetch: None,
             forge_fetch_modules: Vec::new(),
+            forge_modules: Vec::new(),
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
             harness_version: None,
-            labels: Box::default(),
-        })
+            session_meta: None,
+            warm: None,
+            labels: LaunchLabels::default(),
+        }))
     };
     assert_eq!(launch(None).min_protocol(), NODE_LINK_PROTOCOLS.min);
     assert_eq!(
-        launch(Some(Box::default())).min_protocol(),
+        launch(Some(PreparedCheckout::default())).min_protocol(),
         PREPARED_CHECKOUT_PROTOCOL
     );
 }
@@ -1760,41 +1873,44 @@ fn a_launch_with_a_checkout_needs_protocol_10() {
 /// the agent without them), and one without them travels as before.
 #[test]
 fn a_launch_with_mcp_proxies_needs_protocol_11_and_carries_names_only() {
-    let launch =
-        |mcp_proxies: Vec<McpProxy>, checkout: Option<Box<PreparedCheckout>>| LaunchCommand {
-            agent_id: AgentId::from("a1"),
-            workspace_id: WorkspaceId::from("ws-1"),
-            provider: "codex".into(),
-            model: None,
-            base_commit: "base".into(),
-            repo_key: "repo".into(),
-            agent_features: json!({}),
-            is_sub_agent: false,
-            profile_env: None,
-            checkout,
-            mcp_proxies,
-            compact_tool_descriptions: false,
-            checkout_of: None,
-            forge: None,
-            forge_fetch: None,
-            forge_fetch_modules: Vec::new(),
-            git_identity: None,
-            new_machine: None,
-            resumed_from_disk: false,
-            harness_version: None,
-            labels: Box::default(),
-        };
+    let launch = |mcp_proxies: Vec<McpProxy>, checkout: Option<PreparedCheckout>| LaunchCommand {
+        agent_id: AgentId::from("a1"),
+        workspace_id: WorkspaceId::from("ws-1"),
+        provider: "codex".into(),
+        model: None,
+        reasoning_effort: None,
+        base_commit: "base".into(),
+        repo_key: "repo".into(),
+        agent_features: json!({}),
+        is_sub_agent: false,
+        profile_env: None,
+        checkout,
+        mcp_proxies,
+        compact_tool_descriptions: false,
+        checkout_of: None,
+        forge: None,
+        forge_fetch: None,
+        forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
+        git_identity: None,
+        new_machine: None,
+        resumed_from_disk: false,
+        harness_version: None,
+        session_meta: None,
+        warm: None,
+        labels: LaunchLabels::default(),
+    };
     let proxy = McpProxy {
         name: "Linear".into(),
         server_id: "srv-1".into(),
     };
-    let with = launch(vec![proxy.clone()], Some(Box::default()));
+    let with = launch(vec![proxy.clone()], Some(PreparedCheckout::default()));
     assert_eq!(
-        LinkFrame::Launch(with.clone()).min_protocol(),
+        LinkFrame::Launch(Box::new(with.clone())).min_protocol(),
         MCP_PROXY_PROTOCOL
     );
     assert_eq!(
-        LinkFrame::Launch(launch(Vec::new(), None)).min_protocol(),
+        LinkFrame::Launch(Box::new(launch(Vec::new(), None))).min_protocol(),
         NODE_LINK_PROTOCOLS.min
     );
     let wire = serde_json::to_value(&with).unwrap();
@@ -1819,11 +1935,12 @@ fn a_launch_with_mcp_proxies_needs_protocol_11_and_carries_names_only() {
 /// to none), and no protocol gate.
 #[test]
 fn a_launch_carries_the_harness_version_on_any_protocol() {
-    let launch = |harness_version: Option<Box<str>>| LaunchCommand {
+    let launch = |harness_version: Option<String>| LaunchCommand {
         agent_id: AgentId::from("a1"),
         workspace_id: WorkspaceId::from("ws-1"),
         provider: "codex".into(),
         model: None,
+        reasoning_effort: None,
         base_commit: "base".into(),
         repo_key: "repo".into(),
         agent_features: json!({}),
@@ -1836,15 +1953,18 @@ fn a_launch_carries_the_harness_version_on_any_protocol() {
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
         harness_version,
-        labels: Box::default(),
+        session_meta: None,
+        warm: None,
+        labels: LaunchLabels::default(),
     };
     let with = launch(Some("7.42".into()));
     assert_eq!(
-        LinkFrame::Launch(with.clone()).min_protocol(),
+        LinkFrame::Launch(Box::new(with.clone())).min_protocol(),
         NODE_LINK_PROTOCOLS.min
     );
     let wire = serde_json::to_value(&with).unwrap();
@@ -1866,6 +1986,7 @@ fn a_launch_into_another_agents_checkout_needs_protocol_13() {
         workspace_id: WorkspaceId::from("ws-1"),
         provider: "codex".into(),
         model: None,
+        reasoning_effort: None,
         base_commit: "base".into(),
         repo_key: "repo".into(),
         agent_features: json!({}),
@@ -1876,22 +1997,25 @@ fn a_launch_into_another_agents_checkout_needs_protocol_13() {
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
         harness_version: None,
-        labels: Box::default(),
+        session_meta: None,
+        warm: None,
+        labels: LaunchLabels::default(),
         mcp_proxies: Vec::new(),
         compact_tool_descriptions: false,
     };
-    let wire = serde_json::to_value(LinkFrame::Launch(command.clone())).unwrap();
+    let wire = serde_json::to_value(LinkFrame::Launch(Box::new(command.clone()))).unwrap();
     assert_eq!(wire["checkoutOf"], "parent", "{wire}");
     assert_eq!(
-        LinkFrame::Launch(command.clone()).min_protocol(),
+        LinkFrame::Launch(Box::new(command.clone())).min_protocol(),
         SHARED_CHECKOUT_PROTOCOL
     );
     command.checkout_of = None;
-    let wire = serde_json::to_value(LinkFrame::Launch(command)).unwrap();
+    let wire = serde_json::to_value(LinkFrame::Launch(Box::new(command))).unwrap();
     assert!(wire.get("checkoutOf").is_none(), "{wire}");
     assert!(NODE_LINK_PROTOCOLS.contains(SHARED_CHECKOUT_PROTOCOL));
 }
@@ -2124,9 +2248,8 @@ fn launch_forge_fetch_modules_are_optional_closed_and_ignorable() {
         unreachable!()
     };
     command.is_sub_agent = true;
-    command.forge_fetch = Some(Box::new(
-        ForgeFetchLaunch::for_github("https://github.com/o/root.git").unwrap(),
-    ));
+    command.forge_fetch =
+        Some(ForgeFetchLaunch::for_github("https://github.com/o/root.git").unwrap());
     let module =
         ForgeFetchModule::for_github("packages/ios", "k1", "git@github.com:o/ios.git").unwrap();
     assert_eq!(module.remote_url, "https://github.com/o/ios.git");
@@ -2198,6 +2321,87 @@ fn launch_forge_fetch_modules_are_optional_closed_and_ignorable() {
     ))));
 }
 
+/// `forge` into a home checkout (nodeProtocol 23) raises the launch to
+/// that protocol; `forgeModules` rides with `forge` without raising it, is
+/// absent when empty, and is checked as `forgeFetchModules` is, against
+/// `forge`'s URL.
+#[test]
+fn launch_forge_in_a_home_needs_protocol_23_and_forge_modules_ride_with_forge() {
+    let LinkFrame::Launch(mut command) = every_frame()
+        .into_iter()
+        .find(|frame| matches!(frame, LinkFrame::Launch(c) if c.checkout.is_none() && c.mcp_proxies.is_empty() && c.checkout_of.is_none()))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    command.is_sub_agent = false;
+    command.forge = Some(ForgeLaunch {
+        remote_url: "https://github.com/o/root.git".into(),
+        branch: "main".into(),
+        gitlab: None,
+    });
+    assert_eq!(
+        LinkFrame::Launch(command.clone()).min_protocol(),
+        FORGE_TOKEN_PROTOCOL
+    );
+    let home = HomeRef {
+        workspace_id: command.workspace_id.clone(),
+        home_id: HomeId::new(),
+    };
+    let mut in_home = command.clone();
+    in_home.checkout_of = Some(CheckoutOf::Home(home.clone()));
+    assert_eq!(
+        LinkFrame::Launch(in_home.clone()).min_protocol(),
+        HOME_FORGE_PROTOCOL
+    );
+    in_home.forge = None;
+    assert_eq!(LinkFrame::Launch(in_home).min_protocol(), HOMES_PROTOCOL);
+    assert_eq!(
+        forge_home_branch(&home.home_id),
+        format!("intent/home/{}", home.home_id.0)
+    );
+
+    let module =
+        ForgeFetchModule::for_github("packages/ios", "k1", "git@github.com:o/ios.git").unwrap();
+    command.forge_modules = vec![module];
+    assert!(command.forge_modules_valid());
+    let frame = LinkFrame::Launch(command.clone());
+    let value = serde_json::to_value(&frame).unwrap();
+    assert_eq!(
+        value["forgeModules"],
+        json!([{ "path": "packages/ios", "moduleKey": "k1", "remoteUrl": "https://github.com/o/ios.git" }])
+    );
+    assert_eq!(frame.min_protocol(), FORGE_TOKEN_PROTOCOL);
+    assert_eq!(
+        LinkFrame::decode(value.to_string().as_bytes()).unwrap(),
+        frame
+    );
+    let mut bare = command.clone();
+    bare.forge_modules.clear();
+    assert!(serde_json::to_value(LinkFrame::Launch(bare))
+        .unwrap()
+        .get("forgeModules")
+        .is_none());
+    // Without `forge`, with the root's URL, or with a repeated path.
+    let invalid = |edit: &dyn Fn(&mut LaunchCommand)| {
+        let mut bad = command.clone();
+        edit(&mut bad);
+        !bad.forge_modules_valid()
+    };
+    assert!(invalid(&|c| c.forge = None));
+    for (path, key, url) in [
+        ("x", "k2", "https://github.com/o/root.git"),
+        ("packages/ios", "k2", "https://github.com/o/x.git"),
+        ("../x", "k2", "https://github.com/o/x.git"),
+    ] {
+        assert!(invalid(&|c| c.forge_modules.push(ForgeFetchModule {
+            path: path.into(),
+            module_key: key.into(),
+            remote_url: url.into(),
+        })));
+    }
+}
+
 #[test]
 fn launch_forge_fetch_needs_protocol_17_and_is_closed() {
     let LinkFrame::Launch(mut command) = every_frame()
@@ -2208,9 +2412,7 @@ fn launch_forge_fetch_needs_protocol_17_and_is_closed() {
         unreachable!()
     };
     command.is_sub_agent = true;
-    command.forge_fetch = Some(Box::new(
-        ForgeFetchLaunch::for_github("git@github.com:o/r.git").unwrap(),
-    ));
+    command.forge_fetch = Some(ForgeFetchLaunch::for_github("git@github.com:o/r.git").unwrap());
     let frame = LinkFrame::Launch(command);
     let mut value = serde_json::to_value(&frame).unwrap();
     assert_eq!(
@@ -2253,10 +2455,11 @@ fn launch_forge_is_optional_and_needs_protocol_15() {
     let plain = LinkFrame::Launch(command.clone());
     assert!(serde_json::to_value(&plain).unwrap().get("forge").is_none());
     assert!(plain.min_protocol() < FORGE_TOKEN_PROTOCOL);
-    command.forge = Some(Box::new(ForgeLaunch {
+    command.forge = Some(ForgeLaunch {
         remote_url: "https://github.com/o/r.git".into(),
         branch: "feat/x".into(),
-    }));
+        gitlab: None,
+    });
     let forged = LinkFrame::Launch(command);
     let value = serde_json::to_value(&forged).unwrap();
     assert_eq!(
@@ -2285,6 +2488,7 @@ fn forge_launch_normalizes_github_origins_and_refuses_the_rest() {
             Some(ForgeLaunch {
                 remote_url: "https://github.com/acme/widget.git".into(),
                 branch: "feat/x".into(),
+                gitlab: None,
             }),
             "{origin}"
         );
@@ -2308,8 +2512,198 @@ fn forge_launch_normalizes_github_origins_and_refuses_the_rest() {
     let bad_url = ForgeLaunch {
         remote_url: "https://github.com/acme/widget.git/../x.git".into(),
         branch: "main".into(),
+        gitlab: None,
     };
     assert!(!bad_url.is_valid());
+}
+
+#[test]
+fn gitlab_roots_are_bare_lowercase_hosts_with_an_optional_port_and_path() {
+    for root in [
+        "gitlab.com",
+        "gitlab.acme.test:8443",
+        "gitlab.acme.test:8443/gitlab",
+        "10.0.0.5/a/b",
+    ] {
+        assert!(gitlab_root_valid(root), "{root}");
+    }
+    for root in [
+        "",
+        "github.com",
+        "GitLab.com",
+        "https://gitlab.com",
+        "user@gitlab.com",
+        "gitlab.com/",
+        "gitlab.com//x",
+        "gitlab.com/../x",
+        "gitlab.com/./x",
+        "gitlab.com:",
+        "gitlab.com:abc",
+        "gitlab.com:0",
+        "gitlab.com:65536",
+        "github.com:443",
+        "gitlab.com?x",
+        "gitlab.com#x",
+        "gitlab.com/%2e",
+        "gitlab.com/a\\b",
+        "gitlab .com",
+        "-gitlab.com",
+    ] {
+        assert!(!gitlab_root_valid(root), "{root:?}");
+    }
+    assert!(!gitlab_root_valid(&"a".repeat(2049)));
+    assert_eq!(
+        gitlab_root_authority("gitlab.acme.test:8443/gitlab"),
+        "gitlab.acme.test:8443"
+    );
+}
+
+#[test]
+fn gitlab_origins_normalize_under_their_root_and_the_rest_are_refused() {
+    let root = "gitlab.com";
+    for origin in [
+        "https://gitlab.com/acme/tools/widget.git",
+        "https://gitlab.com/acme/tools/widget",
+        "git@gitlab.com:acme/tools/widget.git",
+        "ssh://git@gitlab.com/acme/tools/widget.git",
+    ] {
+        assert_eq!(
+            ForgeLaunch::for_gitlab(origin, root, "main"),
+            Some(ForgeLaunch {
+                remote_url: "https://gitlab.com/acme/tools/widget.git".into(),
+                branch: "main".into(),
+                gitlab: Some(root.into()),
+            }),
+            "{origin}"
+        );
+    }
+    for origin in [
+        "https://github.com/acme/widget.git",
+        "https://gitlab.example.invalid/acme/widget.git",
+        "https://gitlab.com/widget.git",
+        "https://gitlab.com/acme/../widget.git",
+        "https://gitlab.com/acme/.hidden.git",
+        "git@gitlab.example.invalid:acme/widget.git",
+        "/srv/acme/widget.git",
+    ] {
+        assert_eq!(
+            ForgeLaunch::for_gitlab(origin, root, "main"),
+            None,
+            "{origin}"
+        );
+    }
+    // A self-managed root with a port and an installation path.
+    let root = "gitlab.acme.test:8443/gitlab";
+    assert_eq!(
+        ForgeLaunch::for_gitlab(
+            "https://gitlab.acme.test:8443/gitlab/team/app.git",
+            root,
+            "main"
+        )
+        .map(|forge| forge.remote_url),
+        Some("https://gitlab.acme.test:8443/gitlab/team/app.git".into())
+    );
+    assert_eq!(
+        ForgeLaunch::for_gitlab("https://gitlab.acme.test:8443/team/app.git", root, "main"),
+        None
+    );
+    assert_eq!(
+        ForgeLaunch::for_gitlab("git@gitlab.acme.test:team/app.git", root, "main")
+            .map(|forge| forge.remote_url),
+        Some("https://gitlab.acme.test:8443/gitlab/team/app.git".into())
+    );
+    // SSH paths never hold the installation path: a group named like it
+    // keeps its segment, and a lookalike prefix is not stripped.
+    for (origin, url) in [
+        (
+            "ssh://git@gitlab.acme.test/gitlab/app.git",
+            "https://gitlab.acme.test:8443/gitlab/gitlab/app.git",
+        ),
+        (
+            "ssh://git@gitlab.acme.test:2222/gitlabx/team/app.git",
+            "https://gitlab.acme.test:8443/gitlab/gitlabx/team/app.git",
+        ),
+    ] {
+        assert_eq!(
+            ForgeLaunch::for_gitlab(origin, root, "main").map(|forge| forge.remote_url),
+            Some(url.into()),
+            "{origin}"
+        );
+    }
+    // HTTPS: userinfo dropped and the host compared case-insensitively;
+    // a lookalike installation prefix is refused.
+    assert_eq!(
+        ForgeLaunch::for_gitlab(
+            "https://ci:tok@GitLab.Acme.Test:8443/gitlab/team/app",
+            root,
+            "main"
+        )
+        .map(|forge| forge.remote_url),
+        Some("https://gitlab.acme.test:8443/gitlab/team/app.git".into())
+    );
+    assert_eq!(
+        ForgeLaunch::for_gitlab(
+            "https://gitlab.acme.test:8443/gitlabx/team/app.git",
+            root,
+            "main"
+        ),
+        None
+    );
+    let forge = ForgeLaunch::for_gitlab("git@gitlab.acme.test:team/app.git", root, "main").unwrap();
+    assert_eq!(
+        forge.credential_root(),
+        "https://gitlab.acme.test:8443/gitlab"
+    );
+    assert_eq!(forge.forge_name(), "GitLab");
+    // A GitLab URL without its root, or a root that does not match, is invalid.
+    let mismatched = ForgeLaunch {
+        gitlab: Some("gitlab.example.invalid".into()),
+        ..forge
+    };
+    assert!(!mismatched.is_valid());
+}
+
+#[test]
+fn a_gitlab_forge_and_a_gitlab_token_need_protocol_24() {
+    let LinkFrame::Launch(mut command) = every_frame()
+        .into_iter()
+        .find(|frame| matches!(frame, LinkFrame::Launch(c) if c.checkout.is_none() && c.mcp_proxies.is_empty() && c.checkout_of.is_none()))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    command.forge = Some(
+        ForgeLaunch::for_gitlab("https://gitlab.com/acme/widget.git", "gitlab.com", "main")
+            .unwrap(),
+    );
+    command.forge_modules = vec![ForgeFetchModule {
+        path: "lib".into(),
+        module_key: "lib".into(),
+        remote_url: "https://gitlab.com/acme/lib.git".into(),
+    }];
+    assert!(command.forge_modules_valid());
+    let mut github_module = command.clone();
+    github_module.forge_modules[0].remote_url = "https://github.com/acme/lib.git".into();
+    assert!(!github_module.forge_modules_valid());
+    let forged = LinkFrame::Launch(command);
+    assert_eq!(forged.min_protocol(), GITLAB_FORGE_PROTOCOL);
+    let value = serde_json::to_value(&forged).unwrap();
+    assert_eq!(value["forge"]["gitlab"], "gitlab.com");
+    assert_eq!(
+        LinkFrame::decode(value.to_string().as_bytes()).unwrap(),
+        forged
+    );
+    let token = |host: &str| {
+        LinkFrame::ForgeToken(ForgeToken {
+            request_id: LinkId::new_v4(),
+            host: host.into(),
+            token: None,
+        })
+        .min_protocol()
+    };
+    assert_eq!(token(FORGE_HOST_GITHUB), FORGE_TOKEN_PROTOCOL);
+    assert_eq!(token("gitlab.com"), GITLAB_FORGE_PROTOCOL);
+    const { assert!(NODE_LINK_PROTOCOLS.max >= GITLAB_FORGE_PROTOCOL) };
 }
 
 /// `launch.gitIdentity` is optional on the open launch body: absent from the
@@ -2322,6 +2716,7 @@ fn a_launchs_git_identity_is_optional_and_closed() {
         workspace_id: WorkspaceId::from("ws-1"),
         provider: "codex".into(),
         model: None,
+        reasoning_effort: None,
         base_commit: "base".into(),
         repo_key: "repo".into(),
         agent_features: json!({}),
@@ -2332,36 +2727,41 @@ fn a_launchs_git_identity_is_optional_and_closed() {
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
         harness_version: None,
-        labels: Box::default(),
+        session_meta: None,
+        warm: None,
+        labels: LaunchLabels::default(),
         mcp_proxies: Vec::new(),
         compact_tool_descriptions: false,
     };
     let bare = serde_json::to_value(&command).unwrap();
     assert!(bare.get("gitIdentity").is_none(), "{bare}");
 
-    command.git_identity = Some(Box::new(GitIdentity {
+    command.git_identity = Some(GitIdentity {
         name: "Ada".into(),
         email: "ada@example.invalid".into(),
-    }));
+    });
     let wire = serde_json::to_value(&command).unwrap();
     assert_eq!(
         wire["gitIdentity"],
         json!({ "name": "Ada", "email": "ada@example.invalid" })
     );
     assert_eq!(
-        LinkFrame::Launch(command.clone()).min_protocol(),
-        LinkFrame::Launch(LaunchCommand {
+        LinkFrame::Launch(Box::new(command.clone())).min_protocol(),
+        LinkFrame::Launch(Box::new(LaunchCommand {
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
             harness_version: None,
-            labels: Box::default(),
+            session_meta: None,
+            warm: None,
+            labels: LaunchLabels::default(),
             ..command.clone()
-        })
+        }))
         .min_protocol()
     );
     let decoded: LaunchCommand = serde_json::from_value(wire.clone()).unwrap();
@@ -2395,6 +2795,7 @@ fn labelled_launch(labels: LaunchLabels) -> LaunchCommand {
         workspace_id: WorkspaceId::from("ws-1"),
         provider: "codex".into(),
         model: None,
+        reasoning_effort: None,
         base_commit: "base".into(),
         repo_key: "repo".into(),
         agent_features: json!({}),
@@ -2407,11 +2808,14 @@ fn labelled_launch(labels: LaunchLabels) -> LaunchCommand {
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
         harness_version: None,
-        labels: Box::new(labels),
+        session_meta: None,
+        warm: None,
+        labels,
     }
 }
 
@@ -2422,10 +2826,10 @@ fn labelled_launch(labels: LaunchLabels) -> LaunchCommand {
 fn a_launch_carries_display_labels_on_any_protocol() {
     let with = labelled_launch(LaunchLabels::new(Some("Fix login"), Some("Auth work")));
     assert_eq!(
-        LinkFrame::Launch(with.clone()).min_protocol(),
+        LinkFrame::Launch(Box::new(with.clone())).min_protocol(),
         NODE_LINK_PROTOCOLS.min
     );
-    let wire = serde_json::to_value(LinkFrame::Launch(with)).unwrap();
+    let wire = serde_json::to_value(LinkFrame::Launch(Box::new(with))).unwrap();
     assert_eq!(wire["agentName"], json!("Fix login"), "{wire}");
     assert_eq!(wire["workspaceTitle"], json!("Auth work"), "{wire}");
     let LinkFrame::Launch(decoded) = serde_json::from_value(wire).unwrap() else {
@@ -2438,7 +2842,7 @@ fn a_launch_carries_display_labels_on_any_protocol() {
     assert!(bare.get("agentName").is_none(), "{bare}");
     assert!(bare.get("workspaceTitle").is_none(), "{bare}");
     let decoded: LaunchCommand = serde_json::from_value(bare).unwrap();
-    assert_eq!(*decoded.labels, LaunchLabels::default());
+    assert_eq!(decoded.labels, LaunchLabels::default());
 }
 
 /// The machine treats a label that is not a string, is blank or is over
@@ -2457,7 +2861,7 @@ fn a_bad_display_label_counts_as_absent_and_keeps_the_launch() {
         wire["workspaceTitle"] = bad.clone();
         let decoded: LaunchCommand = serde_json::from_value(wire.clone())
             .unwrap_or_else(|error| panic!("{bad} refused the launch: {error}"));
-        assert_eq!(*decoded.labels, LaunchLabels::default(), "{bad}");
+        assert_eq!(decoded.labels, LaunchLabels::default(), "{bad}");
     }
     wire["agentName"] = json!("x".repeat(LaunchLabels::MAX_BYTES));
     let decoded: LaunchCommand = serde_json::from_value(wire).unwrap();
@@ -2589,6 +2993,7 @@ fn script_frames_name_an_agent_or_a_home_and_a_home_needs_protocol_19() {
             spawn_id: "p1".into(),
             exit_code: Some(0),
             error: None,
+            exit_reason: None,
         }),
     ];
     for frame in frames {
@@ -2691,4 +3096,258 @@ fn a_moved_record_names_its_orphaned_refs_by_its_time() {
     );
     assert_eq!(retired.orphaned_at, None);
     assert_ne!(retired.stop_id, record.stop_id);
+}
+
+/// Protocol 20 (intent-hq/intent#9809): a run's exit reason rides the exit
+/// frames; a link that negotiated less never sees the field.
+#[test]
+fn exit_reasons_need_protocol_20_and_are_stripped_for_older_links() {
+    let script = LinkFrame::ScriptExited(ScriptExited {
+        owner: AgentId::from("a1").into(),
+        script_id: "s1".into(),
+        spawn_id: "r1".into(),
+        exit_code: Some(137),
+        error: None,
+        exit_reason: Some(crate::ExitReason::MemoryLimit),
+    });
+    let pty = LinkFrame::PtyExited(PtyExited {
+        terminal_id: "t1".into(),
+        exit_code: Some(137),
+        error: None,
+        exit_reason: Some(crate::ExitReason::MemoryLimit),
+    });
+    assert_eq!(EXIT_REASON_PROTOCOL, 20);
+    for frame in [&script, &pty] {
+        assert_eq!(frame.min_protocol(), EXIT_REASON_PROTOCOL);
+        let encoded = String::from_utf8(frame.encode().unwrap()).unwrap();
+        assert!(
+            encoded.contains("\"exitReason\":\"memoryLimit\""),
+            "{encoded}"
+        );
+        assert_eq!(LinkFrame::decode(encoded.as_bytes()).unwrap(), *frame);
+        assert!(frame.for_protocol(EXIT_REASON_PROTOCOL).is_none());
+        let older = frame.for_protocol(HOMES_PROTOCOL).expect("stripped copy");
+        assert!(older.min_protocol() <= HOMES_PROTOCOL);
+        let encoded = String::from_utf8(older.encode().unwrap()).unwrap();
+        assert!(!encoded.contains("exitReason"), "{encoded}");
+    }
+    // A frame without a reason is unchanged at every protocol.
+    let plain = LinkFrame::PtyExited(PtyExited {
+        terminal_id: "t1".into(),
+        exit_code: Some(0),
+        error: None,
+        exit_reason: None,
+    });
+    assert!(plain.for_protocol(HOMES_PROTOCOL).is_none());
+    assert_eq!(plain.min_protocol(), HOMES_PROTOCOL);
+}
+
+/// A launch keeps its provider session `_meta` only on a link of
+/// [`SESSION_META_PROTOCOL`] or later, and the session holds the
+/// instructions only when `new` carries `systemPrompt`.
+#[test]
+fn a_launch_fits_its_session_meta_to_the_link() {
+    let object = |value: Value| match value {
+        Value::Object(map) => map,
+        _ => unreachable!(),
+    };
+    let with = |new: Option<Value>| {
+        let mut command = labelled_launch(LaunchLabels::default());
+        command.session_meta = Some(LaunchSessionMeta {
+            new: new.map(object),
+            load: None,
+        });
+        command
+    };
+    let prompt = || Some(serde_json::json!({ "systemPrompt": "INSTRUCTIONS" }));
+
+    let mut current = with(prompt());
+    assert!(current.fit_session_meta(SESSION_META_PROTOCOL));
+    assert!(current.session_meta.is_some());
+
+    let mut older = with(prompt());
+    assert!(!older.fit_session_meta(SESSION_META_PROTOCOL - 1));
+    assert_eq!(older.session_meta, None);
+    let encoded = String::from_utf8(LinkFrame::Launch(Box::new(older)).encode().unwrap()).unwrap();
+    assert!(!encoded.contains("sessionMeta"), "{encoded}");
+
+    let mut titled = with(Some(serde_json::json!({ "sessionTitle": "Named" })));
+    assert!(!titled.fit_session_meta(SESSION_META_PROTOCOL));
+    assert!(titled.session_meta.is_some());
+
+    let mut none = labelled_launch(LaunchLabels::default());
+    assert!(!none.fit_session_meta(SESSION_META_PROTOCOL));
+}
+
+/// The backend reads a report the way the machine admits: no refusal while
+/// idle local agents can be taken back, the memory budget only while the
+/// host is short and something is running, and an older report (no new
+/// fields) as before.
+#[test]
+fn a_capacity_report_refuses_only_when_the_machine_would() {
+    let base = MachineCapacity {
+        running_agents: 2,
+        agent_cap: 4,
+        charged_memory_bytes: 9,
+        memory_budget_bytes: Some(8),
+        reclaimable_agents: 0,
+        host_memory_short: None,
+    };
+    let memory = Some(CapacityRefusal::Memory {
+        charged_memory_bytes: 9,
+        memory_budget_bytes: 8,
+    });
+    assert_eq!(base.refusal(), memory, "an older report");
+    let short = MachineCapacity {
+        host_memory_short: Some(true),
+        ..base
+    };
+    assert_eq!(short.refusal(), memory);
+    let headroom = MachineCapacity {
+        host_memory_short: Some(false),
+        ..base
+    };
+    assert_eq!(headroom.refusal(), None);
+    let idle = MachineCapacity {
+        reclaimable_agents: 1,
+        ..short
+    };
+    assert_eq!(idle.refusal(), None);
+    let empty = MachineCapacity {
+        running_agents: 0,
+        ..short
+    };
+    assert_eq!(
+        empty.refusal(),
+        None,
+        "the budget admits with nothing running"
+    );
+    let full = MachineCapacity {
+        running_agents: 4,
+        memory_budget_bytes: None,
+        ..base
+    };
+    assert_eq!(
+        full.refusal(),
+        Some(CapacityRefusal::Count {
+            running_agents: 4,
+            agent_cap: 4
+        })
+    );
+}
+
+/// `reasoningEffort` rides the launch in camelCase, is omitted when unset,
+/// and a launch from a backend that never sends it still decodes.
+#[test]
+fn launch_reasoning_effort_is_optional_on_the_wire() {
+    let mut command = labelled_launch(LaunchLabels::default());
+    let plain = serde_json::to_value(&command).unwrap();
+    assert!(plain.get("reasoningEffort").is_none(), "{plain}");
+    assert_eq!(
+        serde_json::from_value::<LaunchCommand>(plain)
+            .unwrap()
+            .reasoning_effort,
+        None
+    );
+    command.reasoning_effort = Some("high".into());
+    let sent = serde_json::to_value(&command).unwrap();
+    assert_eq!(sent["reasoningEffort"], "high");
+    assert_eq!(
+        serde_json::from_value::<LaunchCommand>(sent).unwrap(),
+        command
+    );
+}
+
+/// Every `LaunchCommand` member set: the frame's JSON is fixed, so moving a
+/// member in or out of a `Box` can never change the wire.
+#[test]
+fn a_full_launch_frame_keeps_its_wire_shape() {
+    let command = LaunchCommand {
+        agent_id: AgentId::from("a1"),
+        workspace_id: WorkspaceId::from("ws-1"),
+        provider: "codex".into(),
+        model: Some("gpt-5".into()),
+        reasoning_effort: Some("high".into()),
+        base_commit: "base".into(),
+        repo_key: "repo".into(),
+        agent_features: json!({ "notes": true }),
+        is_sub_agent: true,
+        profile_env: Some(LaunchProfileEnv(json!({ "providerRef": "codex@work" }))),
+        checkout: Some(PreparedCheckout::default()),
+        mcp_proxies: vec![McpProxy {
+            name: "Linear".into(),
+            server_id: "srv-1".into(),
+        }],
+        compact_tool_descriptions: true,
+        checkout_of: Some(AgentId::from("owner").into()),
+        forge: Some(ForgeLaunch {
+            remote_url: "https://github.com/o/r.git".into(),
+            branch: "feat/x".into(),
+            gitlab: None,
+        }),
+        forge_modules: vec![ForgeFetchModule {
+            path: "lib".into(),
+            module_key: "lib".into(),
+            remote_url: "https://github.com/o/lib.git".into(),
+        }],
+        forge_fetch: ForgeFetchLaunch::for_github("https://github.com/o/r.git"),
+        forge_fetch_modules: vec![ForgeFetchModule {
+            path: "sub".into(),
+            module_key: "sub".into(),
+            remote_url: "https://github.com/o/sub.git".into(),
+        }],
+        git_identity: Some(GitIdentity {
+            name: "Ada".into(),
+            email: "ada@example.com".into(),
+        }),
+        new_machine: Some(MachineName("box-2".into())),
+        resumed_from_disk: true,
+        harness_version: Some("3.2".into()),
+        session_meta: Some(LaunchSessionMeta {
+            new: Some(serde_json::Map::from_iter([("n".to_owned(), json!(1))])),
+            load: Some(serde_json::Map::from_iter([("l".to_owned(), json!(2))])),
+        }),
+        warm: Some(WarmCommand {
+            script: "make warm".into(),
+            refresh_hours: 24,
+        }),
+        labels: LaunchLabels::new(Some("Fixer"), Some("Login bug")),
+    };
+    let frame = LinkFrame::Launch(Box::new(command));
+    let wire = json!({
+        "type": "launch",
+        "agentId": "a1",
+        "workspaceId": "ws-1",
+        "provider": "codex",
+        "model": "gpt-5",
+        "reasoningEffort": "high",
+        "baseCommit": "base",
+        "repoKey": "repo",
+        "agentFeatures": { "notes": true },
+        "isSubAgent": true,
+        "profileEnv": { "providerRef": "codex@work" },
+        "checkout": { "submodules": [] },
+        "mcpProxies": [{ "name": "Linear", "serverId": "srv-1" }],
+        "compactToolDescriptions": true,
+        "checkoutOf": "owner",
+        "forge": { "remoteUrl": "https://github.com/o/r.git", "branch": "feat/x" },
+        "forgeModules": [
+            { "path": "lib", "moduleKey": "lib", "remoteUrl": "https://github.com/o/lib.git" }
+        ],
+        "forgeFetch": { "remoteUrl": "https://github.com/o/r.git" },
+        "forgeFetchModules": [
+            { "path": "sub", "moduleKey": "sub", "remoteUrl": "https://github.com/o/sub.git" }
+        ],
+        "gitIdentity": { "name": "Ada", "email": "ada@example.com" },
+        "newMachine": "box-2",
+        "resumedFromDisk": true,
+        "harnessVersion": "3.2",
+        "sessionMeta": { "new": { "n": 1 }, "load": { "l": 2 } },
+        "warm": { "script": "make warm", "refreshHours": 24 },
+        "agentName": "Fixer",
+        "workspaceTitle": "Login bug",
+    });
+    assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    assert_eq!(serde_json::from_value::<LinkFrame>(wire).unwrap(), frame);
+    assert_eq!(LinkFrame::decode(&frame.encode().unwrap()).unwrap(), frame);
 }

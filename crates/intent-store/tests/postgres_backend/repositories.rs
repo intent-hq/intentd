@@ -5,6 +5,7 @@
 //! as absent are created by the decoy after its own probes, so a statement
 //! without its tenant filter reaches a decoy row on the subject run.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -22,6 +23,7 @@ use intent_store::{
 };
 
 use crate::harness::{open_trapped, parity_test, sqlite_store, test_db};
+use crate::postgres_schema;
 
 const T0: &str = "2026-03-01T00:00:00.000Z";
 
@@ -664,14 +666,93 @@ fn count(stats: &[intent_core::transfer::TransferTableStat], table: &str) -> i64
         .row_count
 }
 
+parity_test!(
+    /// An archive cannot vouch that this daemon composed a message: import
+    /// drops every daemon-only field the history rule drops
+    /// (`intent_core::daemon_only_metadata`) from stored messages and queued
+    /// sends.
+    transfer_import_drops_unvouched_daemon_only_metadata,
+    |store, tenant| {
+        use intent_core::daemon_only_metadata::{testing, MetadataSource};
+        workspace(&store, "ws-fm", tenant).await;
+        session(&store, "ws-fm", "ag-fm", tenant).await;
+        let agent = AgentId("ag-fm".into());
+        let forged = testing::forged("lineage_message");
+        let message = store
+            .append_agent_message_with_metadata(
+                &agent,
+                "user",
+                &serde_json::json!("hi"),
+                Some(&forged),
+                T0,
+            )
+            .await
+            .unwrap();
+        store.load_all_agent_queues().await.unwrap();
+        let queued = intent_store::AgentQueueRow {
+            id: "q-fm".into(),
+            agent_id: agent.clone(),
+            position: 0,
+            payload: serde_json::json!({ "content": "hi", "messageMetadata": forged }),
+            created_at: T0.into(),
+            turn_id: "turn-fm".into(),
+        };
+        store
+            .sync_agent_queue(&agent, &[queued], &[])
+            .await
+            .unwrap();
+
+        let rows = store.transfer_export_rows(&wid("ws-fm")).await.unwrap();
+        let imported = renamed(
+            &rows,
+            &[
+                ("ws-fm", "ws-fm2"),
+                ("ag-fm", "ag-fm2"),
+                (message.id.as_str(), "m-fm2"),
+                ("q-fm", "q-fm2"),
+            ],
+        );
+        store.transfer_import_rows(&imported).await.unwrap();
+
+        let copy = AgentId("ag-fm2".into());
+        let messages = store
+            .get_agent_session_with_transcript(&copy)
+            .await
+            .unwrap()
+            .messages;
+        let metadata = messages[0].metadata.clone().expect("message metadata");
+        let queue = store.load_all_agent_queues().await.unwrap();
+        let payload = &queue
+            .iter()
+            .find(|row| row.agent_id == copy)
+            .expect("imported queue row")
+            .payload;
+        for (at, metadata) in [
+            ("message", &metadata),
+            ("queue", &payload["messageMetadata"]),
+        ] {
+            let survivors = testing::survivors(metadata, MetadataSource::History);
+            assert!(survivors.is_empty(), "{at}: {survivors:?} in {metadata}");
+            assert_eq!(metadata["keep"], 1, "{at}: {metadata}");
+        }
+    }
+);
+
 parity_test!(transfer_rows_export_and_import, |store, tenant| {
     workspace(&store, "ws-tr", tenant).await;
     session(&store, "ws-tr", "ag-tr", tenant).await;
+    let sender = intent_core::ClientId("transfer-sender".into());
+    store.ensure_client(&sender).await.unwrap();
+    store
+        .record_browser_sender(&AgentId("ag-tr".into()), "receipt", "001", Some(&sender))
+        .await
+        .unwrap();
 
     let stats = store.transfer_table_stats(&wid("ws-tr")).await.unwrap();
     let names: Vec<&str> = stats.iter().map(|s| s.name.as_str()).collect();
     let expected: Vec<&str> = TRANSFER_TABLES.iter().map(|(t, _)| *t).collect();
     assert_eq!(names, expected);
+    assert!(!names.contains(&"agent_browser_sender"));
     assert_eq!(count(&stats, "workspace"), 1);
     assert_eq!(count(&stats, "agent_session"), 1);
     assert!(
@@ -685,6 +766,9 @@ parity_test!(transfer_rows_export_and_import, |store, tenant| {
     assert_eq!(count(&stats, "note"), 0);
 
     let rows = store.transfer_export_rows(&wid("ws-tr")).await.unwrap();
+    assert!(!rows
+        .iter()
+        .any(|(table, _)| table == "agent_browser_sender"));
     assert_eq!(
         rows.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
         expected
@@ -709,6 +793,27 @@ parity_test!(transfer_rows_export_and_import, |store, tenant| {
         .await
         .unwrap();
     assert_eq!(copied.name, format!("ag-tr of {tenant}"));
+    assert_eq!(
+        store
+            .latest_browser_sender(&AgentId("ag-tr2".into()))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .latest_browser_sender(&AgentId("ag-tr".into()))
+            .await
+            .unwrap(),
+        Some(sender.clone())
+    );
+    // Connection-bound receipts cannot be injected through an archive either.
+    assert!(matches!(
+        store
+            .transfer_import_rows(&[("agent_browser_sender".into(), vec![])])
+            .await,
+        Err(Error::InvalidParams(_))
+    ));
     let stats2 = store.transfer_table_stats(&wid("ws-tr2")).await.unwrap();
     assert_eq!(count(&stats2, "workspace"), 1);
     assert_eq!(count(&stats2, "agent_session"), 1);
@@ -746,35 +851,36 @@ parity_test!(transfer_rows_export_and_import, |store, tenant| {
     ));
     if tenant == "decoy" {
         workspace(&store, "ws-tr-bad", tenant).await;
+        store
+            .record_browser_sender(&AgentId("ag-tr2".into()), "receipt", "001", Some(&sender))
+            .await
+            .unwrap();
     }
 });
 
-/// Archives move between backends, so each transfer table exports the same
-/// columns on both.
+/// `postgres_tenant_schema_lint`'s transfer column parity test reads the
+/// Postgres columns from the schema file; this proves that reading matches
+/// the migrated database, for every tenant table.
 #[tokio::test]
-async fn transfer_tables_export_the_same_columns_on_both_backends() {
+async fn the_schema_file_columns_match_the_migrated_database() {
     let Some(db) = test_db(false).await else {
         return;
     };
-    let (sqlite, _dir) = sqlite_store().await;
-    for table in TRANSFER_TABLES.iter().map(|(t, _)| *t) {
-        let mut lite: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT name FROM pragma_table_info('{table}')"
-        )))
-        .fetch_all(sqlite.read_pool())
-        .await
-        .unwrap();
-        let mut pg: Vec<String> = sqlx::query_scalar(
-            "SELECT column_name::text FROM information_schema.columns \
-             WHERE table_schema = current_schema() AND table_name = $1 \
-             AND is_generated = 'NEVER' AND column_name NOT IN ('tenant_id', 'row_seq')",
-        )
-        .bind(table)
-        .fetch_all(&db.admin)
-        .await
-        .unwrap();
-        lite.sort();
-        pg.sort();
-        assert_eq!(lite, pg, "{table}");
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.table_name::text, c.column_name::text FROM information_schema.columns c \
+         JOIN information_schema.tables t \
+           ON t.table_schema = c.table_schema AND t.table_name = c.table_name \
+         WHERE c.table_schema = current_schema() AND t.table_type = 'BASE TABLE' \
+         AND c.is_generated = 'NEVER'",
+    )
+    .fetch_all(&db.admin)
+    .await
+    .unwrap();
+    let mut live: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (table, column) in rows {
+        live.entry(table).or_default().insert(column);
     }
+    live.retain(|_, columns| columns.contains("tenant_id"));
+    assert!(live.len() > 50, "found only {} tenant tables", live.len());
+    assert_eq!(postgres_schema::table_columns(), live);
 }

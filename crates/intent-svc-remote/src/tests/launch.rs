@@ -341,7 +341,7 @@ async fn a_placed_agent_launches_on_its_first_runtime() {
         .unwrap()
         .title;
     assert_eq!(
-        *launch.labels,
+        launch.labels,
         intent_core::node_link::LaunchLabels::new(Some(&session.name), Some(&title))
     );
     assert!(launch.labels.agent_name.is_some(), "{:?}", launch.labels);
@@ -362,6 +362,93 @@ async fn a_placed_agent_launches_on_its_first_runtime() {
     let placed = f.view(&agent).await;
     assert_eq!(placed.effective_isolation, EffectiveIsolation::Isolated);
     assert_eq!(placed.placement_error, None);
+    f.node.shutdown();
+}
+
+/// A remote agent's launch carries the provider session `_meta` a local
+/// session gets, for `session/new` and `session/load`. Claude Code: its
+/// instructions as the system prompt and `Task` denied on both, so its
+/// runtime reports the instructions as delivered. `load` rides only after a
+/// disk resume, so the frame holds one copy of the prompt. Codex: the thread
+/// title on `session/new` only, and the instructions still ride the first
+/// prompt. A link before nodeProtocol 21 gets none. Each launch records
+/// where the instructions went, for a run reattached after a restart.
+#[tokio::test]
+async fn a_launch_carries_the_local_session_meta_from_protocol_21() {
+    let (f, mut link, _machine) = fixture().await;
+    for (provider, older) in [
+        ("claude-code", false),
+        ("codex", false),
+        ("claude-code", true),
+    ] {
+        let (agent, _view) = f.placed().await;
+        let store = f.services.store();
+        let mut session = store
+            .get_agent_session_with_transcript(&agent)
+            .await
+            .unwrap();
+        session.provider = Some(provider.into());
+        session.name = "Named agent".into();
+        session.system_prompt = Some("REMOTE-INSTRUCTIONS-MARKER".into());
+        store
+            .update_agent_session(&workspace(), &session)
+            .await
+            .unwrap();
+        if older {
+            f.node
+                .shared_ref()
+                .set_protocol_for_test(intent_core::node_link::SESSION_META_PROTOCOL - 1);
+        }
+        let runtime = f.port().runtime(&f.services, &agent).await.unwrap();
+        let launch = link
+            .expect(|frame| match frame {
+                LinkFrame::Launch(command) if command.agent_id == agent => Some(command),
+                _ => None,
+            })
+            .await;
+        assert_eq!(launch.provider, provider);
+        let recorded = store
+            .get_agent_session_summary(&agent)
+            .await
+            .unwrap()
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("remoteSessionPrompt").cloned());
+        let expected = provider == "claude-code" && !older;
+        assert_eq!(
+            recorded,
+            Some(serde_json::json!(if expected { "true" } else { "false" })),
+            "{provider} older={older}"
+        );
+        if older {
+            assert_eq!(launch.session_meta, None);
+            assert!(!runtime.session_has_system_prompt());
+            continue;
+        }
+        let meta = launch.session_meta.expect("session meta");
+        if provider == "codex" {
+            let new = meta.new.expect("new");
+            assert_eq!(new["sessionTitle"], "Named agent", "{new:?}");
+            assert!(!new.contains_key("systemPrompt"), "{new:?}");
+            assert_eq!(meta.load, None, "a loaded Codex thread keeps its title");
+            assert!(!runtime.session_has_system_prompt());
+            continue;
+        }
+        let opened = meta.new.expect("new");
+        assert_eq!(
+            opened["systemPrompt"], "REMOTE-INSTRUCTIONS-MARKER",
+            "{opened:?}"
+        );
+        assert!(
+            opened["claudeCode"]["options"]["disallowedTools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool == "Task")),
+            "{opened:?}"
+        );
+        assert!(!opened.contains_key("sessionTitle"), "{opened:?}");
+        assert_eq!(meta.load, None, "no disk resume: no session/load");
+        assert!(runtime.session_has_system_prompt());
+    }
     f.node.shutdown();
 }
 
@@ -609,6 +696,90 @@ async fn a_start_failure_is_the_agents_placement_error() {
         error.detail
     );
     assert!(!runtime.is_alive());
+    f.node.shutdown();
+}
+
+#[tokio::test]
+async fn relaunching_after_a_start_failure_clears_the_placement_error() {
+    let (f, mut link, _machine) = fixture().await;
+    let (agent, _) = f.placed().await;
+    let first = f.port().runtime(&f.services, &agent).await.unwrap();
+    link.expect(|frame| match frame {
+        LinkFrame::Launch(command) => Some(command),
+        _ => None,
+    })
+    .await;
+    link.journal(JournalRecord {
+        seq: NodeCounter(1),
+        owner: agent.clone().into(),
+        workspace_id: workspace(),
+        turn_id: None,
+        recorded_at: intent_core::now_iso(),
+        body: JournalBody::Exited {
+            exit_code: None,
+            error: Some("node-agent-start-failed: request `initialize` timed out".into()),
+            failure: None,
+        },
+    })
+    .await;
+    link.acked(1).await;
+    assert!(f.view(&agent).await.placement_error.is_some());
+    assert!(!first.is_alive());
+
+    let mut sub = f
+        .backend
+        .bus
+        .subscribe(intent_services::feature_api::SubscriptionFilter {
+            event_types: vec![intent_core::events::AGENT_UPDATED.to_owned()],
+            ..Default::default()
+        });
+
+    let _second = f.port().runtime(&f.services, &agent).await.unwrap();
+    link.expect(|frame| match frame {
+        LinkFrame::Launch(command) => Some(command),
+        _ => None,
+    })
+    .await;
+
+    // Cleared as soon as the fresh launch starts, before Started arrives.
+    assert_eq!(f.view(&agent).await.placement_error, None);
+    let announced = tokio::time::timeout(wait(), async {
+        loop {
+            let events = sub.recv().await.expect("subscription open");
+            if let Some(event) = events
+                .into_iter()
+                .find(|e| e.session_id.as_deref() == Some(agent.as_str()))
+            {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("agent:updated announces the cleared placement error");
+    assert_eq!(announced.data["agentId"], agent.as_str());
+
+    // A failure on the new launch still records its own placement error.
+    link.journal(JournalRecord {
+        seq: NodeCounter(2),
+        owner: agent.clone().into(),
+        workspace_id: workspace(),
+        turn_id: None,
+        recorded_at: intent_core::now_iso(),
+        body: JournalBody::Exited {
+            exit_code: None,
+            error: Some("node-agent-start-failed: second attempt timed out".into()),
+            failure: None,
+        },
+    })
+    .await;
+    link.acked(2).await;
+    let second_error = f
+        .view(&agent)
+        .await
+        .placement_error
+        .expect("new error recorded");
+    assert_eq!(second_error.code, "node-agent-start-failed");
+    assert!(second_error.detail.contains("second attempt timed out"));
     f.node.shutdown();
 }
 
@@ -941,11 +1112,15 @@ async fn a_forwarded_call_on_a_replaced_binding_is_refused() {
         timeout_ms: 5_000,
     };
     for current in [Some(&current), None] {
-        let error = refused(calls.outcome(&shared, current, &stale, &request).await);
+        let error = refused(
+            calls
+                .outcome(shared.as_ref(), current, &stale, &request)
+                .await,
+        );
         assert!(error.message.starts_with("node-link-stale"), "{error:?}");
     }
     let fresh = calls
-        .outcome(&shared, Some(&current), &current, &request)
+        .outcome(shared.as_ref(), Some(&current), &current, &request)
         .await;
     assert!(matches!(fresh, LinkOutcome::Ok(_)), "{fresh:?}");
     f.node.shutdown();
@@ -1773,15 +1948,6 @@ async fn connected_machines_count_live_links() {
     assert_eq!(feature.connected_machines(), 0);
 }
 
-/// The sessions in the fixture's workspace.
-async fn sessions(f: &Fixture) -> Vec<intent_core::AgentSession> {
-    f.services
-        .store()
-        .list_agent_sessions_with_transcripts(&workspace())
-        .await
-        .unwrap()
-}
-
 /// A forwarded call's value, or a panic with its refusal.
 fn answered(outcome: LinkOutcome) -> Value {
     match outcome {
@@ -1859,48 +2025,27 @@ async fn a_remote_agents_sub_agent_defaults_to_its_machine() {
     f.node.shutdown();
 }
 
-/// An inherited placement the machine cannot honour fails with the
-/// normal error, never quietly running on the backend, and says how to.
+/// A remote agent's open sub-agent prefers the parent's machine; when that
+/// machine refuses it (here: both of its slots in use), the backend walks
+/// the ordered list instead of failing, and "This computer" takes it.
 #[tokio::test]
-async fn an_inherited_placement_fails_without_falling_back() {
+async fn an_inherited_placement_falls_back_to_the_list() {
     let (f, link, _machine) = fixture().await;
     let (parent, _) = f.placed().await;
-    let before = sessions(&f).await.len();
-    let hint = "The sub-agent defaults to \"Test machine\" because its parent runs there; pass placement { target: \"local\" } to run it on the backend.";
-
-    let model = refused(
-        forward(
-            &link,
-            &parent,
-            "agent.create",
-            child(json!({ "model": "no-such-model" })),
-        )
-        .await,
-    );
-    assert!(
-        model.message.contains("isn't available") && model.message.contains(hint),
-        "{model:?}"
-    );
-    assert!(
-        model.message.contains("\"code\":\"model-unavailable\""),
-        "{model:?}"
-    );
-
-    // Both of the machine's slots in use: no-capacity on that machine.
+    // A link older than `pushWip` is not asked for the parent's work, which
+    // nothing on this test link would answer.
+    f.node
+        .shared_ref()
+        .set_protocol_for_test(intent_core::node_link::SHARED_CHECKOUT_PROTOCOL - 1);
     let _one = f.node.attach(&AgentId::new(), &workspace());
     let _two = f.node.attach(&AgentId::new(), &workspace());
-    let full = refused(forward(&link, &parent, "agent.create", child(json!({}))).await);
+    let created = answered(forward(&link, &parent, "agent.create", child(json!({}))).await);
+    let id = created["agentId"].as_str().unwrap();
     assert!(
-        full.message
-            .starts_with("No capacity on Test machine: 2 of 2 agents running"),
-        "{full:?}"
+        placement_of(&f, id).await.is_none(),
+        "the full machine was passed over: {created}"
     );
-    assert!(full.message.contains(hint), "{full:?}");
-    assert!(
-        full.message.contains("\"code\":\"placement-unavailable\""),
-        "{full:?}"
-    );
-    assert_eq!(sessions(&f).await.len(), before, "nothing was created");
+    assert!(created.get("nodeId").is_none(), "{created}");
     f.node.shutdown();
 }
 
@@ -2162,7 +2307,11 @@ async fn a_batch_child_the_machine_refuses_does_not_stop_the_others() {
             "agent.delegate",
             json!({
                 "tasks": [
-                    { "taskNoteId": refused_task, "model": "no-such-model" },
+                    {
+                        "taskNoteId": refused_task,
+                        "model": "no-such-model",
+                        "placement": { "target": "remote", "nodeId": machine.id() },
+                    },
                     eligible,
                 ],
                 "provider": "mock",
@@ -2187,4 +2336,149 @@ async fn a_batch_child_the_machine_refuses_does_not_stop_the_others() {
         machine.id()
     );
     f.node.shutdown();
+}
+
+/// Drain the workspace's `agents` for a purge, on a task, so the test can
+/// play the machine meanwhile.
+fn spawn_purge_drain(
+    f: &Fixture,
+    agents: Vec<AgentId>,
+) -> tokio::task::JoinHandle<intent_core::Result<intent_core::remote_launch::RemoteDrain>> {
+    let services = f.services.clone();
+    tokio::spawn(async move {
+        services
+            .feature_remote_launch_port()
+            .drain_for_purge(&services, &workspace(), &agents)
+            .await
+    })
+}
+
+/// Before a standalone folder is purged, each remote agent of the workspace
+/// gets a final stop; the drain returns once the machine acknowledges them
+/// (after its last push), with no hold, and keeps the placements so a
+/// revive can bring the agents back (intent#10664).
+#[tokio::test]
+async fn a_purge_drain_final_stops_the_agents_and_waits_for_the_acks() {
+    let (f, mut link, _machine) = fixture().await;
+    let (first, _) = f.placed().await;
+    let (second, _) = f.placed().await;
+    let drain = spawn_purge_drain(&f, vec![first.clone(), second.clone()]);
+    for agent in [&first, &second] {
+        let stop_id = link
+            .expect(|frame| match frame {
+                LinkFrame::Stop {
+                    agent_id,
+                    stop_id,
+                    final_stop: true,
+                } if agent_id == *agent => Some(stop_id),
+                _ => None,
+            })
+            .await;
+        link.ack_stop(stop_id, agent, StopOutcome::Stopped).await;
+    }
+    let drained = tokio::time::timeout(wait(), drain)
+        .await
+        .expect("the drain returns once acknowledged")
+        .unwrap()
+        .unwrap();
+    assert_eq!(drained.stopped, vec![first.clone(), second.clone()]);
+    assert_eq!(drained.holds, Vec::new());
+    let store = f.backend.store();
+    assert!(store
+        .list_workspace_final_stops(&workspace())
+        .await
+        .unwrap()
+        .is_empty());
+    for agent in [&first, &second] {
+        assert!(
+            store.get_remote_agent(agent).await.unwrap().is_some(),
+            "a workspace-retired final stop keeps the placement"
+        );
+    }
+    f.node.shutdown();
+}
+
+/// A machine that does not acknowledge within the removal budget leaves a
+/// hold naming it; the final stop stays recorded and is acknowledged later.
+#[tokio::test]
+async fn a_purge_drain_reports_an_unacknowledged_final_stop_as_a_hold() {
+    let (f, mut link, _machine) = fixture().await;
+    let (agent, _) = f.placed().await;
+    let drain = spawn_purge_drain(&f, vec![agent.clone()]);
+    let stop_id = link.stop_for(&agent).await;
+    let drained = drain.await.unwrap().unwrap();
+    assert_eq!(drained.stopped, vec![agent.clone()]);
+    assert_eq!(
+        drained.holds,
+        vec![intent_core::remote_launch::RemoteDrainHold {
+            agent_id: agent.clone(),
+            machine_id: f.node.status().node_id,
+            machine_name: f.node.status().node_name,
+            online: true,
+        }]
+    );
+    assert!(f
+        .backend
+        .store()
+        .get_final_stop(&agent)
+        .await
+        .unwrap()
+        .is_some());
+    link.ack_stop(stop_id, &agent, StopOutcome::Stopped).await;
+    f.node.shutdown();
+}
+
+/// An unacknowledged final stop holds the purge even when its record is
+/// gone (a stop whose record could not be written is queued in memory
+/// only): the drain reports the agents the machine did not acknowledge.
+#[tokio::test]
+async fn a_purge_drain_holds_an_unacknowledged_stop_without_a_record() {
+    let (f, mut link, _machine) = fixture().await;
+    let (agent, _) = f.placed().await;
+    let drain = spawn_purge_drain(&f, vec![agent.clone()]);
+    let stop_id = link.stop_for(&agent).await;
+    sqlx::query("DELETE FROM remote_final_stop WHERE agent_id = ?")
+        .bind(agent.as_str())
+        .execute(f.backend.store().write_pool())
+        .await
+        .unwrap();
+    let drained = drain.await.unwrap().unwrap();
+    assert_eq!(
+        drained
+            .holds
+            .iter()
+            .map(|h| &h.agent_id)
+            .collect::<Vec<_>>(),
+        vec![&agent]
+    );
+    link.ack_stop(stop_id, &agent, StopOutcome::Stopped).await;
+    f.node.shutdown();
+}
+
+/// A machine removed while it still had an idle agent of the workspace can
+/// no longer push into the folder: the drain neither stops nor holds that
+/// agent, though its placement record stays (intent#10664 review).
+#[tokio::test]
+async fn a_purge_drain_skips_agents_of_a_removed_machine() {
+    let (f, _link, _machine) = fixture().await;
+    let (agent, _) = f.placed().await;
+    let machine_id = f.node.status().node_id;
+    f.backend
+        .call("remove", serde_json::json!({ "machineId": machine_id }))
+        .await
+        .expect("remove");
+    assert!(
+        f.backend
+            .store()
+            .get_remote_agent(&agent)
+            .await
+            .unwrap()
+            .is_some(),
+        "removing a machine keeps its agents' placement records"
+    );
+    let drained = spawn_purge_drain(&f, vec![agent.clone()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(drained, intent_core::remote_launch::RemoteDrain::default());
 }

@@ -28,6 +28,23 @@ const PREFIX: &str = "refs/namespaces/intent-forge/";
 /// How long one refresh from GitHub may run.
 pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// [`git_in`] for a GitLab instance `root`: the token goes only to
+/// `https://<root>`, as user `oauth2`, and no other helper for it is asked.
+fn gitlab_git_in(repository: &Path, root: &str, token: Option<&str>) -> Command {
+    let mut command = sanitized_git();
+    command.arg("-C").arg(repository);
+    if let Some(token) = crate::auth::usable_token(token) {
+        let (reset, helper) = crate::auth::gitlab_token_helper_config(root);
+        command
+            .arg("-c")
+            .arg(reset)
+            .arg("-c")
+            .arg(helper)
+            .env(crate::auth::TOKEN_ENV, token);
+    }
+    command
+}
+
 fn git_in(repository: &Path, token: Option<&str>) -> Command {
     let mut command = sanitized_git();
     command.arg("-C").arg(repository);
@@ -202,12 +219,32 @@ pub async fn seed_from_origin(repository: &Path) -> Result<bool> {
 /// leaving out a URL that is the root's or an earlier entry's.
 #[must_use]
 pub fn modules(checkout: &Path, root_url: &str, pins: &[SubmodulePin]) -> Vec<ForgeFetchModule> {
+    modules_on(checkout, root_url, None, pins)
+}
+
+/// [`modules`], or with `gitlab` those of `pins` whose submodule's `origin`
+/// is a project under that GitLab instance root (nodeProtocol 24).
+#[must_use]
+pub fn modules_on(
+    checkout: &Path,
+    root_url: &str,
+    gitlab: Option<&str>,
+    pins: &[SubmodulePin],
+) -> Vec<ForgeFetchModule> {
     let mut urls = std::collections::HashSet::from([root_url.to_owned()]);
     let mut keys = std::collections::HashSet::new();
     pins.iter()
         .filter(|pin| keys.insert(pin.module_key.as_str()))
         .filter_map(|pin| {
-            let (_, url) = github_module(checkout, &pin.path, &pin.module_key).ok()?;
+            let url = match gitlab {
+                None => github_module(checkout, &pin.path, &pin.module_key).ok()?.1,
+                Some(root) => {
+                    let module =
+                        super::module_repository(checkout, &pin.path, &pin.module_key).ok()?;
+                    let origin = crate::remote::origin_url(&module.worktree).ok()??;
+                    intent_core::node_link::gitlab_remote_url(&origin, root)?
+                }
+            };
             urls.insert(url.clone()).then(|| ForgeFetchModule {
                 path: pin.path.clone(),
                 module_key: pin.module_key.clone(),
@@ -274,6 +311,74 @@ pub fn upload_pack_command(repository: &Path) -> Command {
         .stdin(Stdio::piped())
         .stderr(Stdio::null());
     command
+}
+
+/// Where a machine cache keeps GitHub's default branch
+/// ([`seed`]): outside every agent's prefix, so head never sees it, while
+/// git still offers its history as `have`s when it fetches from head.
+pub const SEED_REF: &str = "refs/intent/forge-seed/HEAD";
+
+/// How long one [`seed`] may run before the machine fetches everything
+/// from head instead.
+pub const SEED_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Points [`seed`] at another host than `https://github.com/`, like head's
+/// forge refresh: the e2e tests use a local stand-in. The token is then
+/// not offered.
+pub const GIT_BASE_ENV: &str = "INTENTD_GITHUB_GIT_BASE_URL";
+
+/// [`GIT_BASE_ENV`] for a GitLab seed: it replaces `https://<root>/`.
+pub const GITLAB_GIT_BASE_ENV: &str = "INTENTD_GITLAB_GIT_BASE_URL";
+
+/// Machine side: fetch the forge's default branch of `url` into the bare
+/// `cache` under [`SEED_REF`], with `token` offered to github.com only, or,
+/// with `gitlab`, to that GitLab instance root only. Bounded by
+/// [`SEED_TIMEOUT`]; a killed fetch leaves the cache as it was.
+///
+/// # Errors
+///
+/// `node-git-failed` when the fetch fails or times out.
+pub async fn seed(
+    cache: &Path,
+    url: &str,
+    token: Option<&str>,
+    gitlab: Option<&str>,
+) -> Result<()> {
+    let (env, prefix) = match gitlab {
+        Some(root) => (GITLAB_GIT_BASE_ENV, format!("https://{root}/")),
+        None => (GIT_BASE_ENV, "https://github.com/".to_owned()),
+    };
+    let (url, token) = match std::env::var(env) {
+        Ok(base) if !base.is_empty() => (url.replacen(&prefix, &base, 1), None),
+        _ => (url.to_owned(), token),
+    };
+    let mut fetch = match gitlab {
+        Some(root) => gitlab_git_in(cache, root, token),
+        None => git_in(cache, token),
+    };
+    // A transfer slower than 1 KiB/s for 30 s is stalled: give up and let
+    // head send it, instead of waiting for the full timeout.
+    fetch
+        .args([
+            "-c",
+            "http.lowSpeedLimit=1024",
+            "-c",
+            "http.lowSpeedTime=30",
+        ])
+        .args([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--no-auto-gc",
+        ])
+        .arg(&url)
+        .arg(format!("+HEAD:{SEED_REF}"));
+    tokio::time::timeout(SEED_TIMEOUT, run(fetch))
+        .await
+        .map_err(|_| Error::Internal("node-git-failed: the forge fetch timed out".into()))?
+        .map(drop)
 }
 
 #[cfg(test)]

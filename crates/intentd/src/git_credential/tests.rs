@@ -209,3 +209,111 @@ fn extract_credential_rejects_control_characters() {
     }}});
     assert_eq!(extract_credential(&sneaky), None);
 }
+
+/// A machine socket that answers each connection from `answers` in turn
+/// (`Some` = the held token, `None` = "none") and records the requests.
+#[cfg(unix)]
+fn fake_machine(
+    socket: &Path,
+    answers: Vec<Option<&'static str>>,
+) -> tokio::task::JoinHandle<Vec<String>> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    tokio::spawn(async move {
+        let mut seen = Vec::new();
+        for answer in answers {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(read).read_line(&mut line).await.unwrap();
+            seen.push(line);
+            let reply = match answer {
+                Some(token) => format!("\0{token}\n").into_bytes(),
+                None => vec![1, b'\n'],
+            };
+            write.write_all(&reply).await.unwrap();
+        }
+        seen
+    })
+}
+
+/// The GitLab helper (nodeProtocol 24) asks the machine for its exact
+/// root, answers as `oauth2`, and stays silent for another host, another
+/// username, or a machine that holds no token for that root.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_node_helper_asks_for_the_exact_gitlab_root() {
+    let dir = tempfile::Builder::new()
+        .prefix("itd-gitcred-gl-")
+        .tempdir()
+        .unwrap();
+    let socket = dir.path().join("forge.sock");
+    let machine = fake_machine(&socket, vec![Some("glpat-fixture"), None]);
+    let wait = Duration::from_secs(2);
+    let root = Some("gitlab.acme.test:8443/gitlab");
+    let get = |host: &str, username: Option<&str>| {
+        let mut pairs = vec![("protocol", "https"), ("host", host)];
+        if let Some(username) = username {
+            pairs.push(("username", username));
+        }
+        attrs(&pairs)
+    };
+    let answer = node_credential(
+        "get",
+        &get("gitlab.acme.test:8443", None),
+        &socket,
+        root,
+        wait,
+    )
+    .await
+    .map(|(user, token)| (user, token.to_string()));
+    assert_eq!(answer, Some(("oauth2", "glpat-fixture".to_owned())));
+    // The machine's "none" is authoritative.
+    assert!(node_credential(
+        "get",
+        &get("gitlab.acme.test:8443", None),
+        &socket,
+        root,
+        wait
+    )
+    .await
+    .is_none());
+    assert_eq!(
+        machine.await.unwrap(),
+        [
+            "credential gitlab.acme.test:8443/gitlab\n",
+            "credential gitlab.acme.test:8443/gitlab\n"
+        ]
+    );
+    // Refused before the machine is asked (nothing listens any more).
+    for attrs in [
+        get("gitlab.acme.test", None),
+        get("gitlab.example.invalid", None),
+        get("gitlab.acme.test:8443", Some("someone")),
+    ] {
+        assert!(
+            node_credential("get", &attrs, &socket, root, wait)
+                .await
+                .is_none(),
+            "{attrs:?}"
+        );
+    }
+    assert!(node_credential(
+        "get",
+        &get("gitlab.acme.test:8443", None),
+        &socket,
+        None,
+        wait
+    )
+    .await
+    .is_none());
+    assert!(node_credential(
+        "store",
+        &get("gitlab.acme.test:8443", None),
+        &socket,
+        root,
+        wait
+    )
+    .await
+    .is_none());
+}

@@ -8,6 +8,7 @@
 //! "Resolved Design Decisions" #3) and non-workspace-scoped tables (settings,
 //! secrets, `known_repo`, usage stats, idempotency keys, clients).
 
+use intent_core::daemon_only_metadata::{self, MetadataSource};
 use intent_core::transfer::TransferTableStat;
 use intent_core::{Error, Result, TokenUsageTotals, WorkspaceId};
 use sqlx::{Column, Row, TypeInfo, ValueRef};
@@ -36,10 +37,9 @@ use crate::Store;
 ///    on the target at import — make sure the rehydration path picks the new
 ///    state up.
 ///
-/// Note: `sqlx::migrate!()` embeds migrations at compile time, so after
-/// adding a bare `.sql` migration these tests only see it once `intent-store`
-/// recompiles — if they unexpectedly pass locally, force a rebuild (CI's
-/// fresh builds always pick it up).
+/// Note: `sqlx::migrate!()` embeds migrations at compile time; `build.rs`
+/// makes `intent-store` recompile when a `.sql` migration is added, renamed
+/// or edited, so these tests see a new migration without a manual rebuild.
 pub const TRANSFER_TABLES: &[(&str, &str)] = &[
     ("workspace", "id = ?1"),
     ("note", "workspace_id = ?1"),
@@ -112,12 +112,38 @@ pub const TRANSFER_TABLES: &[(&str, &str)] = &[
     ("pull_request_workspace", "workspace_id = ?1"),
 ];
 
+/// `agent_session_prompt` (0205) columns that ride the archive inside each
+/// `agent_session` row, under their pre-0205 names: export joins them in,
+/// import splits them back out, so archives keep one format across the move
+/// and old archives import unchanged.
+pub const AGENT_SESSION_PROMPT_COLUMNS: [&str; 2] = ["system_prompt", "prompt_breakdown"];
+
+/// The export `SELECT` for one [`TRANSFER_TABLES`] entry.
+fn export_select(table: &str, predicate: &str) -> String {
+    if table == "agent_session" {
+        let prompt = AGENT_SESSION_PROMPT_COLUMNS
+            .map(|c| format!(", agent_session_prompt.{c}"))
+            .concat();
+        format!(
+            "SELECT agent_session.*{prompt} FROM {} WHERE {predicate}",
+            crate::agent_repo::SESSION_FROM
+        )
+    } else {
+        format!("SELECT * FROM \"{table}\" WHERE {predicate}")
+    }
+}
+
 /// Tables deliberately **excluded** from a transfer, each with the rationale.
 /// Together with [`TRANSFER_TABLES`] this must cover the entire live schema
 /// (enforced by `every_live_table_has_an_explicit_transfer_decision`), so a
 /// new table cannot silently skip the transfer decision.
 #[cfg(test)]
 pub(crate) const TRANSFER_EXCLUDED_TABLES: &[(&str, &str)] = &[
+    ("agent_session_prompt", "rides inside the agent_session rows (AGENT_SESSION_PROMPT_COLUMNS): export joins it in, import splits it out"),
+    ("agent_context_usage", "live provider context occupancy of the source daemon; the imported session starts a fresh provider context"),
+    ("agent_dismissal_notice", "notice dedupe receipts of the source daemon; an imported agent's persisted dismissal marker still guards its latest id"),
+    ("agent_browser_sender", "connection-bound device receipts belong to the source daemon; imported agents must not inherit its client identities"),
+    ("invite_nonce", "short-lived invite.challenge nonces bound to this daemon's invites; never transferred"),
     ("discussion_agent_grant", "local explicit addressing authority is never restored on import"),
     ("discussion_agent_activity", "local invocation receipts are not restored on import"),
     ("discussion_agent_delivery", "pending addressed messages must not replay on a destination"),
@@ -151,8 +177,34 @@ pub(crate) const TRANSFER_EXCLUDED_TABLES: &[(&str, &str)] = &[
         "daemon-global key/value settings, not workspace-scoped",
     ),
     (
+        "job",
+        "the source daemon's background job schedule (due times, attempts, lease tokens); \
+         the target seeds its own jobs",
+    ),
+    (
+        "forge_budget",
+        "the source daemon's forge-call budget, rate-limit pause and quota probe; \
+         the target keeps its own",
+    ),
+    (
         "mcp_oauth_tokens",
         "per-daemon OAuth secrets; credentials never leave the source machine",
+    ),
+    (
+        "intent_app",
+        "daemon-global app library (PROTOCOL §5.60), not workspace-scoped",
+    ),
+    (
+        "intent_app_storage",
+        "daemon-global per-app storage (PROTOCOL §5.60), not workspace-scoped",
+    ),
+    (
+        "intent_app_audit",
+        "daemon-global app audit log (PROTOCOL §5.60), not workspace-scoped",
+    ),
+    (
+        "intent_app_secret_index",
+        "daemon-global app secret name index (PROTOCOL §5.60); values stay in the source host's credential store",
     ),
     (
         "known_repo",
@@ -270,6 +322,14 @@ pub(crate) const TRANSFER_EXCLUDED_TABLES: &[(&str, &str)] = &[
     (
         "usage_rate_minutely",
         "daemon-global usage-rate accounting, not workspace-scoped",
+    ),
+    (
+        "disk_space_sample",
+        "daemon-global host disk-space telemetry, not workspace-scoped",
+    ),
+    (
+        "storage_cleanup_log",
+        "daemon-global host cleanup audit log, not workspace-scoped",
     ),
     (
         "agent_stop_redelivery",
@@ -525,7 +585,7 @@ impl crate::SqliteStore {
             .iter()
             .enumerate()
             .map(|(i, (table, predicate))| {
-                let size_expr = match columns.get(*table) {
+                let mut size_expr = match columns.get(*table) {
                     Some(cols) if !cols.is_empty() => cols
                         .iter()
                         // The argument must stay a bare column: any wrapper
@@ -535,6 +595,16 @@ impl crate::SqliteStore {
                         .join(" + "),
                     _ => "0".to_string(),
                 };
+                if *table == "agent_session" {
+                    // The stored prompt rides each exported session row.
+                    let prompt = AGENT_SESSION_PROMPT_COLUMNS
+                        .map(|c| format!("COALESCE(OCTET_LENGTH(p.\"{c}\"), 0)"))
+                        .join(" + ");
+                    size_expr = format!(
+                        "{size_expr} + COALESCE((SELECT {prompt} FROM agent_session_prompt p \
+                         WHERE p.agent_id = agent_session.id), 0)"
+                    );
+                }
                 format!(
                     "SELECT {i} AS i, COUNT(*) AS n, COALESCE(SUM({size_expr}), 0) AS b \
                      FROM \"{table}\" WHERE {predicate}"
@@ -590,7 +660,7 @@ impl crate::SqliteStore {
             .map_err(|e| Error::Internal(format!("transfer export begin failed: {e}")))?;
         let mut out = Vec::with_capacity(TRANSFER_TABLES.len());
         for (table, predicate) in TRANSFER_TABLES {
-            let sql = format!("SELECT * FROM \"{table}\" WHERE {predicate}");
+            let sql = export_select(table, predicate);
             let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(&workspace_id.0)
                 .fetch_all(&mut *tx)
@@ -610,8 +680,7 @@ impl crate::SqliteStore {
                 .map_err(|_| Error::Internal("export test barrier poisoned".into()))?
                 .take();
             if let Some(barrier) = barrier {
-                barrier.entered.notify_one();
-                barrier.release.notified().await;
+                barrier.pause().await;
             }
         }
         crate::transfer_authorship::capture(&mut tx, &mut out).await?;
@@ -767,8 +836,13 @@ impl crate::SqliteStore {
                     None
                 };
                 let map = monitor_map.as_ref().unwrap_or(map);
+                // `agent_session` rows carry the 0205 side-table columns;
+                // they are inserted into `agent_session_prompt` below.
+                let session_prompt_key = |key: &str| {
+                    *table == "agent_session" && AGENT_SESSION_PROMPT_COLUMNS.contains(&key)
+                };
                 let mut columns = Vec::with_capacity(map.len());
-                for key in map.keys() {
+                for key in map.keys().filter(|key| !session_prompt_key(key.as_str())) {
                     if !schema.contains(key) {
                         return Err(Error::InvalidParams(format!(
                             "transfer import: {table} has no column {key}"
@@ -791,7 +865,10 @@ impl crate::SqliteStore {
                 );
                 let empty_activity = serde_json::json!("[]");
                 let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
-                for (key, value) in map {
+                for (key, value) in map
+                    .iter()
+                    .filter(|(key, _)| !session_prompt_key(key.as_str()))
+                {
                     query = bind_json_value(
                         query,
                         table,
@@ -858,6 +935,9 @@ impl crate::SqliteStore {
                 query.execute(&mut *tx).await.map_err(|e| {
                     Error::Internal(format!("transfer import insert into {table} failed: {e}"))
                 })?;
+                if *table == "agent_session" {
+                    import_session_prompt(&mut tx, map).await?;
+                }
                 if let Some(metadata) = history_metadata {
                     sqlx::query("UPDATE agent_message SET metadata=? WHERE id=? AND agent_id=?")
                         .bind(metadata)
@@ -899,6 +979,40 @@ impl crate::SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| Error::Internal(format!("materialize imported provenance failed: {e}")))?;
+
+            // An archive cannot vouch that this daemon composed a message
+            // (PROTOCOL §5.17 "Lineage sender capability"), so imported
+            // messages and queued sends lose the composed provenance.
+            for key in daemon_only_metadata::dropped_keys(MetadataSource::History) {
+                let message_path = format!("$.{key}");
+                let queued_path = format!("$.messageMetadata.{key}");
+                for (sql, path) in [
+                    (
+                        "UPDATE agent_message SET metadata = json_remove(metadata, ?) \
+                         WHERE agent_id IN (SELECT value FROM json_each(?)) \
+                         AND CASE WHEN json_valid(metadata) \
+                           THEN json_type(metadata, ?) IS NOT NULL ELSE 0 END",
+                        &message_path,
+                    ),
+                    (
+                        "UPDATE agent_queue SET payload = json_remove(payload, ?) \
+                         WHERE agent_id IN (SELECT value FROM json_each(?)) \
+                         AND CASE WHEN json_valid(payload) \
+                           THEN json_type(payload, ?) IS NOT NULL ELSE 0 END",
+                        &queued_path,
+                    ),
+                ] {
+                    sqlx::query(sql)
+                        .bind(path)
+                        .bind(&imported_agent_ids_json)
+                        .bind(path)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| {
+                            Error::Internal(format!("drop imported sender markers failed: {e}"))
+                        })?;
+                }
+            }
 
             let session_rows = sqlx::query(
                 "SELECT s.id, COALESCE(NULLIF(s.resolved_model,''), NULLIF(s.model,''), 'unknown') AS model, \
@@ -1071,6 +1185,39 @@ async fn reclaim_imported_metadata(
             })?;
         }
     }
+    Ok(())
+}
+
+/// Insert an imported `agent_session` row's [`AGENT_SESSION_PROMPT_COLUMNS`]
+/// into `agent_session_prompt`, after the session row. A row with neither
+/// value stores nothing, as a fresh session does.
+async fn import_session_prompt(
+    tx: &mut sqlx::SqliteConnection,
+    session: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let values =
+        AGENT_SESSION_PROMPT_COLUMNS.map(|c| session.get(c).unwrap_or(&serde_json::Value::Null));
+    if values.iter().all(|v| v.is_null()) {
+        return Ok(());
+    }
+    let Some(agent_id) = session.get("id").and_then(serde_json::Value::as_str) else {
+        return Err(Error::InvalidParams(
+            "transfer import: an agent_session row with a stored prompt needs a text id".into(),
+        ));
+    };
+    let mut query = sqlx::query(
+        "INSERT INTO agent_session_prompt (agent_id, system_prompt, prompt_breakdown) \
+         VALUES (?, ?, ?)",
+    )
+    .bind(agent_id);
+    for (column, value) in AGENT_SESSION_PROMPT_COLUMNS.iter().zip(values) {
+        query = bind_json_value(query, "agent_session_prompt", column, value)?;
+    }
+    query.execute(tx).await.map_err(|e| {
+        Error::Internal(format!(
+            "transfer import insert into agent_session_prompt failed: {e}"
+        ))
+    })?;
     Ok(())
 }
 
@@ -1887,6 +2034,74 @@ mod tests {
         assert!(last > 1, "writer must have committed at least one update");
     }
 
+    /// The local-store half of the `postgres_backend` parity test
+    /// `transfer_import_drops_unvouched_daemon_only_metadata`, for runs
+    /// without the `postgres` feature.
+    #[tokio::test]
+    async fn transfer_import_drops_imported_sender_verified_markers() {
+        use intent_core::daemon_only_metadata::{testing, MetadataSource};
+        let db = TempDb::new();
+        let store = Store::open(&db.path).await.expect("open target");
+        let t = "2026-01-01T00:00:00Z";
+        let ws = "ws-marker-transfer";
+        let agent = "agent-marker-transfer";
+        let forged = testing::forged("lineage_message");
+        let rows = vec![
+            (
+                "workspace".to_string(),
+                vec![serde_json::json!({
+                    "id": ws, "title": "Marker", "branch": "main",
+                    "created_at": t, "updated_at": t
+                })],
+            ),
+            (
+                "agent_session".to_string(),
+                vec![serde_json::json!({
+                    "id": agent, "workspace_id": ws, "name": "A",
+                    "status": "idle", "created_at": t, "updated_at": t
+                })],
+            ),
+            (
+                "agent_message".to_string(),
+                vec![serde_json::json!({
+                    "id": "m-forged", "agent_id": agent, "seq": 0, "role": "user",
+                    "content": "[]", "metadata": forged.to_string(), "created_at": t
+                })],
+            ),
+            (
+                "agent_queue".to_string(),
+                vec![serde_json::json!({
+                    "id": "q-forged", "agent_id": agent, "position": 0,
+                    "payload": serde_json::json!({ "content": "hi", "messageMetadata": forged })
+                        .to_string(),
+                    "created_at": t
+                })],
+            ),
+        ];
+        store.transfer_import_rows(&rows).await.expect("import");
+
+        let metadata: String =
+            sqlx::query_scalar("SELECT metadata FROM agent_message WHERE id = 'm-forged'")
+                .fetch_one(store.write_pool())
+                .await
+                .expect("message");
+        let metadata: serde_json::Value = serde_json::from_str(&metadata).expect("json");
+        let payload: String =
+            sqlx::query_scalar("SELECT payload FROM agent_queue WHERE id = 'q-forged'")
+                .fetch_one(store.write_pool())
+                .await
+                .expect("queue");
+        let payload: serde_json::Value = serde_json::from_str(&payload).expect("json");
+        for (at, metadata) in [
+            ("message", &metadata),
+            ("queue", &payload["messageMetadata"]),
+        ] {
+            let survivors = testing::survivors(metadata, MetadataSource::History);
+            assert!(survivors.is_empty(), "{at}: {survivors:?} in {metadata}");
+            assert_eq!(metadata["keep"], 1, "{at}: {metadata}");
+        }
+    }
+
     #[tokio::test]
     async fn transfer_import_materializes_legacy_usage_and_message_counts() {
         let db = TempDb::new();
@@ -2173,7 +2388,7 @@ mod tests {
     /// `transferred_table_columns_match_snapshot` after deciding what the
     /// column change means for transfer (see that test's message).
     const TRANSFERRED_COLUMNS: &str = "\
-workspace: id, title, branch, base_ref, base_commit_sha, status, status_message, attention, repository_owner, repository_name, worktree_path, scope, skip_worktree, is_remote, default_model, pr_number, pr_url, archived, archived_at, tags, created_at, updated_at, last_activity, pr_status, active_pull_request, path, repository_path, token_usage, setup_script, branch_auto_generated, pull_requests, checkout_mode, status_image_asset_id, auto_commit_enabled, context_links, browser_client_id, legacy_author_principal_id, owner_principal_id, last_content_activity, scripts_initialized, retired_at, label, auto_archive_disabled, plain_folder
+workspace: id, title, branch, base_ref, base_commit_sha, status, status_message, attention, repository_owner, repository_name, worktree_path, scope, skip_worktree, is_remote, default_model, pr_number, pr_url, archived, archived_at, tags, created_at, updated_at, last_activity, pr_status, active_pull_request, path, repository_path, token_usage, setup_script, branch_auto_generated, pull_requests, checkout_mode, status_image_asset_id, auto_commit_enabled, context_links, browser_client_id, legacy_author_principal_id, owner_principal_id, last_content_activity, scripts_initialized, retired_at, label, auto_archive_disabled, plain_folder, work_done, parent_workspace_id
 note: id, workspace_id, title, content, content_type, tags, is_pinned, is_archived, is_default, parent_id, visibility, task_json, created_at, updated_at, rev
 note_version: note_id, workspace_id, v, date, author_id, author_name, author_type, title, content, rev
 note_line_attribution: note_id, workspace_id, computed_at, attributions_json
@@ -2184,7 +2399,7 @@ discussion_participant: conversation_id, workspace_id, source_principal_id, prin
 workspace_discussion_message: id, workspace_id, conversation_id, sequence, principal_id, client_message_id, body, author_json, created_at, reply_to_message_id, reply_to_json, reactions_json, reaction_version, agent_id, recipient_agent_ids_json, agent_activity_json, agent_mentions_json, principal_mentions_json
 discussion_reaction: id, workspace_id, message_id, principal_id, agent_id, reaction, author_json
 draft: workspace_id, agent_id, client_id, text, updated_at, attachments
-agent_session: id, workspace_id, backend_session_id, acp_session_id, name, name_explicitly_set, model, provider, status, is_active, system_prompt, created_at, updated_at, parent_agent_id, specialist, task_note_id, skip_auto_commit, completion_report, completion_report_timestamp, delegation_depth, initial_message, context_references, image_blocks, is_background, metadata, stop_reason, token_usage, token_usage_baseline, resolved_model, last_turn_model, last_turn_provider, last_assistant_preview, last_user_preview, attention_request_kind, attention_request_reason, attention_request_timestamp, last_message_role, stop_reason_timestamp, reasoning_effort, effort_levels, last_message_id, file_blocks, task_graph_enabled, harness_version, harness_features, last_tool_use_preview, retired_at, message_count, assistant_message_count, conversation_bytes, notifications_muted, last_turn_effort, reasoning_effort_auto, pinned, prompt_breakdown, permission_policy
+agent_session: id, workspace_id, backend_session_id, acp_session_id, name, name_explicitly_set, model, provider, status, is_active, created_at, updated_at, parent_agent_id, specialist, task_note_id, skip_auto_commit, completion_report, completion_report_timestamp, delegation_depth, initial_message, context_references, image_blocks, is_background, metadata, stop_reason, token_usage, token_usage_baseline, resolved_model, last_turn_model, last_turn_provider, last_assistant_preview, last_user_preview, attention_request_kind, attention_request_reason, attention_request_timestamp, last_message_role, stop_reason_timestamp, reasoning_effort, effort_levels, last_message_id, file_blocks, task_graph_enabled, harness_version, harness_features, last_tool_use_preview, retired_at, message_count, assistant_message_count, conversation_bytes, notifications_muted, last_turn_effort, reasoning_effort_auto, pinned, permission_policy, goal, goal_set_by, system_prompt, prompt_breakdown
 script_monitor: id, workspace_id, agent_id, script_id, run_id, state, row_json, created_at, cancel_intent
 script_notification_job: wake_id, workspace_id, agent_id, script_id, run_id, metadata, body, phase, created_at
 agent_queue_admission: id, agent_id, workspace_id, turn_id, payload, created_at, phase
@@ -2226,6 +2441,20 @@ pull_request_workspace: pr_key, workspace_id, source, linked_at";
             .fetch_all(store.read_pool())
             .await
             .expect("table_info");
+            let mut cols = cols;
+            if *table == "agent_session" {
+                // The archive's session rows also carry the side table's
+                // columns; any other side-table column fails here.
+                let side: Vec<String> = sqlx::query_scalar(
+                    "SELECT name FROM pragma_table_info('agent_session_prompt') \
+                     WHERE name != 'agent_id' ORDER BY cid",
+                )
+                .fetch_all(store.read_pool())
+                .await
+                .expect("table_info");
+                assert_eq!(side, super::AGENT_SESSION_PROMPT_COLUMNS);
+                cols.extend(side);
+            }
             let _ = writeln!(actual, "{table}: {}", cols.join(", "));
         }
         let actual = actual.trim_end();

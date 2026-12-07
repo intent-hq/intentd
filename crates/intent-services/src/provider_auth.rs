@@ -23,7 +23,9 @@
 //! - **codex** — the real `codex` CLI with `login status` (same exit-code
 //!   semantics; the codex-acp adapter is never spawned here).
 //! - **opencode** — `opencode models`: non-zero exit ⇒ `false`; `true` iff at
-//!   least one `provider/model` line ([`crate::provider_models`]).
+//!   least one `provider/model` line ([`crate::provider_models`]). Without an
+//!   installed CLI it runs from the pinned npm package via npx
+//!   ([`crate::provider_cli_launch`]), whose free models need no account.
 //! - **droid** — ACP probe (initialize + session/new): non-empty model list ⇒
 //!   `true`; explicit auth-required error ⇒ `false`; else unknown.
 //! - **grok** — `grok models` parsed via
@@ -39,7 +41,10 @@
 //!   CLI being installed: non-empty model list ⇒ `true`; an empty list or an
 //!   auth-required error ⇒ `false`; else unknown.
 //!
-//! Not-installed providers are never probed (`authenticated: null`). The
+//! Not-installed providers are never probed (`authenticated: null`), except
+//! those that run from an npm package through npx (their own pinned package,
+//! or Intent's bundled Codex / Claude Code CLI): signed out unless the CLI
+//! confirms a sign-in, apart from opencode's readiness probe. The
 //! install gate honors `providers.paths` overrides threaded by the transport
 //! layer (monorepo#1086 — the settings live above this crate; the discovery
 //! surface threads them the same way, monorepo#1065), so a provider reachable
@@ -75,6 +80,7 @@ pub(crate) const AUTH_PROBE_PROVIDERS: &[&str] = &[
     "pi",
     "antigravity",
     "cursor",
+    "dsh",
 ];
 
 /// Timeout for one CLI auth probe (`auth status` / `login status` /
@@ -208,7 +214,7 @@ pub async fn check_provider_auth_cli(
     program: &OsStr,
     auth_check_args: &[&str],
 ) -> CliAuthProbe {
-    check_provider_auth_cli_in(provider_id, program, auth_check_args, None).await
+    check_provider_auth_cli_in(provider_id, program, auth_check_args, None, None).await
 }
 
 /// The login-shell credential capture a profile-less launch gap-fills
@@ -240,11 +246,16 @@ fn gap_fill_credentials(
 /// context's environment, as its launches do. Without one it runs with the
 /// environment a profile-less launch gets: the daemon's own, gap-filled
 /// with the captured login-shell credentials.
+///
+/// `overlay` is a named profile's launch overlay for a provider without an
+/// installed context (Grok, Auggie, Cursor): applied over the gap-filled
+/// environment, as its launches apply it.
 async fn check_provider_auth_cli_in(
     provider_id: &str,
     program: &OsStr,
     auth_check_args: &[&str],
     context: Option<&crate::installed_cli::InstalledContext>,
+    overlay: Option<&intent_acp::ProfileEnv>,
 ) -> CliAuthProbe {
     let captured = if context.is_none() && provider_id != "claude-code" {
         captured_credential_env().await
@@ -253,7 +264,15 @@ async fn check_provider_auth_cli_in(
             std::collections::BTreeMap::new();
         &EMPTY
     };
-    check_provider_auth_cli_with(provider_id, program, auth_check_args, context, captured).await
+    check_provider_auth_cli_with(
+        provider_id,
+        program,
+        auth_check_args,
+        context,
+        overlay,
+        captured,
+    )
+    .await
 }
 
 /// [`check_provider_auth_cli_in`] with the captured credentials given
@@ -263,13 +282,18 @@ async fn check_provider_auth_cli_with(
     program: &OsStr,
     auth_check_args: &[&str],
     context: Option<&crate::installed_cli::InstalledContext>,
+    overlay: Option<&intent_acp::ProfileEnv>,
     captured: &std::collections::BTreeMap<String, String>,
 ) -> CliAuthProbe {
     let probe_command = |program: &OsStr| {
         let mut cmd = probe_command(program);
-        match context {
-            Some(context) => context.apply(&mut cmd),
-            None => gap_fill_credentials(&mut cmd, captured),
+        if let Some(context) = context {
+            context.apply(&mut cmd);
+        } else {
+            gap_fill_credentials(&mut cmd, captured);
+            if let Some(overlay) = overlay {
+                overlay.apply_to_command(&mut cmd);
+            }
         }
         cmd
     };
@@ -315,24 +339,8 @@ async fn check_provider_auth_cli_with(
         }
         "opencode" => {
             let mut cmd = probe_command(program);
-            cmd.args(auth_check_args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true);
-            match tokio::time::timeout(OPENCODE_READY_TIMEOUT, cmd.output()).await {
-                Ok(Ok(output)) if could_not_run(output.status) => CliAuthProbe::Failed,
-                Ok(Ok(output)) if !output.status.success() => CliAuthProbe::NotAuthenticated,
-                Ok(Ok(output)) => {
-                    if opencode_models_ready(&String::from_utf8_lossy(&output.stdout)) {
-                        CliAuthProbe::Authenticated
-                    } else {
-                        CliAuthProbe::NotAuthenticated
-                    }
-                }
-                Ok(Err(_)) => CliAuthProbe::Failed,
-                Err(_) => CliAuthProbe::TimedOut,
-            }
+            cmd.args(auth_check_args);
+            opencode_ready_probe(cmd, OPENCODE_READY_TIMEOUT).await
         }
         _ => {
             let mut cmd = probe_command(program);
@@ -349,6 +357,31 @@ async fn check_provider_auth_cli_with(
                 Err(_) => CliAuthProbe::TimedOut,
             }
         }
+    }
+}
+
+/// Run an `opencode models` readiness command: exit 0 with at least one
+/// `provider/model` line is ready (the free Zen models need no account).
+async fn opencode_ready_probe(mut cmd: tokio::process::Command, timeout: Duration) -> CliAuthProbe {
+    // opencode reads project config from its working folder; the daemon's
+    // own can be unreadable (`/root`), which fails the probe as signed out.
+    cmd.current_dir(crate::provider_cli_launch::neutral_cwd())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(output)) if could_not_run(output.status) => CliAuthProbe::Failed,
+        Ok(Ok(output)) if !output.status.success() => CliAuthProbe::NotAuthenticated,
+        Ok(Ok(output)) => {
+            if opencode_models_ready(&String::from_utf8_lossy(&output.stdout)) {
+                CliAuthProbe::Authenticated
+            } else {
+                CliAuthProbe::NotAuthenticated
+            }
+        }
+        Ok(Err(_)) => CliAuthProbe::Failed,
+        Err(_) => CliAuthProbe::TimedOut,
     }
 }
 
@@ -545,17 +578,33 @@ pub(crate) const CURSOR_STORED_LOGIN_IN_USE_NOTE: &str =
 /// reaches the CLI (daemon env or captured login-shell env) and `cursor-agent
 /// status --format json` reports a stored access token, say the stored login
 /// is in use. Any probe failure omits the note.
-async fn cursor_stored_login_note(program: &OsStr) -> Option<String> {
+async fn cursor_stored_login_note(
+    program: &OsStr,
+    overlay: Option<&intent_acp::ProfileEnv>,
+) -> Option<String> {
     let captured = captured_credential_env().await;
-    let key_present = std::env::var_os("CURSOR_API_KEY").is_some_and(|v| !v.is_empty())
-        || captured
-            .get("CURSOR_API_KEY")
-            .is_some_and(|v| !v.is_empty());
+    // The key the probe actually sees: the overlay's set or unset wins over
+    // the daemon's and the login shell's.
+    let overlay_key = overlay.and_then(|o| {
+        o.entries()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("CURSOR_API_KEY"))
+            .last()
+            .map(|(_, v)| v.is_some_and(|v| !v.is_empty()))
+    });
+    let key_present = overlay_key.unwrap_or_else(|| {
+        std::env::var_os("CURSOR_API_KEY").is_some_and(|v| !v.is_empty())
+            || captured
+                .get("CURSOR_API_KEY")
+                .is_some_and(|v| !v.is_empty())
+    });
     if !key_present {
         return None;
     }
     let mut cmd = probe_command(program);
     gap_fill_credentials(&mut cmd, captured);
+    if let Some(overlay) = overlay {
+        overlay.apply_to_command(&mut cmd);
+    }
     cmd.args(["status", "--format", "json"]);
     let output = crate::cursor_cli::run_cursor_cli(cmd, CLI_AUTH_TIMEOUT).await?;
     cursor_status_note(true, &String::from_utf8_lossy(&output.stdout))
@@ -620,8 +669,13 @@ async fn probe_provider(
                 Err(_) => return AuthVerdict::default(),
             }
         }
-        (Some(_), None) => return AuthVerdict::default(),
-        (None, _) => None,
+        (Some(_), None) | (None, _) => None,
+    };
+    // A named profile of a provider without an installed context probes
+    // with the overlay its launches run with (its API key home included).
+    let overlay = match (&profile, &context) {
+        (Some(profile), None) => Some(crate::agent_manager::local_launch_overlay(profile)),
+        _ => None,
     };
     let program = context
         .as_ref()
@@ -631,11 +685,21 @@ async fn probe_provider(
             let args = intent_providers::find_provider(provider_id)
                 .and_then(|cfg| cfg.auth_check_args)
                 .unwrap_or_default();
-            let authenticated = check_provider_auth_cli_in(provider_id, &program, args, None)
-                .await
-                .auth_status();
-            let status_note = if authenticated == Some(true) {
-                cursor_stored_login_note(&program).await
+            let authenticated =
+                check_provider_auth_cli_in(provider_id, &program, args, None, overlay.as_ref())
+                    .await
+                    .auth_status();
+            // A key profile never uses the stored login, so the note that
+            // the stored login wins applies to the Default only.
+            // A profile on the memory credential store never uses the stored
+            // login; anything else (an overridden Default too) still can.
+            let memory_store = overlay.as_ref().is_some_and(|o| {
+                o.entries().any(|(k, v)| {
+                    k == intent_providers::CURSOR_CREDENTIAL_STORE_ENV && v == Some("memory")
+                })
+            });
+            let status_note = if authenticated == Some(true) && !memory_store {
+                cursor_stored_login_note(&program, overlay.as_ref()).await
             } else {
                 None
             };
@@ -662,9 +726,15 @@ async fn probe_provider(
                 return AuthVerdict::default();
             }
             AuthVerdict::plain(
-                check_provider_auth_cli_in(provider_id, &program, args, context.as_ref())
-                    .await
-                    .auth_status(),
+                check_provider_auth_cli_in(
+                    provider_id,
+                    &program,
+                    args,
+                    context.as_ref(),
+                    overlay.as_ref(),
+                )
+                .await
+                .auth_status(),
             )
         }
         "claude-code" => {
@@ -689,12 +759,23 @@ async fn probe_provider(
                 status_note: None,
             }
         }
-        "droid" => {
-            AuthVerdict::plain(crate::provider_models::probe_droid_auth(program.into()).await)
-        }
+        "droid" => AuthVerdict::plain(
+            crate::provider_models::probe_droid_auth(program.into(), profile.clone()).await,
+        ),
         "pi" => AuthVerdict::plain(crate::provider_models::probe_pi_auth().await),
-        "antigravity" => {
-            AuthVerdict::plain(crate::provider_models::probe_antigravity_auth(program.into()).await)
+        "antigravity" => AuthVerdict::plain(
+            crate::provider_models::probe_antigravity_auth_for(program.into(), overlay).await,
+        ),
+        // DSH has no ACP sign-in; its `deepseek-official` route needs a
+        // DeepSeek API key (a key profile's overlay carries it). Presence
+        // check only — no DSH process starts.
+        "dsh" => {
+            let env = crate::dsh_cli::launch_env(overlay.as_ref());
+            AuthVerdict::plain(Some(
+                tokio::task::spawn_blocking(move || crate::dsh_cli::api_key_known_in(&env))
+                    .await
+                    .unwrap_or(false),
+            ))
         }
         _ => AuthVerdict::default(),
     }
@@ -793,6 +874,7 @@ fn resolve_probe_binary(
         "pi" => "pi",
         "antigravity" => intent_providers::antigravity::COMMAND,
         "cursor" => intent_providers::cursor::CURSOR_COMMAND,
+        "dsh" => intent_providers::dsh::COMMAND,
         _ => return None,
     };
     let override_applies =
@@ -1004,6 +1086,7 @@ pub(crate) fn not_authenticated_message(provider_id: &str) -> String {
              \"claude\" in a terminal, then \"/login\"."
         }
         "cursor" => CURSOR_CREDENTIALS_NOTE,
+        "dsh" => crate::dsh_cli::DSH_CREDENTIALS_NOTE,
         _ => "",
     };
     format!(
@@ -1135,8 +1218,9 @@ fn age_cached_verdict_for_tests(provider_id: &str, by: Duration) {
 /// within TTL serve the cached outcome without touching the filesystem;
 /// otherwise the binary is resolved and the probe runs single-flighted
 /// (concurrent callers — forced or not — share the in-flight result).
-/// Not-installed providers short-circuit to `None` without probing or
-/// caching, so an install is picked up immediately; an uninstall — or an
+/// Not-installed providers short-circuit to `None` without probing, or run
+/// the npx probe ([`npx_probe`]) cached under its own key, so an install is
+/// picked up immediately; an uninstall — or an
 /// `override_path` change to an already-cached provider — within the
 /// TTL serves the stale cached value until expiry (accepted — the next
 /// expired or forced read reports `None`).
@@ -1151,12 +1235,85 @@ async fn resolve_auth_status(
         }
     }
     let Some(program) = resolve_probe_binary(provider_id, override_path.as_deref()) else {
-        return AuthVerdict::default();
+        let Some(probe) = npx_probe(provider_id) else {
+            return AuthVerdict::default();
+        };
+        let key = npx_cache_key(provider_id);
+        if !force {
+            if let Some(cached) = cache().fresh(&key) {
+                return cached;
+            }
+        }
+        return resolve_cached(&key, probe).await;
     };
     resolve_cached(provider_id, async {
         probe_provider(provider_id, program, override_path.as_deref(), None).await
     })
     .await
+}
+
+/// The sign-in probe for a provider with no installed CLI that still runs
+/// from an npm package through npx: its own pinned package
+/// ([`crate::provider_cli_launch`]), or Intent's bundled CLI for Codex /
+/// Claude Code. It never downloads: a package not yet cached (by a launch or
+/// a Log in) is unknown, and so is a provider without an auth command
+/// (Droid). Otherwise the CLI's own tri-state verdict stands, so only an
+/// explicit logout is `false` and slow or inconclusive checks never block
+/// agent creation.
+fn npx_probe(
+    provider_id: &'static str,
+) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = AuthVerdict> + Send>>> {
+    let provider = intent_providers::find_provider(provider_id)?;
+    let (cli, command) = crate::provider_cli_launch::ProviderCli::npx_with_bundled(provider_id)?;
+    let auth_args = provider.auth_check_args.unwrap_or_default();
+    Some(Box::pin(async move {
+        if auth_args.is_empty() || !cli.runs_without_download(CLI_AUTH_TIMEOUT).await {
+            return AuthVerdict::default();
+        }
+        // A stub left by an unfinished install is not a sign-out: remove it
+        // so the next launch or Log in installs the CLI again.
+        if cli
+            .remove_unfinished_install(
+                command,
+                crate::provider_cli_launch::UNFINISHED_INSTALL_GRACE,
+            )
+            .await
+        {
+            return AuthVerdict::default();
+        }
+        let (program, mut args) = cli.cached_program();
+        args.extend_from_slice(auth_args);
+        match provider_id {
+            "opencode" => {
+                let mut cmd = probe_command(program.as_os_str());
+                cmd.args(&args);
+                AuthVerdict::plain(
+                    opencode_ready_probe(cmd, OPENCODE_READY_TIMEOUT)
+                        .await
+                        .auth_status(),
+                )
+            }
+            "claude-code" => {
+                let status = check_claude_code_auth_cli(program.as_os_str(), &args, None).await;
+                AuthVerdict {
+                    authenticated: status.probe.auth_status(),
+                    identity: status.identity,
+                    status_note: None,
+                }
+            }
+            _ => AuthVerdict::plain(
+                check_provider_auth_cli_in(provider_id, program.as_os_str(), &args, None, None)
+                    .await
+                    .auth_status(),
+            ),
+        }
+    }))
+}
+
+/// Cache key of an npx sign-in verdict: separate from the installed CLI's,
+/// so installing the CLI is picked up at once.
+fn npx_cache_key(provider_id: &str) -> String {
+    format!("{provider_id}#npx")
 }
 
 /// Run `probe` single-flighted under cache key `key` and store its outcome
@@ -1277,6 +1434,7 @@ pub async fn provider_auth_status<S: std::hash::BuildHasher>(
     // JoinSet (not bare `tokio::spawn`) so dropping this future — client
     // disconnect / request cancellation — aborts in-flight probe tasks
     // instead of leaving CLIs/ACP probes running in the background.
+    // request-scope: allow — joined in place; provider sign-in probes, no store access
     let mut set = tokio::task::JoinSet::new();
     for (index, id) in selected.iter().enumerate() {
         let id: &'static str = id;
@@ -1475,10 +1633,92 @@ mod tests {
             let captured: std::collections::BTreeMap<String, String> = captured
                 .map(|key| [("CURSOR_API_KEY".to_string(), key.to_string())].into())
                 .unwrap_or_default();
-            let probe =
-                check_provider_auth_cli_with("cursor", stub.as_os_str(), args, None, &captured)
-                    .await;
+            let probe = check_provider_auth_cli_with(
+                "cursor",
+                stub.as_os_str(),
+                args,
+                None,
+                None,
+                &captured,
+            )
+            .await;
             assert_eq!(probe, expected, "stub {name}");
+        }
+    }
+
+    /// A Grok or Cursor API key profile's auth probe runs with the overlay
+    /// its launches use: its own key over a login-shell one, and its own home
+    /// (Cursor: the memory credential store too), so the user's saved login
+    /// never answers for the profile.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn key_profile_auth_probe_uses_the_profile_launch_overlay() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_temp_dir("key-profile-probe");
+        let home = tempfile::tempdir().unwrap();
+        let captured: std::collections::BTreeMap<String, String> = [
+            ("XAI_API_KEY".to_string(), "xai-shell".to_string()),
+            ("CURSOR_API_KEY".to_string(), "shell-key".to_string()),
+        ]
+        .into();
+        let grok_stub = dir.path().join("grok");
+        std::fs::write(
+            &grok_stub,
+            "#!/bin/sh\ncase \"$GROK_HOME\" in */.intent/grok-api-key/*) ;; *) echo 'You are not authenticated.'; exit 0;; esac\nif [ \"$XAI_API_KEY\" = xai-profile ]; then printf 'You are using XAI_API_KEY.\\n\\nAvailable models:\\n  * grok-4.6 (default)\\n'; else echo 'You are not authenticated.'; fi\n",
+        )
+        .unwrap();
+        let cursor_stub = dir.path().join("cursor");
+        std::fs::write(
+            &cursor_stub,
+            "#!/bin/sh\nif [ \"$AGENT_CLI_CREDENTIAL_STORE\" = memory ] && [ \"$CURSOR_API_KEY\" = profile-key ] && [ -d \"$CURSOR_CONFIG_DIR\" ]; then printf 'Available models\\n\\nauto - Auto\\n'; exit 0; fi\necho 'Error: Authentication required.' >&2; exit 1\n",
+        )
+        .unwrap();
+        for stub in [&grok_stub, &cursor_stub] {
+            std::fs::set_permissions(stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let grok = intent_acp::ProfileEnv::new(
+            "grok@work",
+            "f1",
+            vec![("XAI_API_KEY".into(), Some("xai-profile".into()))],
+        )
+        .with_api_key_home(Some(home.path()));
+        let cursor = intent_acp::ProfileEnv::new(
+            "cursor@work",
+            "f1",
+            vec![
+                ("CURSOR_API_KEY".into(), Some("profile-key".into())),
+                ("CURSOR_AUTH_TOKEN".into(), None),
+            ],
+        )
+        .with_api_key_home(Some(home.path()));
+        for (provider, stub, overlay) in [
+            ("grok", &grok_stub, &grok),
+            ("cursor", &cursor_stub, &cursor),
+        ] {
+            let args = intent_providers::find_provider(provider)
+                .unwrap()
+                .auth_check_args
+                .unwrap();
+            let with = check_provider_auth_cli_with(
+                provider,
+                stub.as_os_str(),
+                args,
+                None,
+                Some(overlay),
+                &captured,
+            )
+            .await;
+            assert_eq!(with, CliAuthProbe::Authenticated, "{provider}");
+            let without = check_provider_auth_cli_with(
+                provider,
+                stub.as_os_str(),
+                args,
+                None,
+                None,
+                &captured,
+            )
+            .await;
+            assert_eq!(without, CliAuthProbe::NotAuthenticated, "{provider}");
         }
     }
 
@@ -1809,22 +2049,16 @@ esac
             ),
             (
                 "npx",
-                format!(
-                    r#"#!/bin/sh
-if [ "$#" = 1 ] && [ "$1" = --version ]; then
-  printf '11.0.0\n'
-  exit 0
-fi
-[ "$#" = 3 ] && [ "$1" = --workspaces=false ] && [ "$2" = -y ] && [ "$3" = '{}' ] || exit 93
-[ "$CLAUDE_CODE_EXECUTABLE" = "$HOME/bin/claude" ] || exit 94
+                intent_acp::fake_npx::FakeNpx::new(intent_providers::CLAUDE_AGENT_ACP_NPX_PACKAGE)
+                    .then(
+                        r#"[ "$CLAUDE_CODE_EXECUTABLE" = "$HOME/bin/claude" ] || exit 94
 printf '%s\n' "$*" >> "$HOME/packages"
 IFS= read -r request
 printf '%s\n' "$request" >> "$HOME/requests"
-printf '%s\n' '{{"jsonrpc":"2.0","id":1,"error":{{"code":-32000,"message":"Authentication required"}}}}'
-while IFS= read -r unexpected; do exit 95; done
-"#,
-                    intent_providers::CLAUDE_AGENT_ACP_NPX_PACKAGE
-                ),
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Authentication required"}}'
+while IFS= read -r unexpected; do exit 95; done"#,
+                    )
+                    .script(),
             ),
         ];
         for (name, script) in scripts {
@@ -1909,8 +2143,9 @@ while IFS= read -r unexpected; do exit 95; done
         assert_eq!(
             std::fs::read_to_string(root.join("packages")).unwrap(),
             format!(
-                "--workspaces=false -y {}\n",
-                intent_providers::CLAUDE_AGENT_ACP_NPX_PACKAGE
+                "{}\n",
+                intent_acp::fake_npx::FakeNpx::new(intent_providers::CLAUDE_AGENT_ACP_NPX_PACKAGE)
+                    .command_line()
             )
         );
         let requests = std::fs::read_to_string(root.join("requests")).unwrap();
@@ -1962,6 +2197,25 @@ while IFS= read -r unexpected; do exit 95; done
         assert!(
             providers[0]["authenticated"].is_boolean() || providers[0]["authenticated"].is_null()
         );
+    }
+
+    /// The full sweep answers in `AUTH_PROBE_PROVIDERS` order whatever order
+    /// the parallel probes finish in (the index-slotted `JoinSet`). The WSS
+    /// e2e test checks the provider set against the registry; this pins the
+    /// order. Like the scoped test above, probes run for real on hosts that
+    /// have the CLIs, so only the shape and order are asserted.
+    #[tokio::test]
+    async fn full_sweep_answers_in_probe_list_order() {
+        let result = provider_auth_status(None, false, &HashMap::new())
+            .await
+            .expect("full sweep");
+        let ids: Vec<&str> = result["providers"]
+            .as_array()
+            .expect("providers array")
+            .iter()
+            .map(|entry| entry["id"].as_str().expect("provider id"))
+            .collect();
+        assert_eq!(ids, AUTH_PROBE_PROVIDERS);
     }
 
     /// A fresh RAII temp dir; removed on drop (including on panic). Set
@@ -2085,12 +2339,14 @@ while IFS= read -r unexpected; do exit 95; done
             home.to_str().unwrap().to_owned(),
         )]);
         let probe =
-            check_provider_auth_cli_with("codex", stub.as_os_str(), args, None, &shell_only).await;
+            check_provider_auth_cli_with("codex", stub.as_os_str(), args, None, None, &shell_only)
+                .await;
         assert_eq!(probe, CliAuthProbe::Authenticated);
         let without = check_provider_auth_cli_with(
             "codex",
             stub.as_os_str(),
             args,
+            None,
             None,
             &std::collections::BTreeMap::new(),
         )
@@ -2487,7 +2743,13 @@ while IFS= read -r unexpected; do exit 95; done
         assert!(!droid.contains("CURSOR_API_KEY"), "{droid}");
 
         let cursor = not_authenticated_message("cursor");
-        assert!(cursor.contains("\"cursor-agent login\""), "{cursor}");
+        assert!(
+            cursor.contains(&format!(
+                "\"{}\"",
+                intent_providers::login_command("cursor")
+            )),
+            "{cursor}"
+        );
         assert!(cursor.contains("CURSOR_API_KEY"), "{cursor}");
         assert!(cursor.contains("stored"), "{cursor}");
     }
@@ -2595,6 +2857,7 @@ while IFS= read -r unexpected; do exit 95; done
                 context.runtime.path().as_os_str(),
                 args,
                 Some(&context),
+                None,
             )
             .await;
             assert_eq!(probe, expected, "{}", home.display());

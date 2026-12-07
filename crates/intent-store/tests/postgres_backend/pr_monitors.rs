@@ -556,18 +556,31 @@ parity_test!(
             display
         );
         let batch = store
-            .list_display_status_pr_monitors_by_workspaces(&[
+            .load_pr_monitor_reads_by_workspaces(&[
                 ws_b.clone(),
                 wid("ws-none"),
                 ws_a.clone(),
+                wid("ws-z"),
             ])
             .await
             .unwrap();
-        let mut expected = display.to_vec();
-        expected.extend(["m-c", "m-u9"]);
-        assert_eq!(ids(&batch), expected);
+        assert!(
+            !batch.contains_key(&wid("ws-none")),
+            "no monitors, no entry"
+        );
+        assert_eq!(ids(&batch[&ws_a].display_rows), display);
+        assert_eq!(ids(&batch[&ws_b].display_rows), ["m-c", "m-u9"]);
+        assert_eq!(
+            entry_keys(&batch[&ws_b].list_entries),
+            keys(&[("ws-b", 9), ("ws-b", 9)])
+        );
+        assert_eq!(
+            entry_keys(&batch[&wid("ws-z")].list_entries),
+            keys(&[("ws-z", 1)]),
+            "archived ids are served when asked"
+        );
         assert!(store
-            .list_display_status_pr_monitors_by_workspaces(&[])
+            .load_pr_monitor_reads_by_workspaces(&[])
             .await
             .unwrap()
             .is_empty());
@@ -577,32 +590,7 @@ parity_test!(
             ["m-b0", "m-c", "m-z", "m-u9", "m-a", "m-Z", "m-q", "m-lgw"]
         );
 
-        let all = store
-            .load_non_cancelled_pr_monitor_list_entries(true)
-            .await
-            .unwrap();
-        assert_eq!(
-            entry_keys(&all),
-            keys(&[
-                ("ws-a", 3),
-                ("ws-a", 4),
-                ("ws-a", 5),
-                ("ws-a", 6),
-                ("ws-b", 9),
-                ("ws-z", 1),
-                ("ws-b", 9),
-                ("ws-a", 2),
-                ("ws-a", 1),
-                ("ws-a", 7),
-                ("ws-a", 8),
-            ])
-        );
-        let live = store
-            .load_non_cancelled_pr_monitor_list_entries(false)
-            .await
-            .unwrap();
-        assert!(live.iter().all(|e| e.workspace_id != wid("ws-z")));
-        assert_eq!(live.len(), all.len() - 1);
+        let all = &batch[&ws_a].list_entries;
         let one = all
             .iter()
             .find(|e| e.pr_number == 1 && e.workspace_id == ws_a)
@@ -652,6 +640,7 @@ parity_test!(
             ])
         );
         assert_eq!(ids(&reads.display_rows), display);
+        assert_eq!(format!("{:?}", batch[&ws_a]), format!("{reads:?}"));
         let z = reads
             .display_rows
             .iter()
@@ -1807,3 +1796,111 @@ parity_test!(
         assert_eq!(got, expected);
     }
 );
+
+parity_test!(pr_monitor_finished_cleanup, |store, tenant| {
+    let mk_ws = |id: &str, archived: bool| Workspace {
+        id: wid(id),
+        title: format!("{tenant} {id}"),
+        branch: "main".into(),
+        archived,
+        status: if archived {
+            intent_core::WorkspaceStatus::Archived
+        } else {
+            intent_core::WorkspaceStatus::Active
+        },
+        created_at: T0.into(),
+        updated_at: T0.into(),
+        ..Default::default()
+    };
+    for (id, archived) in [("ws-live", false), ("ws-ret", true), ("ws-del", false)] {
+        store.insert_workspace(&mk_ws(id, archived)).await.unwrap();
+        store
+            .insert_agent_session(&AgentSession {
+                id: aid(&format!("ag-{id}")),
+                workspace_id: wid(id),
+                name: format!("{tenant} {id}"),
+                created_at: T0.into(),
+                updated_at: T0.into(),
+                ..AgentSession::default()
+            })
+            .await
+            .unwrap();
+    }
+    assert!(store
+        .retire_workspace_if_archived(&wid("ws-ret"), T3)
+        .await
+        .unwrap());
+
+    let row = |id: &str, ws: &str, pr: i64, state: PrMonitorState, updated: &str| PrMonitor {
+        monitor_id: mid(id),
+        workspace_id: wid(ws),
+        agent_id: aid(&format!("ag-{ws}")),
+        repo_owner: "o".into(),
+        repo_name: "r".into(),
+        pr_number: pr,
+        state,
+        last_snapshot: None,
+        baseline_snapshot: None,
+        pending_changes: Vec::new(),
+        pending_since: None,
+        last_change_at: None,
+        last_polled_at: None,
+        last_error: None,
+        created_at: updated.into(),
+        updated_at: updated.into(),
+    };
+
+    for m in [
+        row("live-act", "ws-live", 1, PrMonitorState::Active, T0),
+        row("live-done-old", "ws-live", 2, PrMonitorState::Completed, T0),
+        row(
+            "live-done-latest",
+            "ws-live",
+            3,
+            PrMonitorState::Completed,
+            T1,
+        ),
+        row("live-canc-old", "ws-live", 4, PrMonitorState::Cancelled, T0),
+        row("live-canc-new", "ws-live", 5, PrMonitorState::Cancelled, T3),
+        row("ret-done-new", "ws-ret", 6, PrMonitorState::Completed, T3),
+        row("ret-canc-new", "ws-ret", 7, PrMonitorState::Cancelled, T3),
+        row("del-act", "ws-del", 8, PrMonitorState::Active, T0),
+        row("del-done", "ws-del", 9, PrMonitorState::Completed, T3),
+        row("del-canc", "ws-del", 10, PrMonitorState::Cancelled, T3),
+    ] {
+        assert!(store.insert_pr_monitor(&m).await.unwrap());
+    }
+
+    // Per-workspace cleanup removes only finished rows of that workspace.
+    assert_eq!(
+        store
+            .delete_finished_pr_monitors_for_workspace(&wid("ws-del"))
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        ids(&store
+            .list_pr_monitors_by_workspace(&wid("ws-del"))
+            .await
+            .unwrap()),
+        ["del-act"]
+    );
+
+    // Sweep removes old finished rows (keeping newest completed per non-retired workspace)
+    // and all finished rows of retired workspaces regardless of age.
+    assert_eq!(store.sweep_finished_pr_monitors(T2).await.unwrap(), 4);
+    assert_eq!(
+        ids(&store
+            .list_pr_monitors_by_workspace(&wid("ws-live"))
+            .await
+            .unwrap()),
+        ["live-act", "live-done-latest", "live-canc-new"]
+    );
+    assert!(store
+        .list_pr_monitors_by_workspace(&wid("ws-ret"))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(store.sweep_finished_pr_monitors(T2).await.unwrap(), 0);
+});

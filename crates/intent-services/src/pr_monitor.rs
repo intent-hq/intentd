@@ -82,7 +82,7 @@ use intent_core::{
 use intent_sourcecontrol::{
     PrObservation, PrState, PullRequest, RateLimitStatus, RepoRef, SourceControl,
 };
-use intent_store::{NewEvent, PrMonitorListEntry, PrMonitorPollUpdate};
+use intent_store::{NewEvent, PrMonitorListEntry, PrMonitorPollUpdate, QuotaWrite};
 use serde_json::{json, Value};
 
 use crate::feature_ports::CancelSettlement;
@@ -93,6 +93,7 @@ use crate::{publish_event, system_actor, Services};
 
 // Compiled storage/read primitives; the admitted caller directory wires these later.
 mod observation_feed;
+mod poll_lease;
 #[expect(
     dead_code,
     reason = "qualified reads await admitted caller-directory wiring"
@@ -451,6 +452,12 @@ pub(crate) fn select_due_pr_monitors(
 /// level network timeouts already bound — so it is deliberately not wrapped
 /// in this timeout.
 pub(crate) const PR_MONITOR_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bound on one sweep's informational open-PR files listing (the PR read
+/// itself keeps [`PR_MONITOR_FETCH_TIMEOUT`]).
+const OVERLAP_LISTING_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// One sweep's open-PR files listing per repository (`None`: unreadable).
+type OverlapListings = HashMap<RepoRef, Option<Arc<intent_sourcecontrol::OpenPrFilesListing>>>;
 
 /// Max-latency bound on the debounce hold, in debounce windows: a PR that
 /// never goes quiet (a long CI matrix flipping one check at a time, an active
@@ -558,6 +565,12 @@ pub(crate) struct PrMonitorSnapshot {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
+    /// The PR's head branch name, so the agent snapshot can compare a local
+    /// checkout of that branch to `head_sha` (its unpushed-commit hint).
+    /// Never diffed and omitted from the public projection; absent on
+    /// snapshots persisted before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_ref: Option<String>,
     pub conversation_count: i64,
     pub review_comment_count: i64,
     pub requirements: MergeRequirements,
@@ -662,6 +675,13 @@ pub(crate) struct PrMonitorSnapshot {
     /// as `has_conflicts_last_known`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_blocked_reason_last_known: Option<String>,
+    /// Every other open PR into the same base that edits this PR's files
+    /// ([`crate::pr_overlap`]), carried while the listing is unreadable.
+    /// The diff reports PRs that newly appear here. Absent until first
+    /// known (snapshots persisted before the field existed included).
+    /// Internal persisted evidence only; `ws.pr.snapshot` reads its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlapping_prs: Option<Vec<crate::pr_overlap::OverlapMark>>,
 }
 
 /// `baseline` (a serialized snapshot) with the last known values of `m`'s
@@ -773,6 +793,23 @@ impl PrMonitorSnapshot {
             .or(self.unresolved_threads_last_known)
     }
 
+    /// The link of `check` when this snapshot knows it came from a check run,
+    /// the only re-run evidence (intent-hq/intent#9852). A legacy status's
+    /// link (by `status_checks`) never is, even when it looks like a
+    /// check-run link, and neither is a link of unknown provenance (a
+    /// snapshot persisted before `status_checks` existed).
+    pub(crate) fn check_run_link<'a>(
+        &'a self,
+        check: &'a pr_ops::MergeRequirementCheck,
+    ) -> Option<&'a str> {
+        let url = check.url.as_deref()?;
+        let statuses = self.status_checks.as_ref()?;
+        (!statuses
+            .iter()
+            .any(|s| s.name == check.name && s.url.as_deref() == Some(url)))
+        .then_some(url)
+    }
+
     pub(crate) fn known_required_checks(&self) -> BTreeSet<String> {
         self.required_check_names.clone().unwrap_or_else(|| {
             self.requirements
@@ -803,6 +840,10 @@ pub struct SharedPrSnapshot {
     pub(crate) title: String,
     pub(crate) url: String,
     pub(crate) head_sha: Option<String>,
+    /// The PR's head branch; materialized into [`PrMonitorSnapshot::head_ref`].
+    pub(crate) head_ref: Option<String>,
+    /// The PR's base branch, which the overlapping-PR read compares against.
+    pub(crate) base_ref: Option<String>,
     /// The forge's `updatedAt` for the PR (`None` when the forge reported
     /// none); materialized into [`PrMonitorSnapshot::pr_updated_at`].
     pub(crate) pr_updated_at: Option<String>,
@@ -963,6 +1004,7 @@ impl SharedPrSnapshot {
             title: self.title.clone(),
             url: self.url.clone(),
             head_sha: self.head_sha.clone(),
+            head_ref: self.head_ref.clone(),
             conversation_count: self
                 .conversation_count
                 .unwrap_or_else(|| previous.map_or(0, |p| p.conversation_count)),
@@ -988,6 +1030,7 @@ impl SharedPrSnapshot {
             merge_state_status_last_known: None,
             has_conflicts_last_known: false,
             merge_blocked_reason_last_known: None,
+            overlapping_prs: previous.and_then(|p| p.overlapping_prs.clone()),
         };
         // An unknown read keeps the last known value for the diff.
         snapshot.carry_last_known(previous);
@@ -1370,6 +1413,11 @@ async fn observe_pr(
     }
 }
 
+/// The PR's head branch name, `None` when the forge reported none.
+fn pr_head_ref(pr: &PullRequest) -> Option<String> {
+    Some(pr.source_branch.clone()).filter(|branch| !branch.is_empty())
+}
+
 /// [`finish_shared_snapshot`] for a folded observation: the checklist is
 /// composed from it (see [`pr_ops::merge_requirements_from_observation`])
 /// and the conversation-comment count it carries needs no further read.
@@ -1386,6 +1434,8 @@ async fn shared_snapshot_from_observation(
         title: observation.pr.title.clone(),
         url: observation.pr.url.clone(),
         head_sha: observation.pr.head_sha.clone(),
+        head_ref: pr_head_ref(&observation.pr),
+        base_ref: Some(observation.pr.target_branch.clone()),
         pr_updated_at: forge_updated_at(&observation.pr),
         conversation_count: Some(observation.conversation_count),
         review_comment_count: read.review_comment_count,
@@ -1690,6 +1740,8 @@ async fn finish_shared_snapshot(
         title: pr.title.clone(),
         url: pr.url.clone(),
         head_sha: pr.head_sha.clone(),
+        head_ref: pr_head_ref(&pr),
+        base_ref: Some(pr.target_branch.clone()),
         pr_updated_at: forge_updated_at(&pr),
         conversation_count,
         review_comment_count: read.review_comment_count,
@@ -1756,6 +1808,14 @@ fn pending_survives_recompute(m: &PrMonitor) -> bool {
     // Mixed coalesced rows still await a fresh poll, folding downtime changes
     // (including reverts) into one wake rather than replaying a stale alert.
     !pending.is_empty() && diff_snapshots(&baseline, &last) == pending
+}
+
+/// The refusal of a PR-monitor registration at the agent's cap: `active`
+/// monitors counted, `cap` allowed.
+pub(crate) fn pr_monitor_cap_error(active: u64, cap: u32) -> Error {
+    Error::InvalidParams(format!(
+        "pr.monitor: agent already monitors {active} PRs (max {cap}); configure prMonitor.maxPerAgent (1–100) for a larger inventory"
+    ))
 }
 
 /// The `<owner>/<name>#<number>` label every wake and event payload uses.
@@ -2326,6 +2386,10 @@ fn backfill_upgraded_anchor(
     fresh: &PrMonitorSnapshot,
     last_observed: Option<&PrMonitorSnapshot>,
 ) {
+    // Overlaps first known now are history, not news.
+    if s.overlapping_prs.is_none() {
+        s.overlapping_prs.clone_from(&fresh.overlapping_prs);
+    }
     // Freeze old combined evidence before adopting any fresh signals.
     // Both persisted anchors must retain their own original subset.
     if s.status_checks.is_none() {
@@ -2550,13 +2614,17 @@ impl Services {
                 return Ok((entry, false));
             }
         }
-        let sc = pr_ops::resolve_source_control(self.source_control.clone()).await?;
+        let sc = pr_ops::resolve_source_control(
+            self.source_control.clone(),
+            self.github_api_base_uri.as_deref(),
+            &self.secret_source(),
+        )
+        .await?;
         let monitored = self.monitored_pr_keys().await;
         // Test seam: park in the miss→fetch window so a test can land a
         // concurrent fill before the shared path's authoritative lookup.
         if let Some(park) = &self.pr_read_park {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         read_pr_via_with_fetched(
             sc.as_ref(),
@@ -2984,7 +3052,10 @@ impl Services {
                 }
                 None => {}
             }
-            let cap = self.pr_monitor_max_per_agent() as usize;
+            // An early refusal before the forge read; the write below
+            // counts again under the agent's quota lock, so two processes
+            // that both pass here still admit one monitor between them.
+            let cap = self.pr_monitor_max_per_agent();
             let active = self
                 .store
                 .list_pr_monitors_by_agent(agent_id)
@@ -2992,14 +3063,17 @@ impl Services {
                 .into_iter()
                 .filter(|m| m.state == PrMonitorState::Active)
                 .count();
-            if active >= cap {
-                return Err(Error::InvalidParams(format!(
-                    "pr.monitor: agent already monitors {active} PRs (max {cap}); configure prMonitor.maxPerAgent (1–100) for a larger inventory"
-                )));
+            if active as u64 >= u64::from(cap) {
+                return Err(pr_monitor_cap_error(active as u64, cap));
             }
         }
 
-        let sc = pr_ops::resolve_source_control(self.source_control.clone()).await?;
+        let sc = pr_ops::resolve_source_control(
+            self.source_control.clone(),
+            self.github_api_base_uri.as_deref(),
+            &self.secret_source(),
+        )
+        .await?;
         let repo_ref = RepoRef::new(repo_owner, repo_name);
         let target = intent_core::ReviewTarget {
             repository: intent_core::RepositoryTarget {
@@ -3102,14 +3176,40 @@ impl Services {
                     created_at: now.clone(),
                     updated_at: now.clone(),
                 };
-                self.store
-                    .insert_qualified_pr_monitor(
+                let cap = self.pr_monitor_max_per_agent();
+                match self
+                    .store
+                    .insert_qualified_pr_monitor_within_quota(
                         &m,
                         &target,
                         intent_store::MonitorTargetProvenance::LegacyGithubWriter,
+                        u64::from(cap),
                     )
                     .await?
-                    .then_some(m)
+                {
+                    QuotaWrite::Written => Some(m),
+                    QuotaWrite::Lost => None,
+                    // A concurrent register of this same PR for this agent
+                    // (a retry on another process) took the last slot: that
+                    // is not a new monitor, so fall through and re-arm it,
+                    // as a lost insert race does.
+                    QuotaWrite::Full { active } => {
+                        if self
+                            .store
+                            .find_active_pr_monitor(
+                                agent_id,
+                                repo_owner,
+                                repo_name,
+                                pr_number.cast_signed(),
+                            )
+                            .await?
+                            .is_none()
+                        {
+                            return Err(pr_monitor_cap_error(active, cap));
+                        }
+                        None
+                    }
+                }
             };
             if let Some(m) = inserted {
                 monitor = Some(m);
@@ -3220,17 +3320,29 @@ impl Services {
         if self.sweeps_rate_limited() && self.maybe_lift_rate_limit_pause(sc).await.is_none() {
             return Ok(None);
         }
-        match self
-            .read_pr(repo_ref, pr_number, PrReadPolicy::REFRESH)
-            .await
-        {
+        // The baseline knows the current overlaps, so the first poll reports
+        // only PRs that start overlapping after registration.
+        let (read, listing) = tokio::join!(
+            self.read_pr(repo_ref, pr_number, PrReadPolicy::REFRESH),
+            crate::pr_overlap::listing(sc.as_ref(), repo_ref)
+        );
+        match read {
             Ok(entry) => {
                 // Seeds the feed baseline for a new PR; on a PR other monitors
                 // already watch, only the sweep may advance it (it polls every
                 // sibling), so this read is an observation.
                 self.seed_or_observe_pr_record(repo_ref, &entry.pr);
                 self.project_monitor_queue(repo_ref, &entry).await;
-                Ok(Some(entry.snapshot.materialize(None)))
+                let mut baseline = entry.snapshot.materialize(None);
+                if !matches!(baseline.requirements.state.as_str(), "merged" | "closed") {
+                    baseline.overlapping_prs = listing
+                        .as_deref()
+                        .and_then(|l| {
+                            crate::pr_overlap::compute(l, pr_number, &entry.pr.target_branch)
+                        })
+                        .map(|o| o.marks);
+                }
+                Ok(Some(baseline))
             }
             Err(Error::RateLimited(detail)) => {
                 self.pause_sweeps_for_rate_limit(sc, &detail).await;
@@ -3401,10 +3513,8 @@ impl Services {
     /// questions, live watches/subscriptions, or active hooks keeps its
     /// monitor. Every store probe fails CLOSED (not settled → the ordinary
     /// refusal): a takeover is a re-parenting write on a live agent's row,
-    /// so uncertainty must never adopt — including the pending-question
-    /// read, which the shared helper's convenience API collapses to "none
-    /// pending" and is therefore probed here first in its propagating form
-    /// ([`Services::try_pending_question_count`]). Registration evaluates
+    /// so uncertainty must never adopt — the shared probe counts a failed
+    /// read (the pending-question read included) as waiting. Registration evaluates
     /// it twice: at the pre-fetch precheck (so a still-working child's
     /// refusal costs no forge request) and again immediately before the
     /// adoption write, since none of those waiting reasons touch the
@@ -3436,29 +3546,7 @@ impl Services {
         if !matches!(child.status, AgentStatus::RuntimeIdle) {
             return false;
         }
-        match self.try_pending_question_count(&child.id).await {
-            Ok(0) => {}
-            Ok(_) => return false,
-            Err(e) => {
-                tracing::warn!(
-                    agent = %child.id.0,
-                    error = %e,
-                    "pr monitor takeover: pending-question probe failed; refusing"
-                );
-                return false;
-            }
-        }
-        match self.agent_has_non_monitor_waiting_reason(child).await {
-            Ok(waiting) => !waiting,
-            Err(e) => {
-                tracing::warn!(
-                    agent = %child.id.0,
-                    error = %e,
-                    "pr monitor takeover: waiting-reason probe failed; refusing"
-                );
-                false
-            }
-        }
+        !self.agent_has_non_monitor_waiting_reason(child).await
     }
 
     /// Adopt an ORPHANED monitor for `agent_id` (intent-hq/intent#5079): the
@@ -3485,19 +3573,24 @@ impl Services {
         let pause = self
             .sweeps_rate_limited()
             .then(|| self.rate_limit_pause_error());
-        let updated = self
+        // The adoption counts against the adopter's quota in its own write.
+        let cap = self.pr_monitor_max_per_agent();
+        match self
             .store
-            .rearm_legacy_pr_monitor(
+            .rearm_legacy_pr_monitor_within_quota(
                 &m,
                 agent_id,
                 target,
                 baseline.as_deref(),
                 now,
                 pause.as_deref(),
+                u64::from(cap),
             )
-            .await?;
-        if !updated {
-            return Ok(None);
+            .await?
+        {
+            QuotaWrite::Written => {}
+            QuotaWrite::Lost => return Ok(None),
+            QuotaWrite::Full { active } => return Err(pr_monitor_cap_error(active, cap)),
         }
         // A restart catch-up marker ([`Services::rehydrate_pr_monitors`])
         // belongs to the dead owner's pre-restart backlog, which the fresh
@@ -3935,7 +4028,12 @@ impl Services {
         if monitor.state != PrMonitorState::Active {
             return Ok(false);
         }
-        let sc = pr_ops::resolve_source_control(self.source_control.clone()).await?;
+        let sc = pr_ops::resolve_source_control(
+            self.source_control.clone(),
+            self.github_api_base_uri.as_deref(),
+            &self.secret_source(),
+        )
+        .await?;
         let repo_ref = monitor.repo();
         let monitored = self.monitored_pr_keys().await;
         // A full fetch, stored for the sweep and the on-demand readers.
@@ -3963,7 +4061,19 @@ impl Services {
         };
         // The poll itself can deliver the wake (the terminal final wake, or
         // a debounce window that had already elapsed).
-        if self.poll_one_pr_monitor(&monitor, &shared).await? {
+        let overlaps = self
+            .read_monitor_overlaps(
+                sc.as_ref(),
+                &repo_ref,
+                monitor.pr_number.cast_unsigned(),
+                &shared,
+                &mut OverlapListings::new(),
+            )
+            .await;
+        if self
+            .poll_one_pr_monitor(&monitor, &shared, overlaps.as_ref())
+            .await?
+        {
             return Ok(true);
         }
         // Otherwise flush the recomputed pending set (if any) immediately.
@@ -4185,16 +4295,25 @@ impl Services {
         // polling the same monitors meanwhile. A nudge never waits: a running
         // sweep already covers whatever is due.
         let _lane = if matches!(scope, SweepScope::Nudge { .. }) {
-            let Ok(lane) = self.legacy_pr_monitor_poll_lane.clone().try_lock_owned() else {
+            let Ok(lane) = (*self.legacy_pr_monitor_poll_lane).clone().try_lock_owned() else {
                 return;
             };
             lane
         } else {
-            self.legacy_pr_monitor_poll_lane.clone().lock_owned().await
+            (*self.legacy_pr_monitor_poll_lane)
+                .clone()
+                .lock_owned()
+                .await
         };
         let mut probed = None;
         if self.sweeps_rate_limited() {
-            let lifted = match pr_ops::resolve_source_control(self.source_control.clone()).await {
+            let lifted = match pr_ops::resolve_source_control(
+                self.source_control.clone(),
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await
+            {
                 Ok(sc) => self.maybe_lift_rate_limit_pause(&sc).await,
                 Err(_) => None,
             };
@@ -4229,7 +4348,13 @@ impl Services {
         if monitors.is_empty() {
             return;
         }
-        let sc = match pr_ops::resolve_source_control(self.source_control.clone()).await {
+        let sc = match pr_ops::resolve_source_control(
+            self.source_control.clone(),
+            self.github_api_base_uri.as_deref(),
+            &self.secret_source(),
+        )
+        .await
+        {
             Ok(sc) => sc,
             Err(e) => {
                 tracing::debug!(error = %e, "pr monitor sweep: no source control; skipping tick");
@@ -4267,98 +4392,122 @@ impl Services {
         };
         let mut shared: HashMap<PrKey, std::result::Result<SharedPrSnapshot, String>> =
             HashMap::new();
+        let mut listings = OverlapListings::new();
         let mut rate_limited = false;
         for monitor in monitors {
             let key = pr_key(&monitor);
-            let fetched = match shared.entry(key.clone()) {
-                std::collections::hash_map::Entry::Occupied(entry) => {
-                    intent_sourcecontrol::traffic::record_reuse(
-                        intent_sourcecontrol::traffic::Operation::PrDetail,
-                        intent_sourcecontrol::traffic::Reuse::CacheHit,
+            // The gate closed mid-sweep — by this sweep's own fetch or by a
+            // sibling sweep sharing the gate: PRs not fetched yet stay
+            // untouched until the pause window elapses.
+            if !shared.contains_key(&key) && (rate_limited || self.sweeps_rate_limited()) {
+                if !rate_limited {
+                    tracing::debug!(
+                        "pr monitor sweep: forge rate limit pause opened mid-sweep; skipping remaining fetches"
                     );
-                    entry.get().clone()
+                    rate_limited = true;
                 }
-                // The gate closed mid-sweep — by this sweep's own fetch or by
-                // a sibling sweep sharing the gate: PRs not fetched yet stay
-                // untouched until the pause window elapses.
-                std::collections::hash_map::Entry::Vacant(_)
-                    if rate_limited || self.sweeps_rate_limited() =>
-                {
-                    if !rate_limited {
-                        tracing::debug!(
-                            "pr monitor sweep: forge rate limit pause opened mid-sweep; skipping remaining fetches"
+                continue;
+            }
+            // Single-flight across processes; see `poll_lease`.
+            let Some(lease) = self.take_monitor_poll_lease(&monitor).await else {
+                continue;
+            };
+            let poll = async {
+                let fetched = match shared.entry(key.clone()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        intent_sourcecontrol::traffic::record_reuse(
+                            intent_sourcecontrol::traffic::Operation::PrDetail,
+                            intent_sourcecontrol::traffic::Reuse::CacheHit,
                         );
+                        entry.get().clone()
+                    }
+                    // A sibling sweep closed the gate while the lease was taken.
+                    std::collections::hash_map::Entry::Vacant(_) if self.sweeps_rate_limited() => {
                         rate_limited = true;
+                        return;
                     }
-                    continue;
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let repo_ref = monitor.repo();
-                    // Clear an observation mark before the fetch: a read that
-                    // sees the PR move while this fetch is in flight marks it
-                    // again (the baseline is still the pre-fetch state), so
-                    // a merge racing the fetch is polled on the next tick.
-                    let observed = self.pr_monitor_feed.lock().unwrap().take(&key);
-                    // The timeout is defense in depth above the client-level
-                    // network timeouts: a fetch that pends indefinitely maps
-                    // to an error (recorded as `lastError` below) instead of
-                    // wedging the sweep for every other monitor.
-                    let fetched = match tokio::time::timeout(
-                        self.pr_monitor_fetch_timeout,
-                        read_pr_via(
-                            sc.as_ref(),
-                            &repo_ref,
-                            monitor.pr_number.cast_unsigned(),
-                            &self.pr_cache,
-                            PrReadPolicy::Poll,
-                            &monitored,
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(Err(Error::RateLimited(detail))) => {
-                            self.pause_sweeps_for_rate_limit(&sc, &detail).await;
-                            rate_limited = true;
-                            Err(self.rate_limit_pause_error())
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let repo_ref = monitor.repo();
+                        // Clear an observation mark before the fetch: a read that
+                        // sees the PR move while this fetch is in flight marks it
+                        // again (the baseline is still the pre-fetch state), so
+                        // a merge racing the fetch is polled on the next tick.
+                        let observed = self.pr_monitor_feed.lock().unwrap().take(&key);
+                        // The timeout is defense in depth above the client-level
+                        // network timeouts: a fetch that pends indefinitely maps
+                        // to an error (recorded as `lastError` below) instead of
+                        // wedging the sweep for every other monitor.
+                        let fetched = match tokio::time::timeout(
+                            self.pr_monitor_fetch_timeout,
+                            read_pr_via(
+                                sc.as_ref(),
+                                &repo_ref,
+                                monitor.pr_number.cast_unsigned(),
+                                &self.pr_cache,
+                                PrReadPolicy::Poll,
+                                &monitored,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Err(Error::RateLimited(detail))) => {
+                                self.pause_sweeps_for_rate_limit(&sc, &detail).await;
+                                rate_limited = true;
+                                Err(self.rate_limit_pause_error())
+                            }
+                            Ok(Ok(read)) => {
+                                self.pr_monitor_feed
+                                    .lock()
+                                    .unwrap()
+                                    .record_poll(key.clone(), &read.pr);
+                                self.project_monitor_queue(&repo_ref, &read).await;
+                                Ok(read.snapshot)
+                            }
+                            Ok(Err(error)) => Err(error.to_string()),
+                            Err(_) => Err(format!(
+                                "PR fetch timed out after {:?}",
+                                self.pr_monitor_fetch_timeout
+                            )),
+                        };
+                        if observed && fetched.is_err() {
+                            self.pr_monitor_feed.lock().unwrap().restore(key);
                         }
-                        Ok(Ok(read)) => {
-                            self.pr_monitor_feed
-                                .lock()
-                                .unwrap()
-                                .record_poll(key.clone(), &read.pr);
-                            self.project_monitor_queue(&repo_ref, &read).await;
-                            Ok(read.snapshot)
-                        }
-                        Ok(Err(error)) => Err(error.to_string()),
-                        Err(_) => Err(format!(
-                            "PR fetch timed out after {:?}",
-                            self.pr_monitor_fetch_timeout
-                        )),
-                    };
-                    if observed && fetched.is_err() {
-                        self.pr_monitor_feed.lock().unwrap().restore(key);
+                        entry.insert(fetched).clone()
                     }
-                    entry.insert(fetched).clone()
+                };
+                match fetched {
+                    Ok(snapshot) => {
+                        let overlaps = self
+                            .read_monitor_overlaps(
+                                sc.as_ref(),
+                                &monitor.repo(),
+                                monitor.pr_number.cast_unsigned(),
+                                &snapshot,
+                                &mut listings,
+                            )
+                            .await;
+                        if let Err(e) = self
+                            .poll_one_pr_monitor(&monitor, &snapshot, overlaps.as_ref())
+                            .await
+                        {
+                            tracing::warn!(
+                                monitor = %monitor.monitor_id.0,
+                                error = %e,
+                                "pr monitor poll failed; will retry next tick"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        // A forge error records `lastError` without touching the
+                        // baseline — the next tick retries against the same
+                        // baseline, so a transient outage never fabricates or
+                        // loses a change (backoff is the poll interval itself).
+                        self.record_pr_monitor_error(&monitor, &error).await;
+                    }
                 }
             };
-            match fetched {
-                Ok(snapshot) => {
-                    if let Err(e) = self.poll_one_pr_monitor(&monitor, &snapshot).await {
-                        tracing::warn!(
-                            monitor = %monitor.monitor_id.0,
-                            error = %e,
-                            "pr monitor poll failed; will retry next tick"
-                        );
-                    }
-                }
-                Err(error) => {
-                    // A forge error records `lastError` without touching the
-                    // baseline — the next tick retries against the same
-                    // baseline, so a transient outage never fabricates or
-                    // loses a change (backoff is the poll interval itself).
-                    self.record_pr_monitor_error(&monitor, &error).await;
-                }
-            }
+            lease.guard_writes(poll).await;
+            lease.release(&self.store).await;
             tokio::time::sleep(crate::SWEEP_INTER_WORKSPACE_PAUSE).await;
         }
     }
@@ -4512,6 +4661,40 @@ impl Services {
         )
     }
 
+    /// The open PRs overlapping a monitored PR. Each repository's listing
+    /// is read at most once per sweep (`listings`), on top of the shared
+    /// cache ([`intent_sourcecontrol::open_pr_files_cache`]), so a failing or
+    /// hanging listing costs one bounded attempt per sweep, not one per
+    /// monitor. `None` — unknown, so the monitor keeps its last known set —
+    /// for a PR that is no longer open, while the rate-limit pause is
+    /// closed, or on any failure.
+    async fn read_monitor_overlaps(
+        &self,
+        sc: &dyn SourceControl,
+        repo: &RepoRef,
+        number: u64,
+        shared: &SharedPrSnapshot,
+        listings: &mut OverlapListings,
+    ) -> Option<crate::pr_overlap::Overlaps> {
+        if matches!(shared.requirements.state.as_str(), "merged" | "closed")
+            || self.sweeps_rate_limited()
+        {
+            return None;
+        }
+        let base = shared.base_ref.as_deref()?;
+        if !listings.contains_key(repo) {
+            let listing = tokio::time::timeout(
+                OVERLAP_LISTING_TIMEOUT,
+                crate::pr_overlap::listing(sc, repo),
+            )
+            .await
+            .ok()
+            .flatten();
+            listings.insert(repo.clone(), listing);
+        }
+        crate::pr_overlap::compute(listings.get(repo)?.as_deref()?, number, base)
+    }
+
     /// Poll one monitor against the sweep's shared snapshot: RECOMPUTE the
     /// coalesced pending set against the persisted emit baseline, and either
     /// terminalize (PR merged/closed → immediate final wake) or evaluate the
@@ -4521,6 +4704,7 @@ impl Services {
         &self,
         monitor: &PrMonitor,
         shared: &SharedPrSnapshot,
+        overlaps: Option<&crate::pr_overlap::Overlaps>,
     ) -> Result<bool> {
         let mut previous: Option<PrMonitorSnapshot> = monitor
             .last_snapshot
@@ -4529,6 +4713,13 @@ impl Services {
         let now = now_iso();
         let mut fresh = shared.materialize(previous.as_ref());
         fresh.observed_at = Some(now.clone());
+        // An unreadable listing keeps the materialized last known set.
+        if let Some(overlaps) = overlaps {
+            fresh.overlapping_prs = Some(crate::pr_overlap::carry(
+                fresh.overlapping_prs.as_deref(),
+                overlaps,
+            ));
+        }
         // Older monitors may already have silently learned a passing name in
         // the last poll only. Recover that evidence before learning this poll's
         // values, which may have changed again in the meantime.
@@ -5370,6 +5561,25 @@ impl Services {
     /// — it no longer owns the monitor — so the same deferral backstop as
     /// `cancelled`/`completed` runs afterwards: a child whose last monitor
     /// just left it must settle its parent's deferred completion watch.
+    /// Announce a monitor that `agent.handOff` moved from `former` to its
+    /// new owner: `prMonitor:registered` with `adoptedFrom`, as an adoption.
+    /// The former owner is not woken: it is about to retire.
+    pub(crate) async fn announce_transferred_pr_monitor(
+        &self,
+        monitor_id: &intent_core::PrMonitorId,
+        former: &AgentId,
+    ) {
+        let Ok(monitor) = self.store.get_pr_monitor(monitor_id).await else {
+            return;
+        };
+        self.emit_pr_monitor_event(
+            PR_MONITOR_REGISTERED,
+            &monitor,
+            Some(json!({ "adoptedFrom": former.0 })),
+        )
+        .await;
+    }
+
     async fn wake_former_owner_after_transfer(&self, former: &PrMonitor, adopter: &AgentId) {
         let label = monitor_label(former);
         let message =
@@ -5795,12 +6005,14 @@ mod tests {
     mod implicit_repository;
     mod merge_queue_position;
     mod observation_feed_regression;
+    mod overlapping_prs;
     mod qualified_isolation;
     mod qualified_recovery;
     mod queued_wake_coalescing;
     mod quota_regression;
     mod qwen_regression;
     mod registration_visibility;
+    mod rerun_failed_again;
     mod unknown_blip;
     use std::path::PathBuf;
 
@@ -5913,6 +6125,10 @@ mod tests {
         /// The host's merge-queue entry (position, estimate) on the probe
         /// signals; `None` while not queued or not reported.
         merge_queue_entry: Option<intent_sourcecontrol::MergeQueueEntry>,
+        /// The repository's open-PR files listing (`None`: a host without one).
+        open_prs: Option<Arc<intent_sourcecontrol::OpenPrFilesListing>>,
+        /// The open-PR files listing fails.
+        fail_open_prs: bool,
         /// Stands in for the forge's `updatedAt`: bumped by every
         /// [`StubForge::edit`] (as GitHub bumps it on reviews, comments,
         /// threads and pushes), left alone by [`StubForge::edit_quiet`] (as
@@ -5996,6 +6212,8 @@ mod tests {
                 folded: None,
                 in_merge_queue: None,
                 merge_queue_entry: None,
+                open_prs: None,
+                fail_open_prs: false,
             }
         }
     }
@@ -6357,6 +6575,20 @@ mod tests {
             self.count_sub_fetch("branch_rules");
             Ok(stub_branch_rules())
         }
+        async fn open_pr_files(
+            &self,
+            _: &RepoRef,
+        ) -> intent_sourcecontrol::Result<Option<Arc<intent_sourcecontrol::OpenPrFilesListing>>>
+        {
+            self.count_sub_fetch("open_pr_files");
+            let s = self.state.lock().unwrap();
+            if s.fail_open_prs {
+                return Err(intent_sourcecontrol::Error::Api(
+                    "open PR listing down".into(),
+                ));
+            }
+            Ok(s.open_prs.clone())
+        }
         async fn pr_observation(
             &self,
             _: &RepoRef,
@@ -6590,7 +6822,7 @@ mod tests {
                 .pending_changes
                 .is_empty());
         }
-        let (rx, release) = hold(&svc, "monitor");
+        let commit = hold(&svc, "monitor");
         let service = svc.clone();
         let workspace = ws.clone();
         let id = monitor.monitor_id.clone();
@@ -6601,7 +6833,7 @@ mod tests {
                 service.pr_monitor_flush(&workspace, &id).await.unwrap();
             }
         });
-        entered(rx).await;
+        entered(&commit).await;
         let row = svc
             .store()
             .get_pr_monitor(&monitor.monitor_id)
@@ -6633,7 +6865,7 @@ mod tests {
         });
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        drain_held(&svc, release).await;
+        drain_held(&svc, &commit).await;
         if let Some(manager) = manager {
             manager.shutdown().await;
         }
@@ -6691,12 +6923,14 @@ mod tests {
         workspace.branch = "definitely-other-branch".into();
         workspace.pr_number = Some(42);
         svc.store().update_workspace(&workspace).await.unwrap();
-        let (rx, release) = hold(&svc, "pr");
+        let commit = hold(&svc, "pr");
         let task = svc.spawn_pr_refresh_loop(Duration::from_millis(1));
-        entered(rx).await;
+        entered(&commit).await;
         tokio::time::sleep(Duration::from_millis(150)).await;
+        // The held commit still owns its clone of the pause point: a fetch
+        // deadline that cancelled the publication would have dropped it.
         assert!(
-            !release.is_closed(),
+            std::sync::Arc::strong_count(&commit) > 1,
             "fetch deadline cancelled committed publication"
         );
         assert!(svc
@@ -6708,7 +6942,7 @@ mod tests {
             .is_none());
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        drain_held(&svc, release).await;
+        drain_held(&svc, &commit).await;
         svc.event_bus.as_ref().unwrap().shutdown().await.unwrap();
         svc.store().close().await;
         let reopened = Store::open(&db.path).await.unwrap();
@@ -6764,6 +6998,7 @@ mod tests {
             title: "Add thing".into(),
             url: "https://github.com/o/r/pull/42".into(),
             head_sha: Some("aaaaaaaa".into()),
+            head_ref: None,
             conversation_count: 1,
             review_comment_count: 2,
             requirements: MergeRequirements {
@@ -6825,6 +7060,7 @@ mod tests {
             merge_state_status_last_known: None,
             has_conflicts_last_known: false,
             merge_blocked_reason_last_known: None,
+            overlapping_prs: None,
         };
         f(&mut s);
         s
@@ -7439,6 +7675,8 @@ mod tests {
             title: s.title.clone(),
             url: s.url.clone(),
             head_sha: s.head_sha.clone(),
+            head_ref: s.head_ref.clone(),
+            base_ref: Some("main".into()),
             pr_updated_at: s.pr_updated_at.clone(),
             conversation_count: Some(s.conversation_count),
             review_comment_count: s.review_comment_count,
@@ -9689,6 +9927,16 @@ mod tests {
             )
             .into(),
             head_sha: Some(head.into()),
+            head_ref: Some(pick(b, "feat", "feat-rebased").into()),
+            overlapping_prs: Some(
+                std::iter::once(7)
+                    .chain(b.then_some(8))
+                    .map(|number| crate::pr_overlap::OverlapMark {
+                        number,
+                        shared_files: 1,
+                    })
+                    .collect(),
+            ),
             conversation_count: pick(b, 1, 3),
             review_comment_count: pick(b, 2, 5),
             requirements: MergeRequirements {
@@ -10215,6 +10463,10 @@ mod tests {
         ("/statusChecks", "frozen legacy evidence, internal"),
         ("/requiredCheckNames", "internal required-flag evidence"),
         ("/observedAt", "freshness anchor; never diffed"),
+        (
+            "/headRef",
+            "branch name for the local-branch hint; never diffed",
+        ),
         (
             "/prUpdatedAt",
             "forge recency for pool ordering; never diffed",
@@ -12191,7 +12443,7 @@ mod tests {
     /// preflight miss would have reported a fetch that never happened.
     #[tokio::test]
     async fn serve_pr_reports_a_hit_when_a_concurrent_fill_lands_in_the_miss_window() {
-        let park = Arc::new(crate::CompletionClassifyPark::default());
+        let park = crate::CompletionClassifyPark::new("pr read");
         let (_db, _root, svc, forge, _ws, _owner) = setup().await;
         let svc = svc
             .with_pr_cache_max_age_seconds(60)
@@ -12203,12 +12455,7 @@ mod tests {
             let repo = repo.clone();
             async move { svc.serve_pr(&repo, 42).await }
         });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(2)),
-            park.entered.notified(),
-        )
-        .await
-        .expect("serve_pr reaches the miss→fetch window");
+        park.wait_reached().await;
         assert_eq!(forge.fetches(), 0, "parked before its own fetch");
 
         // The concurrent fill: another reader stores #42 while the first
@@ -12225,7 +12472,7 @@ mod tests {
         .await
         .expect("concurrent fill");
         assert_eq!(forge.fetches(), 1);
-        park.release.notify_one();
+        park.release();
 
         let (entry, fetched) = parked.await.expect("join").expect("serve_pr");
         assert!(!fetched, "the authoritative lookup hit the concurrent fill");
@@ -13487,6 +13734,57 @@ mod tests {
         );
     }
 
+    /// Across processes a monitor is polled under its poll lease: while
+    /// another process holds it, a sweep leaves the monitor alone; once it
+    /// is free the monitor is polled and the lease released.
+    #[tokio::test]
+    async fn a_monitor_another_process_polls_is_skipped() {
+        let (_db, _root, svc, forge, ws, owner) = setup().await;
+        let monitor = register(&svc, &ws, &owner).await;
+        forge.take_fetched_numbers();
+        let ttl = Duration::from_secs(600);
+        let held = svc
+            .store()
+            .acquire_lease("pr-monitor-poll", &monitor.monitor_id.0, ttl)
+            .await
+            .unwrap()
+            .expect("the other process takes the poll lease");
+        svc.poll_pr_monitors().await;
+        assert!(
+            forge.take_fetched_numbers().is_empty(),
+            "a monitor another process polls is not polled"
+        );
+        svc.store().release_lease(held).await.unwrap();
+        svc.poll_pr_monitors().await;
+        assert_eq!(forge.take_fetched_numbers(), vec![42]);
+        assert!(
+            svc.store()
+                .acquire_lease("pr-monitor-poll", &monitor.monitor_id.0, ttl)
+                .await
+                .unwrap()
+                .is_some(),
+            "the poll released its lease"
+        );
+    }
+
+    /// A sweep picks monitors from a row it read earlier. If the row moved
+    /// before the poll lease was taken (another process polled it), the
+    /// stale image is not polled again, and the lease is left free.
+    #[tokio::test]
+    async fn a_monitor_whose_row_moved_since_the_sweep_read_it_is_not_polled() {
+        let (_db, _root, svc, forge, ws, owner) = setup().await;
+        let stale = register(&svc, &ws, &owner).await;
+        svc.poll_pr_monitors().await;
+        forge.take_fetched_numbers();
+        assert!(svc.take_monitor_poll_lease(&stale).await.is_none());
+        let current = svc.store().get_pr_monitor(&stale.monitor_id).await.unwrap();
+        let lease = svc
+            .take_monitor_poll_lease(&current)
+            .await
+            .expect("the current row is polled, and the lease was left free");
+        lease.release(svc.store()).await;
+    }
+
     /// The nudge and the legacy sweep share one lane: a nudge skips while a
     /// sweep holds it, a sweep waits for it, and the nudge after the sweep
     /// re-reads `lastPolledAt` and does not poll the PR again.
@@ -13498,7 +13796,10 @@ mod tests {
         age_all(&svc, 120).await;
         forge.take_fetched_numbers();
 
-        let held = svc.legacy_pr_monitor_poll_lane.clone().lock_owned().await;
+        let held = (*svc.legacy_pr_monitor_poll_lane)
+            .clone()
+            .lock_owned()
+            .await;
         svc.nudge_workspace_pr_monitors(&ws, 60).await;
         assert!(
             forge.take_fetched_numbers().is_empty(),
@@ -14666,7 +14967,7 @@ mod tests {
 
         // The in-flight write-back lands against the pre-stamp image — and
         // keeps the annotation, since the gate is still closed.
-        svc.poll_one_pr_monitor(&in_flight, &shared)
+        svc.poll_one_pr_monitor(&in_flight, &shared, None)
             .await
             .expect("the guarded write-back lands");
         let landed = svc
@@ -14763,7 +15064,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        svc.poll_one_pr_monitor(&in_flight, &shared)
+        svc.poll_one_pr_monitor(&in_flight, &shared, None)
             .await
             .expect("the guarded write-back lands");
         let landed = read(&svc).await;
@@ -14800,7 +15101,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        svc.poll_one_pr_monitor(&in_flight, &shared)
+        svc.poll_one_pr_monitor(&in_flight, &shared, None)
             .await
             .expect("the guarded write-back lands");
         let landed = read(&svc).await;
@@ -15710,7 +16011,7 @@ mod tests {
             svc.sweeps_rate_limited(),
             "the capture reads the gate closed"
         );
-        svc.poll_one_pr_monitor(&in_flight, &shared)
+        svc.poll_one_pr_monitor(&in_flight, &shared, None)
             .await
             .expect("the guarded write-back lands");
         let landed = read(&svc).await;
@@ -18169,7 +18470,9 @@ mod tests {
     }
 
     /// `workspace.retire` on an Active workspace runs the archive teardown
-    /// first, so every ACTIVE PR monitor is cancelled as on archive.
+    /// first (cancelling every ACTIVE PR monitor as on archive), then deletes
+    /// the retired workspace's finished (`completed` / `cancelled`) monitor
+    /// rows so retired workspaces do not accumulate stale monitor history.
     #[intent_test_macros::daemon_test]
     async fn workspace_retire_from_active_cancels_active_pr_monitors() {
         use intent_core::WorkspaceApi;
@@ -18179,6 +18482,25 @@ mod tests {
             .pr_monitor_register(&ws, &owner, "o", "r", 7)
             .await
             .expect("register");
+        let completed = PrMonitor {
+            monitor_id: PrMonitorId::new(),
+            workspace_id: ws.clone(),
+            agent_id: owner.clone(),
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            pr_number: 8,
+            state: PrMonitorState::Completed,
+            last_snapshot: None,
+            baseline_snapshot: None,
+            pending_changes: Vec::new(),
+            pending_since: None,
+            last_change_at: None,
+            last_polled_at: None,
+            last_error: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        assert!(svc.store().insert_pr_monitor(&completed).await.unwrap());
         assert!(svc.workspace_has_active_pr_monitors(&ws).await);
         // Retire only admits a git worktree checkout: give the row one.
         let scratch = crate::test_support::test_tempdir("intentd-retire-wt-");
@@ -18201,12 +18523,20 @@ mod tests {
             .await
             .expect("retire");
         assert_eq!(retired.status, intent_core::WorkspaceStatus::Retired);
-        let row = svc
+        assert!(matches!(
+            svc.store().get_pr_monitor(&active.monitor_id).await,
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            svc.store().get_pr_monitor(&completed.monitor_id).await,
+            Err(Error::NotFound(_))
+        ));
+        assert!(svc
             .store()
-            .get_pr_monitor(&active.monitor_id)
+            .list_pr_monitors_by_workspace(&ws)
             .await
-            .unwrap();
-        assert_eq!(row.state, PrMonitorState::Cancelled);
+            .unwrap()
+            .is_empty());
         assert!(!svc.workspace_has_active_pr_monitors(&ws).await);
     }
 

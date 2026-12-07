@@ -112,7 +112,7 @@ fn log_late_send_outcome(send: &str, elapsed_ms: u128, result: Result<Value, Str
 /// delivery starts (same `user-msg-<uuid>` shape the services layer mints),
 /// so a timed-out send can name the id its queue entry / transcript row
 /// carries.
-fn new_send_message_id() -> String {
+pub(crate) fn new_send_message_id() -> String {
     format!("user-msg-{}", uuid::Uuid::new_v4())
 }
 
@@ -392,6 +392,15 @@ fn placement_arg(args: &Value) -> Result<Option<AgentPlacement>, String> {
     }
 }
 
+/// The optional `isolated` argument: a boolean; `null` reads as omitted.
+fn isolated_arg(args: &Value) -> Result<Option<bool>, String> {
+    match args.get("isolated") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(isolated)) => Ok(Some(*isolated)),
+        Some(other) => Err(format!("isolated must be true or false, got: {other}")),
+    }
+}
+
 /// `ws.agent.create` options (beside `name` and `message`).
 const CREATE_OPTIONS: &[&str] = &[
     "name",
@@ -407,6 +416,7 @@ const CREATE_OPTIONS: &[&str] = &[
     "messageMetadata",
     "topLevel",
     "placement",
+    "isolated",
 ];
 
 /// `ws.agent.delegate` options.
@@ -425,6 +435,7 @@ const DELEGATE_OPTIONS: &[&str] = &[
     "isolation",
     "force",
     "placement",
+    "isolated",
     "tasks",
     "greedy",
 ];
@@ -441,6 +452,7 @@ const WAKE_CREATE_OPTIONS: &[&str] = &[
     "metadata",
     "skipAutoCommit",
     "placement",
+    "isolated",
 ];
 
 /// Refuse a misplaced `placement` member or an unknown option, so a typo
@@ -536,11 +548,9 @@ async fn create(
     let initial_message =
         req_str(args, "message").map_err(|_| "message is required".to_string())?;
     let mut caller_depth: i64 = 0;
-    let mut caller_name: Option<String> = None;
     if let Some(c) = caller {
         if let Ok(caller_lite) = api.agent_get(c.clone(), Some(ws.clone())).await {
             caller_depth = caller_lite.metadata.delegation_depth.unwrap_or(0);
-            caller_name = Some(caller_lite.name);
         }
         if caller_depth >= MAX_DELEGATION_DEPTH {
             return Err(format!(
@@ -575,6 +585,7 @@ async fn create(
         provider: opt_str(args, "provider"),
         reasoning_effort: opt_str(args, "reasoningEffort"),
         placement: placement_arg(args)?,
+        isolated: isolated_arg(args)?,
         ..AgentCreateExtra::default()
     };
     let created = api
@@ -635,12 +646,9 @@ async fn create(
     }
     // Deliver the initial message so the child actually starts its first
     // turn — parity with the WSAPI-2 path. Failure is non-fatal (the
-    // session already exists) but is logged. Sender attribution reuses the
-    // depth-guard lookup's name (no second `agent_get` round-trip); for
-    // agent callers the attribution fields are daemon-stamped into any
-    // explicit `messageMetadata` (`merge_sender_attribution`).
-    let kickoff_metadata =
-        merge_sender_attribution(explicit_metadata(args), caller, caller_name.as_deref());
+    // session already exists) but is logged. The service names the caller
+    // as the sender (`attribute_turn_sender`).
+    let kickoff_metadata = explicit_metadata(args);
     if let Err(e) = api
         .agent_send_message(
             ws.clone(),
@@ -667,6 +675,7 @@ async fn create(
         "name": agent_name,
         "subscriptionId": subscription_id,
     });
+    super::insert_agent_links(ws.as_str(), &mut out);
     remote_fields(&created, &mut out);
     add_runs_on(api, ws, &mut out).await;
     Ok(out)
@@ -819,6 +828,7 @@ async fn create_top_level(
         provider: opt_str(args, "provider"),
         reasoning_effort: opt_str(args, "reasoningEffort"),
         placement: placement_arg(args)?,
+        isolated: isolated_arg(args)?,
         ..AgentCreateExtra::default()
     };
     // `parent_agent_id: None` is the independence seam: the new agent is
@@ -849,13 +859,9 @@ async fn create_top_level(
     // independent; the sponsor is not auto-woken when the agent finishes
     // (watch explicitly with `ws.agent.watch` if desired).
     //
-    // Deliver the kickoff with the same daemon-stamped sender attribution
-    // as other agent sends. Failure is non-fatal (the session exists).
-    let kickoff_metadata = merge_sender_attribution(
-        explicit_metadata(args),
-        Some(caller),
-        sponsor_name.as_deref(),
-    );
+    // Deliver the kickoff; the service names the caller as the sender, as
+    // for other agent sends. Failure is non-fatal (the session exists).
+    let kickoff_metadata = explicit_metadata(args);
     if let Err(e) = api
         .agent_send_message(
             ws.clone(),
@@ -882,6 +888,7 @@ async fn create_top_level(
         "name": agent_name,
         "sponsorAgentId": caller.as_str(),
     });
+    super::insert_agent_links(ws.as_str(), &mut out);
     remote_fields(&created, &mut out);
     add_runs_on(api, ws, &mut out).await;
     Ok(out)
@@ -908,7 +915,7 @@ async fn delegate(
                     Ok(entry) => entries.push(entry),
                     Err(_) => {
                         return Err(format!(
-                            "tasks entries must be task note id strings or {{ taskNoteId, specialist?, model?, provider?, reasoningEffort?, placement? }} objects, got: {v}"
+                            "tasks entries must be task note id strings or {{ taskNoteId, specialist?, model?, provider?, reasoningEffort?, placement?, isolated? }} objects, got: {v}"
                         ));
                     }
                 }
@@ -932,6 +939,7 @@ async fn delegate(
         isolation: opt_str(args, "isolation"),
         force: opt_bool(args, "force"),
         placement: placement_arg(args)?,
+        isolated: isolated_arg(args)?,
         tasks,
         // Presence-sensitive: `greedy` is REMOVED and any supplied value
         // (even `null`) must reach the service layer for its rejection.
@@ -942,6 +950,12 @@ async fn delegate(
         .await
         .map_err(map_err)?;
     let mut out = merge_ok(v);
+    super::insert_agent_links(ws.as_str(), &mut out);
+    if let Some(tasks) = out.get_mut("tasks").and_then(Value::as_array_mut) {
+        for task in tasks {
+            super::insert_agent_links(ws.as_str(), task);
+        }
+    }
     add_runs_on(api, ws, &mut out).await;
     Ok(out)
 }
@@ -955,12 +969,43 @@ async fn delegate(
 /// through unchanged. Binding-local by design: the wire-level
 /// `agent.sendMessage` / `agent.sendToTask` RPC defaults (FE front door,
 /// automated deliveries) are untouched.
+///
+/// Agent steer (PROTOCOL §5.5 "Steering a running turn"): an omitted
+/// priority is [`DEFAULT_PRIORITY`]; [`resolve_default_priority`] turns it
+/// into `"steer"` for a busy steerable target, else `"interrupt"`.
 fn effective_priority(args: &Value) -> Option<String> {
     match opt_str(args, "priority") {
-        None => Some("interrupt".to_string()),
+        None => Some(DEFAULT_PRIORITY.to_string()),
         Some(p) if p == "queue" => Some("normal".to_string()),
         other => other,
     }
+}
+
+/// Binding-internal marker for an omitted `priority`; never sent to the
+/// service layer.
+const DEFAULT_PRIORITY: &str = "default";
+
+/// Resolve [`DEFAULT_PRIORITY`] against the target's live state: steer a
+/// busy steerable agent, interrupt anything else. `target` is `None` when
+/// the binding cannot resolve it (a task without an assignee): interrupt.
+fn resolve_default_priority(
+    api: &Arc<dyn WorkspaceApi>,
+    priority: Option<String>,
+    target: Option<&AgentId>,
+) -> Option<String> {
+    if priority.as_deref() != Some(DEFAULT_PRIORITY) {
+        return priority;
+    }
+    let steer = target.is_some_and(|agent| {
+        api.agent_is_busy(agent.clone()) && api.agent_is_steerable(agent.clone())
+    });
+    Some(if steer { "steer" } else { "interrupt" }.to_string())
+}
+
+/// Whether a default-priority steer lost a race with the provider process
+/// stopping: the binding then retries as an interrupt.
+fn is_steer_unsupported(error: &intent_core::Error) -> bool {
+    matches!(error, intent_core::Error::SteerUnsupported { .. })
 }
 
 /// `ws.agent.send`. Guarded by the single-pending-message rule: when the
@@ -1028,12 +1073,14 @@ async fn send(
                 .and_then(Value::as_str)
                 .map(str::to_string);
         }
-        let metadata = sender_metadata(&api, &ws, caller.as_ref(), &args).await;
-        let mut result = api
-            .agent_send_message(
+        let metadata = explicit_metadata(&args);
+        let defaulted = priority.as_deref() == Some(DEFAULT_PRIORITY);
+        let priority = resolve_default_priority(&api, priority, Some(&agent_id));
+        let attempt = |priority: Option<String>| {
+            api.agent_send_message(
                 ws.clone(),
                 agent_id.clone(),
-                message,
+                message.clone(),
                 Some(message_id.clone()),
                 None,
                 None,
@@ -1041,11 +1088,17 @@ async fn send(
                 None,
                 None,
                 None,
-                metadata,
+                metadata.clone(),
                 MessageOrigin::Automatic,
             )
-            .await
-            .map_err(map_err)?;
+        };
+        let mut result = match attempt(priority.clone()).await {
+            Err(e) if defaulted && is_steer_unsupported(&e) => {
+                attempt(Some("interrupt".to_string())).await
+            }
+            other => other,
+        }
+        .map_err(map_err)?;
         let mut replace_report: Option<Value> = None;
         if replace_pending {
             if let Some(caller) = caller.as_ref() {
@@ -1148,17 +1201,35 @@ async fn send_to_task(
                 }
             }
         }
-        let metadata = sender_metadata(&api, &ws, caller.as_ref(), &args).await;
-        let mut result = api
-            .agent_send_to_task(
+        let metadata = explicit_metadata(&args);
+        let defaulted = priority.as_deref() == Some(DEFAULT_PRIORITY);
+        let priority = if defaulted {
+            // Same target resolution as the guard above and the op.
+            let target = api
+                .get_my_task(ws.clone(), NoteId::from_string(&task_note_id))
+                .await
+                .ok()
+                .and_then(|task| task.assigned_agents.first().cloned());
+            resolve_default_priority(&api, priority, target.as_ref())
+        } else {
+            priority
+        };
+        let attempt = |priority: Option<String>| {
+            api.agent_send_to_task(
                 ws.clone(),
                 NoteId::from_string(&task_note_id),
-                message,
+                message.clone(),
                 priority,
-                metadata,
+                metadata.clone(),
             )
-            .await
-            .map_err(map_err)?;
+        };
+        let mut result = match attempt(priority.clone()).await {
+            Err(e) if defaulted && is_steer_unsupported(&e) => {
+                attempt(Some("interrupt".to_string())).await
+            }
+            other => other,
+        }
+        .map_err(map_err)?;
         let target = result
             .get("agentId")
             .and_then(Value::as_str)
@@ -1410,7 +1481,13 @@ async fn list(
         .into_iter()
         .filter(|r| filter.retains(r.status, r.parent_agent_id.as_ref().map(AgentId::as_str)))
         .collect();
-    serde_json::to_value(rows).map_err(|e| e.to_string())
+    let mut out = serde_json::to_value(rows).map_err(|e| e.to_string())?;
+    if let Some(items) = out.as_array_mut() {
+        for item in items {
+            super::insert_agent_links(ws.as_str(), item);
+        }
+    }
+    Ok(out)
 }
 
 /// `ws.agent.listSpecialists`: the current specialist catalog projected to a
@@ -1518,10 +1595,26 @@ fn project_specialist_row(def: &Value) -> Value {
 
 /// Soft-retire inertness on the agent-facing read surface: resolve the
 /// target via `agent_get` (workspace-scoped) and reject retired sessions
-/// with a clear "agent is retired" error. Shared by `status` /
-/// `readConversation` / `summary` / `getQueue` — the wire-level reads
-/// (`agent.get`, `agent.getConversation`) deliberately still serve retired
-/// rows so the FE can render the preserved conversation read-only.
+/// with a clear "agent is retired" error. Shared by `status` / `summary` /
+/// `getQueue` — the wire-level reads (`agent.get`, `agent.getConversation`)
+/// deliberately still serve retired rows so the FE can render the preserved
+/// conversation read-only, and so do the transcript reads below
+/// ([`require_readable_transcript`]).
+/// Retired transcript reads (`agentHandOff: 1`, PROTOCOL §5.5):
+/// `readConversation` and `getMessageBlock` serve a retired agent of the
+/// caller's workspace read-only, so a successor can read the conversation it
+/// took over. The target must still resolve in this workspace.
+async fn require_readable_transcript(
+    api: &Arc<dyn WorkspaceApi>,
+    ws: &WorkspaceId,
+    agent_id: &AgentId,
+) -> Result<(), String> {
+    api.agent_get(agent_id.clone(), Some(ws.clone()))
+        .await
+        .map(|_| ())
+        .map_err(map_err)
+}
+
 async fn require_active_target(
     api: &Arc<dyn WorkspaceApi>,
     ws: &WorkspaceId,
@@ -1568,6 +1661,7 @@ async fn status(
             );
         }
     }
+    super::insert_agent_links(ws.as_str(), &mut out);
     Ok(out)
 }
 
@@ -1671,7 +1765,6 @@ async fn wake_or_create(
         req_str(args, "taskNoteId").map_err(|_| "taskNoteId is required".to_string())?;
     let context_message =
         req_str(args, "contextMessage").map_err(|_| "contextMessage is required".to_string())?;
-    let mut caller_name: Option<String> = None;
     if let Some(c) = caller {
         if let Ok(caller_lite) = api.agent_get(c.clone(), Some(ws.clone())).await {
             let depth = caller_lite.metadata.delegation_depth.unwrap_or(0);
@@ -1680,14 +1773,11 @@ async fn wake_or_create(
                     "Cannot delegate task: maximum delegation depth ({MAX_DELEGATION_DEPTH}) reached. You are at depth {depth}. Please complete this task directly instead of delegating further."
                 ));
             }
-            caller_name = Some(caller_lite.name);
         }
     }
-    // Sender attribution on the delivered context message (intent-hq/intent#3721, monorepo#1015):
-    // same daemon-stamped attribution semantics as `send`, reusing the
-    // depth-guard lookup's name (no second `agent_get` round-trip).
-    let message_metadata =
-        merge_sender_attribution(explicit_metadata(args), caller, caller_name.as_deref());
+    // The service names the caller as the sender of the context message
+    // (intent-hq/intent#3721, monorepo#1015), as for `send`.
+    let message_metadata = explicit_metadata(args);
     // Optional sixth argument `{ create? }`: the public create options,
     // used only when a new agent is created.
     let create = match args.get("options") {
@@ -1731,6 +1821,7 @@ async fn wake_or_create(
     if let Some(obj) = out.as_object_mut() {
         obj.insert("taskNoteId".to_string(), json!(task_note_id));
     }
+    super::insert_agent_links(ws.as_str(), &mut out);
     add_runs_on(api, ws, &mut out).await;
     Ok(out)
 }
@@ -1742,7 +1833,7 @@ async fn read_conversation(
 ) -> Result<Value, String> {
     let agent_id_str = req_str(args, "agentId").map_err(|_| "agentId is required".to_string())?;
     let agent_id = AgentId::from(agent_id_str.as_str());
-    let _ = require_active_target(api, ws, &agent_id).await?;
+    require_readable_transcript(api, ws, &agent_id).await?;
     let last_n = args.get("lastN").and_then(Value::as_i64);
     let page_token = opt_str(args, "pageToken");
     // Slim projection (§5.5): agents get bounded tool/image bodies like every
@@ -1781,7 +1872,7 @@ async fn get_message_block(
 ) -> Result<Value, String> {
     let agent_id_str = req_str(args, "agentId").map_err(|_| "agentId is required".to_string())?;
     let agent_id = AgentId::from(agent_id_str.as_str());
-    let _ = require_active_target(api, ws, &agent_id).await?;
+    require_readable_transcript(api, ws, &agent_id).await?;
     let message_id = req_str(args, "messageId").map_err(|_| "messageId is required".to_string())?;
     let block_id = req_str(args, "blockId").map_err(|_| "blockId is required".to_string())?;
     let page = message_block_page(args)?;
@@ -1954,22 +2045,10 @@ async fn end_descendant(
     Ok(merge_ok(v))
 }
 
-/// Build the `{ type: "agent_message", fromAgentId, fromAgentName }`
-/// sender-attribution payload (PROTOCOL §5.5). `fromAgentName` is always
-/// present for a stable schema; it is `null` when the caller lookup failed.
-fn agent_message_metadata(caller: &AgentId, name: Option<&str>) -> Value {
-    json!({
-        "type": "agent_message",
-        "fromAgentId": caller.as_str(),
-        "fromAgentName": name,
-    })
-}
-
-/// An explicit non-null `messageMetadata` arg, if the caller supplied one.
-/// Explicit metadata wins over auto-tagging for its own fields — but for
-/// agent callers the attribution fields are daemon-stamped and never
-/// caller-controlled (see [`merge_sender_attribution`]); `null` is treated
-/// as absent (it does not suppress the auto-tag).
+/// An explicit non-null `messageMetadata` arg, if the caller supplied one,
+/// minus machine-run wake markers. Sender attribution is not the caller's
+/// to supply: the service stamps it over these fields from the bound
+/// caller (`attribute_turn_sender`); `null` is treated as absent.
 fn explicit_metadata(args: &Value) -> Option<Value> {
     args.get("messageMetadata")
         .filter(|v| !v.is_null())
@@ -1978,60 +2057,6 @@ fn explicit_metadata(args: &Value) -> Option<Value> {
             intent_core::script_monitor::strip_machine_wake_markers(&mut md);
             md
         })
-}
-
-/// Combine explicit caller-supplied metadata with the daemon-derived sender
-/// attribution. Attribution (`fromAgentId`/`fromAgentName`) is
-/// SECURITY-RELEVANT — the single-pending-message guard and
-/// `ws.agent.removeQueuedMessage` ownership both key on it — so for agent
-/// callers it is ALWAYS daemon-stamped, overwriting any caller-supplied
-/// values: omitting it must not evade the guard, and spoofing it must not
-/// misattribute the entry or hand removal rights to another agent. All other
-/// explicit fields are preserved; a non-object explicit value cannot carry
-/// attribution and is replaced by the pure auto-tag. Caller-less (FE/RPC
-/// front door) invocations keep explicit metadata verbatim, or none at all.
-fn merge_sender_attribution(
-    explicit: Option<Value>,
-    caller: Option<&AgentId>,
-    name: Option<&str>,
-) -> Option<Value> {
-    let Some(caller) = caller else {
-        return explicit;
-    };
-    match explicit {
-        Some(Value::Object(mut obj)) => {
-            obj.insert("fromAgentId".to_string(), json!(caller.as_str()));
-            obj.insert("fromAgentName".to_string(), json!(name));
-            Some(Value::Object(obj))
-        }
-        _ => Some(agent_message_metadata(caller, name)),
-    }
-}
-
-/// `messageMetadata` for agent-originated sends: when the caller is an agent
-/// (not the FE/RPC front door), the delivered message carries the
-/// [`agent_message_metadata`] attribution — merged into any explicit
-/// caller-supplied `messageMetadata` with the attribution fields
-/// daemon-stamped ([`merge_sender_attribution`]) so clients can trust who
-/// sent it. `fromAgentName` is resolved from the caller's session;
-/// human-originated sends (`caller == None`) keep explicit metadata verbatim
-/// and stay untagged when none was supplied.
-async fn sender_metadata(
-    api: &Arc<dyn WorkspaceApi>,
-    ws: &WorkspaceId,
-    caller: Option<&AgentId>,
-    args: &Value,
-) -> Option<Value> {
-    let explicit = explicit_metadata(args);
-    let Some(caller) = caller else {
-        return explicit;
-    };
-    let name = api
-        .agent_get(caller.clone(), Some(ws.clone()))
-        .await
-        .ok()
-        .map(|lite| lite.name);
-    merge_sender_attribution(explicit, Some(caller), name.as_deref())
 }
 
 /// SUB-1 sender auto-subscribe: register the caller→target completion watch
@@ -2117,7 +2142,7 @@ async fn fetch_queue_with_count(
 /// caller can both observe no pending entry and both park (TOCTOU). The
 /// queue registry lock lives in `Services`; consumers must not assume the
 /// single-pending property is enforced.
-async fn pending_send_refusal(
+pub(crate) async fn pending_send_refusal(
     api: &Arc<dyn WorkspaceApi>,
     ws: &WorkspaceId,
     caller: Option<&AgentId>,
@@ -2347,14 +2372,10 @@ mod tests {
             "type": "script_monitor_wake", "monitorId": "m",
             "remoteAgentId": "agent-x", "nodeId": "mac", "note": "kept",
         }});
-        let caller = AgentId::from("agent-caller");
-        let merged =
-            merge_sender_attribution(explicit_metadata(&args), Some(&caller), Some("Caller"))
-                .expect("metadata");
-        assert!(merged.get("remoteAgentId").is_none(), "{merged}");
-        assert!(merged.get("nodeId").is_none(), "{merged}");
-        assert_eq!(merged["note"], "kept");
-        assert_eq!(merged["fromAgentId"], "agent-caller");
+        let kept = explicit_metadata(&args).expect("metadata");
+        assert!(kept.get("remoteAgentId").is_none(), "{kept}");
+        assert!(kept.get("nodeId").is_none(), "{kept}");
+        assert_eq!(kept["note"], "kept");
         let other = json!({ "messageMetadata": { "type": "custom", "nodeId": "n" } });
         assert_eq!(explicit_metadata(&other).unwrap()["nodeId"], "n");
     }

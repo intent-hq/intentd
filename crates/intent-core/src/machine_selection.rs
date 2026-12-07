@@ -172,7 +172,7 @@ pub async fn select_machines(
                     row.observed_at = Some(capabilities.observed_at.clone());
                     row.capabilities = Some(capabilities);
                     if row.state != RemoteMachineState::Connected {
-                        row.state = RemoteMachineState::Disconnected;
+                        row.state = RemoteMachineState::Standby;
                     }
                 }
                 // Slow with a cached report: decide on that report.
@@ -540,20 +540,7 @@ fn machine_models(row: &ExposedMachine, provider: &str) -> Option<MachineModels>
 
 /// The shared limit a machine's last report says is used up.
 fn capacity_refusal(row: &ExposedMachine) -> Option<CapacityRefusal> {
-    let capacity = row.capabilities.as_ref()?.capacity;
-    if capacity.running_agents >= capacity.agent_cap {
-        return Some(CapacityRefusal::Count {
-            running_agents: capacity.running_agents,
-            agent_cap: capacity.agent_cap,
-        });
-    }
-    capacity
-        .memory_budget_bytes
-        .filter(|budget| capacity.charged_memory_bytes >= *budget)
-        .map(|budget| CapacityRefusal::Memory {
-            charged_memory_bytes: capacity.charged_memory_bytes,
-            memory_budget_bytes: budget,
-        })
+    row.capabilities.as_ref()?.capacity.refusal()
 }
 
 fn no_capacity(
@@ -647,6 +634,12 @@ pub struct HelpCloudEntry {
 /// The line above every agent-facing machine list.
 pub const PREFERENCE_LINE: &str = "Listed in the user's order of preference. When several can run what you need, use the first; pick a later one only when the task needs it (platform, model, capacity).";
 
+/// The harness 3.16 preference line: the user's order still comes first,
+/// and free slots (from the lookup's `load`) can move an agent down the
+/// list. With the confirm line it is no longer than 3.15's text, so the
+/// prompt stays within its context budget.
+pub const LOAD_PREFERENCE_LINE: &str = "Listed in the user's order of preference. You need not pick one: the backend places agents by the user's machine strategy.";
+
 /// What the remote-placement text is rendered from.
 #[derive(Clone, Copy)]
 pub struct PlacementHelpInputs<'a> {
@@ -688,7 +681,7 @@ impl<'a> PlacementHelpInputs<'a> {
 
 /// How to place an agent on an exposed machine: the end of the 1.0–3.9
 /// prompt text, and of the 3.10 `ws.help("agent")` text.
-const PLACEMENT_HOW_TO: &str = "To run an agent on one, pass `placement: { target: \"remote\" }` (optionally `nodeId`, `os`, `arch`) in the options of `ws.agent.create` or `ws.agent.delegate`, or as `ws.agent.wakeOrCreate(taskNoteId, contextMessage, model, messageMetadata, reasoningEffort, { create: { placement } })`. Without `nodeId` the backend picks a machine that runs the platform, offers the provider (the machine's own sign-in, signed in or unknown, for the Default; the provider installed, for a profile marked for remote machines) and lists the model, with free capacity. When none lists the model the call fails with `model-unavailable`; other refusals are `placement-unavailable` or `machine-update-required`. A remote agent's own sub-agents (`ws.agent.create`, `ws.agent.delegate`, `ws.agent.wakeOrCreate`) run on its machine when no `placement` is given, with the same checks and no fallback; pass `placement: { target: \"local\" }` to run one on the backend. A batch `ws.agent.delegate({ tasks })` takes one `placement` for all its tasks, and an object entry `{ taskNoteId, placement }` its own. A cloud entry starts a new sandbox for each agent placed there with `placement: { target: \"cloud\", cloudMachineId }`; it needs a provider profile that sends an API key or token.\n\
+const PLACEMENT_HOW_TO: &str = "To run an agent on one, pass `placement: { target: \"remote\" }` (optionally `nodeId`, `os`, `arch`) in the options of `ws.agent.create` or `ws.agent.delegate`, or as `ws.agent.wakeOrCreate(taskNoteId, contextMessage, model, messageMetadata, reasoningEffort, { create: { placement } })`. Without `nodeId` the backend picks a machine that runs the platform, offers the provider (the machine's own sign-in, signed in or unknown, for the Default; the provider installed, for a profile marked for remote machines) and lists the model, with free capacity. When none lists the model the call fails with `model-unavailable`; other refusals are `placement-unavailable` or `machine-update-required`. You need not choose a machine: with no `placement`, or only `os` / `arch`, a sub-agent runs where you run when that place has the platform, provider and model and free capacity, and otherwise the backend picks the place by the user's machine strategy (their order, or the least busy); pass `os` / `arch` to ask for another platform, and `nodeId` or `placement: { target: \"local\" }` only to insist on one place. A batch `ws.agent.delegate({ tasks })` takes one `placement` for all its tasks, and an object entry `{ taskNoteId, placement }` its own. A cloud entry starts a new sandbox for each agent placed there with `placement: { target: \"cloud\", cloudMachineId }`; it needs a provider profile that sends an API key or token.\n\
          A remote agent starts from the workspace's last commit (uncommitted changes are not carried), runs with the selected provider profile's environment, or the provider's Default configuration settings when no profile is selected, only when the user marked that configuration for remote machines (an unmarked profile, or one that sets an account folder such as `CODEX_HOME` / `CLAUDE_CONFIG_DIR`, is refused with `profile-not-remote-compatible` and a message saying how to fix it), uses the machine's own provider sign-in when the Default sends nothing (refused when that machine is not signed in; pick a marked profile instead), and pushes its work to `refs/intent/ws/<workspaceId>/agents/<agentId>/head` (commits) and `.../wip` (its working tree): right after each `ws.git.commit` (its result has `pushed`) and before each `ws.agent.reportToParent` is delivered, and at the end of each turn, which is when a plain `git commit` reaches the backend. `ws.agent.setModel` can switch it to another model or marked profile its machine offers; its next turn relaunches it there with the conversation history.\n";
 
 /// Renders the remote-placement text. Each harness version picks one;
@@ -822,6 +815,35 @@ pub fn stable_machines_help(inputs: &PlacementHelpInputs<'_>) -> Option<String> 
     Some(text)
 }
 
+/// The harness 3.16 prompt text: [`stable_machines_help`] with the
+/// [`LOAD_PREFERENCE_LINE`], and the lookup named as the place to read each
+/// machine's load. Still no live facts.
+#[must_use]
+pub fn load_aware_machines_help(inputs: &PlacementHelpInputs<'_>) -> Option<String> {
+    let mut text = identity_list_with(inputs, LOAD_PREFERENCE_LINE)?;
+    let _ = writeln!(
+        text,
+        "Before you choose a machine, provider or model for a remote agent, confirm it with `{MACHINE_MODELS_SIGNATURE}`: each machine's state, sign-in status, full model list and load. How to place one: `ws.help(\"agent\")`."
+    );
+    text.push_str(REMOTE_LONG_COMMANDS_HINT);
+    Some(text)
+}
+
+/// The harness 3.16 `ws.help("agent")` text: [`stable_machines_reference`]
+/// with the [`LOAD_PREFERENCE_LINE`] and the lookup's `load` and `local`.
+#[must_use]
+pub fn load_aware_machines_reference(inputs: &PlacementHelpInputs<'_>) -> Option<String> {
+    let mut text = identity_list_with(inputs, LOAD_PREFERENCE_LINE)?;
+    let _ = writeln!(
+        text,
+        "  {MACHINE_MODELS_SIGNATURE} → {{ machines, local? }}  // Experimental. Per machine: `nodeId`, `name`, `platform`, `state`, `lastConnectedAt`, `observedAt`, `runningAgents` (this backend's agents there), `load: {{ runningAgents, agentCap, cpuPercent?, memoryUsedBytes?, memoryTotalBytes?, loadAveragePercent? }}`, `providers: [{{ id, status, models, modelsStale }}]` and `disabledProviders`, from its last report (up to 1 hour old; no connect). `state` is `connected` (link up), `standby` (ready on demand: the link closes after 10 minutes without work, and placing an agent connects again), `unreachable` or `update-required` (the last connect failed for that reason; placement tries again). `load` counts every agent on the machine (its own local agents and other backends' included), adds the whole host's CPU use (0-100), memory and 1-minute load average per CPU (× 100) when the machine reports them, and is current within seconds; it is absent while the machine is not connected to this backend (which then runs none of your agents there) or too old to report it. `local` is this backend's host in the same shape, counting every agent it runs (`placement: {{ target: \"local\" }}`); absent on an orchestrator. `nodeId` keeps one machine (unknown → `machine-unknown`); `provider` keeps that provider; `model` (exact id) keeps providers listing it. Each kept provider has its full model list. Rows follow the user's order (`rank`); a cloud entry's row has `kind: \"cloud\"` and `cloudMachineId` instead of `nodeId`, lists its providers without models and has no `load` (each agent there gets a new sandbox). Use it to see which platforms, providers and models exist; the backend places agents itself (give `os` / `arch` rather than a `nodeId` unless one machine is required)."
+    );
+    push_profiles(&mut text, inputs);
+    text.push_str(PLACEMENT_HOW_TO);
+    text.push_str(REMOTE_LONG_COMMANDS_HINT);
+    Some(text)
+}
+
 /// The profiles block: each profile's reference, name, backup flag and
 /// remote compatibility, then each Default that cannot run remotely.
 fn push_profiles(text: &mut String, inputs: &PlacementHelpInputs<'_>) {
@@ -882,7 +904,7 @@ pub fn stable_machines_reference(inputs: &PlacementHelpInputs<'_>) -> Option<Str
     let mut text = identity_list(inputs)?;
     let _ = writeln!(
         text,
-        "  {MACHINE_MODELS_SIGNATURE} → {{ machines }}  // Experimental. Per machine: `nodeId`, `name`, `platform`, `state`, `lastConnectedAt`, `observedAt`, `runningAgents`, `providers: [{{ id, status, models, modelsStale }}]` and `disabledProviders`, from its last report (up to 1 hour old; no connect). `nodeId` keeps one machine (unknown → `machine-unknown`); `provider` keeps that provider; `model` (exact id) keeps providers listing it. Each kept provider has its full model list. Rows follow the user's order (`rank`); a cloud entry's row has `kind: \"cloud\"` and `cloudMachineId` instead of `nodeId`, and lists its providers without models. Confirm the machine, provider and model here before placing a remote agent."
+        "  {MACHINE_MODELS_SIGNATURE} → {{ machines }}  // Experimental. Per machine: `nodeId`, `name`, `platform`, `state`, `lastConnectedAt`, `observedAt`, `runningAgents`, `providers: [{{ id, status, models, modelsStale }}]` and `disabledProviders`, from its last report (up to 1 hour old; no connect). `state` is `connected` (link up), `standby` (ready on demand: the link closes after 10 minutes without work, and placing an agent connects again), `unreachable` or `update-required` (the last connect failed for that reason; placement tries again). `nodeId` keeps one machine (unknown → `machine-unknown`); `provider` keeps that provider; `model` (exact id) keeps providers listing it. Each kept provider has its full model list. Rows follow the user's order (`rank`); a cloud entry's row has `kind: \"cloud\"` and `cloudMachineId` instead of `nodeId`, and lists its providers without models. Confirm the machine, provider and model here before placing a remote agent."
     );
     push_profiles(&mut text, inputs);
     text.push_str(PLACEMENT_HOW_TO);
@@ -895,6 +917,11 @@ pub fn stable_machines_reference(inputs: &PlacementHelpInputs<'_>) -> Option<Str
 /// within [`HELP_MAX_MACHINES`] and [`HELP_MAX_BYTES`]; the lowest-ranked
 /// rows are cut.
 fn identity_list(inputs: &PlacementHelpInputs<'_>) -> Option<String> {
+    identity_list_with(inputs, PREFERENCE_LINE)
+}
+
+/// [`identity_list`] with `preference` as its preference line.
+fn identity_list_with(inputs: &PlacementHelpInputs<'_>, preference: &str) -> Option<String> {
     let listed = help_rows(inputs);
     if listed.is_empty() {
         return None;
@@ -919,7 +946,7 @@ fn identity_list(inputs: &PlacementHelpInputs<'_>) -> Option<String> {
         shown += 1;
     }
     let mut text = format!(
-        "Remote placement (experimental): machines exposed to this backend:\n{PREFERENCE_LINE}\n{lines}"
+        "Remote placement (experimental): machines exposed to this backend:\n{preference}\n{lines}"
     );
     if shown < listed.len() {
         let _ = writeln!(

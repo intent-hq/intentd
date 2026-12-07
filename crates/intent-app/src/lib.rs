@@ -16,6 +16,11 @@ use std::future::Future;
 
 use intent_services::Services;
 
+pub mod agents;
+pub mod resume;
+pub mod shutdown;
+pub mod tenant;
+
 /// Workspace transfer (plan, export, import), re-exported for the daemon and
 /// its integration tests.
 pub use intent_svc_transfer as transfer;
@@ -73,6 +78,15 @@ pub trait StartupExt {
     /// machine is needed.
     fn configure_remote_machines(&self, tailcat_bin: Option<std::path::PathBuf>);
 
+    /// Keep the local runner, which gives isolated agents their own
+    /// checkout on this computer, under `data_dir` (regular daemons only).
+    fn configure_local_runner(&self, data_dir: &std::path::Path);
+
+    /// Orchestrator mode: own machine links through store leases, so any
+    /// process of the tenant can hold any link. The desktop never calls it
+    /// and keeps owning every link it dials.
+    fn use_leased_link_ownership(&self);
+
     /// Start the connector to every exposed machine that may still run this
     /// backend's agents, so it reconnects in the background and claims them.
     fn resume_exposed_machines(&self) -> impl Future<Output = Vec<String>> + Send;
@@ -85,6 +99,14 @@ impl StartupExt for Services {
 
     fn configure_remote_machines(&self, tailcat_bin: Option<std::path::PathBuf>) {
         intent_svc_remote::RemoteServicesExt::configure_remote_machines(self, tailcat_bin);
+    }
+
+    fn configure_local_runner(&self, data_dir: &std::path::Path) {
+        intent_svc_remote::RemoteServicesExt::configure_local_runner(self, data_dir);
+    }
+
+    fn use_leased_link_ownership(&self) {
+        intent_svc_remote::RemoteServicesExt::use_leased_link_ownership(self);
     }
 
     fn resume_exposed_machines(&self) -> impl Future<Output = Vec<String>> + Send {

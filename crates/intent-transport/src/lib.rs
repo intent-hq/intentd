@@ -8,22 +8,28 @@
 pub use intent_core::Result;
 pub use intent_services::Services;
 
+pub use agent_rpc::LoopbackAgentRpc;
 pub use auth::{
-    generate_token, get_or_create_token, hash_token, AsyncTokenStore, FileTokenStore, TokenStore,
+    generate_token, get_or_create_token, hash_token, AsyncTokenStore, FileTokenStore,
+    SecretTokenStore, TokenStore,
 };
+pub use connection_set::{ConnectionGuard, ConnectionHook, ConnectionSet};
 pub use context::{
     current_caller, is_tcp_connection, with_caller, with_connection_context, with_request_context,
     Caller,
 };
 pub use control::{
-    FileWatchStatus, IdleUpdateCheckStatus, RemoteLinks, SystemControl, SystemStatus,
+    FileWatchStatus, IdleUpdateCheckStatus, LoadAverage, RemoteLinks, SystemControl, SystemStatus,
 };
+pub use drafts::handle_frame as drafts_fast_path;
 pub use host_env::{
     detect_has_display, detect_host_environment, local_hostname, pretty_hostname, HostEnvironment,
 };
 pub use invite::InviteLinkResolver;
 #[cfg(windows)]
 pub use listener::pipe_name_for_socket_path;
+#[cfg(unix)]
+pub use listener::{bind_uds, serve_bound_uds_with_connections, serve_uds_with_connections};
 pub use listener::{serve_uds, serve_uds_with_reverse};
 pub use protocol::{MAX_INBOUND_MESSAGE_BYTES, MAX_OUTBOUND_MESSAGE_BYTES, PROTOCOL_VERSION};
 pub use reverse::{
@@ -43,6 +49,11 @@ pub use ws::{
     GuestConnectionLimits, SharedGuestLimits, WsApiServer, WsOptions, GUEST_CAP_RETRY_AFTER_SECS,
 };
 
+/// This crate's version, which ships in `intentd`'s release-plz version
+/// group: what `client.hello` advertises for a composition without its own
+/// daemon binary version.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Source commit embedded at build time, when the build environment can identify it.
 pub const BUILD_COMMIT: Option<&str> = option_env!("INTENTD_EMBEDDED_BUILD_COMMIT");
 
@@ -58,13 +69,17 @@ fn disable_node_compile_cache() {
 }
 
 mod accept_backoff;
+pub mod agent_rpc;
 mod agent_workers;
+mod app_conn;
 pub mod auth;
+mod backends;
 pub(crate) mod browser;
 pub mod catalog;
 mod client;
 mod conflate;
 mod conn;
+pub mod connection_set;
 pub mod context;
 pub mod control;
 mod drafts;
@@ -81,9 +96,11 @@ mod panic_guard;
 mod plain_folder_gate;
 mod presence;
 mod private_output;
+pub mod request_role;
 mod retired_gate;
 pub use private_output::OutboundFrame;
 mod protocol;
+pub mod replica_gate;
 pub mod reverse;
 pub mod router;
 pub(crate) mod rpc_limit;

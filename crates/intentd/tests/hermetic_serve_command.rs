@@ -414,3 +414,100 @@ fn pty_wrapper_always_pins_resume_off() {
         assert_eq!(cmd.get_env(RESUME), Some(OsStr::new("off")), "{preset:?}");
     }
 }
+
+const RUNNER_GIT_CONFIG: [&str; 2] = ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"];
+
+#[test]
+fn both_constructors_drop_the_runners_git_config() {
+    for fixed in [false, true] {
+        let dir = common::test_tempdir("serve-contract-git-config-");
+        let cmd = fixture_command(dir.path(), fixed);
+        for key in RUNNER_GIT_CONFIG {
+            assert_eq!(explicit_env(&cmd, key), EnvSetting::Removed, "{key}");
+        }
+    }
+}
+
+#[test]
+fn test_owned_git_config_survives_a_later_identity_reset() {
+    let dir = common::test_tempdir("serve-contract-git-config-owned-");
+    let mut cmd = fixture_command(dir.path(), false);
+    cmd.env("GIT_CONFIG_PARAMETERS", "'protocol.file.allow=always'")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "user.name")
+        .env("GIT_CONFIG_VALUE_0", "Fixture");
+    common::hermetic_fixture_identity(&mut cmd, dir.path());
+    for (key, value) in [
+        ("GIT_CONFIG_PARAMETERS", "'protocol.file.allow=always'"),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "user.name"),
+        ("GIT_CONFIG_VALUE_0", "Fixture"),
+    ] {
+        assert_eq!(
+            explicit_env(&cmd, key),
+            EnvSetting::Set(OsStr::new(value)),
+            "{key}"
+        );
+    }
+}
+
+/// Set only in the child the parent test starts.
+const GIT_CONFIG_CHILD: &str = "INTENTD_GIT_CONFIG_CONTRACT_CHILD";
+
+#[test]
+fn numbered_git_config_in_the_runners_environment_is_dropped() {
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &common::exact_test_name(module_path!(), "runner_with_numbered_git_config"),
+            "--test-threads=1",
+        ])
+        .env(GIT_CONFIG_CHILD, "1")
+        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_0", "credential.helper")
+        .env("GIT_CONFIG_VALUE_0", "inherited")
+        .env("GIT_CONFIG_KEY_1", "user.name")
+        .env("GIT_CONFIG_VALUE_1", "inherited")
+        .status()
+        .unwrap();
+    assert!(status.success(), "the child's contract failed: {status}");
+}
+
+/// Run by the parent test in a child whose environment has the pairs; a
+/// no-op otherwise.
+#[test]
+fn runner_with_numbered_git_config() {
+    if std::env::var_os(GIT_CONFIG_CHILD).is_none() {
+        return;
+    }
+    let dir = common::test_tempdir("serve-contract-git-config-numbered-");
+    let mut cmd = fixture_command(dir.path(), false);
+    cmd.env("GIT_CONFIG_KEY_1", "user.email");
+    common::hermetic_fixture_identity(&mut cmd, dir.path());
+    for key in [
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "GIT_CONFIG_VALUE_1",
+    ] {
+        assert_eq!(explicit_env(&cmd, key), EnvSetting::Removed, "{key}");
+    }
+    assert_eq!(
+        explicit_env(&cmd, "GIT_CONFIG_KEY_1"),
+        EnvSetting::Set(OsStr::new("user.email"))
+    );
+}
+
+#[test]
+fn pty_wrapper_drops_the_runners_git_config() {
+    let dir = common::test_tempdir("pty-git-config-contract-");
+    let mut cmd = portable_pty::CommandBuilder::new("never-executed");
+    // The builder snapshots the environment, so a preset value is what an
+    // inherited one looks like.
+    for key in RUNNER_GIT_CONFIG {
+        cmd.env(key, "inherited");
+    }
+    common::hermetic_pty_fixture_identity(&mut cmd, dir.path());
+    for key in RUNNER_GIT_CONFIG {
+        assert_eq!(cmd.get_env(key), None, "{key}");
+    }
+}

@@ -9,12 +9,14 @@
 //! `agent:stream:end` is emitted per turn — `complete` and `error` both map to it
 //! (PROTOCOL §7).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use intent_acp::callback_registration::{CallbackClient, CallbackQuery, CallbackToolRoutes};
+use intent_acp::control_marker::LeadingDirectiveFilter;
 use intent_acp::session::{
     self, ContentBlock, InitializeResponse, MappedToolCall, MappedUpdate, McpServer, Meta,
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
@@ -248,7 +250,11 @@ pub(crate) fn prompt_auth_required_turn_error(err: &Error) -> bool {
 /// contract as [`PROMPT_AUTH_REQUIRED_PREFIX`].
 pub(crate) const LOAD_AUTH_REQUIRED_PREFIX: &str = "session/load: provider \"";
 
-/// Whether a resume failure is the auth-required `session/load` mapping.
+/// [`LOAD_AUTH_REQUIRED_PREFIX`] for an agent reopened with `session/resume`.
+pub(crate) const RESUME_AUTH_REQUIRED_PREFIX: &str = "session/resume: provider \"";
+
+/// Whether a resume failure is the auth-required `session/load` or
+/// `session/resume` mapping.
 /// `AgentManager::start_session` propagates such a failure instead of
 /// falling through to recreate (PR #1650 review): the provider just said it
 /// is not logged in, and for claude-code the recreate's `session/new` can
@@ -258,7 +264,8 @@ pub(crate) fn load_auth_required_error(err: &Error) -> bool {
     if let Error::ExecutionAuthorization { source, .. } = err {
         return load_auth_required_error(source);
     }
-    matches!(err, Error::InvalidParams(msg) if msg.starts_with(LOAD_AUTH_REQUIRED_PREFIX))
+    matches!(err, Error::InvalidParams(msg)
+        if msg.starts_with(LOAD_AUTH_REQUIRED_PREFIX) || msg.starts_with(RESUME_AUTH_REQUIRED_PREFIX))
 }
 
 /// Debounce before the self-healing resume that [`enroll_suspend_interrupted_turn`]
@@ -501,6 +508,95 @@ struct Transcript {
     /// Whether this turn's first provider output was already reported to
     /// the shared quota cache (once per turn, off the per-chunk path).
     provider_output_seen: bool,
+    /// `toolCallId`s that already reached a terminal status this turn, so
+    /// the usage-stats tally (§5.36 `toolCalls`) counts each call once.
+    terminal_tool_calls: HashSet<String>,
+    /// Latest `diff` line counts per `toolCallId` (§5.36 `linesAdded`).
+    edit_lines: HashMap<String, session::EditLines>,
+    /// `toolCallId`s whose first terminal status was `completed`: only
+    /// their edits count as lines written.
+    succeeded_tool_calls: HashSet<String>,
+    /// This turn's terminal tool-call tally, shared with the live-turn slot
+    /// and claimed once into the usage-stats bucket (§5.36).
+    pub(crate) tool_tally: ToolTallyCell,
+    /// Block indices whose heavy body was staged mid-turn under
+    /// [`message_id`](Self::message_id) (0109): such a block cannot move to
+    /// another row at a steer split.
+    prestaged: BTreeSet<usize>,
+    /// Holds the start of each assistant text block until it is known not
+    /// to be a Codex `::browser-complete{…}` directive (intent#10267).
+    leading_directive: LeadingDirectiveFilter,
+}
+
+/// Tool calls that reached a terminal status in one turn (§5.36): `total`
+/// counts each call id once, at its first `completed` or `error`; `failed`
+/// is the subset whose first terminal status was `error`. `lines_added` /
+/// `lines_deleted` sum the latest `diff` content of the calls that
+/// completed: agents edit files with their own tools, so these diffs are
+/// the record of the code they wrote.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ToolCallTally {
+    pub(crate) total: u64,
+    pub(crate) failed: u64,
+    pub(crate) lines_added: u64,
+    pub(crate) lines_deleted: u64,
+}
+
+impl ToolCallTally {
+    pub(crate) fn is_zero(self) -> bool {
+        self.total == 0 && self.lines_added == 0 && self.lines_deleted == 0
+    }
+}
+
+/// One turn's tool-call tally plus whether a writer already claimed it
+/// (§5.36). The turn's `Transcript` and its live-turn slot hold clones of
+/// the same cell, so the claim outlives either one: whichever writer claims
+/// first (turn end, wake, append failure, interrupt flush) records the
+/// tally, and every later claim — even after the slot is removed — gets
+/// zero.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ToolTallyCell(Arc<std::sync::Mutex<(ToolCallTally, bool)>>);
+
+impl ToolTallyCell {
+    /// Count one call's first terminal status; ignored once claimed.
+    fn add(&self, failed: bool) {
+        if let Ok(mut state) = self.0.lock() {
+            if !state.1 {
+                state.0.total += 1;
+                if failed {
+                    state.0.failed += 1;
+                }
+            }
+        }
+    }
+
+    /// Replace the turn's edit line totals; ignored once claimed.
+    fn set_lines(&self, lines: session::EditLines) {
+        if let Ok(mut state) = self.0.lock() {
+            if !state.1 {
+                state.0.lines_added = lines.added;
+                state.0.lines_deleted = lines.deleted;
+            }
+        }
+    }
+
+    /// The tally so far, without claiming it.
+    #[cfg(test)]
+    pub(crate) fn peek(&self) -> ToolCallTally {
+        self.0.lock().map(|state| state.0).unwrap_or_default()
+    }
+
+    /// Take the tally for the one writer that records it: the first call
+    /// returns it, every later call returns zero.
+    pub(crate) fn claim(&self) -> ToolCallTally {
+        match self.0.lock() {
+            Ok(mut state) if !state.1 => {
+                state.1 = true;
+                state.0
+            }
+            _ => ToolCallTally::default(),
+        }
+    }
 }
 
 /// Cap on Markdown image references examined per text block — bounds both
@@ -544,6 +640,12 @@ impl Transcript {
             media_scan_pos: 0,
             media_refs_seen: 0,
             provider_output_seen: false,
+            terminal_tool_calls: HashSet::new(),
+            edit_lines: HashMap::new(),
+            succeeded_tool_calls: HashSet::new(),
+            tool_tally: ToolTallyCell::default(),
+            prestaged: BTreeSet::new(),
+            leading_directive: LeadingDirectiveFilter::default(),
         }
     }
 
@@ -655,13 +757,46 @@ impl Transcript {
     /// every consecutive chunk of the same kind, so they share one block id. A
     /// thought↔text switch (either direction) flushes the open block first, so
     /// the returned index names the freshly opened one.
-    fn push_chunk(&mut self, t: &str, thought: bool) -> usize {
+    ///
+    /// Assistant text first passes the leading-directive filter: the returned
+    /// text is what was appended (and must be streamed), `None` while the
+    /// block start is held back.
+    fn push_chunk<'a>(&mut self, t: &'a str, thought: bool) -> (usize, Option<Cow<'a, str>>) {
         if thought != self.pending_thought {
             self.flush_text();
             self.pending_thought = thought;
         }
-        self.text.push_str(t);
-        self.blocks.len()
+        let visible = if thought {
+            Some(Cow::Borrowed(t))
+        } else {
+            self.leading_directive.push(t)
+        };
+        if let Some(visible) = &visible {
+            self.text.push_str(visible);
+        }
+        (self.blocks.len(), visible)
+    }
+
+    /// Release text the leading-directive filter still holds (a block
+    /// boundary or the turn end is next) into the pending buffer. Returns the
+    /// released text so the caller can stream it.
+    /// Text the leading-directive filter holds that an interrupt now would
+    /// keep. Never part of [`snapshot_blocks`](Self::snapshot_blocks): a
+    /// subscriber seeded with it would de-duplicate the later stream wrongly.
+    fn held_text(&self) -> Option<String> {
+        if self.pending_thought {
+            return None;
+        }
+        self.leading_directive.held_text().map(str::to_owned)
+    }
+
+    fn release_held_text(&mut self) -> Option<String> {
+        if self.pending_thought || !self.leading_directive.is_holding() {
+            return None;
+        }
+        let released = self.leading_directive.finish()?;
+        self.text.push_str(&released);
+        Some(released)
     }
 
     /// Push a non-text passthrough content block, stamping its id; returns its
@@ -691,6 +826,8 @@ impl Transcript {
     /// [`probe_new_images`](Self::probe_new_images) resolved for it (§7.1),
     /// omitted when nothing resolved — and the per-block scan state resets.
     fn flush_text(&mut self) {
+        self.release_held_text();
+        self.leading_directive.reset();
         if !self.text.is_empty() {
             let index = self.blocks.len();
             let id = self.block_id(index);
@@ -835,8 +972,25 @@ impl Transcript {
         // can never leak into the set.
         if completed {
             self.open_tool_calls.remove(&tc.tool_call_id);
+            // Usage stats (§5.36): count the call at its FIRST terminal
+            // status only — a repeated `completed`, or `error` then
+            // `completed`, never counts again.
+            if self.terminal_tool_calls.insert(tc.tool_call_id.clone()) {
+                self.tool_tally.add(tc.status == "error");
+                if tc.status == "completed" {
+                    self.succeeded_tool_calls.insert(tc.tool_call_id.clone());
+                }
+            }
         } else {
             self.open_tool_calls.insert(tc.tool_call_id.clone());
+        }
+        if let Some(lines) = tc.edit_lines {
+            self.edit_lines.insert(tc.tool_call_id.clone(), lines);
+        }
+        if (completed || tc.edit_lines.is_some())
+            && self.succeeded_tool_calls.contains(&tc.tool_call_id)
+        {
+            self.tool_tally.set_lines(self.succeeded_edit_lines());
         }
         if completed {
             if let Some(output) = &tc.output {
@@ -947,6 +1101,18 @@ impl Transcript {
         self.blocks[i].get("name").and_then(Value::as_str)
     }
 
+    /// Sum of the latest edit line counts of the calls that completed.
+    fn succeeded_edit_lines(&self) -> session::EditLines {
+        let mut sum = session::EditLines::default();
+        for id in &self.succeeded_tool_calls {
+            if let Some(lines) = self.edit_lines.get(id) {
+                sum.added += lines.added;
+                sum.deleted += lines.deleted;
+            }
+        }
+        sum
+    }
+
     /// The input the §7.1 registry claim's input-shape gate may inspect for
     /// `tc` (intent-hq/intent#4491): the update's own input when it carries
     /// one (the freshest — `record_tool` is about to replace the block input
@@ -970,6 +1136,122 @@ impl Transcript {
     fn into_blocks(mut self) -> Vec<Value> {
         self.flush_text();
         self.blocks
+    }
+
+    /// Where a steer may close the assistant row (PROTOCOL §5.5 "Steering a
+    /// running turn"): every finished block stays in the current row, in
+    /// order. A tool call that is still running moves to the next row with
+    /// its result and proposal blocks, so its later updates patch that row.
+    /// A call the provider abandoned stays open for the rest of the turn, so
+    /// moving every block after it would move the work done since then too.
+    /// `None` when a block that would move was staged mid-turn (its body is
+    /// stored under the current id). Flushes pending text so it belongs to
+    /// the current row.
+    fn split_point(&mut self) -> Option<SplitPlan> {
+        self.flush_text();
+        let mut moved: Vec<usize> = self
+            .open_tool_calls
+            .iter()
+            .flat_map(|id| {
+                [
+                    self.tool_use_index.get(id),
+                    self.tool_result_index.get(id),
+                    self.proposal_index.get(id),
+                ]
+            })
+            .flatten()
+            .copied()
+            .collect();
+        moved.sort_unstable();
+        moved.dedup();
+        if moved.iter().any(|i| self.prestaged.contains(i)) {
+            return None;
+        }
+        Some(SplitPlan {
+            moved,
+            payload_moves: Vec::new(),
+        })
+    }
+
+    /// Continue the turn under `next_id` with the blocks `plan` moves,
+    /// re-stamped `{next_id}:{index}`. Returns the old id and the finished
+    /// blocks, which keep their ids (the caller persists them under the old
+    /// id). Clears [`prestaged`](Self::prestaged) and records in `plan` where
+    /// each staged block now sits in the closed row.
+    fn split_off_at(&mut self, plan: &mut SplitPlan, next_id: String) -> (String, Vec<Value>) {
+        let moved_at: HashMap<usize, usize> = plan
+            .moved
+            .iter()
+            .enumerate()
+            .map(|(new, &old)| (old, new))
+            .collect();
+        let blocks = std::mem::take(&mut self.blocks);
+        let mut kept = Vec::with_capacity(blocks.len() - moved_at.len());
+        let mut moved = Vec::with_capacity(moved_at.len());
+        for (index, block) in blocks.into_iter().enumerate() {
+            if moved_at.contains_key(&index) {
+                moved.push(block);
+            } else {
+                if self.prestaged.contains(&index) && index != kept.len() {
+                    plan.payload_moves.push((index, kept.len()));
+                }
+                kept.push(block);
+            }
+        }
+        self.prestaged.clear();
+        let old_id = std::mem::replace(&mut self.message_id, next_id);
+        for index in [
+            &mut self.tool_use_index,
+            &mut self.tool_result_index,
+            &mut self.proposal_index,
+        ] {
+            index.retain(|_, i| match moved_at.get(i) {
+                Some(&new) => {
+                    *i = new;
+                    true
+                }
+                None => false,
+            });
+        }
+        for mut block in moved {
+            let id = self.block_id(self.blocks.len());
+            if let Some(obj) = block.as_object_mut() {
+                obj.insert("id".to_string(), Value::String(id));
+            }
+            self.blocks.push(block);
+        }
+        (old_id, kept)
+    }
+
+    /// The state [`split_off_at`](Self::split_off_at) rewrites, so
+    /// [`restore_split`](Self::restore_split) can undo it exactly.
+    fn split_state(&self) -> SplitState {
+        SplitState {
+            message_id: self.message_id.clone(),
+            blocks: self.blocks.clone(),
+            tool_use_index: self.tool_use_index.clone(),
+            tool_result_index: self.tool_result_index.clone(),
+            proposal_index: self.proposal_index.clone(),
+            prestaged: self.prestaged.clone(),
+        }
+    }
+
+    /// Undo [`split_off_at`](Self::split_off_at) when the closed row could not
+    /// be stored. Nothing routes into the transcript in between.
+    fn restore_split(&mut self, saved: SplitState) {
+        self.message_id = saved.message_id;
+        self.blocks = saved.blocks;
+        self.tool_use_index = saved.tool_use_index;
+        self.tool_result_index = saved.tool_result_index;
+        self.proposal_index = saved.proposal_index;
+        self.prestaged = saved.prestaged;
+    }
+
+    /// [`split_point`](Self::split_point) then [`split_off_at`](Self::split_off_at).
+    #[cfg(test)]
+    fn split_off(&mut self, next_id: String) -> Option<(String, Vec<Value>)> {
+        let mut plan = self.split_point()?;
+        Some(self.split_off_at(&mut plan, next_id))
     }
 
     /// A non-consuming snapshot of the coalesced blocks AS THEY STAND mid-turn
@@ -1127,6 +1409,46 @@ pub(crate) fn replay_to_messages(notes: &[IncomingNotification]) -> Vec<Replayed
 /// `session/prompt` turn streams so a `chat.subscribe` arriving mid-turn can
 /// reconstruct the in-flight message; cleared (by [`LiveTurnGuard`] and on the
 /// happy path before `stream:end`) once the turn's message is persisted.
+/// One streamed chunk as [`Services::publish_chunk_events`] publishes it.
+struct ChunkEvent<'a> {
+    content: Value,
+    /// The accumulated text, for `textOffset`; `None` for non-text blocks.
+    text: Option<&'a str>,
+    block_index: usize,
+    block_type: &'a str,
+    media: Option<Map<String, Value>>,
+}
+
+/// Which blocks a steer split moves to the next row (indices, ascending),
+/// and how the closed row's staged bodies shift: `(old, new)` block ordinals,
+/// filled by [`Transcript::split_off_at`].
+#[derive(Debug, Default)]
+struct SplitPlan {
+    moved: Vec<usize>,
+    payload_moves: Vec<(usize, usize)>,
+}
+
+/// [`Transcript`] state saved across a steer split's write.
+struct SplitState {
+    message_id: String,
+    blocks: Vec<Value>,
+    tool_use_index: HashMap<String, usize>,
+    tool_result_index: HashMap<String, usize>,
+    proposal_index: HashMap<String, usize>,
+    prestaged: BTreeSet<usize>,
+}
+
+/// The closed row of a steer split, kept on the live slot until it is stored.
+#[derive(Clone, Debug)]
+pub(crate) struct SplitPrefix {
+    pub(crate) message_id: String,
+    pub(crate) blocks: Vec<Value>,
+    pub(crate) metadata: Value,
+    pub(crate) created_at: String,
+    /// Staged bodies to move with their blocks: `(old, new)` ordinals.
+    pub(crate) payload_moves: Vec<(usize, usize)>,
+}
+
 #[derive(Clone)]
 pub(crate) struct LiveTurn {
     pub(crate) message_id: String,
@@ -1136,6 +1458,9 @@ pub(crate) struct LiveTurn {
     /// whether the `AgentLite` live-preview derivation clips the trailing
     /// partial line.
     pub(crate) final_text_block_open: bool,
+    /// RFC-3339 wall-clock start of the turn, stamped as `turnStartedAt` on
+    /// the row an interrupt flush persists (PROTOCOL §7.4).
+    pub(crate) started_at: String,
     /// RFC-3339 timestamp of the most recent stream event observed for this
     /// turn (STAB-125): set when the slot opens and refreshed on every
     /// [`update_live_turn`](Services::update_live_turn), so pollers can tell a
@@ -1170,6 +1495,33 @@ pub(crate) struct LiveTurn {
     /// Reset by [`pin_live_turn`](Services::pin_live_turn): a fresh pin means a
     /// fresh flush attempt is in flight.
     pub(crate) flush_failed: bool,
+    /// A steer split's closed row while it is being stored (PROTOCOL §5.5):
+    /// the slot already carries the continued row, so an interrupt flush in
+    /// that window stores this prefix first and nothing is lost.
+    pub(crate) pending_prefix: Option<SplitPrefix>,
+    /// The turn's terminal tool-call tally (§5.36) as of the last
+    /// [`update_live_turn`](Services::update_live_turn). Survives the
+    /// `worker.abort()` that drops the `Transcript`, so the interrupt flush
+    /// that persists the interrupted row can record it — once, only when
+    /// that flush is the one that appended the row.
+    pub(crate) tool_tally: ToolTallyCell,
+    /// Assistant text the leading-directive filter still holds
+    /// (intent#10267). Kept out of [`blocks`](Self::blocks), which subscribers
+    /// read; only the interrupt flush appends it.
+    pub(crate) held_text: Option<String>,
+}
+
+impl LiveTurn {
+    /// Append [`held_text`](Self::held_text) as the next text block. Held
+    /// text always starts a block, so it never extends an earlier one.
+    fn append_held_text(&mut self) {
+        if let Some(text) = self.held_text.take() {
+            let id = format!("{}:{}", self.message_id, self.blocks.len());
+            self.blocks
+                .push(json!({ "type": "text", "id": id, "text": text }));
+            self.final_text_block_open = true;
+        }
+    }
 }
 
 /// What [`flush_pinned_turn_on_interruption`](Services::flush_pinned_turn_on_interruption)
@@ -1315,13 +1667,122 @@ pub(crate) const ACTIVITY_THROTTLE: std::time::Duration = std::time::Duration::f
 /// writer observe the same state.
 pub(crate) type LiveTurns = Arc<Mutex<HashMap<AgentId, LiveTurn>>>;
 
-/// Per-agent latest context-window occupancy from ACP `usage_update`
-/// (intent-hq/intent#3797): latest-wins per live session, in-memory only —
-/// never a token-tally input, dropped with the session on delete and on
-/// daemon restart. Shared across [`Services`] clones so the notification
-/// writer and the `agent.get`/`agent.list` projection overlay observe the
-/// same state.
-pub(crate) type ContextUsages = Arc<Mutex<HashMap<AgentId, ContextUsage>>>;
+/// One agent's context state: the latest ACP `usage_update` occupancy
+/// (intent-hq/intent#3797) and whether its adapter advertised a `compact`
+/// command (intent-hq/intent#10787).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct AgentContextState {
+    pub(crate) usage: Option<ContextUsage>,
+    pub(crate) compactable: bool,
+    /// The agent's latest compaction (in memory only).
+    pub(crate) compaction: Option<crate::agent_manager::compaction::CompactionTracker>,
+    /// `agent:updated` rate state (§6.5): a prompt turn is running, the last
+    /// context emit, and a change held back by the in-turn rate.
+    pub(crate) turn_open: bool,
+    pub(crate) last_emit: Option<std::time::Instant>,
+    pub(crate) emit_pending: bool,
+}
+
+/// While a turn runs, at most one context `agent:updated` per agent in this
+/// window; the value current at turn end is always emitted (§6.5).
+pub(crate) const CONTEXT_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl AgentContextState {
+    /// Whether a context change may be emitted at `now`: always outside a
+    /// turn; inside one, once per [`CONTEXT_EMIT_INTERVAL`] (a held-back
+    /// change is marked pending). Records the emit.
+    pub(crate) fn take_emit(&mut self, now: std::time::Instant) -> bool {
+        if self.turn_open
+            && self
+                .last_emit
+                .is_some_and(|at| now.duration_since(at) < CONTEXT_EMIT_INTERVAL)
+        {
+            self.emit_pending = true;
+            return false;
+        }
+        self.emit_pending = false;
+        self.last_emit = Some(now);
+        true
+    }
+
+    /// Close the turn window at `now`. Returns whether a held-back change
+    /// must be emitted now (and records that emit).
+    pub(crate) fn end_turn(&mut self, now: std::time::Instant) -> bool {
+        self.turn_open = false;
+        if !self.emit_pending {
+            return false;
+        }
+        self.emit_pending = false;
+        self.last_emit = Some(now);
+        true
+    }
+}
+
+/// Closes the context-emit turn window on any exit of the prompt turn
+/// (including an aborted worker) and flushes a held-back change.
+pub(crate) struct ContextTurnGuard {
+    services: Services,
+    agent_id: AgentId,
+}
+
+impl Drop for ContextTurnGuard {
+    fn drop(&mut self) {
+        if !self.services.end_context_turn(&self.agent_id) {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let services = self.services.clone();
+        let agent_id = self.agent_id.clone();
+        drop(intent_core::spawn_daemon(async move {
+            services.emit_context_state(&agent_id).await;
+        }));
+    }
+}
+
+/// Per-agent context state, latest-wins — never a token-tally input. A
+/// write-through cache of the `agent_context_usage` table (hydrated at
+/// startup), so it survives a daemon restart. Shared across [`Services`]
+/// clones so the notification writer and the `agent.get`/`agent.list`
+/// projection overlay observe the same state.
+pub(crate) type ContextUsages = Arc<Mutex<HashMap<AgentId, AgentContextState>>>;
+
+/// `usage` with `cacheExpiresAt` / `cacheLifetimeMs` for the agent's provider
+/// and model (intent-hq/intent#10787).
+pub(crate) fn with_cache_expiry(
+    mut usage: ContextUsage,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> ContextUsage {
+    if let Some(lifetime) = intent_providers::cache_lifetime(provider.unwrap_or_default(), model) {
+        let lifetime_ms = u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX);
+        usage.cache_expires_at = intent_core::iso_plus_ms(&usage.updated_at, lifetime_ms);
+        usage.cache_lifetime_ms = Some(lifetime_ms);
+    } else {
+        usage.cache_expires_at = None;
+        usage.cache_lifetime_ms = None;
+    }
+    usage
+}
+
+fn context_state_row(
+    agent_id: &AgentId,
+    state: &AgentContextState,
+) -> intent_store::AgentContextUsageRow {
+    intent_store::AgentContextUsageRow {
+        agent_id: agent_id.clone(),
+        usage: state
+            .usage
+            .as_ref()
+            .map(|u| intent_store::StoredContextUsage {
+                used: u.used,
+                size: u.size,
+                updated_at: u.updated_at.clone(),
+            }),
+        compactable: state.compactable,
+    }
+}
 
 /// Per-agent silent tail (ms of `session/update` silence before the prompt
 /// resolved) of the most recently ended turn (intent-hq/monorepo#2669):
@@ -1485,6 +1946,21 @@ pub(crate) type TruncationRedrives = Arc<Mutex<HashMap<AgentId, u32>>>;
 /// [`Services`] clones.
 pub(crate) type PendingTruncationRedrives = Arc<Mutex<std::collections::HashSet<AgentId>>>;
 
+/// One agent's unwatched background job reminders: the jobs
+/// (`{generation}/{asyncTaskId}`) it was already reminded about, the
+/// reminder the turn worker injects next, and whether the turn now ending is
+/// a reminder turn (it never arms another, so reminders cannot loop).
+#[derive(Debug, Default)]
+pub(crate) struct BackgroundJobReminderState {
+    reminded: HashSet<String>,
+    armed: Option<String>,
+    reminder_turn: bool,
+}
+
+/// Per-agent [`BackgroundJobReminderState`]. In-memory only: after a restart
+/// the provider and its jobs are gone. Shared across [`Services`] clones.
+pub(crate) type BackgroundJobReminders = Arc<Mutex<HashMap<AgentId, BackgroundJobReminderState>>>;
+
 /// Max consecutive suspected-truncation auto-redrives per stall episode
 /// (intent-hq/monorepo#2863): the 1st–3rd back-to-back truncated turns each
 /// get a system nudge; past the cap the turn falls through to today's
@@ -1532,6 +2008,84 @@ impl Drop for LiveTurnGuard<'_> {
             slots.remove(&self.agent_id);
         }
     }
+}
+
+/// The turn's wall-clock window, stamped on every assistant row a turn
+/// persists (PROTOCOL §7.4). `ended_at` is also the row's own timestamp.
+/// The `agent:idle` `unwatchedBackgroundJobs` stamp: `[{ asyncTaskId, name? }]`.
+fn stamp_unwatched_background_jobs(data: &mut Value, jobs: &[crate::agent_workers::RunningWorker]) {
+    data["unwatchedBackgroundJobs"] = jobs
+        .iter()
+        .map(|job| {
+            let mut entry = json!({ "asyncTaskId": job.async_task_id });
+            if let Some(name) = &job.name {
+                entry["name"] = json!(name);
+            }
+            entry
+        })
+        .collect();
+}
+
+/// The `agent:idle` fields that describe the turn that just ended. Nothing
+/// can recompute them later, so the interim-skip marker stores a copy and
+/// the queue-retraction rebuild stamps it back. One serde shape writes and
+/// reads them: a field added here reaches both the live idle and its rebuild.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IdleTurnFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) finish_reason: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_response_summary: Option<String>,
+    /// Advisory truncation signal (intent-hq/monorepo#2669); present only on
+    /// a suspected-truncated turn, with `suspectedTruncated: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) silent_tail_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) suspected_truncated: Option<bool>,
+    /// A no-op harness wake (intent-hq/monorepo#3262); omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) empty_wake_response: bool,
+}
+
+impl IdleTurnFields {
+    /// Read the turn fields back out of a payload built by
+    /// [`Services::idle_payload`] (it carries `reason`). `None` for an idle
+    /// rebuilt from the session row at boot or watch registration: it knows
+    /// no turn, so a stored copy must survive it. Malformed fields read as
+    /// none.
+    pub(crate) fn from_idle_payload(data: &Value) -> Option<Self> {
+        data.get("reason")?.as_str()?;
+        Some(<Self as serde::Deserialize>::deserialize(data).unwrap_or_default())
+    }
+
+    fn stamp(&self, data: &mut Value) {
+        if let (Value::Object(target), Ok(Value::Object(fields))) =
+            (data, serde_json::to_value(self))
+        {
+            target.extend(fields);
+        }
+    }
+}
+
+/// Inputs to [`Services::idle_payload`] that differ per emit site.
+pub(crate) struct IdlePayloadInput<'a> {
+    /// `stream_complete`, `harness_wake_complete` or `queue_retraction`.
+    pub(crate) reason: &'a str,
+    pub(crate) turn: &'a IdleTurnFields,
+    /// The session row; `None` when the lookup failed (the identity and
+    /// report fields are then omitted, never an error).
+    pub(crate) session: Option<&'a intent_store::AgentSessionSummary>,
+    /// `false` drops the completion report keys (a stale-report rebuild,
+    /// monorepo#2532 Gap B).
+    pub(crate) include_report: bool,
+    /// Background jobs still unwatched after their reminder; omitted when
+    /// `None` or empty.
+    pub(crate) unwatched_jobs: Option<&'a [crate::agent_workers::RunningWorker]>,
+}
+
+fn turn_timing_metadata(started_at: &str, ended_at: &str) -> Value {
+    json!({ "turnStartedAt": started_at, "turnEndedAt": ended_at })
 }
 
 /// Extract a `lastResponseSummary` for the `agent:idle` payload from the turn's
@@ -2160,6 +2714,13 @@ fn select_entry<'a>(
 ///   unknown field). The system prompt stays on the first-turn prepend fallback
 ///   because the pinned codex-acp adapter (1.9.0) ignores
 ///   `_meta.developerInstructions` (#479) — it is never moved into `_meta`.
+/// - antigravity: `{ "antigravity": { "systemPrompt": { "append": "<prompt>" } } }`
+///   on `session/new` only (non-blank prompt). agy 1.5.6 advertises
+///   `agentCapabilities._meta.antigravity.systemPrompt.append`, adds the text
+///   to its own system prompt, and keeps it on `session/load`, so a resume
+///   does not resend it.
+///
+/// `session_title` is `Some` exactly on `session/new`.
 fn build_session_meta(
     provider_id: &str,
     system_prompt: Option<&str>,
@@ -2209,6 +2770,16 @@ fn build_session_meta(
             let title = session_title.map(str::trim).filter(|t| !t.is_empty())?;
             let mut meta = Meta::new();
             meta.insert("sessionTitle".to_string(), Value::String(title.to_string()));
+            Some(meta)
+        }
+        "antigravity" => {
+            session_title?;
+            let prompt = system_prompt.map(str::trim).filter(|p| !p.is_empty())?;
+            let mut meta = Meta::new();
+            meta.insert(
+                "antigravity".to_string(),
+                serde_json::json!({ "systemPrompt": { "append": prompt } }),
+            );
             Some(meta)
         }
         _ => None,
@@ -2263,8 +2834,9 @@ impl Services {
         &self,
         agent_id: &AgentId,
         message_id: &str,
+        started_at: &str,
     ) -> LiveTurnGuard<'_> {
-        self.set_live_turn(agent_id, message_id, Vec::new());
+        self.insert_live_turn(agent_id, message_id, Vec::new(), true, started_at);
         LiveTurnGuard {
             live_turns: &self.live_turns,
             agent_id: agent_id.clone(),
@@ -2279,7 +2851,7 @@ impl Services {
     /// to simulate a snapshot whose final text block was closed by a non-text
     /// block boundary.
     pub fn set_live_turn(&self, agent_id: &AgentId, message_id: &str, blocks: Vec<Value>) {
-        self.insert_live_turn(agent_id, message_id, blocks, true);
+        self.insert_live_turn(agent_id, message_id, blocks, true, &now_iso());
     }
 
     /// Test seam: [`set_live_turn`](Self::set_live_turn) with the final text
@@ -2292,7 +2864,7 @@ impl Services {
         message_id: &str,
         blocks: Vec<Value>,
     ) {
-        self.insert_live_turn(agent_id, message_id, blocks, false);
+        self.insert_live_turn(agent_id, message_id, blocks, false, &now_iso());
     }
 
     fn insert_live_turn(
@@ -2301,6 +2873,7 @@ impl Services {
         message_id: &str,
         blocks: Vec<Value>,
         final_text_block_open: bool,
+        started_at: &str,
     ) {
         if let Ok(mut slots) = self.live_turns.lock() {
             slots.insert(
@@ -2309,10 +2882,14 @@ impl Services {
                     message_id: message_id.to_string(),
                     blocks,
                     final_text_block_open,
+                    started_at: started_at.to_string(),
                     last_activity_at: now_iso(),
                     last_activity_emit: None,
                     flush_pending: false,
                     flush_failed: false,
+                    pending_prefix: None,
+                    tool_tally: ToolTallyCell::default(),
+                    held_text: None,
                 },
             );
         }
@@ -2325,7 +2902,9 @@ impl Services {
         if let Ok(mut slots) = self.live_turns.lock() {
             if let Some(slot) = slots.get_mut(agent_id) {
                 slot.blocks = transcript.snapshot_blocks();
+                slot.held_text = transcript.held_text();
                 slot.final_text_block_open = transcript.final_text_block_open();
+                slot.tool_tally = transcript.tool_tally.clone();
                 slot.last_activity_at = now_iso();
             }
         }
@@ -2342,40 +2921,166 @@ impl Services {
 
     /// Record the latest context-window occupancy reported by an ACP
     /// `usage_update` for `agent_id` (intent-hq/intent#3797): latest-wins,
-    /// in-memory only — never folded into token tallies. `pub(crate)` so
-    /// in-crate tests can seed the registry without driving a stream.
-    pub(crate) fn record_context_usage(&self, agent_id: &AgentId, used: u64, size: u64) {
-        if let Ok(mut usages) = self.context_usages.lock() {
-            usages.insert(
-                agent_id.clone(),
-                ContextUsage {
-                    used,
-                    size,
-                    updated_at: now_iso(),
-                },
-            );
+    /// never folded into token tallies, and written through to the store so
+    /// it survives a restart (intent-hq/intent#10787).
+    pub(crate) async fn record_context_usage(&self, agent_id: &AgentId, used: u64, size: u64) {
+        let row = {
+            let Ok(mut states) = self.context_usages.lock() else {
+                return;
+            };
+            let state = states.entry(agent_id.clone()).or_default();
+            state.usage = Some(ContextUsage {
+                used,
+                size,
+                updated_at: now_iso(),
+                cache_expires_at: None,
+                cache_lifetime_ms: None,
+            });
+            context_state_row(agent_id, state)
+        };
+        self.persist_context_state(row).await;
+        self.note_compaction_usage(agent_id, used).await;
+        self.publish_context_state(agent_id).await;
+    }
+
+    /// Record whether the agent's adapter advertised a `compact` command in
+    /// its latest ACP `available_commands_update` (intent-hq/intent#10787).
+    /// Writes only on a change.
+    pub(crate) async fn record_compact_command(&self, agent_id: &AgentId, compactable: bool) {
+        let row = {
+            let Ok(mut states) = self.context_usages.lock() else {
+                return;
+            };
+            let state = states.entry(agent_id.clone()).or_default();
+            if state.compactable == compactable {
+                return;
+            }
+            state.compactable = compactable;
+            context_state_row(agent_id, state)
+        };
+        self.persist_context_state(row).await;
+        self.publish_context_state(agent_id).await;
+    }
+
+    async fn persist_context_state(&self, row: intent_store::AgentContextUsageRow) {
+        if let Err(e) = self.store.upsert_agent_context_usage(&row).await {
+            tracing::debug!(agent = %row.agent_id, error = %e, "persist context usage failed");
         }
     }
 
-    /// The latest recorded context-window occupancy for `agent_id`, or `None`
-    /// when no live `usage_update` has reported one (fresh session, daemon
-    /// restart). Read by the `AgentLite` service projection overlay.
+    /// Load every persisted context state into the registry (daemon
+    /// startup). Returns the number of agents loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error when the read fails.
+    pub async fn hydrate_context_usages(&self) -> Result<usize> {
+        let rows = self.store.list_agent_context_usages().await?;
+        let count = rows.len();
+        if let Ok(mut states) = self.context_usages.lock() {
+            for row in rows {
+                states.insert(
+                    row.agent_id,
+                    AgentContextState {
+                        usage: row.usage.map(|u| ContextUsage {
+                            used: u.used,
+                            size: u.size,
+                            updated_at: u.updated_at,
+                            cache_expires_at: None,
+                            cache_lifetime_ms: None,
+                        }),
+                        compactable: row.compactable,
+                        ..AgentContextState::default()
+                    },
+                );
+            }
+        }
+        Ok(count)
+    }
+
+    /// The latest recorded context-window occupancy for `agent_id`, without
+    /// the cache expiry (see [`with_cache_expiry`]), or `None` when no
+    /// report exists. Read by the `AgentLite` service projection overlay.
     pub(crate) fn context_usage_for(&self, agent_id: &AgentId) -> Option<ContextUsage> {
         self.context_usages
             .lock()
             .ok()
-            .and_then(|usages| usages.get(agent_id).cloned())
+            .and_then(|states| states.get(agent_id).and_then(|s| s.usage.clone()))
     }
 
-    /// Drop an agent's recorded context occupancy (registry hygiene, mirrors
-    /// the other per-agent in-memory maps): called on agent delete, session
-    /// recreate (CAS winner only — the old session's report is stale), and
-    /// the vanished-session cleanup sweep, so the map never leaks entries or
-    /// serves a snapshot for a session that no longer exists.
+    /// Whether the agent's adapter advertised a `compact` command.
+    pub(crate) fn compactable_for(&self, agent_id: &AgentId) -> bool {
+        self.context_usages
+            .lock()
+            .ok()
+            .is_some_and(|states| states.get(agent_id).is_some_and(|s| s.compactable))
+    }
+
+    /// Drop an agent's in-memory context state (registry hygiene, mirrors
+    /// the other per-agent in-memory maps): called on agent delete and the
+    /// vanished-session cleanup sweep, whose session-row delete cascades the
+    /// persisted row.
     pub(crate) fn clear_context_usage(&self, agent_id: &AgentId) {
-        if let Ok(mut usages) = self.context_usages.lock() {
-            usages.remove(agent_id);
+        if let Ok(mut states) = self.context_usages.lock() {
+            states.remove(agent_id);
         }
+    }
+
+    /// Drop an agent's context state, in memory and in the store: a session
+    /// recreate that starts a fresh provider context (intent-hq/intent#10787).
+    pub(crate) async fn reset_context_usage(&self, agent_id: &AgentId) {
+        // A compaction tracked for this agent outlives the reset: its turn
+        // still settles its notice row.
+        let compaction = self
+            .context_usages
+            .lock()
+            .ok()
+            .and_then(|mut states| states.get_mut(agent_id).and_then(|s| s.compaction.take()));
+        self.clear_context_usage(agent_id);
+        if let Some(compaction) = compaction {
+            if let Ok(mut states) = self.context_usages.lock() {
+                states.entry(agent_id.clone()).or_default().compaction = Some(compaction);
+            }
+        }
+        if let Err(e) = self.store.delete_agent_context_usage(agent_id).await {
+            tracing::debug!(agent = %agent_id, error = %e, "clear persisted context usage failed");
+        }
+        self.publish_context_state(agent_id).await;
+    }
+
+    /// Open the agent's context-emit turn window (a prompt turn starts).
+    pub(crate) fn begin_context_turn(&self, agent_id: &AgentId) -> ContextTurnGuard {
+        if let Ok(mut states) = self.context_usages.lock() {
+            states.entry(agent_id.clone()).or_default().turn_open = true;
+        }
+        ContextTurnGuard {
+            services: self.clone(),
+            agent_id: agent_id.clone(),
+        }
+    }
+
+    /// Close the window. Returns whether a held-back change must be emitted
+    /// now (and marks it emitted).
+    pub(crate) fn end_context_turn(&self, agent_id: &AgentId) -> bool {
+        let Ok(mut states) = self.context_usages.lock() else {
+            return false;
+        };
+        states
+            .get_mut(agent_id)
+            .is_some_and(|state| state.end_turn(std::time::Instant::now()))
+    }
+
+    /// Whether a context change may be emitted now: always outside a turn;
+    /// inside one, once per [`CONTEXT_EMIT_INTERVAL`] (a held-back change is
+    /// emitted when the turn ends). Records the emit.
+    pub(crate) fn context_emit_due(&self, agent_id: &AgentId) -> bool {
+        let Ok(mut states) = self.context_usages.lock() else {
+            return true;
+        };
+        states
+            .entry(agent_id.clone())
+            .or_default()
+            .take_emit(std::time::Instant::now())
     }
 
     /// Record the just-ended turn's silent tail (intent-hq/monorepo#2669) —
@@ -2463,6 +3168,142 @@ impl Services {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(agent_id)
+    }
+
+    /// The provider background jobs `agent_id` leaves running at turn end
+    /// with nothing set to wake it, with their worker generation. `None`
+    /// unless the agent is delegated, has not reported, its task (if any) is
+    /// still open, and it has no wait that wakes it
+    /// ([`WaitPolicy::BackgroundJobReminder`](crate::waiting_reasons::WaitPolicy)).
+    /// Store failures fail closed (`None`): a reminder is a turn the agent
+    /// did not ask for.
+    pub(crate) async fn unwatched_background_jobs(
+        &self,
+        agent_id: &AgentId,
+    ) -> Option<(String, Vec<crate::agent_workers::RunningWorker>)> {
+        use crate::waiting_reasons::{WaitPolicy, WaitingProbe};
+        let (generation, jobs) = self.agent_workers().running_workers(agent_id)?;
+        if jobs.is_empty() {
+            return None;
+        }
+        let session = self.store.get_agent_session_summary(agent_id).await.ok()?;
+        if session.parent_agent_id.is_none()
+            || session
+                .completion_report
+                .as_deref()
+                .is_some_and(|r| !r.is_empty())
+        {
+            return None;
+        }
+        if let Some(task_note_id) = session.task_note_id.as_ref() {
+            let note = self
+                .store
+                .get_note(&session.workspace_id, task_note_id)
+                .await
+                .ok()?;
+            if note.metadata.task.as_ref().is_some_and(|t| {
+                matches!(
+                    t.status,
+                    intent_core::TaskStatus::Complete
+                        | intent_core::TaskStatus::Cancelled
+                        | intent_core::TaskStatus::ReviewRequired
+                )
+            }) {
+                return None;
+            }
+        }
+        if self
+            .agent_waiting_reasons(
+                WaitingProbe::session(&session),
+                WaitPolicy::BackgroundJobReminder,
+            )
+            .await
+            .is_waiting()
+        {
+            return None;
+        }
+        Some((generation, jobs))
+    }
+
+    /// Arm the reminder turn for `jobs` when any of them was not reminded
+    /// before; `false` when every job already was (each job is reminded
+    /// once) or `reminder_turn` (the turn ending is itself a reminder turn:
+    /// an agent that answers a reminder by starting another job is not
+    /// reminded again). Jobs that stopped running are forgotten.
+    pub(crate) fn arm_background_job_reminder(
+        &self,
+        agent_id: &AgentId,
+        generation: &str,
+        jobs: &[crate::agent_workers::RunningWorker],
+        reminder_turn: bool,
+    ) -> bool {
+        let keys: HashSet<String> = jobs
+            .iter()
+            .map(|j| format!("{generation}/{}", j.async_task_id))
+            .collect();
+        let mut map = self
+            .background_job_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = map.entry(agent_id.clone()).or_default();
+        state.reminded.retain(|k| keys.contains(k));
+        if reminder_turn || keys.is_subset(&state.reminded) {
+            state.reminded.extend(keys);
+            return false;
+        }
+        let labels: Vec<(&str, Option<&str>)> = jobs
+            .iter()
+            .map(|j| (j.async_task_id.as_str(), j.name.as_deref()))
+            .collect();
+        let Some(reminder) = crate::harness::latest().background_job_reminder(&labels) else {
+            return false;
+        };
+        state.reminded.extend(keys);
+        state.armed = Some(reminder);
+        true
+    }
+
+    /// Take the armed reminder turn for `agent_id`, if any, and clear the
+    /// reminder-turn marker. Worker-abort paths also call this to discard
+    /// stale reminder state.
+    pub(crate) fn take_background_job_reminder(&self, agent_id: &AgentId) -> Option<String> {
+        self.background_job_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(agent_id)
+            .and_then(|state| {
+                state.reminder_turn = false;
+                state.armed.take()
+            })
+    }
+
+    /// Whether the turn now ending is a reminder turn; clears the marker, so
+    /// it never outlives that turn.
+    pub(crate) fn take_background_job_reminder_turn(&self, agent_id: &AgentId) -> bool {
+        self.background_job_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(agent_id)
+            .is_some_and(|state| std::mem::take(&mut state.reminder_turn))
+    }
+
+    /// Record that the turn worker is injecting a reminder turn: that turn's
+    /// end never arms another reminder.
+    pub(crate) fn mark_background_job_reminder_turn(&self, agent_id: &AgentId) {
+        self.background_job_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(agent_id.clone())
+            .or_default()
+            .reminder_turn = true;
+    }
+
+    /// Drop a deleted agent's reminder state.
+    pub(crate) fn forget_background_job_reminders(&self, agent_id: &AgentId) {
+        self.background_job_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent_id);
     }
 
     /// The intent-hq/monorepo#2863 auto-redrive eligibility predicate: the
@@ -2699,7 +3540,8 @@ impl Services {
         reason: InterruptReason,
         interrupted_by: Option<&InterruptedBy>,
     ) -> Option<FlushedTurn> {
-        let live = self.live_turn(agent_id).filter(|live| live.flush_pending)?;
+        let mut live = self.live_turn(agent_id).filter(|live| live.flush_pending)?;
+        live.append_held_text();
         // Derived before the flush consumes the blocks; `text_block_strings`
         // copies only the text, leaving mid-turn tool payloads uncloned.
         let had_output = !live.blocks.is_empty();
@@ -2772,25 +3614,49 @@ impl Services {
         interrupted_by: Option<&InterruptedBy>,
         owns_slot: bool,
     ) -> InterruptFlushOutcome {
+        let mut live = live;
+        // A steer split that was storing its closed row when the turn was
+        // stopped: store that row first, so the interrupted row follows it.
+        // If it cannot be stored, stop here and keep the slot (prefix and
+        // all) as the only copy, like any failed flush.
+        if let Some(prefix) = live.pending_prefix.take() {
+            if !self.store_split_prefix(agent_id, prefix).await {
+                if owns_slot {
+                    self.mark_live_turn_flush_failed(agent_id);
+                }
+                return InterruptFlushOutcome::Failed;
+            }
+        }
         let block_count = live.blocks.len();
+        let tool_tally = live.tool_tally.clone();
         // A partial tail can already carry proposal blocks (the interrupt
         // landed after the propose tool call): capture their ids BEFORE the
         // blocks move into the persisted row, so the flushed row feeds the
         // same stored-on-write pending-proposals recording as a normal turn
         // end (PROTOCOL §5.5).
         let proposal_ids = crate::tool_block::proposal_ids_in(&live.blocks);
-        let mut metadata = json!({
-            "interrupted": true,
-            "stopReason": "interrupted",
-            "status": "interrupted",
-            "interruptReason": reason.as_str(),
-        });
+        let ended_at = now_iso();
+        let mut metadata = turn_timing_metadata(&live.started_at, &ended_at);
+        metadata["interrupted"] = json!(true);
+        metadata["stopReason"] = json!("interrupted");
+        metadata["status"] = json!("interrupted");
+        metadata["interruptReason"] = json!(reason.as_str());
         // `interruptedBy` is defined ONLY for message preemption (wire
         // contract): the reason gate keeps a misusing caller from leaking
         // attribution onto other interruption reasons.
         if reason == InterruptReason::PreemptedByMessage {
             if let Some(by) = interrupted_by {
                 metadata["interruptedBy"] = by.to_json();
+            }
+        }
+        if !live.blocks.is_empty() && reason != InterruptReason::DaemonShutdown {
+            if let Ok(session) = self.store.get_agent_session_summary(agent_id).await {
+                self.rewrite_remote_artifact_links_in_blocks(
+                    &session.workspace_id,
+                    agent_id,
+                    &mut live.blocks,
+                )
+                .await;
             }
         }
         // Prestaged variant (0109, intent-hq/intent#3884 part 2): a flushed
@@ -2806,7 +3672,7 @@ impl Services {
                 "assistant",
                 &Value::Array(live.blocks),
                 Some(&metadata),
-                &now_iso(),
+                &ended_at,
             )
             .await
         {
@@ -2826,6 +3692,14 @@ impl Services {
                 // partial row is a transcript persist like any other, so
                 // preview subscribers converge on its `lastToolUse` too.
                 if let Ok(session) = self.store.get_agent_session_summary(agent_id).await {
+                    // This flush appended the interrupted row, so the worker
+                    // never reached its turn-end stats write: record the
+                    // turn's terminal tool calls here (§5.36), once.
+                    self.flush_tool_tally_detached(
+                        agent_id,
+                        &session.workspace_id,
+                        tool_tally.claim(),
+                    );
                     self.invalidate_agent_list_cache(&session.workspace_id);
                     self.publish_agent_message_events(
                         &session.workspace_id,
@@ -3131,6 +4005,38 @@ impl Services {
                 tracing::warn!(agent = %agent_id, error = %e, "persist resolved display model failed");
             }
         }
+    }
+
+    /// The provider session `_meta` remote agent `agent_id`'s machine sends
+    /// on `session/new` and `session/load` (nodeProtocol 21): what a local
+    /// session gets on each, from the stored system prompt. `None` for a
+    /// provider with no `_meta` injection, or when the session cannot be
+    /// read (the instructions then ride the first prompt).
+    pub async fn remote_session_meta(
+        &self,
+        agent_id: &AgentId,
+    ) -> Option<intent_core::node_link::LaunchSessionMeta> {
+        let session = match self
+            .store
+            .get_agent_session_without_messages(agent_id)
+            .await
+        {
+            Ok(session) => session,
+            Err(error) => {
+                tracing::warn!(agent = %agent_id, %error, "remote launch: no session meta: the session is unreadable");
+                return None;
+            }
+        };
+        let provider_id = intent_providers::base_provider_id(session.provider.as_deref()?);
+        let is_orchestrator = self
+            .resolve_session_is_orchestrator(provider_id, &session)
+            .await;
+        let prompt = session.system_prompt.as_deref();
+        // As on a local session: only `session/new` names a Codex thread.
+        let new = build_session_meta(provider_id, prompt, Some(&session.name), is_orchestrator);
+        let load = build_session_meta(provider_id, prompt, None, is_orchestrator);
+        (new.is_some() || load.is_some())
+            .then_some(intent_core::node_link::LaunchSessionMeta { new, load })
     }
 
     /// Resolve whether the stored session's specialist carries the
@@ -3468,7 +4374,7 @@ impl Services {
         // Preserve the winner's usage, effective model and effort metadata.
         let (modes, thought_level, filled_model) = if canonical == resp.session_id.0.as_ref() {
             if replacing {
-                self.clear_context_usage(&stored.id);
+                self.reset_context_usage(&stored.id).await;
             }
             Box::pin(self.bind_profile_native_session(&stored)).await;
             self.persist_effective_model(
@@ -3504,10 +4410,10 @@ impl Services {
         }
     }
 
-    /// Resume the agent's persisted `acpSessionId` via `session/load`, but only
-    /// when one was stored and the agent advertised the `loadSession` capability.
-    /// Returns the resumed id plus the modes the provider advertised in
-    /// `session/load`, or `None` when resume is not possible (§6.5).
+    /// Resume the agent's persisted `acpSessionId` via `session/load`, or via
+    /// `session/resume` when the agent advertises only that, but only when an
+    /// id was stored. Returns the resumed id plus the modes the provider
+    /// advertised, or `None` when resume is not possible (§6.5).
     pub(crate) async fn resume_acp_session(
         &self,
         conn: &Connection,
@@ -3648,9 +4554,12 @@ impl Services {
                 "Private native history requires original admission".into(),
             ));
         }
-        if !session::supports_load_session(init) {
+        // Private review history needs the `session/load` replay to verify.
+        let Some(how) = session::session_reopen(init)
+            .filter(|how| review.is_none() || *how == session::SessionReopen::Load)
+        else {
             return Ok(None);
-        }
+        };
         // Resolve provider using the same precedence as spawn path, then build
         // provider-specific _meta for system-prompt injection. Same loud
         // fall-through as [`open_acp_session`] (monorepo#3044).
@@ -3658,7 +4567,7 @@ impl Services {
             stored.provider.as_deref(),
             derived_default_provider(&self.effective_settings()).as_deref(),
         )
-        .ok_or_else(|| no_default_provider_error("session/load"))?;
+        .ok_or_else(|| no_default_provider_error(how.method()))?;
         // A committed cross-provider `agent.setModel` deliberately leaves the
         // OLD provider's `acp_session_id` in place (deferred-commit: a switch
         // reverted before the next message must stay a no-op, and the original
@@ -3794,19 +4703,21 @@ impl Services {
             }
             opened
         } else if let Some(callbacks) = callbacks {
-            boxed_await(|| callbacks.load_session(&acp_session_id, cwd, mcp_servers, meta))
+            boxed_await(|| callbacks.reopen_session(how, &acp_session_id, cwd, mcp_servers, meta))
                 .await
         } else {
-            boxed_await(|| session::load_session(conn, &acp_session_id, cwd, mcp_servers, meta))
-                .await
-                .map(
+            boxed_await(|| {
+                session::reopen_session(conn, how, &acp_session_id, cwd, mcp_servers, meta)
+            })
+            .await
+            .map(
                     |response| intent_acp::callback_registration::CallbackSession {
                         response,
                         query: None,
                     },
                 )
         }
-        .map_err(|e| map_acp_session_error_for("session/load", &e, &owner))?;
+        .map_err(|e| map_acp_session_error_for(how.method(), &e, &owner))?;
         if provider_id == "codex" {
             boxed_await(|| {
                 crate::codex_session_title::confirm(
@@ -3882,11 +4793,18 @@ impl Services {
         notifications: &mut mpsc::UnboundedReceiver<IncomingNotification>,
         agent_id: &AgentId,
         workspace_id: Option<&WorkspaceId>,
-    ) {
+    ) -> Option<bool> {
         use tokio::time::{timeout, Duration, Instant};
         const SETTLE: Duration = Duration::from_millis(50);
         const CAP: Duration = Duration::from_millis(500);
-        let log_notice = |note: IncomingNotification| {
+        // The adapter's command list is live state, not replay: keep the
+        // latest compact advertisement for the caller (intent-hq/intent#10787).
+        let mut compact = None;
+        let mut log_notice = |note: IncomingNotification| {
+            if let Some(advertised) = session::advertised_compact_command(&note) {
+                compact = Some(advertised);
+                return;
+            }
             // Notices are live diagnostics, never replayed conversation. Avoid
             // parsing/accumulating the discarded historical text and tool payloads.
             if note.params["update"]["sessionUpdate"] == "notice" {
@@ -3915,6 +4833,7 @@ impl Services {
                                                      // quiet for the settle window → done
             }
         }
+        compact
     }
 
     /// Drive a `session/prompt` turn: stream `session/update`s onto the bus and
@@ -3973,6 +4892,14 @@ impl Services {
         // first-turn context. Persisted originals and local capture are untouched.
         let prompt = prompt.into_blocks();
         let required = local.as_ref().is_some_and(|input| input.required.is_some());
+        // An `agent.compact` turn (intent-hq/intent#10787) is not a
+        // completion: it persists no assistant row, never parks the agent in
+        // Error, and emits no `agent:idle` / `agent:failed`. Its notice row
+        // is the transcript record; the worker settles it.
+        let compaction = self.compaction_running(agent_id);
+        // Context `agent:updated` emits are rate-limited while this turn
+        // runs; the guard emits the value current at its end (§6.5).
+        let _context_turn = self.begin_context_turn(agent_id);
         // Mint the assistant message id at turn START (CS-0 D1) so streaming
         // block ids `{messageId}:{index}` match the blocks ultimately persisted.
         let message_id = Uuid::now_v7().to_string();
@@ -3988,11 +4915,19 @@ impl Services {
             .with_cursor_tool_names(self.is_cursor_session(agent_id).await);
         // Turn wall-clock start, for the global usage-stats longest-run MAX.
         let turn_started = std::time::Instant::now();
+        let turn_started_at = now_iso();
         // Publish the in-flight turn so a `chat.subscribe` arriving mid-turn can
         // reconstruct the partial message (CS-0 D5). The guard clears the slot on
         // ANY exit — including the interrupt/abort path that drops this worker
         // before `stream:end` — so subscribers never see a stale in-flight turn.
-        let _live_guard = self.begin_live_turn(agent_id, &message_id);
+        let _live_guard = self.begin_live_turn(agent_id, &message_id, &turn_started_at);
+        // Steer target (PROTOCOL §5.5, agent steer): marks this prompt turn
+        // open so a concurrent-prompt steer can hand the turn over.
+        let steer_turn = self.agent_steer().begin_prompt_turn(agent_id, turn_id);
+        // A steer splits the assistant row (PROTOCOL §5.5): each request
+        // persists the output so far and the turn continues in a new row.
+        let mut steer_splits = self.agent_steer().accept_splits(&steer_turn);
+        let mut segment_started_at = turn_started_at.clone();
         // Pre-first-token turn-startup hint: the FE renders "Sent prompt…" next
         // to the spinner until the first `agent:stream:activity` clears it. Emitted
         // exactly once per turn immediately before dispatching `session/prompt`.
@@ -4125,7 +5060,7 @@ impl Services {
         let mut stall_emitted = false;
         let result = loop {
             let attempt_result = {
-                let prompt_fut = async {
+                let base_fut = async {
                     if let Some(input) = local.as_mut() {
                         if required {
                             let admission = input.required.take().ok_or_else(|| {
@@ -4158,6 +5093,14 @@ impl Services {
                         conn.prompt(acp_session_id, prompt.clone(), &activity).await
                     }
                 };
+                // An Antigravity steer resolves the running prompt at once and
+                // carries the rest of the turn on its own `session/prompt`:
+                // follow the handoffs so the Intent turn ends only when the
+                // last one resolves.
+                let prompt_fut = async {
+                    let first = base_fut.await;
+                    self.follow_steer_handoffs(agent_id, first).await
+                };
                 tokio::pin!(prompt_fut);
                 let attempt_result = loop {
                     tokio::select! {
@@ -4174,6 +5117,27 @@ impl Services {
                             }
                             None => closed = true,
                         },
+                        Some(reply) = steer_splits.recv() => {
+                            // Output that arrived before the steer belongs to
+                            // the row being closed.
+                            while let Ok(note) = notifications.try_recv() {
+                                activity.touch();
+                                any_update_received = true;
+                                updates_applied |= self
+                                    .route_notification(&note, agent_id, workspace_id, &mut transcript)
+                                    .await;
+                            }
+                            let split = self
+                                .split_steered_segment(
+                                    agent_id,
+                                    workspace_id,
+                                    turn_id,
+                                    &mut transcript,
+                                    &mut segment_started_at,
+                                )
+                                .await;
+                            let _ = reply.send(split);
+                        }
                         () = tokio::time::sleep(stall_check) => {
                             let silent_ms = activity.idle_ms();
                             let tool_call_open = transcript.open_tool_call_count() > 0;
@@ -4363,6 +5327,12 @@ impl Services {
                 _ => break attempt_result,
             }
         };
+        // Streamed output also proves the provider holds the prompt.
+        if result.is_ok() || any_update_received {
+            if let Some(captured) = local.as_ref().and_then(|input| input.captured.as_ref()) {
+                captured.guidance_delivered();
+            }
+        }
         // Drain updates buffered before the prompt response resolved. Each
         // drained note is streamed activity that arrived BEFORE the prompt
         // settled (`prompt_fut` can win the `select!` while updates sit
@@ -4395,6 +5365,8 @@ impl Services {
         // on the error path too — the registry must not leak; the interrupt/
         // abort path (worker dropped) is covered by the next turn's drain +
         // the registry TTL.
+        self.publish_held_text(workspace_id, agent_id, &mut transcript)
+            .await;
         let drained_attachments = self.turn_attachments.finish_turn(agent_id);
         let trailing_count = drained_attachments.len();
         for attachment in drained_attachments {
@@ -4415,7 +5387,15 @@ impl Services {
         // Latest ACP `usage_update` cost of the turn (§5.23), accumulated by
         // `route_notification`; persisted alongside the token snapshot below.
         let turn_cost = transcript.usage_cost.clone();
-        // Accumulate the assistant message (one per turn) into the append-only log.
+        // Terminal tool calls of the turn (§5.36), flushed with the turn-end
+        // stats delta even when the turn failed without a usage report.
+        let tool_tally = transcript.tool_tally.clone();
+        // A steer may have moved the turn to a new assistant row (PROTOCOL
+        // §5.5): the turn end persists that row, timed from the split.
+        let message_id = transcript.message_id.clone();
+        let turn_started_at = segment_started_at;
+        // Accumulate the assistant message (one per turn, or one per steer
+        // segment) into the append-only log.
         let blocks = transcript.into_blocks();
         let block_count = blocks.len();
         let last_response_summary = last_response_summary(&blocks);
@@ -4525,12 +5505,16 @@ impl Services {
         if suspend_interrupt {
             // `matches!` above guarantees the `Err` arm.
             let err = result.expect_err("suspend_interrupt implies Err");
+            // The enrollment's interrupt flush records the turn's terminal
+            // tool calls (§5.36) when it appends the row.
             return self
                 .enroll_suspend_interrupted_turn(
                     agent_id,
                     workspace_id,
                     message_id,
+                    turn_started_at,
                     blocks,
+                    tool_tally,
                     turn_id,
                     err,
                 )
@@ -4614,6 +5598,7 @@ impl Services {
         // episode is over.
         let mut truncation_terminal_outcome = "suspected_truncated_ineligible";
         let truncation_redrive = if suspected_truncated
+            && !compaction
             && !questions_persisted
             && !self.has_ready_to_send(agent_id)
             && self.truncation_redrive_eligible(agent_id).await
@@ -4646,12 +5631,35 @@ impl Services {
             }
             false
         };
+        // Unwatched background jobs: a delegated agent that ends its turn
+        // while a provider background job runs, with nothing set to wake it,
+        // sits idle until someone notices. The first time for each job the
+        // idle is held back and the turn worker injects a reminder turn; once
+        // every job was reminded, the idle carries `unwatchedBackgroundJobs`
+        // so the parent's wake flags the stall. A monitor-wake turn
+        // (`required`) has no worker to inject the reminder, so it only
+        // stamps. The reminder-turn marker is consumed on every turn end.
+        let reminder_turn = self.take_background_job_reminder_turn(agent_id);
+        let unwatched_jobs = if matches!(&result, Ok(stop) if *stop != StopReason::Cancelled)
+            && !compaction
+            && !truncation_redrive
+            && !questions_persisted
+            && !self.has_ready_to_send(agent_id)
+        {
+            self.unwatched_background_jobs(agent_id).await
+        } else {
+            None
+        };
+        let background_job_reminder = !required
+            && unwatched_jobs.as_ref().is_some_and(|(generation, jobs)| {
+                self.arm_background_job_reminder(agent_id, generation, jobs, reminder_turn)
+            });
         // Abnormal finish reason (PROTOCOL §7): a turn that resolved with a
         // non-`end_turn` stop reason (`refusal`, `max_tokens`,
         // `max_turn_requests`, …) is durably tagged on the assistant row so
         // clients can render the ending after a reload. Normal endings
-        // (`end_turn` / `stream_complete`) stay metadata-free — no noise on
-        // the common path. A zero-output abnormal turn still persists an
+        // (`end_turn` / `stream_complete`) carry only the §7.4 turn window.
+        // A zero-output abnormal turn still persists an
         // empty marker row (mirroring the §7.2 pre-first-token interrupt
         // marker): `agent:idle` / `agent:stream:end` are ephemeral, so the
         // row is the only durable record of the ending.
@@ -4660,10 +5668,20 @@ impl Services {
             .ok()
             .map(|stop| serde_json::to_value(stop).unwrap_or(Value::Null))
             .filter(|v| !matches!(v.as_str(), Some("end_turn" | "stream_complete") | None));
-        if !spurious_cancel && (!blocks.is_empty() || abnormal_finish_reason.is_some()) {
-            let row_metadata = abnormal_finish_reason
-                .as_ref()
-                .map(|reason| json!({ "finishReason": reason }));
+        if !compaction
+            && !spurious_cancel
+            && (!blocks.is_empty() || abnormal_finish_reason.is_some())
+        {
+            let mut blocks = blocks;
+            if !blocks.is_empty() {
+                self.rewrite_remote_artifact_links_in_blocks(workspace_id, agent_id, &mut blocks)
+                    .await;
+            }
+            let ended_at = now_iso();
+            let mut row_metadata = turn_timing_metadata(&turn_started_at, &ended_at);
+            if let Some(reason) = &abnormal_finish_reason {
+                row_metadata["finishReason"] = reason.clone();
+            }
             // Prestaged variant (0109, intent-hq/intent#3884 part 2): heavy
             // tool bodies were staged mid-turn as their calls completed and
             // sit in the transcript as placeholders — the append adopts those
@@ -4676,8 +5694,8 @@ impl Services {
                     &message_id,
                     "assistant",
                     &Value::Array(blocks),
-                    row_metadata.as_ref(),
-                    &now_iso(),
+                    Some(&row_metadata),
+                    &ended_at,
                 )
                 .await;
             let message = match append {
@@ -4701,6 +5719,9 @@ impl Services {
                             "failed to reap prestaged payloads after append failure (#3884)"
                         );
                     }
+                    // Exits before the bookkeeping below: still count the
+                    // turn's terminal tool calls (§5.36).
+                    self.flush_tool_tally_detached(agent_id, workspace_id, tool_tally.claim());
                     return Err(e);
                 }
             };
@@ -4790,7 +5811,13 @@ impl Services {
         // including a `_meta`-only bill (grok), which the task below resolves
         // via `prompt_meta_turn_usage`, so `turn_meta` alone also schedules it.
         let run_completed = result.is_ok() && !spurious_cancel;
-        if turn_usage.is_some() || turn_cost.is_some() || turn_meta.is_some() || run_completed {
+        let tool_tally = tool_tally.claim();
+        if turn_usage.is_some()
+            || turn_cost.is_some()
+            || turn_meta.is_some()
+            || run_completed
+            || !tool_tally.is_zero()
+        {
             let services = self.clone();
             let agent_id_task = agent_id.clone();
             let workspace_id_task = workspace_id.clone();
@@ -4835,13 +5862,14 @@ impl Services {
                     (turn_usage, turn_cost)
                 };
                 services
-                    .record_turn_usage_stats(
+                    .record_turn_usage_stats_with_tools(
                         &agent_id_task,
                         &workspace_id_task,
                         turn_usage.as_ref(),
                         turn_duration,
                         turn_end,
                         run_completed,
+                        tool_tally,
                     )
                     .await;
                 // A turn with neither report has nothing to persist; either
@@ -5079,28 +6107,33 @@ impl Services {
         // redrives the same user message on the backup. Output this attempt
         // already persisted stays in the transcript. Only a worker-armed turn
         // can fail over, and the chain is bounded per user turn.
-        let quota_outcome = if prompt_quota_failure && prompt_actionable_error.is_none() {
-            self.try_quota_failover(
-                workspace_id,
-                agent_id,
-                prompt_quota_provider.as_deref(),
-                &result
-                    .as_ref()
-                    .err()
-                    .map(ToString::to_string)
-                    .unwrap_or_default(),
-            )
-            .await
-        } else {
-            crate::quota_failover::QuotaFailoverOutcome::Terminal
-        };
+        let quota_outcome =
+            if !compaction && prompt_quota_failure && prompt_actionable_error.is_none() {
+                self.try_quota_failover(
+                    workspace_id,
+                    agent_id,
+                    prompt_quota_provider.as_deref(),
+                    &result
+                        .as_ref()
+                        .err()
+                        .map(ToString::to_string)
+                        .unwrap_or_default(),
+                )
+                .await
+            } else {
+                crate::quota_failover::QuotaFailoverOutcome::Terminal
+            };
         let quota_failover = quota_outcome.switched();
         // A remote agent whose backups cannot run on its machine fails with
         // the actionable message instead of the raw quota error.
         let prompt_actionable_error =
             prompt_actionable_error.or_else(|| quota_outcome.into_refusal());
         if let Err(e) = &result {
-            if !pre_output_transport_failure && !prompt_idle_timeout && !quota_failover {
+            if !compaction
+                && !pre_output_transport_failure
+                && !prompt_idle_timeout
+                && !quota_failover
+            {
                 let fallback = Error::Internal(format!("session/prompt failed: {e}"));
                 let wrapped = prompt_actionable_error.as_ref().unwrap_or(&fallback);
                 if !crate::agent_manager::prompt_cancellation_error(wrapped) {
@@ -5143,6 +6176,8 @@ impl Services {
                 "suspected_truncated_redrive"
             } else if suspected_truncated {
                 truncation_terminal_outcome
+            } else if background_job_reminder {
+                "background_job_reminder"
             } else {
                 "complete"
             };
@@ -5207,11 +6242,29 @@ impl Services {
             self.clear_daemon_stall_blocker_after_success(workspace_id, agent_id)
                 .await;
         }
+        // The context value current at turn end reaches clients before the
+        // turn's terminal events (§6.5); the guard then has nothing left.
+        if self.end_context_turn(agent_id) {
+            self.emit_context_state(agent_id).await;
+        }
         match &result {
+            _ if compaction => {
+                tracing::debug!(
+                    agent = %agent_id,
+                    ok = result.is_ok(),
+                    "agent:idle / agent:failed suppressed — compaction turn (intent#10787)",
+                );
+            }
             Ok(_) if truncation_redrive => {
                 tracing::debug!(
                     agent = %agent_id,
                     "agent:idle suppressed — truncation auto-redrive armed (monorepo#2863)",
+                );
+            }
+            Ok(_) if background_job_reminder => {
+                tracing::info!(
+                    agent = %agent_id,
+                    "agent:idle suppressed — reminding the agent of its unwatched background jobs",
                 );
             }
             Ok(stop_reason) if !self.has_ready_to_send(agent_id) => {
@@ -5232,73 +6285,33 @@ impl Services {
                 // and then the idle — never a "quiet idle" that later grows
                 // an attention card.
                 self.flush_deferred_attention(agent_id, workspace_id).await;
-                let mut data = json!({
-                    "agentId": agent_id.0,
-                    "reason": "stream_complete",
-                    "finishReason": stop_reason,
-                    "status": "idle",
-                });
-                if let Some(summary) = last_response_summary {
-                    data["lastResponseSummary"] = Value::String(summary);
-                }
                 // Suspicious bare `end_turn` after a sustained silent tail
-                // (intent-hq/monorepo#2669): additive advisory fields —
-                // `silentTailMs` (the measured gap) + `suspectedTruncated:
-                // true` — omitted entirely on healthy turns (absent, never
-                // `false`), so subscribers get a machine-readable truncation
-                // signal without any change to the normal payload.
-                if suspected_truncated {
-                    data["silentTailMs"] = json!(silent_tail_ms);
-                    data["suspectedTruncated"] = json!(true);
-                }
-                // DELIV-1: enrich the idle payload with `agentName` (so
-                // subscribers don't fall back to a generic "Agent" label)
-                // and — when the child persisted one via `agent.reportToParent`
-                // — the completion report, emitted under both
-                // `completionReport` (canonical) and `report` (back-compat).
-                // `isBackground` rides along so subscribers (e.g. iOS
-                // notifications) can branch on the session's background flag
-                // without a follow-up read. The lookup is a single indexed row
-                // read per idle event; a store error is swallowed and the
-                // event still fires with the base payload.
-                if let Ok(session) = self.store.get_agent_session_summary(agent_id).await {
-                    data["agentName"] = Value::String(session.name.clone());
-                    data["isBackground"] = Value::Bool(session.is_background);
-                    // Mute hint: present only when true (absent ≠ false, like
-                    // `workspaceArchived`) so notification clients stay quiet
-                    // for a muted agent without a follow-up read.
-                    if session.notifications_muted {
-                        data["notificationsMuted"] = Value::Bool(true);
-                    }
-                    if let Some(report) = session.completion_report.clone() {
-                        data["completionReport"] = Value::String(report.clone());
-                        data["report"] = Value::String(report);
-                    }
-                }
-                // `isWaitingForOtherAgents` is computed at emit time from the
-                // idle agent's pending completion watches (same derivation as
-                // the `AgentLite` flag) so notification clients can suppress
-                // alerts snapshot-consistently — a follow-up `agent.list`
-                // read can race the child's completion consuming the watch.
-                data["isWaitingForOtherAgents"] =
-                    Value::Bool(!self.waiting_watches_for_parent(agent_id).is_empty());
-                // Idle-visibility: an idle agent still owning active
-                // (scheduled/running) background hooks is waiting, not
-                // stalled — stamp `waitingOnHooks` (omitted when none) so
-                // subscribers and the completion-watch wake can surface it.
-                self.ports
-                    .runtime()
-                    .annotate_waiting_on_hooks(self, agent_id, &mut data)
-                    .await;
-                // Idle-visibility (unified external-wait, mirrors the hook
-                // stamp above): same `waitingOnPrMonitors` stamp for active
-                // PR monitors (omitted when none).
-                self.annotate_waiting_on_pr_monitors(agent_id, &mut data)
-                    .await;
-                // Archived-workspace suppression hint: stamp
-                // `workspaceArchived: true` (omitted when not archived) so
-                // notification clients stay quiet for parked workspaces.
-                self.annotate_workspace_archived(workspace_id, &mut data)
+                // (intent-hq/monorepo#2669): `silentTailMs` +
+                // `suspectedTruncated: true`, omitted on healthy turns.
+                let turn = IdleTurnFields {
+                    finish_reason: serde_json::to_value(stop_reason).ok(),
+                    last_response_summary,
+                    silent_tail_ms: suspected_truncated.then_some(silent_tail_ms),
+                    suspected_truncated: suspected_truncated.then_some(true),
+                    empty_wake_response: false,
+                };
+                // A store error is swallowed: the event still fires with the
+                // base payload.
+                let session = self.store.get_agent_session_summary(agent_id).await.ok();
+                let data = self
+                    .idle_payload(
+                        agent_id,
+                        workspace_id,
+                        IdlePayloadInput {
+                            reason: "stream_complete",
+                            turn: &turn,
+                            session: session.as_ref(),
+                            include_report: true,
+                            unwatched_jobs: unwatched_jobs
+                                .as_ref()
+                                .map(|(_, jobs)| jobs.as_slice()),
+                        },
+                    )
                     .await;
                 // DURABLE-BEFORE-OBSERVABLE: record delegation-group completion
                 // BEFORE publishing the idle event so the persisted state is
@@ -5431,7 +6444,7 @@ impl Services {
 
     pub(crate) fn schedule_suspend_self_heal(&self, debounce: Duration) -> bool {
         let services = self.clone();
-        let tasks = self.settings_tasks.clone();
+        let tasks = (*self.settings_tasks).clone();
         self.settings_tasks
             .spawn_draining(async move {
                 tokio::select! {
@@ -5457,12 +6470,15 @@ impl Services {
     ///
     /// Returns the original error wrapped with [`PROMPT_SUSPEND_INTERRUPT_PREFIX`]
     /// so the turn worker suppresses the terminal-failure path.
+    #[expect(clippy::too_many_arguments)]
     async fn enroll_suspend_interrupted_turn(
         &self,
         agent_id: &AgentId,
         workspace_id: &WorkspaceId,
         message_id: String,
+        started_at: String,
         blocks: Vec<Value>,
+        tool_tally: ToolTallyCell,
         turn_id: Option<&str>,
         err: AcpError,
     ) -> Result<StopReason> {
@@ -5481,10 +6497,14 @@ impl Services {
             message_id,
             blocks,
             final_text_block_open: false,
+            started_at,
             last_activity_at: now_iso(),
             last_activity_emit: None,
             flush_pending: false,
             flush_failed: false,
+            pending_prefix: None,
+            tool_tally,
+            held_text: None,
         };
         // A failed flush deliberately does NOT reap the turn's mid-turn
         // staged rows (unlike the turn-end/wake failure arms): this path does
@@ -5667,6 +6687,7 @@ impl Services {
         routes: Arc<CallbackToolRoutes>,
     ) -> HarnessWakeOutcome {
         let turn_started = Instant::now();
+        let turn_started_at = now_iso();
         let message_id = Uuid::now_v7().to_string();
         let mut transcript = Transcript::new(message_id.clone())
             .with_callback_routes(routes)
@@ -5675,7 +6696,7 @@ impl Services {
         // Live-turn slot + abort-safe guard, same contract as a prompt turn:
         // a `chat.subscribe` arriving mid-wake reconstructs the partial
         // message, and an abort (preempting prompt / stop) clears the slot.
-        let _live_guard = self.begin_live_turn(agent_id, &message_id);
+        let _live_guard = self.begin_live_turn(agent_id, &message_id, &turn_started_at);
         self.publish_agent_event(
             workspace_id,
             agent_id,
@@ -5702,9 +6723,35 @@ impl Services {
         let mut last_update = tokio::time::Instant::now();
         let open_tool_timeout = Duration::from_millis(open_tool_call_terminal_ms());
         let mut failure = None;
+        // A background task a steer caused (Claude moves the running command
+        // to the background when steered, PROTOCOL §5.5 "Steering a running
+        // turn") is still work during silence: Claude sends the rest of the
+        // steered turn only when the task ends. The turn does not settle
+        // while one runs, and the settle window restarts when the last one
+        // ends so the reply that follows joins this turn. Other background
+        // workers (a dev server) never hold the turn.
+        let mut workers_were_live = false;
         loop {
             if settle.is_zero() || self.has_ready_to_send(agent_id) {
                 break;
+            }
+            let workers_live = self.steer_holds_turn(agent_id);
+            if workers_were_live && !workers_live {
+                last_update = tokio::time::Instant::now();
+            }
+            workers_were_live = workers_live;
+            if workers_live {
+                match tokio::time::timeout(Duration::from_millis(50), notifications.recv()).await {
+                    Ok(Some(note)) => {
+                        updates_applied |= self
+                            .route_notification(&note, agent_id, workspace_id, &mut transcript)
+                            .await;
+                        last_update = tokio::time::Instant::now();
+                    }
+                    Ok(None) => break,
+                    Err(_) => {}
+                }
+                continue;
             }
             let tool_open = transcript.open_tool_call_count() > 0;
             let quiet_window = if tool_open { open_tool_timeout } else { settle };
@@ -5742,6 +6789,11 @@ impl Services {
             self.persist_cost_only_ordered(agent_id, workspace_id, cost)
                 .await;
         }
+        // A wake turn records no run, but its terminal tool calls still
+        // count toward usage stats (§5.36).
+        self.flush_tool_tally_detached(agent_id, workspace_id, transcript.tool_tally.claim());
+        self.publish_held_text(workspace_id, agent_id, &mut transcript)
+            .await;
         let blocks = transcript.into_blocks();
         let block_count = blocks.len();
         let preview_text_blocks = text_block_strings(&blocks);
@@ -5759,9 +6811,13 @@ impl Services {
         let empty_response = harness_wake_response_is_empty(&blocks);
         let mut message_persisted = false;
         if !blocks.is_empty() {
+            let mut blocks = blocks;
+            self.rewrite_remote_artifact_links_in_blocks(workspace_id, agent_id, &mut blocks)
+                .await;
             // Prestaged variant (0109, intent-hq/intent#3884 part 2): wake
             // turns route through the same `route_notification` prestage as
             // prompt turns, so the append adopts any mid-turn staged rows.
+            let ended_at = now_iso();
             match self
                 .store
                 .append_agent_message_prestaged(
@@ -5769,8 +6825,8 @@ impl Services {
                     &message_id,
                     "assistant",
                     &Value::Array(blocks),
-                    None,
-                    &now_iso(),
+                    Some(&turn_timing_metadata(&turn_started_at, &ended_at)),
+                    &ended_at,
                 )
                 .await
             {
@@ -6017,6 +7073,63 @@ impl Services {
         false
     }
 
+    /// Build an `agent:idle` payload. Every idle site uses this: the prompt
+    /// turn end, the harness-wake turn end, and the queue-retraction rebuild
+    /// (`redeliver_completion_after_queue_mutation`), so their payloads
+    /// cannot drift apart.
+    pub(crate) async fn idle_payload(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        input: IdlePayloadInput<'_>,
+    ) -> Value {
+        let mut data = json!({
+            "agentId": agent_id.0,
+            "reason": input.reason,
+            "status": "idle",
+        });
+        input.turn.stamp(&mut data);
+        if let Some(jobs) = input.unwatched_jobs {
+            stamp_unwatched_background_jobs(&mut data, jobs);
+        }
+        // DELIV-1: `agentName` so subscribers never fall back to a generic
+        // label, `isBackground` for notification branching, and the
+        // `agent.reportToParent` report under `completionReport` (canonical)
+        // and `report` (back-compat).
+        if let Some(session) = input.session {
+            data["agentName"] = Value::String(session.name.clone());
+            data["isBackground"] = Value::Bool(session.is_background);
+            // Present only when true (absent ≠ false), like
+            // `workspaceArchived`.
+            if session.notifications_muted {
+                data["notificationsMuted"] = Value::Bool(true);
+            }
+            if input.include_report {
+                if let Some(report) = session.completion_report.clone() {
+                    data["completionReport"] = Value::String(report.clone());
+                    data["report"] = Value::String(report);
+                }
+            }
+        }
+        // Computed at emit time from the agent's pending completion watches
+        // (same derivation as the `AgentLite` flag): a follow-up
+        // `agent.list` read can race the child's completion consuming the
+        // watch.
+        data["isWaitingForOtherAgents"] =
+            Value::Bool(!self.waiting_watches_for_parent(agent_id).is_empty());
+        // Idle-visibility: an idle agent that still owns active hooks or PR
+        // monitors is waiting, not stalled (each stamp omitted when none).
+        self.ports
+            .runtime()
+            .annotate_waiting_on_hooks(self, agent_id, &mut data)
+            .await;
+        self.annotate_waiting_on_pr_monitors(agent_id, &mut data)
+            .await;
+        self.annotate_workspace_archived(workspace_id, &mut data)
+            .await;
+        data
+    }
+
     /// Emit the `agent:idle` lifecycle signal for a finished harness-wake turn
     /// (monorepo#855), honoring the same ready-to-send suppression as a prompt
     /// turn's idle emit. `reason: "harness_wake_complete"` distinguishes it
@@ -6041,43 +7154,23 @@ impl Services {
         // Surface an attention request the wake turn raised mid-flight before
         // the idle emit (same ordering as the prompt-turn idle).
         self.flush_deferred_attention(agent_id, workspace_id).await;
-        let mut data = json!({
-            "agentId": agent_id.0,
-            "reason": "harness_wake_complete",
-            "status": "idle",
-        });
-        if empty_wake_response {
-            data["emptyWakeResponse"] = Value::Bool(true);
-        }
-        if let Ok(session) = self.store.get_agent_session_summary(agent_id).await {
-            data["agentName"] = Value::String(session.name.clone());
-            data["isBackground"] = Value::Bool(session.is_background);
-            if session.notifications_muted {
-                data["notificationsMuted"] = Value::Bool(true);
-            }
-            if let Some(report) = session.completion_report.clone() {
-                data["completionReport"] = Value::String(report.clone());
-                data["report"] = Value::String(report);
-            }
-        }
-        // Same emit-time waiting flag as the prompt-turn idle (see
-        // `run_prompt_turn`) so wake-turn subscribers get the identical signal.
-        data["isWaitingForOtherAgents"] =
-            Value::Bool(!self.waiting_watches_for_parent(agent_id).is_empty());
-        // Idle-visibility: same `waitingOnHooks` stamp as the prompt-turn
-        // idle (omitted when the agent owns no active hook).
-        self.ports
-            .runtime()
-            .annotate_waiting_on_hooks(self, agent_id, &mut data)
-            .await;
-        // Idle-visibility (unified external-wait): same `waitingOnPrMonitors`
-        // stamp as the prompt-turn idle (omitted when the agent owns no
-        // active monitor).
-        self.annotate_waiting_on_pr_monitors(agent_id, &mut data)
-            .await;
-        // Same archived-workspace suppression hint as the prompt-turn idle
-        // (omitted when the workspace is not archived).
-        self.annotate_workspace_archived(workspace_id, &mut data)
+        let session = self.store.get_agent_session_summary(agent_id).await.ok();
+        let turn = IdleTurnFields {
+            empty_wake_response,
+            ..IdleTurnFields::default()
+        };
+        let data = self
+            .idle_payload(
+                agent_id,
+                workspace_id,
+                IdlePayloadInput {
+                    reason: "harness_wake_complete",
+                    turn: &turn,
+                    session: session.as_ref(),
+                    include_report: true,
+                    unwatched_jobs: None,
+                },
+            )
             .await;
         self.record_group_completion_pre_publish(workspace_id, agent_id, &data)
             .await;
@@ -6336,6 +7429,7 @@ impl Services {
     /// [`run_prompt_turn`](Self::run_prompt_turn) calls the two in that
     /// order. Best-effort: errors are logged, never propagated — stats
     /// bookkeeping must not fail a turn.
+    #[cfg(test)]
     pub(crate) async fn record_turn_usage_stats(
         &self,
         agent_id: &AgentId,
@@ -6345,8 +7439,67 @@ impl Services {
         turn_end: time::OffsetDateTime,
         run_completed: bool,
     ) {
-        if usage.is_none() && !run_completed {
-            return; // failed turn without a usage report — nothing to record
+        self.record_turn_usage_stats_with_tools(
+            agent_id,
+            workspace_id,
+            usage,
+            turn_duration,
+            turn_end,
+            run_completed,
+            ToolCallTally::default(),
+        )
+        .await;
+    }
+
+    /// Record a turn's terminal tool calls on their own (§5.36), detached
+    /// and best-effort, for turn exits that skip the turn-end bookkeeping
+    /// (wake turns, append failures, interrupt flushes). A zero
+    /// tally writes nothing.
+    pub(crate) fn flush_tool_tally_detached(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        tally: ToolCallTally,
+    ) {
+        if tally.is_zero() {
+            return;
+        }
+        let services = self.clone();
+        let agent_id = agent_id.clone();
+        let workspace_id = workspace_id.clone();
+        let turn_end = time::OffsetDateTime::now_utc();
+        let _ = self.store_tasks.spawn_draining(async move {
+            services
+                .record_turn_usage_stats_with_tools(
+                    &agent_id,
+                    &workspace_id,
+                    None,
+                    std::time::Duration::ZERO,
+                    turn_end,
+                    false,
+                    tally,
+                )
+                .await;
+        });
+    }
+
+    /// [`Self::record_turn_usage_stats`] plus the turn's terminal tool-call
+    /// tally (§5.36 `toolCalls` / `toolCallsFailed`), folded into the same
+    /// bucket write. A failed turn without a usage report still records its
+    /// tool calls.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn record_turn_usage_stats_with_tools(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        usage: Option<&session::Usage>,
+        turn_duration: std::time::Duration,
+        turn_end: time::OffsetDateTime,
+        run_completed: bool,
+        tools: ToolCallTally,
+    ) {
+        if usage.is_none() && !run_completed && tools.is_zero() {
+            return; // failed turn without a usage report or tool calls — nothing to record
         }
         let (model, resolved_model, provider, prev, prev_readable) = match self
             .store
@@ -6397,6 +7550,11 @@ impl Services {
             }
             _ => intent_core::TokenUsageTotals::default(),
         };
+        let run_ms = if run_completed {
+            u64::try_from(turn_duration.as_millis()).unwrap_or(u64::MAX)
+        } else {
+            0
+        };
         let delta = intent_store::UsageStatsDelta {
             input_tokens: tokens.input_tokens,
             output_tokens: tokens.output_tokens,
@@ -6404,13 +7562,15 @@ impl Services {
             cache_creation_tokens: tokens.cache_creation_tokens,
             thought_tokens: tokens.thought_tokens,
             runs: u64::from(run_completed),
-            longest_run_ms: if run_completed {
-                u64::try_from(turn_duration.as_millis()).unwrap_or(u64::MAX)
-            } else {
-                0
-            },
+            longest_run_ms: run_ms,
+            total_run_ms: run_ms,
+            tool_calls: tools.total,
+            tool_calls_failed: tools.failed,
+            lines_added: tools.lines_added,
+            lines_deleted: tools.lines_deleted,
             ..Default::default()
         };
+        self.ensure_usage_activity_tracked_since().await;
         // `turn_end` is captured at the same instant as `turn_duration` at the
         // call site, before this task is spawned/awaited — reading the clock
         // here instead would drift the hourly bucket and the per-minute spread
@@ -6457,6 +7617,175 @@ impl Services {
         }
     }
 
+    /// Close the running turn's assistant row at a steer (PROTOCOL §5.5
+    /// "Steering a running turn"): persist the output so far under the
+    /// current message id, then continue the turn under a new id. The
+    /// steered user row is persisted after this returns, so it sits between
+    /// the two rows in every read. Returns whether the turn split; it stays
+    /// whole (nothing lost) when an interrupt flush already owns the live
+    /// slot, a running call's block was staged, or the row cannot be stored. The
+    /// slot moves to the continued row before the write and keeps the closed
+    /// row as a pending prefix, so an interrupt in between stores both.
+    async fn split_steered_segment(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        turn_id: Option<&str>,
+        transcript: &mut Transcript,
+        segment_started_at: &mut String,
+    ) -> bool {
+        self.publish_held_text(workspace_id, agent_id, transcript)
+            .await;
+        let Some(mut plan) = transcript.split_point() else {
+            tracing::debug!(agent = %agent_id, "steer: a staged block would move; the turn keeps one assistant row");
+            return false;
+        };
+        let split_at = now_iso();
+        let next_id = Uuid::now_v7().to_string();
+        let saved = transcript.split_state();
+        let (message_id, blocks) = transcript.split_off_at(&mut plan, next_id.clone());
+        let payload_moves = plan.payload_moves;
+        let metadata = turn_timing_metadata(segment_started_at, &split_at);
+        // Hand the live slot to the continued row BEFORE the write, with the
+        // closed row as its pending prefix: a Stop that aborts this worker at
+        // any point lets the interrupt flush store both, in order.
+        let handed_over = self.live_turns.lock().is_ok_and(|mut slots| {
+            let Some(slot) = slots.get_mut(agent_id) else {
+                return true;
+            };
+            if slot.flush_pending {
+                return false;
+            }
+            slot.message_id.clone_from(&next_id);
+            slot.blocks = transcript.snapshot_blocks();
+            slot.held_text = transcript.held_text();
+            slot.final_text_block_open = transcript.final_text_block_open();
+            slot.started_at.clone_from(&split_at);
+            slot.last_activity_at = now_iso();
+            slot.pending_prefix = (!blocks.is_empty()).then(|| SplitPrefix {
+                message_id: message_id.clone(),
+                blocks: blocks.clone(),
+                metadata: metadata.clone(),
+                created_at: split_at.clone(),
+                payload_moves: payload_moves.clone(),
+            });
+            true
+        });
+        if !handed_over {
+            transcript.restore_split(saved);
+            return false;
+        }
+        let message = if blocks.is_empty() {
+            None
+        } else {
+            match self
+                .store
+                .append_split_agent_message(
+                    agent_id,
+                    &message_id,
+                    &Value::Array(blocks.clone()),
+                    Some(&metadata),
+                    &split_at,
+                    &payload_moves,
+                )
+                .await
+            {
+                Ok(message) => Some(message),
+                Err(e) => {
+                    tracing::warn!(agent = %agent_id, message_id = %message_id, error = %e, "steer: failed to persist the output before the steer; the turn keeps one assistant row");
+                    let started_at = segment_started_at.clone();
+                    transcript.restore_split(saved);
+                    if let Ok(mut slots) = self.live_turns.lock() {
+                        if let Some(slot) = slots.get_mut(agent_id) {
+                            if !slot.flush_pending {
+                                slot.message_id = message_id;
+                                slot.blocks = transcript.snapshot_blocks();
+                                slot.held_text = transcript.held_text();
+                                slot.final_text_block_open = transcript.final_text_block_open();
+                                slot.started_at = started_at;
+                                slot.pending_prefix = None;
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
+        };
+        if let Ok(mut slots) = self.live_turns.lock() {
+            if let Some(slot) = slots.get_mut(agent_id) {
+                if !slot.flush_pending {
+                    slot.pending_prefix = None;
+                }
+            }
+        }
+        trace_stream_correlation_mapping(&next_id, turn_id);
+        *segment_started_at = split_at;
+        let Some(message) = message else {
+            return true;
+        };
+        self.invalidate_agent_list_cache(workspace_id);
+        self.publish_agent_message_events(workspace_id, agent_id, &message, turn_id)
+            .await;
+        if crate::agent_ops::question_block_count_in(&blocks) > 0
+            && self
+                .record_pending_questions_marker(workspace_id, agent_id, &message_id)
+                .await
+        {
+            self.maybe_emit_display_status_changed(workspace_id).await;
+        }
+        let secret_request_ids = crate::secret_requests::secret_request_ids_in(&blocks);
+        self.surface_secret_requests(workspace_id, agent_id, &secret_request_ids)
+            .await;
+        let proposal_ids = crate::tool_block::proposal_ids_in(&blocks);
+        if !proposal_ids.is_empty() {
+            self.record_pending_proposals(workspace_id, agent_id, &message_id, &proposal_ids)
+                .await;
+        }
+        true
+    }
+
+    /// Store a steer split's closed row on the interrupt path. A row already
+    /// stored under its id (the split's own write won) is left as it is.
+    /// Returns whether the row is stored.
+    async fn store_split_prefix(&self, agent_id: &AgentId, prefix: SplitPrefix) -> bool {
+        match self
+            .store
+            .append_split_agent_message(
+                agent_id,
+                &prefix.message_id,
+                &Value::Array(prefix.blocks),
+                Some(&prefix.metadata),
+                &prefix.created_at,
+                &prefix.payload_moves,
+            )
+            .await
+        {
+            Ok(message) => {
+                if let Ok(session) = self.store.get_agent_session_summary(agent_id).await {
+                    self.invalidate_agent_list_cache(&session.workspace_id);
+                    self.publish_agent_message_events(
+                        &session.workspace_id,
+                        agent_id,
+                        &message,
+                        None,
+                    )
+                    .await;
+                }
+                true
+            }
+            Err(e)
+                if e.to_string()
+                    .contains("UNIQUE constraint failed: agent_message.id") =>
+            {
+                true
+            }
+            Err(e) => {
+                tracing::warn!(agent = %agent_id, message_id = %prefix.message_id, error = %e, "failed to store the output before a steer at interruption; keeping the live turn");
+                false
+            }
+        }
+    }
+
     /// Mid-turn heavy-payload prestage (0109, intent-hq/intent#3884 part 2):
     /// stage each listed transcript block's over-threshold body into
     /// `agent_message_payload` under the live turn's message id and substitute
@@ -6482,7 +7811,10 @@ impl Services {
                 .prestage_agent_message_payload(agent_id, &transcript.message_id, ordinal, block)
                 .await
             {
-                Ok(Some(placeholder)) => transcript.blocks[ordinal] = placeholder,
+                Ok(Some(placeholder)) => {
+                    transcript.blocks[ordinal] = placeholder;
+                    transcript.prestaged.insert(ordinal);
+                }
                 Ok(None) => {}
                 Err(e) => {
                     tracing::warn!(
@@ -6497,6 +7829,88 @@ impl Services {
         }
     }
 
+    /// Publish one accumulated chunk: the internal `chat:stream:delta` (§7.1)
+    /// and the throttled external `agent:stream:activity` (§7).
+    async fn publish_chunk_events(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        transcript: &Transcript,
+        chunk: ChunkEvent<'_>,
+    ) {
+        let message_id = &transcript.message_id;
+        // Internal chat-channel delta (§7.1): the full content-bearing
+        // payload the per-agent `chat.subscribe` forwarder accumulates
+        // into block deltas (D4 block identity kept).
+        let mut delta = json!({
+            "agentId": agent_id.0,
+            "content": chunk.content,
+            "messageId": message_id,
+            "blockIndex": chunk.block_index,
+            "blockId": transcript.block_id(chunk.block_index),
+            "blockType": chunk.block_type,
+        });
+        if let Some(t) = chunk.text {
+            // UTF-8 byte position within this block, not the turn.
+            // A recovery snapshot can already contain this chunk by
+            // the time a standing subscriber consumes its event.
+            delta["textOffset"] = json!(transcript.text.len() - t.len());
+        }
+        if let Some(media) = chunk.media {
+            delta["media"] = Value::Object(media);
+        }
+        self.publish_agent_event(workspace_id, agent_id, CHAT_STREAM_DELTA, delta)
+            .await;
+        // External activity signal (§7): leading-edge throttled per
+        // agent — the first chunk of a turn emits immediately
+        // (preserves the FE's pre-first-token status-hint clearing
+        // latency), then at most one per second. Carries the
+        // server-derived live preview (`lastAgentResponse` / `digest`
+        // from the streamed-so-far text) so watched-agent rows update
+        // push-style without a refetch.
+        if self.should_emit_activity(agent_id) {
+            let mut activity_data = json!({
+                "agentId": agent_id.0,
+                "messageId": message_id,
+            });
+            stamp_live_preview_fields(
+                &mut activity_data,
+                &transcript.text_block_strings(),
+                transcript.final_text_block_open(),
+            );
+            self.publish_agent_event(workspace_id, agent_id, AGENT_STREAM_ACTIVITY, activity_data)
+                .await;
+        }
+    }
+
+    /// Stream the text block start the leading-directive filter held back
+    /// (intent#10267) before a block boundary or the turn end persists it.
+    async fn publish_held_text(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        transcript: &mut Transcript,
+    ) {
+        let Some(released) = transcript.release_held_text() else {
+            return;
+        };
+        let block_index = transcript.blocks.len();
+        let media = transcript.probe_new_images();
+        self.publish_chunk_events(
+            workspace_id,
+            agent_id,
+            transcript,
+            ChunkEvent {
+                content: Value::String(released.clone()),
+                text: Some(&released),
+                block_index,
+                block_type: "text",
+                media,
+            },
+        )
+        .await;
+    }
+
     /// Map one `session/update` notification and publish/accumulate its
     /// effects. Returns whether the notification mapped to a turn update
     /// (`true` even when a dropped tool update published no event) — the
@@ -6509,6 +7923,11 @@ impl Services {
         workspace_id: &WorkspaceId,
         transcript: &mut Transcript,
     ) -> bool {
+        if let Some(compactable) = session::advertised_compact_command(note) {
+            self.record_compact_command(agent_id, compactable).await;
+            return false;
+        }
+        self.observe_compaction_update(agent_id, &note.params["update"]);
         let Some(mut mapped) =
             session::map_notification_with_callback_routes(note, &transcript.callback_routes)
         else {
@@ -6554,65 +7973,63 @@ impl Services {
                 // also carries the reference's header-probed dimensions as
                 // `media` (§7.1 sidecar) — only the entries this chunk
                 // resolved; the persisted block carries the union.
-                let (block_index, block_type, media) = if let Some(t) = &text {
-                    let index = transcript.push_chunk(t, thought);
+                let (block_index, block_type, media, content, text) = if let Some(t) = &text {
+                    if thought {
+                        self.publish_held_text(workspace_id, agent_id, transcript)
+                            .await;
+                    }
+                    let (index, visible) = transcript.push_chunk(t, thought);
+                    // Held back: the block start may be a Codex control
+                    // directive (intent#10267); it streams once decided.
+                    let Some(visible) = visible else {
+                        self.update_live_turn(agent_id, transcript);
+                        return true;
+                    };
+                    let (content, visible) = match visible {
+                        Cow::Borrowed(_) => (content, t.clone()),
+                        Cow::Owned(v) => (Value::String(v.clone()), v),
+                    };
                     let block_type = if thought { "thinking" } else { "text" };
-                    (index, block_type.to_string(), transcript.probe_new_images())
+                    let media = transcript.probe_new_images();
+                    (index, block_type, media, content, Some(visible))
                 } else {
+                    self.publish_held_text(workspace_id, agent_id, transcript)
+                        .await;
                     let block_type = content
                         .get("type")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown")
                         .to_string();
-                    (transcript.push_block(content.clone()), block_type, None)
-                };
-                // Internal chat-channel delta (§7.1): the full content-bearing
-                // payload the per-agent `chat.subscribe` forwarder accumulates
-                // into block deltas (D4 block identity kept).
-                let mut delta = json!({
-                    "agentId": agent_id.0,
-                    "content": content,
-                    "messageId": message_id,
-                    "blockIndex": block_index,
-                    "blockId": transcript.block_id(block_index),
-                    "blockType": block_type,
-                });
-                if let Some(t) = &text {
-                    // UTF-8 byte position within this block, not the turn.
-                    // A recovery snapshot can already contain this chunk by
-                    // the time a standing subscriber consumes its event.
-                    delta["textOffset"] = json!(transcript.text.len() - t.len());
-                }
-                if let Some(media) = media {
-                    delta["media"] = Value::Object(media);
-                }
-                self.publish_agent_event(workspace_id, agent_id, CHAT_STREAM_DELTA, delta)
-                    .await;
-                // External activity signal (§7): leading-edge throttled per
-                // agent — the first chunk of a turn emits immediately
-                // (preserves the FE's pre-first-token status-hint clearing
-                // latency), then at most one per second. Carries the
-                // server-derived live preview (`lastAgentResponse` / `digest`
-                // from the streamed-so-far text) so watched-agent rows update
-                // push-style without a refetch.
-                if self.should_emit_activity(agent_id) {
-                    let mut activity_data = json!({
-                        "agentId": agent_id.0,
-                        "messageId": message_id,
-                    });
-                    stamp_live_preview_fields(
-                        &mut activity_data,
-                        &transcript.text_block_strings(),
-                        transcript.final_text_block_open(),
-                    );
-                    self.publish_agent_event(
+                    let index = transcript.push_block(content.clone());
+                    self.publish_chunk_events(
                         workspace_id,
                         agent_id,
-                        AGENT_STREAM_ACTIVITY,
-                        activity_data,
+                        transcript,
+                        ChunkEvent {
+                            content,
+                            text: None,
+                            block_index: index,
+                            block_type: &block_type,
+                            media: None,
+                        },
                     )
                     .await;
-                }
+                    self.update_live_turn(agent_id, transcript);
+                    return true;
+                };
+                self.publish_chunk_events(
+                    workspace_id,
+                    agent_id,
+                    transcript,
+                    ChunkEvent {
+                        content,
+                        text: text.as_deref(),
+                        block_index,
+                        block_type,
+                        media,
+                    },
+                )
+                .await;
             }
             MappedUpdate::Notice(notice) => {
                 log_provider_notice(
@@ -6629,7 +8046,8 @@ impl Services {
                 // latest-wins in the in-memory per-agent registry — a signal
                 // for the `contextUsage` read overlay, NEVER folded into the
                 // token tallies.
-                self.record_context_usage(agent_id, usage.used, usage.size);
+                self.record_context_usage(agent_id, usage.used, usage.size)
+                    .await;
                 // §5.23: cumulative per ACP session, so the latest report
                 // wins. Recorded on the transcript and persisted with the
                 // turn's token snapshot; it materializes no transcript
@@ -6644,6 +8062,8 @@ impl Services {
                 return false;
             }
             MappedUpdate::ToolCall(mut tc) => {
+                self.publish_held_text(workspace_id, agent_id, transcript)
+                    .await;
                 // §5.5b: a backgrounded marker without an explicit status
                 // keeps the tool's recorded status (never reopens it).
                 if tc.keeps_status {
@@ -6726,6 +8146,15 @@ impl Services {
                     "blockIndex": block_index,
                     "blockId": transcript.block_id(block_index),
                 });
+                let created_prs = match (&tc.output, tc.status) {
+                    (Some(output), "completed" | "error") => {
+                        crate::pr_ops::created_pr_refs(&data["input"], output)
+                    }
+                    _ => Vec::new(),
+                };
+                if !created_prs.is_empty() {
+                    self.spawn_link_created_prs(workspace_id, created_prs);
+                }
                 if let Some(output) = tc.output {
                     data["output"] = output;
                 }

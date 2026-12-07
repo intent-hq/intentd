@@ -14,6 +14,9 @@ pub(super) enum Purpose {
     /// Only the addressed project resource, not a branch or MR within it.
     Project,
     Optional,
+    /// The pre-workspace `POST /projects`: a bounded `400` body tells a taken
+    /// path apart from other rejections.
+    ProjectCreate,
 }
 
 #[derive(Clone, Copy)]
@@ -144,16 +147,51 @@ impl GitLabSourceControl {
             if missing {
                 if let Some(receipt) = receipt {
                     receipt.observe_missing_checkout_resource(
-                        super::GitlabResponseObservation::from_headers(404, &headers),
+                        super::GitlabResponseObservation::from_headers(
+                            404,
+                            &headers,
+                            (self.clock)(),
+                        ),
                     );
                 }
                 return Ok((Value::Null, headers));
             }
         }
+        if status.as_u16() == 400 && matches!(scope.purpose, Purpose::ProjectCreate) {
+            if let Some(receipt) = receipt {
+                receipt.observe(super::GitlabResponseObservation::from_headers(
+                    400,
+                    &headers,
+                    (self.clock)(),
+                ));
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|_| uncertain())? {
+                if bytes.len() + chunk.len() > 4096 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let taken = serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| {
+                ["path", "name"].iter().any(|field| {
+                    v["message"][field].as_array().is_some_and(|errors| {
+                        errors
+                            .iter()
+                            .any(|e| e.as_str() == Some("has already been taken"))
+                    })
+                })
+            });
+            return Err(Error::Conflict(if taken {
+                super::project_create::PROJECT_PATH_TAKEN.into()
+            } else {
+                "GitLab HTTP 400".into()
+            }));
+        }
         if let Some(receipt) = receipt {
             receipt.observe(super::GitlabResponseObservation::from_headers(
                 status.as_u16(),
                 &headers,
+                (self.clock)(),
             ));
         }
         if !status.is_success() {
@@ -166,7 +204,10 @@ impl GitLabSourceControl {
                 (403 | 404, Purpose::Project) => ProviderFailureKind::ProjectDenied,
                 (
                     403 | 404,
-                    Purpose::Primary | Purpose::CheckoutConfig | Purpose::CheckoutBranch,
+                    Purpose::Primary
+                    | Purpose::CheckoutConfig
+                    | Purpose::CheckoutBranch
+                    | Purpose::ProjectCreate,
                 ) => ProviderFailureKind::ResourceDenied,
                 (403, Purpose::Optional) => ProviderFailureKind::OptionalRestricted,
                 (404 | 405 | 501, Purpose::Optional) => ProviderFailureKind::OptionalUnavailable,

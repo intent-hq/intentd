@@ -239,6 +239,18 @@ pub const NPX_LAUNCH_SENTINEL_MANIFEST: &str =
 /// npx passes everything after it to the adapter.
 pub const NPX_NO_WORKSPACES_ARG: &str = "--workspaces=false";
 
+/// The npx argv that runs the pinned `package`: [`NPX_NO_WORKSPACES_ARG`],
+/// [`intent_providers::npx_install_args`], then `-y <package>`. The package's
+/// own arguments follow it. Every npx package launch builds its argv here, and
+/// the shared test fake npx accepts exactly this argv.
+#[must_use]
+pub fn npx_run_args(package: &str) -> Vec<String> {
+    let mut args = vec![NPX_NO_WORKSPACES_ARG.to_owned()];
+    args.extend(intent_providers::npx_install_args(package));
+    args.extend(["-y".to_owned(), package.to_owned()]);
+    args
+}
+
 /// Whether `key` is an npm environment config selecting workspaces. npm reads
 /// every `npm_config_<key>` variable case-insensitively and normalises
 /// `<key>` like `@npmcli/config` `loadEnv` (`_` → `-`, lowercased), so
@@ -263,6 +275,13 @@ pub fn is_npm_workspace_selector_env(key: &str) -> bool {
         "workspace" | "workspaces" | "include-workspace-root"
     )
 }
+
+/// Inherited macOS `launchd` environment flag stripped from daemon-spawned
+/// children. When `intentd` runs under `launchd`, inheriting `XPC_FLAGS` into
+/// child processes causes macOS DNS resolution (`getaddrinfo` / Node
+/// `dns.lookup`) to return `ENOTFOUND`, stalling `npx` packument lookups for
+/// ~70s before falling back to stale cache and breaking child-process DNS.
+pub const LAUNCHD_XPC_FLAGS_ENV: &str = "XPC_FLAGS";
 
 /// The environment keys a managed npx launch removes so no workspace selector
 /// reaches npm: every [`is_npm_workspace_selector_env`] key in the daemon's own
@@ -305,6 +324,7 @@ impl NpxLaunchDir {
         builder.create(&path)?;
         let dir = Self { path };
         std::fs::write(dir.path.join("package.json"), NPX_LAUNCH_SENTINEL_MANIFEST)?;
+        std::fs::write(dir.path.join(NPX_ENV_PRELOAD_FILE), NPX_ENV_PRELOAD_SCRIPT)?;
         Ok(dir)
     }
 
@@ -313,6 +333,141 @@ impl NpxLaunchDir {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// The Node preload every [`NpxLaunchDir`] holds beside its sentinel manifest
+/// (see [`apply_npx_env_preload`]).
+pub const NPX_ENV_PRELOAD_FILE: &str = "intentd-npx-env.cjs";
+
+/// The `NODE_OPTIONS` entry that loads [`NPX_ENV_PRELOAD_FILE`]. Its
+/// presence tells the preload it runs in npm's own process; the preload
+/// removes it, and strips this text from `NODE_OPTIONS`, before npm starts
+/// anything.
+pub const NPX_ENV_PRELOAD_ENV: &str = "INTENTD_NPX_ENV_PRELOAD";
+
+/// npm exports its settings as `npm_config_*` into the package it runs
+/// (`@npmcli/config` `setEnvs`: `yes`, `allow-scripts`, the npx project root,
+/// every CLI flag), so the adapter, its provider CLI and every shell an agent
+/// starts would inherit them (intent-hq/intentd#3840: `EALLOWSCRIPTS` from an
+/// agent's `npm install`), along with npm's run variables (`INIT_CWD` and
+/// `npm_package_json` into the launch dir, `npm_lifecycle_event`,
+/// `npm_execpath`, `NODE`, …). npm's own process loads this file through
+/// `NODE_OPTIONS` before it exports anything. The file records the npm
+/// variables (`npm_*`, `INIT_CWD`, `NODE`) npx was launched with, takes
+/// itself out of the environment npm's children inherit, and wraps
+/// `child_process.spawn` so the npx run (npm's `npx` lifecycle event, which
+/// npm always spawns with an explicit env) starts with exactly those —
+/// whatever program the adapter is, and whatever `NODE_OPTIONS` a user's npm
+/// `node-options` setting gives it. Other npm children (install scripts)
+/// keep npm's environment.
+///
+/// npm also puts the package's bin folders, a `node_modules/.bin` for every
+/// ancestor of the launch dir and its `node-gyp-bin` ahead of `PATH`, and
+/// finds the adapter through them (`sh -c '<bin>' <args>`). On Unix the npx run
+/// starts the adapter by its absolute path instead and gets back the launch
+/// `PATH`, with only the package's bin folders after it as a fallback, so an
+/// agent's shells resolve the user's tools first and never a stray
+/// `~/node_modules/.bin`. Windows (`cmd.exe` and `.cmd` shims) and any other
+/// command shape keep npm's `PATH`.
+const NPX_ENV_PRELOAD_SCRIPT: &str = r"'use strict';
+(() => {
+  const env = process.env;
+  const preload = env.INTENTD_NPX_ENV_PRELOAD;
+  if (!preload) return;
+  delete env.INTENTD_NPX_ENV_PRELOAD;
+  const withoutPreload = (vars) => {
+    const options = vars.NODE_OPTIONS || '';
+    const at = options.lastIndexOf(preload);
+    if (at < 0) return;
+    const rest = (options.slice(0, at) + options.slice(at + preload.length)).trim();
+    if (rest) vars.NODE_OPTIONS = rest;
+    else delete vars.NODE_OPTIONS;
+  };
+  withoutPreload(env);
+  const isNpmVar = (key) =>
+    key.slice(0, 4).toLowerCase() === 'npm_' || key === 'INIT_CWD' || key === 'NODE';
+  const launched = Object.entries(env).filter(([key]) => isNpmVar(key));
+  const fs = require('fs');
+  const path = require('path');
+  const launchedPath = process.platform === 'win32' ? undefined : env.PATH;
+  const ancestors = new Set();
+  for (let dir = process.cwd(), up; dir !== up; up = dir, dir = path.dirname(dir)) {
+    ancestors.add(path.join(dir, 'node_modules', '.bin'));
+  }
+  const isExecutable = (file) => {
+    try {
+      fs.accessSync(file, fs.constants.X_OK);
+      return fs.statSync(file).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const restorePath = (vars, cmd, args) => {
+    if (launchedPath === undefined || !Array.isArray(args) || args.length !== 2 || args[0] !== '-c') return args;
+    const script = args[1];
+    const name = typeof cmd === 'string' && /^(?:'([\w@.+-]+)'|([\w@.+-]+))$/.exec(cmd);
+    if (!name || (script !== cmd && !script.startsWith(cmd + ' '))) return args;
+    const bin = name[1] || name[2];
+    const dirs = (vars.PATH || '').split(path.delimiter);
+    const found = dirs.filter((dir) => path.isAbsolute(dir)).map((dir) => path.join(dir, bin)).find(isExecutable);
+    if (!found) return args;
+    const launchedDirs = new Set(launchedPath.split(path.delimiter));
+    const packageBins = dirs.filter((dir) => path.isAbsolute(dir) && !launchedDirs.has(dir)
+      && !ancestors.has(dir) && path.basename(dir) !== 'node-gyp-bin');
+    vars.PATH = [launchedPath, ...packageBins].filter(Boolean).join(path.delimiter);
+    return ['-c', `'${found.replace(/'/g, `'\\''`)}'` + script.slice(cmd.length)];
+  };
+  const childProcess = require('child_process');
+  const spawn = childProcess.spawn;
+  childProcess.spawn = function (file, args, options) {
+    const withArgs = Array.isArray(args);
+    const opts = (withArgs ? options : args) || {};
+    const vars = opts.env;
+    if (!vars || vars.npm_lifecycle_event !== 'npx') return spawn.apply(this, arguments);
+    const clean = {};
+    for (const [key, value] of Object.entries(vars)) if (!isNpmVar(key)) clean[key] = value;
+    for (const [key, value] of launched) clean[key] = value;
+    withoutPreload(clean);
+    const next = { ...opts, env: clean };
+    if (!withArgs) return spawn.call(this, file, next);
+    return spawn.call(this, file, restorePath(clean, vars.npm_lifecycle_script, args), next);
+  };
+})();
+";
+
+/// Load [`NPX_ENV_PRELOAD_FILE`] from `launch_dir` in npm's own process for
+/// the npx launch `cmd`, so the adapter starts with only the npm variables
+/// npx itself was given. Apply after every other env merge.
+/// `inherits_env` is whether `cmd` inherits the daemon's environment (it has
+/// not been `env_clear`ed): the preload is appended to the effective
+/// `NODE_OPTIONS`, which npm's children get back unchanged.
+pub fn apply_npx_env_preload(
+    cmd: &mut std::process::Command,
+    launch_dir: &Path,
+    inherits_env: bool,
+) {
+    let preload = launch_dir.join(NPX_ENV_PRELOAD_FILE);
+    let quoted = preload
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let entry = format!("--require \"{quoted}\"");
+    let explicit = cmd
+        .get_envs()
+        .find(|(key, _)| *key == "NODE_OPTIONS")
+        .map(|(_, value)| value.map(std::ffi::OsStr::to_owned));
+    let current = match explicit {
+        Some(value) => value,
+        None if inherits_env => std::env::var_os("NODE_OPTIONS"),
+        None => None,
+    };
+    let mut node_options = current.unwrap_or_default();
+    if !node_options.is_empty() {
+        node_options.push(" ");
+    }
+    node_options.push(&entry);
+    cmd.env("NODE_OPTIONS", node_options)
+        .env(NPX_ENV_PRELOAD_ENV, entry);
 }
 
 impl Drop for NpxLaunchDir {
@@ -344,8 +499,8 @@ impl std::fmt::Display for LaunchMode {
 
 /// Assemble provider launch arguments. Codex model and effort are applied
 /// through ACP config options; its selected adapter ignores CLI config flags.
-/// When spawning via npx, prepends [`NPX_NO_WORKSPACES_ARG`] and
-/// `-y <package>` before the provider's args.
+/// When spawning via npx, prepends [`npx_run_args`] before the provider's
+/// args.
 #[must_use]
 pub fn build_args(opts: &SpawnOptions) -> Vec<String> {
     let mut args = Vec::new();
@@ -354,9 +509,7 @@ pub fn build_args(opts: &SpawnOptions) -> Vec<String> {
     // prepend the npx-specific args before the provider's args
     if opts.via_npx() {
         if let Some(pkg) = opts.npx_fallback_package {
-            args.push(NPX_NO_WORKSPACES_ARG.to_string());
-            args.push("-y".to_string());
-            args.push(pkg.to_string());
+            args = npx_run_args(pkg);
         }
     }
 
@@ -372,6 +525,15 @@ pub fn build_args(opts: &SpawnOptions) -> Vec<String> {
         },
     );
     args.extend(provider_args);
+    if opts.provider.id == intent_providers::antigravity::PROVIDER_ID {
+        if let Some(gemini_dir) = opts
+            .profile_env
+            .and_then(ProfileEnv::antigravity_gemini_dir)
+        {
+            args.push("--gemini-dir".to_owned());
+            args.push(gemini_dir.to_owned());
+        }
+    }
     args
 }
 
@@ -821,6 +983,11 @@ fn build_command_in(
         }
     }
 
+    // Strip macOS launchd's `XPC_FLAGS` after every env merge so child
+    // processes (npx, adapters, provider CLIs, and tools they spawn) never
+    // inherit it and suffer `ENOTFOUND` DNS failures.
+    cmd.env_remove(LAUNCHD_XPC_FLAGS_ENV);
+
     // Enhanced PATH must include the binary's parent dir so dependencies resolve
     // (e.g., when spawning npx, node must be findable)
     cmd.env("PATH", child_path(opts));
@@ -854,6 +1021,7 @@ pub struct SpawnedAgent {
     connection: Connection,
     npx_launch_dir: Option<NpxLaunchDir>,
     agent_tmp_dir: Option<AgentTempDir>,
+    leaf: Option<intent_core::workload::Leaf>,
 }
 
 impl SpawnedAgent {
@@ -904,6 +1072,9 @@ impl SpawnedAgent {
         let wait_result = self.child.wait().await.map(|_| ());
         #[cfg(unix)]
         crate::descendant_sweep::sweep_escaped_descendants(&descendants).await;
+        if let Some(leaf) = &self.leaf {
+            leaf.kill();
+        }
         kill_result.and(wait_result)
     }
 
@@ -970,7 +1141,7 @@ pub fn prepare_provider(opts: &SpawnOptions) -> AcpResult<PreparedProvider> {
     };
     let launch_cwd = npx_launch_dir.as_ref().map(NpxLaunchDir::path);
     let agent_tmp_dir = create_agent_tmp_dir(opts, &command_name);
-    let command = build_command_in(
+    let mut command = build_command_in(
         opts,
         captured_credential_env(),
         priority,
@@ -978,6 +1149,11 @@ pub fn prepare_provider(opts: &SpawnOptions) -> AcpResult<PreparedProvider> {
         None,
         agent_tmp_dir.as_ref(),
     );
+    // Not in `prepare_npx_package`: its environment keys the preparation
+    // cache, and its metadata reader starts no agent shells.
+    if let Some(dir) = launch_cwd {
+        apply_npx_env_preload(command.as_std_mut(), dir, true);
+    }
     Ok(PreparedProvider {
         command,
         npx_launch_dir,
@@ -1027,6 +1203,8 @@ pub fn prepare_npx_package(opts: &SpawnOptions, script: &str) -> AcpResult<Prepa
         NPX_NO_WORKSPACES_ARG.into(),
         "--yes".into(),
         "--ignore-scripts".into(),
+        // npx-launch-flags: allow — preparation skips install scripts on purpose, so it cannot reuse NPM_INSTALL_ARGS
+        "--include=optional".into(),
         format!("--package={package}"),
         "--".into(),
         "node".into(),
@@ -1078,6 +1256,14 @@ pub fn spawn_prepared_provider(
     let command_name = target.to_string_lossy().into_owned();
     let launch_cwd = npx_launch_dir.as_ref().map(NpxLaunchDir::path);
     let process_cwd = process_cwd(opts, launch_cwd);
+    // The agent's memory box (intent-hq/intent#9809). Pinned: the registry
+    // owns it until the agent's processes exit, so its OOM kills are logged
+    // however the caller stores the child.
+    let leaf = intent_core::workload::Workload::new(
+        intent_core::workload::WorkloadKind::Agent,
+        format!("agent {}", opts.agent_tmp_key.unwrap_or(&command_name)),
+    )
+    .apply_tokio(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             classify_not_found(
@@ -1106,11 +1292,15 @@ pub fn spawn_prepared_provider(
         .take()
         .map(|s| Box::new(s) as Box<dyn AsyncRead + Unpin + Send>);
     let connection = Connection::new(stdin, stdout, stderr, hooks);
+    if let Some(leaf) = &leaf {
+        leaf.pin();
+    }
     Ok(SpawnedAgent {
         child,
         connection,
         npx_launch_dir,
         agent_tmp_dir,
+        leaf,
     })
 }
 
@@ -1208,11 +1398,7 @@ mod build_args_tests {
                 opts.reasoning_effort = effort;
                 assert_eq!(
                     build_args(&opts),
-                    [
-                        NPX_NO_WORKSPACES_ARG,
-                        "-y",
-                        intent_providers::CODEX_ACP_NPX_PACKAGE
-                    ],
+                    npx_run_args(intent_providers::CODEX_ACP_NPX_PACKAGE),
                     "model={model:?}, effort={effort:?}"
                 );
             }
@@ -1246,6 +1432,26 @@ mod build_args_tests {
         assert!(args
             .windows(2)
             .any(|w| w == ["--remove-tool", "sub-agent-explore"]));
+    }
+
+    #[test]
+    fn build_args_passes_gemini_dir_for_antigravity_api_key_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let antigravity = intent_providers::find_provider("antigravity").unwrap();
+        let profile = ProfileEnv::new(
+            "antigravity@p1",
+            "f1",
+            vec![("GEMINI_API_KEY".into(), Some("AIzaTest123".into()))],
+        )
+        .with_api_key_home(Some(home.path()));
+        let expected_dir = profile.antigravity_gemini_dir().unwrap().to_owned();
+        let mut opts = SpawnOptions::new(antigravity);
+        opts.profile_env = Some(&profile);
+        let args = build_args(&opts);
+        assert_eq!(args, vec!["acp", "--gemini-dir", expected_dir.as_str()]);
+
+        let plain = build_args(&SpawnOptions::new(antigravity));
+        assert_eq!(plain, vec!["acp"]);
     }
 
     #[test]
@@ -1530,8 +1736,8 @@ mod build_command_tests {
 
     #[test]
     fn claude_code_npx_spawn_argv_is_pinned() {
-        // The exact spawn argv for claude-code: `<npx> --workspaces=false -y
-        // <pinned package>` — no other args (claude-code has no base args).
+        // The exact spawn argv for claude-code: `<npx> <npx_run_args>` — no
+        // other args (claude-code has no base args).
         let provider = intent_providers::find_provider("claude-code").unwrap();
         let mut opts = SpawnOptions::new(provider);
         let npx_path = PathBuf::from("/usr/local/bin/npx");
@@ -1540,20 +1746,8 @@ mod build_command_tests {
         let cmd = build_command(&opts);
         assert_eq!(cmd.as_std().get_program(), npx_path.as_os_str());
         let args = build_args(&opts);
-        // The version is derived, not repeated: the auto-pin-acp-adapters
-        // workflow bumps only the `claude_agent_acp_version!` literal. The pin's
-        // shape is checked by intent-providers' `claude_agent_acp_pin_is_single_sourced`.
-        assert_eq!(
-            args,
-            vec![
-                "--workspaces=false".to_string(),
-                "-y".to_string(),
-                format!(
-                    "@agentclientprotocol/claude-agent-acp@{}",
-                    intent_providers::CLAUDE_AGENT_ACP_VERSION
-                ),
-            ]
-        );
+        // The package itself is the registry golden's fact.
+        assert_eq!(args, npx_run_args(provider.npx_only_package.unwrap()));
     }
 
     #[test]
@@ -1686,50 +1880,33 @@ mod build_command_tests {
         );
     }
 
+    /// The npx tier needs both an npx binary and a package: with npx alone the
+    /// bare command runs. Which providers carry a package is the registry
+    /// golden's fact (intent-providers `provider_registry_golden`).
     #[test]
-    fn providers_without_fallback_package_do_not_use_npx() {
-        // Test that providers like auggie don't get npx fallback
-        let provider = intent_providers::find_provider("auggie").unwrap();
+    fn npx_binary_without_a_package_runs_the_bare_command() {
+        let npx_path = PathBuf::from("/usr/local/bin/npx");
+        let provider = intent_providers::find_provider("cursor").unwrap();
+        let mut opts = SpawnOptions::new(provider);
+        opts.npx_fallback_binary = Some(&npx_path);
+        assert!(!opts.via_npx());
+        assert_eq!(opts.launch_target().0, LaunchMode::BareCommand);
         assert_eq!(
-            provider.fallback_npx_package, None,
-            "auggie should not have fallback_npx_package"
+            build_command(&opts).as_std().get_program(),
+            provider.command
         );
-        assert_eq!(
-            provider.npx_only_package, None,
-            "auggie should not have npx_only_package"
-        );
-    }
 
-    #[test]
-    fn claude_code_is_npx_only_with_pinned_package() {
-        let provider = intent_providers::find_provider("claude-code").unwrap();
+        opts.npx_fallback_package = Some("example-acp@1.2.3");
+        assert!(opts.via_npx());
+        assert_eq!(opts.launch_target().0, LaunchMode::NpxFallback);
         assert_eq!(
-            provider.npx_only_package,
-            Some(intent_providers::CLAUDE_AGENT_ACP_NPX_PACKAGE),
-            "claude-code must spawn exclusively via the pinned npx package"
+            build_command(&opts).as_std().get_program(),
+            npx_path.as_os_str()
         );
-        assert_eq!(
-            provider.fallback_npx_package, None,
-            "claude-code must not have a fallback (npx is the only path)"
-        );
-    }
-
-    #[test]
-    fn codex_npx_only_package_is_pinned() {
-        let provider = intent_providers::find_provider("codex").unwrap();
-        let pkg = provider
-            .npx_only_package
-            .expect("codex should have npx_only_package configured");
-        assert_eq!(pkg, intent_providers::config::CODEX_ACP_NPX_PACKAGE);
+        let args = build_args(&opts);
         assert!(
-            pkg.starts_with("@agentclientprotocol/codex-acp@"),
-            "codex npx adapter should use the @agentclientprotocol package, got: {pkg}"
-        );
-        let version = pkg.rsplit('@').next().unwrap();
-        let parts: Vec<&str> = version.split('.').collect();
-        assert!(
-            parts.len() == 3 && parts.iter().all(|part| part.parse::<u32>().is_ok()),
-            "codex npx adapter must be pinned to an exact semver version, got: {version}"
+            args.windows(2).any(|w| w == ["-y", "example-acp@1.2.3"]),
+            "{args:?}"
         );
     }
 
@@ -1764,6 +1941,41 @@ mod build_command_tests {
         for (key, _) in provider.remote_launch_env {
             assert_eq!(env_value(&cmd, key), None, "{key} set on a local spawn");
         }
+    }
+
+    #[test]
+    fn build_command_scrubs_launchd_xpc_flags() {
+        let provider = intent_providers::find_provider("claude-code").unwrap();
+        let mut captured = BTreeMap::new();
+        captured.insert(LAUNCHD_XPC_FLAGS_ENV.to_string(), "0x2".to_string());
+
+        let mut npx_opts = SpawnOptions::new(provider);
+        npx_opts
+            .extra_env
+            .insert(LAUNCHD_XPC_FLAGS_ENV.to_string(), "0x2".to_string());
+        npx_opts.npx_fallback_binary = Some(Path::new("/usr/local/bin/npx"));
+        npx_opts.npx_fallback_package = Some(intent_providers::CLAUDE_AGENT_ACP_NPX_PACKAGE);
+        let npx_cmd = build_command_in(
+            &npx_opts,
+            &captured,
+            AgentPriority::from_env(),
+            None,
+            None,
+            None,
+        );
+        assert!(env_removed(&npx_cmd, LAUNCHD_XPC_FLAGS_ENV));
+
+        let mut bin_opts = SpawnOptions::new(provider);
+        bin_opts.provider_binary = Some(Path::new("/usr/local/bin/claude"));
+        let bin_cmd = build_command_in(
+            &bin_opts,
+            &captured,
+            AgentPriority::from_env(),
+            None,
+            None,
+            None,
+        );
+        assert!(env_removed(&bin_cmd, LAUNCHD_XPC_FLAGS_ENV));
     }
 
     #[test]
@@ -2181,7 +2393,7 @@ mod captured_env_tests {
         let provider = intent_providers::find_provider("codex").unwrap();
         let home = tempfile::tempdir().unwrap();
         let profile = work_profile(vec![("CODEX_API_KEY".into(), Some("sk-work".into()))])
-            .with_codex_api_key_home(Some(home.path()));
+            .with_api_key_home(Some(home.path()));
         let mut opts = SpawnOptions::new(provider);
         opts.profile_env = Some(&profile);
         let captured = BTreeMap::from([("CODEX_HOME".to_string(), "/personal/.codex".to_string())]);

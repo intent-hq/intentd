@@ -57,6 +57,14 @@ pub enum Error {
         plain_folder: bool,
     },
 
+    /// `workspace.retire` of a standalone `cow` / `direct` checkout refused
+    /// for now (§5.1 "Retired workspaces"): its folder holds work no remote
+    /// has, or a remote agent's machine has not confirmed its final stop.
+    /// Nothing is removed. Surfaces as `-32602` with `error.data = { code:
+    /// "retire-refused", reason, ... }` ([`RetireRefusal`]).
+    #[error("{0}")]
+    RetireRefused(Box<RetireRefusal>),
+
     /// An operation that needs git or a forge, called for a plain-folder
     /// workspace (§5.1 "Plain-folder workspaces"), e.g. `git.push`.
     /// Nothing is changed. Surfaces as `-32602` with `error.data = { code:
@@ -64,12 +72,28 @@ pub enum Error {
     #[error("{operation} is not available in plain-folder workspaces")]
     PlainFolderUnsupported { operation: &'static str },
 
+    /// `workspace.create { parentWorkspaceId }` named no workspace the
+    /// caller can see (§5.1 "Workspace lineage"): unknown, deleted, the
+    /// Assistant workspace, or a workspace the caller is not a member of.
+    /// Raised before any side effect. Surfaces as `-32602` with
+    /// `error.data = { code: "parent-workspace-not-found", parentWorkspaceId }`.
+    #[error("invalid params: parent workspace {parent_workspace_id} not found")]
+    ParentWorkspaceNotFound { parent_workspace_id: String },
+
     /// `agent.delegate` asked for `isolation: "cow"`: per-agent `CoW`
     /// sandboxes are retired (protocol 16, `methods/nodes.md` "Errors and
     /// retirement gates"). Raised before any side effect. Surfaces as
     /// `-32602` with `error.data = { code: "isolation-removed" }`.
     #[error("invalid params: isolation \"cow\" was removed; per-agent copy-on-write sandboxes are retired and agents that are not placed on a remote machine work in the workspace checkout")]
     IsolationRemoved,
+
+    /// `isolated: true` came with an option that asks for a shared checkout
+    /// (`isolation`, `placement.target: "local"`, a shared
+    /// `placement.checkout`; nodes.md "Isolated sub-agents"). Raised before
+    /// any side effect. Surfaces as `-32602` with `error.data = { code:
+    /// "isolated-conflict" }`.
+    #[error("invalid params: isolated: true cannot be combined with {0}: an isolated agent always gets its own checkout")]
+    IsolatedConflict(&'static str),
 
     /// A `workspace.create { plainFolder: true }` request-shape rejection
     /// (§5.1 "Plain-folder workspaces"): a git-only option, a pr-kind
@@ -93,6 +117,28 @@ pub enum Error {
     #[error("{message}")]
     SecretRequest { code: &'static str, message: String },
 
+    /// `agent.compact` refused the compaction (§5.5 "Resume cost"):
+    /// `no_compact_command` or `agent_busy`. Surfaces as `-32602` with
+    /// `error.data = { code }`.
+    #[error("invalid params: {message}")]
+    AgentCompact { code: &'static str, message: String },
+
+    /// `priority: "steer"` reached a busy agent whose live provider session
+    /// cannot take a steer (PROTOCOL §5.5 "Steering a running turn").
+    /// Surfaces as `-32602` with `error.data = { code: "steer-unsupported",
+    /// agentId }`. Nothing was persisted or queued.
+    #[error(
+        "agent {agent_id} cannot be steered: its provider does not support steering a running turn"
+    )]
+    SteerUnsupported { agent_id: String },
+
+    /// A conversation goal call (`agent.setGoal`, a `/goal` command) failed
+    /// for a documented reason (PROTOCOL §5.5 "Conversation goal").
+    /// Surfaces as `-32602` with the exact contract message and
+    /// [`crate::conversation_goal::GoalError::data`]. Nothing was changed.
+    #[error("{}", .0.message())]
+    ConversationGoal(crate::conversation_goal::GoalError),
+
     /// libgit2 classified an authentication failure. Legacy wire rendering
     /// matches Internal; shared execution may attach safe recovery.
     #[error("internal error: {0}")]
@@ -101,6 +147,13 @@ pub enum Error {
     /// An unexpected internal failure (I/O, persistence, serialization).
     #[error("internal error: {0}")]
     Internal(String),
+
+    /// The daemon is shutting down, so the operation was refused or cut off.
+    /// Nothing about the request was wrong: the same call can succeed after
+    /// the daemon restarts. Renders like `Internal` and surfaces as `-32603`;
+    /// daemon-owned runs (hooks) see it through [`crate::shutdown`].
+    #[error("internal error: daemon shutting down")]
+    ShuttingDown,
 
     /// A conditional write lost an optimistic-concurrency check: the entity's
     /// current `rev` did not match the supplied `expectedVersion`. Carries the
@@ -176,6 +229,20 @@ pub enum Error {
     #[error("not available on an orchestrator: {0}")]
     OrchestratorMode(String),
 
+    /// `workspace.create` on an orchestrator named a local folder source
+    /// (`plainFolder`, `isNewRepo`, or a new local `repositoryPath`;
+    /// workspace.md "Local folders on an orchestrator"). Surfaces as
+    /// `-32003` with this exact message and `error.data = { code:
+    /// "orchestrator-mode" }`. Raised before any side effect.
+    #[error("New workspaces on an orchestrator use a GitHub or GitLab repository")]
+    OrchestratorLocalFolder,
+
+    /// `github.repos.create` named a repository the owner already has
+    /// (§5.27 "Creating repositories"). Surfaces as `-32602` with
+    /// `error.data = { code: "repo-name-taken" }`.
+    #[error("repository name already exists: {0}")]
+    RepoNameTaken(String),
+
     /// A named provider profile request failed (PROTOCOL §5.54). `data`
     /// carries the machine-readable discriminator (`data.code`, e.g.
     /// `invalid-params` + `fieldErrors`, `provider-profile-in-use` + `inUse`,
@@ -195,6 +262,13 @@ pub enum Error {
     /// Neither carries the executor token.
     #[error("{}", .0.message)]
     RemoteMachine(Box<ProviderProfileFailure>),
+
+    /// A request that needs the user's explicit confirmation before it runs
+    /// (e.g. `unsloth-model-switch-confirmation-required`). Always `-32602`;
+    /// `data` (`data.code` plus details) is passed through verbatim as
+    /// `error.data`.
+    #[error("{}", .0.message)]
+    ConfirmationRequired(Box<ProviderProfileFailure>),
 
     /// A `workspace.create` clone/provisioning step failed.
     /// Carries a machine-readable category plus a sanitized human-readable
@@ -228,6 +302,13 @@ pub enum Error {
     /// text unchanged from the pre-structured shape.
     #[error("internal error: {detail}")]
     VoiceNotConfigured { detail: String },
+
+    /// The selected local Whisper model is not downloaded. Surfaces like
+    /// [`Error::VoiceNotConfigured`] (`-32603`, "Internal error") with
+    /// `error.data = { code: "voice-whisper-model-missing", detail }`, so
+    /// clients offer the model download instead of a key prompt.
+    #[error("internal error: {detail}")]
+    VoiceModelMissing { detail: String },
 
     /// A `git.showFile` path resolves to a non-blob tree entry (a `160000`
     /// gitlink / submodule pin, or a `040000` tree), so there is no file
@@ -326,6 +407,38 @@ pub enum Error {
     #[error("store busy: {0}")]
     StoreBusy(String),
 
+    /// The Postgres schema's applied migrations are not exactly the ones
+    /// this build embeds: not migrated yet, part-way, changed after they were
+    /// applied, or newer than this build. The store refused to open before
+    /// it wrote anything; serving daemons never migrate (a separate migrate
+    /// job does). Boxed to keep [`Error`] small. Surfaces as `-32603`.
+    #[error("{0}")]
+    SchemaMismatch(Box<SchemaMismatch>),
+
+    /// This process does not own the Postgres tenant: another process holds
+    /// its lease, or took it over since this process claimed it (the
+    /// tenant's epoch moved on). The write was rolled back and changed
+    /// nothing; the process must stop serving the tenant. Surfaces as
+    /// `-32603`.
+    #[error("not the tenant owner: {0}")]
+    NotOwner(String),
+
+    /// The Postgres tenant is closing or closed (its `tenant_writer` state
+    /// is not `open`): it is being stopped, retired or migrated, so every
+    /// write is refused, whichever process holds its lease. The write was
+    /// rolled back and changed nothing; it may succeed once the tenant is
+    /// open again. Surfaces as `-32603`.
+    #[error("tenant closed: {0}")]
+    TenantClosed(String),
+
+    /// A write guarded by a store lease (`Store::acquire_lease`) found the
+    /// lease no longer held: it expired by the database clock, another
+    /// holder took it, or it was released. The write was rolled back; the
+    /// work that held the lease must stop. Unlike [`Self::NotOwner`] it
+    /// says nothing about the tenant. Surfaces as `-32603`.
+    #[error("lease lost: {0}")]
+    LeaseLost(String),
+
     /// A request forwarded to an agent's provider adapter failed (JSON-RPC
     /// error, timeout, or the connection ended before or during the request),
     /// e.g. `agent.workers.stop` (PROTOCOL §5.5b). Surfaces as `-32603` with
@@ -342,6 +455,12 @@ pub enum Error {
     /// not disclosed.
     #[error("forbidden: {0}")]
     Forbidden(String),
+
+    /// A typed Intent apps refusal (PROTOCOL §5.60 "Errors"): the code,
+    /// message and `error.data` travel as given. Boxed to keep [`Error`]
+    /// small.
+    #[error("{0}")]
+    App(Box<crate::apps::AppError>),
 
     /// A workspace-invite operation was refused for a reason the client must
     /// key off machine-readably (multiplayer w4): the invite is unknown /
@@ -738,6 +857,115 @@ impl BaseRefreshFailure {
     }
 }
 
+/// Why `workspace.retire` refused a standalone checkout's folder for now
+/// ([`Error::RetireRefused`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetireRefusal {
+    pub workspace_id: String,
+    pub reason: RetireRefusalReason,
+}
+
+/// [`RetireRefusal`]'s cause, as `error.data.reason` and its fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetireRefusalReason {
+    /// `reason: "local-work"`: the folder holds `work` no remote has.
+    LocalWork { work: RetireLocalWork },
+    /// `reason: "remote-agents"`: these machines have not confirmed their
+    /// agents' final stops, so they may still push into the folder.
+    RemoteAgents { machines: Vec<RetireRefusalMachine> },
+}
+
+/// `error.data.work` of a `local-work` refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RetireLocalWork {
+    Uncommitted,
+    Unpushed,
+    Stash,
+    ExternalWorktree,
+    /// The folder could not be evaluated.
+    Unknown,
+}
+
+/// One entry of a `remote-agents` refusal's `error.data.machines`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetireRefusalMachine {
+    pub machine_id: String,
+    pub name: String,
+    pub online: bool,
+    /// Agents on the machine that have not confirmed.
+    pub agents: usize,
+}
+
+impl std::fmt::Display for RetireRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let id = &self.workspace_id;
+        match &self.reason {
+            RetireRefusalReason::LocalWork { work } => {
+                let work = match work {
+                    RetireLocalWork::Uncommitted => "uncommitted changes",
+                    RetireLocalWork::Unpushed => "unpushed commits",
+                    RetireLocalWork::Stash => "a stash",
+                    RetireLocalWork::ExternalWorktree => "a linked worktree outside the folder",
+                    RetireLocalWork::Unknown => "work that could not be evaluated",
+                };
+                write!(
+                    f,
+                    "workspace {id} cannot be retired: its folder is its own repository and \
+                     still holds work no remote has ({work}); push or discard it first"
+                )
+            }
+            RetireRefusalReason::RemoteAgents { machines } => {
+                let total: usize = machines.iter().map(|m| m.agents).sum();
+                let on = machines
+                    .iter()
+                    .map(|m| {
+                        let agents = if m.agents == 1 { "agent" } else { "agents" };
+                        let state = if m.online { "" } else { " (offline)" };
+                        format!("{} remote {agents} on {}{state}", m.agents, m.name)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let (verb, its) = if total == 1 {
+                    ("has", "its")
+                } else {
+                    ("have", "their")
+                };
+                let advice = if machines.iter().any(|m| !m.online) {
+                    "Retry once the machine is online, or remove the machine."
+                } else {
+                    "Retry in a minute."
+                };
+                write!(
+                    f,
+                    "workspace {id} cannot be retired yet: {on} {verb} not confirmed saving \
+                     {its} work into this folder. {advice}"
+                )
+            }
+        }
+    }
+}
+
+impl RetireRefusal {
+    /// `error.data` on the wire: `{ code: "retire-refused", reason, ... }`.
+    #[must_use]
+    pub fn wire_data(&self) -> serde_json::Value {
+        match &self.reason {
+            RetireRefusalReason::LocalWork { work } => serde_json::json!({
+                "code": "retire-refused",
+                "reason": "local-work",
+                "work": work,
+            }),
+            RetireRefusalReason::RemoteAgents { machines } => serde_json::json!({
+                "code": "retire-refused",
+                "reason": "remote-agents",
+                "machines": machines,
+            }),
+        }
+    }
+}
+
 /// Message for [`Error::RetireUnsupported`].
 fn retire_unsupported_message(workspace_id: &str, plain_folder: bool) -> String {
     if plain_folder {
@@ -783,17 +1011,25 @@ impl Error {
             | Error::NotFound(_)
             | Error::WorkspaceRetired { .. }
             | Error::RetireUnsupported { .. }
+            | Error::RetireRefused(_)
             | Error::PlainFolderUnsupported { .. }
+            | Error::ParentWorkspaceNotFound { .. }
             | Error::IsolationRemoved
+            | Error::IsolatedConflict(_)
             | Error::PlainFolderInvalidParams(_)
             | Error::PlainFolderPathRejected(_)
             | Error::SecretRequest { .. }
+            | Error::AgentCompact { .. }
+            | Error::SteerUnsupported { .. }
+            | Error::RepoNameTaken(_)
+            | Error::ConversationGoal(_)
             | Error::InvalidInput(_)
             | Error::BaseRefUnresolvable { .. }
             | Error::PlacementUnavailable(_)
             | Error::ModelUnavailable(_)
             | Error::MachineUpdateRequired(_)
             | Error::ContentBaseMismatch { .. }
+            | Error::ConfirmationRequired(_)
             | Error::NotAFile { .. } => -32602,
             Error::CloneFailed { category, .. } => match category {
                 CloneErrorCategory::PathInvalid | CloneErrorCategory::DestinationExistsNonEmpty => {
@@ -807,9 +1043,11 @@ impl Error {
                 | CloneErrorCategory::Other => -32603,
             },
             Error::Internal(_)
+            | Error::ShuttingDown
             | Error::BaseRefreshFailed(_)
             | Error::GitAuthorization(_)
             | Error::VoiceNotConfigured { .. }
+            | Error::VoiceModelMissing { .. }
             | Error::ListenerDown
             | Error::TunnelDown
             | Error::WarmInFlight { .. }
@@ -818,14 +1056,107 @@ impl Error {
             | Error::SourceControlUnauthorized { .. }
             | Error::RateLimited(_)
             | Error::StoreBusy(_)
+            | Error::SchemaMismatch(_)
+            | Error::NotOwner(_)
+            | Error::TenantClosed(_)
+            | Error::LeaseLost(_)
             | Error::ProviderRequest(_)
             | Error::IdentityProof(_)
             | Error::IdentityUnverifiable { .. }
             // Unsupported: map to internal error for now
             | Error::Unsupported(_) => -32603,
             Error::Conflict { .. } => -32005,
-            Error::Forbidden(_) | Error::NodeMode(_) | Error::OrchestratorMode(_) => -32003,
+            Error::Forbidden(_)
+            | Error::NodeMode(_)
+            | Error::OrchestratorMode(_)
+            | Error::OrchestratorLocalFolder => -32003,
+            Error::App(e) => e.rpc_code,
             Error::Invite(kind) => kind.code(),
+        }
+    }
+}
+
+/// What [`Error::SchemaMismatch`] found: the schema's migration ledger
+/// against the migrations this build embeds. The schema matches only when
+/// `applied == expected` and `changed` and `part_way` are empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaMismatch {
+    /// Versions the ledger records as complete, ascending; may include
+    /// versions this build does not know (a newer schema).
+    pub applied: Vec<i64>,
+    /// Versions this build embeds, ascending.
+    pub expected: Vec<i64>,
+    /// Applied versions whose checksum differs from this build's file.
+    pub changed: Vec<i64>,
+    /// Versions a migrate run started but did not finish, ascending.
+    pub part_way: Vec<i64>,
+    /// The schema has no ledger rows but was migrated by the earlier sqlx
+    /// migrator (`_sqlx_migrations`), which the migrate job refuses.
+    pub legacy_sqlx: bool,
+    /// The ledger records the numbered Postgres migrations (`0001_compat`
+    /// to `0016_agent_session_goal`) that were folded into one schema file. The
+    /// migrate job refuses such a schema: recreate it.
+    pub folded_history: bool,
+}
+
+impl SchemaMismatch {
+    /// Ledger versions (complete or part-way) this build does not know.
+    #[must_use]
+    pub fn unknown(&self) -> Vec<i64> {
+        let mut unknown: Vec<i64> = self
+            .applied
+            .iter()
+            .chain(&self.part_way)
+            .filter(|v| !self.expected.contains(v))
+            .copied()
+            .collect();
+        unknown.sort_unstable();
+        unknown
+    }
+}
+
+impl std::fmt::Display for SchemaMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "postgres schema does not match this build: applied migrations {:?}, this build \
+             expects {:?}",
+            self.applied, self.expected
+        )?;
+        if !self.part_way.is_empty() {
+            write!(f, "; part-way: {:?}", self.part_way)?;
+        }
+        if !self.changed.is_empty() {
+            write!(f, "; changed since they were applied: {:?}", self.changed)?;
+        }
+        // The first fix that applies; the migrate job refuses the first four.
+        let unknown = self.unknown();
+        if self.legacy_sqlx {
+            f.write_str(
+                "; the schema was migrated by the earlier sqlx migrator (_sqlx_migrations) \
+                 and has no intent_schema_migrations record: recreate the schema, then run \
+                 the migrate job",
+            )
+        } else if self.folded_history {
+            f.write_str(
+                "; the schema was built from the numbered Postgres migrations that are now \
+                 one schema file: recreate the schema, then run the migrate job",
+            )
+        } else if !unknown.is_empty() {
+            write!(
+                f,
+                "; the schema is newer than this build (unknown {unknown:?}): run a build that \
+                 knows every applied migration"
+            )
+        } else if !self.changed.is_empty() {
+            // While nobody runs Postgres the schema file is edited in place,
+            // so a changed file is the usual case.
+            f.write_str(
+                "; a migration file changed after it was applied: restore it, or recreate \
+                 the schema and run the migrate job",
+            )
+        } else {
+            f.write_str("; run the migrate job with this build, then start the daemon")
         }
     }
 }
@@ -958,6 +1289,16 @@ impl Error {
             Self::InvalidParams(message) => Self::InvalidParams(format!("{message} {hint}")),
             other => other,
         }
+    }
+
+    /// Build an [`Error::ConfirmationRequired`]; `data` must carry `code`.
+    #[must_use]
+    pub fn confirmation_required(message: impl Into<String>, data: serde_json::Value) -> Self {
+        Self::ConfirmationRequired(Box::new(ProviderProfileFailure {
+            internal: false,
+            message: message.into(),
+            data,
+        }))
     }
 
     /// Build an [`Error::RemoteMachine`]; `data` must carry `code`.

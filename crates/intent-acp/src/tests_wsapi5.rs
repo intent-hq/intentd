@@ -25,6 +25,9 @@ use crate::WorkspaceMcpServer;
 /// `git_root_id`).
 type AgentCommitCall = (String, Option<String>, bool, Option<String>);
 
+/// Recorded `file_publish` call arguments: `(path, original_name, mime_type)`.
+type FilePublishCall = (String, Option<String>, Option<String>);
+
 // `status_message_state` is `Option<Option<_>>`: no-override vs landed value.
 #[expect(clippy::option_option)]
 #[derive(Default)]
@@ -62,6 +65,8 @@ struct FakeApi {
     status_message_state: Mutex<Option<Option<String>>>,
     /// Recorded `save_asset` calls: (data, `mime_type`, `original_name`).
     save_asset_calls: Mutex<Vec<(String, String, Option<String>)>>,
+    /// Recorded `file_publish` calls: (path, `original_name`, `mime_type`).
+    file_publish_calls: Mutex<Vec<FilePublishCall>>,
     /// Recorded `git_root_register` calls: (path, `agent_id`).
     git_root_register_calls: Mutex<Vec<(String, String)>>,
     /// Recorded `git_root_unregister` calls: path.
@@ -191,6 +196,9 @@ impl WorkspaceApi for FakeApi {
             }
             if let Some(sm) = override_sm {
                 w.status_message = sm;
+            }
+            if let Some(done) = update.work_done {
+                w.work_done = done;
             }
             Ok(w)
         })
@@ -555,6 +563,39 @@ impl WorkspaceApi for FakeApi {
             }))
         })
     }
+
+    fn file_publish(
+        &self,
+        ws: WorkspaceId,
+        _caller_agent_id: Option<AgentId>,
+        path: String,
+        original_name: Option<String>,
+        mime_type: Option<String>,
+    ) -> BoxFuture<'_, Result<Value>> {
+        self.file_publish_calls.lock().unwrap().push((
+            path.clone(),
+            original_name.clone(),
+            mime_type.clone(),
+        ));
+        Box::pin(async move {
+            let name = original_name.unwrap_or_else(|| {
+                std::path::Path::new(&path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("artifact")
+                    .to_string()
+            });
+            let url = format!("workspace-asset://{}/pub-1.pdf", ws.0);
+            Ok(json!({
+                "assetId": "pub-1.pdf",
+                "url": url,
+                "originalName": name,
+                "mimeType": mime_type.unwrap_or_else(|| "application/pdf".to_string()),
+                "size": 42,
+                "markdownLink": format!("[{name}]({url})"),
+            }))
+        })
+    }
 }
 
 fn server() -> (WorkspaceMcpServer, Arc<FakeApi>) {
@@ -814,6 +855,56 @@ async fn workspace_set_status_message_clears_on_empty() {
 }
 
 #[tokio::test]
+async fn workspace_set_status_message_writes_work_done() {
+    // Each agent status update writes the declared `workDone` flag: `true`
+    // only with `done: true`, `false` otherwise, so a later update that does
+    // not say done clears it (§5.1 `Workspace.workDone`).
+    let (srv, api) = server();
+    let resp = call(
+        &srv,
+        "return await ws.workspace.setStatusMessage('Audit is done.', { done: true });",
+    )
+    .await;
+    let v = body(&resp);
+    assert_eq!(v["workDone"], json!(true));
+    let resp = call(
+        &srv,
+        "return await ws.workspace.setStatusMessage('Fixing a bug.');",
+    )
+    .await;
+    let v = body(&resp);
+    assert_eq!(v["workDone"], json!(false));
+    let calls = api.update_calls.lock().unwrap();
+    assert_eq!(calls[0].work_done, Some(true));
+    assert_eq!(calls[1].work_done, Some(false));
+}
+
+#[tokio::test]
+async fn workspace_set_status_message_done_needs_a_message() {
+    let (srv, api) = server();
+    let resp = call(
+        &srv,
+        "return await ws.workspace.setStatusMessage('', { done: true });",
+    )
+    .await;
+    assert_eq!(body(&resp)["workDone"], json!(false));
+    assert_eq!(api.update_calls.lock().unwrap()[0].work_done, Some(false));
+}
+
+#[tokio::test]
+async fn workspace_set_status_message_rejects_non_boolean_done() {
+    let (srv, api) = server();
+    let resp = call(
+        &srv,
+        "return await ws.workspace.setStatusMessage('Done.', { done: 'yes' });",
+    )
+    .await;
+    assert_eq!(resp["result"]["isError"], json!(true));
+    assert!(text(&resp).contains("`done` must be a boolean"));
+    assert!(api.update_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn workspace_details_normalizes_legacy_empty_status_message() {
     // Rows persisted before the services-layer clear normalization (or by
     // any other writer that still emits `""` / whitespace) can carry an
@@ -1018,8 +1109,10 @@ fn agent_lite(id: &str, name: &str, status: AgentStatus, is_responding: bool) ->
         waiting_on_pr_monitors: vec![],
         waiting_on_script_monitors: vec![],
         turn_in_flight: false,
+        steerable: false,
         last_stream_activity_at: None,
         context_usage: None,
+        compactable: false,
         stats: None,
         created_at: "2026-01-01T00:00:00Z".to_string(),
         updated_at: "2026-01-01T00:00:00Z".to_string(),
@@ -1044,6 +1137,8 @@ fn agent_lite(id: &str, name: &str, status: AgentStatus, is_responding: bool) ->
         pinned: false,
         effective_permission_policy: None,
         permission_policy: None,
+        goal: None,
+        goal_set_by: None,
         metadata: AgentMetadata {
             attention_request_reason_truncated: false,
             completion_report_truncated: false,
@@ -1062,6 +1157,7 @@ fn agent_lite(id: &str, name: &str, status: AgentStatus, is_responding: bool) ->
             pending_proposals: Vec::new(),
             proposal_resolutions: serde_json::Map::new(),
             proposal_created_workspaces: serde_json::Map::new(),
+            secret_request_resolutions: serde_json::Map::new(),
             last_seen_message_id: None,
             is_initial_agent: None,
             sponsor_agent_id: None,
@@ -1730,6 +1826,45 @@ async fn file_rename_forwards_pair() {
     assert_eq!(
         api.file_rename_calls.lock().unwrap()[0],
         ("a.txt".to_string(), "b.txt".to_string())
+    );
+}
+
+#[tokio::test]
+async fn file_publish_forwards_object_and_positional_args() {
+    let (srv, api) = server();
+    let missing = call(&srv, "return await ws.file.publish({});").await;
+    assert_eq!(missing["result"]["isError"], json!(true));
+    assert!(text(&missing).contains("path is required"));
+
+    let obj = call(
+        &srv,
+        "return await ws.file.publish({ path: 'out/q4.pdf', originalName: 'Q4.pdf', mimeType: 'application/pdf' });",
+    )
+    .await;
+    assert_eq!(obj["result"]["isError"], json!(false));
+    assert_eq!(body(&obj)["assetId"], json!("pub-1.pdf"));
+    assert_eq!(body(&obj)["url"], json!("workspace-asset://ws-1/pub-1.pdf"));
+
+    let pos = call(
+        &srv,
+        "return await ws.file.publish('out/other.pdf', { originalName: 'Other.pdf' });",
+    )
+    .await;
+    assert_eq!(pos["result"]["isError"], json!(false));
+    assert_eq!(
+        *api.file_publish_calls.lock().unwrap(),
+        vec![
+            (
+                "out/q4.pdf".to_string(),
+                Some("Q4.pdf".to_string()),
+                Some("application/pdf".to_string())
+            ),
+            (
+                "out/other.pdf".to_string(),
+                Some("Other.pdf".to_string()),
+                None
+            ),
+        ]
     );
 }
 

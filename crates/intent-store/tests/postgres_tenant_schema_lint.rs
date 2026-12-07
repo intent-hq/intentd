@@ -14,72 +14,51 @@
 //!   the same with their `p_tenant` parameter.
 //!
 //! It also pairs migrations: each `SQLite` migration after the baseline needs
-//! a Postgres migration whose header names it (`-- sqlite: <file>`), or an
-//! entry with a reason in `postgres/sqlite-noop.txt`.
+//! a `-- sqlite: <file>` line in the Postgres schema where it is ported, or an
+//! entry with a reason in `postgres/sqlite-noop.txt`. And each transfer
+//! table must export the same columns on both backends; the Postgres side
+//! is read from the schema file, so this runs without a database.
 //!
 //! Limit: a text-level check of the generated DDL shapes, not a SQL parser.
 //! A table reference spelled through a CTE or a view is not seen.
 
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
+use intent_store::{Store, AGENT_SESSION_PROMPT_COLUMNS, TRANSFER_TABLES};
+
+#[path = "support/postgres_schema.rs"]
+mod postgres_schema;
 #[path = "support/postgres_sql.rs"]
 mod postgres_sql;
+use postgres_schema::{add_table_columns, migrations, paren_body, table_columns, without_comments};
 use postgres_sql::{same_level, table_refs};
 
-/// Last `SQLite` migration folded into the Postgres baseline (`0002_tables.sql`).
+/// Last `SQLite` migration in the generated part of the Postgres schema's
+/// tables (`0001_schema.sql`); later ones carry a `-- sqlite: <file>` line.
 const SQLITE_BASELINE_LAST: u32 = 196;
 
 /// GIN full-text indexes cannot lead with a text column without `btree_gin`;
 /// every query on them filters `tenant_id` from the btree primary key instead.
 const GIN_EXCEPTIONS: &[&str] = &["agent_message_search_tsv", "note_search_tsv"];
 
+/// Tables keyed by the tenant alone (`PRIMARY KEY (tenant_id)`): one row
+/// per tenant (`tenant_config`: the tenant's one settings document).
+/// Every other table's key leads with `tenant_id` and has more.
+const ONE_ROW_PER_TENANT: &[&str] = &["queue_order_tag", "tenant_config", "tenant_writer"];
+
+/// Postgres-only columns that export never reads: the tenant key, the
+/// rowid order (`row_seq`) and the multi-process claim leases.
+const POSTGRES_ONLY_COLUMNS: &[&str] = &[
+    "tenant_id",
+    "row_seq",
+    "claim_epoch",
+    "claim_token",
+    "claim_expires_at",
+];
+
 fn store_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
-}
-
-fn migrations() -> Vec<(String, String)> {
-    let dir = store_dir().join("postgres/migrations");
-    let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .expect("read postgres/migrations")
-        .map(|e| e.expect("entry").path())
-        .filter(|p| p.extension().is_some_and(|x| x == "sql"))
-        .collect();
-    files.sort();
-    files
-        .into_iter()
-        .map(|p| {
-            let name = p.file_name().unwrap().to_string_lossy().into_owned();
-            (name, std::fs::read_to_string(&p).expect("read migration"))
-        })
-        .collect()
-}
-
-/// Strip `--` comments so prose never satisfies or trips a rule.
-fn without_comments(sql: &str) -> String {
-    sql.lines()
-        .map(|l| l.split("--").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Text from `open` (an index of `(`) to its matching `)`, exclusive.
-#[track_caller]
-fn paren_body(s: &str, open: usize) -> &str {
-    let mut depth = 0usize;
-    for (i, c) in s[open..].char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return &s[open + 1..open + i];
-                }
-            }
-            _ => {}
-        }
-    }
-    panic!("unbalanced parentheses after byte {open}");
+    intentd_test_support::source_lint::package_dir()
 }
 
 fn word_after<'a>(s: &'a str, keyword: &str) -> Option<&'a str> {
@@ -103,7 +82,8 @@ fn check_tables(file: &str, sql: &str, out: &mut Findings) -> usize {
     let mut from = 0;
     while let Some(pos) = upper[from..].find("CREATE TABLE ") {
         let start = from + pos;
-        let name = word_after(&sql[start..], "CREATE TABLE")
+        let name = word_after(&sql[start..], "CREATE TABLE IF NOT EXISTS")
+            .or_else(|| word_after(&sql[start..], "CREATE TABLE"))
             .unwrap_or("?")
             .to_owned();
         let open = start + sql[start..].find('(').expect("table body");
@@ -116,7 +96,9 @@ fn check_tables(file: &str, sql: &str, out: &mut Findings) -> usize {
                 &format!("table {name}: first column must be `tenant_id text NOT NULL`"),
             );
         }
-        if !body.contains("PRIMARY KEY (tenant_id,") {
+        let one_row_per_tenant =
+            ONE_ROW_PER_TENANT.contains(&name.as_str()) && body.contains("PRIMARY KEY (tenant_id)");
+        if !body.contains("PRIMARY KEY (tenant_id,") && !one_row_per_tenant {
             out.fail(
                 file,
                 &format!("table {name}: primary key must lead with tenant_id"),
@@ -304,9 +286,106 @@ fn every_sqlite_migration_after_the_baseline_has_a_postgres_counterpart() {
     let missing: Vec<_> = sqlite.difference(&covered).collect();
     assert!(
         missing.is_empty(),
-        "SQLite migrations without a Postgres counterpart (add a postgres/migrations file \
-         with `-- sqlite: <file>`, or a reasoned line in postgres/sqlite-noop.txt): {missing:?}"
+        "SQLite migrations without a Postgres counterpart (port it in \
+         postgres/migrations/0001_schema.sql with `-- sqlite: <file>`, or a reasoned line in postgres/sqlite-noop.txt): {missing:?}"
     );
+}
+
+/// Archives move between backends, so each transfer table exports the same
+/// columns on both: the live `SQLite` columns (plus the
+/// `agent_session_prompt` columns export joins into `agent_session`) against
+/// the Postgres schema file. `postgres_backend`'s
+/// `the_schema_file_columns_match_the_migrated_database` checks that reading
+/// against a live Postgres.
+#[tokio::test]
+async fn transfer_tables_export_the_same_columns_on_both_backends() {
+    let postgres = table_columns();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let sqlite = Store::open(&dir.path().join("intent.db"))
+        .await
+        .expect("open sqlite store");
+    let mut diffs = Vec::new();
+    for (table, _) in TRANSFER_TABLES {
+        let mut lite: BTreeSet<String> = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(
+            format!("SELECT name FROM pragma_table_info('{table}')"),
+        ))
+        .fetch_all(sqlite.read_pool())
+        .await
+        .expect("sqlite columns")
+        .into_iter()
+        .collect();
+        if *table == "agent_session" {
+            lite.extend(AGENT_SESSION_PROMPT_COLUMNS.map(String::from));
+        }
+        let pg: BTreeSet<String> = postgres
+            .get(*table)
+            .into_iter()
+            .flatten()
+            .filter(|c| !POSTGRES_ONLY_COLUMNS.contains(&c.as_str()))
+            .cloned()
+            .collect();
+        let only_sqlite: Vec<_> = lite.difference(&pg).collect();
+        let only_postgres: Vec<_> = pg.difference(&lite).collect();
+        if !only_sqlite.is_empty() || !only_postgres.is_empty() {
+            diffs.push(format!(
+                "{table}: only in SQLite {only_sqlite:?}, only in Postgres {only_postgres:?}"
+            ));
+        }
+    }
+    assert!(
+        diffs.is_empty(),
+        "transfer tables export different columns on SQLite and Postgres (port the \
+         column in postgres/migrations/0001_schema.sql, or the SQLite migration):\n{}",
+        diffs.join("\n")
+    );
+}
+
+/// The schema reader on the shapes that could make it drop or invent a
+/// column: literals holding `)`, `,` or `--`, case folding, generated vs
+/// identity columns, and column-changing statements spelled across lines.
+#[test]
+fn the_schema_reader_keeps_every_stored_column() {
+    let schema = "CREATE TABLE IF NOT EXISTS sample (
+        tenant_id text NOT NULL,
+        label text NOT NULL DEFAULT ')', -- a ( comment
+        sep text CHECK (sep IN ('(', ',', '--')),
+        \"MixedCase\" text,
+        CreatedAt text,
+        search tsvector GENERATED ALWAYS AS (to_tsvector('simple', label)) STORED,
+        seq bigint GENERATED ALWAYS AS IDENTITY,
+        PRIMARY KEY (tenant_id, label)
+    );
+    CREATE TABLE next_one (tenant_id text NOT NULL, x int);
+    ALTER TABLE
+        next_one DROP CONSTRAINT IF EXISTS k, ADD CONSTRAINT k UNIQUE (tenant_id, x);";
+    let mut tables = BTreeMap::new();
+    add_table_columns("sample.sql", schema, &mut tables);
+    let names = |cols: &[&str]| {
+        cols.iter()
+            .map(|c| (*c).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        tables,
+        BTreeMap::from([
+            (
+                "sample".to_owned(),
+                names(&["tenant_id", "label", "sep", "MixedCase", "createdat", "seq"])
+            ),
+            ("next_one".to_owned(), names(&["tenant_id", "x"])),
+        ])
+    );
+    for unmodelled in [
+        "ALTER TABLE\n    sample ADD COLUMN y int;",
+        "ALTER  TABLE sample\tADD y int;",
+        "ALTER TABLE sample RENAME COLUMN label TO title;",
+        "DROP TABLE\nsample;",
+    ] {
+        let caught = std::panic::catch_unwind(|| {
+            add_table_columns("change.sql", unmodelled, &mut BTreeMap::new());
+        });
+        assert!(caught.is_err(), "not rejected: {unmodelled:?}");
+    }
 }
 
 /// Text-search configurations the store may name: Postgres built-ins only.
@@ -406,4 +485,20 @@ fn the_text_search_rule_catches_custom_objects() {
     ] {
         assert!(!text_search_violations(bad).is_empty(), "{bad}");
     }
+}
+
+#[test]
+fn only_listed_tables_may_be_keyed_by_the_tenant_alone() {
+    let table = |name: &str| {
+        format!("CREATE TABLE IF NOT EXISTS {name} (\n    tenant_id text NOT NULL,\n    PRIMARY KEY (tenant_id)\n);\n")
+    };
+    let mut listed = Findings::default();
+    check_tables("x.sql", &table("tenant_writer"), &mut listed);
+    assert!(listed.0.is_empty(), "{:?}", listed.0);
+    let mut other = Findings::default();
+    check_tables("x.sql", &table("settings_cache"), &mut other);
+    assert_eq!(
+        other.0,
+        ["x.sql: table settings_cache: primary key must lead with tenant_id"]
+    );
 }

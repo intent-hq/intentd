@@ -137,6 +137,9 @@ const COMPARED_SURFACES: &[&str] = &[
     "agent_naming_tool_reference",
     "naming_nudge",
     "role_reminder_prefix",
+    "conversation_goal_block",
+    "lineage_note",
+    "background_job_reminder",
     "setup_in_progress_notice",
     "setup_failed_notice",
     "compose_turn_prompt",
@@ -293,6 +296,9 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
     same!(naming_nudge(None, Some("ws-ref")));
     same!(naming_nudge(None, None));
     same!(role_reminder_prefix("Implementor", "Stay in scope."));
+    same!(conversation_goal_block("Ship it.\nDone when green."));
+    same!(lineage_note("ws-p", "Parent"));
+    same!(background_job_reminder(&[("bg-1", Some("npm test"))]));
     same!(setup_in_progress_notice("Setup Script"));
     same!(setup_failed_notice(Some(3), "Setup Script"));
     same!(setup_failed_notice(None, "Setup Script"));
@@ -302,7 +308,9 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
         setup_notice: Some("[System: setup]"),
         stdin_context: Some("ctx"),
         naming_nudge: Some("<system>name it</system>"),
+        lineage_note: None,
         role_reminder: Some("[Role Reminder: x]"),
+        conversation_goal: None,
         body: "hello",
     };
     let bare = TurnEnvelopeParams {
@@ -311,7 +319,9 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
         setup_notice: None,
         stdin_context: None,
         naming_nudge: None,
+        lineage_note: None,
         role_reminder: None,
+        conversation_goal: None,
         body: "hello",
     };
     same!(compose_turn_prompt(&full));
@@ -368,6 +378,7 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
         error: None,
         attention: None,
         stall: None,
+        unwatched_background_jobs: Vec::new(),
         report_already_delivered: false,
     };
     let failed = ChildSettlementParams {
@@ -380,6 +391,7 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
         error: Some("boom"),
         attention: Some(("blocker", "no creds")),
         stall: Some(("Wire adapter", "in_progress")),
+        unwatched_background_jobs: Vec::new(),
         report_already_delivered: true,
     };
     for params in [&settled, &failed] {

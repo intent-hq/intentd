@@ -21,8 +21,10 @@ use std::process::Stdio;
 use intent_core::node_link::SubmodulePin;
 use intent_core::{Error, Result};
 use tokio::process::Command;
+use zeroize::Zeroizing;
 
 use crate::hub::{self, AgentRef};
+use crate::ref_storage::{GitStorage, RefExpect};
 
 /// The executable name git looks up for `intent://` remotes.
 pub const HELPER_NAME: &str = "git-remote-intent";
@@ -673,8 +675,13 @@ fn key_of(repo: &git2::Repository) -> Result<String> {
 /// # Errors
 ///
 /// When the repository can't be opened or the commit doesn't exist.
-pub fn write_base_ref(repository: &Path, remote: &AgentRemote, commit: git2::Oid) -> Result<()> {
-    write_agent_ref(repository, remote, AgentRef::Base, commit)
+pub fn write_base_ref(
+    storage: &dyn GitStorage,
+    repository: &Path,
+    remote: &AgentRemote,
+    commit: git2::Oid,
+) -> Result<()> {
+    write_agent_ref(storage, repository, remote, AgentRef::Base, commit)
 }
 
 /// Point head's `kind` ref for `remote` at `commit` in `repository`: a
@@ -685,17 +692,18 @@ pub fn write_base_ref(repository: &Path, remote: &AgentRemote, commit: git2::Oid
 ///
 /// When the repository can't be opened or the commit doesn't exist.
 pub fn write_agent_ref(
+    storage: &dyn GitStorage,
     repository: &Path,
     remote: &AgentRemote,
     kind: AgentRef,
     commit: git2::Oid,
 ) -> Result<()> {
-    let repo = git2::Repository::open(repository).map_err(crate::map_git_err)?;
+    let repo = storage.open(repository).map_err(crate::map_git_err)?;
     repo.find_commit(commit).map_err(crate::map_git_err)?;
-    repo.reference(
+    repo.update_ref(
         &remote.ref_name(kind),
-        commit,
-        true,
+        RefExpect::Any,
+        Some(commit),
         "intent: remote agent ref",
     )
     .map_err(crate::map_git_err)?;
@@ -709,18 +717,14 @@ pub fn write_agent_ref(
 ///
 /// When the repository can't be opened or the ref does not name a commit.
 pub fn read_agent_ref(
+    storage: &dyn GitStorage,
     repository: &Path,
     remote: &AgentRemote,
     kind: AgentRef,
 ) -> Result<Option<git2::Oid>> {
-    let repo = git2::Repository::open(repository).map_err(crate::map_git_err)?;
-    let reference = match repo.find_reference(&remote.ref_name(kind)) {
-        Ok(reference) => reference,
-        Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
-        Err(error) => return Err(crate::map_git_err(error)),
-    };
-    let commit = reference.peel_to_commit().map_err(crate::map_git_err)?;
-    Ok(Some(commit.id()))
+    let repo = storage.open(repository).map_err(crate::map_git_err)?;
+    repo.find_commit_ref(&remote.ref_name(kind))
+        .map_err(crate::map_git_err)
 }
 
 const GITLINK_MODE: u32 = 0o160_000;
@@ -1337,6 +1341,43 @@ pub struct Checkout {
     /// restored on top. It is pinned on head under
     /// [`AgentRemote::unapplied_ref`] and readable from the worktree.
     pub unrestored_wip: Option<String>,
+    /// How much the cache's object store grew while fetching from head.
+    pub fetched_bytes: u64,
+}
+
+/// The forge repositories a new checkout's caches may be seeded from
+/// ([`CheckoutCache::seed`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForgeSeed {
+    /// The superproject: `https://github.com/<owner>/<repo>.git`, or with
+    /// [`Self::gitlab`] `https://<root>/<project path>.git`.
+    pub url: String,
+    /// `(moduleKey, url)` of each submodule on the same forge.
+    pub modules: Vec<(String, String)>,
+    /// The GitLab instance root the URLs are under (nodeProtocol 24);
+    /// `None` for GitHub.
+    pub gitlab: Option<String>,
+}
+
+impl ForgeSeed {
+    /// The forge's name for the setup output.
+    #[must_use]
+    pub fn forge_name(&self) -> &'static str {
+        if self.gitlab.is_some() {
+            "GitLab"
+        } else {
+            "GitHub"
+        }
+    }
+}
+
+/// What [`CheckoutCache::seed`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seeded {
+    /// Repositories fetched from GitHub.
+    pub fetched: usize,
+    /// Repositories whose GitHub fetch failed: head sends them whole.
+    pub failed: usize,
 }
 
 /// The node's per-repository bare caches, holding every agent worktree.
@@ -1345,6 +1386,8 @@ pub struct CheckoutCache {
     root: PathBuf,
     git: NodeGit,
     lock: tokio::sync::Mutex<()>,
+    /// Warm template copies read; deleting an old template writes.
+    warm: tokio::sync::RwLock<()>,
 }
 
 impl CheckoutCache {
@@ -1354,6 +1397,7 @@ impl CheckoutCache {
             root,
             git,
             lock: tokio::sync::Mutex::new(()),
+            warm: tokio::sync::RwLock::new(()),
         }
     }
 
@@ -1393,6 +1437,91 @@ impl CheckoutCache {
         let _serial = self.lock.lock().await;
         self.checkout_repository(&cache, remote, worktree, None)
             .await
+    }
+
+    /// Before [`Self::checkout`]: fetch the forge's default branch into each
+    /// cache (the superproject's and each of `pins` with a URL in `seed`)
+    /// that lacks the commit it is about to check out, all at once, so head
+    /// then sends only what that branch lacks. A failure only means head
+    /// sends that repository whole; it is counted and logged. `starting`
+    /// runs once, before the first fetch.
+    pub async fn seed(
+        &self,
+        repo_key: &str,
+        base: &str,
+        pins: &[SubmodulePin],
+        seed: &ForgeSeed,
+        token: Option<&str>,
+        starting: &(dyn Fn() + Send + Sync),
+    ) -> Seeded {
+        let mut wanted = Vec::new();
+        if let Ok(cache) = self.cache(repo_key) {
+            wanted.push((cache, seed.url.as_str(), base));
+        }
+        for pin in pins {
+            let url = seed
+                .modules
+                .iter()
+                .find(|(key, _)| *key == pin.module_key)
+                .map(|(_, url)| url.as_str());
+            if let (Some(url), Ok(cache)) = (url, self.module_cache(repo_key, &pin.module_key)) {
+                wanted.push((cache, url, pin.commit.as_str()));
+            }
+        }
+        let mut seeded = Seeded::default();
+        let mut fetches = tokio::task::JoinSet::new();
+        // Only the local checks and creation hold the machine-wide lock: a
+        // slow GitHub must not hold up other agents' git work. Git takes
+        // concurrent fetches into one repository; one that loses the race
+        // for the seed ref counts as failed, and head sends the rest.
+        let serial = self.lock.lock().await;
+        for (cache, url, commit) in wanted {
+            if is_cache(&cache) {
+                if self.has_commit(&cache, commit).await {
+                    continue;
+                }
+            } else if let Err(error) = self.init_cache(&cache).await {
+                tracing::warn!(%error, "node git: could not create a cache to seed");
+                seeded.failed += 1;
+                continue;
+            }
+            if fetches.is_empty() {
+                starting();
+            }
+            let url = url.to_owned();
+            let token = token.map(|token| Zeroizing::new(token.to_owned()));
+            let gitlab = seed.gitlab.clone();
+            fetches.spawn(async move {
+                forge::seed(
+                    &cache,
+                    &url,
+                    token.as_deref().map(String::as_str),
+                    gitlab.as_deref(),
+                )
+                .await
+            });
+        }
+        drop(serial);
+        while let Some(outcome) = fetches.join_next().await {
+            match outcome {
+                Ok(Ok(())) => seeded.fetched += 1,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "node git: could not seed a cache from the forge");
+                    seeded.failed += 1;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "node git: a forge seed task ended early");
+                    seeded.failed += 1;
+                }
+            }
+        }
+        seeded
+    }
+
+    async fn has_commit(&self, cache: &Path, commit: &str) -> bool {
+        let mut command = self.git.command(cache);
+        command.args(["cat-file", "-e", &format!("{commit}^{{commit}}")]);
+        run(command).await.is_ok()
     }
 
     /// Node side, after [`Self::checkout`] (nodeProtocol 10): check out each
@@ -1611,6 +1740,63 @@ impl CheckoutCache {
                 .git(worktree, &["switch", "--quiet", "-C", local])
                 .await?;
         }
+        self.write_forge_config(worktree, local, remote_url, branch)
+            .await
+    }
+
+    /// Node side (nodeProtocol 23): [`Self::set_forge`] for a workspace
+    /// home's checkout, which its agents share. Only a detached `HEAD`,
+    /// with no rebase or merge in progress and no `local` branch yet, is
+    /// put on a new `local` at its commit; a checkout on another branch
+    /// stays on it, and an existing `local` is never reset. `local` tracks
+    /// `branch` on `remote_url` either way. Whether the checkout is on
+    /// `local` after.
+    ///
+    /// # Errors
+    ///
+    /// When a git step fails.
+    pub async fn set_home_forge(
+        &self,
+        worktree: &Path,
+        local: &str,
+        remote_url: &str,
+        branch: &str,
+    ) -> Result<bool> {
+        let _serial = self.lock.lock().await;
+        self.enable_worktree_config(worktree).await?;
+        let detached = self
+            .git
+            .git(worktree, &["symbolic-ref", "--quiet", "HEAD"])
+            .await
+            .is_err();
+        let local_ref = format!("refs/heads/{local}");
+        let exists = self
+            .git
+            .git(worktree, &["rev-parse", "--verify", "--quiet", &local_ref])
+            .await
+            .is_ok();
+        if detached && !exists && !self.operation_in_progress(worktree).await {
+            self.git
+                .git(worktree, &["switch", "--quiet", "-c", local])
+                .await?;
+        }
+        self.write_forge_config(worktree, local, remote_url, branch)
+            .await?;
+        Ok(self
+            .git
+            .git(worktree, &["symbolic-ref", "--quiet", "HEAD"])
+            .await
+            .is_ok_and(|head| head == local_ref))
+    }
+
+    /// The worktree-scoped `origin` and upstream of [`Self::set_forge`].
+    async fn write_forge_config(
+        &self,
+        worktree: &Path,
+        local: &str,
+        remote_url: &str,
+        branch: &str,
+    ) -> Result<()> {
         let merge = format!("refs/heads/{branch}");
         let branch_remote = format!("branch.{local}.remote");
         let branch_merge = format!("branch.{local}.merge");
@@ -1823,6 +2009,7 @@ impl CheckoutCache {
         let prefix = remote.ref_prefix();
         let url = self.git.remote_url(remote);
         let refspec = format!("+{prefix}*:{prefix}*");
+        let before = object_bytes(&cache).await;
         self.git
             .git(
                 &cache,
@@ -1837,6 +2024,7 @@ impl CheckoutCache {
                 ],
             )
             .await?;
+        let fetched_bytes = object_bytes(&cache).await.saturating_sub(before);
         let resolve = |kind: AgentRef| {
             let name = format!("{}^{{commit}}", remote.ref_name(kind));
             let mut command = self.git.command(&cache);
@@ -1901,6 +2089,7 @@ impl CheckoutCache {
             base,
             at,
             unrestored_wip,
+            fetched_bytes,
         })
     }
 
@@ -2018,6 +2207,27 @@ fn io(error: std::io::Error) -> Error {
     Error::Internal(format!("node git I/O: {error}"))
 }
 
+/// The size of `cache`'s object store, in bytes.
+async fn object_bytes(cache: &Path) -> u64 {
+    fn walk(dir: &Path) -> u64 {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|entry| match entry.file_type() {
+                Ok(kind) if kind.is_dir() => walk(&entry.path()),
+                Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |meta| meta.len()),
+                _ => 0,
+            })
+            .sum()
+    }
+    let objects = cache.join("objects");
+    tokio::task::spawn_blocking(move || walk(&objects))
+        .await
+        .unwrap_or(0)
+}
+
 /// Whether `dir` is a bare cache git accepts: a killed `git init` can leave
 /// `HEAD` without `objects`.
 fn is_cache(dir: &Path) -> bool {
@@ -2039,6 +2249,8 @@ async fn run(mut command: Command) -> Result<String> {
 }
 
 pub mod forge;
+mod warm;
+pub use warm::{WarmCopied, BYTE_COPY_ENV as WARM_BYTE_COPY_ENV};
 
 #[cfg(test)]
 mod tests;

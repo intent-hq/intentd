@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -44,6 +44,14 @@ const DRAIN_POLL: Duration = Duration::from_millis(5);
 /// finite and normally empties within a few reads — the bound only guards
 /// against a wedged reader keeping the held slave fd open forever.
 const DRAIN_GRACE: Duration = Duration::from_secs(5);
+/// Default bound on [`PtyHost::wait_exit`]'s wait for output EOF after the
+/// reap: a copy of the terminal that outlives the child (a background job)
+/// keeps the reader open, and must not hold the exit back for long.
+pub const OUTPUT_EOF_WAIT: Duration = Duration::from_secs(2);
+/// Cap on the chunks [`PtyHost::wait_exit`] collects from a live receiver,
+/// so a straggler that keeps writing cannot hold the exit or grow the tail
+/// without bound.
+const EXIT_TAIL_MAX_CHUNKS: usize = 4096;
 /// Attempt budget for `openpty`: transient pty/fd-pool exhaustion (e.g.
 /// EMFILE/ENFILE-class errors under heavy parallel load — monorepo#653)
 /// usually clears within milliseconds as other PTYs close, so a short
@@ -118,6 +126,9 @@ pub struct PtyExit {
     /// its real code is unknown; callers surface it as unobservable rather
     /// than trusting `exit_code`.
     pub observed: bool,
+    /// Whether the workload memory limit killed a process in this PTY's leaf
+    /// cgroup and the process did not succeed (intent-hq/intent#9809).
+    pub memory_limit: bool,
 }
 
 impl PtyExit {
@@ -132,8 +143,61 @@ impl PtyExit {
             exit_code: Self::UNOBSERVABLE_CODE,
             success: false,
             observed: false,
+            memory_limit: false,
         }
     }
+}
+
+/// How [`PtyHost::wait_exit`] ends a run once the child is reaped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExitWait {
+    /// Longest wait for the output to reach EOF after the reap; `None` waits
+    /// until EOF, which a kill always brings.
+    pub output_eof: Option<Duration>,
+    /// End process-group members that outlived the child before the EOF
+    /// wait (monorepo#1300), so their copy of the terminal cannot hold the
+    /// output open and no process outlives the run.
+    pub reap_group: bool,
+}
+
+impl ExitWait {
+    /// A script or setup run: end the group's stragglers, then wait up to
+    /// [`OUTPUT_EOF_WAIT`] for EOF.
+    pub const SCRIPT: Self = Self {
+        output_eof: Some(OUTPUT_EOF_WAIT),
+        reap_group: true,
+    };
+
+    /// An interactive terminal: a background job the user started keeps
+    /// running. Unix only waits for EOF: a `ConPTY` reader reaches EOF only
+    /// at teardown, so on Windows the wait would always run to its bound.
+    pub const TERMINAL: Self = Self {
+        output_eof: Some(if cfg!(unix) {
+            OUTPUT_EOF_WAIT
+        } else {
+            Duration::ZERO
+        }),
+        reap_group: false,
+    };
+}
+
+/// A finished run from [`PtyHost::wait_exit`]: the exit, with the output
+/// that was still on the caller's live receiver.
+#[derive(Debug)]
+pub struct ExitTail {
+    /// The latched exit; `None` when the host no longer tracks the PTY.
+    pub exit: Option<PtyExit>,
+    /// Live output not yet consumed, in order.
+    pub output: Vec<TailOutput>,
+}
+
+/// One item of [`ExitTail::output`].
+#[derive(Debug)]
+pub enum TailOutput {
+    /// An output chunk.
+    Chunk(Arc<OutputChunk>),
+    /// The receiver lagged here and skipped chunks.
+    Lagged,
 }
 
 /// A signal to deliver to a PTY's process group.
@@ -179,6 +243,10 @@ pub struct SpawnSpec {
     /// Optional lossless copy of the output: called on the reader thread with
     /// every chunk, in order, before it reaches scrollback or subscribers.
     pub output_sink: Option<OutputSink>,
+    /// The workload this PTY runs (intent-hq/intent#9809): the child joins its
+    /// memory-limited leaf cgroup through the `cgroup-exec` shim. `None`
+    /// spawns the command directly.
+    pub workload: Option<intent_core::workload::Workload>,
 }
 
 /// Receives every output chunk of one PTY on its blocking reader thread, in
@@ -229,6 +297,7 @@ impl SpawnSpec {
             name: None,
             listed: true,
             output_sink: None,
+            workload: None,
         }
     }
 }
@@ -319,6 +388,8 @@ struct PtySession {
     /// it survives later teardown/removal (the `portable-pty` child only yields
     /// its status once).
     exit: Mutex<Option<PtyExit>>,
+    /// The workload's leaf cgroup, when contained (intent-hq/intent#9809).
+    leaf: Option<intent_core::workload::Leaf>,
 }
 
 /// Latch and return a session's exit status: returns the cached value, or polls
@@ -327,7 +398,9 @@ struct PtySession {
 /// A `try_wait` failure other than `EINTR` (e.g. `ECHILD`: the child was
 /// already reaped out of band, so its status is gone for good) is latched as
 /// [`PtyExit::unobservable`] — terminal, so `wait()` and every exit-polling
-/// consumer settle instead of reporting "still running" forever.
+/// consumer settle instead of reporting "still running" forever. So is a
+/// child whose pid no longer exists while `try_wait` still reports it
+/// running (`kill(pid, 0)` → `ESRCH`; a zombie still answers).
 fn observe_exit(session: &PtySession) -> Option<PtyExit> {
     let mut cached = session.exit.lock().unwrap();
     if let Some(exit) = cached.as_ref() {
@@ -338,8 +411,17 @@ fn observe_exit(session: &PtySession) -> Option<PtyExit> {
             exit_code: status.exit_code(),
             success: status.success(),
             observed: true,
+            memory_limit: !status.success()
+                && session
+                    .leaf
+                    .as_ref()
+                    .is_some_and(|leaf| leaf.oom_kills() > 0),
         },
-        Ok(None) => return None,
+        Ok(None) if !session.pid.is_some_and(pid_gone) => return None,
+        Ok(None) => {
+            tracing::warn!(pid = ?session.pid, "pty child gone without a status; latching exit");
+            PtyExit::unobservable()
+        }
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return None,
         Err(e) => {
             tracing::warn!(pid = ?session.pid, error = %e, "pty child status unobservable; latching exit");
@@ -348,6 +430,38 @@ fn observe_exit(session: &PtySession) -> Option<PtyExit> {
     };
     *cached = Some(exit.clone());
     Some(exit)
+}
+
+/// Whether `spec.command` names an executable file: as a path (relative to
+/// `spec.cwd`), or found on the `PATH` the child will get.
+fn program_resolves(spec: &SpawnSpec) -> bool {
+    let program = Path::new(&spec.command);
+    let executable = |path: &Path| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            path.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        path.is_file()
+    };
+    if program.components().count() > 1 || program.is_absolute() {
+        let full = match &spec.cwd {
+            Some(cwd) if program.is_relative() => cwd.join(program),
+            _ => program.to_path_buf(),
+        };
+        return executable(&full);
+    }
+    let path = spec
+        .env
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "PATH")
+        .map(|(_, value)| std::ffi::OsString::from(value))
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    std::env::split_paths(&path).any(|dir| executable(&dir.join(program)))
 }
 
 fn internal(e: impl std::fmt::Display) -> Error {
@@ -446,8 +560,17 @@ impl PtyHost {
     pub fn spawn(&self, spec: SpawnSpec) -> Result<PtyId> {
         let pair = openpty_with_retry(spec.size.to_portable())?;
 
-        let mut cmd = CommandBuilder::new(&spec.command);
-        cmd.args(&spec.args);
+        let (program, args, leaf) = match &spec.workload {
+            // A program that cannot be found spawns directly, so the spawn
+            // fails with the same error as before the shim (#9809).
+            Some(workload) if program_resolves(&spec) => {
+                let launch = workload.pty_launch(&spec.command, &spec.args);
+                (launch.program, launch.args, launch.leaf)
+            }
+            _ => (spec.command.clone(), spec.args.clone(), None),
+        };
+        let mut cmd = CommandBuilder::new(&program);
+        cmd.args(&args);
         if let Some(cwd) = &spec.cwd {
             cmd.cwd(cwd);
         }
@@ -548,6 +671,7 @@ impl PtyHost {
             watcher: Mutex::new(None),
             exit: Mutex::new(None),
             remote: None,
+            leaf,
         });
 
         let watcher_session = Arc::clone(&session);
@@ -600,20 +724,10 @@ impl PtyHost {
         Ok(self.get(id)?.fanout.lock().unwrap().eof)
     }
 
-    /// Wait for the output reader to finish; callers decide their teardown deadline.
-    /// # Errors
-    /// Returns `NotFound` for a removed attempt.
-    /// # Panics
-    /// Panics if the output lock is poisoned.
-    pub async fn wait_output_eof(&self, id: PtyId) -> Result<()> {
-        let session = self.get(id)?;
-        let notify = session.fanout.lock().unwrap().eof_notify.clone();
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !session.fanout.lock().unwrap().eof {
-            notified.await;
-        }
+    /// Wait for the output reader to finish.
+    #[cfg(test)]
+    pub(crate) async fn wait_output_eof(&self, id: PtyId) -> Result<()> {
+        output_ended(&self.get(id)?.fanout).await;
         Ok(())
     }
 
@@ -739,29 +853,76 @@ impl PtyHost {
         Ok(observe_exit(&session))
     }
 
-    /// Wait until the PTY's child exits and return its status (ACP
-    /// `terminal/wait_for_exit`). Polls the child rather than blocking a thread.
-    ///
-    /// Note: exit becomes observable as soon as the child is reaped, which can
-    /// be slightly before the reader has drained the last of its output into
-    /// scrollback (monorepo#587 makes that output eventually-complete rather
-    /// than lost). Callers reading scrollback right after `wait()` should poll
-    /// briefly rather than assume it is final.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if no session exists for `id`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a per-session mutex is poisoned (a prior panic while holding the lock).
-    pub async fn wait(&self, id: PtyId) -> Result<PtyExit> {
+    /// Wait until the child is reaped. The exit comes before the reader has
+    /// drained the last output, so only tests that read no output use it;
+    /// everything else uses [`PtyHost::wait_exit`].
+    #[cfg(test)]
+    pub(crate) async fn wait(&self, id: PtyId) -> Result<PtyExit> {
         let session = self.get(id)?;
         loop {
             if let Some(exit) = observe_exit(&session) {
                 return Ok(exit);
             }
             tokio::time::sleep(REAP_POLL).await;
+        }
+    }
+
+    /// Wait until the child is reaped **and** its output has ended, then
+    /// return the exit with the rest of `live`. The one way to observe an
+    /// exit together with the output that came before it: the child is
+    /// reaped before the reader has published its final chunks, so an exit
+    /// taken at the reap can be reported ahead of that output.
+    ///
+    /// 1. Poll until the child is reaped. A kill meanwhile reaps it too.
+    /// 2. With [`ExitWait::reap_group`], end the group's stragglers.
+    /// 3. Wait for the reader to reach EOF, bounded by
+    ///    [`ExitWait::output_eof`]. At EOF an output sink has every byte.
+    /// 4. Take what is left on `live` without blocking.
+    ///
+    /// Chunks on `live` are collected through every step, at most
+    /// `EXIT_TAIL_MAX_CHUNKS` in all; past the cap the rest stays unread.
+    /// Call it with `live` once the child has exited (see
+    /// [`PtyHost::try_exit`]), or output during the run is collected too.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a per-session mutex is poisoned (a prior panic while holding the lock).
+    pub async fn wait_exit(
+        &self,
+        id: PtyId,
+        wait: ExitWait,
+        live: Option<&mut broadcast::Receiver<Arc<OutputChunk>>>,
+    ) -> ExitTail {
+        let mut tail = TailCollector {
+            live,
+            output: Vec::new(),
+        };
+        let Ok(session) = self.get(id) else {
+            tail.drain();
+            return ExitTail {
+                exit: None,
+                output: tail.output,
+            };
+        };
+        let exit = loop {
+            if let Some(exit) = observe_exit(&session) {
+                break exit;
+            }
+            tail.collect_until(tokio::time::sleep(REAP_POLL), None)
+                .await;
+        };
+        if wait.reap_group {
+            reap_stragglers(&session).await;
+        }
+        let deadline = wait
+            .output_eof
+            .and_then(|bound| tokio::time::Instant::now().checked_add(bound));
+        tail.collect_until(output_ended(&session.fanout), deadline)
+            .await;
+        tail.drain();
+        ExitTail {
+            exit: Some(exit),
+            output: tail.output,
         }
     }
 
@@ -940,42 +1101,38 @@ impl PtyHost {
     /// empty (monorepo#1300). The session stays registered so its scrollback
     /// and latched exit status remain readable. No-op when the session is
     /// unknown, the child is still running (the group is legitimately
-    /// alive), or the group is already empty.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a per-session mutex is poisoned (a prior panic while holding the lock).
-    #[cfg_attr(
-        not(unix),
-        expect(
-            clippy::unused_async,
-            reason = "async on every platform; the group escalation awaits only on unix"
-        )
-    )]
-    pub async fn reap_group_stragglers(&self, id: PtyId) {
-        let Ok(session) = self.get(id) else { return };
-        #[cfg(unix)]
-        {
-            if observe_exit(&session).is_none() {
-                return;
-            }
-            if let Some(pid) = session.pid {
-                escalate_group_kill(pid, &session).await;
-            }
+    /// alive), or the group is already empty. Callers get this through
+    /// [`ExitWait::reap_group`].
+    #[cfg(all(test, unix))]
+    pub(crate) async fn reap_group_stragglers(&self, id: PtyId) {
+        if let Ok(session) = self.get(id) {
+            reap_stragglers(&session).await;
         }
-        #[cfg(not(unix))]
-        drop(session);
     }
 
     /// Kill every PTY under `scope` (session/workspace teardown). Returns the
     /// number reaped. No process-group orphans are left behind.
-    #[cfg(all(test, unix))]
-    pub(crate) async fn kill_scope(&self, scope: &str) -> usize {
+    pub async fn kill_scope(&self, scope: &str) -> usize {
+        self.kill_scopes(&[scope]).await
+    }
+
+    /// Kill every tracked PTY whose scope is in `scopes`. Teardowns run
+    /// concurrently so draining multiple PTYs (across one or many agents)
+    /// stays inside a single SIGTERM grace window.
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "internal session map mutex is never poisoned across drops"
+    )]
+    pub async fn kill_scopes<S: AsRef<str>>(&self, scopes: &[S]) -> usize {
+        if scopes.is_empty() {
+            return 0;
+        }
+        let scope_set: std::collections::HashSet<&str> = scopes.iter().map(AsRef::as_ref).collect();
         let victims: Vec<Arc<PtySession>> = {
             let mut sessions = self.sessions.lock().unwrap();
             let ids: Vec<PtyId> = sessions
                 .iter()
-                .filter(|(_, s)| s.scope == scope)
+                .filter(|(_, s)| scope_set.contains(s.scope.as_str()))
                 .map(|(id, _)| *id)
                 .collect();
             ids.into_iter()
@@ -983,8 +1140,14 @@ impl PtyHost {
                 .collect()
         };
         let count = victims.len();
+        let mut teardowns = tokio::task::JoinSet::new();
         for session in victims {
-            teardown(&session).await;
+            teardowns.spawn(async move { teardown(&session).await });
+        }
+        while let Some(res) = teardowns.join_next().await {
+            if let Err(e) = res {
+                tracing::warn!(error = %e, "pty teardown task failed during kill_scopes");
+            }
         }
         count
     }
@@ -1165,6 +1328,123 @@ fn process_name(_pid: u32) -> Option<String> {
     None
 }
 
+/// See [`PtyHost::reap_group_stragglers`].
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::unused_async,
+        reason = "async on every platform; the group escalation awaits only on unix"
+    )
+)]
+async fn reap_stragglers(session: &PtySession) {
+    #[cfg(unix)]
+    {
+        if observe_exit(session).is_none() {
+            return;
+        }
+        if let Some(pid) = session.pid {
+            escalate_group_kill(pid, session).await;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = session;
+}
+
+/// Resolve once the reader has reached EOF.
+async fn output_ended(fanout: &Mutex<Fanout>) {
+    let notify = fanout.lock().unwrap().eof_notify.clone();
+    let notified = notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if !fanout.lock().unwrap().eof {
+        notified.await;
+    }
+}
+
+/// [`PtyHost::wait_exit`]'s collection of a caller's live receiver.
+struct TailCollector<'a> {
+    live: Option<&'a mut broadcast::Receiver<Arc<OutputChunk>>>,
+    output: Vec<TailOutput>,
+}
+
+impl TailCollector<'_> {
+    /// The receiver, while it is open and the cap is not reached.
+    fn open(&mut self) -> Option<&mut broadcast::Receiver<Arc<OutputChunk>>> {
+        if self.output.len() >= EXIT_TAIL_MAX_CHUNKS {
+            return None;
+        }
+        self.live.as_deref_mut()
+    }
+
+    /// Collect until `until` resolves or `deadline` passes. The deadline is
+    /// also checked after each chunk: a channel that never empties keeps
+    /// `recv` ready, and the coop budget can then starve the timer.
+    async fn collect_until(
+        &mut self,
+        until: impl std::future::Future<Output = ()>,
+        deadline: Option<tokio::time::Instant>,
+    ) {
+        use broadcast::error::RecvError;
+        tokio::pin!(until);
+        let expired = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(expired);
+        loop {
+            let Some(live) = self.open() else {
+                tokio::select! {
+                    () = &mut until => return,
+                    () = &mut expired => return,
+                }
+            };
+            tokio::select! {
+                biased;
+                () = &mut until => return,
+                () = &mut expired => return,
+                recv = live.recv() => {
+                    match recv {
+                        Ok(chunk) => self.output.push(TailOutput::Chunk(chunk)),
+                        Err(RecvError::Lagged(_)) => self.output.push(TailOutput::Lagged),
+                        Err(RecvError::Closed) => self.live = None,
+                    }
+                    if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Take what is already on the receiver, without blocking.
+    fn drain(&mut self) {
+        use broadcast::error::TryRecvError;
+        while let Some(live) = self.open() {
+            match live.try_recv() {
+                Ok(chunk) => self.output.push(TailOutput::Chunk(chunk)),
+                Err(TryRecvError::Lagged(_)) => self.output.push(TailOutput::Lagged),
+                Err(TryRecvError::Empty | TryRecvError::Closed) => return,
+            }
+        }
+    }
+}
+
+/// Whether `pid` no longer exists (`ESRCH`); a zombie still exists.
+#[cfg(unix)]
+fn pid_gone(pid: u32) -> bool {
+    matches!(
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid.cast_signed()), None),
+        Err(nix::errno::Errno::ESRCH)
+    )
+}
+
+#[cfg(not(unix))]
+fn pid_gone(_pid: u32) -> bool {
+    false
+}
+
 /// Per-PTY exit watcher (own thread): poll until the child is reaped (latching
 /// its exit status), then wait — bounded — for the reader to drain any output
 /// still queued on the master, and release the held slave fd so the reader
@@ -1204,6 +1484,10 @@ fn read_loop(
     sink: Option<OutputSink>,
     #[cfg(windows)] writer: &Arc<Mutex<Box<dyn Write + Send>>>,
 ) {
+    // Declared before `sink` so it drops after it: EOF is signalled once
+    // the sink is released, on a panic too.
+    let _eof = SignalEof(fanout);
+    let sink = sink;
     let publish = |bytes: &[u8]| {
         if let Some(sink) = &sink {
             sink.write(bytes);
@@ -1241,10 +1525,20 @@ fn read_loop(
     }
     #[cfg(windows)]
     publish(&handshake.finish());
-    drop(sink);
-    let mut fanout = fanout.lock().unwrap();
-    fanout.eof = true;
-    fanout.eof_notify.notify_waiters();
+}
+
+/// Marks the reader's output ended when dropped.
+struct SignalEof<'a>(&'a Arc<Mutex<Fanout>>);
+
+impl Drop for SignalEof<'_> {
+    fn drop(&mut self) {
+        let mut fanout = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        fanout.eof = true;
+        fanout.eof_notify.notify_waiters();
+    }
 }
 
 fn publish_output(fanout: &Arc<Mutex<Fanout>>, bytes: &[u8]) {
@@ -1358,6 +1652,11 @@ async fn escalate_group_kill(pid: u32, session: &PtySession) {
     if !group_empty {
         let _ = kill_group(pid, PtySignal::Kill);
     }
+    // Processes that left the group (`setsid`, double fork) are still in the
+    // workload's leaf cgroup.
+    if let Some(leaf) = &session.leaf {
+        leaf.kill();
+    }
 }
 
 /// Signal a whole process group by its leader pid (pgid == pid via `setsid`).
@@ -1405,13 +1704,6 @@ mod tests {
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
-    }
-
-    /// Deadline scale factor for slow environments (coverage runs export
-    /// `INTENTD_TEST_TIMEOUT_MULTIPLIER`), from the shared
-    /// [`intentd_test_support::test_timeout_multiplier`].
-    fn timeout_multiplier() -> f64 {
-        intentd_test_support::test_timeout_multiplier()
     }
 
     /// Drain a live receiver until `needle` is seen or the deadline passes.
@@ -1525,7 +1817,7 @@ mod tests {
 
     /// Poll `refresh_process` until the tracked state matches `want`.
     async fn wait_for_process(host: &PtyHost, id: PtyId, want: &PtyProcess) -> PtyProcess {
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
         loop {
             let _ = host.refresh_process(id).unwrap();
             let seen = host.info(id).unwrap().process;
@@ -1780,8 +2072,8 @@ mod tests {
                     // so a missing marker at that point is genuine *loss*, not
                     // lateness. The generous deadline only guards against a
                     // drain that never completes on a badly overloaded host.
-                    let deadline =
-                        Instant::now() + Duration::from_secs(60).mul_f64(timeout_multiplier());
+                    let deadline = Instant::now()
+                        + intentd_test_support::test_timeout(Duration::from_secs(60));
                     loop {
                         let drained = host.reader_finished(id);
                         let out = host.scrollback(id).unwrap();
@@ -1916,6 +2208,64 @@ mod tests {
         assert_eq!(host.count(), 0);
     }
 
+    /// Stand-in for a child that `try_wait` always reports running.
+    #[derive(Debug)]
+    struct NeverExits;
+
+    impl ChildKiller for NeverExits {
+        fn kill(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(NeverExits)
+        }
+    }
+
+    impl Child for NeverExits {
+        fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+            Ok(None)
+        }
+
+        fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            None
+        }
+    }
+
+    /// A child whose pid no longer exists while `try_wait` still reports it
+    /// running is latched as an unobservable exit, so no wait hangs on it.
+    #[tokio::test]
+    async fn try_exit_latches_unobservable_exit_when_the_pid_is_gone() {
+        let host = PtyHost::new();
+        let mut spec = SpawnSpec::new("s", "sleep");
+        spec.args = vec!["30".into()];
+        let id = host.spawn(spec).unwrap();
+        let session = host.get(id).unwrap();
+        let mut real = std::mem::replace(
+            &mut *session.child.lock().unwrap(),
+            Box::new(NeverExits) as Box<dyn Child + Send + Sync>,
+        );
+        assert_eq!(host.try_exit(id).unwrap(), None, "pid still exists");
+        real.kill().unwrap();
+        real.wait().unwrap();
+
+        let exit = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            host.wait(id),
+        )
+        .await
+        .expect("wait() settles once the pid is gone")
+        .unwrap();
+        assert_eq!(exit, PtyExit::unobservable());
+
+        host.kill(id).await;
+        assert_eq!(host.count(), 0);
+    }
+
     /// A long-running child keeps the held slave and its reader thread until
     /// teardown; `kill()` releases both and joins the reader and watcher
     /// threads promptly (no leak on the kill path either).
@@ -1953,7 +2303,7 @@ mod tests {
         // line before `attach()` subscribes, in which case the PID only ever
         // exists in scrollback and a live tail would wait out the whole
         // deadline. Honor INTENTD_TEST_TIMEOUT_MULTIPLIER for coverage runs.
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
 
         let grandchild: u32 = loop {
             let out = host.scrollback(id).unwrap();
@@ -2010,7 +2360,7 @@ mod tests {
 
         // Poll the scrollback snapshot for the descendant PID (see
         // kill_scope_leaves_no_process_group_orphan for why not a live tail).
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
         let descendant: u32 = loop {
             let out = host.scrollback(id).unwrap();
             let text = String::from_utf8_lossy(&out);
@@ -2075,7 +2425,7 @@ mod tests {
             let (release, rx) = std::sync::mpsc::channel();
             let holder = std::thread::spawn(move || {
                 let completed = rx
-                    .recv_timeout(Duration::from_secs(10).mul_f64(timeout_multiplier()))
+                    .recv_timeout(intentd_test_support::test_timeout(Duration::from_secs(10)))
                     .is_ok();
                 drop(slave);
                 completed
@@ -2189,7 +2539,7 @@ mod tests {
         ];
         let trapped = host.spawn(spec).unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
         let descendant: u32 = loop {
             let out = host.scrollback(trapped).unwrap();
             let text = String::from_utf8_lossy(&out);
@@ -2213,7 +2563,7 @@ mod tests {
         assert!(!host.is_alive(plain));
         assert!(!host.is_alive(trapped));
 
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
         while pid_alive(descendant) {
             assert!(
                 Instant::now() < deadline,
@@ -2241,7 +2591,7 @@ mod tests {
         let trapped = host.spawn(spec).unwrap();
         let leader = host.pid(trapped).expect("leader pid");
 
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
         let descendant: u32 = loop {
             let out = host.scrollback(trapped).unwrap();
             let text = String::from_utf8_lossy(&out);
@@ -2280,7 +2630,7 @@ mod tests {
         );
         assert_eq!(host.count(), 2, "sessions stay registered");
 
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
         while pid_alive(descendant) || !process_group_empty(leader) {
             assert!(
                 Instant::now() < deadline,
@@ -2370,7 +2720,7 @@ mod tests {
         let _ = std::fs::remove_file(&flag);
         assert!(exit.success, "shell exited cleanly");
 
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
         let straggler: u32 = loop {
             let out = host.scrollback(id).unwrap();
             let text = String::from_utf8_lossy(&out);
@@ -2389,7 +2739,7 @@ mod tests {
         assert!(pid_alive(straggler), "straggler outlives the shell");
 
         host.reap_group_stragglers(id).await;
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
         while pid_alive(straggler) {
             assert!(
                 Instant::now() < deadline,
@@ -2405,6 +2755,8 @@ mod tests {
     }
 }
 
+#[cfg(all(test, unix))]
+mod exit_wait_tests;
 #[cfg(test)]
 #[path = "replay_tests.rs"]
 mod replay_tests;

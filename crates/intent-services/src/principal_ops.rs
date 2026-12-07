@@ -9,7 +9,7 @@
 //! The forge identity of the primary principal is attached lazily and off
 //! the read path (stale-while-revalidate): a `principal.me` read for the
 //! primary user (or a `workspace.members.list` / `principal.list` by the
-//! primary user, or daemon startup, while the row has no login yet) serves
+//! primary user, while the row has no login yet) serves
 //! the cached `principal` row and, at most once per
 //! [`IDENTITY_REFRESH_INTERVAL`] per process, spawns a bounded background
 //! refresh from the forge the `identity.provider` setting selects (github
@@ -17,13 +17,16 @@
 //! [`Services::resolve_identity_forge`]) when that forge's auth is
 //! configured. An offline daemon keeps serving the cache, and a roster that
 //! predates the forge connection does not stay nameless until the next
-//! `principal.me` (intent-hq/intent#5534).
+//! `principal.me` (intent-hq/intent#5534). At startup the one-shot job
+//! [`crate::primary_identity_refresh`] does the same refresh, awaited and
+//! retried by the job runner.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use intent_core::daemon_only_metadata::{self as daemon_only, DaemonOnlyKind, MetadataSource};
 use intent_core::{
     current_caller, is_human_authored_metadata, lift_from_principal_id, now_iso, Caller, Error,
     InviteErrorKind, Principal, PrincipalId, PrincipalIdentity, Result, Workspace, WorkspaceId,
@@ -31,7 +34,7 @@ use intent_core::{
 };
 use intent_sourcecontrol::gitlab_auth::{GitlabHost, GitlabUser};
 use intent_sourcecontrol::UserIdentity;
-use intent_store::Store;
+use intent_store::{IdentityWriteCheck, Store};
 use serde_json::{json, Value};
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
@@ -199,7 +202,7 @@ pub(crate) fn executor_forbidden() -> Error {
 pub(crate) async fn caller_principal_id(store: &Store) -> Result<Option<PrincipalId>> {
     match current_caller() {
         // An executor credential is not a person and acts for no principal.
-        None | Some(Caller::Executor { .. }) => Ok(None),
+        None | Some(Caller::Executor { .. } | Caller::App(_)) => Ok(None),
         Some(Caller::Wire { principal_id, .. }) => Ok(Some(principal_id)),
         Some(Caller::Agent { .. } | Caller::Daemon) => {
             Ok(Some(store.get_primary_principal().await?.id))
@@ -213,7 +216,8 @@ pub(crate) async fn caller_principal_id(store: &Store) -> Result<Option<Principa
 fn stamping_principal_id() -> Option<PrincipalId> {
     match current_caller() {
         Some(Caller::Wire { principal_id, .. }) => Some(principal_id),
-        Some(Caller::Agent { .. } | Caller::Daemon | Caller::Executor { .. }) | None => None,
+        Some(Caller::Agent { .. } | Caller::Daemon | Caller::Executor { .. } | Caller::App(_))
+        | None => None,
     }
 }
 
@@ -237,8 +241,9 @@ pub(crate) fn principal_attribution_name(principal: &Principal) -> String {
 }
 
 /// Daemon-authoritative principal stamp on a user-origin message payload
-/// (multiplayer w2). Applied at every user-origin entry point BEFORE the
-/// payload is persisted or enqueued, so direct persists, queue entries and
+/// (multiplayer w2). Entry points that start a turn reach it only through
+/// [`Services::attribute_turn_sender`], BEFORE the payload is persisted or
+/// enqueued, so direct persists, queue entries and
 /// their drain/redrive all carry the same [`FROM_PRINCIPAL_ID_KEY`]: a wire
 /// caller's principal overwrites whatever the client supplied; an agent /
 /// daemon / absent caller strips the key instead. A human also cannot supply
@@ -248,14 +253,17 @@ pub(crate) fn principal_attribution_name(principal: &Principal) -> String {
 /// `userAppMessageId` already apply) — a human send must never be credited
 /// to the workspace fallback because its metadata had the wrong shape.
 /// Metadata only — this stamp never touches the content. The one content
-/// annotation a human message receives is the collaborator sender preamble
-/// ([`Services::annotate_collaborator_sender`]), applied beside the stamp
-/// at the same entry points and only when the bound wire caller is a
-/// `collaborator` member of the target workspace; the owner's (and every
-/// UDS / legacy-token) prompt stays byte-identical.
-pub(crate) fn stamp_principal_attribution(
-    message_metadata: Option<Value>,
-) -> Result<Option<Value>> {
+/// annotation a human message receives is the sender preamble, applied
+/// with the stamp by the same helper and only for a host member or a
+/// collaborator guest; the owner's (and every UDS / legacy-token) prompt
+/// stays byte-identical.
+///
+/// Private to this module: every caller goes through
+/// [`Services::attribute_turn_sender`] or [`QueuedEditSender::attribute`],
+/// which apply the stamp and the preamble together, so a sender cannot be
+/// half-attached (intentd#3905). Tests outside this module use
+/// `stamp_principal_attribution_for_test`.
+fn stamp_principal_attribution(message_metadata: Option<Value>) -> Result<Option<Value>> {
     let mut obj = match message_metadata {
         None if stamping_principal_id().is_none() => return Ok(None),
         None => serde_json::Map::new(),
@@ -292,22 +300,24 @@ pub(crate) fn stamp_principal_attribution(
 }
 
 fn stamp_metadata_object(obj: &mut serde_json::Map<String, Value>) {
-    obj.remove("submissionIds");
-    obj.remove("recoverySources");
-    obj.remove(intent_core::human_author::HUMAN_AUTHOR_KEY);
-    match stamping_principal_id() {
-        Some(principal_id) => {
-            obj.remove("fromAgentId");
-            obj.remove("fromAgentName");
-            obj.insert(
-                FROM_PRINCIPAL_ID_KEY.to_string(),
-                Value::String(principal_id.0),
-            );
-        }
-        None => {
-            obj.remove(FROM_PRINCIPAL_ID_KEY);
-        }
+    daemon_only::remove_kinds(obj, |kind| kind == DaemonOnlyKind::PersonStamp);
+    if let Some(principal_id) = stamping_principal_id() {
+        daemon_only::remove_kinds(obj, |kind| kind == DaemonOnlyKind::AgentSender);
+        obj.insert(
+            FROM_PRINCIPAL_ID_KEY.to_string(),
+            Value::String(principal_id.0),
+        );
     }
+}
+
+/// [`stamp_principal_attribution`] for tests outside this module that build
+/// the metadata a stamped send would carry. Production code reaches the
+/// stamp only through the shared sender steps.
+#[cfg(test)]
+pub(crate) fn stamp_principal_attribution_for_test(
+    message_metadata: Option<Value>,
+) -> Result<Option<Value>> {
+    stamp_principal_attribution(message_metadata)
 }
 
 /// `true` when a queue entry / message payload carries the daemon's human
@@ -318,16 +328,21 @@ pub(crate) fn carries_principal_stamp(message_metadata: Option<&Value>) -> bool 
     lift_from_principal_id(message_metadata).is_some()
 }
 
-/// Strip a client-supplied [`FROM_PRINCIPAL_ID_KEY`] without stamping — for
-/// payloads that are not human-authored regardless of who submitted them
-/// (a non-user-origin send, a non-`user` transcript row).
+/// Metadata a caller appends as a non-`user` row: none of the daemon-only
+/// fields (no sender at all) and no merged contributions.
+pub(crate) fn strip_appended_attribution(message_metadata: Option<Value>) -> Option<Value> {
+    let mut metadata = strip_principal_attribution(message_metadata)?;
+    daemon_only::strip(&mut metadata, MetadataSource::Caller);
+    Some(metadata)
+}
+
+/// Strip the person stamp without stamping — for payloads that are not
+/// human-authored regardless of who submitted them (a non-user-origin send,
+/// a composed send).
 pub(crate) fn strip_principal_attribution(message_metadata: Option<Value>) -> Option<Value> {
     match message_metadata {
         Some(Value::Object(mut obj)) => {
-            obj.remove("submissionIds");
-            obj.remove("recoverySources");
-            obj.remove(FROM_PRINCIPAL_ID_KEY);
-            obj.remove(intent_core::human_author::HUMAN_AUTHOR_KEY);
+            daemon_only::remove_kinds(&mut obj, |kind| kind == DaemonOnlyKind::PersonStamp);
             obj.remove(crate::agent_ops::MERGED_MESSAGE_METADATA_KEY);
             Some(Value::Object(obj))
         }
@@ -343,7 +358,7 @@ pub(crate) fn strip_principal_attribution(message_metadata: Option<Value>) -> Op
 /// layered front doors (`agent.editAndRegenerate` → `agent_send_message_op`)
 /// annotate once and a caller-authored lookalike first line never
 /// suppresses the genuine preamble.
-pub(crate) fn prepend_collaborator_preamble(content: &mut String, preamble: &str) {
+fn prepend_collaborator_preamble(content: &mut String, preamble: &str) {
     let annotated_head = format!("{preamble}\n\n");
     if content.starts_with(&annotated_head) {
         return;
@@ -359,7 +374,7 @@ pub(crate) fn prepend_collaborator_preamble(content: &mut String, preamble: &str
 /// model still sees the sender and a second pass recognises that block as
 /// already annotated. Any other shape carries no text the daemon can
 /// annotate and is left unchanged.
-pub(crate) fn prepend_collaborator_preamble_value(content: &mut Value, preamble: &str) {
+fn prepend_collaborator_preamble_value(content: &mut Value, preamble: &str) {
     match content {
         Value::String(text) => prepend_collaborator_preamble(text, preamble),
         Value::Array(blocks) => {
@@ -386,7 +401,203 @@ fn is_human_wire_caller() -> bool {
     matches!(current_caller(), Some(Caller::Wire { .. }))
 }
 
+tokio::task_local! {
+    /// Set while the daemon sends a message whose sender it built itself.
+    static COMPOSED_SENDER: ();
+}
+
+/// Run `send` as a message whose metadata already names its sender: the
+/// daemon built it after checking the caller (`app.agents.send`: the chief
+/// as "Assistant", with its source link), so
+/// [`Services::attribute_turn_sender`] keeps the supplied agent fields.
+pub(crate) async fn with_composed_sender<F: std::future::Future>(send: F) -> F::Output {
+    COMPOSED_SENDER.scope((), send).await
+}
+
+/// Who a message that starts or steers an agent turn is from. Built only
+/// from the bound caller, so an entry point cannot name a sender the
+/// request does not carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TurnSender {
+    kind: TurnSenderKind,
+    /// A person typed it (or the front door is human-only). Picks the strict
+    /// metadata rule ([`stamp_principal_attribution`]) over the lenient
+    /// strip for automatic deliveries.
+    user_origin: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TurnSenderKind {
+    /// The bound wire caller.
+    Person,
+    Agent(intent_core::AgentId),
+    /// The daemon, an executor, an app, an absent caller, or a person's
+    /// automatic delivery.
+    Nobody,
+}
+
+impl TurnSender {
+    /// The bound caller of a human front door.
+    pub(crate) fn current() -> Self {
+        Self::for_origin(true)
+    }
+
+    /// The bound caller of `agent.sendMessage`: a person's automatic
+    /// delivery is not their words, so it credits nobody.
+    pub(crate) fn for_origin(user_origin: bool) -> Self {
+        let kind = match current_caller() {
+            Some(Caller::Wire { .. }) if user_origin => TurnSenderKind::Person,
+            Some(Caller::Agent { agent_id }) => TurnSenderKind::Agent(agent_id),
+            _ => TurnSenderKind::Nobody,
+        };
+        Self { kind, user_origin }
+    }
+
+    /// An agent's delegation is from the delegating parent; without one,
+    /// the bound caller.
+    pub(crate) fn delegation(parent: Option<&intent_core::AgentId>) -> Self {
+        match parent {
+            Some(parent) => Self {
+                kind: TurnSenderKind::Agent(parent.clone()),
+                user_origin: true,
+            },
+            None => Self::current(),
+        }
+    }
+}
+
+/// Where a turn goes: its workspace, or an agent whose workspace is read
+/// only when a person's preamble needs it.
+#[derive(Clone, Copy)]
+pub(crate) enum TurnTarget<'a> {
+    Workspace(&'a WorkspaceId),
+    Agent(&'a intent_core::AgentId),
+}
+
+/// The text a turn starts with.
+pub(crate) enum TurnText<'a> {
+    /// The caller's own words.
+    Caller(&'a mut String),
+    /// The caller's own words as a transcript `content` value.
+    CallerValue(&'a mut Value),
+    /// Text the daemon derived (a task note's body). It is still from the
+    /// sender, but not a person's words, so it gets no preamble.
+    Derived,
+}
+
 impl Services {
+    /// The one sender step for every entry point that starts or steers an
+    /// agent turn, applied BEFORE the message is persisted or enqueued
+    /// (intentd#3890). It returns the message metadata and annotates the
+    /// text in place:
+    /// - a person: the principal stamp ([`stamp_principal_attribution`])
+    ///   plus, for a host member or a collaborator guest, the sender
+    ///   preamble ([`Self::collaborator_sender_preamble`]);
+    /// - an agent: `fromAgentId` / `fromAgentName`, daemon-stamped over any
+    ///   supplied values, and no person stamp;
+    /// - nobody: no person stamp and no agent fields (supplied ones are
+    ///   stripped, so the message cannot pose as an agent).
+    ///
+    /// Inside [`with_composed_sender`], an agent's send whose supplied
+    /// `fromAgentId` is that agent keeps its supplied sender, minus any
+    /// person stamp.
+    pub(crate) async fn attribute_turn_sender(
+        &self,
+        sender: &TurnSender,
+        target: TurnTarget<'_>,
+        text: TurnText<'_>,
+        metadata: Option<Value>,
+    ) -> Result<Option<Value>> {
+        let sanitize = |metadata| {
+            if sender.user_origin {
+                stamp_principal_attribution(metadata)
+            } else {
+                Ok(strip_principal_attribution(metadata))
+            }
+        };
+        // Only the composing agent's own send keeps its supplied sender.
+        if let TurnSenderKind::Agent(agent_id) = &sender.kind {
+            let supplied = metadata
+                .as_ref()
+                .and_then(|m| m.get(daemon_only::FROM_AGENT_ID_KEY))
+                .and_then(Value::as_str);
+            if COMPOSED_SENDER.try_with(|()| ()).is_ok() && supplied == Some(agent_id.as_str()) {
+                return Ok(strip_principal_attribution(metadata));
+            }
+        }
+        let mut metadata = metadata;
+        if !matches!(sender.kind, TurnSenderKind::Agent(_)) {
+            if let Some(Value::Object(obj)) = metadata.as_mut() {
+                daemon_only::drop_composed_sender(obj, None);
+            }
+        }
+        match (&sender.kind, text) {
+            (TurnSenderKind::Person, TurnText::Derived) => stamp_principal_attribution(metadata),
+            (TurnSenderKind::Nobody, _) => {
+                let mut metadata = sanitize(metadata)?;
+                if let Some(Value::Object(obj)) = metadata.as_mut() {
+                    let contributions = obj
+                        .get_mut(crate::agent_ops::MERGED_MESSAGE_METADATA_KEY)
+                        .and_then(Value::as_array_mut);
+                    let agent_sender = |kind| kind == DaemonOnlyKind::AgentSender;
+                    for entry in contributions.into_iter().flatten() {
+                        if let Value::Object(contribution) = entry {
+                            daemon_only::remove_kinds(contribution, agent_sender);
+                        }
+                    }
+                    daemon_only::remove_kinds(obj, agent_sender);
+                }
+                Ok(metadata)
+            }
+            (TurnSenderKind::Person, text) => {
+                let metadata = stamp_principal_attribution(metadata)?;
+                let preamble = match target {
+                    TurnTarget::Workspace(workspace_id) => {
+                        self.collaborator_sender_preamble(workspace_id).await?
+                    }
+                    TurnTarget::Agent(agent_id) => {
+                        self.collaborator_sender_preamble_for_agent(agent_id)
+                            .await?
+                    }
+                };
+                if let Some(preamble) = preamble {
+                    match text {
+                        TurnText::Caller(text) => prepend_collaborator_preamble(text, &preamble),
+                        TurnText::CallerValue(content) => {
+                            prepend_collaborator_preamble_value(content, &preamble);
+                        }
+                        TurnText::Derived => {}
+                    }
+                }
+                Ok(metadata)
+            }
+            (TurnSenderKind::Agent(agent_id), _) => {
+                // A failed lookup names nobody rather than failing the send.
+                let name = self
+                    .store
+                    .get_agent_session_summary(agent_id)
+                    .await
+                    .ok()
+                    .map(|session| session.name.clone());
+                // A non-object value cannot carry the tag: the pure tag
+                // replaces it.
+                let metadata = metadata.filter(Value::is_object);
+                let mut obj = match sanitize(metadata)? {
+                    Some(Value::Object(obj)) => obj,
+                    _ => serde_json::Map::from_iter([("type".to_string(), json!("agent_message"))]),
+                };
+                obj.remove(FROM_PRINCIPAL_ID_KEY);
+                daemon_only::drop_composed_sender(&mut obj, Some("agent_message"));
+                obj.insert(
+                    daemon_only::FROM_AGENT_ID_KEY.into(),
+                    json!(agent_id.as_str()),
+                );
+                obj.insert(daemon_only::FROM_AGENT_NAME_KEY.into(), json!(name));
+                Ok(Some(Value::Object(obj)))
+            }
+        }
+    }
+
     /// The collaborator sender preamble for a human message into
     /// `workspace_id` (multiplayer): `Some(text)` only when the bound caller
     /// is a durable host member in an ordinary workspace or a guest whose
@@ -396,7 +607,7 @@ impl Services {
     /// [`crate::harness::Harness::collaborator_sender_preamble`] rendered
     /// from the principal row's `login` / `display_name` (a vanished row
     /// falls back to the principal id).
-    pub(crate) async fn collaborator_sender_preamble(
+    async fn collaborator_sender_preamble(
         &self,
         workspace_id: &WorkspaceId,
     ) -> Result<Option<String>> {
@@ -455,29 +666,22 @@ impl Services {
         )))
     }
 
-    /// Prepend the collaborator sender preamble to `content` when
-    /// [`Self::collaborator_sender_preamble`] yields one for `workspace_id`;
-    /// a no-op (content byte-identical) otherwise. Applied at every
-    /// human-authored entry point BEFORE the payload is persisted or
-    /// enqueued, beside [`stamp_principal_attribution`], so direct persists,
-    /// queue entries and their drain all carry the same content the model
-    /// sees.
-    pub(crate) async fn annotate_collaborator_sender(
+    /// [`Self::collaborator_sender_preamble`] for tests outside this module.
+    /// Production code applies the preamble only through the shared sender
+    /// steps, together with the principal stamp.
+    #[cfg(test)]
+    pub(crate) async fn collaborator_sender_preamble_for_test(
         &self,
         workspace_id: &WorkspaceId,
-        content: &mut String,
-    ) -> Result<()> {
-        if let Some(preamble) = self.collaborator_sender_preamble(workspace_id).await? {
-            prepend_collaborator_preamble(content, &preamble);
-        }
-        Ok(())
+    ) -> Result<Option<String>> {
+        self.collaborator_sender_preamble(workspace_id).await
     }
 
     /// [`Self::collaborator_sender_preamble`] keyed by the target agent
-    /// (`agent.queueMessage`, `agent.editQueuedMessage`): resolves the
+    /// ([`TurnTarget::Agent`], [`Self::queued_edit_sender`]): resolves the
     /// agent's workspace with one metadata-only read, bound human wire
     /// callers only.
-    pub(crate) async fn collaborator_sender_preamble_for_agent(
+    async fn collaborator_sender_preamble_for_agent(
         &self,
         agent_id: &intent_core::AgentId,
     ) -> Result<Option<String>> {
@@ -487,37 +691,95 @@ impl Services {
         let workspace_id = self.agent_workspace(agent_id).await?;
         self.collaborator_sender_preamble(&workspace_id).await
     }
+}
 
-    /// [`Self::annotate_collaborator_sender`] keyed by the target agent.
-    pub(crate) async fn annotate_collaborator_sender_for_agent(
+/// What a queued edit does to the entry's metadata.
+#[derive(Debug, PartialEq)]
+pub(crate) enum QueuedEditMetadata {
+    /// Leave the entry's metadata as it is.
+    Keep,
+    /// Replace it with the restamped metadata.
+    Replace(Option<Value>),
+}
+
+/// The sender step for `agent.editQueuedMessage`, split around the queue
+/// lock: [`Services::queued_edit_sender`] resolves the editor (and their
+/// preamble, one store read) before the lock is taken, and
+/// [`Self::attribute`] applies it to the entry under the lock. The stamp and
+/// the preamble are applied together here, as in
+/// [`Services::attribute_turn_sender`].
+pub(crate) struct QueuedEditSender {
+    /// The editor is a bound human wire caller.
+    person: bool,
+    /// The editor's sender preamble (host member or collaborator guest).
+    preamble: Option<String>,
+}
+
+impl QueuedEditSender {
+    /// Attribute an edit of `entry` whose replacement text is `content`.
+    ///
+    /// Only an entry a person wrote is re-attributed: human authorship is
+    /// the entry's principal stamp (or a user-origin lifecycle), NOT
+    /// `user_origin` alone, since a human wake parked by
+    /// `deliver_wake_message` and a direct send that fell into the
+    /// append-failure auto-queue are both enqueued as `Automatic` yet carry
+    /// the author's stamp. A person's edit of such an entry makes the editor
+    /// its author: the metadata is restamped (each combined contribution
+    /// keeps its own stamp) and the editor's preamble heads `content`. An
+    /// agent / daemon edit, or an edit of an automatic entry, changes
+    /// neither.
+    ///
+    /// Returns the restamped metadata, or [`QueuedEditMetadata::Keep`] when
+    /// the entry's metadata stays as it is. The restamp is the one fallible step (a durable
+    /// pre-attribution entry may carry scalar metadata, which the stamp
+    /// rejects), so it runs on a copy before `content` is touched and
+    /// nothing on the entry moves: the caller replaces the metadata only
+    /// once the whole edit is accepted.
+    pub(crate) fn attribute(
         &self,
-        agent_id: &intent_core::AgentId,
+        entry: &crate::agent_ops::QueuedMessage,
         content: &mut String,
-    ) -> Result<()> {
-        if let Some(preamble) = self
-            .collaborator_sender_preamble_for_agent(agent_id)
-            .await?
-        {
-            prepend_collaborator_preamble(content, &preamble);
+    ) -> Result<QueuedEditMetadata> {
+        let human_authored =
+            entry.user_origin || carries_principal_stamp(entry.message_metadata.as_ref());
+        if !self.person || !human_authored {
+            return Ok(QueuedEditMetadata::Keep);
         }
-        Ok(())
+        let mut metadata = stamp_principal_attribution(entry.message_metadata.clone())?;
+        if let Some(contributions) = entry
+            .message_metadata
+            .as_ref()
+            .and_then(|m| m.get(crate::agent_ops::MERGED_MESSAGE_METADATA_KEY))
+        {
+            if let Some(Value::Object(md)) = metadata.as_mut() {
+                md.insert(
+                    crate::agent_ops::MERGED_MESSAGE_METADATA_KEY.into(),
+                    contributions.clone(),
+                );
+            }
+        }
+        if let Some(preamble) = self.preamble.as_deref() {
+            prepend_collaborator_preamble(content, preamble);
+        }
+        Ok(QueuedEditMetadata::Replace(metadata))
     }
+}
 
-    /// [`Self::annotate_collaborator_sender_for_agent`] over a transcript
-    /// row's `content` `Value` (`agent.appendMessage`, `user` rows), see
-    /// [`prepend_collaborator_preamble_value`] for the per-shape rule.
-    pub(crate) async fn annotate_collaborator_sender_value_for_agent(
+impl Services {
+    /// Resolve the editor of a queued message for
+    /// [`QueuedEditSender::attribute`]; call it BEFORE taking the queue lock.
+    pub(crate) async fn queued_edit_sender(
         &self,
         agent_id: &intent_core::AgentId,
-        content: &mut Value,
-    ) -> Result<()> {
-        if let Some(preamble) = self
-            .collaborator_sender_preamble_for_agent(agent_id)
-            .await?
-        {
-            prepend_collaborator_preamble_value(content, &preamble);
-        }
-        Ok(())
+    ) -> Result<QueuedEditSender> {
+        let person = is_human_wire_caller();
+        let preamble = if person {
+            self.collaborator_sender_preamble_for_agent(agent_id)
+                .await?
+        } else {
+            None
+        };
+        Ok(QueuedEditSender { person, preamble })
     }
 }
 
@@ -846,6 +1108,9 @@ impl Services {
             Caller::Wire { principal_id, .. } => self.store.get_principal(principal_id).await?,
             Caller::Agent { .. } | Caller::Daemon => self.store.get_primary_principal().await?,
             Caller::Executor { .. } => return Err(executor_forbidden()),
+            // An attached app connection (PROTOCOL §5.60): its own app
+            // shape, never a person record.
+            Caller::App(app) => return Ok(crate::app_ops::app_principal_me(app)),
         };
         if principal.is_primary {
             self.spawn_primary_identity_refresh(principal.clone()).await;
@@ -858,7 +1123,13 @@ impl Services {
             let role = self.store.get_host_role(&principal.id).await?;
             let after = self.store.host_membership_state().await?;
             if before.revision == after.revision {
-                return Ok(principal_to_wire(&principal, role, after.revision));
+                // Additive `kind` (PROTOCOL §5.60): a missing `kind` means
+                // "person" on daemons without Intent apps.
+                let mut me = principal_to_wire(&principal, role, after.revision);
+                if let Some(obj) = me.as_object_mut() {
+                    obj.insert("kind".into(), json!("person"));
+                }
+                return Ok(me);
             }
         }
         Err(Error::Forbidden(
@@ -908,9 +1179,11 @@ impl Services {
     /// `workspace.members.list` applies), spawn the same off-path refresh
     /// `principal.me` does — one refresh per [`IDENTITY_REFRESH_INTERVAL`]
     /// across all trigger sites, bounded; a linked row costs nothing
-    /// (intent-hq/intent#5534). Callers: `principal.list` and startup (each
-    /// one primary-row SELECT); `workspace.members.list` has the primary row
-    /// in hand and spawns directly.
+    /// (intent-hq/intent#5534). Caller: `principal.list` (one primary-row
+    /// SELECT); `workspace.members.list` has the primary row in hand and
+    /// spawns directly. At startup the one-shot job
+    /// [`crate::primary_identity_refresh::PrimaryIdentityRefreshJob`]
+    /// refreshes instead, awaited and retried.
     pub(crate) async fn refresh_primary_identity_if_unlinked(&self, primary: &Principal) {
         if !primary.is_primary || primary.login.is_some() {
             return;
@@ -918,38 +1191,27 @@ impl Services {
         let caller_is_primary = match current_caller() {
             Some(Caller::Wire { principal_id, .. }) => principal_id == primary.id,
             Some(Caller::Agent { .. } | Caller::Daemon) => true,
-            Some(Caller::Executor { .. }) | None => false,
+            Some(Caller::Executor { .. } | Caller::App(_)) | None => false,
         };
         if caller_is_primary {
             self.spawn_primary_identity_refresh(primary.clone()).await;
         }
     }
 
-    /// Daemon boot: when the primary row is still unlinked (`login: None`),
-    /// spawn the same off-path refresh the roster reads use so the identity
-    /// is populated without waiting for a client to call `principal.me`
-    /// (intent-hq/intent#5534). Runs under the composition root's
-    /// `Caller::Daemon` binding. Foreground cost is exactly one primary-row
-    /// SELECT; never blocks on the network and never fails startup: a store
-    /// error is logged at debug, and without GitHub auth the spawned refresh
-    /// is a no-op (its own auth gate).
-    pub async fn refresh_primary_identity_at_startup(&self) {
-        match self.store.get_primary_principal().await {
-            Ok(primary) => self.refresh_primary_identity_if_unlinked(&primary).await,
-            Err(e) => tracing::debug!(
-                error = %e,
-                "startup primary identity refresh skipped: primary row unavailable"
-            ),
-        }
-    }
-
     /// Spawn a bounded background refresh of the primary principal's GitHub
     /// identity from `GET /user` — one refresh per
     /// [`IDENTITY_REFRESH_INTERVAL`] across all trigger sites (`principal.me`,
-    /// the roster reads, startup). Detached: the read that triggered it never
+    /// the roster reads; the startup job stamps the same instant). Detached:
+    /// the read that triggered it never
     /// waits, and any failure (not configured, offline, timeout) leaves the
     /// cached row untouched. A refresh is one `GET /user` on the real forge
     /// (`get_user` via [`Self::github_link`]; no `check_auth` probe).
+    /// Records a refresh starting now, so the triggers above wait out
+    /// [`IDENTITY_REFRESH_INTERVAL`] from it.
+    pub(crate) async fn stamp_primary_identity_refresh(&self) {
+        *self.principal_identity_refreshed_at.lock().await = Some(Instant::now());
+    }
+
     pub(crate) async fn spawn_primary_identity_refresh(&self, principal: Principal) {
         {
             let mut last = self.principal_identity_refreshed_at.lock().await;
@@ -983,6 +1245,19 @@ impl Services {
     /// its initial identity. Explicit choices use `identity.select` or the
     /// `identity.provider` write hook, with the same generation fence.
     pub(crate) async fn refresh_primary_identity(&self, principal: Principal) -> Result<Principal> {
+        self.refresh_primary_identity_if_connected(principal)
+            .await?
+            .ok_or_else(|| Error::Internal("no forge identity is connected".to_string()))
+    }
+
+    /// [`Self::refresh_primary_identity`], with `Ok(None)` when no forge
+    /// qualifies (none is connected, or the `identity.provider` forge is
+    /// not): nothing to refresh and nothing to retry. An unreachable forge
+    /// or a timeout is an error.
+    pub(crate) async fn refresh_primary_identity_if_connected(
+        &self,
+        principal: Principal,
+    ) -> Result<Option<Principal>> {
         let generation = self.identity_rekey_generation.load(Ordering::SeqCst);
         self.refresh_primary_identity_at(principal, generation)
             .await
@@ -998,23 +1273,26 @@ impl Services {
         &self,
         principal: Principal,
         generation: u64,
-    ) -> Result<Principal> {
+    ) -> Result<Option<Principal>> {
         let setting = self.identity_provider_setting();
-        let fetched = tokio::time::timeout(
+        let Some(fetched) = tokio::time::timeout(
             IDENTITY_REFRESH_TIMEOUT,
             self.resolve_identity_forge(principal.identity_key().as_ref()),
         )
         .await
         .map_err(|_| Error::Internal("identity refresh timed out".to_string()))??
-        .ok_or_else(|| Error::Internal("no forge identity is connected".to_string()))?;
+        else {
+            return Ok(None);
+        };
         let _transition = self.identity_transition.lock().await;
         self.check_rekey_current(generation, setting.as_deref())?;
         let current = self.store.get_principal(&principal.id).await?;
         if current.identity_key().is_some() && current.identity_key() != fetched.identity {
-            return Ok(current);
+            return Ok(Some(current));
         }
         self.apply_primary_forge_identity_locked(principal, &fetched)
             .await
+            .map(Some)
     }
 
     /// Whether a re-key that started at `generation`, when the setting read
@@ -1064,12 +1342,6 @@ impl Services {
         }
     }
 
-    /// The github.com account the daemon's GitHub credential resolves to,
-    /// `None` when GitHub is not connected (or unreachable).
-    pub(crate) async fn github_identity(&self) -> Option<ForgeUser> {
-        self.github_link().await.connected()
-    }
-
     /// The bound GitLab instance (`sourceControl.gitlab.host`) when it
     /// parses.
     #[expect(
@@ -1107,28 +1379,45 @@ impl Services {
         }
     }
 
-    /// The account the daemon's GitLab credential for the bound instance
-    /// resolves to; `None` when GitLab is not connected (or unreachable).
-    pub(crate) async fn gitlab_identity(&self) -> Option<ForgeUser> {
-        self.gitlab_link().await.connected()
-    }
-
     /// Which connected forge account the primary identity comes from right
     /// now, per [`choose_identity`] over the `identity.provider` setting and
     /// the live connectivity of both forges (`current` is the cached
     /// identity, the tie-breaker when both are connected and nothing is
-    /// set). `None` when none qualifies.
+    /// set). `None` when none qualifies; an error when none does and a
+    /// forge it asked was unreachable (an outage, not a missing connection).
     pub(crate) async fn resolve_identity_forge(
         &self,
         current: Option<&PrincipalIdentity>,
     ) -> Result<Option<ForgeUser>> {
         let setting = self.identity_provider_setting();
         let (github, gitlab) = match setting.as_deref() {
-            Some("github") => (self.github_identity().await, None),
-            Some("gitlab") => (None, self.gitlab_identity().await),
-            _ => tokio::join!(self.github_identity(), self.gitlab_identity()),
+            Some("github") => (self.github_link().await, ForgeLink::NotConnected),
+            Some("gitlab") => (ForgeLink::NotConnected, self.gitlab_link().await),
+            _ => tokio::join!(self.github_link(), self.gitlab_link()),
         };
-        Ok(choose_identity(setting.as_deref(), github, gitlab, current))
+        let unreachable =
+            matches!(github, ForgeLink::Unreachable) || matches!(gitlab, ForgeLink::Unreachable);
+        let chosen = choose_identity(
+            setting.as_deref(),
+            github.connected(),
+            gitlab.connected(),
+            current,
+        );
+        if chosen.is_none() && unreachable {
+            return Err(Error::Internal(
+                "the forge identity is unreachable".to_string(),
+            ));
+        }
+        Ok(chosen)
+    }
+
+    /// How many identity re-keys `on_settings_applied` started in this
+    /// process (each bumps the re-key generation).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn identity_rekeys_started(&self) -> u64 {
+        self.identity_rekey_generation.load(Ordering::SeqCst)
     }
 
     /// The `identity.provider` write hook: when an applied settings batch
@@ -1144,6 +1433,11 @@ impl Services {
             })
         }) {
             intent_sourcecontrol::cache_scope::invalidate_authorization();
+        }
+        // A replica adopts the setting; the lease holder re-keys the
+        // identity (two re-keys would race).
+        if self.is_replica() {
+            return;
         }
         let changed = applied
             .iter()
@@ -1257,13 +1551,19 @@ impl Services {
         {
             return Err(Error::IdentityInUse);
         }
-        let previous = primary.identity_key();
+        // The identity the row holds now; the write lands only while it
+        // still does (another process may switch it before the write).
+        let previous = self.store.get_principal(&primary.id).await?.identity_key();
         primary.set_identity(identity.clone());
         primary.login = Some(user.login.clone());
         primary.display_name = user.display_name.clone();
         primary.avatar_url = user.avatar_url.clone();
         primary.updated_at = now_iso();
-        if let Err(e) = self.store.upsert_principal(&primary).await {
+        let check = IdentityWriteCheck {
+            expected: previous.clone(),
+            refuse_if_locked: false,
+        };
+        if let Err(e) = self.store.upsert_principal_checked(&primary, &check).await {
             // Invite redemption can bind this account while the provider
             // probe is in flight. The unique index prevents any merge; keep
             // the same typed refusal if it wins after our initial lookup.
@@ -1307,7 +1607,13 @@ impl Services {
         updated.display_name = None;
         updated.avatar_url = None;
         updated.updated_at = now_iso();
-        self.store.upsert_principal(&updated).await?;
+        let check = IdentityWriteCheck {
+            expected: principal.identity_key(),
+            refuse_if_locked: false,
+        };
+        self.store
+            .upsert_principal_checked(&updated, &check)
+            .await?;
         self.presence_profile_changed(&updated).await;
         crate::publish_event(
             self.event_bus.as_ref(),
@@ -1350,7 +1656,7 @@ impl Services {
             move |client: Arc<dyn intent_sourcecontrol::SourceControl>| {
                 let this = this.clone();
                 Box::pin(async move {
-                    let transition = this.identity_transition.clone().lock_owned().await;
+                    let transition = (*this.identity_transition).clone().lock_owned().await;
                     let primary = this
                         .store
                         .get_primary_principal()
@@ -1429,7 +1735,7 @@ impl Services {
     /// A persisted change is pushed into the presence profile cache
     /// ([`Self::presence_profile_changed`]) so a roster that already lists
     /// the principal is renamed without a reconnect.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) async fn apply_primary_identity(
         &self,
         principal: Principal,
@@ -1455,7 +1761,7 @@ impl Services {
     }
 
     /// [`Self::apply_primary_identity`] for an account on any forge.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) async fn apply_primary_forge_identity(
         &self,
         principal: Principal,
@@ -1494,13 +1800,14 @@ impl Services {
         let principal = self.store.get_principal(&principal.id).await?;
         let current = principal.identity_key();
         let same_account = current.is_some() && current == user.identity;
-        if !same_account
-            && self.primary_identity_locked().await?
+        // Applied only while the identity is unlocked, unless it keeps the
+        // account or is the explicit re-key the setting authorises.
+        let needs_unlocked = !same_account
             && !user
                 .identity
                 .as_ref()
-                .is_some_and(|fetched| self.is_explicit_rekey(current.as_ref(), fetched))
-        {
+                .is_some_and(|fetched| self.is_explicit_rekey(current.as_ref(), fetched));
+        if needs_unlocked && self.primary_identity_locked().await? {
             tracing::warn!(
                 cached_identity = ?current,
                 fetched_identity = ?user.identity,
@@ -1531,7 +1838,20 @@ impl Services {
             return Ok(principal);
         }
         updated.updated_at = now_iso();
-        self.store.upsert_principal(&updated).await?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(park) = self.delivery_guards.identity.write.get() {
+            park.pause().await;
+        }
+        // The lock state and the row are checked again in the write's own
+        // transaction: the identity lock orders this process only, and
+        // another process may mint an invite or switch the row meanwhile.
+        let check = IdentityWriteCheck {
+            expected: current.clone(),
+            refuse_if_locked: needs_unlocked,
+        };
+        self.store
+            .upsert_principal_checked(&updated, &check)
+            .await?;
         self.presence_profile_changed(&updated).await;
         // A replaced triple publishes; so does the first link when the
         // `identity.provider` setting selected it (re-linking an unlinked
@@ -1567,7 +1887,19 @@ impl Services {
             match self.store.get_shown_workspace_home(&ws.id).await {
                 Ok(home) => {
                     ws.home = home.map(|mut home| {
-                        self.home_setups.attach(&ws.id, &mut home, false);
+                        // The one request-safe read of the setup status
+                        // (the row a workspace write replies with); every
+                        // other access still trips `home_setups`. A replica
+                        // opens no home, so its row carries no setup in
+                        // progress (`home_setup_status`): the owner's
+                        // events carry it.
+                        if !self.is_replica() {
+                            intent_core::request_scope::ProcessLocal::accepted_read(
+                                &self.home_setups,
+                                "home_setup_status",
+                            )
+                            .attach(&ws.id, &mut home, false);
+                        }
                         Box::new(home)
                     });
                 }
@@ -1626,6 +1958,107 @@ mod tests {
             principal_id: principal_id.clone(),
             host_role: intent_core::HostRole::Guest,
         }
+    }
+
+    fn queued_entry(user_origin: bool, metadata: Option<Value>) -> crate::agent_ops::QueuedMessage {
+        let mut entry: crate::agent_ops::QueuedMessage = serde_json::from_value(json!({
+            "id": "qm-edit",
+            "turnId": "qm-edit",
+            "content": "draft",
+            "queuedAt": now_iso(),
+            "editing": false,
+            "persisted": false,
+            "requeuedAfterFailure": false,
+            "interruptPriority": false,
+        }))
+        .expect("queued entry");
+        entry.user_origin = user_origin;
+        entry.message_metadata = metadata;
+        entry
+    }
+
+    /// The queued-edit sender step keeps the edit path's rule: only a
+    /// person's edit of an entry a person wrote is restamped and annotated,
+    /// each combined contribution keeps its own stamp, a rejected restamp
+    /// leaves the replacement text untouched, and the preamble is applied
+    /// once.
+    #[tokio::test]
+    async fn queued_edit_sender_restamps_and_annotates_only_human_entries() {
+        let editor = PrincipalId::new();
+        let contributions = json!([{ "fromPrincipalId": "earlier-author" }]);
+        let human = queued_entry(
+            false,
+            Some(json!({
+                FROM_PRINCIPAL_ID_KEY: "original-author",
+                "fromAgentId": "spoofed",
+                crate::agent_ops::MERGED_MESSAGE_METADATA_KEY: contributions.clone(),
+            })),
+        );
+        let person = QueuedEditSender {
+            person: true,
+            preamble: Some("[From Editor]".into()),
+        };
+        with_caller(wire(&editor), async {
+            let mut content = "edited".to_string();
+            let QueuedEditMetadata::Replace(Some(metadata)) =
+                person.attribute(&human, &mut content).expect("restamp")
+            else {
+                panic!("a human entry is restamped");
+            };
+            assert_eq!(metadata[FROM_PRINCIPAL_ID_KEY], json!(editor.as_str()));
+            assert!(metadata.get("fromAgentId").is_none());
+            assert_eq!(
+                metadata[crate::agent_ops::MERGED_MESSAGE_METADATA_KEY],
+                contributions
+            );
+            assert_eq!(content, "[From Editor]\n\nedited");
+            person.attribute(&human, &mut content).expect("again");
+            assert_eq!(content, "[From Editor]\n\nedited", "preamble applied once");
+
+            let automatic = queued_entry(false, Some(json!({ "source": "system" })));
+            let mut content = "edited".to_string();
+            assert_eq!(
+                person.attribute(&automatic, &mut content).expect("ok"),
+                QueuedEditMetadata::Keep
+            );
+            assert_eq!(content, "edited");
+
+            let scalar = queued_entry(true, Some(json!("legacy")));
+            let mut content = "edited".to_string();
+            assert!(person.attribute(&scalar, &mut content).is_err());
+            assert_eq!(
+                content, "edited",
+                "a rejected restamp leaves the text alone"
+            );
+        })
+        .await;
+
+        let owner = QueuedEditSender {
+            person: true,
+            preamble: None,
+        };
+        with_caller(wire(&editor), async {
+            let mut content = "edited".to_string();
+            let QueuedEditMetadata::Replace(Some(metadata)) =
+                owner.attribute(&human, &mut content).expect("restamp")
+            else {
+                panic!("an owner's edit of a human entry is restamped");
+            };
+            assert_eq!(metadata[FROM_PRINCIPAL_ID_KEY], json!(editor.as_str()));
+            assert_eq!(content, "edited", "the owner gets no preamble");
+        })
+        .await;
+
+        let not_person = QueuedEditSender {
+            person: false,
+            preamble: None,
+        };
+        let mut content = "edited".to_string();
+        assert_eq!(
+            not_person.attribute(&human, &mut content).expect("ok"),
+            QueuedEditMetadata::Keep
+        );
+        assert_eq!(content, "edited");
     }
 
     fn principal(login: &str) -> Principal {
@@ -1953,33 +2386,29 @@ mod tests {
         assert!(primary.github_user_id.is_none());
     }
 
-    // --- primary identity refresh at daemon startup (intent-hq/intent#5534) --
+    // --- the startup identity refresh job's run (intent-hq/intent#5534) ----
 
-    /// The composition root runs startup work under `Caller::Daemon`.
-    async fn boot(services: &Services) {
-        with_caller(
-            Caller::Daemon,
-            services.refresh_primary_identity_at_startup(),
-        )
-        .await;
+    /// One run of the `identity.primary-refresh` job, under the
+    /// `Caller::Daemon` binding the job runs with.
+    async fn boot(services: &Services) -> Result<()> {
+        with_caller(Caller::Daemon, services.refresh_unlinked_primary_identity()).await
     }
 
-    /// Boot with an unlinked primary: the startup entry point spawns the
-    /// refresh and the row is persisted with the `GET /user` profile without
-    /// any RPC op being called.
+    /// A run with an unlinked primary refreshes it and the row is persisted
+    /// with the `GET /user` profile without any RPC op being called.
     #[intent_test_macros::daemon_test]
-    async fn startup_refreshes_unlinked_primary_identity_off_path() {
+    async fn the_refresh_job_links_an_unlinked_primary_identity() {
         let sc = Arc::new(StubForge::default());
         let (_tmp, services, _ws) = unlinked_primary_fixture(sc.clone()).await;
 
-        boot(&services).await;
+        boot(&services).await.expect("the refresh succeeds");
         assert!(
             services
                 .principal_identity_refreshed_at
                 .lock()
                 .await
                 .is_some(),
-            "startup trigger stamps the refresh instant"
+            "the job stamps the refresh instant"
         );
 
         let linked = wait_until_linked(&services.store).await;
@@ -1987,16 +2416,18 @@ mod tests {
         assert_eq!(sc.get_user_calls.load(Ordering::SeqCst), 1);
     }
 
-    /// GitHub auth not configured at boot: the typed `GET /user` probe is
-    /// rejected as `NotConnected` (`check_auth` is not consulted) and the
-    /// row stays unlinked; startup itself is unaffected.
+    /// A rejected credential: the typed `GET /user` probe is rejected as
+    /// `NotConnected` (`check_auth` is not consulted), the run succeeds with
+    /// nothing to retry, and the row stays unlinked.
     #[intent_test_macros::daemon_test]
-    async fn startup_leaves_primary_unlinked_without_github_auth() {
+    async fn the_refresh_job_leaves_primary_unlinked_without_github_auth() {
         let sc = Arc::new(StubForge::unauthenticated());
         let (_tmp, services, _ws) = unlinked_primary_fixture(sc.clone()).await;
 
-        boot(&services).await;
-        wait_until(|| sc.get_user_calls.load(Ordering::SeqCst) >= 1).await;
+        boot(&services)
+            .await
+            .expect("a credential that is not connected is nothing to retry");
+        assert_eq!(sc.get_user_calls.load(Ordering::SeqCst), 1);
         assert_eq!(sc.check_auth_calls.load(Ordering::SeqCst), 0);
         let primary = services
             .store
@@ -2007,9 +2438,9 @@ mod tests {
         assert!(primary.github_user_id.is_none());
     }
 
-    /// An already-linked primary spawns nothing at boot.
+    /// An already-linked primary: the run succeeds with no forge call.
     #[intent_test_macros::daemon_test]
-    async fn startup_skips_refresh_for_linked_primary() {
+    async fn the_refresh_job_skips_a_linked_primary() {
         let sc = Arc::new(StubForge::default());
         let (_tmp, services, _ws) = unlinked_primary_fixture(sc.clone()).await;
         let mut primary = services
@@ -2024,8 +2455,9 @@ mod tests {
             .await
             .expect("link");
 
-        boot(&services).await;
-        tokio::task::yield_now().await;
+        boot(&services)
+            .await
+            .expect("a linked primary needs nothing");
 
         assert!(services
             .principal_identity_refreshed_at
@@ -2046,16 +2478,16 @@ mod tests {
         );
     }
 
-    /// The startup trigger and the roster reads share the one refresh per
+    /// The startup job and the roster reads share the one refresh per
     /// [`IDENTITY_REFRESH_INTERVAL`]: a `workspace.members.list` inside the
     /// window refreshes nothing more — exactly one refresh (one stub
     /// `get_user`) in total.
     #[intent_test_macros::daemon_test]
-    async fn startup_and_members_list_share_one_refresh_per_interval() {
+    async fn the_refresh_job_and_members_list_share_one_refresh_per_interval() {
         let sc = Arc::new(StubForge::default());
         let (_tmp, services, ws) = unlinked_primary_fixture(sc.clone()).await;
 
-        boot(&services).await;
+        boot(&services).await.expect("the refresh succeeds");
         let stamped_at = *services.principal_identity_refreshed_at.lock().await;
         assert!(stamped_at.is_some());
         let mut linked = wait_until_linked(&services.store).await;
@@ -2077,7 +2509,7 @@ mod tests {
         assert_eq!(
             sc.get_user_calls.load(Ordering::SeqCst),
             1,
-            "members.list inside the startup refresh window does not fetch again"
+            "members.list inside the job's refresh window does not fetch again"
         );
         assert_eq!(
             *services.principal_identity_refreshed_at.lock().await,

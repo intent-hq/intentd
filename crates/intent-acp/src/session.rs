@@ -21,9 +21,12 @@
 //! stored session ids become stale. For providers that do not persist session state
 //! across restarts, post-restart `session/load` will fail (typically `-32602`
 //! invalid params) because the provider has no record of the stale id. This is a
-//! limitation of process-local session state in such providers, not a bug. The
+//! limitation of process-local session state in such providers, not a bug.
+//! Providers that persist sessions reopen them with `session/load` or, when they
+//! advertise only `sessionCapabilities.resume`, with `session/resume` (no
+//! history replay); see [`session_reopen`]. The
 //! daemon implements a recreate+resend fallback (see `AgentManager::start_session`):
-//! when `session/load` fails (or the agent lacks `loadSession` capability), the
+//! when reopening fails (or the agent advertises neither capability), the
 //! daemon creates a fresh session via `session/new` (CAS-replacing the stale id)
 //! and prepends the prior conversation history as `<supervisor>` XML on the next
 //! prompt turn so the fresh session has context.
@@ -35,7 +38,8 @@ use std::time::{Duration, Instant};
 
 use agent_client_protocol::schema::v1::{
     CancelNotification, LoadSessionRequest, NewSessionRequest, PromptRequest, PromptResponse,
-    SessionId, SessionNotification, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind,
+    ResumeSessionRequest, ResumeSessionResponse, SessionId, SessionNotification, ToolCall,
+    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use serde_json::Value;
 
@@ -53,7 +57,7 @@ pub use agent_client_protocol::schema::v1::{
     SessionModeState, SessionUpdate, StopReason, Usage,
 };
 
-/// Timeout for session setup requests (`session/new`, `session/load`). Generous
+/// Timeout for session setup requests (`session/new`, `session/load`, `session/resume`). Generous
 /// relative to `initialize` because the agent may connect MCP servers here.
 /// Overridable via `INTENTD_SESSION_SETUP_TIMEOUT_MS` (primarily for tests/CI).
 fn session_setup_timeout() -> Duration {
@@ -192,6 +196,95 @@ pub async fn load_session(
         .await?;
     serde_json::from_value(result)
         .map_err(|e| AcpError::Protocol(format!("invalid session/load response: {e}")))
+}
+
+/// `session/resume` to reopen an existing `acpSessionId` without a history
+/// replay. Only valid when the agent advertised `sessionCapabilities.resume`.
+///
+/// # Errors
+///
+/// Returns [`AcpError::Protocol`] if the response does not deserialize; otherwise propagates the transport/RPC error from the request.
+pub async fn resume_session(
+    conn: &Connection,
+    session_id: &str,
+    cwd: impl Into<PathBuf>,
+    mcp_servers: Vec<McpServer>,
+    meta: Option<Meta>,
+) -> AcpResult<ResumeSessionResponse> {
+    let mut request =
+        ResumeSessionRequest::new(SessionId::new(session_id), cwd).mcp_servers(mcp_servers);
+    request.meta = meta;
+    let params = serde_json::to_value(&request)?;
+    let result = conn
+        .request_timeout("session/resume", params, session_setup_timeout())
+        .await?;
+    serde_json::from_value(result)
+        .map_err(|e| AcpError::Protocol(format!("invalid session/resume response: {e}")))
+}
+
+/// How an agent can reopen a stored session after a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionReopen {
+    /// `session/load`: the agent replays the history as `session/update`s.
+    Load,
+    /// `session/resume`: the agent restores the session without a replay.
+    Resume,
+}
+
+impl SessionReopen {
+    /// The ACP method this reopen sends.
+    #[must_use]
+    pub const fn method(self) -> &'static str {
+        match self {
+            Self::Load => "session/load",
+            Self::Resume => "session/resume",
+        }
+    }
+}
+
+/// The reopen the agent advertised: `loadSession` first, then
+/// `sessionCapabilities.resume`; `None` when it offers neither.
+#[must_use]
+pub fn session_reopen(init: &InitializeResponse) -> Option<SessionReopen> {
+    if supports_load_session(init) {
+        Some(SessionReopen::Load)
+    } else if init
+        .agent_capabilities
+        .session_capabilities
+        .resume
+        .is_some()
+    {
+        Some(SessionReopen::Resume)
+    } else {
+        None
+    }
+}
+
+/// Reopen `session_id` with `how`. A `session/resume` reply carries the same
+/// modes, config options and `_meta` as a `session/load` reply, so both
+/// return the load shape.
+///
+/// # Errors
+///
+/// Propagates the error of [`load_session`] or [`resume_session`].
+pub async fn reopen_session(
+    conn: &Connection,
+    how: SessionReopen,
+    session_id: &str,
+    cwd: impl Into<PathBuf>,
+    mcp_servers: Vec<McpServer>,
+    meta: Option<Meta>,
+) -> AcpResult<LoadSessionResponse> {
+    match how {
+        SessionReopen::Load => load_session(conn, session_id, cwd, mcp_servers, meta).await,
+        SessionReopen::Resume => {
+            let resumed = resume_session(conn, session_id, cwd, mcp_servers, meta).await?;
+            Ok(LoadSessionResponse::new()
+                .modes(resumed.modes)
+                .config_options(resumed.config_options)
+                .meta(resumed.meta))
+        }
+    }
 }
 
 /// Outcome of a completed `session/prompt` turn: why the agent stopped plus
@@ -553,6 +646,56 @@ pub struct MappedToolCall {
     /// tool keeps the status it already has: the marker must never reopen a
     /// completed or failed tool as `started`.
     pub keeps_status: bool,
+    /// Lines changed by the `diff` items in this update's `content`; `None`
+    /// when the update carried no `content`. ACP content replaces the call's
+    /// earlier content, so a later value — zero for content without a diff —
+    /// replaces an earlier one (§5.36 `linesAdded` / `linesDeleted`).
+    pub edit_lines: Option<EditLines>,
+}
+
+/// Lines added and deleted across one tool call's ACP `diff` content.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EditLines {
+    pub added: u64,
+    pub deleted: u64,
+}
+
+/// Bounds the line diffs of one update; past it the counts may be a
+/// little high but stay bounded by the old and new line totals.
+const EDIT_LINES_DIFF_BUDGET: Duration = Duration::from_millis(50);
+
+/// Count the lines the `diff` items of a tool call's `content` change.
+/// Lines shared by the old and new text (hunk context) do not count; a
+/// missing `oldText` is a created file.
+fn edit_lines(content: &[ToolCallContent]) -> EditLines {
+    let mut sum = EditLines::default();
+    let deadline = Instant::now().checked_add(EDIT_LINES_DIFF_BUDGET);
+    for item in content {
+        let ToolCallContent::Diff(diff) = item else {
+            continue;
+        };
+        let old: Vec<&str> = diff
+            .old_text
+            .as_deref()
+            .map_or_else(Vec::new, |t| t.lines().collect());
+        let new: Vec<&str> = diff.new_text.lines().collect();
+        for op in
+            similar::capture_diff_slices_deadline(similar::Algorithm::Myers, &old, &new, deadline)
+        {
+            match op {
+                similar::DiffOp::Equal { .. } => {}
+                similar::DiffOp::Delete { old_len, .. } => sum.deleted += old_len as u64,
+                similar::DiffOp::Insert { new_len, .. } => sum.added += new_len as u64,
+                similar::DiffOp::Replace {
+                    old_len, new_len, ..
+                } => {
+                    sum.deleted += old_len as u64;
+                    sum.added += new_len as u64;
+                }
+            }
+        }
+    }
+    sum
 }
 
 /// Map a `session/update` to a [`MappedUpdate`], or `None` when the variant has
@@ -608,6 +751,26 @@ pub fn map_notification(note: &IncomingNotification) -> Option<MappedUpdate> {
     }
     let parsed: SessionNotification = serde_json::from_value(note.params.clone()).ok()?;
     map_session_update(&parsed.update)
+}
+
+/// For an ACP `available_commands_update` notification, whether the adapter
+/// advertised a `compact` command (intent-hq/intent#10787); `None` for any
+/// other notification. Read on every path that consumes notifications, since
+/// adapters send the list after `session/new` / `session/load` and when it
+/// changes.
+#[must_use]
+pub fn advertised_compact_command(note: &IncomingNotification) -> Option<bool> {
+    if note.method != "session/update"
+        || note.params["update"]["sessionUpdate"] != "available_commands_update"
+    {
+        return None;
+    }
+    let commands = note.params["update"]["availableCommands"].as_array()?;
+    Some(
+        commands
+            .iter()
+            .any(|c| c["name"].as_str().map(|n| n.trim_start_matches('/')) == Some("compact")),
+    )
 }
 
 /// Map with exact historical callback names from this original connection.
@@ -815,28 +978,51 @@ fn resolve_input_and_name(
     raw_input: Option<&Value>,
     meta: Option<&serde_json::Map<String, Value>>,
 ) -> (Value, String, bool) {
-    // Antigravity wraps MCP arguments and identifies the tool in ACP metadata.
-    // Require both captured markers and the matching title to avoid unwrapping
-    // an unrelated provider's legitimate `arguments` parameter.
+    // Antigravity wraps MCP arguments (older versions) or passes flat arguments
+    // with `Run mcp_<server>_<tool>` titles (agy 1.5.25+). Require captured
+    // markers and a matching title so an unrelated provider's `arguments`
+    // parameter is never unwrapped.
     if let Some(meta) = meta.filter(|meta| meta.get("is_mcp_tool_call") == Some(&Value::Bool(true)))
     {
-        if let (Some(server), Some(tool), Some(arguments)) = (
+        if let (Some(server), Some(tool)) = (
             meta.get("mcp")
                 .and_then(|m| m.get("server"))
                 .and_then(Value::as_str),
             meta.get("mcp")
                 .and_then(|m| m.get("tool"))
                 .and_then(Value::as_str),
-            raw_input
-                .and_then(|v| v.get("arguments"))
-                .and_then(Value::as_object),
         ) {
-            if title == format!("{server}_{tool}") {
-                let mut input = arguments.clone();
-                if let Some(acp_title) = raw_input.and_then(|v| v.get("_acpTitle")) {
-                    input.insert("_acpTitle".into(), acp_title.clone());
+            let rewritten = format!("{server}_{tool}");
+            let is_legacy_title = title == rewritten;
+            let is_flat_mcp_title = strip_run_mcp_title_wrapper(title)
+                .strip_prefix("mcp_")
+                .is_some_and(|rest| rest == rewritten);
+            if is_legacy_title {
+                if let Some(obj) = raw_input.and_then(Value::as_object) {
+                    if let Some(arguments) = obj.get("arguments").and_then(Value::as_object) {
+                        if obj
+                            .keys()
+                            .all(|k| matches!(k.as_str(), "arguments" | "_acpTitle"))
+                        {
+                            let mut input = arguments.clone();
+                            if let Some(acp_title) = obj.get("_acpTitle") {
+                                input.insert("_acpTitle".into(), acp_title.clone());
+                            }
+                            return (
+                                Value::Object(input),
+                                strip_workspace_mcp_affix(&rewritten),
+                                true,
+                            );
+                        }
+                    }
                 }
-                return (Value::Object(input), strip_workspace_mcp_affix(title), true);
+            }
+            if is_legacy_title || is_flat_mcp_title {
+                return (
+                    raw_input.cloned().unwrap_or(Value::Null),
+                    strip_workspace_mcp_affix(&rewritten),
+                    true,
+                );
             }
         }
     }
@@ -869,6 +1055,7 @@ fn map_tool_call(tool_call: &ToolCall) -> MappedToolCall {
         output: tool_call.raw_output.clone(),
         status: tool_status_word(tool_call.status),
         keeps_status: false,
+        edit_lines: (!tool_call.content.is_empty()).then(|| edit_lines(&tool_call.content)),
         tool_name,
         name_authoritative,
         title,
@@ -893,6 +1080,7 @@ fn map_tool_call_update(update: &ToolCallUpdate) -> MappedToolCall {
         tool_call_id: update.tool_call_id.0.to_string(),
         input,
         output: fields.raw_output.clone(),
+        edit_lines: fields.content.as_deref().map(edit_lines),
         tool_name,
         name_authoritative,
         title,
@@ -991,6 +1179,9 @@ fn derive_tool_name_inner(
         return (strip_workspace_mcp_affix(&rewritten), true);
     }
     if let Some(rewritten) = split_claude_mcp_title(title) {
+        return (strip_workspace_mcp_affix(&rewritten), true);
+    }
+    if let Some(rewritten) = split_antigravity_mcp_title(title) {
         return (strip_workspace_mcp_affix(&rewritten), true);
     }
     if infer_workspace_api && raw_input.is_some_and(intent_core::is_workspace_api_input) {
@@ -1133,16 +1324,27 @@ fn split_name_prefix(title: &str) -> Option<&str> {
     Some(name)
 }
 
+fn strip_run_mcp_title_wrapper(title: &str) -> &str {
+    if let Some(rest) = title
+        .strip_prefix("Run ")
+        .or_else(|| title.strip_prefix("Running "))
+    {
+        return rest.strip_suffix('?').unwrap_or(rest);
+    }
+    title
+}
+
 /// Recognize codex's dot-separated ACP title form for MCP tools —
 /// `mcp.<server>.<tool>`, where the server segment contains no dots and the
 /// title carries no whitespace (so prose titles containing dots never match)
 /// — and rewrite it to the `{server}_{tool}` name shared with
 /// [`unwrap_codex_mcp_input`]. Returns `None` for any other title.
 fn split_codex_mcp_title(title: &str) -> Option<String> {
-    if title.contains(char::is_whitespace) {
+    let candidate = strip_run_mcp_title_wrapper(title);
+    if candidate.contains(char::is_whitespace) {
         return None;
     }
-    let rest = title.strip_prefix("mcp.")?;
+    let rest = candidate.strip_prefix("mcp.")?;
     let (server, tool) = rest.split_once('.')?;
     if server.is_empty() || tool.is_empty() {
         return None;
@@ -1156,15 +1358,36 @@ fn split_codex_mcp_title(title: &str) -> Option<String> {
 /// `mcp__` never match) — and rewrite it to the `{server}_{tool}` name shared
 /// with [`split_codex_mcp_title`]. Returns `None` for any other title.
 fn split_claude_mcp_title(title: &str) -> Option<String> {
-    if title.contains(char::is_whitespace) {
+    let candidate = strip_run_mcp_title_wrapper(title);
+    if candidate.contains(char::is_whitespace) {
         return None;
     }
-    let rest = title.strip_prefix("mcp__")?;
+    let rest = candidate.strip_prefix("mcp__")?;
     let (server, tool) = rest.split_once("__")?;
     if server.is_empty() || tool.is_empty() {
         return None;
     }
     Some(format!("{server}_{tool}"))
+}
+
+/// Recognize Antigravity's single-underscore MCP title form —
+/// `mcp_<server>_<tool>` (or `Run mcp_<server>_<tool>` / `Running mcp_...` /
+/// `Run mcp_...?`), with no whitespace in the identifier — and return
+/// `{server}_{tool}`.
+fn split_antigravity_mcp_title(title: &str) -> Option<String> {
+    let candidate = strip_run_mcp_title_wrapper(title);
+    if candidate.contains(char::is_whitespace) {
+        return None;
+    }
+    let rest = candidate.strip_prefix("mcp_")?;
+    if rest.starts_with('_') {
+        return None;
+    }
+    let (server, tool) = rest.split_once('_')?;
+    if server.is_empty() || tool.is_empty() {
+        return None;
+    }
+    Some(rest.to_string())
 }
 
 /// Strip `workspace-mcp` server affixes from an MCP tool name: auggie appends
@@ -1368,6 +1591,35 @@ mod prompt_guidance_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_reopen_prefers_load_then_resume() {
+        let init = |caps: Value| -> InitializeResponse {
+            serde_json::from_value(serde_json::json!({
+                "protocolVersion": 1,
+                "agentCapabilities": caps,
+            }))
+            .unwrap()
+        };
+        let resume = serde_json::json!({ "resume": {} });
+        assert_eq!(
+            session_reopen(&init(
+                serde_json::json!({ "loadSession": true, "sessionCapabilities": resume })
+            )),
+            Some(SessionReopen::Load)
+        );
+        assert_eq!(
+            session_reopen(&init(serde_json::json!({ "sessionCapabilities": resume }))),
+            Some(SessionReopen::Resume)
+        );
+        assert_eq!(
+            session_reopen(&init(
+                serde_json::json!({ "sessionCapabilities": { "resume": null } })
+            )),
+            None
+        );
+        assert_eq!(session_reopen(&init(serde_json::json!({}))), None);
+    }
 
     /// Restores an env var to its prior state on drop so tests stay hermetic.
     struct EnvGuard {

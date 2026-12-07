@@ -15,6 +15,9 @@
 //! (they feed `event.agentActivity` / `event.workspaceSummary`); watcher-observed
 //! changes attributed to the system/user are broadcast-only, since they are
 //! high-volume noise that no read path queries back out of the log.
+//!
+//! The raw ring under all of this is an [`EventFabric`]; [`LocalFabric`] is
+//! the in-process `tokio::broadcast` implementation every build uses.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -29,11 +32,17 @@ use uuid::Uuid;
 
 use super::filter::{event_matches, SubscriptionFilter};
 use super::monitor_delivery::{BroadcastEvent, MonitorEvent, PrivateEventDelivery, Recipient};
+use crate::stack_frame::boxed_await;
 
+mod fabric;
+pub(crate) use fabric::{EventFabric, LocalFabric};
 mod fence;
 pub use fence::FenceHandle;
 use fence::FenceRequest;
-pub(crate) use fence::RawBus;
+
+/// Former name of [`LocalFabric`], kept for the writer tests.
+#[cfg(test)]
+pub(crate) type RawBus = LocalFabric;
 
 mod task_push;
 
@@ -125,12 +134,13 @@ const TOOL_CALL_FIELD_PREVIEW_BYTES: usize = 2 * 1024;
 /// return the result (or error).
 pub(crate) type WriterRequest = (NewEvent, oneshot::Sender<Result<Event>>);
 
-/// In-process broadcast bus layered over the durable event [`Store`]. Cheap to
-/// clone (the store handle, broadcast sender, and writer channel are all shared).
+/// Event bus layered over the durable event [`Store`], publishing through an
+/// [`EventFabric`] ([`LocalFabric`] in every build today). Cheap to clone
+/// (the store handle, fabric, and writer channel are all shared).
 #[derive(Clone)]
 pub struct EventBus {
     store: Store,
-    tx: RawBus,
+    tx: Arc<dyn EventFabric>,
     writer_tx: Arc<Mutex<Option<mpsc::Sender<WriterRequest>>>>,
     writer: Arc<tokio::sync::Mutex<Option<JoinHandle<()>>>>,
     /// Attribution names by principal, each with its load time; entries
@@ -140,6 +150,10 @@ pub struct EventBus {
     /// Events of a machine's hidden home records, for the machine's relay
     /// to its backend only: never stored, never broadcast to subscribers.
     home_tap: broadcast::Sender<Arc<Event>>,
+    /// Test seam: parks a shared-store task projection right before its
+    /// baseline compare-and-swap (`task_push`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    projection_commit_park: Arc<std::sync::OnceLock<Arc<intentd_test_support::PausePoint>>>,
 }
 
 impl EventBus {
@@ -157,9 +171,13 @@ impl EventBus {
     #[doc(hidden)]
     #[must_use]
     pub fn with_broadcast_capacity(store: Store, capacity: usize) -> Self {
+        Self::with_fabric(store, Arc::new(LocalFabric::with_capacity(capacity)))
+    }
+
+    /// Wire a bus over `fabric` and spawn the writer task. The writer, the
+    /// transient and monitor lanes, and every subscription share it.
+    pub(crate) fn with_fabric(store: Store, tx: Arc<dyn EventFabric>) -> Self {
         let task_event_baselines = store.task_event_baselines();
-        let (tx, _rx) = broadcast::channel(capacity);
-        let tx = RawBus::from(tx);
         let (writer_tx, writer_rx) = mpsc::channel(WRITER_CHANNEL_CAPACITY);
         // Spawn the writer task that drains events and batch-persists them.
         let writer = intent_core::spawn_daemon(writer_task(store.clone(), writer_rx, tx.clone()));
@@ -171,6 +189,29 @@ impl EventBus {
             attribution_names: Arc::default(),
             task_event_baselines,
             home_tap: broadcast::channel(HOME_TAP_CAPACITY).0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            projection_commit_park: Arc::default(),
+        }
+    }
+
+    /// Test seam: park every shared-store task projection of this bus right
+    /// before its baseline compare-and-swap, each attempt an arrival.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_projection_commit_park_for_test(
+        self,
+        park: Arc<intentd_test_support::PausePoint>,
+    ) -> Self {
+        let _ = self.projection_commit_park.set(park);
+        self
+    }
+
+    /// Wait at the projection commit park, when a test set one.
+    pub(super) async fn projection_commit_parked(&self) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(park) = self.projection_commit_park.get() {
+            park.pause().await;
         }
     }
 
@@ -186,6 +227,9 @@ impl EventBus {
 
     /// Hand a home record's event to the tap only.
     fn tap_home_record(&self, ev: &NewEvent) -> Event {
+        // An in-process channel to this machine's relay: accepted
+        // owner-local state for stage C (`request_scope`).
+        intent_core::request_scope::accepted_owner_local("event_fanout");
         let event = unpublished(ev);
         if self.home_tap.receiver_count() > 0 {
             let _ = self.home_tap.send(Arc::new(event.clone()));
@@ -234,7 +278,7 @@ impl EventBus {
     /// Broadcast values not yet read by every live subscriber's delivery task.
     #[cfg(test)]
     pub(super) fn undelivered_broadcasts(&self) -> usize {
-        self.tx.len()
+        self.tx.undelivered()
     }
 
     /// Append `ev` to the durable log, then broadcast the persisted event to
@@ -267,21 +311,81 @@ impl EventBus {
         if ev.workspace_id.is_home_record() {
             return Ok(self.tap_home_record(ev));
         }
-        if matches!(
-            ev.event_type.as_str(),
-            intent_core::events::NOTE_CREATED
-                | intent_core::events::NOTE_UPDATED
-                | intent_core::events::NOTE_DELETED
-                | intent_core::events::TASK_CREATED
-                | intent_core::events::TASK_STATUS_CHANGED
-        ) {
-            // Keep projection futures off the deeply nested agent delivery stack.
-            return Box::pin(self.publish_note_and_task_changes(ev)).await;
+        if TASK_PROJECTION_EVENT_TYPES.contains(&ev.event_type.as_str()) {
+            // Keep projection futures off the deeply nested agent delivery
+            // and `workspace.create` stacks (see `crate::stack_frame`).
+            return boxed_await(|| self.publish_note_and_task_changes(ev)).await;
         }
         if ev.event_type == intent_core::events::WORKSPACE_DELETED {
             self.task_event_baselines.remove(&ev.workspace_id);
         }
-        self.publish_raw(ev).await
+        boxed_await(|| self.publish_raw(ev)).await
+    }
+
+    /// `ev` as [`Self::publish`] would persist it, for a domain write that
+    /// appends it in its own transaction and hands it back to this bus
+    /// through [`intent_store::CommittedEvents`] (the store's after-commit
+    /// hand-off) instead of publishing it: re-stamped with the bound wire
+    /// principal as `publish` does.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidParams` for an event `publish` routes specially
+    /// ([`EventBus::routes_specially`]), which must keep going through it;
+    /// `Error::Internal` after [`Self::shutdown`], as `publish`.
+    ///
+    /// # Panics
+    /// Panics if the writer admission mutex is poisoned.
+    pub async fn prepare_append(&self, ev: &NewEvent) -> Result<NewEvent> {
+        if publish_routes_specially(ev) {
+            return Err(Error::InvalidParams(format!(
+                "{} events go through EventBus::publish, not a transaction append",
+                ev.event_type
+            )));
+        }
+        Ok(self.append_stamp().await?.stamped(ev.clone()))
+    }
+
+    /// The attribution [`Self::publish`] would give this caller's events,
+    /// resolved once (it may read the store), for a write that builds its
+    /// events inside its transaction and stamps them there without waiting
+    /// ([`AppendStamp::appendable`]).
+    ///
+    /// # Errors
+    ///
+    /// `Error::Internal` after [`Self::shutdown`], as `publish`: no new
+    /// durable publication is admitted.
+    ///
+    /// # Panics
+    /// Panics if the writer admission mutex is poisoned.
+    pub async fn append_stamp(&self) -> Result<AppendStamp> {
+        if self.writer_tx.lock().unwrap().is_none() {
+            return Err(Error::Internal("event writer task closed".to_string()));
+        }
+        let principal = match crate::principal_ops::attributed_caller_id() {
+            Some(principal_id) => {
+                let name = self
+                    .attribution_name(&principal_id)
+                    .await
+                    .unwrap_or_else(|| principal_id.0.clone());
+                Some(EventActor {
+                    actor_type: ActorType::User,
+                    id: Some(principal_id.0),
+                    name: Some(name),
+                    ..Default::default()
+                })
+            }
+            None => None,
+        };
+        Ok(AppendStamp { principal })
+    }
+
+    /// Whether [`Self::publish`] does more for `ev` than persist and
+    /// broadcast it, so it cannot be appended in a domain transaction: see
+    /// [`publish_routes_specially`].
+    #[must_use]
+    pub fn routes_specially(ev: &NewEvent) -> bool {
+        publish_routes_specially(ev)
     }
 
     async fn publish_raw(&self, ev: &NewEvent) -> Result<Event> {
@@ -308,6 +412,9 @@ impl EventBus {
             tokio::task::yield_now().await;
             return Ok(event);
         }
+        // The writer task appends the event as the owner, outside any
+        // request-write scope: accepted owner-local state for stage C.
+        intent_core::request_scope::accepted_owner_local("event_writer");
         let (tx, rx) = oneshot::channel();
         let req = (ev.clone(), tx);
         writer_tx
@@ -389,7 +496,7 @@ impl EventBus {
         // Broadcast on the same channel so transient/persisted events interleave
         // correctly for subscribers (ordering preserved from a single publisher).
         self.tx
-            .send(Arc::new(BroadcastEvent::Public(event.clone())));
+            .publish(Arc::new(BroadcastEvent::Public(event.clone())));
         event
     }
 
@@ -474,7 +581,7 @@ impl EventBus {
     /// Called only after the original qualified message commit. Generic event
     /// subscriptions never receive this notification, even as a public marker.
     pub(crate) fn notify_monitor_history(&self, agent_id: &str) {
-        self.tx.send(Arc::new(BroadcastEvent::HistoryChanged(
+        self.tx.publish(Arc::new(BroadcastEvent::HistoryChanged(
             agent_id.to_owned(),
         )));
     }
@@ -493,10 +600,84 @@ impl EventBus {
         }));
         fence.with_current(&mut || {
             if let Some(envelope) = envelope.take() {
-                self.tx.send(Arc::new(envelope));
+                self.tx.publish(Arc::new(envelope));
             }
             Ok(())
         })
+    }
+}
+
+/// The caller attribution [`EventBus::publish`] stamps on events, resolved
+/// once before a write transaction ([`EventBus::append_stamp`]) and applied
+/// inside it without waiting.
+#[derive(Debug, Clone)]
+pub struct AppendStamp {
+    /// The bound wire principal's actor; `None` when the caller has none.
+    principal: Option<EventActor>,
+}
+
+impl AppendStamp {
+    /// `ev` with this caller's attribution, as `publish` would persist it:
+    /// an agent's event keeps its actor.
+    #[must_use]
+    pub fn stamped(&self, mut ev: NewEvent) -> NewEvent {
+        if let Some(actor) = &self.principal {
+            if ev.actor.actor_type != ActorType::Agent {
+                ev.actor = actor.clone();
+            }
+        }
+        ev
+    }
+
+    /// The events of `events` a transaction may append, stamped; the ones
+    /// `publish` routes specially ([`EventBus::routes_specially`]) are left
+    /// out, for the caller to publish after the commit.
+    #[must_use]
+    pub fn appendable(&self, events: Vec<NewEvent>) -> Vec<NewEvent> {
+        events
+            .into_iter()
+            .filter(|ev| !publish_routes_specially(ev))
+            .map(|ev| self.stamped(ev))
+            .collect()
+    }
+}
+
+/// Note and task events: [`EventBus::publish`] also updates the task
+/// projection for them.
+const TASK_PROJECTION_EVENT_TYPES: &[&str] = &[
+    intent_core::events::NOTE_CREATED,
+    intent_core::events::NOTE_UPDATED,
+    intent_core::events::NOTE_DELETED,
+    intent_core::events::TASK_CREATED,
+    intent_core::events::TASK_STATUS_CHANGED,
+];
+
+/// Whether [`EventBus::publish`] does more for `ev` than persist and
+/// broadcast it, so it cannot be appended in a domain transaction
+/// ([`EventBus::prepare_append`]): a home record's event (never stored), a
+/// transient `file:*` event (never stored), an `agent:tool:call` (persisted
+/// truncated), note and task events (task projection) and
+/// `workspace:deleted` (clears the task-event baselines). A new special
+/// route in `publish` belongs here too.
+fn publish_routes_specially(ev: &NewEvent) -> bool {
+    ev.workspace_id.is_home_record()
+        || is_transient_file_event(ev)
+        || TASK_PROJECTION_EVENT_TYPES.contains(&ev.event_type.as_str())
+        || ev.event_type == intent_core::events::WORKSPACE_DELETED
+        || ev.event_type == intent_core::events::AGENT_TOOL_CALL
+}
+
+/// The after-commit hand-off: events a domain write appended in its own
+/// transaction go on the fabric in seq order, with no second insert. The
+/// store calls it after COMMIT while the writer still holds the tenant's
+/// slot, so this process's hand-offs keep seq order; it only places
+/// envelopes on the ring and never waits.
+impl intent_store::CommittedEvents for EventBus {
+    fn committed(&self, events: &[(Event, intent_store::EventSeq)]) {
+        for (event, _) in events {
+            self.tx
+                .publish(Arc::new(BroadcastEvent::Public(event.clone())));
+        }
     }
 }
 
@@ -606,7 +787,12 @@ impl Drop for Subscription {
 /// iteration flushes `pending` before looping, and `recv()` keeps returning
 /// buffered events after the channel closes (before yielding `None`), so no
 /// event is dropped at shutdown.
-async fn writer_task(store: Store, rx: mpsc::Receiver<WriterRequest>, broadcast_tx: RawBus) {
+async fn writer_task(
+    store: Store,
+    rx: mpsc::Receiver<WriterRequest>,
+    broadcast_tx: Arc<dyn EventFabric>,
+) {
+    let fence_store = store.clone();
     writer_loop(
         move |events: Arc<[NewEvent]>| {
             let store = store.clone();
@@ -614,6 +800,7 @@ async fn writer_task(store: Store, rx: mpsc::Receiver<WriterRequest>, broadcast_
         },
         rx,
         broadcast_tx,
+        move |e: &Error| fence_store.refused_by_own_fence(e),
     )
     .await;
 }
@@ -623,11 +810,13 @@ async fn writer_task(store: Store, rx: mpsc::Receiver<WriterRequest>, broadcast_
 /// shape as [`flush_prepared`]). The loop contains no timer wait: an idle
 /// publish flushes as soon as it is received. The prepared batch is shared as
 /// an `Arc<[NewEvent]>` so each retry attempt's future owns its input.
-pub(crate) async fn writer_loop<F, Fut>(
+pub(crate) async fn writer_loop<F, Fut, B>(
     insert: F,
     mut rx: mpsc::Receiver<WriterRequest>,
-    broadcast_tx: RawBus,
+    broadcast_tx: B,
+    own_refusal: impl Fn(&Error) -> bool,
 ) where
+    B: EventFabric,
     F: Fn(Arc<[NewEvent]>) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<Event>>>,
 {
@@ -649,7 +838,7 @@ pub(crate) async fn writer_loop<F, Fut>(
                 Err(_) => break,
             }
         }
-        flush_batch(&insert, &mut pending, &broadcast_tx).await;
+        flush_batch(&insert, &mut pending, &broadcast_tx, &own_refusal).await;
     }
 }
 
@@ -659,8 +848,13 @@ pub(crate) async fn writer_loop<F, Fut>(
 /// ([`TOOL_CALL_PERSIST_CAP_BYTES`]); the broadcast (and the publisher's
 /// returned event) keeps the original full payload so live consumers (§7.1
 /// tool-block synthesis) are unaffected.
-async fn flush_batch<F, Fut>(insert: &F, pending: &mut Vec<WriterRequest>, broadcast_tx: &RawBus)
-where
+async fn flush_batch<F, Fut, B>(
+    insert: &F,
+    pending: &mut Vec<WriterRequest>,
+    broadcast_tx: &B,
+    own_refusal: &impl Fn(&Error) -> bool,
+) where
+    B: EventFabric + ?Sized,
     F: Fn(Arc<[NewEvent]>) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<Event>>>,
 {
@@ -668,7 +862,13 @@ where
         .iter()
         .map(|(ev, _)| truncate_tool_call_for_persist(ev).unwrap_or_else(|| ev.clone()))
         .collect();
-    flush_prepared(|| insert(Arc::clone(&events)), pending, broadcast_tx).await;
+    flush_prepared(
+        || insert(Arc::clone(&events)),
+        pending,
+        broadcast_tx,
+        own_refusal,
+    )
+    .await;
 }
 
 /// Insert-retry + broadcast/resolve core of [`flush_batch`], generic over the
@@ -707,11 +907,13 @@ where
 /// minting is ever hoisted out of `insert_events` (e.g. into the bus), a
 /// retry after an ambiguous commit failure could double-insert — revisit
 /// this retry loop then.
-pub(crate) async fn flush_prepared<F, Fut>(
+pub(crate) async fn flush_prepared<F, Fut, B>(
     mut insert: F,
     pending: &mut Vec<WriterRequest>,
-    broadcast_tx: &RawBus,
+    broadcast_tx: &B,
+    own_refusal: impl Fn(&Error) -> bool,
 ) where
+    B: EventFabric + ?Sized,
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<Vec<Event>>>,
 {
@@ -755,7 +957,7 @@ pub(crate) async fn flush_prepared<F, Fut>(
                 // ordering `publish_transient` documents (an agent's closing
                 // text overtook a parallel `tool_result`,
                 // intent-hq/intent#7296).
-                broadcast_tx.send(Arc::new(BroadcastEvent::Public(evt.clone())));
+                broadcast_tx.publish(Arc::new(BroadcastEvent::Public(evt.clone())));
                 let _ = tx.send(Ok(evt));
             }
         }
@@ -769,16 +971,38 @@ pub(crate) async fn flush_prepared<F, Fut>(
                 .collect();
             event_types.sort_unstable();
             event_types.dedup();
-            tracing::error!(
-                events = pending.len(),
-                event_types = ?event_types,
-                error = %e,
-                "event batch insert failed; dropping batch (not persisted, not broadcast)"
-            );
-            // On batch failure, resolve all oneshots with the same error message.
+            let fenced = own_refusal(&e);
+            if fenced {
+                // This process's own fence refused the batch after it
+                // fired (a clean stop, or a lost lease the fence already
+                // logged at WARN): the expected end of the tenant here.
+                tracing::debug!(
+                    events = pending.len(),
+                    event_types = ?event_types,
+                    error = %e,
+                    "event batch refused by this process's fired tenant fence; dropped"
+                );
+            } else {
+                tracing::error!(
+                    events = pending.len(),
+                    event_types = ?event_types,
+                    error = %e,
+                    "event batch insert failed; dropping batch (not persisted, not broadcast)"
+                );
+            }
+            // On batch failure, resolve all oneshots with the same error
+            // message, keeping `NotOwner` so publishers can tell a fence
+            // refusal apart.
+            let refusal = match &e {
+                Error::NotOwner(reason) if fenced => Some(reason.clone()),
+                _ => None,
+            };
             let err_msg = format!("batch insert failed: {e}");
             for (_, tx) in pending.drain(..) {
-                let _ = tx.send(Err(Error::Internal(err_msg.clone())));
+                let _ = tx.send(Err(refusal.as_ref().map_or_else(
+                    || Error::Internal(err_msg.clone()),
+                    |reason| Error::NotOwner(reason.clone()),
+                )));
             }
         }
     }

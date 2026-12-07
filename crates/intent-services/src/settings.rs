@@ -119,78 +119,13 @@ pub(crate) fn forge_token_secret_siblings(path: &str) -> &'static [&'static str]
 }
 
 /// Abstraction over secret persistence (the sensitive-setting analog of the
-/// transport's `TokenStore`). Production uses the file-backed
+/// transport's `TokenStore`), defined in `intent-core` so leaf crates can take
+/// the tenant's store. Production uses the file-backed
 /// [`intent_core::FileSecretStore`]; tests inject [`InMemorySecretStore`] so
 /// they never touch the real secrets file.
-pub trait SecretStore: Send + Sync {
-    /// Return the stored secret for `account`. `Ok(None)` when confirmed absent;
-    /// `Err` on timeout / backing-store failure so snapshot capture can fail closed.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error on timeout or backing-store failure, so snapshot capture can fail closed.
-    fn load(&self, account: &str) -> Result<Option<String>>;
-    /// Persist `value` for `account`, replacing any existing secret.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the secret cannot be persisted.
-    fn store(&self, account: &str, value: &str) -> Result<()>;
-    /// Delete the secret for `account`; absence is an idempotent success.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the backing store fails; absence is not an error.
-    fn delete(&self, account: &str) -> Result<()>;
-}
+pub use intent_core::SecretStore;
 
-/// File-backed production default: delegate to the shared
-/// [`intent_core::FileSecretStore`] (`~/intent/.secrets.json`), whose accounts
-/// are the sensitive setting paths (account = setting path).
-impl SecretStore for intent_core::FileSecretStore {
-    fn load(&self, account: &str) -> Result<Option<String>> {
-        intent_core::FileSecretStore::load(self, account)
-    }
-
-    fn store(&self, account: &str, value: &str) -> Result<()> {
-        intent_core::FileSecretStore::store(self, account, value)
-    }
-
-    fn delete(&self, account: &str) -> Result<()> {
-        intent_core::FileSecretStore::delete(self, account)
-    }
-}
-
-/// In-memory [`SecretStore`] for tests — never touches the real keychain.
-#[derive(Debug, Default, Clone)]
-pub struct InMemorySecretStore {
-    map: Arc<Mutex<HashMap<String, String>>>,
-}
-
-impl SecretStore for InMemorySecretStore {
-    fn load(&self, account: &str) -> Result<Option<String>> {
-        Ok(self
-            .map
-            .lock()
-            .unwrap()
-            .get(account)
-            .filter(|v| !v.is_empty())
-            .cloned())
-    }
-
-    fn store(&self, account: &str, value: &str) -> Result<()> {
-        self.map
-            .lock()
-            .unwrap()
-            .insert(account.to_string(), value.to_string());
-        Ok(())
-    }
-
-    fn delete(&self, account: &str) -> Result<()> {
-        self.map.lock().unwrap().remove(account);
-        Ok(())
-    }
-}
+pub use intent_core::InMemorySecretStore;
 
 /// Default bounded wait for a secret **read** before the caller gives up and the
 /// setting is reported as unset. A stuck backing store (historically, a
@@ -229,7 +164,7 @@ type MutationHook<T> = Arc<Mutex<Option<Box<dyn FnOnce() -> T + Send>>>>;
 /// invalidated on successful writes and expire on TTL.
 #[derive(Clone)]
 pub struct AsyncSecretStore {
-    paired_gitlab: Option<std::path::PathBuf>,
+    paired_gitlab: Option<intent_core::FileSecretStore>,
     repository_gate: Arc<OnceLock<GitlabCredentialGate>>,
     repository_write: Option<Arc<RepositorySettingsWrite>>,
     inner: Arc<dyn SecretStore>,
@@ -345,6 +280,15 @@ enum Entry {
 }
 
 impl AsyncSecretStore {
+    /// The synchronous store this wrapper fronts: what a leaf-crate reader
+    /// (source control, Linear, voice) loads from on the blocking pool, so it
+    /// sees exactly the secrets this `Services` owns (the host file on desktop,
+    /// the tenant's store in the orchestrator).
+    #[must_use]
+    pub fn backing_store(&self) -> intent_core::SharedSecretStore {
+        self.inner.clone()
+    }
+
     /// Wrap `inner` with the production timeout/TTL defaults.
     pub(crate) fn new(inner: Arc<dyn SecretStore>) -> Self {
         Self::with_timings(
@@ -452,21 +396,23 @@ impl AsyncSecretStore {
     /// Explicit common backing-file construction. Generic store injection does
     /// not establish this provenance even if its values happen to match.
     pub(crate) fn paired_gitlab(store: intent_core::FileSecretStore) -> Self {
-        let path = store.path().to_path_buf();
-        let mut wrapper = Self::new(Arc::new(store));
-        wrapper.paired_gitlab = Some(path);
+        let mut wrapper = Self::new(Arc::new(store.clone()));
+        wrapper.paired_gitlab = Some(store);
         wrapper
     }
 
+    /// The paired GitLab source this wrapper was built over, with its
+    /// backend (a file, or an orchestrator tenant's rows).
     pub(crate) fn paired_gitlab_source(&self) -> Result<intent_core::FileSecretStore> {
         self.paired_gitlab
-            .as_ref()
-            .map(intent_core::FileSecretStore::with_path)
+            .clone()
             .ok_or_else(|| Error::Internal("original paired GitLab source unavailable".into()))
     }
 
     pub(crate) fn is_paired_gitlab_store(&self, store: &intent_core::FileSecretStore) -> bool {
-        self.paired_gitlab.as_deref() == Some(store.path())
+        self.paired_gitlab
+            .as_ref()
+            .is_some_and(|paired| paired.path() == store.path())
     }
 
     pub(crate) fn install_repository_boundary(&self, gate: GitlabCredentialGate) -> Result<()> {
@@ -683,10 +629,10 @@ impl AsyncSecretStore {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.entries.remove(&record.account);
-            if record.account == intent_sourcecontrol::gitlab_token::SECRET_ACCOUNT {
-                for sibling in forge_token_secret_siblings(&record.account) {
-                    cache.entries.remove(*sibling);
-                }
+            // A forge token's mutation may write its siblings too (a device
+            // grant, or a guarded restore of the group).
+            for sibling in forge_token_secret_siblings(&record.account) {
+                cache.entries.remove(*sibling);
             }
             drop(cache);
             let MutationState::Captured(result) =
@@ -931,6 +877,10 @@ impl AsyncSecretStore {
         &self,
         write: impl FnOnce() -> Result<()> + Send + 'static,
     ) -> Result<()> {
+        // A write made under a lease (the GitLab refresh) keeps guarding it
+        // on the blocking writer (`intent_store::LeaseWriteGuards`).
+        let guards = intent_store::LeaseWriteGuards::current();
+        let write = move || guards.sync_scope(write);
         #[cfg(test)]
         let write = {
             let before = self.before_gitlab_persistence.lock().unwrap().take();
@@ -960,6 +910,55 @@ impl AsyncSecretStore {
         .await?;
         self.set_cached(account, None);
         Ok(())
+    }
+
+    /// Undo this operation's write of `guard` (see
+    /// [`SecretStore::restore_if_unchanged`]): put back `restore` only while
+    /// `guard` still holds `written`. `Ok(false)`: another writer changed
+    /// `guard` since, nothing was written, and that newer write stands.
+    /// Runs as one mutation on `guard`, so a later settle on it waits for
+    /// this restore too.
+    pub(crate) async fn restore_if_unchanged(
+        &self,
+        guard: &str,
+        written: Vec<String>,
+        restore: Vec<(String, Option<String>)>,
+    ) -> Result<bool> {
+        let inner = self.inner.clone();
+        let operation = self.clone();
+        let restored = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let outcome = restored.clone();
+        let owned_guard = guard.to_string();
+        let accounts: Vec<String> = std::iter::once(guard.to_string())
+            .chain(restore.iter().map(|(account, _)| account.clone()))
+            .collect();
+        let result = self
+            .mutate(guard, move || {
+                let _lease = operation
+                    .repository_write
+                    .as_ref()
+                    .map(|write| write.lease());
+                for (account, _) in &restore {
+                    operation.check_repository_write(account)?;
+                }
+                let restore: Vec<(&str, Option<&str>)> = restore
+                    .iter()
+                    .map(|(account, prior)| (account.as_str(), prior.as_deref()))
+                    .collect();
+                let written: Vec<&str> = written.iter().map(String::as_str).collect();
+                let done = inner.restore_if_unchanged(&owned_guard, &written, &restore)?;
+                outcome.store(done, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        // Whichever way it went, the cache may no longer match the store.
+        {
+            let mut state = self.state.lock().unwrap();
+            for account in &accounts {
+                state.entries.remove(account);
+            }
+        }
+        result.map(|()| restored.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// Observation only: a serialization observer cannot acknowledge another
@@ -1364,10 +1363,13 @@ impl SettingDefinition {
 /// they are neither sensitive nor read-only: the listener, auth and tunnel
 /// (`server.`), guest access (`sharing.`), forge endpoints, OAuth clients and
 /// credential routing (`sourceControl.`), account companions of stored
-/// secrets (`accounts.`), and running agents for other daemons
-/// (`remoteAgents.`). Users change these in Settings.
+/// secrets (`accounts.`), running agents for other daemons
+/// (`remoteAgents.`), and composer autocomplete (`autocomplete.`), which sends
+/// conversation text to a third-party gateway only after the Settings consent
+/// step. Users change these in Settings.
 const PROPOSAL_EXCLUDED_PREFIXES: &[&str] = &[
     "server.",
+    "autocomplete.",
     "sharing.",
     "sourceControl.",
     "accounts.",
@@ -1397,6 +1399,8 @@ const PROPOSAL_EXCLUDED_PATHS: &[&str] = &[
     "workspace.changeHistory",
     "workspaceInitializer.state",
     "hardwareConsole.state",
+    "providerSwitch.state",
+    "setupScriptBanner.state",
     "daemon.mode",
     "agents.permissionPolicy",
 ];
@@ -1575,7 +1579,7 @@ const MEMORY_BUDGET_MAX_MB_FALLBACK: f64 = 1_024_000.0;
 pub fn host_total_memory_bytes() -> Option<u64> {
     static DETECTED: OnceLock<Option<u64>> = OnceLock::new();
     *DETECTED.get_or_init(|| {
-        let mut sys = sysinfo::System::new();
+        let mut sys = sysinfo::System::new().ok()?;
         sys.refresh_memory();
         Some(sys.total_memory()).filter(|&bytes| bytes > 0)
     })
@@ -1675,11 +1679,10 @@ fn memory_budget_default_mb() -> f64 {
 /// The result is **clamped** to [`memory_budget_max_mb_for`] the same total:
 /// `defaultValue` must satisfy the numeric schema it ships in. Above roughly
 /// 2 TiB the recommendation `(RAM − 8 GiB) / 2` outgrows the 1,024,000 MB
-/// parse bound the max is capped at, and below 4 GiB of RAM the 4 GiB floor
-/// outgrows the RAM-sized max; unclamped, either advertises a default the
-/// catalog itself rejects and no client can write back. In those two corners
-/// the daemon still runs the unclamped recommendation — the clamp keeps the
-/// wire description settable, it does not change the policy.
+/// parse bound the max is capped at; unclamped, it would advertise a default
+/// the catalog itself rejects and no client can write back. There the daemon
+/// still runs the unclamped recommendation — the clamp keeps the wire
+/// description settable, it does not change the policy.
 // MiB counts above 2^53 do not occur; loss-free in f64.
 #[expect(clippy::cast_precision_loss)]
 fn memory_budget_default_mb_for(total_memory_bytes: Option<u64>) -> f64 {
@@ -1948,6 +1951,18 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             read_only: false,
             token_impact: None,
         },
+        // Whole hours; 0 turns the daily re-clone of warmed repo caches off.
+        number(
+            REPO_CACHE_REFRESH_HOURS_PATH,
+            "Repository cache refresh (hours)",
+            "How often Intent makes a fresh clone of a cached repository whose .intent/config.json sets cacheWarmScript and runs that script in it, so new workspaces start with its downloads and build output (0 = off; max 720; read live)",
+            "workspace",
+            Some(0.0),
+            Some(f64::from(
+                intent_core::settings_file::REPO_CACHE_REFRESH_HOURS_MAX,
+            )),
+            f64::from(intent_core::settings_file::DEFAULT_REPO_CACHE_REFRESH_HOURS),
+        ),
         // --- Group A: MCP ----------------------------------------------------
         boolean(
             "mcp.enableUserServers",
@@ -2160,7 +2175,7 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "auto",
         ),
         secret(
-            "sourceControl.github.token",
+            intent_sourcecontrol::token::SECRET_ACCOUNT,
             "GitHub token",
             "PAT used by the GitHub client",
             "sourceControl",
@@ -2203,8 +2218,17 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "sourceControl",
             Some(intent_core::settings_file::DEFAULT_GITLAB_HOST),
         ),
+        boolean(
+            "sourceControl.gitlab.shareTokenWithRemoteMachines",
+            "Share the GitLab token with remote machines",
+            "Hand the daemon's GitLab token to its remote machines, where every remote \
+             agent gets it as GITLAB_TOKEN and agents of a GitLab workspace can push and \
+             use glab",
+            "sourceControl",
+            true,
+        ),
         secret(
-            "sourceControl.gitlab.token",
+            intent_sourcecontrol::gitlab_token::SECRET_ACCOUNT,
             "GitLab token",
             "Access token used by the GitLab client (device grant or personal access token)",
             "sourceControl",
@@ -2235,20 +2259,20 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
         ),
         // --- Group A: Linear integration --------------------------------------
         secret(
-            "linear.token",
+            intent_linear::token::SECRET_ACCOUNT,
             "Linear API key",
             "API key used by the Linear integration",
             "linear",
         ),
         // --- Group A: Sentry account -----------------------------------------
         secret(
-            "accounts.sentry.token",
+            crate::sentry_ops::TOKEN_SETTING_PATH,
             "Sentry API token",
             "API token used by the Sentry integration",
             "accounts",
         ),
         string(
-            "accounts.sentry.organization",
+            crate::sentry_ops::ORGANIZATION_SETTING_PATH,
             "Sentry organization",
             "Sentry organization slug (non-secret companion of accounts.sentry.token)",
             "accounts",
@@ -2258,9 +2282,9 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
         enumerated(
             "voice.provider",
             "Voice provider",
-            "Active speech-to-text provider for voice.transcribe",
+            "Active speech-to-text provider for voice.transcribe (whisper runs locally, no API key)",
             "voice",
-            &["elevenlabs", "openai"],
+            &["elevenlabs", "openai", "fal", "whisper"],
             "elevenlabs",
         ),
         string(
@@ -2271,13 +2295,13 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             None,
         ),
         secret(
-            "voice.elevenlabs.apiKey",
+            intent_voice::token::ELEVENLABS_SECRET_ACCOUNT,
             "ElevenLabs API key",
             "API key used by the ElevenLabs Scribe transcription provider",
             "voice",
         ),
         secret(
-            "voice.openai.apiKey",
+            intent_voice::token::OPENAI_SECRET_ACCOUNT,
             "OpenAI API key",
             "API key used by the OpenAI transcription provider",
             "voice",
@@ -2289,6 +2313,28 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "voice",
             &["gpt-4o-transcribe", "gpt-4o-mini-transcribe", "whisper-1"],
             "gpt-4o-transcribe",
+        ),
+        secret(
+            intent_voice::token::FAL_SECRET_ACCOUNT,
+            "fal.ai API key",
+            "API key used by fal.ai dictation",
+            "voice",
+        ),
+        enumerated(
+            "voice.fal.model",
+            "fal.ai dictation model",
+            "Transcription model used by fal.ai",
+            "voice",
+            intent_voice::providers::fal::MODELS,
+            intent_voice::providers::fal::SCRIBE_V2,
+        ),
+        enumerated(
+            crate::voice_ops::WHISPER_MODEL_SETTING_PATH,
+            "Whisper model",
+            "Local model used by the whisper provider; download it with voice.whisperModels.download",
+            "voice",
+            intent_voice::whisper::MODEL_IDS,
+            intent_voice::whisper::DEFAULT_MODEL,
         ),
         number(
             "voice.workspaceVocabulary.maxTerms",
@@ -2305,6 +2351,46 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "Vocabulary terms (string array) biased into every voice.transcribe call",
             "voice",
             Some(json!(crate::voice_ops::DEFAULT_VOCABULARY)),
+        ),
+        // --- Group A: composer autocomplete (input.autocomplete) --------------
+        boolean(
+            "autocomplete.enabled",
+            "Suggest as you type",
+            "Ask the autocomplete service for a short continuation of the composer draft \
+             (input.autocomplete); sends the draft and recent conversation text to the service",
+            "autocomplete",
+            false,
+        ),
+        enumerated(
+            "autocomplete.service",
+            "Autocomplete service",
+            "OpenAI-compatible gateway asked for suggestions: Kilo Gateway (free models work \
+             without a key) or OpenRouter (needs a key)",
+            "autocomplete",
+            &["kilo", "openrouter"],
+            "kilo",
+        ),
+        enumerated(
+            "autocomplete.model",
+            "Autocomplete model",
+            "Base model id used for suggestions; the daemon adds the :free suffix on Kilo \
+             without a key",
+            "autocomplete",
+            &["nvidia/nemotron-3.5-lightning", "particle-ai/particle-1"],
+            "nvidia/nemotron-3.5-lightning",
+        ),
+        secret(
+            crate::autocomplete_ops::KILO_KEY_PATH,
+            "Kilo API key",
+            "Optional Kilo Gateway API key; with a key, suggestions use the paid model \
+             without the hourly free limit",
+            "autocomplete",
+        ),
+        secret(
+            crate::autocomplete_ops::OPENROUTER_KEY_PATH,
+            "OpenRouter API key",
+            "OpenRouter API key; required when the autocomplete service is OpenRouter",
+            "autocomplete",
         ),
         // --- Group A: persisted permission rules ------------------------------
         // Port of the FE `ConfigManager` `config.permissions.rules` bag: an array
@@ -2375,6 +2461,26 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "hardware",
             Some(json!({})),
         ),
+        // --- Group A: provider switch state -----------------------------------
+        // FE-owned memory of the last provider/model chosen per failed
+        // (provider, model) pair in the bulk "Switch all" dialog.
+        object(
+            "providerSwitch.state",
+            "Provider switch choices",
+            "Last provider and model chosen per failed provider and model when switching failed agents in bulk",
+            "providers",
+            Some(json!({})),
+        ),
+        // --- Group A: setup script banner state -------------------------------
+        // FE-owned per-repository/folder dismissal memory for the terminal
+        // setup-script suggestion banner.
+        object(
+            "setupScriptBanner.state",
+            "Setup script banner state",
+            "Per-repository and per-folder dismissals for the terminal setup script suggestion banner",
+            "workspace",
+            Some(json!({})),
+        ),
         // --- Group B: context engine ----------------------------------------
         boolean(
             "context.enabled",
@@ -2404,6 +2510,56 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "Daemon data directory",
             "storage",
             None,
+        ),
+        boolean(
+            "storage.autoCleanupEnabled",
+            "Proactive disk cleanup",
+            "Automatically delete prioritized temporary artifacts when disk space is low or predicted to run out",
+            "storage",
+            intent_core::storage::DEFAULT_STORAGE_AUTO_CLEANUP_ENABLED,
+        ),
+        number(
+            "storage.lowSpaceThresholdGb",
+            "Low-space threshold (GiB)",
+            "Trigger proactive cleanup when available disk space falls below this limit",
+            "storage",
+            Some(f64::from(intent_core::storage::STORAGE_LOW_SPACE_THRESHOLD_GB_MIN)),
+            Some(f64::from(intent_core::storage::STORAGE_LOW_SPACE_THRESHOLD_GB_MAX)),
+            f64::from(intent_core::storage::DEFAULT_STORAGE_LOW_SPACE_THRESHOLD_GB),
+        ),
+        number(
+            "storage.targetFreeSpaceGb",
+            "Target free space (GiB)",
+            "Stop proactive cleanup once available disk space reaches this target",
+            "storage",
+            Some(f64::from(intent_core::storage::STORAGE_TARGET_FREE_SPACE_GB_MIN)),
+            Some(f64::from(intent_core::storage::STORAGE_TARGET_FREE_SPACE_GB_MAX)),
+            f64::from(intent_core::storage::DEFAULT_STORAGE_TARGET_FREE_SPACE_GB),
+        ),
+        number(
+            "storage.predictHorizonHours",
+            "Predictive horizon (hours)",
+            "Trigger proactive cleanup when the current consumption rate predicts running out of disk within this window",
+            "storage",
+            Some(f64::from(intent_core::storage::STORAGE_PREDICT_HORIZON_HOURS_MIN)),
+            Some(f64::from(intent_core::storage::STORAGE_PREDICT_HORIZON_HOURS_MAX)),
+            f64::from(intent_core::storage::DEFAULT_STORAGE_PREDICT_HORIZON_HOURS),
+        ),
+        number(
+            "storage.idleArtifactAgeHours",
+            "Idle build artifact age (hours)",
+            "Minimum idle time before untracked build artifacts in non-archived workspaces become eligible for cleanup",
+            "storage",
+            Some(f64::from(intent_core::storage::STORAGE_IDLE_ARTIFACT_AGE_HOURS_MIN)),
+            Some(f64::from(intent_core::storage::STORAGE_IDLE_ARTIFACT_AGE_HOURS_MAX)),
+            f64::from(intent_core::storage::DEFAULT_STORAGE_IDLE_ARTIFACT_AGE_HOURS),
+        ),
+        boolean(
+            "storage.autoCleanupIncludeArchivedWorkspaces",
+            "Auto-retire clean archived workspaces",
+            "Allow proactive cleanup to also retire clean archived workspaces when caches and build artifacts are not enough",
+            "storage",
+            intent_core::storage::DEFAULT_STORAGE_AUTO_CLEANUP_INCLUDE_ARCHIVED,
         ),
         string(
             "workspaces.root",
@@ -2442,6 +2598,22 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
                 max: Some(memory_budget_max_mb()),
             },
             default_value: Some(json!(memory_budget_default_mb())),
+            sensitive: false,
+            read_only: false,
+            token_impact: None,
+        },
+        // Absent = auto (#9809); `default_value` advertises the ceiling auto
+        // resolves to from this host's RAM, like `agents.memoryBudgetMb`.
+        SettingDefinition {
+            path: "agents.workloadMemoryMaxMb",
+            label: "Workload memory ceiling (MB)",
+            description: "Linux only: the memory limit of the shared cgroup that agents, scripts, terminals, host.exec commands, MCP servers and model servers run in, so a runaway workload is killed inside it while the daemon keeps running. Needs a writable cgroup v2 (root, or a systemd unit with Delegate=memory pids); otherwise workloads only get a higher OOM score than the daemon (absent = auto, total memory less a daemon reserve; 0 = no limit; changes apply on daemon restart)",
+            category: "agents",
+            ty: SettingType::Number {
+                min: Some(0.0),
+                max: Some(memory_budget_max_mb()),
+            },
+            default_value: Some(json!(workload_memory_default_mb())),
             sensitive: false,
             read_only: false,
             token_impact: None,
@@ -2539,6 +2711,41 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "agents",
             &["interactive", "allow", "auto", "deny"],
             "allow",
+        ),
+        boolean(
+            "agents.resumePromptEnabled",
+            "Ask before resuming a large conversation",
+            "Ask before a message re-sends a large conversation whose prompt cache has expired, \
+             and offer to compact it or hand it off first (read by the app)",
+            "agents",
+            true,
+        ),
+        number(
+            "agents.resumePromptThresholdTokens",
+            "Resume prompt threshold (tokens)",
+            "Minimum context size in tokens for the resume prompt (10000-10000000; read by the app)",
+            "agents",
+            Some(f64::from(intent_core::config::CONTEXT_THRESHOLD_TOKENS_MIN)),
+            Some(f64::from(intent_core::config::CONTEXT_THRESHOLD_TOKENS_MAX)),
+            f64::from(intent_core::config::DEFAULT_CONTEXT_THRESHOLD_TOKENS),
+        ),
+        boolean(
+            "agents.autoCompactEnabled",
+            "Auto-compact idle agents",
+            "Compact a large idle agent's conversation shortly before its prompt cache expires, \
+             so the next message does not re-send the whole context; only for providers whose \
+             cache lasts at least 30 minutes (applies live, no restart required)",
+            "agents",
+            false,
+        ),
+        number(
+            "agents.autoCompactThresholdTokens",
+            "Auto-compaction threshold (tokens)",
+            "Minimum context size in tokens for auto-compaction (10000-10000000; applies live, no restart required)",
+            "agents",
+            Some(f64::from(intent_core::config::CONTEXT_THRESHOLD_TOKENS_MIN)),
+            Some(f64::from(intent_core::config::CONTEXT_THRESHOLD_TOKENS_MAX)),
+            f64::from(intent_core::config::DEFAULT_CONTEXT_THRESHOLD_TOKENS),
         ),
         number(
             "events.streamRetentionHours",
@@ -2661,7 +2868,7 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "Secret requests",
             "Let top-level agents ask you for secrets (ws.secret.*) that Intent holds in memory and passes only to that agent's ws.host.exec calls; needs Host exec; applies to new sessions only",
             "agentFeatures",
-            false,
+            true,
         )
         .with_token_impact("~260 tokens/session"),
         boolean(
@@ -2806,6 +3013,13 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "remoteAgents",
             true,
         ),
+        string(
+            "remoteAgents.workDir",
+            "Runner work directory",
+            "Base directory for remote agent checkouts and workspace homes when this machine runs work for another host (empty uses ~/.intentd/w; INTENTD_EXECUTOR_WORK_DIR overrides; must not overlap the local workspaces directory)",
+            "remoteAgents",
+            Some(""),
+        ),
         enumerated(
             "daemon.mode",
             "Daemon mode",
@@ -2833,6 +3047,19 @@ pub(crate) fn worktrees_location(settings: &SettingsFile) -> String {
         .unwrap_or_default()
 }
 
+/// The effective `remoteAgents.workDir` (empty/unset = `None`) — base directory
+/// for remote agent checkouts and workspace homes when this machine acts as a
+/// runner.
+#[must_use]
+pub(crate) fn remote_agents_work_dir(settings: &SettingsFile) -> Option<&str> {
+    settings
+        .remote_agents
+        .work_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// The effective `agents.maxConcurrent` setting: a positive integer sets an
 /// explicit cap; 0 (the default) means "auto" (RAM-based cap via
 /// `default_process_cap`). The typed schema already rejects negative /
@@ -2857,6 +3084,29 @@ pub fn agent_memory_budget_bytes(settings: &SettingsFile, total_memory_bytes: u6
         Some(0) => None,
         Some(mb) => Some(u64::from(mb) * 1024 * 1024),
     }
+}
+
+/// The effective `agents.workloadMemoryMaxMb` setting (intent-hq/intent#9809):
+/// absent = auto, explicit `0` = off, positive = MB in bytes.
+#[must_use]
+pub fn workload_memory_ceiling(settings: &SettingsFile) -> intent_core::workload::Ceiling {
+    use intent_core::workload::Ceiling;
+    match settings.agents.workload_memory_max_mb {
+        None => Ceiling::Auto,
+        Some(0) => Ceiling::Off,
+        Some(mb) => Ceiling::Bytes(u64::from(mb) * 1024 * 1024),
+    }
+}
+
+/// Catalog default for `agents.workloadMemoryMaxMb`: the ceiling auto
+/// resolves to from this host's RAM (a memory-limited container can lower
+/// it further at startup). Clamped to the catalog max like the budget's.
+// MiB counts above 2^53 do not occur; loss-free in f64.
+#[expect(clippy::cast_precision_loss)]
+fn workload_memory_default_mb() -> f64 {
+    let total = host_total_memory_bytes();
+    let bytes = intent_core::workload::auto_ceiling_bytes(total.unwrap_or(0));
+    ((bytes / (1024 * 1024)) as f64).min(memory_budget_max_mb_for(total))
 }
 
 /// The effective `agents.maxConcurrentAdapters` setting: the daemon-wide cap
@@ -2897,6 +3147,9 @@ pub fn history_replay_tool_content_chars(settings: &SettingsFile) -> usize {
 
 /// Settings path of the idle auto-archive window (PROTOCOL §5.12).
 pub(crate) const AUTO_ARCHIVE_IDLE_AFTER_DAYS_PATH: &str = "workspace.autoArchiveIdleAfterDays";
+
+/// Settings path of the repo cache re-clone interval.
+pub(crate) const REPO_CACHE_REFRESH_HOURS_PATH: &str = "workspace.repoCacheRefreshHours";
 
 /// Settings path of the automatic purge window (PROTOCOL §5.12).
 pub(crate) const PURGE_ARCHIVED_AFTER_DAYS_PATH: &str = "workspace.purgeArchivedAfterDays";
@@ -2975,6 +3228,17 @@ pub fn migrate_auto_retire_setting(registry: &SettingsRegistry) {
              the already-set workspace.purgeArchivedAfterDays wins"
         );
     }
+}
+
+/// The effective auto-compaction settings (`agents.autoCompactEnabled`,
+/// `agents.autoCompactThresholdTokens`): `Some(threshold)` when on, `None`
+/// when off. Read live at each scheduler tick.
+#[must_use]
+pub fn auto_compact_threshold(settings: &SettingsFile) -> Option<u64> {
+    settings
+        .agents
+        .auto_compact_enabled
+        .then(|| u64::from(settings.agents.auto_compact_threshold_tokens))
 }
 
 /// The effective `agents.toolPayloadRetentionDays` setting: `Some(days)` when
@@ -3567,7 +3831,14 @@ impl SecretSettingsGates {
 pub(crate) struct SecretSettingsUpdate {
     repository_write: Option<Arc<RepositorySettingsWrite>>,
     applied: Vec<(usize, Value)>,
+    /// The value each account held before this batch first wrote it: the
+    /// written settings and their forge siblings.
     prior: Vec<(String, Option<String>)>,
+    /// The values this batch stored per written setting (a timed-out write
+    /// may land after a later one). A rollback restores a setting and its
+    /// siblings only while the setting still holds one of them, so a newer
+    /// write (another process's included) stands.
+    written: Vec<(String, Vec<String>)>,
     github_generation: Option<u64>,
 }
 
@@ -3577,6 +3848,17 @@ fn is_github_credential(path: &str) -> bool {
 }
 
 impl SecretSettingsUpdate {
+    fn record_written(&mut self, path: &str, value: &str) {
+        match self.written.iter_mut().find(|(p, _)| p == path) {
+            Some((_, values)) => {
+                if !values.iter().any(|v| v == value) {
+                    values.push(value.to_owned());
+                }
+            }
+            None => self.written.push((path.to_owned(), vec![value.to_owned()])),
+        }
+    }
+
     pub(crate) fn merge_applied(&self, mut ordinary: Vec<(usize, Value)>) -> Vec<Value> {
         ordinary.extend(self.applied.iter().cloned());
         ordinary.sort_by_key(|(index, _)| *index);
@@ -3623,18 +3905,29 @@ impl SecretSettingsUpdate {
             } else {
                 None
             };
-            for (path, prior) in self
-                .prior
+            for (path, written) in self
+                .written
                 .iter()
                 .filter(|(path, _)| is_github_credential(path) == github)
             {
-                let restored = match prior {
-                    Some(value) => secrets.store(path, value).await,
-                    None => secrets.delete(path).await,
-                };
-                if let Err(error) = restored {
-                    tracing::error!(path, %error, "settings.update secret rollback failed");
-                    failed = true;
+                let restore: Vec<_> = std::iter::once(path.as_str())
+                    .chain(forge_token_secret_siblings(path).iter().copied())
+                    .filter_map(|account| self.prior.iter().find(|(p, _)| p == account))
+                    .cloned()
+                    .collect();
+                match secrets
+                    .restore_if_unchanged(path, written.clone(), restore)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => tracing::info!(
+                        path,
+                        "settings.update secret rollback skipped: a newer write replaced this one"
+                    ),
+                    Err(error) => {
+                        tracing::error!(path, %error, "settings.update secret rollback failed");
+                        failed = true;
+                    }
                 }
             }
         }
@@ -3959,6 +4252,9 @@ impl<'a> SettingsService<'a> {
                                 *value = self.secrets().load_fresh(path).await?;
                             }
                             update.prior.retain(|(path, _)| !is_github_credential(path));
+                            update
+                                .written
+                                .retain(|(path, _)| !is_github_credential(path));
                             update.github_generation = None;
                         }
                         Some(guard)
@@ -3999,11 +4295,20 @@ impl<'a> SettingsService<'a> {
                     // this batch. Restore its original state only if the later
                     // failed mutation (including siblings) has settled.
                     if update.prior.iter().any(|(path, _)| owns_account(path)) {
+                        let mut settled = true;
                         for path in std::iter::once(def.path).chain(siblings.iter().copied()) {
                             if self.secrets().settle_detached(path).await.is_err() {
                                 update.prior.retain(|(path, _)| !owns_account(path));
+                                update.written.retain(|(path, _)| !owns_account(path));
+                                settled = false;
                                 break;
                             }
+                        }
+                        // The failed write may have landed, and its own
+                        // compensation may have failed: it is this batch's
+                        // value too.
+                        if settled {
+                            update.record_written(def.path, &desired);
                         }
                     }
                     // Per-account guards remain held by the caller, without
@@ -4017,6 +4322,7 @@ impl<'a> SettingsService<'a> {
                         update.prior.push((path.clone(), value.clone()));
                     }
                 }
+                update.record_written(def.path, &desired);
             }
             update.applied.push((
                 index,
@@ -4235,20 +4541,37 @@ impl<'a> SettingsService<'a> {
                 return Err(settle_err);
             }
         }
-        for (account, prior_value) in prior {
-            let restored = match prior_value {
-                Some(v) => self.secrets().store(account, &v).await,
-                None => self.secrets().delete(account).await,
-            };
-            if let Err(restore_err) = restored {
+        // Put the token and its siblings back only while the token is still
+        // the one stored above: a newer token (another process's included)
+        // stands, with its own siblings.
+        let restore = prior
+            .into_iter()
+            .map(|(account, value)| (account.to_string(), value))
+            .collect();
+        match self
+            .secrets()
+            .restore_if_unchanged(path, vec![value.to_owned()], restore)
+            .await
+        {
+            Ok(true) => Err(failure),
+            Ok(false) => {
+                tracing::info!(
+                    account = %path,
+                    "settings.update secret rollback skipped after forge token write error: a newer write replaced this one"
+                );
+                Err(failure)
+            }
+            Err(restore_err) => {
                 tracing::error!(
-                    account = %account,
+                    account = %path,
                     error = %restore_err,
                     "settings.update secret rollback failed after forge token write error"
                 );
+                Err(Error::Internal(format!(
+                    "settings.update failed ({failure}), and secret rollback was incomplete (see logs)"
+                )))
             }
         }
-        Err(failure)
     }
 
     /// Delete the [`forge_token_secret_siblings`] of `path` after its secret
@@ -4699,6 +5022,7 @@ mod tests {
             "git.autoCommit",
             "workspace.autoArchiveIdleAfterDays",
             "workspace.purgeArchivedAfterDays",
+            "workspace.repoCacheRefreshHours",
             "mcp.enableUserServers",
             "mcp.disabledServers",
             "notifications.enabled",
@@ -4709,13 +5033,22 @@ mod tests {
             "voice.provider",
             "voice.language",
             "voice.openai.model",
+            "voice.fal.model",
+            "voice.whisper.model",
             "voice.workspaceVocabulary.maxTerms",
             "voice.vocabulary",
             "context.enabled",
             "context.allowIndexing",
+            "storage.autoCleanupEnabled",
+            "storage.lowSpaceThresholdGb",
+            "storage.targetFreeSpaceGb",
+            "storage.predictHorizonHours",
+            "storage.idleArtifactAgeHours",
+            "storage.autoCleanupIncludeArchivedWorkspaces",
             "logging.level",
             "agents.maxConcurrent",
             "agents.memoryBudgetMb",
+            "agents.workloadMemoryMaxMb",
             "agents.acpNodeMaxOldSpaceMb",
             "agents.maxConcurrentAdapters",
             "agents.maxTopLevelAgents",
@@ -4724,6 +5057,10 @@ mod tests {
             "agents.historyReplayToolContentChars",
             "agents.toolPayloadRetentionDays",
             "agents.resumeInterruptedOnStart",
+            "agents.resumePromptEnabled",
+            "agents.resumePromptThresholdTokens",
+            "agents.autoCompactEnabled",
+            "agents.autoCompactThresholdTokens",
             "events.streamRetentionHours",
             "scripts.outputRetentionHours",
             "scripts.outputMaxBytesPerRun",
@@ -4807,6 +5144,7 @@ mod tests {
             "linear.token",
             "remoteAgents.permission",
             "remoteAgents.allowHomes",
+            "remoteAgents.workDir",
             "daemon.mode",
             "agents.permissionPolicy",
         ] {
@@ -4819,6 +5157,7 @@ mod tests {
             "prMonitor.pollSeconds",
             "agents.maxConcurrent",
             "agents.memoryBudgetMb",
+            "agents.workloadMemoryMaxMb",
             "workspace.purgeArchivedAfterDays",
         ] {
             let def = find_definition(path).unwrap_or_else(|| panic!("{path} missing"));
@@ -4957,6 +5296,8 @@ mod tests {
             "workspace.changeHistory",
             "workspaceInitializer.state",
             "hardwareConsole.state",
+            "providerSwitch.state",
+            "setupScriptBanner.state",
         ] {
             let def = find_definition(path).unwrap_or_else(|| panic!("{path} missing"));
             assert!(!def.sensitive, "{path} must be non-secret");
@@ -5574,8 +5915,7 @@ mod tests {
     struct ParkedDeleteSecretStore {
         inner: InMemorySecretStore,
         park_delete_for: &'static str,
-        parked: std::sync::mpsc::Sender<()>,
-        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        pause: Arc<intentd_test_support::PausePoint>,
         done: std::sync::mpsc::Sender<()>,
     }
     impl SecretStore for ParkedDeleteSecretStore {
@@ -5587,8 +5927,7 @@ mod tests {
         }
         fn delete(&self, account: &str) -> Result<()> {
             if account == self.park_delete_for {
-                self.parked.send(()).unwrap();
-                self.release.lock().unwrap().recv().unwrap();
+                self.pause.pause_blocking();
                 self.inner.delete(account)?;
                 self.done.send(()).unwrap();
                 return Ok(());
@@ -5611,15 +5950,13 @@ mod tests {
         let raw = InMemorySecretStore::default();
         raw.store(SECRET_ACCOUNT, "glo_device").unwrap();
         raw.store(REFRESH_SECRET_ACCOUNT, "glr_device").unwrap();
-        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let pause = intentd_test_support::PausePoint::new("sibling secret delete");
         let (done_tx, _done_rx) = std::sync::mpsc::channel();
         let secrets = Arc::new(AsyncSecretStore::with_timings(
             Arc::new(ParkedDeleteSecretStore {
                 inner: raw.clone(),
                 park_delete_for: REFRESH_SECRET_ACCOUNT,
-                parked: parked_tx,
-                release: Mutex::new(release_rx),
+                pause: pause.clone(),
                 done: done_tx,
             }),
             Duration::from_secs(1),
@@ -5628,9 +5965,10 @@ mod tests {
             Duration::from_secs(60),
         ));
         let mut services = crate::Services::new_isolated(store).with_settings_registry(registry);
-        services.secrets = secrets.clone();
+        services.secrets =
+            intent_core::request_scope::ProcessLocal::renew(&services.secrets, secrets.clone());
         let writer = services.clone();
-        let update = intent_core::spawn_daemon(async move {
+        let mut update = intent_core::spawn_daemon(async move {
             writer
                 .settings_update(json!([
                     { "path": SECRET_ACCOUNT, "value": "glpat-new" },
@@ -5638,12 +5976,7 @@ mod tests {
                 ]))
                 .await
         });
-        tokio::task::spawn_blocking(move || {
-            parked_rx.recv_timeout(intentd_test_support::test_timeout(Duration::from_secs(5)))
-        })
-        .await
-        .unwrap()
-        .expect("sibling delete parked");
+        pause.reached(&mut update).await;
         timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
             async {
@@ -5672,7 +6005,7 @@ mod tests {
         )
         .await;
         // Release before asserting, so RED never strands a blocking worker.
-        release_tx.send(()).unwrap();
+        pause.release();
         let failure = update.await.unwrap().expect_err("sibling delete timed out");
         assert!(matches!(failure, Error::Internal(_)));
         let read = read
@@ -5708,13 +6041,13 @@ mod tests {
         );
     }
 
-    struct ReleaseWrite(Option<std::sync::mpsc::Sender<()>>);
+    /// Opens a held secret write's pause point for good, at the latest on
+    /// drop, so a failing assertion never strands the blocking worker.
+    struct ReleaseWrite(Arc<intentd_test_support::PausePoint>);
 
     impl ReleaseWrite {
         fn release(&mut self) {
-            if let Some(sender) = self.0.take() {
-                let _ = sender.send(());
-            }
+            self.0.open();
         }
     }
 
@@ -5727,8 +6060,7 @@ mod tests {
     struct ParkedSettingsWrite {
         inner: InMemorySecretStore,
         delete: bool,
-        entered: Arc<tokio::sync::Notify>,
-        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        pause: Arc<intentd_test_support::PausePoint>,
         once: std::sync::atomic::AtomicBool,
     }
 
@@ -5738,10 +6070,7 @@ mod tests {
                 && self.delete == delete
                 && self.once.swap(false, std::sync::atomic::Ordering::SeqCst)
             {
-                self.entered.notify_one();
-                // Drop of the test's sender also releases the blocking worker
-                // on an assertion failure, so runtime shutdown cannot hang.
-                let _ = self.release.lock().unwrap().recv();
+                self.pause.pause_blocking();
             }
         }
     }
@@ -5768,7 +6097,7 @@ mod tests {
         tempfile::TempDir,
         crate::Services,
         InMemorySecretStore,
-        Arc<tokio::sync::Notify>,
+        Arc<intentd_test_support::PausePoint>,
         ReleaseWrite,
         crate::events::Subscription,
     ) {
@@ -5783,20 +6112,25 @@ mod tests {
             "old-token",
         )
         .unwrap();
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let (tx, rx) = std::sync::mpsc::channel();
+        let entered = intentd_test_support::PausePoint::new("staged settings secret write");
         let secrets = Arc::new(ParkedSettingsWrite {
             inner: raw.clone(),
             delete,
-            entered: entered.clone(),
-            release: Mutex::new(rx),
+            pause: entered.clone(),
             once: std::sync::atomic::AtomicBool::new(true),
         });
         let services = crate::Services::new_isolated(store)
             .with_secret_store(secrets)
             .with_settings_registry(registry)
             .with_event_bus(bus);
-        (dir, services, raw, entered, ReleaseWrite(Some(tx)), sub)
+        (
+            dir,
+            services,
+            raw,
+            entered.clone(),
+            ReleaseWrite(entered),
+            sub,
+        )
     }
 
     async fn shutdown_cancelled_settings_write(delete: bool, during_settle: bool) {
@@ -5806,7 +6140,11 @@ mod tests {
         let (_dir, mut services, raw, entered, mut release, _sub) =
             parked_settings_harness(delete).await;
         if during_settle {
-            Arc::get_mut(&mut services.secrets).unwrap().write_timeout = Duration::from_millis(10);
+            Arc::get_mut(
+                intent_core::request_scope::ProcessLocal::get_mut(&mut services.secrets).unwrap(),
+            )
+            .unwrap()
+            .write_timeout = Duration::from_millis(10);
         }
         let prior_volume = services
             .settings_get("notifications.volume".into())
@@ -5832,7 +6170,7 @@ mod tests {
         });
         timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
-            entered.notified(),
+            entered.wait_reached(),
         )
         .await
         .expect("actual secret write entered");
@@ -5947,7 +6285,7 @@ mod tests {
         });
         timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
-            entered.notified(),
+            entered.wait_reached(),
         )
         .await
         .expect("write parked");
@@ -6089,7 +6427,7 @@ mod tests {
         });
         timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
-            entered.notified(),
+            entered.wait_reached(),
         )
         .await
         .unwrap();
@@ -6145,8 +6483,7 @@ mod tests {
         struct RejectThenParkRollback {
             inner: InMemorySecretStore,
             registry: Arc<SettingsRegistry>,
-            entered: Arc<tokio::sync::Notify>,
-            release: Mutex<std::sync::mpsc::Receiver<()>>,
+            pause: Arc<intentd_test_support::PausePoint>,
         }
         impl SecretStore for RejectThenParkRollback {
             fn load(&self, path: &str) -> Result<Option<String>> {
@@ -6162,8 +6499,7 @@ mod tests {
                     self.registry
                         .pin("notifications.volume", json!(0.5), "TEST_PIN")?;
                 } else if path == SECRET_ACCOUNT && value == "old-token" {
-                    self.entered.notify_one();
-                    let _ = self.release.lock().unwrap().recv();
+                    self.pause.pause_blocking();
                 }
                 self.inner.store(path, value)
             }
@@ -6173,16 +6509,14 @@ mod tests {
         let registry = Arc::new(SettingsRegistry::load(dir.path().join("config.toml")).unwrap());
         let raw = InMemorySecretStore::default();
         raw.store(SECRET_ACCOUNT, "old-token").unwrap();
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut release = ReleaseWrite(Some(tx));
+        let entered = intentd_test_support::PausePoint::new("compensating rollback write");
+        let mut release = ReleaseWrite(entered.clone());
         let services = crate::Services::new_isolated(store)
             .with_settings_registry(registry.clone())
             .with_secret_store(Arc::new(RejectThenParkRollback {
                 inner: raw.clone(),
                 registry,
-                entered: entered.clone(),
-                release: Mutex::new(rx),
+                pause: entered.clone(),
             }));
         let writer = services.clone();
         let first = intent_core::spawn_daemon(async move {
@@ -6195,7 +6529,7 @@ mod tests {
         });
         timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
-            entered.notified(),
+            entered.wait_reached(),
         )
         .await
         .expect("rollback parked");
@@ -6303,14 +6637,12 @@ mod tests {
             .store(REFRESH_SECRET_ACCOUNT, "glr_device")
             .unwrap();
         raw_secrets.store(EXPIRES_AT_SECRET_ACCOUNT, "1").unwrap();
-        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let pause = intentd_test_support::PausePoint::new("sibling secret delete");
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let parked: Arc<dyn SecretStore> = Arc::new(ParkedDeleteSecretStore {
             inner: raw_secrets.clone(),
             park_delete_for: REFRESH_SECRET_ACCOUNT,
-            parked: parked_tx,
-            release: Mutex::new(release_rx),
+            pause: pause.clone(),
             done: done_tx,
         });
         let secrets = AsyncSecretStore::with_timings(
@@ -6330,12 +6662,7 @@ mod tests {
             result
         };
         let driver = async {
-            tokio::task::spawn_blocking(move || {
-                parked_rx.recv_timeout(intentd_test_support::test_timeout(Duration::from_secs(5)))
-            })
-            .await
-            .unwrap()
-            .expect("the sibling delete must park");
+            pause.wait_reached().await;
             let rollback_claimed_delete = || {
                 secrets.timed_out(REFRESH_SECRET_ACCOUNT)
                     && secrets.detached_len(REFRESH_SECRET_ACCOUNT) == 0
@@ -6348,7 +6675,7 @@ mod tests {
                 Some("glr_device"),
                 "the parked delete must not have landed yet"
             );
-            release_tx.send(()).unwrap();
+            pause.release();
         };
         let (result, ()) = tokio::join!(update, driver);
         let err = result.expect_err("the timed-out sibling clear must surface");
@@ -6409,14 +6736,12 @@ mod tests {
             .store(REFRESH_SECRET_ACCOUNT, "glr_device")
             .unwrap();
         raw_secrets.store(EXPIRES_AT_SECRET_ACCOUNT, "1").unwrap();
-        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let pause = intentd_test_support::PausePoint::new("sibling secret delete");
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let parked: Arc<dyn SecretStore> = Arc::new(ParkedDeleteSecretStore {
             inner: raw_secrets.clone(),
             park_delete_for: REFRESH_SECRET_ACCOUNT,
-            parked: parked_tx,
-            release: Mutex::new(release_rx),
+            pause: pause.clone(),
             done: done_tx,
         });
         let secrets = AsyncSecretStore::with_timings(
@@ -6446,9 +6771,7 @@ mod tests {
             ),
             other => panic!("expected Error::Internal, got {other:?}"),
         }
-        parked_rx
-            .try_recv()
-            .expect("the sibling delete must have parked");
+        assert_eq!(pause.arrivals(), 1, "the sibling delete must have parked");
         assert_eq!(
             secrets.detached_len(REFRESH_SECRET_ACCOUNT),
             1,
@@ -6473,7 +6796,7 @@ mod tests {
             "the sibling clear stops at the first failure, so later siblings are untouched"
         );
 
-        release_tx.send(()).unwrap();
+        pause.release();
         tokio::task::spawn_blocking(move || {
             done_rx.recv_timeout(intentd_test_support::test_timeout(Duration::from_secs(5)))
         })
@@ -6765,9 +7088,7 @@ mod tests {
     /// roughly 2 TiB the recommendation `(RAM − 8 GiB) / 2` outgrows the
     /// 1,024,000 MB parse bound the max is capped at, and unclamped the catalog
     /// would advertise a default its own numeric schema rejects — a figure no
-    /// client could write back through `settings.update`. The clamp also
-    /// binds at the other end, where the 4 GiB floor outgrows a sub-4 GiB
-    /// host's RAM-sized max.
+    /// client could write back through `settings.update`.
     #[test]
     // Asserting exact whole-valued MB figures; the MiB count fits in f64 exactly.
     #[expect(clippy::float_cmp)]
@@ -6792,12 +7113,9 @@ mod tests {
         // 1 TiB: the max is capped but the 520,192 MB recommendation is not.
         assert_eq!(memory_budget_default_mb_for(Some(TIB)), 520_192.0);
 
-        // Sub-4 GiB host: the 4 GiB floor is above the RAM-sized max.
-        assert_eq!(memory_budget_default_mb_for(Some(2 * GIB)), 2_048.0);
-        assert_eq!(
-            memory_budget_default_mb_for(Some(2 * GIB)),
-            memory_budget_max_mb_for(Some(2 * GIB))
-        );
+        // Sub-12 GiB hosts follow the small-host budget (intent-hq/intent#9809),
+        // which stays under the RAM-sized max: 2 GiB → max(1 GiB / 2, 512 MiB).
+        assert_eq!(memory_budget_default_mb_for(Some(2 * GIB)), 512.0);
 
         for total in [
             None,
@@ -7470,6 +7788,78 @@ mod tests {
         }
     }
 
+    /// The resume-cost keys (intent-hq/intent#10787) are TOML-backed under
+    /// `[agents]` with the documented defaults; updates land in config.toml
+    /// and on the live snapshot the auto-compaction scheduler reads, and an
+    /// out-of-range threshold rejects with `-32602`.
+    #[tokio::test]
+    async fn resume_cost_settings_round_trip_via_registry() {
+        let dir = crate::test_support::test_tempdir("settings-resume-cost-");
+        let store = Store::open(&dir.path().join("intentd.db"))
+            .await
+            .expect("open store");
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, "").expect("write empty config");
+        let registry = SettingsRegistry::load(&config_path).expect("load registry");
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::default());
+        let secrets = AsyncSecretStore::new(secrets);
+        let svc = SettingsService::new(&store, &secrets, Some(&registry));
+
+        for (path, value) in [
+            ("agents.resumePromptEnabled", json!(true)),
+            ("agents.resumePromptThresholdTokens", json!(200_000.0)),
+            ("agents.autoCompactEnabled", json!(false)),
+            ("agents.autoCompactThresholdTokens", json!(200_000.0)),
+        ] {
+            let def = find_definition(path).expect("catalog entry");
+            assert_eq!(def.category, "agents", "{path}");
+            assert!(KNOWN_PATHS.contains(&path), "{path}");
+            let got = svc.get(path).await.expect("get");
+            assert_eq!(got["value"], value, "{path}");
+            assert_eq!(got["origin"], json!("default"), "{path}");
+        }
+        assert_eq!(auto_compact_threshold(&registry.snapshot().effective), None);
+
+        svc.update(&json!([
+            { "path": "agents.autoCompactEnabled", "value": true },
+            { "path": "agents.autoCompactThresholdTokens", "value": 50_000 },
+        ]))
+        .await
+        .expect("update");
+        assert_eq!(
+            auto_compact_threshold(&registry.snapshot().effective),
+            Some(50_000)
+        );
+        let text = std::fs::read_to_string(&config_path).expect("read config");
+        assert!(text.contains("autoCompactEnabled = true"), "{text}");
+        assert_eq!(
+            store
+                .get_setting("agents.autoCompactEnabled")
+                .await
+                .expect("read settings table"),
+            None,
+            "TOML-backed keys never write a SQLite settings row"
+        );
+
+        for (path, value) in [
+            ("agents.autoCompactThresholdTokens", 9_999),
+            ("agents.resumePromptThresholdTokens", 10_000_001),
+        ] {
+            let err = svc
+                .update(&json!([{ "path": path, "value": value }]))
+                .await
+                .expect_err("out-of-range value must reject");
+            assert!(
+                matches!(err, Error::InvalidParams(ref msg) if msg.contains(path)),
+                "expected InvalidParams naming {path}, got {err:?}"
+            );
+        }
+        assert_eq!(
+            auto_compact_threshold(&registry.snapshot().effective),
+            Some(50_000)
+        );
+    }
+
     /// `workspace.purgeArchivedAfterDays` (PROTOCOL §5.12) is a TOML-backed
     /// optional positive integer: absent (`null`) means off and has no
     /// implicit default; zero, negative and non-integer values reject.
@@ -8034,7 +8424,7 @@ mod tests {
             ("agentFeatures.desktopControl", true),
             ("agentFeatures.richChatBlocks", true),
             ("agentFeatures.structuredQuestions", true),
-            ("agentFeatures.secretRequests", false),
+            ("agentFeatures.secretRequests", true),
             ("agentFeatures.attentionRequests", true),
             ("agentFeatures.stateSnapshot", true),
             ("agentFeatures.prMonitor", true),
@@ -8353,6 +8743,7 @@ mod tests {
         for (path, category, default) in [
             ("remoteAgents.permission", "remoteAgents", json!("allowAll")),
             ("remoteAgents.allowHomes", "remoteAgents", json!(true)),
+            ("remoteAgents.workDir", "remoteAgents", json!("")),
             ("daemon.mode", "daemon", json!("regular")),
         ] {
             let def = find_definition(path).unwrap_or_else(|| panic!("{path} missing"));
@@ -8430,6 +8821,127 @@ mod tests {
         assert!(matches!(err, Error::InvalidParams(_)), "{err}");
         let reset = svc.reset("remoteAgents.permission").await.expect("reset");
         assert_eq!(reset["value"], json!("allowAll"));
+
+        // `remoteAgents.workDir` validation: absolute paths accepted, relative
+        // paths rejected, and overlap with `workspace.worktreesLocation` is
+        // refused symmetrically in both directions.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_dir = dir.path().join("workspaces");
+        let runner_dir = dir.path().join("runner");
+        let nested_runner = ws_dir.join("runner");
+        let nested_ws = runner_dir.join("ws");
+
+        let rel_err = svc
+            .update(&json!([{ "path": "remoteAgents.workDir", "value": "relative/runner" }]))
+            .await
+            .expect_err("relative workDir must fail");
+        assert!(matches!(rel_err, Error::InvalidParams(_)), "{rel_err:?}");
+
+        svc.update(&json!([
+            { "path": "workspace.worktreesLocation", "value": ws_dir.to_string_lossy() },
+            { "path": "remoteAgents.workDir", "value": runner_dir.to_string_lossy() },
+        ]))
+        .await
+        .expect("disjoint sibling directories succeed");
+        assert_eq!(
+            remote_agents_work_dir(&registry.snapshot().effective),
+            Some(runner_dir.to_string_lossy().as_ref())
+        );
+
+        for overlapping in [&ws_dir, &nested_runner, dir.path()] {
+            let err = svc
+                .update(&json!([{
+                    "path": "remoteAgents.workDir",
+                    "value": overlapping.to_string_lossy(),
+                }]))
+                .await
+                .expect_err("overlapping remoteAgents.workDir must be rejected");
+            assert!(
+                matches!(err, Error::InvalidParams(_)) && err.to_string().contains("overlap"),
+                "{err:?}"
+            );
+        }
+
+        for overlapping in [&runner_dir, &nested_ws, dir.path()] {
+            let err = svc
+                .update(&json!([{
+                    "path": "workspace.worktreesLocation",
+                    "value": overlapping.to_string_lossy(),
+                }]))
+                .await
+                .expect_err("overlapping workspace.worktreesLocation must be rejected");
+            assert!(
+                matches!(err, Error::InvalidParams(_)) && err.to_string().contains("overlap"),
+                "{err:?}"
+            );
+        }
+
+        svc.update(&json!([{ "path": "remoteAgents.workDir", "value": "" }]))
+            .await
+            .expect("clear workDir");
+        assert_eq!(remote_agents_work_dir(&registry.snapshot().effective), None);
+
+        // Live config reload rejects invalid or overlapping `remoteAgents.workDir`
+        // and preserves last-good.
+        let bad_rel_toml = "[remoteAgents]\nworkDir = \"relative/reload\"\n";
+        assert!(
+            registry.reload(bad_rel_toml).is_err(),
+            "reload must reject relative workDir"
+        );
+        let overlap_toml = format!(
+            "[workspace]\nworktreesLocation = \"{}\"\n[remoteAgents]\nworkDir = \"{}\"\n",
+            ws_dir.display(),
+            ws_dir.display()
+        );
+        assert!(
+            registry.reload(&overlap_toml).is_err(),
+            "reload must reject overlapping workDir"
+        );
+
+        // Pinning `workspaces.root` must NOT mask an overlap between
+        // `remoteAgents.workDir` and an explicitly configured `workspace.worktreesLocation`.
+        svc.update(
+            &json!([{ "path": "remoteAgents.workDir", "value": runner_dir.to_string_lossy() }]),
+        )
+        .await
+        .expect("set runner_dir");
+        registry
+            .pin(
+                "workspaces.root",
+                json!(dir.path().join("pinned-ws").to_string_lossy()),
+                "INTENTD_WORKSPACES_DIR",
+            )
+            .expect("pin workspaces.root");
+        let latent_overlap = svc
+            .update(&json!([{
+                "path": "workspace.worktreesLocation",
+                "value": runner_dir.to_string_lossy(),
+            }]))
+            .await
+            .expect_err("latent overlap with pinned workspaces.root must be rejected");
+        assert!(
+            matches!(latent_overlap, Error::InvalidParams(_))
+                && latent_overlap.to_string().contains("overlap"),
+            "{latent_overlap:?}"
+        );
+
+        registry
+            .pin(
+                "remoteAgents.workDir",
+                json!(runner_dir.to_string_lossy()),
+                "INTENTD_EXECUTOR_WORK_DIR",
+            )
+            .expect("pin workDir");
+        let pin_err = svc
+            .update(&json!([{ "path": "remoteAgents.workDir", "value": "" }]))
+            .await
+            .expect_err("pinned workDir must reject updates");
+        assert!(
+            matches!(pin_err, Error::InvalidParams(_))
+                && pin_err.to_string().contains("INTENTD_EXECUTOR_WORK_DIR"),
+            "{pin_err:?}"
+        );
+
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&config_path);
     }
@@ -8747,6 +9259,105 @@ mod tests {
                 tmp.display()
             )));
         }
+    }
+
+    /// The `autocomplete.*` catalog rows (PROTOCOL §5.12, v18.1): three
+    /// TOML-backed, non-proposable entries under `[autocomplete]` plus two
+    /// sensitive service keys that persist to the secret store, never to
+    /// config.toml or `SQLite`, and read back redacted.
+    #[tokio::test]
+    async fn autocomplete_settings_match_the_contract() {
+        let enabled = find_definition("autocomplete.enabled").expect("autocomplete.enabled");
+        assert!(matches!(enabled.ty, SettingType::Boolean));
+        assert_eq!(enabled.default_value, Some(json!(false)));
+        let service = find_definition("autocomplete.service").expect("autocomplete.service");
+        assert!(matches!(
+            service.ty,
+            SettingType::Enum(&["kilo", "openrouter"])
+        ));
+        assert_eq!(service.default_value, Some(json!("kilo")));
+        let model = find_definition("autocomplete.model").expect("autocomplete.model");
+        assert!(matches!(
+            model.ty,
+            SettingType::Enum(&["nvidia/nemotron-3.5-lightning", "particle-ai/particle-1"])
+        ));
+        assert_eq!(
+            model.default_value,
+            Some(json!("nvidia/nemotron-3.5-lightning"))
+        );
+        for def in [&enabled, &service, &model] {
+            assert!(!def.sensitive, "{}", def.path);
+            assert!(!def.read_only, "{}", def.path);
+            assert_eq!(def.category, "autocomplete", "{}", def.path);
+            assert!(
+                KNOWN_PATHS.contains(&def.path),
+                "{} must be TOML-backed",
+                def.path
+            );
+            assert!(!def.proposable(), "{} must not be proposable", def.path);
+        }
+        for path in ["autocomplete.kilo.apiKey", "autocomplete.openrouter.apiKey"] {
+            let def = find_definition(path).unwrap_or_else(|| panic!("{path} missing"));
+            assert!(def.sensitive, "{path} must be a secret");
+            assert!(
+                !KNOWN_PATHS.contains(&path),
+                "{path} must not reach config.toml"
+            );
+            assert!(def.default_value.is_none());
+        }
+
+        let dir = crate::test_support::test_tempdir("intentd-settings-autocomplete-");
+        let store = Store::open(&dir.path().join("db.sqlite"))
+            .await
+            .expect("open store");
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, "").expect("write empty config");
+        let registry = SettingsRegistry::load(&config_path).expect("load registry");
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::default());
+        let secrets = AsyncSecretStore::new(secrets);
+        let svc = SettingsService::new(&store, &secrets, Some(&registry));
+
+        svc.update(&json!([
+            { "path": "autocomplete.enabled", "value": true },
+            { "path": "autocomplete.service", "value": "openrouter" },
+            { "path": "autocomplete.model", "value": "particle-ai/particle-1" },
+            { "path": "autocomplete.openrouter.apiKey", "value": "sk-or-secret" },
+        ]))
+        .await
+        .expect("update");
+        let text = std::fs::read_to_string(&config_path).expect("read config");
+        assert!(text.contains("[autocomplete]"), "{text}");
+        assert!(text.contains("particle-ai/particle-1"), "{text}");
+        assert!(!text.contains("sk-or-secret"), "{text}");
+        assert_eq!(
+            store
+                .get_setting("autocomplete.enabled")
+                .await
+                .expect("read settings table"),
+            None
+        );
+        assert_eq!(
+            secrets
+                .load("autocomplete.openrouter.apiKey")
+                .await
+                .expect("load secret")
+                .as_deref(),
+            Some("sk-or-secret")
+        );
+        let got = svc
+            .get("autocomplete.openrouter.apiKey")
+            .await
+            .expect("get key");
+        assert!(!got.to_string().contains("sk-or-secret"), "{got}");
+
+        svc.update(&json!([{ "path": "autocomplete.service", "value": "groq" }]))
+            .await
+            .expect_err("out-of-enum service must be rejected");
+        svc.update(&json!([
+            { "path": "autocomplete.model", "value": "particle-ai/particle-1:free" }
+        ]))
+        .await
+        .expect_err("a :free id is not a stored model value");
     }
 
     /// `voice.language` is a TOML-backed optional string (no default —
@@ -10438,14 +11049,11 @@ mod rollback_order_tests {
             raw.load(SECRET_ACCOUNT).unwrap().as_deref(),
             Some("temporary-pat")
         );
-        assert_eq!(
-            raw.load(REFRESH_SECRET_ACCOUNT).unwrap().as_deref(),
-            Some("original-refresh")
-        );
-        assert_eq!(
-            raw.load(EXPIRES_AT_SECRET_ACCOUNT).unwrap().as_deref(),
-            Some("12345")
-        );
+        // The token and its siblings restore as one group, token first: the
+        // failed token restore leaves the PAT with its cleared siblings, never
+        // paired with the old device grant's refresh token and expiry.
+        assert_eq!(raw.load(REFRESH_SECRET_ACCOUNT).unwrap(), None);
+        assert_eq!(raw.load(EXPIRES_AT_SECRET_ACCOUNT).unwrap(), None);
         assert_no_settings_events(&mut sub).await;
         assert_next_commit_is_revision_one(&services, &mut sub).await;
     }
@@ -10453,8 +11061,7 @@ mod rollback_order_tests {
     async fn github_mutation_during_failed_batch(action: &str) {
         struct ParkFailure {
             raw: intent_core::FileSecretStore,
-            entered: Arc<tokio::sync::Notify>,
-            release: Mutex<std::sync::mpsc::Receiver<()>>,
+            pause: Arc<intentd_test_support::PausePoint>,
         }
         impl SecretStore for ParkFailure {
             fn load(&self, account: &str) -> Result<Option<String>> {
@@ -10465,8 +11072,7 @@ mod rollback_order_tests {
             }
             fn store(&self, account: &str, value: &str) -> Result<()> {
                 if account == "accounts.sentry.token" {
-                    self.entered.notify_one();
-                    let _ = self.release.lock().unwrap().recv();
+                    self.pause.pause_blocking();
                     return Err(Error::Internal("injected later secret failure".into()));
                 }
                 self.raw.store(account, value)
@@ -10491,18 +11097,16 @@ mod rollback_order_tests {
             "device",
         )
         .unwrap();
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let pause = intentd_test_support::PausePoint::new("later secret write");
         let services = crate::Services::new_isolated(store)
             .with_secret_store(Arc::new(ParkFailure {
                 raw: raw.clone(),
-                entered: entered.clone(),
-                release: Mutex::new(release_rx),
+                pause: pause.clone(),
             }))
             .with_event_bus(bus)
             .with_github_login_base_uri("http://127.0.0.1:1");
         let writer = services.clone();
-        let failed = intent_core::spawn_daemon(async move {
+        let mut failed = intent_core::spawn_daemon(async move {
             writer
                 .settings_update(json!([
                     {"path":crate::github_auth_ops::SECRET_ACCOUNT, "value":"temporary-pat"},
@@ -10510,12 +11114,7 @@ mod rollback_order_tests {
                 ]))
                 .await
         });
-        timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(5)),
-            entered.notified(),
-        )
-        .await
-        .unwrap();
+        pause.reached(&mut failed).await;
         assert_eq!(
             raw.load(crate::github_auth_ops::SECRET_ACCOUNT)
                 .unwrap()
@@ -10558,7 +11157,7 @@ mod rollback_order_tests {
             }
             _ => unreachable!(),
         }
-        release_tx.send(()).unwrap();
+        pause.release();
         let error = failed
             .await
             .unwrap()
@@ -10626,7 +11225,7 @@ mod rollback_order_tests {
     async fn unsettled_secret_batch_case(repeated: bool) {
         struct ParkWrite {
             raw: InMemorySecretStore,
-            release: Mutex<std::sync::mpsc::Receiver<()>>,
+            pause: intentd_test_support::PausePoint,
             attempts: Mutex<Vec<String>>,
         }
         impl SecretStore for ParkWrite {
@@ -10637,7 +11236,7 @@ mod rollback_order_tests {
                 if account == "accounts.sentry.token" {
                     self.attempts.lock().unwrap().push(value.into());
                     if value == "late-write" {
-                        let _ = self.release.lock().unwrap().recv();
+                        self.pause.pause_blocking();
                     }
                 }
                 self.raw.store(account, value)
@@ -10652,10 +11251,9 @@ mod rollback_order_tests {
         raw.store("linear.token", "original-linear").unwrap();
         raw.store("accounts.sentry.token", "original-sentry")
             .unwrap();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
         let parked = Arc::new(ParkWrite {
             raw: raw.clone(),
-            release: Mutex::new(release_rx),
+            pause: intentd_test_support::PausePoint::unshared("late sentry write"),
             attempts: Mutex::new(Vec::new()),
         });
         let secrets = AsyncSecretStore::with_timings(
@@ -10699,7 +11297,7 @@ mod rollback_order_tests {
             "never blindly restore the unsettled credential"
         );
         assert_eq!(secrets.detached_len("accounts.sentry.token"), 1);
-        release_tx.send(()).unwrap();
+        parked.pause.release();
         assert!(secrets
             .settle_detached("accounts.sentry.token")
             .await
@@ -10759,8 +11357,7 @@ mod rollback_order_tests {
     }
 
     struct ParkCompensatingHook {
-        parked: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
+        pause: Arc<intentd_test_support::PausePoint>,
     }
     impl ServerControl for ParkCompensatingHook {
         fn start_ws_listener(&self) -> Pin<Box<dyn Future<Output = Result<u16>> + Send + '_>> {
@@ -10772,8 +11369,7 @@ mod rollback_order_tests {
         }
         fn stop_ws_listener(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
             Box::pin(async move {
-                self.parked.notify_one();
-                self.release.notified().await;
+                self.pause.pause().await;
             })
         }
         fn ws_listener_port(&self) -> Pin<Box<dyn Future<Output = Option<u16>> + Send + '_>> {
@@ -10804,14 +11400,12 @@ mod rollback_order_tests {
                 .with_event_bus(bus)
                 .with_github_login_base_uri("http://127.0.0.1:1"),
         );
-        let parked = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
+        let parked = intentd_test_support::PausePoint::new("compensating listener stop");
         services.attach_server_control(Arc::new(ParkCompensatingHook {
-            parked: parked.clone(),
-            release: release.clone(),
+            pause: parked.clone(),
         }));
         let writer = services.clone();
-        let update = intent_core::spawn_daemon(async move {
+        let mut update = intent_core::spawn_daemon(async move {
             writer
                 .settings_update(json!([
                     {"path":crate::github_auth_ops::SECRET_ACCOUNT,"value":"settings-pat"},
@@ -10819,12 +11413,7 @@ mod rollback_order_tests {
                 ]))
                 .await
         });
-        timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(5)),
-            parked.notified(),
-        )
-        .await
-        .unwrap();
+        parked.reached(&mut update).await;
         eprintln!(
             "at compensating hook: token={:?}; method={:?}",
             raw.load(crate::github_auth_ops::SECRET_ACCOUNT).unwrap(),
@@ -10849,7 +11438,7 @@ mod rollback_order_tests {
             )
             .unwrap();
         }
-        release.notify_one();
+        parked.release();
         let error = timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
             update,
@@ -10891,8 +11480,7 @@ mod rollback_order_tests {
 
     pub(super) struct PausedRollbackStore {
         pub(super) raw: InMemorySecretStore,
-        pub(super) parked: Arc<tokio::sync::Notify>,
-        pub(super) release: Mutex<std::sync::mpsc::Receiver<()>>,
+        pub(super) pause: Arc<intentd_test_support::PausePoint>,
     }
     impl SecretStore for PausedRollbackStore {
         fn load(&self, account: &str) -> Result<Option<String>> {
@@ -10901,8 +11489,7 @@ mod rollback_order_tests {
         fn store(&self, account: &str, value: &str) -> Result<()> {
             self.raw.store(account, value)?;
             if account == crate::github_auth_ops::SECRET_ACCOUNT && value == "original-device" {
-                self.parked.notify_one();
-                let _ = self.release.lock().unwrap().recv();
+                self.pause.pause_blocking();
             }
             Ok(())
         }
@@ -10960,15 +11547,13 @@ mod rollback_order_tests {
         let raw = InMemorySecretStore::default();
         raw.store(crate::github_auth_ops::SECRET_ACCOUNT, "original-device")
             .unwrap();
-        let parked = Arc::new(tokio::sync::Notify::new());
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let parked = intentd_test_support::PausePoint::new("secret rollback restore");
         let services = Arc::new(
             crate::Services::new_isolated(store)
                 .with_settings_registry(registry)
                 .with_secret_store(Arc::new(PausedRollbackStore {
                     raw,
-                    parked: parked.clone(),
-                    release: Mutex::new(release_rx),
+                    pause: parked.clone(),
                 }))
                 .with_event_bus(bus),
         );
@@ -10983,12 +11568,7 @@ mod rollback_order_tests {
                 ]))
                 .await
         });
-        timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(5)),
-            parked.notified(),
-        )
-        .await
-        .unwrap();
+        parked.wait_reached().await;
         let newer = timeout(
             intentd_test_support::test_timeout(Duration::from_secs(3)),
             services.settings_update(json!([
@@ -10999,7 +11579,7 @@ mod rollback_order_tests {
         .expect("secret compensation must not hold the revision gate")
         .unwrap();
         assert_eq!(newer["revision"], json!(1));
-        release_tx.send(()).unwrap();
+        parked.release();
         failed.await.unwrap().expect_err("first start failed");
         let current = services
             .settings_get("server.wsApi.enabled".into())
@@ -11025,6 +11605,117 @@ mod rollback_order_tests {
             json!({"revision":1,"changes":newer["applied"]})
         );
         assert_no_settings_events(&mut sub).await;
+    }
+
+    /// A store whose write of `landed` commits and then reports an error, as
+    /// a write whose caller timed out and that landed later.
+    struct LandThenFail {
+        raw: InMemorySecretStore,
+        landed: &'static str,
+    }
+
+    impl SecretStore for LandThenFail {
+        fn load(&self, account: &str) -> Result<Option<String>> {
+            self.raw.load(account)
+        }
+
+        fn store(&self, account: &str, value: &str) -> Result<()> {
+            self.raw.store(account, value)?;
+            if value == self.landed {
+                return Err(Error::Internal("write landed, then failed (test)".into()));
+            }
+            Ok(())
+        }
+
+        fn delete(&self, account: &str) -> Result<()> {
+            self.raw.delete(account)
+        }
+    }
+
+    /// A batch writes one secret twice; the second write lands but fails.
+    /// The rollback must recognize the landed value as this batch's own and
+    /// restore the original, not skip it as another writer's.
+    #[intent_test_macros::daemon_test]
+    async fn a_repeated_secret_whose_later_write_landed_is_still_restored() {
+        let dir = crate::test_support::test_tempdir("settings-repeated-landed");
+        let store = Store::open(&dir.path().join("state.db")).await.unwrap();
+        let raw = InMemorySecretStore::default();
+        raw.store(intent_linear::token::SECRET_ACCOUNT, "original")
+            .unwrap();
+        let services =
+            crate::Services::new_isolated(store).with_secret_store(Arc::new(LandThenFail {
+                raw: raw.clone(),
+                landed: "second",
+            }));
+        let error = services
+            .settings_update(json!([
+                {"path": intent_linear::token::SECRET_ACCOUNT, "value": "first"},
+                {"path": intent_linear::token::SECRET_ACCOUNT, "value": "second"}
+            ]))
+            .await
+            .expect_err("the second write fails");
+        assert!(error.to_string().contains("write landed"), "{error}");
+        assert_eq!(
+            raw.load(intent_linear::token::SECRET_ACCOUNT)
+                .unwrap()
+                .as_deref(),
+            Some("original")
+        );
+    }
+
+    /// A server control whose listener start fails, so a batch that enables
+    /// the listener runs its hook-failure rollback.
+    struct FailStart;
+
+    impl ServerControl for FailStart {
+        fn start_ws_listener(&self) -> Pin<Box<dyn Future<Output = Result<u16>> + Send + '_>> {
+            Box::pin(async { Err(Error::Internal("listener start failed (test)".into())) })
+        }
+
+        fn stop_ws_listener(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async {})
+        }
+
+        fn ws_listener_port(&self) -> Pin<Box<dyn Future<Output = Option<u16>> + Send + '_>> {
+            Box::pin(async { None })
+        }
+
+        fn is_tcp_connection(&self) -> bool {
+            false
+        }
+    }
+
+    /// A database-backed key written twice in one batch is rolled back
+    /// after a hook failure. The batch reaches the rollback with one applied
+    /// entry per path (the last), so this also pins that the guard compares
+    /// against the value that was stored.
+    #[intent_test_macros::daemon_test]
+    async fn a_repeated_database_setting_is_rolled_back_after_a_hook_failure() {
+        let dir = crate::test_support::test_tempdir("settings-repeated-db-rollback");
+        let store = Store::open(&dir.path().join("state.db")).await.unwrap();
+        let services = crate::Services::new_isolated(store.clone())
+            .with_secret_store(Arc::new(InMemorySecretStore::default()));
+        services.attach_server_control(Arc::new(FailStart));
+        let error = services
+            .settings_update(json!([
+                {"path": "notifications.volume", "value": 0.5},
+                {"path": "notifications.volume", "value": 0.75},
+                {"path": "server.wsApi.enabled", "value": true}
+            ]))
+            .await
+            .expect_err("the listener hook fails");
+        assert!(
+            error.to_string().contains("listener start failed"),
+            "{error}"
+        );
+        assert_eq!(
+            store.get_setting("notifications.volume").await.unwrap(),
+            None
+        );
+        assert_eq!(
+            store.get_setting("server.wsApi.enabled").await.unwrap(),
+            None
+        );
     }
 }
 
@@ -11215,16 +11906,14 @@ mod port_assignment_publication_tests {
         let raw = InMemorySecretStore::default();
         raw.store(crate::github_auth_ops::SECRET_ACCOUNT, "original-device")
             .unwrap();
-        let parked = Arc::new(tokio::sync::Notify::new());
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let parked = intentd_test_support::PausePoint::new("secret rollback restore");
         let services = Arc::new(
             crate::Services::new_isolated(store)
                 .with_settings_registry(registry.clone())
                 .with_event_bus(bus)
                 .with_secret_store(Arc::new(PausedRollbackStore {
                     raw,
-                    parked: parked.clone(),
-                    release: Mutex::new(release_rx),
+                    pause: parked.clone(),
                 })),
         );
         let control = Arc::new(AssignPort {
@@ -11244,12 +11933,7 @@ mod port_assignment_publication_tests {
                 ]))
                 .await
         });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(5)),
-            parked.notified(),
-        )
-        .await
-        .unwrap();
+        parked.wait_reached().await;
         let assigned = services
             .settings_get("server.wsApi.port".into())
             .await
@@ -11276,7 +11960,7 @@ mod port_assignment_publication_tests {
             .await
             .unwrap();
         assert_eq!(newer["revision"], 2);
-        release_tx.send(()).unwrap();
+        parked.release();
         let error = failed.await.unwrap().unwrap_err();
         assert!(error.to_string().contains("injected tunnel failure"));
         let final_port = services

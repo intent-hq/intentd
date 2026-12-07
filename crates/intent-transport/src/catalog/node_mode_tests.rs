@@ -78,7 +78,11 @@ fn node_mode_refused_remainder_matches_golden() {
     if want == have {
         msg.push_str("  (same entries; the golden is not in canonical form)\n");
     }
-    let _ = write!(msg, "Regenerate with:\n  {REGENERATE}");
+    let _ = write!(
+        msg,
+        "Regenerate with:\n  {REGENERATE}\nor: {}",
+        super::tests::UPDATE_ALL_METHOD_GOLDENS
+    );
     panic!("{msg}");
 }
 

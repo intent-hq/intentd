@@ -3,8 +3,9 @@
 #
 #   scripts/changed-tests.sh [--dry-run] [--base REF] [--instrumented]
 #                            [--build-jobs N] [--test-threads N] [--runner CMD]
-#                            [--plan-json PATH] [--check-map]
+#                            [--plan-json PATH] [--features LIST] [--check-map]
 #   scripts/changed-tests.sh --print-edges | --print-rdeps
+#   scripts/changed-tests.sh --print-lints [--base REF]
 #
 # Each flag falls back to an environment variable: DRY_RUN=1, BASE (default
 # origin/main), BUILD_JOBS, TEST_THREADS, NEXTEST_RUNNER. NEXTEST_SHOW_PROGRESS /
@@ -36,6 +37,20 @@
 # tests under instrumentation (intent-hq/intentd#1947), not a coverage number.
 # --instrumented cannot be combined with --runner (usage error).
 #
+# --features LIST (Cargo features, comma- or space-separated; the monorepo
+# `make test-changed` / `coverage-changed` FEATURES=...) joins each plan whose
+# crates it names: `<c>/<f>` the plans with -p <c>, a bare `<f>` the plans with
+# a crate declaring <f> under [features]. It appears in the printed plan as
+# `--features a/b,c/d`; an item no plan takes is noted. A plan whose only
+# targets are --test targets that all build empty without a feature
+# (`#![cfg(feature = "f")]` or `#![cfg(all(feature = "f", ...))]` on the root
+# file) that is off -- not in LIST, and not named by the crate's own manifest
+# (default, another feature, a dev-dependency on itself) -- would fail in
+# nextest as "no tests to run";
+# the script fails it first (exit 2, before any test runs, DRY_RUN too) naming
+# the FEATURES value to rerun with. --instrumented, like its --no-tests=warn,
+# notes it and runs on.
+#
 # The changed set is `git diff --name-only $(git merge-base HEAD BASE)`
 # (committed, staged and unstaged edits) plus the untracked files from
 # `git ls-files --others`. Paths map to per-crate nextest selections:
@@ -51,14 +66,17 @@
 #                                    every crates/intent-svc-* feature crate;
 #                                    that and crates/intent-svc-*/src/** also
 #                                    select crates/intent-app
+#   any crates/ path selected above  also every source lint, each as
+#                                    -p <l> --test <t> for crates/<l>/tests/<t>.rs
+#                                    named *_lint.rs (not under --instrumented)
 #   crates/<c>/benches|examples/**   ignored (nextest does not run them)
 #   crates/<c>/<anything else>       -p <c>  (all test targets of <c>)
 #   crates/intent-core/ (src/** or   also every crate depending on intent-core,
 #     <anything else>)               directly or transitively, as for src/**
 #                                    (dependencies read from crates/*/Cargo.toml)
-#   crates/intent-js/ (src/** or     also --lib of every crate depending on
-#     <anything else>)               intent-js directly that has a src/lib.rs
-#                                    (its library unit tests only)
+#   crates/intent-js/ or             also --lib of every crate depending on
+#     crates/intent-providers/       it directly that has a src/lib.rs
+#     (src/** or <anything else>)    (its library unit tests only)
 #   a glob in .config/e2e-test-map.txt
 #                                    also the end-to-end modules it maps to:
 #                                    -p <c> --test <s> -E 'binary_id(=<c>::<s>)&test(/^(<m>)::/)'
@@ -68,6 +86,14 @@
 #                                    -p <c> --lib -E 'binary_id(=<c>)&test(/^(<m>)::/)'
 #                                    (module-less: --lib whole)
 #   .config/e2e-test-map.txt itself  every mapped end-to-end module
+#   crates/intent-acp/src/mcp_server/tools.rs
+#                                    also, as the first plan, the tests that
+#                                    guard its help text, ceilings, budgets and
+#                                    bindings: -p intent-acp -p intent-services
+#                                    --lib -E '<session_surface_goldens,
+#                                    context_budget, condensed/compact budget,
+#                                    bound-method and index checks>' with a
+#                                    note; exit 3 names their make test-select
 #   outside crates/, inert           ignored: *.md, LICENSE, NOTICE, .gitignore,
 #                                    .github/**, docs/**, deny.toml,
 #                                    release-plz.toml, dist-workspace.toml
@@ -82,19 +108,22 @@
 # different selections run as separate `cargo nextest run` invocations and
 # crates with identical selections share one. Reverse dependencies are
 # propagated in full only from intent-core (intentd#2698), and as library unit
-# tests only from intent-js to its direct dependents; otherwise only from
-# intent-services to its feature crates and intent-app, from a feature crate
-# to intent-app, and through the end-to-end map: crates/<c>/src selects <c>'s
+# tests only from intent-js and intent-providers to their direct dependents;
+# otherwise only from intent-services to its feature crates and intent-app,
+# from a feature crate to intent-app, and through the end-to-end map: crates/<c>/src selects <c>'s
 # own tests plus any mapped end-to-end or library unit-test modules; the full
 # suite (`make test`, the merge queue) stays the complete gate.
 #
 # The map is validated on every run, and --check-map validates it alone (and
 # requires it to exist): each source glob must match a tracked or untracked
-# file, each test binary root crates/<c>/tests/<s>.rs (crates/<c>/src/lib.rs
+# file, each test binary root crates/<c>/tests/<s>.rs or
+# crates/<c>/tests/<s>/main.rs (crates/<c>/src/lib.rs
 # for <c>::lib, which must not also have a tests/lib.rs, nor a manifest
 # [lib] path elsewhere or test = false) must exist, and each
 # segment of a module path must be declared by its parent with its file
-# present. An invalid map exits 2 naming every bad line.
+# present. Every test that reads another crate's source (see
+# check_source_readers) must also be the target of an entry, so a change to
+# that source selects it. An invalid map exits 2 naming every bad line.
 #
 # Exit codes: 0 = nothing to test, every invocation passed, or --check-map
 # found the map valid; 2 = usage error, an invalid end-to-end map
@@ -110,6 +139,12 @@
 # the merge queue, so the script prints a notice naming the files and still
 # runs the mapped crates/ selection (a build-wide file under crates/<c>/
 # selects every test target of <c>); an empty selection exits 0.
+#
+# --print-lints runs no test: when the changed set selects any crates/ path, or
+# has a build-wide change (for which test-changed runs the full suite, and lints
+# read crates/*/Cargo.toml), it prints every source lint as
+# "<crate>\t<test target>" lines (none otherwise) and exits 0 (2 and 4 as
+# above). The monorepo `make test-select` runs them after E (intentd#4018).
 
 set -euo pipefail
 
@@ -144,15 +179,24 @@ instrumented=""
 plan_json=""
 check_map=""
 print_mode=""
+print_lints=""
+# Set by any flag --print-lints cannot take (all but --base).
+other_flag=""
+features=""
 
 usage() {
-  echo "Usage: $0 [--dry-run] [--base REF] [--instrumented] [--build-jobs N] [--test-threads N] [--runner CMD] [--plan-json PATH] [--check-map] | --print-edges | --print-rdeps" >&2
+  echo "Usage: $0 [--dry-run] [--base REF] [--instrumented] [--build-jobs N] [--test-threads N] [--runner CMD] [--plan-json PATH] [--features LIST] [--check-map] | --print-edges | --print-rdeps | --print-lints [--base REF]" >&2
   exit 2
 }
 
 n_args=$#
 while (($# > 0)); do
   case "$1" in
+    --base | --base=* | --print-lints) ;;
+    *) other_flag=1 ;;
+  esac
+  case "$1" in
+    --print-lints) print_lints=1 ;;
     --dry-run) dry_run=1 ;;
     --instrumented) instrumented=1 ;;
     --check-map) check_map=1 ;;
@@ -162,7 +206,8 @@ while (($# > 0)); do
     --test-threads=*) test_threads=${1#--test-threads=} ;;
     --runner=*) runner=${1#--runner=} ;;
     --plan-json=*) plan_json=${1#--plan-json=} ;;
-    --base | --build-jobs | --test-threads | --runner | --plan-json)
+    --features=*) features=${1#--features=} ;;
+    --base | --build-jobs | --test-threads | --runner | --plan-json | --features)
       [[ $# -ge 2 && -n "$2" ]] || usage
       case "$1" in
         --base) base=$2 ;;
@@ -170,6 +215,7 @@ while (($# > 0)); do
         --test-threads) test_threads=$2 ;;
         --runner) runner=$2 ;;
         --plan-json) plan_json=$2 ;;
+        --features) features=$2 ;;
       esac
       shift
       ;;
@@ -182,10 +228,12 @@ done
 [[ -n "$dry_run" && "$dry_run" != 0 ]] || dry_run=""
 # A print mode takes no other flag (not even the other print mode).
 [[ -z "$print_mode" || $n_args -eq 1 ]] || usage
+[[ -z "$print_lints" || -z "$other_flag" ]] || usage
 
 label=test-changed
 [[ -z "$instrumented" ]] || label=coverage-changed
 [[ -z "$check_map" ]] || label=check-map
+[[ -z "$print_lints" ]] || label=print-lints
 
 log() {
   echo "[$label] $*"
@@ -225,7 +273,16 @@ rdeps_roots="intent-core"
 # CI and failed in the merge queue. A crate that starts calling the bridge
 # must depend on intent-js, so it is covered without a map entry. The direct
 # edges are the ones check-rdeps-parity.py compares with cargo metadata.
-lib_rdeps_roots="intent-js"
+#
+# intent-providers is the provider registry. Its dependents spawn, serve and
+# gate providers from registry entries, and test that behavior in their
+# library unit tests (intent-acp's spawn, intent-services' provider catalog
+# and auth gates), so a registry change propagates the same way.
+# intentd#3577 changed only intent-providers/src, passed the changed tests
+# and PR CI, and was ejected from the merge queue twice by an intent-acp
+# library unit test. The registry facts themselves live in one golden
+# (intent-providers tests/goldens/provider_registry.json).
+lib_rdeps_roots="intent-js intent-providers"
 
 # Prints "<dependent>\t<dependency>" for each dependency between workspace
 # crates declared in crates/*/Cargo.toml: any [dependencies],
@@ -360,6 +417,20 @@ git rev-parse --git-dir >/dev/null 2>&1 || die 2 "$repo_root is not a git checko
 # a script-binding change in intent-acp broke an intentd end-to-end test that
 # only the merge queue ran). Format and rules are in the file's header.
 e2e_map=.config/e2e-test-map.txt
+
+# Frozen help text: sessions on older harness versions keep these files'
+# workspace_api text byte for byte, which the intent-services goldens and
+# ceilings and the intent-acp budget and bound-method tests pin. intentd#3997
+# hit the goldens 50 minutes into test-changed, and intentd#4106 hit four
+# separate CI rounds across the goldens, ceilings, condensed budget and
+# bound-method checks, so a change to one of them runs all four together as
+# the first plan.
+frozen_surface_sources=" crates/intent-acp/src/mcp_server/tools.rs "
+frozen_surface_expr="(binary_id(=intent-services)&(test(/^session_surface_goldens::/)|test(/^context_budget::/)))|(binary_id(=intent-acp)&(test(=mcp_server::tools::tests::condensed_description_size_budget)|test(=mcp_server::tools::tests::compact_description_fits_within_truncation_budget)|test(=mcp_server::tools::tests::description_only_names_bound_methods)|test(=mcp_server::tools::tests::every_bound_method_is_documented)|test(=mcp_server::tools::tests::namespace_index_matches_documented_surface)))"
+frozen_surface_hits=""
+frozen_surface_note() {
+  echo "note: $1 holds workspace_api help text frozen for older harness versions; the surface goldens, budgets, and bound-method tests run first (additive bound commands: 'make update-surface-goldens'; wording/behavior changes: 'make new-harness-version')"
+}
 e2e_entries=""
 map_errors=""
 map_count=0
@@ -439,12 +510,22 @@ resolve_module() {
   done
 }
 
-# True when tests/$2.rs of crate $1 is a test target: cargo builds every
-# tests/*.rs as one unless the manifest sets autotests = false, in which case
-# only its [[test]] names count (intentd's suite modules are not targets).
+# Sets test_root to the root file of test target $2 of crate $1:
+# tests/$2.rs, else tests/$2/main.rs (cargo discovers both shapes), else the
+# tests/$2.rs it would be.
+test_root() {
+  test_root="crates/$1/tests/$2.rs"
+  [[ -f "$test_root" || ! -f "crates/$1/tests/$2/main.rs" ]] || test_root="crates/$1/tests/$2/main.rs"
+}
+
+# True when tests/$2.rs (or tests/$2/main.rs) of crate $1 is a test target:
+# cargo builds every one as one unless the manifest sets autotests = false, in
+# which case only its [[test]] names count (intentd's suite modules are not
+# targets).
 is_test_target() {
   local manifest="crates/$1/Cargo.toml" line section="" autotests="" names=$'\n'
-  [[ -f "crates/$1/tests/$2.rs" ]] || return 1
+  test_root "$1" "$2"
+  [[ -f "$test_root" ]] || return 1
   [[ -f "$manifest" ]] || return 0
   while IFS= read -r line || [[ -n "$line" ]]; do
     line=${line#"${line%%[![:space:]]*}"}
@@ -541,7 +622,8 @@ load_e2e_map() {
       fi
       continue
     fi
-    root="crates/$crate/tests/$binary.rs"
+    test_root "$crate" "$binary"
+    root=$test_root
     if [[ ! -f "$root" ]]; then
       map_errors+="$e2e_map:$n: $target: $root does not exist"$'\n'
     elif ! is_test_target "$crate" "$binary"; then
@@ -554,7 +636,208 @@ load_e2e_map() {
   done <"$e2e_map"
 }
 
+# Sets reader_crate, reader_binary ("*" = any binary of the crate) and
+# reader_module to the test target and module path that Rust file $1 (under
+# crates/) builds into: src/<p>.rs is module <p> of <crate>::lib (lib.rs and
+# mod.rs name their directory), tests/<t>.rs is target <t> or, when <t> is not
+# a target, module <t> of a suite, and tests/<d>/<p>.rs is module <p> of a
+# tests/<d>/main.rs target, else module <d>::<p> of a suite. #[path] remaps
+# are not followed.
+reader_target() {
+  local rest=${1#crates/} dir sub
+  reader_crate=${rest%%/*}
+  rest=${rest#*/}
+  reader_binary="*"
+  case "$rest" in
+    src/*)
+      reader_binary=lib
+      rest=${rest#src/}
+      ;;
+    tests/*/*)
+      rest=${rest#tests/}
+      dir=${rest%%/*}
+      sub=${rest#*/}
+      if [[ -f "crates/$reader_crate/tests/$dir/main.rs" ]] && is_test_target "$reader_crate" "$dir"; then
+        reader_binary=$dir
+        rest=$sub
+      fi
+      ;;
+    tests/*)
+      rest=${rest#tests/}
+      if is_test_target "$reader_crate" "${rest%.rs}"; then
+        reader_binary=${rest%.rs}
+        rest=""
+      fi
+      ;;
+  esac
+  rest=${rest%.rs}
+  case "$rest" in
+    lib | main | mod) rest="" ;;
+    */mod) rest=${rest%/mod} ;;
+  esac
+  reader_module=""
+  while [[ -n "$rest" ]]; do
+    reader_module+="${reader_module:+::}${rest%%/*}"
+    if [[ "$rest" == */* ]]; then rest=${rest#*/}; else rest=""; fi
+  done
+}
+
+# Source readers: a test that reads another crate's source text (a golden
+# scanning its literals, a parity guard, a script it runs) breaks on a change
+# to that source, which selects only the source's own crate. Each one must be
+# the target of a map entry (the map's "Source readers" section names the
+# files it reads), so a new reader cannot go unselected (intentd#3835: an
+# intent-services/src change passed test-changed and failed intent-transport's
+# event-taxonomy golden in the merge queue). A Rust file under crates/ is a
+# reader when it
+#  - has a string literal naming a path in another crate's src/ ("<crate>/src",
+#    "../<crate>/src/x.rs", "crates/<crate>/src/..."), or
+#  - resolves the crates/ directory: env!("CARGO_MANIFEST_DIR"), package_dir()
+#    or workspace_root() followed within two lines by .parent() or
+#    .join("crates").
+# A path into a crate whose src change already selects every test of the
+# reader's crate (src_change_selects) does not count. Each path a reader names
+# must also match the glob of an entry targeting it, so a mapped reader that
+# starts reading another crate fails too; a crates/ walk can only be held to
+# having an entry. This is a textual check, not a proof. Source lints (crates/*/tests/*_lint.rs)
+# are exempt: every crates/ change already runs them. A file that matches but
+# reads no other crate's source opts out with a line carrying
+# "changed-tests: not a source reader: <reason>". It is covered by an entry
+# naming its module, an enclosing one or a module inside it, or naming its
+# target whole (for a suite module: a suite binary that declares it).
+# Appends one map_errors line per uncovered reader.
+check_source_readers() {
+  local manifest crate alternation="" hits line file lit lit_crate readers=$'\n' reads="" anchors entry_glob e_crate e_binary e_module covered
+  local globs r_file r_path sample matched
+  local marker='changed-tests: not a source reader:'
+  for manifest in crates/*/Cargo.toml; do
+    [[ -f "$manifest" ]] || continue
+    crate=${manifest#crates/}
+    crate=${crate%/Cargo.toml}
+    alternation+="${alternation:+|}$crate"
+  done
+  [[ -n "$alternation" ]] || return 0
+  local specs=('crates/*.rs' ':!crates/*/tests/*_lint.rs')
+  # git grep exits 1 when nothing matches.
+  hits=$(git -c core.quotePath=false grep --untracked -I -o -E "\"(\.\./)*(crates/)?($alternation)/src(/[^\"]*)?\"" -- "${specs[@]}" </dev/null) ||
+    [[ $? -eq 1 ]] || die 2 "git grep for source readers failed"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    file=${line%%:*}
+    lit=${line#*:}
+    lit=${lit#\"}
+    while [[ "$lit" == ../* ]]; do lit=${lit#../}; done
+    lit=${lit#crates/}
+    lit_crate=${lit%%/*}
+    crate=${file#crates/}
+    crate=${crate%%/*}
+    lit=${lit%\"}
+    [[ "$lit_crate" != "$crate" ]] || continue
+    # A change there already runs every test of this crate.
+    ! src_change_selects "$lit_crate" "$crate" || continue
+    [[ "$readers" == *$'\n'"$file"$'\n'* ]] || readers+="$file"$'\n'
+    reads+="$file"$'\t'"$lit_crate"$'\t'"crates/$lit"$'\n'
+  done <<<"$hits"
+  anchors='CARGO_MANIFEST_DIR|package_dir\(\)|workspace_root\(\)'
+  hits=$(git -c core.quotePath=false grep --untracked -I -l -E "$anchors" -- "${specs[@]}" </dev/null) ||
+    [[ $? -eq 1 ]] || die 2 "git grep for source readers failed"
+  while IFS= read -r file; do
+    [[ -n "$file" && "$readers" != *$'\n'"$file"$'\n'* ]] || continue
+    if grep -A2 -E "$anchors" "$file" | grep -qE '\.parent\(\)|\.join\("crates"\)'; then
+      readers+="$file"$'\n'
+    fi
+  done <<<"$hits"
+  while IFS= read -r file; do
+    [[ -n "$file" ]] || continue
+    if grep -qF "$marker" "$file"; then
+      grep -qE "${marker}[[:blank:]]*[^[:blank:]]" "$file" ||
+        map_errors+="$file: '$marker' needs a reason after the colon"$'\n'
+      continue
+    fi
+    reader_target "$file"
+    covered=""
+    globs=""
+    while IFS=$'\t' read -r entry_glob e_crate e_binary e_module; do
+      [[ -n "$entry_glob" && "$e_crate" == "$reader_crate" ]] || continue
+      [[ "$reader_binary" == "*" || "$e_binary" == "$reader_binary" ]] || continue
+      if [[ -z "$e_module" ]]; then
+        # A whole binary covers a suite module only when it declares it.
+        if [[ "$reader_binary" != "*" ]]; then
+          covered=1
+        elif [[ "$e_binary" != lib ]]; then
+          test_root "$e_crate" "$e_binary"
+          ! resolve_module "$test_root" "$reader_module" || covered=1
+        fi
+      elif [[ "$e_module" == "$reader_module" ||
+        (-n "$reader_module" && ("$e_module" == "$reader_module::"* || "$reader_module" == "$e_module::"*)) ]]; then
+        covered=1
+      fi
+      if [[ -n "$covered" ]]; then
+        globs+="$entry_glob"$'\n'
+        covered=""
+      fi
+    done <<<"$e2e_entries"
+    local where="$reader_crate::$reader_binary"
+    [[ "$reader_binary" != "*" ]] || where="any $reader_crate test binary"
+    where+="${reader_module:+, module $reader_module}"
+    if [[ -z "$globs" ]]; then
+      map_errors+="$file reads another crate's source but no $e2e_map entry targets it ($where): map each file it reads under 'Source readers', or mark it '$marker <reason>'"$'\n'
+      continue
+    fi
+    # Each path it names in another crate's src/ must be one an entry for
+    # it maps, unless a change there already selects the reader's crate.
+    while IFS=$'\t' read -r r_file _ r_path; do
+      [[ "$r_file" == "$file" ]] || continue
+      # A directory ("<crate>/src", "<crate>/src/dir/") is matched through
+      # a file under it.
+      sample=$r_path
+      if [[ "$r_path" == */ || "$r_path" == */src ]]; then
+        sample=$(git -c core.quotePath=false ls-files -- "${r_path%/}/" </dev/null) || sample=""
+        sample=${sample%%$'\n'*}
+        [[ -n "$sample" ]] || sample="${r_path%/}/"
+      fi
+      matched=""
+      while IFS= read -r entry_glob; do
+        # shellcheck disable=SC2053 # the glob is a pattern on purpose
+        if [[ -n "$entry_glob" && "$sample" == $entry_glob ]]; then
+          matched=1
+          break
+        fi
+      done <<<"$globs"
+      [[ -n "$matched" ]] ||
+        map_errors+="$file reads $r_path but no $e2e_map entry for it ($where) matches that path: add one under 'Source readers'"$'\n'
+    done <<<"$reads"
+  done <<<"$readers"
+}
+
+# True when a change to crates/$1/src already selects every test of crate $2
+# through the propagation rules above: $2 depends on an rdeps root $1, $1 is
+# intent-services and $2 a feature crate or intent-app, or $1 is a feature
+# crate and $2 intent-app.
+src_change_selects() {
+  local root=$1 reader=$2 dependent dependents
+  case "$root:$reader" in
+    intent-services:intent-svc-* | intent-services:intent-app | intent-svc-*:intent-app) return 0 ;;
+  esac
+  [[ " $rdeps_roots " == *" $root "* ]] || return 1
+  # reader_rdeps holds " <root>: <dependent> ... ;" per root asked about.
+  if [[ "$reader_rdeps" != *" $root:"* ]]; then
+    [[ -n "$reader_rdeps_edges" ]] || reader_rdeps_edges=$(workspace_edges)
+    dependents=""
+    while IFS= read -r dependent; do
+      [[ -z "$dependent" ]] || dependents+=" $dependent"
+    done <<<"$(reverse_dependents "$root" "$reader_rdeps_edges")"
+    reader_rdeps+=" $root:$dependents ;"
+  fi
+  dependents=${reader_rdeps#* "$root":}
+  dependents=${dependents%%;*}
+  [[ "$dependents" == *" $reader "* ]]
+}
+reader_rdeps_edges=""
+reader_rdeps=""
+
 load_e2e_map
+check_source_readers
 [[ -z "$check_map" || -f "$e2e_map" ]] || die 2 "$e2e_map does not exist"
 if [[ -n "$map_errors" ]]; then
   while IFS= read -r line; do
@@ -593,6 +876,10 @@ is_inert() {
   case "$1" in
     *.md | LICENSE | NOTICE | .gitignore | deny.toml | release-plz.toml | dist-workspace.toml) return 0 ;;
     .github/* | docs/*) return 0 ;;
+    # The passkey sidecar is its own Cargo workspace; CI's `passkey` job tests it.
+    intent-passkey/* | scripts/build-intent-passkey.sh) return 0 ;;
+    # CI-only apt helper; the release-scripts job tests it.
+    scripts/apt-retry.sh | scripts/test-apt-retry.sh) return 0 ;;
   esac
   return 1
 }
@@ -705,12 +992,15 @@ map_e2e() {
 
 fallback=""
 mapped=""
+# Set when a path under crates/ maps to a test selection (see the source lints).
+crate_changed=""
 seen=""
 e2e_notes=""
 classify() {
-  local path=$1 e2e
+  local path=$1 e2e records
   [[ -n "$path" && "$seen" != *$'\n'"$path"$'\n'* ]] || return 0
   seen+=$'\n'"$path"$'\n'
+  [[ "$frozen_surface_sources" != *" $path "* ]] || frozen_surface_hits+="$path"$'\n'
   # Editing the map runs every module it names (a new entry is exercised by
   # the change that adds it) instead of deferring to the full suite; deleting
   # it falls through to the outside-crates/ fallback.
@@ -732,7 +1022,9 @@ classify() {
     # that crate (the "<anything else>" row of the table).
     [[ -z "$instrumented" ]] || mapped+="$(map_path "$path")"$'\n'
   else
-    mapped+="$(map_path "$path")"$'\n'
+    records=$(map_path "$path")
+    mapped+="$records"$'\n'
+    [[ -z "$records" ]] || crate_changed=1
   fi
 }
 
@@ -752,6 +1044,25 @@ while IFS= read -r -d '' path; do
   classify "$path"
 done <"$changed_file"
 
+# Every source lint test target as "<crate>\t<target>" lines (see below).
+source_lints() {
+  local lint lint_crate lint_name
+  for lint in crates/*/tests/*_lint.rs; do
+    [[ -f "$lint" ]] || continue
+    lint_crate=${lint#crates/}
+    lint_crate=${lint_crate%%/*}
+    lint_name=${lint##*/}
+    lint_name=${lint_name%.rs}
+    is_test_target "$lint_crate" "$lint_name" || continue
+    printf '%s\t%s\n' "$lint_crate" "$lint_name"
+  done
+}
+
+if [[ -n "$print_lints" ]]; then
+  [[ -z "$crate_changed$fallback" ]] || source_lints
+  exit 0
+fi
+
 if [[ -n "$fallback" ]]; then
   if [[ -n "$instrumented" ]]; then
     log "build-wide change(s) vs $base; the full instrumented suite runs in the merge queue (coverage-e2e / coverage-all), running the mapped crates/ selection only:"
@@ -759,6 +1070,10 @@ if [[ -n "$fallback" ]]; then
   else
     echo "[$label] build-wide change(s) vs $base need the full suite -- run 'make test':" >&2
     printf '%s' "$fallback" | while IFS= read -r path; do echo "  $path" >&2; done
+    # The full suite cannot order its tests: name the goldens' own run.
+    while IFS= read -r path; do
+      [[ -z "$path" ]] || echo "[$label] $(frozen_surface_note "$path"); run them before 'make test': make test-select E='$frozen_surface_expr'" >&2
+    done <<<"$frozen_surface_hits"
     exit 3
   fi
 fi
@@ -766,6 +1081,9 @@ fi
 while IFS= read -r note; do
   [[ -z "$note" ]] || log "$note"
 done <<<"$e2e_notes"
+while IFS= read -r path; do
+  [[ -z "$path" ]] || log "$(frozen_surface_note "$path")"
+done <<<"$frozen_surface_hits"
 
 # Succeeds when the $mapped records select crate $1's src or every target (a
 # src or other non-test file of the crate changed): a propagation root then
@@ -865,6 +1183,25 @@ done <<<"$mapped"
 if [[ -n "$composed_src" && -f crates/intent-app/Cargo.toml ]]; then
   mapped+="intent-app"$'\t'"dependent"$'\n'
   feature_crates+="${feature_crates:+, }intent-app"
+fi
+
+# Source lints: every crates/<c>/tests/*_lint.rs test target scans source text
+# of other crates, src and test code alike (CI's check job runs them all as
+# `cargo test --workspace --test '*_lint'`), so any selected change under
+# crates/ (src, tests or another crate file) also selects each lint binary on
+# its own ("test": a crate selected more broadly already runs it),
+# not the rest of the lint's crate. intentd#3742 moved a queue_snapshot call
+# in intent-services/src into a new fn: test-changed passed, and intent-core's
+# queue_entry_egress_lint failed in CI. Under --instrumented they are left to
+# that check job, which every PR runs uninstrumented.
+lints_added=""
+if [[ -z "$instrumented" && -n "$crate_changed" ]]; then
+  while IFS=$'\t' read -r lint_crate lint_name; do
+    [[ -n "$lint_crate" ]] || continue
+    mapped+="$lint_crate"$'\t'"test"$'\t'"$lint_name"$'\n'
+    lints_added=1
+  done <<<"$(source_lints)"
+  [[ -z "$lints_added" ]] || log "note: crates/ changed; every source lint (*_lint) runs too"
 fi
 
 # Stock macOS ships Bash 3.2, which has no associative arrays: per-crate
@@ -989,6 +1326,180 @@ while IFS=$'\t' read -r crate filter; do
   done <<<"$selections"
   plans+="$members$filter"$'\n'
 done <<<"$selections"
+# Ahead of every other plan, even one that also selects these tests: it
+# builds only the intent-acp and intent-services libraries and fails within
+# minutes across goldens, ceilings, budgets and bound-method checks together.
+[[ -z "$frozen_surface_hits" ]] || plans="-p intent-acp -p intent-services --lib -E $frozen_surface_expr"$'\n'"$plans"
+
+# Whether crate $1's manifest declares feature $2 under [features].
+crate_declares_feature() {
+  local manifest="crates/$1/Cargo.toml" line section="" key
+  [[ -f "$manifest" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line=${line#"${line%%[![:space:]]*}"}
+    case "$line" in
+      '['*) section=$line ;;
+      '#'*) ;;
+      *=*)
+        [[ "$section" == '[features]'* ]] || continue
+        key=${line%%=*}
+        key=${key%"${key##*[![:space:]]}"}
+        key=${key//\"/}
+        [[ "$key" != "$2" ]] || return 0
+        ;;
+    esac
+  done <"$manifest"
+  return 1
+}
+
+# Sets gate_features to the features crate $1's test target $2 needs to build
+# any test: those the inner #![cfg(...)] attributes at the top of its root
+# tests/$2.rs require, multi-line ones included. A feature under not() is not
+# required, and an any() gate is left alone (another branch may hold).
+# Returns 1 when the crate has no such root (the planner selects a
+# tests/<dir>/main.rs suite only through --tests).
+target_gate() {
+  local file="crates/$1/tests/$2.rs" line attr="" re='feature[[:space:]]*=[[:space:]]*"([^"]*)"'
+  local not_re='not\([^()]*\)'
+  gate_features=""
+  [[ -f "$file" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line=${line#"${line%%[![:space:]]*}"}
+    # A trailing comment would hide the closing bracket.
+    [[ "$line" == '//'* ]] || line=${line%%//*}
+    line=${line%"${line##*[![:space:]]}"}
+    if [[ -z "$attr" ]]; then
+      case "$line" in
+        '' | '//'*) continue ;;
+        '#!['*) attr=$line ;;
+        *) break ;;
+      esac
+    else
+      attr+=" $line"
+    fi
+    [[ "$attr" == *']' ]] || continue
+    if [[ "$attr" == '#![cfg('* && "$attr" != *'any('* ]]; then
+      while [[ "$attr" =~ $not_re ]]; do
+        attr=${attr/"${BASH_REMATCH[0]}"/}
+      done
+      while [[ "$attr" =~ $re ]]; do
+        gate_features+=" ${BASH_REMATCH[1]}"
+        attr=${attr#*"${BASH_REMATCH[0]}"}
+      done
+    fi
+    attr=""
+  done <"$file"
+  return 0
+}
+
+# Whether crate $1's own manifest may turn feature $2 on: it names "$2" as a
+# string (its default list, another feature's list, or a dev-dependency on
+# itself) outside a required-features line, which only asks for it. Cargo then
+# decides, so the gate is left to it.
+manifest_enables() {
+  [[ -f "crates/$1/Cargo.toml" ]] || return 1
+  grep -F "\"$2\"" "crates/$1/Cargo.toml" | grep -qv '^[[:space:]]*required-features'
+}
+
+# The --features items, one per line (commas and spaces both separate them).
+feature_items=""
+IFS=', ' read -r -a feature_words <<<"$features" || true
+for item in ${feature_words[@]+"${feature_words[@]}"}; do
+  [[ -z "$item" || "$feature_items" == *$'\n'"$item"$'\n'* || "$feature_items" == "$item"$'\n'* ]] ||
+    feature_items+="$item"$'\n'
+done
+
+# Whether feature $2 of crate $1 is on.
+feature_on() {
+  [[ $'\n'"$feature_items" == *$'\n'"$1/$2"$'\n'* || $'\n'"$feature_items" == *$'\n'"$2"$'\n'* ]]
+}
+
+# Each plan takes the --features items its crates have, and a plan whose
+# every target builds empty without a feature that is off fails here, before
+# nextest reports "no tests to run" (see the header).
+featured=""
+applied=""
+gated_off=""
+while IFS= read -r plan; do
+  [[ -n "$plan" ]] || continue
+  plan=${plan% }
+  plan_crates=""
+  plan_tests=""
+  whole=""
+  previous=""
+  # shellcheck disable=SC2086 # plan words carry no glob characters
+  for word in $plan; do
+    case "$previous" in
+      -p) plan_crates+="$word " ;;
+      --test) plan_tests+="$word " ;;
+    esac
+    case "$word" in --lib | --bins | --tests) whole=1 ;; esac
+    previous=$word
+  done
+  [[ -n "$plan_tests" ]] || whole=1
+  plan_features=""
+  while IFS= read -r item; do
+    [[ -n "$item" ]] || continue
+    case "$item" in
+      */*) [[ " $plan_crates" == *" ${item%%/*} "* ]] || continue ;;
+      *)
+        declared=""
+        for crate in $plan_crates; do
+          ! crate_declares_feature "$crate" "$item" || declared=1
+        done
+        [[ -n "$declared" ]] || continue
+        ;;
+    esac
+    plan_features+="${plan_features:+,}$item"
+    applied+=" $item "
+  done <<<"$feature_items"
+  runnable=$whole
+  rooted=""
+  needed=""
+  notes=""
+  for crate in $plan_crates; do
+    for test in $plan_tests; do
+      target_gate "$crate" "$test" || continue
+      missing=""
+      for feature in $gate_features; do
+        feature_on "$crate" "$feature" || manifest_enables "$crate" "$feature" ||
+          missing+="${missing:+,}$crate/$feature"
+      done
+      rooted=1
+      if [[ -z "$missing" ]]; then
+        runnable=1
+        continue
+      fi
+      notes+="--test $test of $crate builds only with FEATURES=$missing; this run leaves it out"$'\n'
+      [[ ",$needed," == *",$missing,"* ]] || needed+="${needed:+,}$missing"
+    done
+  done
+  # No root found (a [[test]] path elsewhere): leave it to cargo.
+  [[ -n "$rooted" ]] || runnable=1
+  if [[ -z "$runnable" ]]; then
+    gated_off+="$plan runs no tests: its targets build only with FEATURES=$needed; rerun with it"$'\n'
+  elif [[ -n "$notes" ]]; then
+    while IFS= read -r note; do
+      [[ -z "$note" ]] || log "note: $note"
+    done <<<"$notes"
+  fi
+  featured+="$plan${plan_features:+ --features $plan_features}"$'\n'
+done <<<"$plans"
+plans=$featured
+while IFS= read -r item; do
+  [[ -z "$item" || "$applied" == *" $item "* ]] || log "note: FEATURES $item matches no selected crate; it is not applied"
+done <<<"$feature_items"
+if [[ -n "$gated_off" ]]; then
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    if [[ -n "$instrumented" ]]; then
+      log "note: $line"
+    else
+      echo "[$label] $line" >&2
+    fi
+  done <<<"$gated_off"
+  [[ -n "$instrumented" ]] || exit 2
+fi
 
 export_plans
 

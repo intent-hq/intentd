@@ -290,4 +290,69 @@ mod tests {
         let sig = commit_signature(&repo).unwrap();
         assert_eq!(sig.email().ok(), Some("test@example.com"));
     }
+
+    /// Under `HERMETIC=1` (or CI), neither `libgit2` nor the `git` CLI may
+    /// observe a host `user.name`/`user.email` or inherited Git config/identity
+    /// environment variables (intentd#4125).
+    #[test]
+    fn hermetic_run_hides_host_git_config_and_identity() {
+        if std::env::var_os("INTENTD_PROVIDER_CLIS_HIDDEN").is_none()
+            && std::env::var_os("CI").is_none()
+        {
+            return;
+        }
+        for var in [
+            "GIT_CONFIG",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+            "EMAIL",
+        ] {
+            assert!(
+                std::env::var_os(var).is_none(),
+                "{var} must be unset in hermetic/CI runs"
+            );
+        }
+        // Under single-process `cargo test`, sibling tests calling
+        // `testutil::allow_file_submodules()` set `GIT_CONFIG_PARAMETERS`
+        // process-wide to `'protocol.file.allow=always'`; under nextest
+        // (one test per process), it must be unset.
+        if let Some(params) = std::env::var_os("GIT_CONFIG_PARAMETERS") {
+            assert!(
+                std::env::var_os("NEXTEST").is_none() && params == "'protocol.file.allow=always'",
+                "GIT_CONFIG_PARAMETERS must be unset in hermetic/CI runs, got {params:?}"
+            );
+        }
+
+        let dir = init_repo("hermetic-no-identity");
+        let repo = git2::Repository::open(dir.path()).unwrap();
+        {
+            let mut cfg = repo.config().unwrap();
+            cfg.remove("user.name").unwrap();
+            cfg.remove("user.email").unwrap();
+        }
+        let fresh = git2::Repository::open(dir.path()).unwrap();
+        assert!(
+            fresh.signature().is_err(),
+            "libgit2 must not resolve a host git identity when local user.* is unset"
+        );
+
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["config", "--get", "user.name"])
+            .output()
+            .expect("run git");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "git CLI must report missing user.name (exit 1), got {:?} stdout={:?} stderr={:?}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
 }

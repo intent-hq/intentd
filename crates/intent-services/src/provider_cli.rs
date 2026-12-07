@@ -110,6 +110,9 @@ fn apply_version_fields(
     );
     if let Some(path) = path {
         row.insert("cliResolvedPath".into(), json!(path));
+    } else if intent_providers::adapter_cli::missing_fallback(id).is_some() {
+        // Launches install and run Intent's bundled CLI instead.
+        row.insert("hasNpxFallback".into(), json!(true));
     }
     if let Some(version) = version {
         row.insert("cliVersion".into(), json!(version));
@@ -166,7 +169,8 @@ mod tests {
     fn agy_row_reports_minimum_verdict_and_only_a_relevant_update_error() {
         let error = Some("agy update exited with 3".to_owned());
         for (installed, version, ok, shows_error) in [
-            (true, Some("1.5.5"), Some(true), false),
+            (true, Some("1.5.6"), Some(true), false),
+            (true, Some("1.5.5"), Some(false), true),
             (true, Some("1.3.4"), Some(false), true),
             (true, Some("agy dev build"), None, false),
             (true, None, None, false),
@@ -178,7 +182,7 @@ mod tests {
                 row.insert("cliVersion".into(), json!(version));
             }
             apply_agy_fields(&mut row, error.clone());
-            assert_eq!(row["cliMinimumVersion"], "1.5.0");
+            assert_eq!(row["cliMinimumVersion"], "1.5.6");
             assert_eq!(row["cliResolved"], installed);
             assert_eq!(
                 row.get("cliVersionOk").and_then(Value::as_bool),
@@ -228,8 +232,13 @@ mod tests {
         assert!(!missing.contains_key("cliVersion"));
         assert!(
             !missing.contains_key("cliBundledVersion"),
-            "missing CLIs are not replaced"
+            "no outdated install to warn about"
         );
+        // A missing CLI runs from Intent's bundled package through npx.
+        assert_eq!(missing["hasNpxFallback"], true);
+        let mut installed = Map::new();
+        apply_version_fields(&mut installed, "codex", &requirement, Some(path), None);
+        assert!(!installed.contains_key("hasNpxFallback"));
     }
 
     #[test]

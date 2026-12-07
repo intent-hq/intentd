@@ -387,7 +387,10 @@ impl Drop for ActivationLease {
         let services = (*self.services).clone();
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn(async move { services.publish_activation_changes(changes).await });
+                // caller-binding: allow — a Drop guard publishing activation changes; binds no caller, as the runtime.spawn it replaces
+                intent_core::caller::spawn_detached_on(&runtime, async move {
+                    services.publish_activation_changes(changes).await;
+                });
             }
             Err(_) => {
                 tracing::debug!(agent = %self.agent_id, "no runtime; activation change events skipped");
@@ -439,7 +442,7 @@ mod tests {
         }
         // A provider that cannot carry settings is always current.
         let reg = ProfileActivation::default();
-        assert!(reg.is_current(&SettingsRead::resolved("auggie", None)));
+        assert!(reg.is_current(&SettingsRead::resolved("opencode", None)));
     }
 
     /// A chat turn's read is its live process's registration: stale once an
@@ -551,7 +554,7 @@ mod tests {
     fn other_providers_and_deleted_profiles_never_report_earlier_settings() {
         let reg = ProfileActivation::default();
         let a = AgentId::from("a-1");
-        assert!(reg.register(&ws(), &a, "auggie", "f1").is_none());
+        assert!(reg.register(&ws(), &a, "opencode", "f1").is_none());
         reg.register(&ws(), &a, "codex@pwork", "f1").unwrap();
         reg.saved_changed("pwork", Some("f2"));
         assert!(reg.uses_earlier_settings(&a));
@@ -580,7 +583,7 @@ mod tests {
             assert_eq!(reg.running_processes("pwork"), 0);
             assert!(!reg.uses_earlier_settings(&p));
             assert_eq!(reg.live_fingerprint(&d, base).as_deref(), Some(""));
-            assert_eq!(reg.live_fingerprint(&d, "auggie"), None);
+            assert_eq!(reg.live_fingerprint(&d, "opencode"), None);
         }
     }
 }

@@ -132,21 +132,39 @@ fn node_resolve(base: &str, rel: &str) -> PathBuf {
 /// path escape workspace containment (intent-hq/intent#3839). A root that is
 /// itself the filesystem root (all separators, e.g. `/`) is distinguished from
 /// the empty root: it legitimately contains every absolute path.
+///
+/// The comparison is per path component after lexical normalization of the
+/// root, so a Windows root stored with mixed separators
+/// (`C:\Users\me\Developer/repo`) still contains the `\`-joined resolved path;
+/// a raw string prefix rejected every path in such a workspace. Windows
+/// components compare ASCII case-insensitively, like the filesystem.
 fn is_within(root: &str, full: &Path) -> bool {
     if root.is_empty() {
         return false;
     }
-    let root = root.trim_end_matches(['/', '\\']);
-    if root.is_empty() {
+    if root.trim_end_matches(['/', '\\']).is_empty() {
         // Non-empty root that was all separators: the workspace is rooted at
         // the filesystem root, which contains any absolute resolved path.
         return full.is_absolute();
     }
-    let full = full.to_string_lossy();
-    match full.strip_prefix(root) {
-        Some(rest) => rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'),
-        None => false,
-    }
+    let root = normalize_lexical(Path::new(root));
+    let mut full_comps = full.components();
+    root.components().all(|r| {
+        full_comps
+            .next()
+            .is_some_and(|f| component_eq(r.as_os_str(), f.as_os_str()))
+    })
+}
+
+#[cfg(windows)]
+fn component_eq(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+#[cfg(not(windows))]
+fn component_eq(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    a == b
 }
 
 /// Workspace-relative, forward-slash form of `path` for attribution rows:
@@ -371,6 +389,34 @@ pub fn write(root: &str, path: &str, content: &str) -> Result<Value> {
     Ok(json!({ "ok": true, "path": path, "size": size }))
 }
 
+/// `file_create_bytes`: create a new file with bytes that need not be
+/// UTF-8; `size` is the byte length. Never overwrites: an existing file or
+/// link at `path` fails with `file-exists:` and is left as it was.
+pub fn create_bytes(root: &str, path: &str, content: &[u8]) -> Result<Value> {
+    use std::io::Write as _;
+    let full = resolve_within(root, path)?;
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent).map_err(|e: std::io::Error| io_err(&e))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&full)
+        .map_err(|e: std::io::Error| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                Error::InvalidParams(format!("{FILE_EXISTS_CODE}: {path} already exists"))
+            } else {
+                io_err(&e)
+            }
+        })?;
+    file.write_all(content)
+        .map_err(|e: std::io::Error| io_err(&e))?;
+    Ok(json!({ "ok": true, "path": path, "size": content.len() }))
+}
+
+/// The message code [`create_bytes`] gives an existing file.
+pub const FILE_EXISTS_CODE: &str = "file-exists";
+
 /// Reduce a client-supplied attachment file name to a safe basename: keep
 /// only the final path component (either separator style), then drop any
 /// remaining `..`/`.`/empty outcome. `None` when nothing usable is left.
@@ -498,7 +544,10 @@ pub(crate) fn place_attachment(
 
     let size = match source {
         AttachmentSource::Bytes(bytes) => {
-            std::fs::write(&full, bytes).map_err(|e: std::io::Error| io_err(&e))?;
+            std::fs::write(&full, bytes).map_err(|e: std::io::Error| {
+                let _ = std::fs::remove_file(&full);
+                io_err(&e)
+            })?;
             bytes.len() as u64
         }
         // The stat above classified the common cases; this residual arm
@@ -1459,6 +1508,23 @@ mod tests {
         assert!(!escape_dir.exists());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_mixed_separator_root_contains_its_files() {
+        let root = r"C:\Users\me\Developer/anticheat";
+        assert!(is_within(root, &node_resolve(root, "README.md")));
+        assert!(is_within(root, &node_resolve(root, "src/main.rs")));
+        assert!(is_within(
+            root,
+            Path::new(r"c:\users\me\developer\anticheat")
+        ));
+        assert!(!is_within(root, &node_resolve(root, "../other/x")));
+        assert!(!is_within(
+            root,
+            Path::new(r"C:\Users\me\Developer\anticheat-escape\x")
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
     fn filesystem_root_workspace_is_not_rejected() {
@@ -1915,5 +1981,26 @@ mod tests {
         let s = stat(&root, "file-link.txt").unwrap();
         assert_eq!(s["isSymlink"], json!(true));
         assert_eq!(s["isFile"], json!(true));
+    }
+
+    #[test]
+    fn create_bytes_writes_new_files_and_never_overwrites() {
+        let t = TempRoot::new();
+        let root = t.root();
+        let out = create_bytes(&root, "apps/x/icon.png", &[0x89, b'P', 0xff]).unwrap();
+        assert_eq!(out["size"], json!(3));
+        assert_eq!(
+            std::fs::read(t.path.join("apps/x/icon.png")).unwrap(),
+            [0x89, b'P', 0xff]
+        );
+        let err = create_bytes(&root, "apps/x/icon.png", b"new").unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidParams(m) if m.starts_with("file-exists: apps/x/icon.png")),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read(t.path.join("apps/x/icon.png")).unwrap(),
+            [0x89, b'P', 0xff]
+        );
     }
 }

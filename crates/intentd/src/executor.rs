@@ -12,7 +12,7 @@
 //! queued. Providers resolve exactly as a local agent's do. Remote agents
 //! never get workspace or agent rows in this daemon's store.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -76,28 +76,27 @@ pub(crate) trait MachineReport: Send + Sync {
     /// is cheap to know, keeping what was observed of the others. Never
     /// blocks for long.
     fn reconcile(&self);
-    /// The providers switched off in the machine's own `providers.enabled`,
-    /// read from the current settings. Never blocks for long.
+    /// The providers the machine's own settings turn off, read from the
+    /// current settings. Never blocks for long.
     fn disabled_providers(&self) -> Vec<String>;
 }
 
-/// The machine's `providers.enabled` as the capabilities report last
-/// followed it. The loop compares values rather than reading a settings
-/// change's paths: the settings watch keeps only the newest change, and a
-/// change seen while the loop could not act must still be reported.
-pub(crate) struct EnabledWatch(Option<std::collections::BTreeMap<String, bool>>);
+/// The providers the machine's settings turn off, as the capabilities report
+/// last followed them. The loop compares the effective set rather than
+/// reading a settings change's paths: the settings watch keeps only the
+/// newest change, a change seen while the loop could not act must still be
+/// reported, and a `model.defaultProvider` change can turn an unset provider
+/// on or off.
+pub(crate) struct EnabledWatch(Vec<String>);
 
 impl EnabledWatch {
-    pub(crate) fn new(current: Option<std::collections::BTreeMap<String, bool>>) -> Self {
+    pub(crate) fn new(current: Vec<String>) -> Self {
         Self(current)
     }
 
     /// Whether `current` differs from what the report last followed; if so,
     /// it is what the report follows from now on.
-    pub(crate) fn take_change(
-        &mut self,
-        current: Option<std::collections::BTreeMap<String, bool>>,
-    ) -> bool {
+    pub(crate) fn take_change(&mut self, current: Vec<String>) -> bool {
         if current == self.0 {
             return false;
         }
@@ -128,9 +127,10 @@ pub(crate) fn reconcile_providers(
 /// What the executor service is built from.
 pub(crate) struct ExecutorDeps {
     pub data_dir: PathBuf,
-    /// The base of the agents' work dirs ([`storage::work_base`]); `None`
-    /// keeps their homes in the data dir.
-    pub work_base: Option<PathBuf>,
+    /// Resolves the base of the agents' and workspace homes' work dirs
+    /// (`remoteAgents.workDir` / `INTENTD_EXECUTOR_WORK_DIR` / `~/.intentd/w`);
+    /// returning `Ok(None)` keeps checkouts in the data dir.
+    pub work_base: storage::WorkBaseResolver,
     /// This daemon's id: a bind must name it as `nodeId`.
     pub node_id: String,
     pub admission: Arc<dyn Admission>,
@@ -149,7 +149,33 @@ pub(crate) struct ExecutorDeps {
     /// The daemon's link traffic capture: every backend's link is recorded
     /// in it while the owner captures.
     pub link_traffic: Option<Arc<LinkTraffic>>,
+    /// Samples the host's CPU and memory for the report's `resources`.
+    pub resources: HostSample,
 }
+
+/// Samples the whole host's CPU and memory use; `None` where the platform
+/// reports none.
+pub(crate) type HostSample =
+    Arc<dyn Fn() -> Option<intent_core::node_link::HostResources> + Send + Sync>;
+
+/// What the load watch last saw and reported.
+#[derive(Debug, Default)]
+pub(crate) struct LoadState {
+    /// The running-agent count the previous check saw.
+    pub count: Option<u32>,
+    /// Whether the previous check's report would refuse a launch.
+    pub refuses: bool,
+    /// The resources the last push carried.
+    pub reported: Option<intent_core::node_link::HostResources>,
+    /// When the last push went out.
+    pub pushed_at: Option<std::time::Instant>,
+}
+
+/// Points CPU or memory use must move by before a resources-only push.
+const RESOURCES_THRESHOLD: u8 = 5;
+
+/// The shortest gap between two pushes made for resources alone.
+const RESOURCES_PUSH_GAP: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Reads the active executor credentials.
 pub(crate) type ActiveCredentials = Arc<
@@ -192,9 +218,19 @@ pub(crate) struct ExecutorService {
     platform: AgentPlatform,
     make_checkouts: MakeCheckouts,
     backends: Mutex<HashMap<ExecutorCredentialId, Backend>>,
+    /// Legacy work bases that startup migration could not durably persist into
+    /// `<root>/legacy-work-bases` (e.g. temporarily read-only/full metadata dir),
+    /// keyed by credential id so `open_backend` and `remove_storage` retain them.
+    retained_legacy_bases: Mutex<HashMap<ExecutorCredentialId, Vec<PathBuf>>>,
     accepted: mpsc::UnboundedSender<(ExecutorCredential, NodeConnection)>,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     refresher: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Pushes the report when the running-agent count changes.
+    load_watch: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The host's latest CPU and memory sample, for the report.
+    resources: Mutex<Option<intent_core::node_link::HostResources>>,
+    /// What the load watch last saw and pushed.
+    load: Mutex<LoadState>,
     /// Revoked backends being stopped; shutdown waits for them, so a
     /// backend taken out of `backends` is never abandoned half-stopped.
     stopping: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -241,9 +277,13 @@ impl ExecutorService {
             platform,
             make_checkouts,
             backends: Mutex::new(HashMap::new()),
+            retained_legacy_bases: Mutex::new(HashMap::new()),
             accepted: tx,
             worker: Mutex::new(None),
             refresher: Mutex::new(None),
+            load_watch: Mutex::new(None),
+            resources: Mutex::new(None),
+            load: Mutex::new(LoadState::default()),
             stopping: Mutex::new(Vec::new()),
             #[cfg(test)]
             revoke_pause: Mutex::new(None),
@@ -251,6 +291,9 @@ impl ExecutorService {
         // caller-binding: allow — the executor service's own connection worker
         let worker = tokio::spawn(serve_connections(Arc::downgrade(&service), rx, revocations));
         *lock(&service.worker) = Some(worker);
+        // caller-binding: allow — the executor service's own load watch
+        let load_watch = tokio::spawn(watch_load(Arc::downgrade(&service)));
+        *lock(&service.load_watch) = Some(load_watch);
         // caller-binding: allow — one-time startup cleanup of revoked credentials' storage
         tokio::spawn({
             let service = Arc::downgrade(&service);
@@ -267,10 +310,14 @@ impl ExecutorService {
     /// work pushed before its backend's links close. Run it before the WSS
     /// listener stops, which closes those links.
     pub(crate) async fn shutdown(&self) {
-        let tasks: Vec<_> = [lock(&self.worker).take(), lock(&self.refresher).take()]
-            .into_iter()
-            .flatten()
-            .collect();
+        let tasks: Vec<_> = [
+            lock(&self.worker).take(),
+            lock(&self.refresher).take(),
+            lock(&self.load_watch).take(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         // Abort, then wait until each task has actually stopped: a poll
         // already running on another thread finishes first, so a worker
         // midway through `revoked()` has registered its stop before the
@@ -312,6 +359,13 @@ impl ExecutorService {
             intent_core::now_iso(),
         );
         capabilities.capacity = self.deps.admission.capacity();
+        capabilities.resources = {
+            let mut latest = lock(&self.resources);
+            if latest.is_none() {
+                *latest = (self.deps.resources)();
+            }
+            *latest
+        };
         capabilities.providers = self.deps.report.providers();
         // An id is never in both lists, even while the cached list has not
         // caught up with a settings change yet.
@@ -350,6 +404,64 @@ impl ExecutorService {
         }
     }
 
+    /// Sample the host, then push the report on every live backend link
+    /// when the running-agent count differs from the one the previous check
+    /// saw, when whether the report would refuse a launch flipped, or when CPU or memory moved [`RESOURCES_THRESHOLD`] points from
+    /// the last pushed sample and the last push is [`RESOURCES_PUSH_GAP`]
+    /// old, against what the links last got (the first bind's `welcome`
+    /// sets the baseline). Nothing is sampled or pushed while no link is
+    /// live; a change meanwhile is pushed at the next check with one.
+    pub(crate) async fn push_load_change(&self) {
+        let capacity = self.deps.admission.capacity();
+        let count = capacity.running_agents;
+        let refuses = capacity.refusal().is_some();
+        if !self.has_live_link() {
+            // Nothing to push to, and nothing to sample for: the next bind's
+            // `welcome` samples afresh and sets the baseline.
+            *lock(&self.resources) = None;
+            return;
+        }
+        let sample = (self.deps.resources)();
+        *lock(&self.resources) = sample;
+        let now = std::time::Instant::now();
+        let push = {
+            let mut state = lock(&self.load);
+            let flipped = std::mem::replace(&mut state.refuses, refuses) != refuses;
+            let Some(before) = state.count.replace(count) else {
+                state.reported = sample;
+                return;
+            };
+            let resources_moved = sample.is_some_and(|sample| {
+                sample.moved_from(state.reported.as_ref(), RESOURCES_THRESHOLD)
+            }) && state
+                .pushed_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= RESOURCES_PUSH_GAP);
+            let push = before != count || flipped || resources_moved;
+            if push {
+                state.reported = sample;
+                state.pushed_at = Some(now);
+            }
+            push
+        };
+        if push {
+            self.push_capabilities().await;
+        }
+    }
+
+    /// The load watch's state, for tests.
+    #[cfg(test)]
+    pub(crate) fn load_state(&self) -> std::sync::MutexGuard<'_, LoadState> {
+        lock(&self.load)
+    }
+
+    /// Whether any backend holds a live link to this machine.
+    fn has_live_link(&self) -> bool {
+        lock(&self.backends)
+            .values()
+            .flat_map(|backend| backend.links.iter())
+            .any(|link| !link.is_closed())
+    }
+
     /// Send the current report, unasked, on every live backend link.
     async fn push_capabilities(&self) {
         let links: Vec<NodeLink> = lock(&self.backends)
@@ -385,11 +497,16 @@ impl ExecutorService {
         let root = base.join(&credential.0);
         let id = credential.0.clone();
         let work_base = self.deps.work_base.clone();
+        let data_dir = self.deps.data_dir.clone();
+        let retained_legacy = self.retained_legacy_bases_for(credential)?;
         let storage = Arc::new(
             tokio::task::spawn_blocking(move || {
                 let socket = storage::git_socket_path(&base, &id, &storage::runtime_base())?;
                 Ok::<_, anyhow::Error>(
-                    Storage::open(&root, Some(socket))?.with_work_base(work_base.as_deref()),
+                    Storage::open(&root, Some(socket))?
+                        .with_work_base_resolver(work_base)
+                        .with_known_work_bases_dir(data_dir)
+                        .with_retained_legacy_bases(&retained_legacy),
                 )
             })
             .await??,
@@ -441,11 +558,11 @@ impl ExecutorService {
         // The live forge token for `intentd git-credential --node`
         // (nodeProtocol 15); the socket is the user's own.
         let forge = runner.forge_token();
+        // GitLab's (nodeProtocol 24) only for the held instance's host.
         let credential: HelperCredential = Arc::new(move |host: &str| {
-            (host == intent_core::node_link::FORGE_HOST_GITHUB)
-                .then(|| forge.get())
-                .flatten()
-                .map(intent_core::node_link::SecretValue::from)
+            forge
+                .credential(host)
+                .map(|(_, token)| intent_core::node_link::SecretValue::from(token))
         });
         // caller-binding: allow — machine-local git helper socket for one backend's agents
         let helpers = tokio::spawn(serve_helpers_with(
@@ -556,12 +673,44 @@ impl ExecutorService {
             .collect()
     }
 
+    /// Every linked backend's work here now (see [`RemoteWork`]).
+    pub(crate) fn work(&self) -> RemoteWork {
+        lock(&self.backends)
+            .values()
+            .map(|backend| backend.runner.work())
+            .fold(RemoteWork::default(), |sum, work| RemoteWork {
+                turns: sum.turns + work.turns,
+                scripts: sum.scripts + work.scripts,
+            })
+    }
+
     /// How many backends hold an open inbound link to this machine now.
     pub(crate) fn linked_backends(&self) -> usize {
         lock(&self.backends)
             .values()
             .filter(|backend| backend.links.iter().any(|link| !link.is_closed()))
             .count()
+    }
+
+    /// Legacy work bases retained for `credential`: in-memory unpersisted
+    /// bases for this credential plus any durable last-known runner work bases
+    /// recorded in `<data_dir>/executor-work-bases`. Propagates non-`NotFound`
+    /// read errors so callers fail closed instead of proceeding with an
+    /// incomplete base set.
+    fn retained_legacy_bases_for(
+        &self,
+        credential: &ExecutorCredentialId,
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        let mut bases = lock(&self.retained_legacy_bases)
+            .get(credential)
+            .cloned()
+            .unwrap_or_default();
+        for base in storage::read_known_work_bases(&self.deps.data_dir)? {
+            if !bases.contains(&base) {
+                bases.push(base);
+            }
+        }
+        Ok(bases)
     }
 
     /// Stop a revoked backend's agents and close its links, then (when
@@ -572,7 +721,12 @@ impl ExecutorService {
         let backend = lock(&self.backends).remove(credential);
         let root = (forget && storage::valid_id(&credential.0))
             .then(|| self.deps.data_dir.join(EXECUTOR_DIR).join(&credential.0));
-        let work_base = self.deps.work_base.clone();
+        let work_base = (self.deps.work_base)().ok().flatten();
+        let data_dir = self.deps.data_dir.clone();
+        let in_memory_retained = lock(&self.retained_legacy_bases)
+            .get(credential)
+            .cloned()
+            .unwrap_or_default();
         #[cfg(test)]
         if backend.is_some() {
             let pause = lock(&self.revoke_pause).take();
@@ -593,7 +747,7 @@ impl ExecutorService {
                 stop_backend(backend).await;
             }
             if let Some(root) = root {
-                remove_storage(root, work_base).await;
+                remove_storage(root, work_base, data_dir, in_memory_retained).await;
             }
         }));
     }
@@ -625,18 +779,51 @@ impl ExecutorService {
             if active.contains(&id) || lock(&self.backends).contains_key(&id) {
                 continue;
             }
+            let retained_legacy = match self.retained_legacy_bases_for(&id) {
+                Ok(bases) => bases,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "executor: cannot read known runner work bases; deferring inactive storage cleanup"
+                    );
+                    return;
+                }
+            };
             tracing::info!("executor: removing a revoked credential's storage");
-            remove_storage(base.join(name), self.deps.work_base.clone()).await;
+            remove_storage(
+                base.join(name),
+                (self.deps.work_base)().ok().flatten(),
+                self.deps.data_dir.clone(),
+                retained_legacy,
+            )
+            .await;
         }
     }
 }
 
 /// Remove a revoked credential's storage root. Its agents' homes go
-/// first; when one stays, the root (with the records naming them) stays
-/// too, for the next purge.
-async fn remove_storage(root: PathBuf, work_base: Option<PathBuf>) {
+/// first; when one stays — or when the durable known-work-bases recovery file
+/// cannot be read — the root (with the records naming them) stays too, for the
+/// next purge.
+async fn remove_storage(
+    root: PathBuf,
+    work_base: Option<PathBuf>,
+    data_dir: PathBuf,
+    mut retained_legacy_bases: Vec<PathBuf>,
+) {
     let removed = tokio::task::spawn_blocking(move || {
-        if !storage::remove_agent_homes(&root, work_base.as_deref()) {
+        let known_bases = storage::read_known_work_bases(&data_dir)
+            .map_err(|e| std::io::Error::other(format!("read known runner work bases: {e}")))?;
+        for base in known_bases {
+            if !retained_legacy_bases.contains(&base) {
+                retained_legacy_bases.push(base);
+            }
+        }
+        if !storage::remove_agent_homes_with_retained(
+            &root,
+            work_base.as_deref(),
+            &retained_legacy_bases,
+        ) {
             return Err(std::io::Error::other(
                 "an agent's home could not be removed",
             ));
@@ -759,11 +946,23 @@ impl ExecutorHost for ExecutorService {
             .map(|backend| backend.runner.running())
             .unwrap_or_default();
         let (hosts, tc_address) = self.deps.report.routes();
+        let capabilities = self.capabilities();
+        // The first welcome sets the baseline. A later one leaves it alone:
+        // the backends already bound may not have seen these values, so the
+        // next check pushes any change to every link.
+        {
+            let mut state = lock(&self.load);
+            if state.count.is_none() {
+                state.count = Some(capabilities.capacity.running_agents);
+                state.refuses = capabilities.capacity.refusal().is_some();
+                state.reported = capabilities.resources;
+            }
+        }
         LinkWelcome {
             protocol: 0,
             node_id: String::new(),
             running_agents,
-            capabilities: self.capabilities(),
+            capabilities,
             hosts,
             tc_address,
         }
@@ -794,6 +993,18 @@ impl ExecutorLiveness for ExecutorService {
     }
 }
 
+/// Other backends' work on this machine now. The idle update counts it as
+/// busy like local work: turns hold a staged restart, script runs hold it up
+/// to the script cap (intent-hq/intent#10372).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RemoteWork {
+    /// Remote agents' turns running.
+    pub(crate) turns: usize,
+    /// Machine command runs (never services): remote agents' and their
+    /// workspace homes'.
+    pub(crate) scripts: usize,
+}
+
 /// The executor host the daemon's listeners are built with before the
 /// service exists (the listener starts before the store is ready). Until
 /// the service is installed, `/node/*` is refused as disabled.
@@ -812,6 +1023,14 @@ impl ExecutorSlot {
         self.0
             .get()
             .map(|service| service.agent_roots())
+            .unwrap_or_default()
+    }
+
+    /// [`ExecutorService::work`]; none before the service is installed.
+    pub(crate) fn work(&self) -> RemoteWork {
+        self.0
+            .get()
+            .map(|service| service.work())
             .unwrap_or_default()
     }
 
@@ -899,6 +1118,9 @@ impl Scoped {
 }
 
 impl Admission for Scoped {
+    fn reclaim_idle(&self) -> intent_core::BoxFuture<'static, ()> {
+        self.admission.reclaim_idle()
+    }
     fn try_admit(
         &self,
         agent_id: &intent_core::AgentId,
@@ -918,6 +1140,10 @@ impl Admission for Scoped {
 pub(crate) struct RegistryAdmission(pub Arc<intent_services::AgentManager>);
 
 impl Admission for RegistryAdmission {
+    fn reclaim_idle(&self) -> intent_core::BoxFuture<'static, ()> {
+        let manager = self.0.clone();
+        Box::pin(async move { manager.reclaim_for_remote().await })
+    }
     fn try_admit(
         &self,
         agent_id: &intent_core::AgentId,
@@ -930,11 +1156,14 @@ impl Admission for RegistryAdmission {
     fn capacity(&self) -> intent_core::node_link::MachineCapacity {
         let registry = self.0.registry();
         let budget = registry.budget_status();
+        let (reclaimable_agents, host_memory_short) = registry.remote_capacity_facts();
         intent_core::node_link::MachineCapacity {
             running_agents: u32::try_from(registry.size()).unwrap_or(u32::MAX),
             agent_cap: u32::try_from(registry.cap()).unwrap_or(u32::MAX),
             charged_memory_bytes: budget.and_then(|(_, charged, _)| charged).unwrap_or(0),
             memory_budget_bytes: budget.map(|(bytes, _, _)| bytes),
+            reclaimable_agents,
+            host_memory_short,
         }
     }
 }
@@ -1351,6 +1580,26 @@ impl MachineLaunch for SettingsLaunch {
     }
 }
 
+/// How often the machine checks its running-agent count and samples its
+/// CPU and memory for a change to push: a burst of starts and stops costs
+/// at most one push per check.
+const LOAD_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Check the running-agent count every [`LOAD_POLL`] and push the report
+/// on every live backend link when it changed (node-link.md "Load pushed on
+/// change"), until the service is gone.
+async fn watch_load(service: std::sync::Weak<ExecutorService>) {
+    let mut tick = tokio::time::interval(LOAD_POLL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let Some(service) = service.upgrade() else {
+            return;
+        };
+        service.push_load_change().await;
+    }
+}
+
 /// How often the cached provider report is refreshed while a backend holds
 /// an active executor credential.
 const REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -1486,6 +1735,265 @@ pub(crate) struct DaemonParts<'a> {
     pub routes: Option<Arc<dyn intent_core::machines::MachineRoutesSource>>,
 }
 
+struct LegacyMigrationScan {
+    unpersisted: HashMap<ExecutorCredentialId, Vec<PathBuf>>,
+    scan_error: Option<String>,
+}
+
+/// Ensure legacy workspace homes under `bases` for every credential under
+/// `executor_dir` are migrated to pointer records or durably retained in
+/// `<root>/legacy-work-bases`.
+///
+/// Distinguishes an absent `executor_dir` (`NotFound`, empty result) from I/O
+/// or permission errors during enumeration: any `read_dir`, entry, or
+/// `file_type` error sets `scan_error` and preserves all unseen entries from
+/// `extra_by_cred` so callers fail closed instead of dropping unresolved
+/// credentials.
+fn migrate_executor_legacy_homes(
+    executor_dir: &std::path::Path,
+    bases: &[PathBuf],
+    extra_by_cred: &HashMap<ExecutorCredentialId, Vec<PathBuf>>,
+) -> LegacyMigrationScan {
+    let entries = match std::fs::read_dir(executor_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return LegacyMigrationScan {
+                unpersisted: HashMap::new(),
+                scan_error: None,
+            };
+        }
+        Err(error) => {
+            return LegacyMigrationScan {
+                unpersisted: extra_by_cred.clone(),
+                scan_error: Some(format!(
+                    "could not read executor metadata directory {}: {error}",
+                    executor_dir.display()
+                )),
+            };
+        }
+    };
+    let mut unpersisted: HashMap<ExecutorCredentialId, Vec<PathBuf>> = HashMap::new();
+    let mut seen_creds: HashSet<ExecutorCredentialId> = HashSet::new();
+    let mut scan_error: Option<String> = None;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                scan_error.get_or_insert_with(|| {
+                    format!(
+                        "could not read entry in executor metadata directory {}: {error}",
+                        executor_dir.display()
+                    )
+                });
+                continue;
+            }
+        };
+        let file_type = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) => {
+                scan_error.get_or_insert_with(|| {
+                    format!(
+                        "could not inspect executor metadata entry {}: {error}",
+                        entry.path().display()
+                    )
+                });
+                continue;
+            }
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !storage::valid_id(&name) {
+            continue;
+        }
+        let root = entry.path();
+        let cred_id = ExecutorCredentialId::from(name);
+        seen_creds.insert(cred_id.clone());
+        let mut cred_bases = bases.to_vec();
+        if let Some(extras) = extra_by_cred.get(&cred_id) {
+            for base in extras {
+                if !cred_bases.contains(base) {
+                    cred_bases.push(base.clone());
+                }
+            }
+        }
+        for base in &cred_bases {
+            if storage::migrate_legacy_homes_in_base(&root, base)
+                == storage::LegacyMigration::RetentionFailed
+            {
+                unpersisted
+                    .entry(cred_id.clone())
+                    .or_default()
+                    .push(base.clone());
+            }
+        }
+    }
+    if scan_error.is_some() {
+        for (cred_id, extra_bases) in extra_by_cred {
+            if !seen_creds.contains(cred_id) {
+                unpersisted
+                    .entry(cred_id.clone())
+                    .or_default()
+                    .extend(extra_bases.iter().cloned());
+            }
+        }
+    }
+    LegacyMigrationScan {
+        unpersisted,
+        scan_error,
+    }
+}
+
+fn persist_known_work_bases(
+    data_dir: &std::path::Path,
+    active_base: Option<&PathBuf>,
+    preserve_on_scan_error: &[PathBuf],
+    scan: &LegacyMigrationScan,
+) {
+    let mut to_keep: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |base: &PathBuf| {
+        if !to_keep.contains(base) {
+            to_keep.push(base.clone());
+        }
+    };
+    if let Some(active) = active_base {
+        push_unique(active);
+    }
+    if scan.scan_error.is_some() {
+        for base in preserve_on_scan_error {
+            push_unique(base);
+        }
+    }
+    for bases in scan.unpersisted.values() {
+        for base in bases {
+            push_unique(base);
+        }
+    }
+    if let Err(error) = storage::write_known_work_bases(data_dir, &to_keep) {
+        tracing::warn!(%error, "executor: could not persist known runner work bases");
+    }
+}
+
+/// Startup legacy-home migration across the default `~/.intentd/w`, the boot
+/// `remoteAgents.workDir`, and any durable last-known work bases recorded in
+/// `<data_dir>/executor-work-bases`. Updates `<data_dir>/executor-work-bases`
+/// so external on-disk edits to `config.toml` (including rejected reloads
+/// followed by a restart) still recover legacy homes from the prior base.
+fn startup_migrate_executor_legacy_homes(
+    data_dir: &std::path::Path,
+    default_base: Option<PathBuf>,
+    boot_base: Option<&std::path::Path>,
+) -> HashMap<ExecutorCredentialId, Vec<PathBuf>> {
+    let executor_dir = data_dir.join(EXECUTOR_DIR);
+    let known_bases = match storage::read_known_work_bases(data_dir) {
+        Ok(bases) => Some(bases),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "executor: could not read known runner work bases at startup; \
+                 preserving existing recovery file untouched"
+            );
+            None
+        }
+    };
+    let boot_owned = boot_base.map(std::path::Path::to_path_buf);
+    let mut bases: Vec<PathBuf> = Vec::new();
+    for candidate in default_base
+        .into_iter()
+        .chain(boot_owned.iter().cloned())
+        .chain(known_bases.iter().flatten().cloned())
+    {
+        if !bases.contains(&candidate) {
+            bases.push(candidate);
+        }
+    }
+    let scan = migrate_executor_legacy_homes(&executor_dir, &bases, &HashMap::new());
+    if let Some(error) = &scan.scan_error {
+        tracing::warn!(
+            %error,
+            "executor: incomplete legacy workspace home scan at startup; retaining known work bases"
+        );
+    }
+    if let Some(known_bases) = &known_bases {
+        persist_known_work_bases(data_dir, boot_owned.as_ref(), known_bases, &scan);
+    }
+    scan.unpersisted
+}
+
+/// Guard a `remoteAgents.workDir` change: before persisting or adopting a new
+/// work directory, ensure every credential's legacy workspace homes under the
+/// old work directory (and any previously known/unpersisted bases) are durably
+/// tracked on disk. Fails closed on incomplete credential enumeration or if
+/// any credential still hits `RetentionFailed`, preserving durable
+/// last-known-base recovery in `<data_dir>/executor-work-bases` for external
+/// on-disk `config.toml` edits followed by a restart.
+fn guard_runner_work_dir_change(
+    data_dir: &std::path::Path,
+    retained_legacy_bases: &Mutex<HashMap<ExecutorCredentialId, Vec<PathBuf>>>,
+    home: Option<&std::path::Path>,
+    old: &intent_services::SettingsSnapshot,
+    new: &intent_services::SettingsSnapshot,
+) -> intent_core::Result<()> {
+    let old_base = intent_services::try_runner_work_dir(old, home);
+    let new_base = intent_services::resolve_runner_work_dir(new, home)?;
+    if old_base == new_base {
+        return Ok(());
+    }
+    let executor_dir = data_dir.join(EXECUTOR_DIR);
+    let known_bases = storage::read_known_work_bases(data_dir).map_err(|error| {
+        intent_core::Error::Internal(format!(
+            "cannot change remoteAgents.workDir while reading known runner work bases fails \
+             ({error}); ensure executor recovery metadata is readable and retry"
+        ))
+    })?;
+    let mut bases = Vec::new();
+    if let Some(base) = home
+        .filter(|h| h.is_absolute())
+        .map(|h| h.join(".intentd").join("w"))
+    {
+        bases.push(base);
+    }
+    if let Some(base) = &old_base {
+        if !bases.contains(base) {
+            bases.push(base.clone());
+        }
+    }
+    for base in &known_bases {
+        if !bases.contains(base) {
+            bases.push(base.clone());
+        }
+    }
+    let existing = lock(retained_legacy_bases).clone();
+    let scan = migrate_executor_legacy_homes(&executor_dir, &bases, &existing);
+    (*lock(retained_legacy_bases)).clone_from(&scan.unpersisted);
+    if let Some(error) = &scan.scan_error {
+        persist_known_work_bases(data_dir, old_base.as_ref(), &bases, &scan);
+        return Err(intent_core::Error::Internal(format!(
+            "cannot change remoteAgents.workDir while scanning executor metadata fails \
+             ({error}); ensure executor metadata storage is readable and retry"
+        )));
+    }
+    if let Some((cred, failed_bases)) = scan.unpersisted.iter().next() {
+        persist_known_work_bases(data_dir, old_base.as_ref(), &known_bases, &scan);
+        let base_list = failed_bases
+            .iter()
+            .map(|b| b.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(intent_core::Error::Internal(format!(
+            "cannot change remoteAgents.workDir while legacy workspace homes for credential {} \
+             under {base_list} cannot be durably tracked; ensure executor metadata storage is \
+             writable and retry",
+            cred.0
+        )));
+    }
+    persist_known_work_bases(data_dir, new_base.as_ref(), &known_bases, &scan);
+    Ok(())
+}
+
 /// Start the executor service, install it behind the listeners' slot and
 /// report its live state to `executor.list`. A failure leaves the link
 /// refused as disabled and is logged; the daemon keeps running.
@@ -1517,10 +2025,14 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
     let service = match ExecutorService::start(
         ExecutorDeps {
             data_dir: parts.data_dir.to_owned(),
-            work_base: storage::work_base(
-                std::env::var_os(storage::WORK_DIR_ENV).as_deref(),
-                machine_home().as_deref(),
-            ),
+            work_base: {
+                let settings = parts.settings.clone();
+                Arc::new(move || {
+                    let snapshot = settings.snapshot();
+                    intent_services::resolve_runner_work_dir(&snapshot, machine_home().as_deref())
+                        .map_err(|e| anyhow::anyhow!("{e}"))
+                })
+            },
             node_id,
             admission: Arc::new(RegistryAdmission(parts.manager.clone())),
             launch: Arc::new(SettingsLaunch(
@@ -1532,6 +2044,7 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
             report: report.clone(),
             executable,
             link_traffic: Some(parts.services.link_traffic().clone()),
+            resources: Arc::new(intent_services::host_resources::sample_host),
             active_credentials: {
                 let store = parts.services.store().clone();
                 Arc::new(move || {
@@ -1567,7 +2080,12 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
         let service = Arc::downgrade(&service);
         let registry = parts.settings.clone();
         let mut settings = registry.subscribe();
-        let enabled_now = move || registry.snapshot().effective.providers.enabled.clone();
+        let enabled_now = move || {
+            intent_services::feature_api::provider_enablement::ProviderEnablement::of(
+                &registry.snapshot().effective,
+            )
+            .disabled_provider_ids()
+        };
         let mut enabled = EnabledWatch::new(enabled_now());
         async move {
             let mut tick = tokio::time::interval(REPORT_POLL);
@@ -1616,6 +2134,46 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
         }
     });
     *lock(&service.refresher) = Some(refresher);
+    // Migrate any pre-pointer workspace homes under the default `~/.intentd/w`,
+    // the boot work dir, and any previously recorded work bases into
+    // `<root>/homes/<homeId>/home` pointers before any live or external
+    // `remoteAgents.workDir` change can strand them, and guard future
+    // `remoteAgents.workDir` changes so `config.toml` is never updated while
+    // any legacy base exists only in memory or credential enumeration fails.
+    {
+        let data_dir = parts.data_dir.to_path_buf();
+        let default_base = machine_home()
+            .filter(|h| h.is_absolute())
+            .map(|h| h.join(".intentd").join("w"));
+        let boot_base = (service.deps.work_base)().ok().flatten();
+        if let Ok(unpersisted) = tokio::task::spawn_blocking(move || {
+            startup_migrate_executor_legacy_homes(&data_dir, default_base, boot_base.as_deref())
+        })
+        .await
+        {
+            if !unpersisted.is_empty() {
+                *lock(&service.retained_legacy_bases) = unpersisted;
+            }
+        }
+    }
+    {
+        let data_dir = parts.data_dir.to_path_buf();
+        let guard_service = Arc::downgrade(&service);
+        let _ = parts
+            .settings
+            .install_runner_work_dir_guard(Arc::new(move |old, new| {
+                let Some(service) = guard_service.upgrade() else {
+                    return Ok(());
+                };
+                guard_runner_work_dir_change(
+                    &data_dir,
+                    &service.retained_legacy_bases,
+                    machine_home().as_deref(),
+                    old,
+                    new,
+                )
+            }));
+    }
     parts.slot.install(service.clone());
     parts.services.attach_executor_liveness(parts.slot.clone());
     Some(service)

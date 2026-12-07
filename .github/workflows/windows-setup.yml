@@ -2,6 +2,11 @@ name: Windows setup regression
 
 on:
   workflow_dispatch:
+    inputs:
+      local_whisper:
+        description: Also prove local Whisper (MSVC whisper.cpp build, tiny model, real speech)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -73,3 +78,55 @@ jobs:
           name: setup-headless-pr-windows
           path: setup-headless-evidence
           if-no-files-found: error
+
+  # Pre-merge proof for local Whisper changes (vendor/whisper-rs-sys,
+  # crates/intent-voice): Windows never runs on pull_request, so dispatch
+  # this on the PR branch with local_whisper=true. The post-merge `windows`
+  # job in ci.yml runs the same script.
+  local-whisper:
+    if: github.event_name == 'workflow_dispatch' && inputs.local_whisper
+    needs: [runner-route]
+    # Both MSVC C runtimes: dynamic (/MD, plain cargo and the post-merge
+    # proof) and static (/MT, what cargo-dist ships with msvc-crt-static).
+    strategy:
+      fail-fast: false
+      matrix:
+        crt: [dynamic, static]
+    name: Local Whisper (${{ matrix.crt }} CRT)
+    runs-on: ${{ fromJSON(needs.runner-route.outputs.runners || '{}')['gh-windows-16x'] || fromJSON('["warp-windows-2022-x64-16x"]') }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: actions/checkout@v7
+      - name: Put Git Bash first on PATH
+        shell: cmd
+        run: echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
+      - name: Resolve pinned Rust channel
+        id: toolchain
+        run: |
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16 (PR 187 env-passed inputs, PR 186 install retry)
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          targets: x86_64-pc-windows-msvc
+      - name: Configure the self-hosted compiler cache
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
+      - name: Local Whisper proof (tiny model, real speech)
+        run: python3 -I -B scripts/local-whisper-proof.py --target x86_64-pc-windows-msvc ${{ matrix.crt == 'static' && '--crt-static' || '' }}

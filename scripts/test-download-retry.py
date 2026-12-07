@@ -402,6 +402,8 @@ PYTHON_DOWNLOADERS = {
     'scripts/setup-sccache.py': 'download_retry.retrying(',
     'scripts/prepare-acp-callback-fixture.py': 'download_retry.retrying(',
     'scripts/provider_cli_metadata.py': 'download_retry.retrying(',
+    'scripts/ensure-cmake.py': 'download_retry.retrying(',
+    'scripts/local-whisper-proof.py': 'download_retry.retrying(',
     # Local/offline-first corpus check with its own two-attempt loop.
     'scripts/check-provider-error-corpus.py': 'for attempt in range(2):',
 }
@@ -410,7 +412,9 @@ WGET_HELPER_LINES = ('if wget -qO "$2" "$1" 2>/dev/null; then', 'wget -qO "$2" "
 # Workflows whose Windows leg runs cargo-dist's planned `irm | iex` installer
 # once: installer.ps1 ends in `exit 1`, so a retry needs each attempt in a
 # child pwsh process; left for a follow-up exercised on a Windows runner.
-KNOWN_SINGLE_SHOT_WINDOWS = ('v-release.yml', 'release-cache.yml')
+# release-build-check.yml carries the step from the shared daemon job, but its
+# PR matrix has no Windows leg.
+KNOWN_SINGLE_SHOT_WINDOWS = ('v-release.yml', 'release-cache.yml', 'release-build-check.yml')
 # Known single-shot downloads left for a follow-up, with the reason.
 KNOWN_SINGLE_SHOT = {
     # User-facing Windows installer; its retry needs Windows/Pester coverage.

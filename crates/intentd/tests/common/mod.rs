@@ -12,8 +12,9 @@
 pub mod claude_npx;
 #[cfg(unix)]
 pub mod codex_npx;
+pub mod fake_relay;
 pub mod submodule_repo;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod uds_exchange;
 
 use std::fmt::Write as _;
@@ -120,29 +121,36 @@ fn force_hermetic_root_guard() {
     // jiti honors this boolean env (`_booleanEnv("JITI_FS_CACHE", ...)`), so
     // disabling the fs cache keeps the TMPDIR root clean after e2e suites.
     std::env::set_var("JITI_FS_CACHE", "false");
+    // In-process forge clients and every child the suite spawns go through a
+    // dead proxy; `hermetic_fixture_identity` re-applies it to daemon
+    // commands built with `env_clear()`.
+    intentd_test_support::block_test_egress();
 }
 
-/// Apply the timeout multiplier from the environment for coverage
-/// instrumentation: delegates to [`intentd_test_support::test_timeout`]
-/// (`INTENTD_TEST_TIMEOUT_MULTIPLIER`, defaults to 1.0, never below 1.0,
-/// capped at 20x, saturating to `Duration::MAX`).
+/// [`intentd_test_support::test_timeout`]: `base` stretched by
+/// `INTENTD_TEST_TIMEOUT_MULTIPLIER` (3 under coverage) and capped at
+/// [`intentd_test_support::STEP_CEILING`], below nextest's kill.
 pub fn test_timeout(base: Duration) -> Duration {
     intentd_test_support::test_timeout(base)
 }
 
 /// Shared budget for waiting on daemon startup (UDS/socket ready): 60s base,
-/// scaled by `INTENTD_TEST_TIMEOUT_MULTIPLIER`. The generous budget absorbs
-/// coverage-instrumented startup on oversubscribed CI runners.
+/// scaled by `INTENTD_TEST_TIMEOUT_MULTIPLIER` and capped below nextest's
+/// kill ([`intentd_test_support::test_timeout`]). The generous budget
+/// absorbs coverage-instrumented startup on oversubscribed CI runners; the
+/// cap makes a daemon that never comes up fail with this helper's message
+/// instead of a bare nextest "timed out" (intentd#3972). Every scaled budget
+/// in `common` is capped the same way (`shared_budget_lint`).
 pub fn daemon_startup_timeout() -> Duration {
-    test_timeout(Duration::from_secs(60))
+    intentd_test_support::test_timeout(Duration::from_secs(60))
 }
 
 /// Shared budget for one RPC/frame read against a live daemon — UDS
 /// `read_line` responses, WSS `ws.next()` responses/events. Delegates to
-/// [`daemon_startup_timeout`] (60s base, scaled by
-/// `INTENTD_TEST_TIMEOUT_MULTIPLIER`): the bound only guards against hangs —
-/// a healthy daemon answers in milliseconds — while absorbing CPU contention
-/// when the parallel suite saturates the machine (intent-hq/monorepo#615).
+/// [`daemon_startup_timeout`] (60s base, scaled and capped): the bound only
+/// guards against hangs — a healthy daemon answers in milliseconds — while
+/// absorbing CPU contention when the parallel suite saturates the machine
+/// (intent-hq/monorepo#615).
 pub fn rpc_read_timeout() -> Duration {
     daemon_startup_timeout()
 }
@@ -222,7 +230,11 @@ const RETAINED_LOG_TAIL_LINES: usize = 200;
 /// `catch_unwind`-guarded handler panics on a current-thread runtime) hold a
 /// [`suppress_failure_retention`] guard across that window or they leave a
 /// `failed-*` dir behind on every passing run.
+///
+/// A test killed for running too long never reaches the hook, so `dir` is
+/// also listed for `make test-stress` ([`intentd_test_support::record_test_tempdir`]).
 pub fn register_for_failure_retention(dir: &Path) {
+    intentd_test_support::record_test_tempdir(dir);
     RETENTION_HOOK.call_once(install_retention_panic_hook);
     if let Ok(mut registry) = RETENTION_REGISTRY.lock() {
         registry.retain(|(_, path)| path.exists());
@@ -354,10 +366,10 @@ fn retained_dir_report(test: &str, original: &Path, retained: &Path) -> String {
 
 /// Return a unique, hermetic workspaces root under the OS temp dir.
 ///
-/// In-process integration tests must chain
-/// `.with_workspaces_root(root.path().to_path_buf())` onto every
-/// `Services::new_isolated(...)` so tests never resolve the real `~/intent/workspaces`.
-/// The returned `TempDir` guard must be held for the full test lifetime: it
+/// `Services::new_isolated(...)` already roots workspaces in its own scratch
+/// dir; chain `.with_workspaces_root(root.path().to_path_buf())` when a test
+/// needs to know the root or share it with a spawned daemon. The returned
+/// `TempDir` guard must be held for the full test lifetime: it
 /// removes the tree on drop (including on panic), so dropping it early would
 /// let the services layer recreate — and leak — the root. Set
 /// `INTENTD_TEST_KEEP_TMP` (non-empty) to keep the dir for debugging.
@@ -398,10 +410,10 @@ pub fn registry_with_default_provider(
 /// Wait until a freshly spawned `intentd serve` child serves application RPCs on
 /// its UDS `socket`, budgeted by [`daemon_startup_timeout`]. Fails fast —
 /// panicking with the daemon log — if the child exits before listening, so
-/// tests don't keep polling a dead daemon for the full window. Unix-only
-/// (UDS); gated so test binaries without `#![cfg(unix)]` still compile
-/// `common` on non-Unix targets and keep the ctor guard.
-#[cfg(unix)]
+/// tests don't keep polling a dead daemon for the full window. Unix (UDS)
+/// and Windows (the named pipe for `socket`); gated so test binaries still
+/// compile `common` on other targets and keep the ctor guard.
+#[cfg(any(unix, windows))]
 pub async fn await_daemon_listening(
     child: &mut std::process::Child,
     socket: &Path,
@@ -527,6 +539,20 @@ fn log_tail_section(path: &Path, max_lines: usize) -> String {
     )
 }
 
+/// Panic for a nested single-test run (`claude_npx`, `codex_npx`, the
+/// `wss_integration` import test) still running at
+/// [`intentd_test_support::TEST_BUDGET`]. The nested run has no whole-test
+/// deadline of its own, so a stall after setup can reach this bound before
+/// its capped step fails; the log tail shows the last step.
+#[track_caller]
+pub fn nested_run_timed_out(test_name: &str, log_path: &Path) -> ! {
+    panic!(
+        "isolated run of {test_name} still running after {:?}; it is killed now{}",
+        intentd_test_support::TEST_BUDGET,
+        log_tail_section(log_path, RETAINED_LOG_TAIL_LINES)
+    )
+}
+
 /// Poll `system.status` over the daemon's UDS control socket until the WSS
 /// listener is bound — i.e. the response carries `result.port` — and return
 /// that full JSON-RPC response (intent-hq/monorepo#559). The UDS socket can
@@ -541,7 +567,7 @@ fn log_tail_section(path: &Path, max_lines: usize) -> String {
 /// it additionally dumps the log tail on timeout (monorepo#1051).
 #[cfg(unix)]
 pub async fn await_wss_status(socket: &Path) -> serde_json::Value {
-    await_wss_status_impl(socket, None).await
+    await_wss_status_impl(socket, None, daemon_startup_timeout()).await
 }
 
 /// [`await_wss_status`] variant that also surfaces the tail of the daemon
@@ -549,14 +575,17 @@ pub async fn await_wss_status(socket: &Path) -> serde_json::Value {
 /// attributable from the failure output alone (monorepo#1051).
 #[cfg(unix)]
 pub async fn await_wss_status_logged(socket: &Path, log_path: &Path) -> serde_json::Value {
-    await_wss_status_impl(socket, Some(log_path)).await
+    await_wss_status_impl(socket, Some(log_path), daemon_startup_timeout()).await
 }
 
 #[cfg(unix)]
-async fn await_wss_status_impl(socket: &Path, log_path: Option<&Path>) -> serde_json::Value {
-    let budget = daemon_startup_timeout();
+async fn await_wss_status_impl(
+    socket: &Path,
+    log_path: Option<&Path>,
+    budget: Duration,
+) -> serde_json::Value {
     let deadline = tokio::time::Instant::now() + budget;
-    let rpc_budget = test_timeout(Duration::from_secs(5));
+    let rpc_budget = intentd_test_support::test_timeout(Duration::from_secs(5));
     let mut backoff = Duration::from_millis(25);
     let mut attempts: u32 = 0;
     let mut last: String;
@@ -617,7 +646,7 @@ pub async fn await_wss_stopped_logged(socket: &Path, log_path: &Path) {
 async fn await_wss_stopped_impl(socket: &Path, log_path: Option<&Path>) {
     let budget = daemon_startup_timeout();
     let deadline = tokio::time::Instant::now() + budget;
-    let rpc_budget = test_timeout(Duration::from_secs(5));
+    let rpc_budget = intentd_test_support::test_timeout(Duration::from_secs(5));
     let mut backoff = Duration::from_millis(25);
     let mut attempts: u32 = 0;
     let mut last: String;
@@ -669,10 +698,14 @@ pub fn hermetic_serve_command(data_dir: &Path) -> std::process::Command {
 pub fn hermetic_serve_command_fixed_port(data_dir: &Path) -> std::process::Command {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_intentd"));
     // A sandbox daemon's shell may export the user-tier relocation; fixtures
-    // own their user tier through HOME.
+    // own their user tier through HOME. An exported config path or Postgres
+    // URL would point the fixture at the host's `config.toml` or make every
+    // non-orchestrator fixture refuse to start; a test sets either itself.
     cmd.arg("serve")
         .env("INTENTD_DATA_DIR", data_dir)
-        .env_remove("INTENTD_USER_SPECIALISTS_DIR");
+        .env_remove("INTENTD_USER_SPECIALISTS_DIR")
+        .env_remove("INTENTD_CONFIG")
+        .env_remove("INTENTD_POSTGRES_URL");
     hermetic_fixture_identity(&mut cmd, data_dir);
     cmd
 }
@@ -685,12 +718,19 @@ pub fn hermetic_serve_command_fixed_port(data_dir: &Path) -> std::process::Comma
 /// truncated (restarts must retain it); symlinks and non-files are rejected.
 /// Intentional identity tests can layer private mock configuration afterwards.
 ///
+/// Routes the daemon through the dead test proxy
+/// ([`intentd_test_support::apply_test_egress`]), also after `env_clear()`;
+/// a proxy key the command already sets or removes stays the caller's.
+///
 /// Also pins startup resume off ([`RESUME_ON_START_TEST_DEFAULT_ENV`] =
 /// `off`) unless the command already sets a value for it (an
 /// [`opt_into_resume_on_start`] opt-in survives a later reset; an
 /// `env_remove` or an inherited host value does not). Every daemon fixture
 /// passes through here — `serve_spawn_lint.rs` requires it — so no restart
 /// can quietly resume an interrupted turn on a headless CI runner.
+///
+/// Drops the runner's command-scope git configuration with the same
+/// caller-wins rule ([`clear_inherited_git_config`]).
 pub fn hermetic_fixture_identity(cmd: &mut std::process::Command, data_dir: &Path) {
     let resume_is_caller_owned = cmd.get_envs().any(|(key, value)| {
         key == std::ffi::OsStr::new(RESUME_ON_START_TEST_DEFAULT_ENV) && value.is_some()
@@ -698,6 +738,8 @@ pub fn hermetic_fixture_identity(cmd: &mut std::process::Command, data_dir: &Pat
     if !resume_is_caller_owned {
         cmd.env(RESUME_ON_START_TEST_DEFAULT_ENV, "off");
     }
+    intentd_test_support::apply_test_egress(cmd);
+    clear_inherited_git_config(cmd);
     let gh_config_dir = data_dir.join("gh-config");
     match std::fs::create_dir(&gh_config_dir) {
         Ok(()) => {}
@@ -744,6 +786,33 @@ pub fn hermetic_fixture_identity(cmd: &mut std::process::Command, data_dir: &Pat
         .env("INTENTD_EXECUTOR_WORK_DIR", data_dir.join("w"));
 }
 
+/// Keep the test runner's command-scope git configuration out of `cmd`:
+/// `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT` and every inherited
+/// `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`. Inside an Intent agent these
+/// carry Intent's own GitHub credential helpers, which CI never has
+/// (intentd#3992). A value the command already sets is the test's and stays,
+/// so a repeat [`hermetic_fixture_identity`] after overrides keeps it. A test
+/// that sets `GIT_CONFIG_COUNT` sets its `GIT_CONFIG_KEY_<n>` /
+/// `GIT_CONFIG_VALUE_<n>` pairs too.
+fn clear_inherited_git_config(cmd: &mut std::process::Command) {
+    let inherited = std::env::vars_os()
+        .filter_map(|(key, _)| key.into_string().ok())
+        .filter(|key| key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_"));
+    let keys: Vec<String> = ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(inherited)
+        .collect();
+    for key in keys {
+        let caller_owned = cmd
+            .get_envs()
+            .any(|(k, v)| k == std::ffi::OsStr::new(&key) && v.is_some());
+        if !caller_owned {
+            cmd.env_remove(key);
+        }
+    }
+}
+
 /// Deliberate mock-token exception. Call only with a test-owned synthetic token
 /// and a loopback API mock; a statement-local fixture-identity marker names the
 /// scenario. Restore private paths first so generic overrides cannot leak in.
@@ -780,7 +849,8 @@ pub fn mock_github_token(cmd: &mut std::process::Command, data_dir: &Path, token
 /// `portable_pty` snapshots the environment at construction; `env_remove` deletes
 /// inherited entries from that snapshot as well as explicit overrides. The
 /// snapshot cannot tell an inherited resume-on-start value from an explicit
-/// one, so PTY daemons always take the constructor's `off` pin.
+/// one, so PTY daemons always take the constructor's `off` pin. Git config
+/// is the same: a PTY test sets its own `GIT_CONFIG_*` after this call.
 pub fn hermetic_pty_fixture_identity(cmd: &mut portable_pty::CommandBuilder, data_dir: &Path) {
     let isolated = hermetic_serve_command(data_dir);
     for (key, value) in isolated.get_envs() {
@@ -867,6 +937,41 @@ pub fn seed_default_provider(data_dir: &std::path::Path) {
     std::fs::write(&path, text).expect("seed config.toml with model.defaultProvider");
 }
 
+/// Seed the store under `data_dir`, then start a daemon on it: the one way
+/// for a test to put rows in `intentd.db` before its daemon runs.
+///
+/// Opens `data_dir/intentd.db`, runs `seed` with the store and `data_dir`,
+/// closes the store, and only then calls `start` with what `seed` returned
+/// (a workspace id, say). A test that writes the store while a daemon it
+/// spawned is running races that daemon and fails at random with "database
+/// is locked" (`SQLite` 5/517; intentd#3799), which `live_store_write_lint`
+/// rejects. Seed here instead of adding a per-file `*_seeded` hook:
+///
+/// ```ignore
+/// let (daemon, ws_id) = common::seed_then_start(
+///     &data_dir,
+///     async |store, _| insert_workspace(store).await,
+///     async |ws_id| (spawn_daemon(&data_dir), ws_id),
+/// )
+/// .await;
+/// ```
+///
+/// For state that only a daemon can make, stop it, seed, and restart it
+/// here.
+pub async fn seed_then_start<S, T>(
+    data_dir: &Path,
+    seed: impl AsyncFnOnce(&intent_store::Store, &Path) -> S,
+    start: impl AsyncFnOnce(S) -> T,
+) -> T {
+    std::fs::create_dir_all(data_dir).expect("mkdir data dir");
+    let store = intent_store::Store::open(&data_dir.join("intentd.db"))
+        .await
+        .expect("open store to seed");
+    let seeded = seed(&store, data_dir).await;
+    store.close().await;
+    start(seeded).await
+}
+
 /// Daemon env seam (defined in `intent_core`, read in `intentd` `main.rs`;
 /// an invalid value fails daemon startup) that resolves an
 /// `agents.resumeInterruptedOnStart` of `auto` — the schema default, also
@@ -904,9 +1009,9 @@ const CONNECT_ATTEMPTS: u32 = 5;
 const CONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Per-phase budget for one connection attempt, scaled by
-/// `INTENTD_TEST_TIMEOUT_MULTIPLIER` like every other test budget.
+/// `INTENTD_TEST_TIMEOUT_MULTIPLIER` and capped like every shared budget.
 fn connect_phase_timeout() -> Duration {
-    test_timeout(Duration::from_secs(5))
+    intentd_test_support::test_timeout(Duration::from_secs(5))
 }
 
 /// One failed connection-establishment phase. `transient` marks the
@@ -1286,6 +1391,16 @@ mod exact_test_name_tests {
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn test_timeout_never_reaches_the_nextest_kill() {
+        // Duration::MAX saturates at any multiplier, so only the cap bounds it.
+        assert_eq!(
+            test_timeout(Duration::MAX),
+            intentd_test_support::STEP_CEILING
+        );
+        assert!(intentd_test_support::STEP_CEILING < intentd_test_support::NEXTEST_KILL);
+    }
 
     #[test]
     fn guard_kills_process_on_drop() {

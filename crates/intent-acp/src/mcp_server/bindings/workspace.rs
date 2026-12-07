@@ -27,8 +27,11 @@ pub(crate) const PRELUDE: &str = r"
         details: () => host({ method: 'workspace.details' }),
         setTitle: (title, opts) =>
             host({ method: 'workspace.setTitle', args: { ...(opts || {}), title } }),
-        setStatusMessage: (statusMessage) =>
-            host({ method: 'workspace.setStatusMessage', args: { statusMessage } }),
+        setStatusMessage: (statusMessage, opts) =>
+            host({
+                method: 'workspace.setStatusMessage',
+                args: { ...(opts || {}), statusMessage },
+            }),
         setStatusImage: (image) =>
             host({ method: 'workspace.setStatusImage', args: { image } }),
         setAgentName: (name) => host({ method: 'workspace.setAgentName', args: { name } }),
@@ -47,6 +50,16 @@ pub(crate) const PRELUDE: &str = r"
             host({ method: 'workspace.emitNotification', args: { topic, message, metadata } }),
     };
 ";
+
+/// `ws.workspace.retrySetup()`, installed only for a remote agent that can
+/// use it ([`intent_core::WorkspaceApi::offers_setup_retry`]).
+pub(crate) const RETRY_SETUP_PRELUDE: &str =
+    "\n    ws.workspace.retrySetup = () => host({ method: 'workspace.retrySetup' });\n";
+
+/// The `ws.help("workspace")` line of `ws.workspace.retrySetup()`, added
+/// only for a remote agent that can use it
+/// ([`intent_core::WorkspaceApi::offers_setup_retry`]).
+pub(crate) const RETRY_SETUP_HELP: &str = "  ws.workspace.retrySetup() → { state, exitCode?, error?, startedAt?, finishedAt?, output? }  // Run the workspace setup script again in your own checkout on this machine after it failed there (fix the cause first). Waits for the result within the call and returns the last 4 KiB of its `output`; `state: \"running\"` means it is still running, so call it again to keep waiting. `ws.workspace.details().setupStatus` follows the run. A refusal starts with its code: `setup-retry-not-failed`, `setup-retry-shared-checkout` (a sub-agent in its parent's checkout), `setup-retry-no-script`, `agent-not-running`, `machine-update-required`.";
 
 const PROPOSE_SIBLING_PRELUDE: &str = "        proposeSibling: (params) =>\n            host({ method: 'workspace.proposeSibling', args: params || {} }),\n";
 const APPLY_PROPOSAL_PRELUDE: &str = "        applyProposal: (proposalId, options) =>\n            host({ method: 'workspace.applyProposal', args: { proposalId, options } }),\n";
@@ -77,6 +90,7 @@ pub(crate) async fn dispatch(
         "setAgentName" => set_agent_name(api, caller_agent_id, args).await,
         "archive" => archive(api, ws, caller_agent_id).await,
         "unarchive" => unarchive(api, ws).await,
+        "retrySetup" => retry_setup(api, ws, caller_agent_id).await,
         "proposeSibling" => propose_sibling(api, ws, caller_agent_id, args).await,
         "applyProposal" => apply_proposal(api, ws, caller_agent_id, args).await,
         "context" => {
@@ -95,7 +109,13 @@ pub(crate) async fn dispatch(
     }
 }
 
-const SIBLING_PROPOSAL_ALLOWED_KEYS: &[&str] = &["title", "initialPrompt", "specialist", "baseRef"];
+const SIBLING_PROPOSAL_ALLOWED_KEYS: &[&str] = &[
+    "title",
+    "initialPrompt",
+    "specialist",
+    "baseRef",
+    "repository",
+];
 
 fn strict_non_empty_string(
     args: &serde_json::Map<String, Value>,
@@ -231,19 +251,35 @@ async fn propose_sibling(
         .find(|key| !SIBLING_PROPOSAL_ALLOWED_KEYS.contains(&key.as_str()))
     {
         return Err(format!(
-            "unknown proposeSibling field `{key}`; allowed fields are title, initialPrompt, specialist, baseRef"
+            "unknown proposeSibling field `{key}`; allowed fields are title, initialPrompt, specialist, baseRef, repository"
         ));
     }
     let title = strict_non_empty_string(params, "title")?;
     let initial_prompt = strict_non_empty_string(params, "initialPrompt")?;
     let specialist = strict_optional_string(params, "specialist")?;
     let base_ref = strict_optional_string(params, "baseRef")?;
+    let repository = strict_optional_string(params, "repository")?;
+    let target_url = repository
+        .as_deref()
+        .map(|repository| {
+            super::app::workspaces::repository_to_github_url(repository).ok_or_else(|| {
+                "repository must be a GitHub repository URL or owner/name".to_string()
+            })
+        })
+        .transpose()?;
+    let mut warnings = Vec::new();
 
-    let workspace = api
-        .get_workspace(workspace_id.clone())
-        .await
-        .map_err(map_err)?;
-    let repository_path = workspace
+    let (repository_path, github_url, clone_url, resolved_base_ref, owner, name) = if let Some(
+        url,
+    ) = target_url
+    {
+        (None, Some(url.clone()), Some(url), base_ref, None, None)
+    } else {
+        let workspace = api
+            .get_workspace(workspace_id.clone())
+            .await
+            .map_err(map_err)?;
+        let repository_path = workspace
         .repository_path
         .as_deref()
         .map(str::trim)
@@ -255,8 +291,8 @@ async fn propose_sibling(
         })?
         .to_string();
 
-    let repo_path = repository_path.clone();
-    let default_branch = tokio::task::spawn_blocking(move || {
+        let repo_path = repository_path.clone();
+        let default_branch = tokio::task::spawn_blocking(move || {
         intent_git::branches::repo_default_branch(std::path::Path::new(&repo_path))
     })
     .await
@@ -265,53 +301,62 @@ async fn propose_sibling(
         "The current workspace has no usable Git repository; a sibling workspace cannot be proposed"
             .to_string()
     })?;
-    let resolved_base_ref = base_ref.as_deref().unwrap_or(&default_branch);
+        let resolved_base_ref = base_ref.as_deref().unwrap_or(&default_branch);
 
-    let mut warnings = Vec::new();
-    let mut base_ref_resolves_locally = true;
-    if let Some(named_ref) = base_ref.as_deref() {
+        let mut base_ref_resolves_locally = true;
+        if let Some(named_ref) = base_ref.as_deref() {
+            let repo_path = repository_path.clone();
+            let canonical = intent_git::refs::canonicalise_base_ref(named_ref);
+            let resolves = tokio::task::spawn_blocking(move || {
+                intent_git::worktree::base_ref_resolves(
+                    std::path::Path::new(&repo_path),
+                    &canonical,
+                    "origin",
+                )
+            })
+            .await
+            .map_err(|error| format!("Could not validate baseRef: {error}"))?
+            .unwrap_or(false);
+            if !resolves {
+                warnings.push(format!(
+                "Base ref '{named_ref}' does not exist in the current repository; applying this proposal will fail until the ref exists"
+            ));
+            }
+            base_ref_resolves_locally = resolves;
+        }
+
+        let row_repo = workspace.repo();
         let repo_path = repository_path.clone();
-        let canonical = intent_git::refs::canonicalise_base_ref(named_ref);
-        let resolves = tokio::task::spawn_blocking(move || {
-            intent_git::worktree::base_ref_resolves(
+        let probe_row_repo = row_repo.clone();
+        let probe_base_ref = resolved_base_ref.to_string();
+        let checkout = tokio::task::spawn_blocking(move || {
+            sibling_checkout(
                 std::path::Path::new(&repo_path),
-                &canonical,
-                "origin",
+                probe_row_repo.as_ref(),
+                &probe_base_ref,
+                base_ref_resolves_locally,
             )
         })
         .await
-        .map_err(|error| format!("Could not validate baseRef: {error}"))?
-        .unwrap_or(false);
-        if !resolves {
+        .map_err(|error| format!("Could not inspect the current workspace repository: {error}"))?;
+        if checkout == SiblingCheckout::WorktreeForLocalBaseRef {
             warnings.push(format!(
-                "Base ref '{named_ref}' does not exist in the current repository; applying this proposal will fail until the ref exists"
-            ));
-        }
-        base_ref_resolves_locally = resolves;
-    }
-
-    let row_repo = workspace.repo();
-    let repo_path = repository_path.clone();
-    let probe_row_repo = row_repo.clone();
-    let probe_base_ref = resolved_base_ref.to_string();
-    let checkout = tokio::task::spawn_blocking(move || {
-        sibling_checkout(
-            std::path::Path::new(&repo_path),
-            probe_row_repo.as_ref(),
-            &probe_base_ref,
-            base_ref_resolves_locally,
-        )
-    })
-    .await
-    .map_err(|error| format!("Could not inspect the current workspace repository: {error}"))?;
-    if checkout == SiblingCheckout::WorktreeForLocalBaseRef {
-        warnings.push(format!(
             "Base ref '{resolved_base_ref}' has no branch on origin, so this workspace will be a linked worktree of the current repository instead of a fresh clone"
         ));
-    }
-    let clone_repo = match checkout {
-        SiblingCheckout::GithubClone => row_repo.as_ref(),
-        SiblingCheckout::Worktree | SiblingCheckout::WorktreeForLocalBaseRef => None,
+        }
+        let github_url = row_repo.as_ref().map(github_https_url);
+        let clone_url = match checkout {
+            SiblingCheckout::GithubClone => github_url.clone(),
+            SiblingCheckout::Worktree | SiblingCheckout::WorktreeForLocalBaseRef => None,
+        };
+        (
+            Some(repository_path),
+            github_url,
+            clone_url,
+            Some(resolved_base_ref.to_string()),
+            workspace.repository_owner,
+            workspace.repository_name,
+        )
     };
 
     let idempotency_key = new_sibling_idempotency_key();
@@ -320,18 +365,26 @@ async fn propose_sibling(
     // GitHub origin: a `githubUrl` with no `repositoryPath` / `clonePath`
     // hydrates a standalone checkout from the repo cache (PROTOCOL §5.1) —
     // the FE's GitHub-pick request shape. Otherwise a linked worktree.
-    if let Some(repo) = clone_repo {
-        create_params.insert("githubUrl".to_string(), json!(github_https_url(repo)));
-    } else {
+    if let Some(url) = clone_url.as_ref() {
+        create_params.insert("githubUrl".to_string(), json!(url));
+    } else if let Some(repository_path) = repository_path.as_ref() {
         create_params.insert("repositoryPath".to_string(), json!(repository_path));
     }
-    if let Some(owner) = workspace.repository_owner.as_deref() {
+    if let Some(owner) = owner {
         create_params.insert("repositoryOwner".to_string(), json!(owner));
     }
-    if let Some(name) = workspace.repository_name.as_deref() {
+    if let Some(name) = name {
         create_params.insert("repositoryName".to_string(), json!(name));
     }
-    create_params.insert("baseRef".to_string(), json!(resolved_base_ref));
+    if let Some(base_ref) = resolved_base_ref.as_ref() {
+        create_params.insert("baseRef".to_string(), json!(base_ref));
+    }
+    // Workspace lineage (§5.1): applying the card records the proposer as
+    // the new workspace's parent.
+    create_params.insert(
+        "parentWorkspaceId".to_string(),
+        json!(workspace_id.as_str()),
+    );
     let mut initial_agent = serde_json::Map::new();
     initial_agent.insert("name".to_string(), json!("Coordinator"));
     initial_agent.insert("prompt".to_string(), json!(initial_prompt));
@@ -346,21 +399,24 @@ async fn propose_sibling(
     create_params.insert("initialAgent".to_string(), Value::Object(initial_agent));
     create_params.insert("idempotencyKey".to_string(), json!(idempotency_key));
 
-    let github_url = row_repo.as_ref().map(github_https_url);
     let mut workspace_create = serde_json::Map::new();
     workspace_create.insert("mode".to_string(), json!("sibling"));
     workspace_create.insert("title".to_string(), json!(title));
     workspace_create.insert("initialPrompt".to_string(), json!(initial_prompt));
-    workspace_create.insert("repoPath".to_string(), json!(repository_path));
+    if let Some(repository_path) = repository_path {
+        workspace_create.insert("repoPath".to_string(), json!(repository_path));
+    }
     workspace_create.insert(
         "repoType".to_string(),
-        json!(if clone_repo.is_some() {
+        json!(if clone_url.is_some() {
             "github"
         } else {
             "local"
         }),
     );
-    workspace_create.insert("branch".to_string(), json!(resolved_base_ref));
+    if let Some(base_ref) = resolved_base_ref {
+        workspace_create.insert("branch".to_string(), json!(base_ref));
+    }
     workspace_create.insert("isNewRepo".to_string(), json!(false));
     if let Some(url) = github_url {
         workspace_create.insert("githubUrl".to_string(), json!(url));
@@ -921,6 +977,26 @@ async fn details(api: &Arc<dyn WorkspaceApi>, ws: &WorkspaceId) -> Result<Value,
                     obj.remove("branch");
                 }
             }
+            // Workspace lineage (§5.1): `parent`, `children` and `siblings`,
+            // each row with agent-facing links. Fail-soft: a daemon that
+            // cannot answer leaves the keys out.
+            if let Ok(mut lineage) = api.workspace_lineage(ws.clone()).await {
+                if let Some(parent) = lineage.get_mut("parent") {
+                    super::insert_workspace_links(parent);
+                }
+                for key in ["children", "siblings"] {
+                    if let Some(rows) = lineage.get_mut(key).and_then(Value::as_array_mut) {
+                        rows.iter_mut().for_each(super::insert_workspace_links);
+                    }
+                }
+                if let (Some(obj), Some(lineage)) = (out.as_object_mut(), lineage.as_object()) {
+                    for key in ["parent", "children", "siblings"] {
+                        if let Some(value) = lineage.get(key) {
+                            obj.insert(key.to_string(), value.clone());
+                        }
+                    }
+                }
+            }
             Ok(out)
         }
         Err(Error::NotFound(_)) => Ok(json!({
@@ -1011,8 +1087,13 @@ async fn set_status_message(
             "statusMessage must be {WORKSPACE_STATUS_MESSAGE_MAX_LENGTH} characters or fewer"
         ));
     }
+    // Every agent status update writes the declared `workDone` flag (§5.1):
+    // `true` only when it says `done: true`, so a later update that does not
+    // say done clears it.
+    let done = opt_strict_bool(args, "done")?.unwrap_or(false);
     let update = WorkspaceUpdate {
         status_message: Some(trimmed.clone()),
+        work_done: Some(done && !trimmed.is_empty()),
         ..Default::default()
     };
     let updated = api
@@ -1025,7 +1106,7 @@ async fn set_status_message(
     // an explicitly empty string and reintroduce the exact empty-vs-null
     // mismatch the services-side clear normalization is fixing.
     let out = updated.status_message.map_or(Value::Null, Value::String);
-    Ok(json!({ "ok": true, "statusMessage": out }))
+    Ok(json!({ "ok": true, "statusMessage": out, "workDone": updated.work_done }))
 }
 
 /// `ws.workspace.setStatusImage({ data, mimeType, originalName? } | null)`
@@ -1104,6 +1185,33 @@ async fn set_status_image(
         "statusImageAssetId": saved.asset_id,
         "url": saved.url,
     }))
+}
+
+/// `ws.workspace.retrySetup()`: the calling remote agent's failed setup runs
+/// again in its checkout. Here (on the backend) the answer is the started
+/// run, `{ state: "running", startedAt }`; a remote agent's machine then
+/// waits for the result. A refusal reads `<code>: <message>`.
+async fn retry_setup(
+    api: &Arc<dyn WorkspaceApi>,
+    ws: &WorkspaceId,
+    caller_agent_id: Option<&AgentId>,
+) -> Result<Value, String> {
+    let agent_id = caller_agent_id.cloned().ok_or_else(|| {
+        "ws.workspace.retrySetup is for an agent's own setup; no calling agent".to_string()
+    })?;
+    let answer =
+        api.agent_retry_setup(ws.clone(), agent_id)
+            .await
+            .map_err(|error| match &error {
+                Error::RemoteMachine(failure) => {
+                    match failure.data.get("code").and_then(Value::as_str) {
+                        Some(code) => format!("{code}: {}", failure.message),
+                        None => failure.message.clone(),
+                    }
+                }
+                _ => map_err(error),
+            })?;
+    Ok(answer.get("setup").cloned().unwrap_or(answer))
 }
 
 async fn set_agent_name(

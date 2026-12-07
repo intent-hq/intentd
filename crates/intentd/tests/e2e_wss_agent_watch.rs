@@ -24,23 +24,27 @@
 //!    live delivery path and the registration-time reconcile (re-arm on an
 //!    already-idle-but-waiting target) — and delivers exactly once when the
 //!    chain settles;
-//!  - monitoring-idle advisory: a child idling with only active hooks / PR
-//!    monitors delivers ONE advisory wake per waiting period that leaves the
-//!    ungrouped watch armed (`watchStillArmed: true`, `ws.agent.unwatch`
-//!    opt-out; intent-hq/intent#4254); the SAME watch stays silent for the
-//!    rest of the period and fires exactly once at the genuine completion.
+//!  - monitoring-idle advisory: a child idling while it monitors PRs delivers
+//!    ONE advisory wake per PR wait, plus one more for each PR monitor it adds,
+//!    and leaves the ungrouped watch armed (`watchStillArmed: true`,
+//!    `ws.agent.unwatch` opt-out; intent-hq/intent#4254); hook-only waits stay
+//!    silent; the SAME watch fires exactly once at the genuine completion;
+//!  - event-subscription waits: a child idling while it holds a live
+//!    `ws.event.subscribe` subscription advises once and keeps the watch
+//!    armed through the event's wake turn; `agent.unsubscribe` of its last
+//!    subscription settles the watch.
 //!
 //! Gated on `node` + the mock script; skips cleanly otherwise.
 //!
 //! The `ws.agent.watch` lifecycle is covered by one test per wake arm, and every
-//! wait is clamped to a per-test [`TEST_BUDGET`] so a stall panics naming its
-//! own step before nextest's 180s kill (monorepo#1562).
+//! wait is clamped to a per-test [`TestBudget`] so a stall panics naming its
+//! own step before nextest's kill (monorepo#1562).
 
 #![cfg(unix)]
 
 use crate::common;
 
-use intentd_test_support::GuardedChild;
+use intentd_test_support::{GuardedChild, TestBudget};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -191,41 +195,8 @@ async fn connect_ws(port: u16, cfg: Arc<ClientConfig>) -> TlsWs {
     common::wss_connect_with_retry(port, cfg, &url).await
 }
 
-/// Whole-test wall-clock budget (monorepo#1562). nextest terminates these
-/// binaries after `slow-timeout` 90s × `terminate-after` 2 = 180s, which masks
-/// any in-test deadline that `INTENTD_TEST_TIMEOUT_MULTIPLIER` scales past it:
-/// the run reports a bare "test timed out" instead of the step that stalled.
-/// Daemon startup and every poll/event wait below is clamped to this deadline,
-/// and each RPC round-trip is separately capped by [`rpc_read_budget`], so a
-/// stall always panics naming its own step with headroom before the kill.
-// fixed-deadline: allow — stays under nextest's unscaled 180 s slow-timeout kill (.config/nextest.toml) so a stall panics naming its step
-const TEST_BUDGET: Duration = Duration::from_secs(150);
-
-/// Per-test deadline clamp, started at the top of each test — before the daemon
-/// boots, so startup time counts against it.
-#[derive(Clone, Copy)]
-struct Budget {
-    end: tokio::time::Instant,
-}
-
-impl Budget {
-    fn start() -> Self {
-        Self {
-            end: tokio::time::Instant::now() + TEST_BUDGET,
-        }
-    }
-
-    /// Deadline for one step: `secs` scaled by the multiplier, clamped to the
-    /// whole-test budget.
-    fn step(&self, secs: u64) -> tokio::time::Instant {
-        let scaled = tokio::time::Instant::now() + common::test_timeout(Duration::from_secs(secs));
-        scaled.min(self.end)
-    }
-}
-
-/// Bound for one RPC round-trip. The shared `common::rpc_read_timeout` (60s
-/// base) scales to the entire 180s kill window at multiplier 3, so clamp it
-/// here — a live daemon answers in milliseconds.
+/// Bound for one RPC round-trip, stricter than the shared
+/// `common::rpc_read_timeout`: a live daemon answers in milliseconds.
 fn rpc_read_budget() -> Duration {
     common::rpc_read_timeout().min(Duration::from_secs(45))
 }
@@ -326,7 +297,8 @@ async fn seed_workspace_only(data_dir: &Path) -> String {
 /// Boot the daemon with the mock ACP provider + one FE subscriber connection
 /// (`agent:*` + the named extra types) and one RPC connection.
 struct Setup {
-    _daemon: Daemon,
+    // Held for its drop: it stops the daemon and removes the data dir.
+    daemon: Daemon,
     ws_id: String,
     sub: TlsWs,
     rpc: TlsWs,
@@ -336,12 +308,12 @@ async fn boot_daemon(
     script: &str,
     behavior: &str,
     sub_event_types: Value,
-    budget: Budget,
+    budget: TestBudget,
 ) -> Setup {
     let data_dir_guard = temp_data_dir();
     let data_dir = data_dir_guard.path().to_path_buf();
     let ws_id = seed_workspace_only(&data_dir).await;
-    let env: [(&str, &str); 3] = [
+    let env: Vec<(&str, &str)> = vec![
         ("INTENTD_AUTH_TOKEN", TOKEN),
         ("MOCK_AGENT_SCRIPT_PATH", script),
         ("MOCK_AGENT_BEHAVIOR", behavior),
@@ -357,12 +329,15 @@ async fn boot_daemon(
     // scale with the multiplier, so unclamped they can span the whole nextest
     // kill window on their own (monorepo#1562).
     assert!(
-        await_uds(&socket, budget.step(60)).await,
+        await_uds(&socket, budget.step(Duration::from_secs(60))).await,
         "daemon did not start"
     );
-    let status = tokio::time::timeout_at(budget.step(60), common::await_wss_status(&socket))
-        .await
-        .expect("daemon wss status not ready within budget");
+    let status = tokio::time::timeout_at(
+        budget.step(Duration::from_secs(60)),
+        common::await_wss_status(&socket),
+    )
+    .await
+    .expect("daemon wss status not ready within budget");
     let port =
         u16::try_from(status["result"]["port"].as_u64().expect("port")).expect("value fits in u16");
     let fingerprint = status["result"]["fingerprint"]
@@ -385,7 +360,7 @@ async fn boot_daemon(
     );
     let rpc = connect_ws(port, cfg).await;
     Setup {
-        _daemon: daemon,
+        daemon,
         ws_id,
         sub,
         rpc,
@@ -582,7 +557,7 @@ async fn agent_subscribe_policy_and_bare_star_narrowing_via_mcp_over_wss() {
     let Some(script) = gate("WSS agent-subscribe policy E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let subs_js = r"
         const out = [];
@@ -634,7 +609,12 @@ async fn agent_subscribe_policy_and_bare_star_narrowing_via_mcp_over_wss() {
     )
     .await;
     assert_eq!(sent["success"], true, "watcher setup send ok: {sent}");
-    await_idle(&mut setup.sub, &watcher, budget.step(60)).await;
+    await_idle(
+        &mut setup.sub,
+        &watcher,
+        budget.step(Duration::from_secs(60)),
+    )
+    .await;
 
     // The probe's tool result (persisted via emitToolBlocks) carries the
     // policy flags: both exact agent types rejected pointing at
@@ -646,7 +626,7 @@ async fn agent_subscribe_policy_and_bare_star_narrowing_via_mcp_over_wss() {
         &ws_id,
         &watcher,
         "msgGuard=",
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     for flag in [
@@ -672,7 +652,7 @@ async fn agent_subscribe_policy_and_bare_star_narrowing_via_mcp_over_wss() {
     )
     .await;
     assert_eq!(sent["success"], true, "target send ok: {sent}");
-    let deadline = budget.step(60);
+    let deadline = budget.step(Duration::from_secs(60));
     let mut saw_message = false;
     let mut saw_tool_call = false;
     let mut saw_idle = false;
@@ -715,7 +695,7 @@ async fn agent_subscribe_policy_and_bare_star_narrowing_via_mcp_over_wss() {
         &ws_id,
         &watcher,
         "note:created",
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
 
@@ -843,7 +823,7 @@ struct WatchLifecycle {
     req_id: i64,
 }
 
-async fn boot_watch_lifecycle(script: &str, budget: Budget) -> WatchLifecycle {
+async fn boot_watch_lifecycle(script: &str, budget: TestBudget) -> WatchLifecycle {
     let mut setup = boot_daemon(
         script,
         &watch_lifecycle_behavior(),
@@ -865,7 +845,12 @@ async fn boot_watch_lifecycle(script: &str, budget: Budget) -> WatchLifecycle {
     )
     .await;
     assert_eq!(sent["success"], true, "watch send ok: {sent}");
-    await_idle(&mut setup.sub, &watcher, budget.step(60)).await;
+    await_idle(
+        &mut setup.sub,
+        &watcher,
+        budget.step(Duration::from_secs(60)),
+    )
+    .await;
     let mut req_id = 20i64;
     let text = await_conversation_contains(
         &mut setup.rpc,
@@ -873,7 +858,7 @@ async fn boot_watch_lifecycle(script: &str, budget: Budget) -> WatchLifecycle {
         &ws_id,
         &watcher,
         "watched=true",
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     assert!(
@@ -897,7 +882,7 @@ async fn agent_watch_wakes_on_target_idle_completion_over_wss() {
     let Some(script) = gate("WSS agent.watch idle-wake E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
     let mut fx = boot_watch_lifecycle(&script, budget).await;
 
     let sent = wss_rpc(
@@ -914,7 +899,7 @@ async fn agent_watch_wakes_on_target_idle_completion_over_wss() {
         &fx.ws_id,
         &fx.watcher,
         "Watched agent WatchTarget",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     assert!(
@@ -944,7 +929,7 @@ async fn agent_watch_wakes_on_target_idle_completion_over_wss() {
         &fx.watcher,
         &fx.target,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 }
@@ -958,7 +943,7 @@ async fn agent_watch_wakes_on_blocker_and_discussion_attention_over_wss() {
     let Some(script) = gate("WSS agent.watch attention-wake E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
     let mut fx = boot_watch_lifecycle(&script, budget).await;
 
     let sent = wss_rpc(
@@ -975,7 +960,7 @@ async fn agent_watch_wakes_on_blocker_and_discussion_attention_over_wss() {
         &fx.ws_id,
         &fx.watcher,
         "reports a blocker",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     assert!(
@@ -1004,7 +989,7 @@ async fn agent_watch_wakes_on_blocker_and_discussion_attention_over_wss() {
         &fx.watcher,
         &fx.target,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     let sent = wss_rpc(
@@ -1022,7 +1007,7 @@ async fn agent_watch_wakes_on_blocker_and_discussion_attention_over_wss() {
         &fx.watcher,
         &fx.target,
         1,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     let sent = wss_rpc(
@@ -1039,7 +1024,7 @@ async fn agent_watch_wakes_on_blocker_and_discussion_attention_over_wss() {
         &fx.ws_id,
         &fx.watcher,
         "requests a discussion",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     assert!(
@@ -1055,7 +1040,7 @@ async fn agent_unwatch_stops_further_wakes_over_wss() {
     let Some(script) = gate("WSS agent.unwatch E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
     let mut fx = boot_watch_lifecycle(&script, budget).await;
 
     // The fixture's watch must still be live going in, so a regression that
@@ -1067,7 +1052,7 @@ async fn agent_unwatch_stops_further_wakes_over_wss() {
         &fx.watcher,
         &fx.target,
         1,
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     let sent = wss_rpc(
@@ -1084,7 +1069,7 @@ async fn agent_unwatch_stops_further_wakes_over_wss() {
         &fx.ws_id,
         &fx.watcher,
         "unwatched=true",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     // The registry no longer holds a watcher→target watch.
@@ -1095,7 +1080,7 @@ async fn agent_unwatch_stops_further_wakes_over_wss() {
         &fx.watcher,
         &fx.target,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     // Drain any wake turns still in flight before taking the baseline. The
@@ -1108,7 +1093,7 @@ async fn agent_unwatch_stops_further_wakes_over_wss() {
             &mut fx.req_id,
             &fx.ws_id,
             &fx.watcher,
-            budget.step(60),
+            budget.step(Duration::from_secs(60)),
         )
         .await,
     );
@@ -1128,7 +1113,7 @@ async fn agent_unwatch_stops_further_wakes_over_wss() {
         &fx.ws_id,
         &fx.target,
         "target plain turn two",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     tokio::time::sleep(Duration::from_millis(800)).await;
@@ -1151,7 +1136,7 @@ async fn agent_watch_wakes_on_target_terminal_failure_over_wss() {
     let Some(script) = gate("WSS agent.watch failure-wake E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
     let mut fx = boot_watch_lifecycle(&script, budget).await;
 
     let sent = wss_rpc(
@@ -1174,7 +1159,7 @@ async fn agent_watch_wakes_on_target_terminal_failure_over_wss() {
         &fx.ws_id,
         &fx.watcher,
         "failed.",
-        budget.step(90),
+        budget.step(Duration::from_secs(90)),
     )
     .await;
     assert!(
@@ -1206,7 +1191,7 @@ async fn agent_watch_wakes_on_target_terminal_failure_over_wss() {
         &fx.watcher,
         &fx.target,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_conversation_settled(
@@ -1214,7 +1199,7 @@ async fn agent_watch_wakes_on_target_terminal_failure_over_wss() {
         &mut fx.req_id,
         &fx.ws_id,
         &fx.watcher,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     let wakes = wake_row_count(
@@ -1240,7 +1225,7 @@ async fn agent_watch_wakes_on_target_deletion_over_wss() {
     let Some(script) = gate("WSS agent.watch deletion-wake E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
     let mut fx = boot_watch_lifecycle(&script, budget).await;
 
     // The fixture's watch must still be live going in.
@@ -1251,7 +1236,7 @@ async fn agent_watch_wakes_on_target_deletion_over_wss() {
         &fx.watcher,
         &fx.target,
         1,
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     let deleted = wss_rpc(
@@ -1268,7 +1253,7 @@ async fn agent_watch_wakes_on_target_deletion_over_wss() {
         &fx.ws_id,
         &fx.watcher,
         "was deleted",
-        budget.step(90),
+        budget.step(Duration::from_secs(90)),
     )
     .await;
     assert!(
@@ -1294,7 +1279,7 @@ async fn agent_watch_wakes_on_target_deletion_over_wss() {
         &fx.watcher,
         &fx.target,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_conversation_settled(
@@ -1302,7 +1287,7 @@ async fn agent_watch_wakes_on_target_deletion_over_wss() {
         &mut fx.req_id,
         &fx.ws_id,
         &fx.watcher,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     let wakes = wake_row_count(
@@ -1343,29 +1328,6 @@ async fn wake_row_count(
         .count()
 }
 
-/// Poll until the parent's transcript holds exactly `expected` wake rows
-/// containing `needle` (delivery is async after the triggering event).
-async fn await_wake_row_count(
-    rpc: &mut TlsWs,
-    req_id: &mut i64,
-    ws_id: &str,
-    agent_id: &str,
-    needle: &str,
-    expected: usize,
-    deadline: tokio::time::Instant,
-) {
-    let mut last = 0;
-    while tokio::time::Instant::now() < deadline {
-        last = wake_row_count(rpc, *req_id, ws_id, agent_id, needle).await;
-        *req_id += 1;
-        if last == expected {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    panic!("expected {expected} wake rows containing {needle:?}, last saw {last}");
-}
-
 /// DEFER-1 (monorepo#1468): live-path agent-waiting deferral through the real
 /// MCP bridge. Coord watches Middle; Middle's turn registers its own watch on
 /// Leaf, so Middle's idle is interim (stamped `isWaitingForOtherAgents: true`)
@@ -1380,7 +1342,7 @@ async fn agent_waiting_defers_completion_watch_until_chain_settles_over_wss() {
     let Some(script) = gate("WSS agent-waiting deferral E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let coord_watch_js = r"
         const agents = await ws.agent.list();
@@ -1437,7 +1399,8 @@ async fn agent_waiting_defers_completion_watch_until_chain_settles_over_wss() {
     )
     .await;
     assert_eq!(sent["success"], true, "coord watch send ok: {sent}");
-    let coord_idle = await_idle_event(&mut setup.sub, &coord, budget.step(60)).await;
+    let coord_idle =
+        await_idle_event(&mut setup.sub, &coord, budget.step(Duration::from_secs(60))).await;
     assert_eq!(
         coord_idle["data"]["isWaitingForOtherAgents"],
         json!(true),
@@ -1450,7 +1413,7 @@ async fn agent_waiting_defers_completion_watch_until_chain_settles_over_wss() {
         &ws_id,
         &coord,
         "coordWatched=true",
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
 
@@ -1465,7 +1428,12 @@ async fn agent_waiting_defers_completion_watch_until_chain_settles_over_wss() {
     )
     .await;
     assert_eq!(sent["success"], true, "middle send ok: {sent}");
-    let middle_idle = await_idle_event(&mut setup.sub, &middle, budget.step(60)).await;
+    let middle_idle = await_idle_event(
+        &mut setup.sub,
+        &middle,
+        budget.step(Duration::from_secs(60)),
+    )
+    .await;
     assert_eq!(
         middle_idle["data"]["isWaitingForOtherAgents"],
         json!(true),
@@ -1477,16 +1445,21 @@ async fn agent_waiting_defers_completion_watch_until_chain_settles_over_wss() {
         &ws_id,
         &middle,
         "midWatched=true",
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
 
     // Deferred: no wake reached Coord and its watch on Middle stays armed.
     tokio::time::sleep(Duration::from_millis(800)).await;
-    let text =
-        await_conversation_settled(&mut setup.rpc, &mut req_id, &ws_id, &coord, budget.step(60))
-            .await
-            .to_string();
+    let text = await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &coord,
+        budget.step(Duration::from_secs(60)),
+    )
+    .await
+    .to_string();
     assert!(
         !text.contains("Watched agent") && !text.contains("Child agent"),
         "no completion wake may be delivered on the interim idle: {text}"
@@ -1512,7 +1485,7 @@ async fn agent_waiting_defers_completion_watch_until_chain_settles_over_wss() {
         &ws_id,
         &coord,
         "Watched agent DeferMiddle",
-        budget.step(90),
+        budget.step(Duration::from_secs(90)),
     )
     .await;
     assert!(
@@ -1526,12 +1499,19 @@ async fn agent_waiting_defers_completion_watch_until_chain_settles_over_wss() {
         &coord,
         &middle,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     // Exactly-one wake: drain Coord's wake turns, then count the persisted
     // wake rows naming Middle.
-    await_conversation_settled(&mut setup.rpc, &mut req_id, &ws_id, &coord, budget.step(60)).await;
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &coord,
+        budget.step(Duration::from_secs(60)),
+    )
+    .await;
     let wakes = wake_row_count(
         &mut setup.rpc,
         req_id,
@@ -1556,7 +1536,7 @@ async fn agent_watch_rearm_on_idle_but_waiting_target_defers_over_wss() {
     let Some(script) = gate("WSS agent-waiting re-arm deferral E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let middle_watch_js = r"
         const agents = await ws.agent.list();
@@ -1612,7 +1592,12 @@ async fn agent_watch_rearm_on_idle_but_waiting_target_defers_over_wss() {
     )
     .await;
     assert_eq!(sent["success"], true, "middle send ok: {sent}");
-    let middle_idle = await_idle_event(&mut setup.sub, &middle, budget.step(60)).await;
+    let middle_idle = await_idle_event(
+        &mut setup.sub,
+        &middle,
+        budget.step(Duration::from_secs(60)),
+    )
+    .await;
     assert_eq!(
         middle_idle["data"]["isWaitingForOtherAgents"],
         json!(true),
@@ -1625,7 +1610,7 @@ async fn agent_watch_rearm_on_idle_but_waiting_target_defers_over_wss() {
         &ws_id,
         &middle,
         "midWatched=true",
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
 
@@ -1646,7 +1631,7 @@ async fn agent_watch_rearm_on_idle_but_waiting_target_defers_over_wss() {
         &ws_id,
         &watcher,
         "rearmed=true",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
@@ -1658,7 +1643,7 @@ async fn agent_watch_rearm_on_idle_but_waiting_target_defers_over_wss() {
         &mut req_id,
         &ws_id,
         &watcher,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await
     .to_string();
@@ -1686,7 +1671,7 @@ async fn agent_watch_rearm_on_idle_but_waiting_target_defers_over_wss() {
         &ws_id,
         &watcher,
         "Watched agent RearmMiddle",
-        budget.step(90),
+        budget.step(Duration::from_secs(90)),
     )
     .await;
     assert!(
@@ -1700,7 +1685,7 @@ async fn agent_watch_rearm_on_idle_but_waiting_target_defers_over_wss() {
         &watcher,
         &middle,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_conversation_settled(
@@ -1708,7 +1693,7 @@ async fn agent_watch_rearm_on_idle_but_waiting_target_defers_over_wss() {
         &mut req_id,
         &ws_id,
         &watcher,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     let wakes = wake_row_count(
@@ -1764,7 +1749,7 @@ async fn report_progress_keeps_original_watch_for_terminal_completion_over_wss()
     let Some(script) = gate("WSS progress then terminal watch E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let spawn_js = format!(
         "const r = await ws.agent.create('AdoptChild', '{CHILD_GO} do your work', \
@@ -1832,12 +1817,13 @@ async fn report_progress_keeps_original_watch_for_terminal_completion_over_wss()
         &mut req_id,
         &ws_id,
         "AdoptChild",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
     // Child watches the leaf, reports progress, then idles agent-waiting.
-    let child_idle = await_idle_event(&mut setup.sub, &child, budget.step(90)).await;
+    let child_idle =
+        await_idle_event(&mut setup.sub, &child, budget.step(Duration::from_secs(90))).await;
     assert_eq!(
         child_idle["data"]["isWaitingForOtherAgents"],
         json!(true),
@@ -1849,7 +1835,7 @@ async fn report_progress_keeps_original_watch_for_terminal_completion_over_wss()
         &ws_id,
         &parent,
         "reported. Report:",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     assert!(
@@ -1867,7 +1853,7 @@ async fn report_progress_keeps_original_watch_for_terminal_completion_over_wss()
         &mut req_id,
         &ws_id,
         "AdoptLeaf",
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     let sent = wss_rpc(
@@ -1884,7 +1870,7 @@ async fn report_progress_keeps_original_watch_for_terminal_completion_over_wss()
         &ws_id,
         &parent,
         "completed.",
-        budget.step(90),
+        budget.step(Duration::from_secs(90)),
     )
     .await;
     assert!(
@@ -1896,7 +1882,7 @@ async fn report_progress_keeps_original_watch_for_terminal_completion_over_wss()
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     let wakes = wake_row_count(&mut setup.rpc, req_id, &ws_id, &parent, "completed.").await;
@@ -1911,7 +1897,7 @@ async fn report_progress_keeps_original_watch_for_terminal_completion_over_wss()
         &parent,
         &child,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 }
@@ -1927,7 +1913,7 @@ async fn in_turn_progress_is_followed_by_terminal_wake_over_wss() {
     let Some(script) = gate("WSS in-turn progress then terminal E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let spawn_js = format!(
         "const r = await ws.agent.create('DedupChild', '{CHILD_GO} do your work', \
@@ -2001,7 +1987,7 @@ async fn in_turn_progress_is_followed_by_terminal_wake_over_wss() {
         &mut req_id,
         &ws_id,
         "DedupChild",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
@@ -2012,7 +1998,7 @@ async fn in_turn_progress_is_followed_by_terminal_wake_over_wss() {
         &ws_id,
         &parent,
         "reported. Report:",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     assert!(
@@ -2024,7 +2010,8 @@ async fn in_turn_progress_is_followed_by_terminal_wake_over_wss() {
     assert_eq!(n, 1, "progress leaves the original watch armed");
 
     // The silent tail expires and genuine idle emits the terminal wake.
-    let child_idle = await_idle_event(&mut setup.sub, &child, budget.step(90)).await;
+    let child_idle =
+        await_idle_event(&mut setup.sub, &child, budget.step(Duration::from_secs(90))).await;
     assert_ne!(
         child_idle["data"]["isWaitingForOtherAgents"],
         json!(true),
@@ -2035,7 +2022,7 @@ async fn in_turn_progress_is_followed_by_terminal_wake_over_wss() {
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await
     .to_string();
@@ -2055,7 +2042,7 @@ async fn in_turn_progress_is_followed_by_terminal_wake_over_wss() {
         &parent,
         &child,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 }
@@ -2074,7 +2061,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
     let Some(script) = gate("WSS hook-waiting registration deferral E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let spawn_js = format!(
         "const r = await ws.agent.create('HookChild', '{CHILD_GO} do your work', \
@@ -2176,7 +2163,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
         &mut req_id,
         &ws_id,
         "HookChild",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
@@ -2184,7 +2171,8 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
     // despite the active hook (#1945). The spawner's auto watch then retires
     // on the terminal idle, leaving the child RuntimeIdle with a persisted
     // report and an active hook.
-    let child_idle = await_idle_event(&mut setup.sub, &child, budget.step(90)).await;
+    let child_idle =
+        await_idle_event(&mut setup.sub, &child, budget.step(Duration::from_secs(90))).await;
     assert!(
         child_idle["data"]["waitingOnHooks"].is_array(),
         "child idle is stamped hook-waiting: {child_idle}"
@@ -2195,7 +2183,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
         &ws_id,
         &spawner,
         "reported. Report:",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_watch_count(
@@ -2205,7 +2193,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
         &spawner,
         &child,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
@@ -2227,7 +2215,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
         &ws_id,
         &watcher,
         "armed=true",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     tokio::time::sleep(Duration::from_millis(800)).await;
@@ -2236,7 +2224,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
         &mut req_id,
         &ws_id,
         &watcher,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await
     .to_string();
@@ -2281,7 +2269,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
         &ws_id,
         &watcher,
         &format!("Watched agent HookChild ({child})"),
-        budget.step(90),
+        budget.step(Duration::from_secs(90)),
     )
     .await;
     assert!(
@@ -2299,7 +2287,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
         &watcher,
         &child,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_conversation_settled(
@@ -2307,7 +2295,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
         &mut req_id,
         &ws_id,
         &watcher,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     let wakes = wake_row_count(
@@ -2372,7 +2360,7 @@ async fn report_wake_disclosure_tracks_progress_and_terminal_watch_over_wss() {
     let Some(script) = gate("WSS report-wake disclosure E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let spawn_js = format!(
         "const r = await ws.agent.create('DiscloseChild', '{CHILD_GO} do your work', \
@@ -2461,13 +2449,14 @@ async fn report_wake_disclosure_tracks_progress_and_terminal_watch_over_wss() {
         &mut req_id,
         &ws_id,
         "DiscloseChild",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
     // The child's kickoff turn reports twice and ends holding nothing — its
     // idle is GENUINE (no outgoing watches, no hooks).
-    let child_idle = await_idle_event(&mut setup.sub, &child, budget.step(90)).await;
+    let child_idle =
+        await_idle_event(&mut setup.sub, &child, budget.step(Duration::from_secs(90))).await;
     assert_ne!(
         child_idle["data"]["isWaitingForOtherAgents"],
         json!(true),
@@ -2479,7 +2468,7 @@ async fn report_wake_disclosure_tracks_progress_and_terminal_watch_over_wss() {
         &ws_id,
         &parent,
         REPORT2,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
@@ -2529,7 +2518,7 @@ async fn report_wake_disclosure_tracks_progress_and_terminal_watch_over_wss() {
         &parent,
         &child,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     tokio::time::sleep(Duration::from_millis(800)).await;
@@ -2538,7 +2527,7 @@ async fn report_wake_disclosure_tracks_progress_and_terminal_watch_over_wss() {
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await
     .to_string();
@@ -2583,7 +2572,7 @@ async fn report_wake_disclosure_tracks_progress_and_terminal_watch_over_wss() {
         &ws_id,
         &parent,
         REPORT3,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     let rows = wake_rows_serialized(&mut setup.rpc, req_id, &ws_id, &parent).await;
@@ -2620,39 +2609,15 @@ async fn report_wake_disclosure_tracks_progress_and_terminal_watch_over_wss() {
     );
 }
 
-/// Monitoring-idle advisory persistence (intent-hq/intent#4254): a child
-/// that goes idle while only externally monitoring (an active background
-/// hook here — the cheapest external wait to arrange hermetically; PR
-/// monitors share the same classification) advises its ungrouped watcher
-/// WITHOUT consuming the watch:
-///  - the parent receives exactly ONE advisory wake naming the hook, with
-///    `watchStillArmed: true` + `childExternallyWaiting: true` +
-///    `waitingOnHooks` metadata; the text says the watch stays armed (no
-///    re-arm needed) and names `ws.agent.unwatch` as the opt-out — the
-///    watch stays listed;
-///  - a redundant `ws.agent.watch` re-arm is idempotent adoption: the
-///    registration-time reconcile defers silently under the standing
-///    once-per-period marker (no second advisory in the SAME waiting
-///    period, still exactly one watch);
-///  - a poke drives the child through a REAL turn — the turn start ends the
-///    waiting period (clears the marker) — and its next monitoring idle
-///    opens a NEW period: the SAME still-armed watch hears a SECOND
-///    advisory instead of parking silently;
-///  - the hook's terminal dispatch settles the child, and that same watch
-///    delivers the genuine completion wake exactly once
-///    (`watchStillArmed: false`, no advisory flag) and only then retires.
-///
-/// Exercises the monorepo#1297 busy-slot advisory race end-to-end: the
-/// child's `agent:idle` is published while its worker still holds the busy
-/// slot (`run_message_worker` runs `end_turn` after `run_prompt_turn`
-/// returns), so the delivery pass's `agent_is_busy` probe classifies the
-/// idle `queue_interim` and the advisory gate skips — recording
-/// advisory-pending provenance on the interim-skip marker. The worker-exit
-/// heal (`redeliver_completion_after_queue_mutation`) consults that
-/// provenance and runs the advisory-ALLOWED delivery variant, so the owed
-/// advisory still arrives exactly once per waiting episode.
+/// Hook-only waits send no monitoring-idle advisory: a child that goes idle
+/// while only a background hook keeps it waiting defers its ungrouped
+/// watcher SILENTLY, through a redundant re-arm and through a real child
+/// turn (the poke), and the same still-armed watch delivers the genuine
+/// completion exactly once when the hook's terminal dispatch settles the
+/// child. Hooks are bounded and wake the child themselves; only PR-monitor
+/// waits advise (covered by the `agent_ops` unit tests).
 #[tokio::test]
-async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_over_wss() {
+async fn hook_waiting_idles_defer_silently_until_genuine_completion_over_wss() {
     const SPAWN_GO: &str = "WATCH8_SPAWN_GO";
     const CHILD_GO: &str = "WATCH8_CHILD_GO";
     const REARM_GO: &str = "WATCH8_REARM_GO";
@@ -2661,7 +2626,7 @@ async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_o
     let Some(script) = gate("WSS monitoring-idle advisory E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let spawn_js = format!(
         "const r = await ws.agent.create('AdvisoryChild', '{CHILD_GO} do your work', \
@@ -2747,73 +2712,28 @@ async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_o
         &mut req_id,
         &ws_id,
         "AdvisoryChild",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
     // The child schedules its hook and idles WITHOUT reporting: the idle is
     // stamped hook-waiting — a monitoring idle, not its completion.
-    let child_idle = await_idle_event(&mut setup.sub, &child, budget.step(90)).await;
+    let child_idle =
+        await_idle_event(&mut setup.sub, &child, budget.step(Duration::from_secs(90))).await;
     assert!(
         child_idle["data"]["waitingOnHooks"].is_array(),
         "child idle is stamped hook-waiting: {child_idle}"
     );
 
-    // The advisory wake delivers: it names the hook, carries the
-    // still-armed + externally-waiting metadata, names the unwatch opt-out,
-    // and leaves the auto watch armed.
-    await_conversation_contains(
-        &mut setup.rpc,
-        &mut req_id,
-        &ws_id,
-        &parent,
-        ADVISORY_NEEDLE,
-        budget.step(90),
-    )
-    .await;
-    let rows = wake_rows_serialized(&mut setup.rpc, req_id, &ws_id, &parent).await;
-    req_id += 1;
-    let advisory = rows
-        .iter()
-        .find(|r| r.contains(ADVISORY_NEEDLE))
-        .unwrap_or_else(|| panic!("advisory wake row present: {rows:?}"));
-    assert!(
-        advisory.contains("pr-review-watch"),
-        "advisory names the active hook: {advisory}"
-    );
-    assert!(
-        advisory.contains("stays armed") && advisory.contains("no re-arm needed"),
-        "advisory says the watch stays armed: {advisory}"
-    );
-    assert!(
-        advisory.contains(&format!("ws.agent.unwatch(\\\"{child}\\\")")),
-        "advisory names the unwatch opt-out for the child: {advisory}"
-    );
-    assert!(
-        !advisory.contains("consumed your one-shot watch"),
-        "advisory must not claim the watch was consumed: {advisory}"
-    );
-    assert!(
-        advisory.contains("\"watchStillArmed\":true"),
-        "advisory metadata tags watchStillArmed=true: {advisory}"
-    );
-    assert!(
-        advisory.contains("\"childExternallyWaiting\":true"),
-        "advisory metadata tags childExternallyWaiting=true: {advisory}"
-    );
-    assert!(
-        advisory.contains("waitingOnHooks"),
-        "advisory metadata lists the active hooks: {advisory}"
-    );
-    // The advisory did NOT consume the watch: it is still listed.
+    // No advisory: the watch stays armed and the parent hears nothing.
     let n = watch_count_on_target(&mut setup.rpc, req_id, &ws_id, &parent, &child).await;
     req_id += 1;
-    assert_eq!(n, 1, "the advisory leaves the ungrouped watch armed");
+    assert_eq!(
+        n, 1,
+        "the hook-waiting idle leaves the ungrouped watch armed"
+    );
 
-    // A redundant re-arm is idempotent adoption. The registration-time
-    // reconcile on the still idle-and-monitoring child defers silently
-    // under the standing period marker: still one watch, no second advisory
-    // in the SAME waiting period.
+    // A redundant re-arm is idempotent adoption and stays silent.
     let sent = wss_rpc(
         &mut setup.rpc,
         30,
@@ -2828,7 +2748,7 @@ async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_o
         &ws_id,
         &parent,
         "rearmed=true",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_watch_count(
@@ -2838,21 +2758,12 @@ async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_o
         &parent,
         &child,
         1,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
-    let advisories = wake_row_count(&mut setup.rpc, req_id, &ws_id, &parent, ADVISORY_NEEDLE).await;
-    req_id += 1;
-    assert_eq!(
-        advisories, 1,
-        "no second advisory in the same waiting period"
-    );
-
-    // Poke the child through a REAL turn: the turn start ends the waiting
-    // period, so its next monitoring idle opens a NEW period — the SAME
-    // still-armed watch hears a SECOND advisory; still no completion wake
-    // while the hook stays active.
+    // A real child turn inside the hook wait: its next idle is still
+    // hook-waiting and still silent.
     let sent = wss_rpc(
         &mut setup.rpc,
         40,
@@ -2861,39 +2772,29 @@ async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_o
     )
     .await;
     assert_eq!(sent["success"], true, "poke send ok: {sent}");
-    let poke_idle = await_idle_event(&mut setup.sub, &child, budget.step(90)).await;
+    let poke_idle =
+        await_idle_event(&mut setup.sub, &child, budget.step(Duration::from_secs(90))).await;
     assert!(
         poke_idle["data"]["waitingOnHooks"].is_array(),
         "child's second idle is still hook-waiting: {poke_idle}"
     );
-    await_wake_row_count(
-        &mut setup.rpc,
-        &mut req_id,
-        &ws_id,
-        &parent,
-        ADVISORY_NEEDLE,
-        2,
-        budget.step(90),
-    )
-    .await;
     let text = await_conversation_settled(
         &mut setup.rpc,
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await
     .to_string();
     assert!(
-        !text.contains("completed."),
-        "no completion wake while the child still monitors: {text}"
+        !text.contains(ADVISORY_NEEDLE),
+        "a hook-only wait never sends an advisory: {text}"
     );
-    // The second advisory left the SAME watch armed — no re-arm needed for
-    // the genuine completion below.
-    let n = watch_count_on_target(&mut setup.rpc, req_id, &ws_id, &parent, &child).await;
-    req_id += 1;
-    assert_eq!(n, 1, "the second advisory leaves the same watch armed");
+    assert!(
+        !text.contains("completed."),
+        "no completion wake while the child still waits on its hook: {text}"
+    );
 
     // Fire the hook (its terminal one-shot dispatch): the child's wake turn
     // ends in its GENUINE completion — the still-armed watch delivers it
@@ -2929,7 +2830,7 @@ async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_o
         &ws_id,
         &parent,
         "completed.",
-        budget.step(90),
+        budget.step(Duration::from_secs(90)),
     )
     .await;
     await_watch_count(
@@ -2939,7 +2840,7 @@ async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_o
         &parent,
         &child,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_conversation_settled(
@@ -2947,13 +2848,10 @@ async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_o
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
-    // Final per-row audit: one still-armed advisory per waiting period, one
-    // genuine completion (disarming, without the advisory flag) — nothing
-    // else.
     let rows = wake_rows_serialized(&mut setup.rpc, req_id, &ws_id, &parent).await;
     let terminal = rows
         .iter()
@@ -2963,10 +2861,6 @@ async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_o
         terminal.contains("\"watchStillArmed\":false"),
         "terminal wake metadata tags watchStillArmed=false: {terminal}"
     );
-    assert!(
-        !terminal.contains("childExternallyWaiting"),
-        "terminal wake is not the advisory: {terminal}"
-    );
     assert_eq!(
         rows.iter().filter(|r| r.contains("completed.")).count(),
         1,
@@ -2974,13 +2868,607 @@ async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_o
     );
     assert_eq!(
         rows.iter().filter(|r| r.contains(ADVISORY_NEEDLE)).count(),
-        2,
-        "exactly one advisory wake per waiting period — two periods: {rows:?}"
+        0,
+        "no advisory wake for a hook-only wait: {rows:?}"
     );
-    for advisory in rows.iter().filter(|r| r.contains(ADVISORY_NEEDLE)) {
-        assert!(
-            advisory.contains("\"watchStillArmed\":true"),
-            "every advisory leaves the watch armed: {advisory}"
-        );
+}
+
+/// Rows of the watcher's conversation that are monitoring-idle advisories.
+async fn advisory_rows(rpc: &mut TlsWs, id: i64, ws_id: &str, agent_id: &str) -> Vec<String> {
+    wake_rows_serialized(rpc, id, ws_id, agent_id)
+        .await
+        .into_iter()
+        .filter(|r| r.contains("idle but still waiting on external monitoring"))
+        .collect()
+}
+
+/// Insert an active PR monitor on `acme/widgets#pr` owned by `agent`, as
+/// `ws.pr.monitor` would. A real registration needs a forge; the daemon's
+/// egress is dead, so its own polls of this row fail and never wake the owner.
+async fn seed_pr_monitor(
+    store: &intent_store::Store,
+    ws_id: &str,
+    agent: &str,
+    pr: i64,
+) -> intent_core::PrMonitorId {
+    let now = intent_core::now_iso();
+    let monitor = intent_core::PrMonitor {
+        monitor_id: intent_core::PrMonitorId::new(),
+        workspace_id: intent_core::WorkspaceId::from(ws_id),
+        agent_id: intent_core::AgentId::from(agent),
+        repo_owner: "acme".into(),
+        repo_name: "widgets".into(),
+        pr_number: pr,
+        state: intent_core::PrMonitorState::Active,
+        last_snapshot: None,
+        baseline_snapshot: None,
+        pending_changes: Vec::new(),
+        pending_since: None,
+        last_change_at: None,
+        last_polled_at: None,
+        last_error: None,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    let target = intent_core::ReviewTarget {
+        repository: intent_core::RepositoryTarget {
+            provider: intent_core::RepositoryProvider::Github,
+            instance_base_url: "https://github.com".into(),
+            project_path: "acme/widgets".into(),
+        },
+        kind: intent_core::RepositoryResourceKind::PullRequest,
+        number: u64::try_from(pr).expect("pr number"),
+    };
+    assert!(
+        store
+            .insert_qualified_pr_monitor(
+                &monitor,
+                &target,
+                intent_store::MonitorTargetProvenance::LegacyGithubWriter,
+            )
+            .await
+            .expect("insert pr monitor"),
+        "pr monitor #{pr} inserted"
+    );
+    monitor.monitor_id
+}
+
+/// Send the child a poke and wait for the idle that ends its turn.
+async fn poke_child_until_idle(
+    setup: &mut Setup,
+    id: i64,
+    child: &str,
+    deadline: tokio::time::Instant,
+) -> Value {
+    let sent = wss_rpc(
+        &mut setup.rpc,
+        id,
+        "agent.sendMessage",
+        json!({ "workspaceId": setup.ws_id, "agentId": child, "content": "WATCH9_POKE_GO" }),
+    )
+    .await;
+    assert_eq!(sent["success"], true, "poke send ok: {sent}");
+    await_idle_event(&mut setup.sub, child, deadline).await
+}
+
+/// PR-monitor waits over the real transport: a child that idles while it
+/// monitors a PR sends its watcher ONE advisory. Its later turns inside the
+/// same wait (pokes standing in for monitor wakes) and an on-demand monitor
+/// check that finds nothing stay silent. Adding a second PR monitor sends
+/// exactly one more advisory naming it; a monitor that ends while another
+/// remains stays silent; and the watch fires its genuine completion once
+/// when no monitor is left.
+#[tokio::test]
+async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
+    const WATCH_GO: &str = "WATCH9_WATCH_GO";
+    let Some(script) = gate("WSS PR-wait advisory E2E") else {
+        return;
+    };
+    let budget = TestBudget::start();
+
+    let watch_js = r"
+        const agents = await ws.agent.list(true);
+        const t = agents.find(a => a.name === 'PrChild');
+        if (!t) { return 'watched=missing'; }
+        try { const r = await ws.agent.watch(t.id); return 'watched=' + r.ok; }
+        catch (e) { return 'watched=rejected'; }
+    ";
+    let behavior = json!({
+        "rules": [
+            { "ifPromptContains": "[WORKSPACE EVENTS]", "response": "wake acknowledged" },
+            { "ifPromptContains": "WATCH9_POKE_GO", "response": "child poked" },
+            {
+                "ifPromptContains": WATCH_GO,
+                "toolCall": {
+                    "name": "workspace_api",
+                    "arguments": { "code": watch_js, "summary": "parent watches the child" }
+                },
+                "emitToolBlocks": true,
+                "response": "watch armed",
+            },
+        ],
+        "response": "ok",
+    })
+    .to_string();
+    let mut setup = boot_daemon(&script, &behavior, json!(["agent:*"]), budget).await;
+    let ws_id = setup.ws_id.clone();
+    let parent = create_agent(&mut setup.rpc, 10, &ws_id, "PrParent").await;
+    let child = create_agent(&mut setup.rpc, 11, &ws_id, "PrChild").await;
+    let db = setup.daemon.data_dir.path().join("intentd.db");
+    // live-store-write: allow — PR monitor rows need a forge no RPC can reach here; each write is one BEGIN IMMEDIATE insert or one autocommit update, so it waits instead of upgrading
+    let store = intent_store::Store::open(&db).await.expect("open store");
+    // live-store-write: allow — a PR monitor row needs a forge no RPC reaches here; the insert is one BEGIN IMMEDIATE transaction, so it waits instead of upgrading
+    let pr42 = seed_pr_monitor(&store, &ws_id, &child, 42).await;
+
+    let sent = wss_rpc(
+        &mut setup.rpc,
+        12,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": parent, "content": WATCH_GO }),
+    )
+    .await;
+    assert_eq!(sent["success"], true, "watch send ok: {sent}");
+    let mut req_id = 100i64;
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        "watched=true",
+        budget.step(Duration::from_secs(60)),
+    )
+    .await;
+    await_watch_count(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        &child,
+        1,
+        budget.step(Duration::from_secs(30)),
+    )
+    .await;
+
+    // First idle inside the PR wait: one advisory naming #42.
+    let idle =
+        poke_child_until_idle(&mut setup, 20, &child, budget.step(Duration::from_secs(60))).await;
+    assert!(
+        idle["data"]["waitingOnPrMonitors"].is_array(),
+        "child idle is stamped PR-monitor-waiting: {idle}"
+    );
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        "idle but still waiting on external monitoring",
+        budget.step(Duration::from_secs(60)),
+    )
+    .await;
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        budget.step(Duration::from_secs(30)),
+    )
+    .await;
+    let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
+    req_id += 1;
+    assert_eq!(rows.len(), 1, "one advisory for the PR wait: {rows:?}");
+    assert!(rows[0].contains("acme/widgets#42"), "names #42: {rows:?}");
+
+    // An on-demand monitor check runs against the dead forge and delivers
+    // nothing: no child turn, no parent wake.
+    let check = json!({
+        "jsonrpc": "2.0",
+        "id": 30,
+        "method": "prMonitor.flush",
+        "params": { "workspaceId": ws_id, "monitorId": pr42.as_str(), "check": true },
+    });
+    setup
+        .rpc
+        .send(Message::Text(check.to_string().into()))
+        .await
+        .expect("send flush");
+    let deadline = budget.step(Duration::from_secs(45));
+    let flushed = loop {
+        let next = tokio::time::timeout_at(deadline, setup.rpc.next())
+            .await
+            .expect("flush reply");
+        match next {
+            Some(Ok(Message::Text(text))) => {
+                let v: Value = serde_json::from_str(&text).expect("json frame");
+                if v["id"] == json!(30) {
+                    break v;
+                }
+            }
+            Some(Ok(_)) => {}
+            other => panic!("rpc socket closed awaiting the flush reply: {other:?}"),
+        }
+    };
+    assert!(
+        flushed.get("error").is_some() || flushed["result"]["flushed"] == false,
+        "the failed check delivers nothing: {flushed}"
+    );
+
+    // More child turns inside the same PR wait stay silent.
+    for i in 0..2 {
+        let idle = poke_child_until_idle(
+            &mut setup,
+            40 + i,
+            &child,
+            budget.step(Duration::from_secs(60)),
+        )
+        .await;
+        assert!(idle["data"]["waitingOnPrMonitors"].is_array(), "{idle}");
     }
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        budget.step(Duration::from_secs(30)),
+    )
+    .await;
+    let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
+    req_id += 1;
+    assert_eq!(
+        rows.len(),
+        1,
+        "turns inside the PR wait stay silent: {rows:?}"
+    );
+
+    // A second PR monitor: exactly one more advisory, naming #43.
+    // live-store-write: allow — a PR monitor row needs a forge no RPC reaches here; the insert is one BEGIN IMMEDIATE transaction, so it waits instead of upgrading
+    let pr43 = seed_pr_monitor(&store, &ws_id, &child, 43).await;
+    poke_child_until_idle(&mut setup, 50, &child, budget.step(Duration::from_secs(60))).await;
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        "acme/widgets#43 (new)",
+        budget.step(Duration::from_secs(60)),
+    )
+    .await;
+    poke_child_until_idle(&mut setup, 51, &child, budget.step(Duration::from_secs(60))).await;
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        budget.step(Duration::from_secs(30)),
+    )
+    .await;
+    let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
+    req_id += 1;
+    assert_eq!(rows.len(), 2, "one advisory per new PR monitor: {rows:?}");
+    assert!(rows[1].contains("acme/widgets#43"), "names #43: {rows:?}");
+
+    // #42 ends while #43 stays: a smaller set is not news.
+    assert!(store
+        .update_pr_monitor_state(
+            &pr42,
+            intent_core::PrMonitorState::Completed,
+            &intent_core::now_iso()
+        )
+        .await
+        .expect("complete #42"));
+    poke_child_until_idle(&mut setup, 60, &child, budget.step(Duration::from_secs(60))).await;
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        budget.step(Duration::from_secs(30)),
+    )
+    .await;
+    let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
+    req_id += 1;
+    assert_eq!(
+        rows.len(),
+        2,
+        "a monitor ending sends no advisory: {rows:?}"
+    );
+
+    // No monitor left: the next idle is the genuine completion.
+    assert!(store
+        .update_pr_monitor_state(
+            &pr43,
+            intent_core::PrMonitorState::Completed,
+            &intent_core::now_iso()
+        )
+        .await
+        .expect("complete #43"));
+    poke_child_until_idle(&mut setup, 70, &child, budget.step(Duration::from_secs(60))).await;
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        "completed.",
+        budget.step(Duration::from_secs(60)),
+    )
+    .await;
+    await_watch_count(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        &child,
+        0,
+        budget.step(Duration::from_secs(30)),
+    )
+    .await;
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        budget.step(Duration::from_secs(30)),
+    )
+    .await;
+    let rows = wake_rows_serialized(&mut setup.rpc, req_id, &ws_id, &parent).await;
+    assert_eq!(
+        rows.iter().filter(|r| r.contains("completed.")).count(),
+        1,
+        "exactly one genuine completion wake: {rows:?}"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.contains("idle but still waiting on external monitoring"))
+            .count(),
+        2,
+        "two advisories in total: {rows:?}"
+    );
+}
+
+/// Event-subscription waits over the real transport: a child that idles while
+/// it holds a live `ws.event.subscribe` subscription has not completed — it
+/// runs again when a matching event arrives. Its watcher gets ONE advisory
+/// naming the subscription and the watch stays armed; the event's wake turn
+/// ends in another subscription-waiting idle that stays silent; and removing
+/// the last subscription (`agent.unsubscribe`) settles the still-armed watch
+/// with the child's genuine completion exactly once.
+#[tokio::test]
+async fn event_subscription_wait_keeps_watch_armed_over_wss() {
+    const WATCH_GO: &str = "WATCH10_WATCH_GO";
+    const SUB_GO: &str = "WATCH10_SUB_GO";
+    const ADVISORY_NEEDLE: &str = "idle but still waiting on external monitoring";
+    let Some(script) = gate("WSS event-subscription wait E2E") else {
+        return;
+    };
+    let budget = TestBudget::start();
+
+    let watch_js = r"
+        const agents = await ws.agent.list(true);
+        const t = agents.find(a => a.name === 'SubChild');
+        if (!t) { return 'watched=missing'; }
+        try { const r = await ws.agent.watch(t.id); return 'watched=' + r.ok; }
+        catch (e) { return 'watched=rejected'; }
+    ";
+    let sub_js = r"
+        const s = await ws.event.subscribe(['note:*'], { batchWindow: 50 });
+        return 'subscribed=' + (typeof s.subscriptionId === 'string');
+    ";
+    // Wake rules first: prompts replay history, so the event wake turn must
+    // not re-run the subscribe rule.
+    let behavior = json!({
+        "rules": [
+            { "ifPromptContains": "[WORKSPACE EVENTS]", "response": "wake acknowledged" },
+            {
+                "ifPromptContains": SUB_GO,
+                "toolCall": {
+                    "name": "workspace_api",
+                    "arguments": { "code": sub_js, "summary": "child subscribes to notes" }
+                },
+                "emitToolBlocks": true,
+                "response": "child waits for a note",
+            },
+            {
+                "ifPromptContains": WATCH_GO,
+                "toolCall": {
+                    "name": "workspace_api",
+                    "arguments": { "code": watch_js, "summary": "parent watches the child" }
+                },
+                "emitToolBlocks": true,
+                "response": "watch armed",
+            },
+        ],
+        "response": "ok",
+    })
+    .to_string();
+    let mut setup = boot_daemon(&script, &behavior, json!(["agent:*"]), budget).await;
+    let ws_id = setup.ws_id.clone();
+    let parent = create_agent(&mut setup.rpc, 10, &ws_id, "SubParent").await;
+    let child = create_agent(&mut setup.rpc, 11, &ws_id, "SubChild").await;
+
+    let sent = wss_rpc(
+        &mut setup.rpc,
+        12,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": parent, "content": WATCH_GO }),
+    )
+    .await;
+    assert_eq!(sent["success"], true, "watch send ok: {sent}");
+    let mut req_id = 100i64;
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        "watched=true",
+        budget.step(Duration::from_secs(60)),
+    )
+    .await;
+    await_watch_count(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        &child,
+        1,
+        budget.step(Duration::from_secs(30)),
+    )
+    .await;
+
+    // The child subscribes and idles without reporting: one advisory, the
+    // watch stays armed, no completion wake.
+    let sent = wss_rpc(
+        &mut setup.rpc,
+        20,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": child, "content": SUB_GO }),
+    )
+    .await;
+    assert_eq!(sent["success"], true, "subscribe send ok: {sent}");
+    await_idle(&mut setup.sub, &child, budget.step(Duration::from_secs(60))).await;
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &child,
+        "subscribed=true",
+        budget.step(Duration::from_secs(30)),
+    )
+    .await;
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        ADVISORY_NEEDLE,
+        budget.step(Duration::from_secs(60)),
+    )
+    .await;
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        budget.step(Duration::from_secs(30)),
+    )
+    .await;
+    let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
+    req_id += 1;
+    assert_eq!(
+        rows.len(),
+        1,
+        "one advisory for the subscription wait: {rows:?}"
+    );
+    assert!(
+        rows[0].contains("note:*"),
+        "names the subscription: {rows:?}"
+    );
+    assert!(
+        rows[0].contains("waitingOnEventSubscriptions")
+            && rows[0].contains("\"watchStillArmed\":true"),
+        "advisory metadata names the subscriptions and the armed watch: {rows:?}"
+    );
+    assert_eq!(
+        watch_count_on_target(&mut setup.rpc, req_id, &ws_id, &parent, &child).await,
+        1,
+        "the subscription-waiting idle leaves the watch armed"
+    );
+    req_id += 1;
+
+    // The awaited event arrives: the child's wake turn ends in another
+    // subscription-waiting idle, which stays silent.
+    wss_rpc(
+        &mut setup.rpc,
+        30,
+        "note.create",
+        json!({ "workspaceId": ws_id, "title": "Awaited", "content": "here" }),
+    )
+    .await;
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &child,
+        "note:created",
+        budget.step(Duration::from_secs(30)),
+    )
+    .await;
+    await_idle(&mut setup.sub, &child, budget.step(Duration::from_secs(60))).await;
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        budget.step(Duration::from_secs(30)),
+    )
+    .await;
+    let rows = wake_rows_serialized(&mut setup.rpc, req_id, &ws_id, &parent).await;
+    req_id += 1;
+    assert_eq!(
+        rows.iter().filter(|r| r.contains(ADVISORY_NEEDLE)).count(),
+        1,
+        "the event's wake turn stays inside the same wait: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|r| r.contains("completed.")),
+        "no completion wake while the child still holds its subscription: {rows:?}"
+    );
+    assert_eq!(
+        watch_count_on_target(&mut setup.rpc, req_id, &ws_id, &parent, &child).await,
+        1,
+        "the watch is still armed after the event's wake turn"
+    );
+    req_id += 1;
+
+    // Removing the last subscription settles the deferred watch.
+    let subs = wss_rpc(
+        &mut setup.rpc,
+        40,
+        "agent.getSubscriptions",
+        json!({ "workspaceId": ws_id, "agentId": child }),
+    )
+    .await;
+    let sub_id = subs["eventSubscriptions"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("child's event subscription listed: {subs}"))
+        .to_string();
+    let removed = wss_rpc(
+        &mut setup.rpc,
+        41,
+        "agent.unsubscribe",
+        json!({ "workspaceId": ws_id, "subscriptionId": sub_id }),
+    )
+    .await;
+    assert_eq!(removed["success"], true, "agent.unsubscribe ok: {removed}");
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        "completed.",
+        budget.step(Duration::from_secs(60)),
+    )
+    .await;
+    await_watch_count(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        &child,
+        0,
+        budget.step(Duration::from_secs(30)),
+    )
+    .await;
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        budget.step(Duration::from_secs(30)),
+    )
+    .await;
+    let rows = wake_rows_serialized(&mut setup.rpc, req_id, &ws_id, &parent).await;
+    assert_eq!(
+        rows.iter().filter(|r| r.contains("completed.")).count(),
+        1,
+        "exactly one genuine completion wake: {rows:?}"
+    );
 }

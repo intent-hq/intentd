@@ -59,6 +59,14 @@ pub(crate) mod v3_11;
 pub(crate) mod v3_12;
 pub(crate) mod v3_13;
 pub(crate) mod v3_14;
+pub(crate) mod v3_15;
+pub(crate) mod v3_16;
+pub(crate) mod v3_17;
+pub(crate) mod v3_18;
+pub(crate) mod v3_19;
+pub(crate) mod v3_20;
+pub(crate) mod v3_21;
+pub(crate) mod v3_22;
 pub(crate) mod v3_3;
 pub(crate) mod v3_4;
 pub(crate) mod v3_5;
@@ -107,8 +115,17 @@ pub(crate) struct TurnEnvelopeParams<'a> {
     pub stdin_context: Option<&'a str>,
     /// Fire-once `<system>`-wrapped workspace-naming instruction.
     pub naming_nudge: Option<&'a str>,
+    /// Fire-once hidden workspace-lineage note (§5.1 "Workspace lineage"),
+    /// rendered by [`Harness::lineage_note`]: names the parent on the
+    /// agent's first turn. Composed next to the naming nudge.
+    pub lineage_note: Option<&'a str>,
     /// Per-turn `[Role Reminder: …]` prefix (specialist agents only).
     pub role_reminder: Option<&'a str>,
+    /// Per-turn conversation goal block (PROTOCOL §5.5 "Conversation
+    /// goal"), rendered by [`Harness::conversation_goal_block`]; present
+    /// while the user has a goal set. Placed after the role reminder,
+    /// directly before the body, by harnesses that have the surface (3.17+).
+    pub conversation_goal: Option<&'a str>,
     /// The turn body: user content, possibly history-wrapped.
     pub body: &'a str,
 }
@@ -147,6 +164,10 @@ pub(crate) struct ChildSettlementParams<'a> {
     pub attention: Option<(&'a str, &'a str)>,
     /// Suspected stall (monorepo#1016): `(task_title, task_status)`.
     pub stall: Option<(&'a str, &'a str)>,
+    /// Background jobs `(asyncTaskId, name)` the child left running with
+    /// nothing set to wake it, even after a reminder (the idle's
+    /// `unwatchedBackgroundJobs`). Empty on every other settlement.
+    pub unwatched_background_jobs: Vec<(&'a str, Option<&'a str>)>,
     /// intent-hq/monorepo#4026: the settling report was already delivered to
     /// this recipient by a report-time wake (same report identity, wake left
     /// the queue). The terminal completion wake then renders a short
@@ -204,6 +225,33 @@ pub(crate) trait Harness: Send + Sync {
     ) -> String;
     /// Per-turn `[Role Reminder: You are a {name}. {reminder}]` prefix.
     fn role_reminder_prefix(&self, name: &str, reminder: &str) -> String;
+    /// Per-turn conversation goal block around the user's verbatim goal
+    /// text (PROTOCOL §5.5 "Conversation goal"), framed so newer explicit
+    /// user instructions take precedence and escaped so the goal cannot end
+    /// the block early. `None` on harnesses older than 3.17, which predate
+    /// the surface; the turn envelope always renders it with
+    /// [`latest`], so pinned sessions still receive the block.
+    fn conversation_goal_block(&self, goal: &str) -> Option<String> {
+        let _ = goal;
+        None
+    }
+    /// Fire-once note naming the workspace this one was started from (§5.1
+    /// "Workspace lineage"), so the agent can choose to look it up. Children
+    /// are left out: they change over a workspace's life. `None` on
+    /// harnesses older than 3.17; the turn envelope renders it with
+    /// [`latest`], so pinned sessions still receive it.
+    fn lineage_note(&self, parent_id: &str, parent_title: &str) -> Option<String> {
+        let _ = (parent_id, parent_title);
+        None
+    }
+    /// Reminder turn for a delegated agent that ended its turn while
+    /// background jobs `(asyncTaskId, name)` still run and nothing is set to
+    /// wake it. `None` on harnesses older than 3.17; the daemon renders it
+    /// with [`latest`].
+    fn background_job_reminder(&self, jobs: &[(&str, Option<&str>)]) -> Option<String> {
+        let _ = jobs;
+        None
+    }
     /// `[System: workspace setup is still running …]` notice for a turn that
     /// starts while the workspace's setup script is `pending` / `running`:
     /// names the terminal, marks the worktree provisional, and tells the
@@ -709,6 +757,14 @@ static REGISTRY: &[&HarnessEntry] = &[
     &v3_12::ENTRY,
     &v3_13::ENTRY,
     &v3_14::ENTRY,
+    &v3_15::ENTRY,
+    &v3_16::ENTRY,
+    &v3_17::ENTRY,
+    &v3_18::ENTRY,
+    &v3_19::ENTRY,
+    &v3_20::ENTRY,
+    &v3_21::ENTRY,
+    &v3_22::ENTRY,
 ];
 
 /// The registry row for [`LATEST_VERSION`]. A unit test pins that the row

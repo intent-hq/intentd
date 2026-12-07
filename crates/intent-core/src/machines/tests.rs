@@ -175,14 +175,37 @@ fn both_errors_are_invalid_params_with_typed_text_for_mcp() {
 fn remote_machine_state_names_match_the_wire() {
     for state in [
         RemoteMachineState::Connected,
-        RemoteMachineState::Disconnected,
+        RemoteMachineState::Standby,
         RemoteMachineState::Unreachable,
         RemoteMachineState::Revoked,
         RemoteMachineState::UpdateRequired,
     ] {
         assert_eq!(serde_json::to_value(state).unwrap(), json!(state.as_str()));
+        assert_eq!(
+            serde_json::from_value::<RemoteMachineState>(json!(state.as_str())).unwrap(),
+            state
+        );
         assert_eq!(RemoteMachineState::parse(state.as_str()), Some(state));
+        assert_eq!(RemoteMachineState::parse(state.db_str()), Some(state));
+        assert_eq!(
+            RemoteMachineState::parse(state.legacy_wire_str()),
+            Some(state)
+        );
     }
+    assert_eq!(RemoteMachineState::Standby.as_str(), "standby");
+    assert_eq!(RemoteMachineState::Standby.db_str(), "disconnected");
+    assert_eq!(
+        RemoteMachineState::Standby.legacy_wire_str(),
+        "disconnected"
+    );
+    assert_eq!(
+        RemoteMachineState::parse("disconnected"),
+        Some(RemoteMachineState::Standby)
+    );
+    assert_eq!(
+        serde_json::from_value::<RemoteMachineState>(json!("disconnected")).unwrap(),
+        RemoteMachineState::Standby
+    );
     assert_eq!(RemoteMachineState::parse("online"), None);
 }
 

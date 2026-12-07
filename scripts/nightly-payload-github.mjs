@@ -74,10 +74,20 @@ export function githubClient({ run = gh, directory }) {
     if (result?.errors) throw new Error(`GitHub API errors: ${JSON.stringify(result.errors)}`);
     return result;
   };
+  // Follow GitHub's Link rel="next" URLs one request per page: large issue lists
+  // reject deep page numbers (HTTP 422) and continue only through that cursor. A
+  // single `gh api --paginate` call would put the whole ~50 MB listing under one
+  // buffer and timeout limit. Mirrors cloudlands-fe scripts/nightly-test-github.mjs.
   const pages = (path, key) => {
     const result = [];
-    for (let page = 1; ; page += 1) {
-      const data = api(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`);
+    let next = `${path}${path.includes('?') ? '&' : '?'}per_page=100`;
+    let data;
+    while (next) {
+      const output = run(['api', next, '--include']);
+      const split = /\r?\n\r?\n/.exec(output);
+      if (!/^HTTP\/\S+ 2\d\d/.test(output) || !split)
+        throw new Error(`Unreadable paginated API response: ${path}`);
+      data = JSON.parse(output.slice(split.index + split[0].length));
       const chunk = key ? data?.[key] : data;
       if (
         !Array.isArray(chunk) ||
@@ -85,12 +95,18 @@ export function githubClient({ run = gh, directory }) {
       )
         throw new Error(`Unreadable paginated API response: ${path}`);
       result.push(...chunk);
-      if (chunk.length < 100) {
-        if (key && result.length < data.total_count)
-          throw new Error(`Truncated paginated API response: ${path}`);
-        return result;
-      }
+      const link = /^link:(.*)$/im
+        .exec(output.slice(0, split.index))?.[1]
+        .split(',')
+        .map((part) => /<([^>]+)>;\s*rel="next"/.exec(part)?.[1])
+        .find(Boolean);
+      if (link && !link.startsWith('https://api.github.com/'))
+        throw new Error(`Unexpected pagination link: ${path}`);
+      next = link?.slice('https://api.github.com/'.length);
     }
+    if (key && result.length < data.total_count)
+      throw new Error(`Truncated paginated API response: ${path}`);
+    return result;
   };
   return {
     api,

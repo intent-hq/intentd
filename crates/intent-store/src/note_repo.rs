@@ -1051,7 +1051,8 @@ impl crate::SqliteStore {
                     return Ok(None);
                 }
                 sqlx::query(
-                    "UPDATE note SET parent_id = 'spec' WHERE parent_id = ? AND workspace_id = ?",
+                    "UPDATE note SET parent_id = 'spec', rev = rev + 1 \
+                     WHERE parent_id = ? AND workspace_id = ?",
                 )
                 .bind(&old_id)
                 .bind(&workspace_id.0)
@@ -1102,6 +1103,28 @@ pub(crate) async fn exec_insert_note(
     executor: &mut sqlx::SqliteConnection,
     note: &Note,
 ) -> Result<()> {
+    exec_insert_note_on_conflict(executor, note, "").await?;
+    Ok(())
+}
+
+/// [`exec_insert_note`] that skips a note whose `(id, workspace_id)` is
+/// taken instead of failing: `true` when it inserted the row.
+pub(crate) async fn exec_insert_note_if_absent(
+    executor: &mut sqlx::SqliteConnection,
+    note: &Note,
+) -> Result<bool> {
+    let inserted =
+        exec_insert_note_on_conflict(executor, note, " ON CONFLICT (id, workspace_id) DO NOTHING")
+            .await?;
+    Ok(inserted == 1)
+}
+
+/// The note INSERT with `on_conflict` appended; the rows it inserted.
+async fn exec_insert_note_on_conflict(
+    executor: &mut sqlx::SqliteConnection,
+    note: &Note,
+    on_conflict: &str,
+) -> Result<u64> {
     let parent_id = note.parent_id.as_ref().map(|n| n.0.clone());
     let task_json = note
         .metadata
@@ -1109,8 +1132,10 @@ pub(crate) async fn exec_insert_note(
         .as_ref()
         .map(encode_task_json)
         .transpose()?;
-    let sql = format!("INSERT INTO note ({NOTE_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
-    sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+    let sql = format!(
+        "INSERT INTO note ({NOTE_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?){on_conflict}"
+    );
+    let done = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&note.id.0)
         .bind(&note.workspace_id.0)
         .bind(&note.title)
@@ -1129,7 +1154,7 @@ pub(crate) async fn exec_insert_note(
         .execute(&mut *executor)
         .await
         .map_err(|e| Error::Internal(format!("insert note failed: {e}")))?;
-    Ok(())
+    Ok(done.rows_affected())
 }
 
 /// Which columns a note UPDATE rewrites.

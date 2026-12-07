@@ -170,6 +170,15 @@
       *) echo "no tailcat mapping for target '${{ join(matrix.targets, ' ') }}'" >&2; exit 1 ;;
     esac
     ls -l "$dest"
+# Build the intent-passkey WebAuthn sidecar (intent-passkey/, its own Cargo
+# workspace) for this Linux leg's CPU and stage it into packaging/libexec/ next
+# to tailcat, with its LGPL text. It links glibc, libdbus and libudev
+# dynamically (the script header says why it is not musl). CI's `passkey` job
+# runs the same script on every PR, x86_64 native and aarch64 cross.
+- name: Stage intent-passkey sidecar binary (Linux)
+  if: runner.os == 'Linux'
+  shell: bash
+  run: ./scripts/build-intent-passkey.sh "${{ join(matrix.targets, ' ') }}"
 # Main and release builds share compiler entries through the self-hosted sccache.
 - name: Configure the self-hosted compiler cache
   shell: bash
@@ -178,3 +187,13 @@
     INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
     INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
   run: python3 scripts/setup-sccache.py
+# whisper.cpp (intent-voice local-whisper) builds with CMake; some runners lack it.
+- name: Ensure CMake (whisper.cpp build)
+  run: python3 scripts/ensure-cmake.py
+# x86_64 musl builds on an x86_64 glibc host, so dist runs plain `cargo build`
+# with musl-tools, which has no C++ compiler for whisper.cpp (v0.11.352 Release
+# run 47331266031). Route that leg through cargo-zigbuild like aarch64 musl.
+- name: Route x86_64 musl builds through cargo-zigbuild (whisper.cpp C++)
+  if: runner.os == 'Linux'
+  shell: bash
+  run: ./scripts/zigbuild-x86-64-musl.sh "${{ join(matrix.targets, ' ') }}"

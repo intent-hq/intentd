@@ -30,10 +30,34 @@ use serde_json::{json, Value};
 use crate::homes::{Candidate, HomeReply};
 use crate::RemoteServicesExt as _;
 
-/// The workspaces whose move runs in this process: one runner each. `true`
+/// The workspaces whose move runs, per backend: one runner each. `true`
 /// asks the runner to look again before it ends: a move was started while
-/// it was finishing the previous one.
-static RUNNING: LazyLock<Mutex<HashMap<WorkspaceId, bool>>> = LazyLock::new(Mutex::default);
+/// it was finishing the previous one. Each backend's remote feature holds
+/// its own ([`crate::RemoteFeature`]), so two tenants of one process with the
+/// same workspace id never share a runner; without a feature, this one.
+pub(crate) type Running = Mutex<HashMap<WorkspaceId, bool>>;
+
+static UNREGISTERED: LazyLock<Running> = LazyLock::new(Mutex::default);
+
+fn running(svc: &Services) -> std::sync::MutexGuard<'_, HashMap<WorkspaceId, bool>> {
+    match svc.remote_feature() {
+        Some(feature) => crate::lock(&feature.home_moves),
+        None => crate::lock(&UNREGISTERED),
+    }
+}
+
+/// Take the runner of `workspace_id`'s move on `svc`'s backend: `true` when
+/// none ran (the caller starts one), `false` when one runs (it looks again
+/// before it ends).
+pub(crate) fn claim(svc: &Services, workspace_id: &WorkspaceId) -> bool {
+    let mut running = running(svc);
+    if let Some(again) = running.get_mut(workspace_id) {
+        *again = true;
+        return false;
+    }
+    running.insert(workspace_id.clone(), false);
+    true
+}
 
 /// What `to` names.
 #[derive(Debug, PartialEq, Eq)]
@@ -186,8 +210,7 @@ async fn end_old_terminals(svc: &Services, home: &WorkspaceHome) {
     else {
         return;
     };
-    let shared = node.shared_ref();
-    shared.terminals.end_home(shared, &home.home_id).await;
+    node.end_home_terminals(&home.home_id).await;
 }
 
 /// At start: go on with every move a restart interrupted.
@@ -206,21 +229,31 @@ pub(crate) async fn resume(svc: &Services) {
 }
 
 fn spawn(svc: &Services, workspace_id: &WorkspaceId) {
-    {
-        let mut running = crate::lock(&RUNNING);
-        if let Some(again) = running.get_mut(workspace_id) {
-            *again = true;
-            return;
-        }
-        running.insert(workspace_id.clone(), false);
+    if !claim(svc, workspace_id) {
+        return;
     }
     let svc = svc.clone();
     let workspace_id = workspace_id.clone();
-    // Its own task, as the daemon: the move outlives the request.
+    // Its own task, as the daemon: the move outlives the request, but not
+    // the backend's links (a fenced tenant): then the move stays recorded
+    // for whoever serves the tenant next.
     intent_core::spawn_daemon(async move {
+        let _task = svc.remote_feature().map(crate::BackgroundTask::of);
         loop {
-            run(&svc, &workspace_id).await;
-            let mut running = crate::lock(&RUNNING);
+            let closed = if let Some(feature) = svc.remote_feature() {
+                tokio::select! {
+                    () = feature.closed() => true,
+                    () = run(&svc, &workspace_id) => false,
+                }
+            } else {
+                run(&svc, &workspace_id).await;
+                false
+            };
+            let mut running = running(&svc);
+            if closed {
+                running.remove(&workspace_id);
+                return;
+            }
             if running.get(&workspace_id) == Some(&true) {
                 running.insert(workspace_id.clone(), false);
                 continue;
@@ -313,7 +346,7 @@ async fn steps(svc: &Services, home_move: &HomeMove) -> Result<()> {
                 let workspace_id = workspace_id.clone();
                 intent_core::spawn_daemon(async move {
                     svc.feature_runtime()
-                        .start_home_auto_start(&svc, workspace_id)
+                        .start_auto_start(&svc, workspace_id)
                         .await;
                 });
             }
@@ -359,6 +392,9 @@ async fn rollback(svc: &Services, home_move: &HomeMove) {
             // The target may have opened although its reply was lost: its
             // stop ends its setup and backups and removes the checkout.
             crate::homes::send_workspace_stops(svc, workspace_id).await;
+            // An old home whose machine was removed meanwhile (it became an
+            // orchestrator) is restored detached: that removal set the move's
+            // restored state.
             // An old home whose link went down meanwhile is detached after
             // the link-loss grace, as if it had never moved.
             if let Some(old) = svc
@@ -369,11 +405,8 @@ async fn rollback(svc: &Services, home_move: &HomeMove) {
                 .flatten()
                 .and_then(|home| svc.remote_feature()?.running_node(home.node_id.as_deref()?))
             {
-                let shared = old.shared_ref();
-                if shared.current_link().is_none() {
-                    shared
-                        .home_link
-                        .link_lost(shared.weak(), shared.tuning.link_loss_grace);
+                if old.current_link().is_none() {
+                    old.home_link_lost();
                 } else if home_move.from_state == HomeState::Detached {
                     // Its machine bound during the move, when a moving home
                     // is not opened: open it now, as that bind would have.
@@ -389,10 +422,9 @@ async fn rollback(svc: &Services, home_move: &HomeMove) {
                 .and_then(|node_id| svc.remote_feature()?.running_node(node_id))
             {
                 if let Ok(holds) =
-                    crate::homes::machine_holds_homes(svc.store(), &node.shared_ref().machine_id())
-                        .await
+                    crate::homes::machine_holds_homes(svc.store(), &node.view().machine_id()).await
                 {
-                    node.shared_ref().set_holds_homes(holds);
+                    node.view().set_holds_homes(holds);
                 }
             }
         }

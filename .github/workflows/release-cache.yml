@@ -20,8 +20,13 @@ name: Warm release Rust caches
     - '**/*.h'
     - .github/dist-build-setup.yml
     - scripts/setup-sccache.py
+    - scripts/ensure-cmake.py
     - scripts/download_retry.py
     - scripts/install-dist.sh
+    - scripts/zigbuild-x86-64-musl.sh
+    - scripts/build-intent-passkey.sh
+    - scripts/apt-foreign-arch.sh
+    - vendor/**
     - .github/workflows/release-cache.yml
     - .github/workflows/release-sitter.yml
     - scripts/*release*cache*.py
@@ -217,6 +222,16 @@ jobs:
           *) echo "no tailcat mapping for target '${{ join(matrix.targets, ' ') }}'" >&2; exit 1 ;;
         esac
         ls -l "$dest"
+    - name: Stage intent-passkey sidecar binary (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: ./scripts/build-intent-passkey.sh "${{ join(matrix.targets, ' ') }}"
+    - name: Ensure CMake (whisper.cpp build)
+      run: python3 scripts/ensure-cmake.py
+    - name: Route x86_64 musl builds through cargo-zigbuild (whisper.cpp C++)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: ./scripts/zigbuild-x86-64-musl.sh "${{ join(matrix.targets, ' ') }}"
     - name: Install dist (Unix)
       if: runner.os != 'Windows'
       shell: bash

@@ -32,6 +32,7 @@ pub(crate) const EPHEMERAL_TYPE_PREFIXES: &[&str] = &[
     intent_core::events::AGENT_STREAM_PREFIX,
     "file:",
     "host:exec:",
+    "search:",
 ];
 
 /// Exact event types the ephemeral retention sweep removes.
@@ -79,6 +80,354 @@ pub struct NewEvent {
     pub parent_event_id: Option<String>,
     pub metadata: Option<serde_json::Value>,
     pub data: serde_json::Value,
+}
+
+/// A durable event's position in its tenant's event log: never 0, with
+/// gaps allowed. On Postgres it strictly increases in commit order. On
+/// `SQLite` it increases only while the newest row is not deleted (see
+/// below); a consumer must handle reuse before relying on it as a cursor.
+///
+/// - Postgres: the row's `row_seq`, taken from the tenant's row counter
+///   under the tenant writer lock, so seq order is commit order across every
+///   writer of the tenant (the counter is shared by all of the tenant's
+///   tables, hence the gaps).
+/// - `SQLite`: the row's `rowid`; the single write connection serializes
+///   writers. `SQLite` reuses a deleted maximum `rowid`, even within one
+///   process: retention deletes by timestamp, so it can remove the newest
+///   row, and the next insert then takes that row's seq again. A consumer
+///   whose cursor equals the reused seq skips that event. A full `VACUUM`
+///   may also renumber rows. So a `SQLite` seq is safe as a cursor only
+///   while no delete can remove the newest row between reads; a durable
+///   cursor needs an `AUTOINCREMENT` seq first.
+///
+/// The seq stays inside the daemon: it is not part of [`Event`] or the wire.
+pub type EventSeq = u64;
+
+/// Takes the events a domain write appended in its own transaction, once
+/// that transaction committed: the after-commit half of the event append
+/// (monorepo `docs/ARCHITECTURE.md`, "Owner work vs request writes",
+/// Decisions). The event bus implements it to put the events on its fabric
+/// without a second insert.
+///
+/// The store calls [`Self::committed`] once per committed transaction that
+/// appended events, with all of them in seq order, after COMMIT returned
+/// and before this process's next writer of the tenant can commit: on
+/// Postgres the transaction still holds the tenant's writer slot, on
+/// `SQLite` the write connection. So within one process hand-offs follow
+/// seq order. A transaction that rolls back or fails to commit hands off
+/// nothing.
+///
+/// Events the bus's batching writer inserts ([`Store::insert_events`]) are
+/// not handed off here; it broadcasts them itself after its own commit, so
+/// it orders its events against a hand-off only by commit, not on the
+/// fabric.
+///
+/// It runs while the slot is held, so it must not wait and must not write
+/// to the store.
+pub trait CommittedEvents: Send + Sync {
+    /// The committed transaction's appended events, in seq order.
+    fn committed(&self, events: &[(Event, EventSeq)]);
+}
+
+/// A [`CommittedEvents`] that hands off nothing: the appended events are
+/// durable only (a caller with no event bus).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoHandOff;
+
+impl CommittedEvents for NoHandOff {
+    fn committed(&self, _events: &[(Event, EventSeq)]) {}
+}
+
+/// The events a store write appends in its own transaction, built from the
+/// write's outcome: the `*_with_events` twin of a write takes one, so the
+/// events commit with the row they announce or not at all (monorepo
+/// `docs/ARCHITECTURE.md`, gate family "Write, then publish in order").
+/// Then the event log's seq order is the rows' commit order across every
+/// process of the tenant.
+///
+/// [`Self::new`]'s `build` runs inside the transaction once the write has
+/// its outcome: it must not wait or touch the store, and an error rolls the
+/// write back. An empty list appends nothing. Once committed, the appended
+/// events go to `after_commit`, in seq order, after the store has updated
+/// its own process-local state for the write (so a subscriber that reads
+/// the row on the event sees it).
+pub struct TxEvents<'a, T: ?Sized> {
+    build: &'a (dyn Fn(&T) -> Result<Vec<NewEvent>> + Send + Sync),
+    after_commit: std::sync::Arc<dyn CommittedEvents>,
+}
+
+impl<'a, T: ?Sized> TxEvents<'a, T> {
+    /// `build` maps the write's outcome to the events to append;
+    /// `after_commit` takes them once committed.
+    #[must_use]
+    pub fn new(
+        build: &'a (dyn Fn(&T) -> Result<Vec<NewEvent>> + Send + Sync),
+        after_commit: std::sync::Arc<dyn CommittedEvents>,
+    ) -> Self {
+        Self {
+            build,
+            after_commit,
+        }
+    }
+
+    /// The events to append for `outcome`.
+    pub(crate) fn build(&self, outcome: &T) -> Result<Vec<NewEvent>> {
+        (self.build)(outcome)
+    }
+
+    /// The hand-off for committed events, run after `local` (the store's
+    /// process-local update for the write).
+    pub(crate) fn after<L>(&self, local: L) -> std::sync::Arc<dyn CommittedEvents>
+    where
+        L: Fn() + Send + Sync + 'static,
+    {
+        std::sync::Arc::new(LocalThen {
+            local,
+            next: std::sync::Arc::clone(&self.after_commit),
+        })
+    }
+}
+
+impl<T: ?Sized> std::fmt::Debug for TxEvents<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TxEvents").finish_non_exhaustive()
+    }
+}
+
+/// A hand-off that first updates the store's process-local state for the
+/// write (a cache the event's readers consult), then hands the events on.
+struct LocalThen<L> {
+    local: L,
+    next: std::sync::Arc<dyn CommittedEvents>,
+}
+
+impl<L: Fn() + Send + Sync> CommittedEvents for LocalThen<L> {
+    fn committed(&self, events: &[(Event, EventSeq)]) {
+        (self.local)();
+        self.next.committed(events);
+    }
+}
+
+/// A `SQLite` write transaction (`BEGIN IMMEDIATE` on the sole write
+/// connection) that can append events, the `SQLite` twin of the Postgres
+/// `WriteTx` append. Finish it with [`Self::finish`]: it commits or rolls
+/// back, and only a commit hands the appended events off.
+///
+/// Cancellation: the caller's future may be dropped at any await.
+/// - Before `finish` (during `BEGIN` or the body), the guard owns the
+///   connection from the moment it is taken: dropped unfinished, it
+///   detaches and closes it instead of returning it to the pool with a
+///   transaction open. Closing rolls the transaction back, and the pool
+///   opens a fresh write connection on demand.
+/// - In `finish`, COMMIT (or ROLLBACK) and the hand-off run in their own
+///   task, which owns the connection: once the commit is under way, a
+///   cancelled caller cannot make it durable without handing it off.
+pub(crate) struct SqliteEventTx {
+    conn: Option<sqlx::pool::PoolConnection<Sqlite>>,
+    appended: Vec<(Event, EventSeq)>,
+    #[cfg(test)]
+    pauses: TxPauses,
+}
+
+/// Test pause points of a [`SqliteEventTx`], for the cancellation tests.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TxPauses {
+    /// Held once `BEGIN` succeeded, before `begin` returns.
+    pub(crate) after_begin: Option<std::sync::Arc<intentd_test_support::PausePoint>>,
+    /// Held in the commit task once COMMIT succeeded, before the hand-off.
+    pub(crate) after_commit: Option<std::sync::Arc<intentd_test_support::PausePoint>>,
+}
+
+impl SqliteEventTx {
+    /// Take the write connection and open the transaction.
+    pub(crate) async fn begin(store: &crate::SqliteStore) -> Result<Self> {
+        Self::begin_on(store.write_pool()).await
+    }
+
+    /// [`Self::begin`] on the store's write pool `pool`, for a write that
+    /// holds only the pool (inside a busy retry).
+    pub(crate) async fn begin_on(pool: &crate::StorePool) -> Result<Self> {
+        let conn = pool
+            .acquire()
+            .await
+            .map_err(|e| Error::Internal(format!("acquire connection failed: {e}")))?;
+        let mut tx = Self {
+            conn: Some(conn),
+            appended: Vec::new(),
+            #[cfg(test)]
+            pauses: TxPauses::default(),
+        };
+        if let Err(e) = sqlx::query("BEGIN IMMEDIATE").execute(tx.conn()).await {
+            let message = format!("begin IMMEDIATE failed: {e}");
+            if crate::is_busy_message(&message) {
+                // A busy BEGIN opened no transaction: hand the connection
+                // back to the pool, not to the drop guard, which would close
+                // the sole write connection on every busy retry. Any other
+                // failure leaves the guard to close it.
+                drop(tx.conn.take());
+            }
+            return Err(Error::Internal(message));
+        }
+        Ok(tx)
+    }
+
+    /// [`Self::begin`] with test pause points.
+    #[cfg(test)]
+    pub(crate) async fn begin_paused(store: &crate::SqliteStore, pauses: TxPauses) -> Result<Self> {
+        let mut tx = Self::begin(store).await?;
+        if let Some(pause) = &pauses.after_begin {
+            pause.pause().await;
+        }
+        tx.pauses = pauses;
+        Ok(tx)
+    }
+
+    /// The transaction's connection, for the domain statements.
+    pub(crate) fn conn(&mut self) -> &mut sqlx::SqliteConnection {
+        self.conn.as_mut().expect("an unfinished SqliteEventTx")
+    }
+
+    /// Insert `ev` in this transaction and return its seq. It is handed off
+    /// only if the transaction commits.
+    pub(crate) async fn append_event(&mut self, ev: &NewEvent) -> Result<EventSeq> {
+        let (event, seq) = insert_event_with(self.conn(), ev).await?;
+        self.appended.push((event, seq));
+        Ok(seq)
+    }
+
+    /// Commit when `body` is `Ok` and hand the appended events to
+    /// `after_commit` while the write connection is still held; roll back
+    /// otherwise. Both run in their own task (see the type's docs). Returns
+    /// the body's value and the appended events.
+    pub(crate) async fn finish<T>(
+        mut self,
+        body: Result<T>,
+        after_commit: std::sync::Arc<dyn CommittedEvents>,
+    ) -> Result<(T, Vec<(Event, EventSeq)>)> {
+        let conn = self.conn.take().expect("an unfinished SqliteEventTx");
+        let appended = std::mem::take(&mut self.appended);
+        let value = match body {
+            Ok(value) => value,
+            Err(e) => {
+                intent_core::spawn_daemon(crate::rollback_or_poison(conn))
+                    .await
+                    .map_err(|join| Error::Internal(format!("rollback task failed: {join}")))?;
+                return Err(e);
+            }
+        };
+        #[cfg(test)]
+        let pause = self.pauses.after_commit.take();
+        let completion = intent_core::spawn_daemon(async move {
+            let ((), conn) =
+                crate::commit_with_rollback_guard_holding(conn, Ok(()), "commit failed").await?;
+            #[cfg(test)]
+            if let Some(pause) = pause {
+                pause.pause().await;
+            }
+            if !appended.is_empty() {
+                after_commit.committed(&appended);
+            }
+            drop(conn);
+            Ok::<_, Error>(appended)
+        });
+        let appended = completion
+            .await
+            .map_err(|join| Error::Internal(format!("commit task failed: {join}")))??;
+        Ok((value, appended))
+    }
+}
+
+impl SqliteEventTx {
+    /// Finish a write whose events, if any, `events` builds from its
+    /// outcome: on `Ok`, append them and commit; then run `local` (the
+    /// store's process-local update for the write) and hand the events off,
+    /// in that order and while the write connection is still held. With no
+    /// events (none given, or none built) `local` runs after the commit.
+    /// An `Err` body, or an error building or appending, rolls back: nothing
+    /// is handed off and `local` does not run.
+    pub(crate) async fn commit_with_events<T, L>(
+        mut self,
+        body: Result<T>,
+        events: Option<&TxEvents<'_, T>>,
+        local: L,
+    ) -> Result<T>
+    where
+        L: Fn() + Send + Sync + 'static,
+    {
+        let body = match (body, events) {
+            (Ok(outcome), Some(events)) => match self.append_built(&outcome, events).await {
+                Ok(()) => Ok(outcome),
+                Err(e) => Err(e),
+            },
+            (body, _) => body,
+        };
+        let local = std::sync::Arc::new(local);
+        let hand_off = match events {
+            Some(events) if !self.appended.is_empty() => {
+                let local = std::sync::Arc::clone(&local);
+                events.after(move || local())
+            }
+            _ => std::sync::Arc::new(NoHandOff),
+        };
+        let (outcome, appended) = self.finish(body, hand_off).await?;
+        if appended.is_empty() {
+            local();
+        }
+        Ok(outcome)
+    }
+
+    async fn append_built<T>(&mut self, outcome: &T, events: &TxEvents<'_, T>) -> Result<()> {
+        for event in events.build(outcome)? {
+            self.append_event(&event).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SqliteEventTx {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            tracing::warn!("SqliteEventTx dropped unfinished; closing its write connection");
+            drop(conn.detach());
+        }
+    }
+}
+
+/// Insert one event through `executor`, minting its id; returns the
+/// persisted event and its seq (the row's `rowid`).
+async fn insert_event_with<'c, E>(executor: E, ev: &NewEvent) -> Result<(Event, EventSeq)>
+where
+    E: sqlx::Executor<'c, Database = Sqlite>,
+{
+    let id = Uuid::now_v7().to_string();
+    let actor_json = serde_json::to_string(&ev.actor)
+        .map_err(|e| Error::Internal(format!("encode actor failed: {e}")))?;
+    let data_json = serde_json::to_string(&ev.data)
+        .map_err(|e| Error::Internal(format!("encode data_json failed: {e}")))?;
+    let metadata_json = ev
+        .metadata
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| Error::Internal(format!("encode metadata_json failed: {e}")))?;
+    let sql =
+        format!("INSERT INTO event ({EVENT_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING rowid");
+    let rowid: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(&id)
+        .bind(&ev.workspace_id.0)
+        .bind(&ev.timestamp)
+        .bind(&ev.event_type)
+        .bind(&actor_json)
+        .bind(&ev.session_id)
+        .bind(&ev.correlation_id)
+        .bind(&ev.parent_event_id)
+        .bind(&metadata_json)
+        .bind(&data_json)
+        .fetch_one(executor)
+        .await
+        .map_err(|e| Error::Internal(format!("insert event failed: {e}")))?;
+    Ok((persisted_event(ev, id), seq_from_db(rowid)?))
 }
 
 /// Filter for [`Store::query_events`]. All set fields are AND-combined; unset
@@ -132,6 +481,56 @@ impl Store {
     /// Returns `Error::Internal` if the database operation fails.
     pub async fn insert_events(&self, events: &[NewEvent]) -> Result<Vec<Event>> {
         dispatch!(self, backend => backend.insert_events(events).await)
+    }
+
+    /// [`Store::insert_event`], also returning the event's [`EventSeq`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn insert_event_seq(&self, ev: &NewEvent) -> Result<(Event, EventSeq)> {
+        dispatch!(self, backend => backend.insert_event_seq(ev).await)
+    }
+
+    /// [`Store::insert_events`], also returning each event's [`EventSeq`]
+    /// (in insertion order, so the seqs strictly increase along the vec).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn insert_events_seq(&self, events: &[NewEvent]) -> Result<Vec<(Event, EventSeq)>> {
+        dispatch!(self, backend => backend.insert_events_seq(events).await)
+    }
+
+    /// Up to `limit` events with a seq strictly greater than `after`, in seq
+    /// (commit) order, each with its seq: the backfill read for a consumer
+    /// that last saw `after`. `after = 0` reads from the start of the log; a
+    /// negative `limit` means no limit. Rows the retention sweeps removed are
+    /// simply absent (seqs have gaps).
+    ///
+    /// Unlike [`Store::query_events`] this applies no caller-bound
+    /// visibility filter: it is a daemon-internal cursor read, and the caller
+    /// filters before anything reaches a client.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the query fails.
+    pub async fn events_after(
+        &self,
+        after: EventSeq,
+        limit: i64,
+    ) -> Result<Vec<(Event, EventSeq)>> {
+        dispatch!(self, backend => backend.events_after(after, limit).await)
+    }
+
+    /// The highest seq in the event log (0 when it is empty): the watermark
+    /// a consumer resumes [`Store::events_after`] from.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the query fails.
+    pub async fn max_event_seq(&self) -> Result<EventSeq> {
+        dispatch!(self, backend => backend.max_event_seq().await)
     }
 
     /// Run a filtered event query (newest-first). See [`EventQuery`].
@@ -214,47 +613,23 @@ impl Store {
 
 impl crate::SqliteStore {
     pub async fn insert_event(&self, ev: &NewEvent) -> Result<Event> {
-        let id = Uuid::now_v7().to_string();
-        let actor_json = serde_json::to_string(&ev.actor)
-            .map_err(|e| Error::Internal(format!("encode actor failed: {e}")))?;
-        let data_json = serde_json::to_string(&ev.data)
-            .map_err(|e| Error::Internal(format!("encode data_json failed: {e}")))?;
-        let metadata_json = ev
-            .metadata
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|e| Error::Internal(format!("encode metadata_json failed: {e}")))?;
-        let sql = format!("INSERT INTO event ({EVENT_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?)");
-        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(&id)
-            .bind(&ev.workspace_id.0)
-            .bind(&ev.timestamp)
-            .bind(&ev.event_type)
-            .bind(&actor_json)
-            .bind(&ev.session_id)
-            .bind(&ev.correlation_id)
-            .bind(&ev.parent_event_id)
-            .bind(&metadata_json)
-            .bind(&data_json)
-            .execute(self.write_pool())
-            .await
-            .map_err(|e| Error::Internal(format!("insert event failed: {e}")))?;
-        Ok(Event {
-            id,
-            workspace_id: ev.workspace_id.clone(),
-            timestamp: ev.timestamp.clone(),
-            event_type: ev.event_type.clone(),
-            actor: ev.actor.clone(),
-            session_id: ev.session_id.clone(),
-            correlation_id: ev.correlation_id.clone(),
-            parent_event_id: ev.parent_event_id.clone(),
-            metadata: ev.metadata.clone(),
-            data: ev.data.clone(),
-        })
+        Ok(self.insert_event_seq(ev).await?.0)
+    }
+
+    pub async fn insert_event_seq(&self, ev: &NewEvent) -> Result<(Event, EventSeq)> {
+        insert_event_with(self.write_pool(), ev).await
     }
 
     pub async fn insert_events(&self, events: &[NewEvent]) -> Result<Vec<Event>> {
+        Ok(self
+            .insert_events_seq(events)
+            .await?
+            .into_iter()
+            .map(|(ev, _)| ev)
+            .collect())
+    }
+
+    pub async fn insert_events_seq(&self, events: &[NewEvent]) -> Result<Vec<(Event, EventSeq)>> {
         if events.is_empty() {
             return Ok(Vec::new());
         }
@@ -313,8 +688,9 @@ impl crate::SqliteStore {
                     .push_bind(&prep.2); // data_json
             });
 
+            qb.push(" RETURNING id, rowid");
             qb.build()
-                .execute(&mut *conn)
+                .fetch_all(&mut *conn)
                 .await
                 .map_err(|e| Error::Internal(format!("insert events failed: {e}")))
         }
@@ -324,25 +700,53 @@ impl crate::SqliteStore {
         // failure, if the COMMIT itself fails — monorepo#670) or roll back
         // the failed body (monorepo#680), so the sole write-pool connection
         // is never returned holding an open transaction.
-        crate::commit_with_rollback_guard(conn, result, "commit failed").await?;
+        let rows = crate::commit_with_rollback_guard(conn, result, "commit failed").await?;
 
-        // Reconstruct Event structs in insertion order.
-        let mut result = Vec::with_capacity(events.len());
-        for (ev, prep) in events.iter().zip(&prepared) {
-            result.push(Event {
-                id: prep.0.clone(),
-                workspace_id: ev.workspace_id.clone(),
-                timestamp: ev.timestamp.clone(),
-                event_type: ev.event_type.clone(),
-                actor: ev.actor.clone(),
-                session_id: ev.session_id.clone(),
-                correlation_id: ev.correlation_id.clone(),
-                parent_event_id: ev.parent_event_id.clone(),
-                metadata: ev.metadata.clone(),
-                data: ev.data.clone(),
-            });
+        // RETURNING row order is unspecified: pair seqs back up by id.
+        let mut seqs = std::collections::HashMap::with_capacity(rows.len());
+        for row in &rows {
+            seqs.insert(
+                col::<String>(row, "id")?,
+                seq_from_db(col::<i64>(row, "rowid")?)?,
+            );
         }
-        Ok(result)
+        events
+            .iter()
+            .zip(prepared)
+            .map(|(ev, prep)| {
+                let seq = seqs.get(&prep.0).copied().ok_or_else(|| {
+                    Error::Internal(format!("insert events: no rowid returned for {}", prep.0))
+                })?;
+                Ok((persisted_event(ev, prep.0), seq))
+            })
+            .collect()
+    }
+
+    pub async fn events_after(
+        &self,
+        after: EventSeq,
+        limit: i64,
+    ) -> Result<Vec<(Event, EventSeq)>> {
+        let sql = format!(
+            "SELECT rowid, {EVENT_COLUMNS} FROM event WHERE rowid > ? ORDER BY rowid LIMIT ?"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(seq_to_db(after))
+            .bind(limit)
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("events after seq failed: {e}")))?;
+        rows.iter()
+            .map(|row| Ok((map_event_row(row)?, seq_from_db(col::<i64>(row, "rowid")?)?)))
+            .collect()
+    }
+
+    pub async fn max_event_seq(&self) -> Result<EventSeq> {
+        let max: Option<i64> = sqlx::query_scalar("SELECT max(rowid) FROM event")
+            .fetch_one(self.read_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("max event seq failed: {e}")))?;
+        max.map_or(Ok(0), seq_from_db)
     }
 
     pub async fn query_events(&self, q: &EventQuery) -> Result<Vec<Event>> {
@@ -598,6 +1002,35 @@ impl crate::SqliteStore {
     }
 }
 
+/// The [`Event`] an insert of `ev` under `id` persisted.
+pub(crate) fn persisted_event(ev: &NewEvent, id: String) -> Event {
+    Event {
+        id,
+        workspace_id: ev.workspace_id.clone(),
+        timestamp: ev.timestamp.clone(),
+        event_type: ev.event_type.clone(),
+        actor: ev.actor.clone(),
+        session_id: ev.session_id.clone(),
+        correlation_id: ev.correlation_id.clone(),
+        parent_event_id: ev.parent_event_id.clone(),
+        metadata: ev.metadata.clone(),
+        data: ev.data.clone(),
+    }
+}
+
+/// A stored seq (`rowid` / `row_seq`, always positive) as an [`EventSeq`].
+pub(crate) fn seq_from_db(raw: i64) -> Result<EventSeq> {
+    match EventSeq::try_from(raw) {
+        Ok(seq) if seq > 0 => Ok(seq),
+        _ => Err(Error::Internal(format!("event seq out of range: {raw}"))),
+    }
+}
+
+/// An [`EventSeq`] cursor as a bind value; past `i64::MAX` nothing follows it.
+pub(crate) fn seq_to_db(seq: EventSeq) -> i64 {
+    i64::try_from(seq).unwrap_or(i64::MAX)
+}
+
 /// Smallest string strictly greater than every string starting with `prefix`,
 /// for half-open `[prefix, upper)` index ranges over `event_type`. Increments
 /// the final byte. Returns `None` when no valid bound exists — empty or
@@ -702,6 +1135,43 @@ mod tests {
             metadata: None,
             data,
         }
+    }
+
+    #[tokio::test]
+    async fn sqlite_event_seq_increases_and_pages_by_cursor() {
+        let tmp = TempDb::new();
+        let store = Store::open(&tmp.path).await.expect("open store");
+        assert_eq!(store.max_event_seq().await.expect("max"), 0);
+
+        let (first, first_seq) = store
+            .insert_event_seq(&new_event("test:a", json!({})))
+            .await
+            .expect("insert one");
+        let batch = store
+            .insert_events_seq(&[
+                new_event("test:b", json!({})),
+                new_event("test:c", json!({})),
+            ])
+            .await
+            .expect("insert batch");
+
+        assert!(first_seq > 0);
+        assert!(batch[0].1 > first_seq && batch[1].1 > batch[0].1);
+        assert_eq!(store.max_event_seq().await.expect("max"), batch[1].1);
+
+        let page = store.events_after(0, 2).await.expect("page 1");
+        assert_eq!(
+            page.iter().map(|(e, _)| e.id.as_str()).collect::<Vec<_>>(),
+            [first.id.as_str(), batch[0].0.id.as_str()]
+        );
+        let rest = store.events_after(page[1].1, -1).await.expect("page 2");
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].0.id, batch[1].0.id);
+        assert!(store
+            .events_after(batch[1].1, -1)
+            .await
+            .expect("past max")
+            .is_empty());
     }
 
     #[tokio::test]

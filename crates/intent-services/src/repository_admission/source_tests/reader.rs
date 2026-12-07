@@ -24,7 +24,6 @@ use intent_sourcecontrol::gitlab_token::{
 };
 use intent_sourcecontrol::remote_project::RemoteInstance;
 use intent_sourcecontrol::SourceControl;
-use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use super::*;
@@ -895,20 +894,13 @@ async fn real_post_load_authority_fence_rechecks_original_retirement_and_directo
             async move {
                 let stamp = start(&admission, NativeReviewStage::CreatePr).await;
                 let provider = f.callback(&stamp).into_provider().unwrap();
-                let entered = Arc::new(Notify::new());
-                let release = Arc::new(Notify::new());
+                let pause = intentd_test_support::PausePoint::new("credential fence");
                 let read = RepositoryDispatchStamp::probe_credential_fence(
-                    entered.clone(),
-                    release.clone(),
+                    pause.clone(),
                     provider.get_repo("group", "project"),
                 );
                 let mutation = async {
-                    timeout(
-                        intentd_test_support::test_timeout(BUDGET),
-                        entered.notified(),
-                    )
-                    .await
-                    .unwrap();
+                    pause.wait_reached().await;
                     drop(
                         timeout(
                             intentd_test_support::test_timeout(BUDGET),
@@ -928,7 +920,7 @@ async fn real_post_load_authority_fence_rechecks_original_retirement_and_directo
                     } else {
                         f.owner.retirement().retire();
                     }
-                    release.notify_one();
+                    pause.release();
                 };
                 let (result, ()) = tokio::join!(read, mutation);
                 assert!(matches!(
@@ -986,7 +978,8 @@ async fn verified_same_binding_refresh_reacquires_real_file_without_resetting_qu
                     assert!(directory
                         .record_backoff(
                             ticket.dispatch_stamp(),
-                            Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(60))
+                            // uncapped-budget: allow — a backoff instant handed to the code under test, not a wait
+                            Instant::now() + intentd_test_support::uncapped_test_timeout(Duration::from_secs(60))
                         )
                         .unwrap());
                     assert!(matches!(

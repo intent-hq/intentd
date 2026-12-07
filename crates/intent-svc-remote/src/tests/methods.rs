@@ -70,6 +70,8 @@ async fn add_probes_then_saves_the_machine_and_keeps_the_token_secret() {
     assert_eq!(machine_json["hosts"], json!(["127.0.0.1", "192.0.2.10"]));
     assert_eq!(machine_json["tcAddress"], "tc-machine");
     assert_eq!(machine_json["port"], json!(machine.port));
+    // Desktop-facing `RemoteMachine.state` keeps legacy `"disconnected"` so
+    // older desktop builds do not drop standby runners.
     assert_eq!(machine_json["state"], "disconnected");
     assert_eq!(machine_json["runningAgents"], 0);
     assert_eq!(machine_json["capabilities"]["capacity"]["agentCap"], 2);
@@ -84,10 +86,17 @@ async fn add_probes_then_saves_the_machine_and_keeps_the_token_secret() {
 
     let listed = backend.call("list", json!({})).await.unwrap();
     assert_eq!(listed["machines"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["machines"][0]["state"], "disconnected");
     assert_eq!(
         listed["machines"][0]["nodeProtocol"],
         json!(intent_core::node_link::NODE_LINK_PROTOCOLS.max)
     );
+
+    let models = backend
+        .call("models", json!({ "nodeId": machine.id() }))
+        .await
+        .unwrap();
+    assert_eq!(models["machines"][0]["state"], "standby");
     for text in [added.to_string(), listed.to_string()] {
         assert!(!text.contains(&machine.token), "never the token");
     }
@@ -714,7 +723,7 @@ async fn an_unreachable_refresh_marks_the_machine_unreachable() {
         .unwrap();
     assert_eq!(
         row.state,
-        intent_core::machines::RemoteMachineState::Disconnected
+        intent_core::machines::RemoteMachineState::Standby
     );
 }
 
@@ -866,7 +875,11 @@ async fn a_host_that_fails_the_bind_does_not_hide_a_valid_one() {
         .unwrap();
     for generation in 10..18 {
         let connected = crate::connect::connect(&target, &tuning().connect, None, || {
-            let hello = crate::lease::probe_hello(&owner, NodeCounter(generation));
+            let hello = crate::lease::probe_hello(
+                &owner,
+                NodeCounter(generation),
+                intent_node_connections::process_head_session(),
+            );
             async move { Ok(hello) }
         })
         .await
@@ -917,7 +930,11 @@ async fn a_host_that_stalls_the_bind_does_not_hide_a_valid_one() {
     };
     for generation in 1..5 {
         let connected = crate::connect::connect(&target, &budget, None, || {
-            let hello = crate::lease::probe_hello(&owner, NodeCounter(generation));
+            let hello = crate::lease::probe_hello(
+                &owner,
+                NodeCounter(generation),
+                intent_node_connections::process_head_session(),
+            );
             async move { Ok(hello) }
         })
         .await
@@ -1757,6 +1774,26 @@ async fn save_reported(
         .expect("saved");
 }
 
+#[tokio::test]
+async fn models_forwards_nonempty_model_labels() {
+    let backend = Backend::new().await;
+    let mut claude = entry(
+        "claude-code",
+        intent_core::node_link::ProviderStatus::SignedIn,
+        &["opus"],
+    );
+    claude.model_labels.insert("opus".into(), "Opus 5.5".into());
+    save_reported(&backend, "m-lbl", "Label box", Some(vec![claude])).await;
+    let out = backend
+        .call("models", json!({ "nodeId": "m-lbl" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        out["machines"][0]["providers"][0]["modelLabels"],
+        json!({ "opus": "Opus 5.5" })
+    );
+}
+
 fn entry(
     id: &str,
     status: intent_core::node_link::ProviderStatus,
@@ -1767,6 +1804,7 @@ fn entry(
         visible: true,
         status,
         models: models.iter().map(|m| (*m).to_owned()).collect(),
+        model_labels: std::collections::BTreeMap::new(),
         models_stale: id == "codex",
     }
 }
@@ -1914,4 +1952,185 @@ async fn models_lists_every_machines_providers_and_filters_exactly() {
     .await
     .unwrap();
     assert_eq!(in_process["machines"][0]["nodeId"], "m-zed");
+}
+
+/// The `load` of `node_id`'s `remoteMachines.models` row, once it is `want`.
+async fn load_becomes(backend: &Backend, node_id: &str, want: Value) {
+    let mut last = Value::Null;
+    let reached = tokio::time::timeout(wait(), async {
+        loop {
+            let models = backend
+                .call("models", json!({ "nodeId": node_id }))
+                .await
+                .unwrap();
+            last = models["machines"][0]
+                .get("load")
+                .cloned()
+                .unwrap_or(Value::Null);
+            if last == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(reached.is_ok(), "load stayed {last}, wanted {want}");
+}
+
+/// Homes GA 16: a connected machine's row carries its machine-wide load from
+/// the report it pushes when its running-agent count changes (0 → 1 → 0),
+/// apart from this backend's own `runningAgents` there; each push also
+/// announces the machine's change to the app.
+#[tokio::test]
+async fn models_reports_a_connected_machines_load_as_it_pushes_it() {
+    // A machine that pushes its load sends `resources` with its report.
+    fn pushing(running: u32) -> MachineCapabilities {
+        let mut report = capabilities(running);
+        report.resources = Some(intent_core::node_link::HostResources {
+            cpu_percent: Some(35),
+            memory_used_bytes: 12 << 30,
+            memory_total_bytes: 32 << 30,
+            load_average_percent: Some(40),
+        });
+        report
+    }
+    let load = |running: u32| {
+        json!({
+            "runningAgents": running,
+            "agentCap": 2,
+            "cpuPercent": 35,
+            "memoryUsedBytes": 12_u64 << 30,
+            "memoryTotalBytes": 32_u64 << 30,
+            "loadAveragePercent": 40,
+        })
+    };
+    let backend = Backend::new().await;
+    let mut machine = backend.machine().await;
+    let node = backend.expose(&mut machine).await;
+    node.connect().await.unwrap();
+    let link = machine.accept().await;
+    link.replay_complete(0).await;
+    let id = machine.id();
+
+    let mut sub = subscribe(&backend);
+    for running in [0, 1] {
+        link.link
+            .send(&LinkFrame::CapabilitiesReply {
+                capabilities: pushing(running),
+            })
+            .await
+            .unwrap();
+        load_becomes(&backend, &id, load(running)).await;
+    }
+    let models = backend
+        .call("models", json!({ "nodeId": id }))
+        .await
+        .unwrap();
+    assert_eq!(
+        models["machines"][0]["runningAgents"], 0,
+        "this backend runs none of them"
+    );
+    // Other changes (the state going connected) may come first: some event
+    // carries the pushed count.
+    let announced = tokio::time::timeout(wait(), async {
+        loop {
+            let event = changes(&mut sub, 1).await.remove(0);
+            if event["machine"]["capabilities"]["capacity"]["runningAgents"] == 1 {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(
+        announced.is_ok(),
+        "no remoteMachine:changed carried the count"
+    );
+
+    link.link
+        .send(&LinkFrame::CapabilitiesReply {
+            capabilities: pushing(0),
+        })
+        .await
+        .unwrap();
+    load_becomes(&backend, &id, load(0)).await;
+
+    // An older machine (no `resources`) never pushes its load: its count
+    // can be an hour old, so it gets no `load` at all.
+    link.link
+        .send(&LinkFrame::CapabilitiesReply {
+            capabilities: capabilities(1),
+        })
+        .await
+        .unwrap();
+    load_becomes(&backend, &id, Value::Null).await;
+    node.shutdown();
+}
+
+/// A machine that is not connected has no `load`: its last count says
+/// nothing about now. Its other fields still come from the saved report.
+#[tokio::test]
+async fn models_leaves_out_the_load_of_a_machine_that_is_not_connected() {
+    use intent_core::node_link::ProviderStatus;
+    let backend = Backend::new().await;
+    save_reported(
+        &backend,
+        "m-away",
+        "Away box",
+        Some(vec![entry(
+            "claude-code",
+            ProviderStatus::SignedIn,
+            &["sonnet"],
+        )]),
+    )
+    .await;
+    let models = backend.call("models", json!({})).await.unwrap();
+    assert_eq!(models["machines"][0]["nodeId"], "m-away");
+    assert!(models["machines"][0].get("load").is_none(), "{models}");
+    assert!(models.get("local").is_none(), "no agent manager here");
+}
+
+/// The result's `local` is this backend's own load from its process
+/// registry, while it runs agents itself; an orchestrator runs none and
+/// has no `local`.
+#[tokio::test]
+async fn models_reports_this_backends_own_load_unless_it_is_an_orchestrator() {
+    use intent_services::feature_api::agent_manager::{AgentManager, BusEventSink};
+    let backend = Backend::new().await;
+    let manager = Arc::new(AgentManager::new(
+        backend.services.clone(),
+        Arc::new(BusEventSink::new(backend.bus.clone())),
+        3,
+    ));
+    backend.services.attach_agent_manager(&manager);
+    let models = backend.call("models", json!({})).await.unwrap();
+    assert_eq!(models["local"]["runningAgents"], 0, "{models}");
+    assert_eq!(models["local"]["agentCap"], 3, "{models}");
+
+    manager
+        .registry()
+        .try_admit(&AgentId::from_string("local-agent"))
+        .unwrap();
+    let models = backend.call("models", json!({})).await.unwrap();
+    assert_eq!(models["local"]["runningAgents"], 1, "{models}");
+    assert_eq!(models["local"]["agentCap"], 3, "{models}");
+    // This host's own memory, where the platform reports it.
+    if let Some(total) = models["local"]["memoryTotalBytes"].as_u64() {
+        assert!(total > 0);
+        assert!(models["local"]["memoryUsedBytes"].as_u64().unwrap() <= total);
+    }
+    let one = backend
+        .call("models", json!({ "provider": "codex" }))
+        .await
+        .unwrap();
+    assert_eq!(one["local"]["runningAgents"], 1, "filters keep `local`");
+
+    let orchestrator = Backend::orchestrator().await;
+    let manager = Arc::new(AgentManager::new(
+        orchestrator.services.clone(),
+        Arc::new(BusEventSink::new(orchestrator.bus.clone())),
+        3,
+    ));
+    orchestrator.services.attach_agent_manager(&manager);
+    let models = orchestrator.call("models", json!({})).await.unwrap();
+    assert!(models.get("local").is_none(), "{models}");
 }

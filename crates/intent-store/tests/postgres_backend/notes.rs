@@ -192,7 +192,10 @@ async fn note_updates(store: &Store, tenant: &str) {
         2
     );
 
+    // An unversioned write compares against the `rev` of the note it is
+    // given (Postgres; batch G 2a), so stamp the one a caller would re-read.
     let mut meta = next.clone();
+    meta.rev = 2;
     meta.content = "ignored".into();
     meta.is_pinned = true;
     meta.tags = vec!["a".into(), "b".into()];
@@ -216,6 +219,19 @@ async fn note_updates(store: &Store, tenant: &str) {
     assert!(stored.is_pinned);
     assert_eq!(stored.tags, ["a", "b"]);
     assert_eq!(stored.rev, 4);
+
+    // A write from a note read before the last edit is refused on Postgres
+    // instead of overwriting it; `SQLite` (one writer) keeps last-writer-wins.
+    let mut stale = stored.clone();
+    stale.rev = 3;
+    stale.title = "stale".into();
+    let stale_write = store.update_note_metadata(&lock, &stale).await;
+    if tenant == "sqlite" {
+        assert_eq!(stale_write.unwrap(), 5);
+    } else {
+        assert!(matches!(stale_write, Err(Error::Conflict { .. })));
+    }
+    let stored = store.get_note(&ws(), &nid("u1")).await.unwrap();
 
     // A lock for another note is refused before anything is written.
     let mut wrong = stored.clone();
@@ -344,6 +360,50 @@ async fn note_versions(store: &Store, tenant: &str) {
 
 parity_test!(note_versions_snapshot_and_prune, |store, tenant| {
     note_versions(&store, tenant).await;
+});
+
+/// A second insert-if-absent of a taken `(id, workspace_id)` writes
+/// nothing: no row change, no second snapshot, and no error (the default
+/// spec's concurrent seeders race only this insert).
+async fn note_insert_if_absent(store: &Store, tenant: &str) {
+    let first = note(
+        "seeded",
+        "Seeded",
+        &format!("c0-{tenant}"),
+        "2026-03-05T00:00:00Z",
+    );
+    assert_eq!(
+        store
+            .insert_note_with_version_if_absent(&first, &author(), "d0")
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    let second = note("seeded", "Other", "c1", "2026-03-06T00:00:00Z");
+    assert_eq!(
+        store
+            .insert_note_with_version_if_absent(&second, &author(), "d1")
+            .await
+            .unwrap(),
+        None
+    );
+    let stored = store.get_note(&ws(), &nid("seeded")).await.unwrap();
+    assert_eq!(
+        (stored.title.as_str(), stored.content),
+        ("Seeded", format!("c0-{tenant}"))
+    );
+    assert_eq!(
+        store
+            .list_note_versions(&ws(), &nid("seeded"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+parity_test!(note_insert_if_absent_skips_a_taken_id, |store, tenant| {
+    note_insert_if_absent(&store, tenant).await;
 });
 
 async fn tasks(store: &Store) {
@@ -477,14 +537,12 @@ async fn adopt_spec(store: &Store, tenant: &str) {
     assert_eq!(spec.tags, ["t1", "spec"]);
     assert_eq!(spec.content, "body");
     assert!(!store.note_exists(&ws(), &nid("stray")).await.unwrap());
-    assert_eq!(
-        store
-            .get_note(&ws(), &nid("stray-child"))
-            .await
-            .unwrap()
-            .parent_id,
-        Some(nid("spec"))
-    );
+    let child_now = store.get_note(&ws(), &nid("stray-child")).await.unwrap();
+    assert_eq!(child_now.parent_id, Some(nid("spec")));
+    // The reparent bumps the child's rev, so another process's writer that
+    // read the child before the adoption fails its compare instead of
+    // writing the stray parent back.
+    assert_eq!(child_now.rev, child.rev + 1);
     assert_eq!(
         store
             .list_note_versions(&ws(), &nid("spec"))
@@ -699,6 +757,48 @@ parity_test!(line_attribution_round_trip, |store, tenant| {
     );
 });
 
+parity_test!(
+    line_attribution_write_is_guarded_by_the_read_content,
+    |store, tenant| {
+        store
+            .insert_note(&note("lr", "Lines", "a", "2026-07-01T00:00:00Z"))
+            .await
+            .unwrap();
+        let at = |computed_at: String| LineAttributionData {
+            note_id: nid("lr"),
+            workspace_id: ws(),
+            computed_at,
+            attributions: std::collections::BTreeMap::new(),
+        };
+        let current = at(format!("current-{tenant}"));
+        assert!(store
+            .upsert_note_line_attribution_if_content(&current, "a")
+            .await
+            .unwrap());
+        // Computed from content the note no longer holds: nothing written.
+        assert!(!store
+            .upsert_note_line_attribution_if_content(&at("stale".into()), "older")
+            .await
+            .unwrap());
+        assert_eq!(
+            store
+                .get_note_line_attribution(&ws(), &nid("lr"))
+                .await
+                .unwrap(),
+            Some(current)
+        );
+        // A note that is gone gets no row.
+        let missing = LineAttributionData {
+            note_id: nid("gone"),
+            ..at("gone".into())
+        };
+        assert!(!store
+            .upsert_note_line_attribution_if_content(&missing, "a")
+            .await
+            .unwrap());
+    }
+);
+
 parity_test!(retired_note_paging_cleanup_finishes, |store| {
     let outcome = store
         .run_retired_note_paging_cleanup(NotePagingCleanupPolicy {
@@ -904,13 +1004,15 @@ async fn drafts_round_trip() {
         return;
     };
     for tenant in ["decoy", "subject"] {
+        let mut locked = crate::harness::hold_writer_lock(&db.admin, tenant).await;
         sqlx::query(
             "INSERT INTO client (tenant_id, id, first_seen, last_seen) VALUES ($1, 'client-1', 'x', 'x')",
         )
         .bind(tenant)
-        .execute(&db.admin)
+        .execute(&mut *locked)
         .await
         .unwrap();
+        locked.commit().await.unwrap();
         // The decoy's leftover "kept" draft has the ids the subject deletes.
         let before = tenant_rows(&db.admin, "decoy").await;
         drafts(&open(&db, tenant).await, tenant).await;
@@ -929,14 +1031,16 @@ async fn agent_linked_metadata_update_checks_the_link_in_the_same_tenant() {
     };
     let a = open(&db, "tenant-a").await;
     let b = open(&db, "tenant-b").await;
+    let mut locked = crate::harness::hold_writer_lock(&db.admin, "tenant-a").await;
     sqlx::query(
         "INSERT INTO agent_session (tenant_id, id, workspace_id, name, status, created_at, \
          updated_at, task_note_id) VALUES ('tenant-a', 'agent-1', $1, 'A', 'idle', 'x', 'x', 'tn')",
     )
     .bind(WS)
-    .execute(&db.admin)
+    .execute(&mut *locked)
     .await
     .unwrap();
+    locked.commit().await.unwrap();
     let n = note("tn", "Task", "", "2026-10-01T00:00:00Z");
     for store in [&a, &b] {
         store.insert_note(&n).await.unwrap();
@@ -970,24 +1074,28 @@ async fn retired_note_paging_cleanup_deletes_only_the_tenants_rows() {
     let n = note("pn", "Paged", "", "2026-10-01T00:00:00Z");
     for (tenant, store) in [("tenant-a", &a), ("tenant-b", &b)] {
         store.insert_note(&n).await.unwrap();
+        let mut locked = crate::harness::hold_writer_lock(&db.admin, tenant).await;
         sqlx::query(
             "INSERT INTO note_page_head (tenant_id, workspace_id, note_id, instance_id, \
              current_rev, generation) VALUES ($1, $2, 'pn', 'i', 0, 'g')",
         )
         .bind(tenant)
         .bind(WS)
-        .execute(&db.admin)
+        .execute(&mut *locked)
         .await
         .unwrap();
+        locked.commit().await.unwrap();
+        let mut locked = crate::harness::hold_writer_lock(&db.admin, tenant).await;
         sqlx::query(
             "INSERT INTO note_page_entry (tenant_id, workspace_id, note_id, collection, \
              position, value) SELECT $1, $2, 'pn', 'c', p, 'v' FROM generate_series(1, 5) p",
         )
         .bind(tenant)
         .bind(WS)
-        .execute(&db.admin)
+        .execute(&mut *locked)
         .await
         .unwrap();
+        locked.commit().await.unwrap();
     }
     assert_eq!(
         a.retired_note_paging_step(3).await.unwrap(),

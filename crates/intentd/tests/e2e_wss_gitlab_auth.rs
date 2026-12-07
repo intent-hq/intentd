@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use intentd_test_support::GuardedChild;
+use intentd_test_support::{GuardedChild, PausePoint};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
@@ -342,9 +342,9 @@ fn read_secrets(path: &Path) -> Value {
 // Two one-shot latches make a token exchange's response arrive late, so a
 // test can put the daemon's completion / rotation in flight and act while it
 // is: with `hold_authorize` (`hold_refresh`) set, the NEXT successful
-// authorize (refresh) response is parked after `authorize_held`
-// (`refresh_held`) wakes, until `release_authorize` (`release_refresh`) is
-// notified. The latch clears itself, so later exchanges are prompt.
+// authorize (refresh) response is parked at `authorize_pause`
+// (`refresh_pause`) until the test releases it. The latch clears itself, so
+// later exchanges are prompt.
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -353,8 +353,7 @@ struct MockFlags {
     start_requests: AtomicUsize,
     poll_requests: AtomicUsize,
     hold_start: AtomicBool,
-    start_held: Notify,
-    release_start: Notify,
+    start_pause: PausePoint,
     authorize: AtomicBool,
     unsupported: AtomicBool,
     short_lived: AtomicBool,
@@ -363,21 +362,16 @@ struct MockFlags {
     user_requests: AtomicUsize,
     user_hit: Notify,
     hold_pat: AtomicBool,
-    pat_held: Notify,
-    release_pat: Notify,
+    pat_pause: PausePoint,
     hold_rotated_probe: AtomicBool,
     rotated_probe_skip: AtomicUsize,
-    rotated_probe_held: Notify,
-    release_rotated_probe: Notify,
+    rotated_probe_pause: PausePoint,
     hold_authorize: AtomicBool,
-    authorize_held: Notify,
-    release_authorize: Notify,
+    authorize_pause: PausePoint,
     hold_refresh: AtomicBool,
-    refresh_held: Notify,
-    release_refresh: Notify,
+    refresh_pause: PausePoint,
     hold_poll: AtomicBool,
-    poll_held: Notify,
-    release_poll: Notify,
+    poll_pause: PausePoint,
     /// Personal snippets by id: `(author bearer, create body as posted)`.
     /// Ids are handed out from 1 in creation order.
     snippets: Mutex<Vec<(u64, String, Value)>>,
@@ -504,8 +498,7 @@ async fn serve_conn(mut stream: TcpStream, flags: Arc<MockFlags>) -> std::io::Re
         );
         flags.start_requests.fetch_add(1, Ordering::SeqCst);
         if flags.hold_start.swap(false, Ordering::SeqCst) {
-            flags.start_held.notify_one();
-            flags.release_start.notified().await;
+            flags.start_pause.pause().await;
         }
     }
     if method == "POST" && route == "/oauth/token" && !is_refresh {
@@ -515,15 +508,13 @@ async fn serve_conn(mut stream: TcpStream, flags: Arc<MockFlags>) -> std::io::Re
         flags.user_requests.fetch_add(1, Ordering::SeqCst);
         flags.user_hit.notify_one();
         if bearer == PAT_TOKEN && flags.hold_pat.swap(false, Ordering::SeqCst) {
-            flags.pat_held.notify_one();
-            flags.release_pat.notified().await;
+            flags.pat_pause.pause().await;
         }
         if bearer == ROTATED_ACCESS_TOKEN && flags.hold_rotated_probe.load(Ordering::SeqCst) {
             if flags.rotated_probe_skip.load(Ordering::SeqCst) > 0 {
                 flags.rotated_probe_skip.fetch_sub(1, Ordering::SeqCst);
             } else if flags.hold_rotated_probe.swap(false, Ordering::SeqCst) {
-                flags.rotated_probe_held.notify_one();
-                flags.release_rotated_probe.notified().await;
+                flags.rotated_probe_pause.pause().await;
             }
         }
     }
@@ -635,12 +626,10 @@ async fn serve_conn(mut stream: TcpStream, flags: Arc<MockFlags>) -> std::io::Re
     if method == "POST" && route == "/oauth/token" && status == 200 {
         if is_refresh {
             if flags.hold_refresh.swap(false, Ordering::SeqCst) {
-                flags.refresh_held.notify_one();
-                flags.release_refresh.notified().await;
+                flags.refresh_pause.pause().await;
             }
         } else if flags.hold_authorize.swap(false, Ordering::SeqCst) {
-            flags.authorize_held.notify_one();
-            flags.release_authorize.notified().await;
+            flags.authorize_pause.pause().await;
         }
     } else if method == "POST"
         && route == "/oauth/token"
@@ -648,8 +637,7 @@ async fn serve_conn(mut stream: TcpStream, flags: Arc<MockFlags>) -> std::io::Re
         && status == 400
         && flags.hold_poll.swap(false, Ordering::SeqCst)
     {
-        flags.poll_held.notify_one();
-        flags.release_poll.notified().await;
+        flags.poll_pause.pause().await;
     }
     // A snippet's raw read answers the file text itself; `204` has no body.
     let is_raw_read = matches!(snippet_route, Some((_, true))) && status == 200;
@@ -1821,6 +1809,16 @@ async fn gitlab_revoke_without_a_connection_emits_nothing_over_wss() {
 }
 
 /// Wait (bounded) for one of the mock's latches to wake.
+/// Waits until the mock reaches the held step `pause`, naming it on a timeout.
+async fn await_held(pause: &PausePoint, what: &str) {
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(15)),
+        pause.wait_reached(),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for the mock to {what}"));
+}
+
 async fn await_latch(latch: &Notify, what: &str) {
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(15)),
@@ -1859,14 +1857,14 @@ async fn held_startup(
     let mut task =
         tokio::spawn(async move { wss_rpc(&mut rpc, 81, "sourceControl.connect", params).await });
     tokio::select! {
-        () = await_latch(&mock.flags.start_held, "hold the startup response") => {},
+        () = await_held(&mock.flags.start_pause, "hold the startup response") => {},
         result = &mut task => panic!("startup returned before its original mock hold: {result:?}"),
     }
     task
 }
 
 async fn finish_startup(mock: &MockGitlab, task: tokio::task::JoinHandle<Value>) -> Value {
-    mock.flags.release_start.notify_one();
+    mock.flags.start_pause.release();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(15)),
         task,
@@ -2074,7 +2072,7 @@ async fn gitlab_pat_connect_during_device_authorize_keeps_the_pat_over_wss() {
     // flight, its persist pending on the held exchange.
     mock.flags.hold_authorize.store(true, Ordering::SeqCst);
     mock.flags.authorize.store(true, Ordering::SeqCst);
-    await_latch(&mock.flags.authorize_held, "hold the authorize response").await;
+    await_held(&mock.flags.authorize_pause, "hold the authorize response").await;
 
     mock.flags.hold_pat.store(true, Ordering::SeqCst);
     // The PAT connect runs concurrently (awaiting it before the release
@@ -2086,8 +2084,8 @@ async fn gitlab_pat_connect_during_device_authorize_keeps_the_pat_over_wss() {
     let pat_connect = tokio::spawn(async move {
         wss_rpc(&mut pat_conn, 20, "sourceControl.connect", pat_params).await
     });
-    await_latch(&mock.flags.pat_held, "receive the original PAT preflight").await;
-    mock.flags.release_authorize.notify_one();
+    await_held(&mock.flags.pat_pause, "receive the original PAT preflight").await;
+    mock.flags.authorize_pause.release();
     // The fresh PAT already owns the replacement ticket, but has not yet
     // persisted. The older grant must fail under its original stale ticket.
     let old = await_auth_changed_matching(&mut sub, None, 15).await;
@@ -2098,7 +2096,7 @@ async fn gitlab_pat_connect_during_device_authorize_keeps_the_pat_over_wss() {
     assert!(read_secrets(&h.secrets_file)
         .get("sourceControl.gitlab.token")
         .is_none());
-    mock.flags.release_pat.notify_one();
+    mock.flags.pat_pause.release();
     let v = pat_connect.await.expect("pat connect task");
     assert_eq!(v["result"], json!({ "ok": true, "method": "pat" }), "{v}");
 
@@ -2170,10 +2168,10 @@ async fn gitlab_probe_rereads_the_binding_after_waiting_over_wss() {
         tokio::spawn(
             async move { wss_rpc(&mut conn_a, 20, "sourceControl.getUser", params).await },
         );
-    await_latch(&mock.flags.refresh_held, "hold the refresh response").await;
-    mock.flags.release_refresh.notify_one();
-    await_latch(
-        &mock.flags.rotated_probe_held,
+    await_held(&mock.flags.refresh_pause, "hold the refresh response").await;
+    mock.flags.refresh_pause.release();
+    await_held(
+        &mock.flags.rotated_probe_pause,
         "hold the original probe response",
     )
     .await;
@@ -2187,7 +2185,7 @@ async fn gitlab_probe_rereads_the_binding_after_waiting_over_wss() {
         ]}),
     )
     .await;
-    mock.flags.release_rotated_probe.notify_one();
+    mock.flags.rotated_probe_pause.release();
     let original = probe.await.expect("original refresh probe");
     eprintln!("refresh body={original}; settled descriptor body={changed}");
     assert_eq!(original["result"], json!({"user":null}));
@@ -2265,7 +2263,7 @@ async fn gitlab_revoke_rereads_the_binding_after_waiting_over_wss() {
     // Authorize, but park the response: the completion holds the gate.
     mock.flags.hold_authorize.store(true, Ordering::SeqCst);
     mock.flags.authorize.store(true, Ordering::SeqCst);
-    await_latch(&mock.flags.authorize_held, "hold the authorize response").await;
+    await_held(&mock.flags.authorize_pause, "hold the authorize response").await;
 
     // An unrelated revoke queues behind the held original completion.
     // There is no metadata pre-write that could deadlock on the same gate.
@@ -2273,7 +2271,7 @@ async fn gitlab_revoke_rereads_the_binding_after_waiting_over_wss() {
     let params = json!({ "provider": "gitlab", "host": other_host });
     let revoke =
         tokio::spawn(async move { wss_rpc(&mut conn, 20, "sourceControl.revoke", params).await });
-    mock.flags.release_authorize.notify_one();
+    mock.flags.authorize_pause.release();
 
     // The completion commits its original pair; the
     // queued revoke then finds `other` unbound and deletes nothing.
@@ -2347,13 +2345,13 @@ async fn gitlab_cancel_during_device_authorize_keeps_the_pat_over_wss() {
     assert_eq!(v["result"]["userCode"], json!(USER_CODE), "{v}");
     mock.flags.hold_authorize.store(true, Ordering::SeqCst);
     mock.flags.authorize.store(true, Ordering::SeqCst);
-    await_latch(&mock.flags.authorize_held, "hold the authorize response").await;
+    await_held(&mock.flags.authorize_pause, "hold the authorize response").await;
 
     // Cancel while the completion is in flight (cancel does not wait on the
     // gate), then let the instance answer.
     let v = wss_rpc(&mut rpc, 12, "sourceControl.cancelAuth", gitlab.clone()).await;
     assert_eq!(v["result"], json!({ "ok": true, "cancelled": true }), "{v}");
-    mock.flags.release_authorize.notify_one();
+    mock.flags.authorize_pause.release();
 
     // authStatus queues behind the completion's gate hold, so once it
     // answers the completion has finished — and the PAT is what remains.
@@ -2798,7 +2796,7 @@ async fn run_interleaving(case: &'static Case) {
         Holder::Authorize => {
             mock.flags.hold_authorize.store(true, Ordering::SeqCst);
             mock.flags.authorize.store(true, Ordering::SeqCst);
-            await_latch(&mock.flags.authorize_held, name).await;
+            await_held(&mock.flags.authorize_pause, name).await;
         }
         Holder::Refresh => {
             mock.flags.authorize.store(true, Ordering::SeqCst);
@@ -2817,13 +2815,13 @@ async fn run_interleaving(case: &'static Case) {
                 wss_rpc(&mut conn, 30, "sourceControl.authStatus", params).await
             }));
             tokio::select! {
-                () = await_latch(&mock.flags.refresh_held, name) => {},
+                () = await_held(&mock.flags.refresh_pause, name) => {},
                 result = held_probe.as_mut().unwrap() => panic!("{name}: original probe returned before held refresh: {result:?}"),
             }
         }
         Holder::PendingPoll => {
             mock.flags.hold_poll.store(true, Ordering::SeqCst);
-            await_latch(&mock.flags.poll_held, name).await;
+            await_held(&mock.flags.poll_pause, name).await;
         }
     }
 
@@ -3009,9 +3007,9 @@ async fn run_interleaving(case: &'static Case) {
     }
     // Let the holder finish, then collect what the queued actions answered.
     match case.holder {
-        Holder::Authorize => mock.flags.release_authorize.notify_one(),
-        Holder::Refresh => mock.flags.release_refresh.notify_one(),
-        Holder::PendingPoll => mock.flags.release_poll.notify_one(),
+        Holder::Authorize => mock.flags.authorize_pause.release(),
+        Holder::Refresh => mock.flags.refresh_pause.release(),
+        Holder::PendingPoll => mock.flags.poll_pause.release(),
     }
     for (action, handle) in queued {
         let v = handle.await.expect("queued action task");
@@ -3126,7 +3124,7 @@ async fn run_interleaving(case: &'static Case) {
             _ => unreachable!(),
         }
     }
-    mock.flags.release_rotated_probe.notify_one();
+    mock.flags.rotated_probe_pause.release();
     if let Some(handle) = held_probe {
         // An actual intervening replacement retires this probe's receipt;
         // unchanged-source cells still require the original device result.

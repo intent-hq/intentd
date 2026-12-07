@@ -160,12 +160,14 @@ async fn mints_client_id_when_omitted() {
     assert_eq!(server["capabilities"]["gitlabCheckoutRepoConfig"], 1);
     assert_eq!(server["capabilities"]["scriptMonitors"], 2);
     assert_eq!(server["capabilities"]["scriptActiveLists"], 1);
+    assert_eq!(server["capabilities"]["scriptAutoStartInPlace"], 1);
+    assert_eq!(server["capabilities"]["scriptOutputCursor"], 1);
     assert_eq!(server["capabilities"]["boundedReads"], 1);
     assert_eq!(
         server["capabilities"]["agentIsolation"], 2,
         "per-agent CoW sandboxes are retired (protocol 16)"
     );
-    assert_eq!(crate::protocol::PROTOCOL_VERSION, "18.0");
+    assert_eq!(crate::protocol::PROTOCOL_VERSION, "18.1");
     assert_eq!(server["locality"], json!("local"));
     assert_eq!(
         server["version"],
@@ -221,6 +223,8 @@ fn shared_host_capabilities_are_independent_of_client_authority() {
         );
         assert_eq!(server["capabilities"]["messageBlockPages"], json!(1));
         assert_eq!(server["capabilities"]["sessionImport"], json!(1));
+        assert_eq!(server["capabilities"]["conversationGoal"], json!(1));
+        assert_eq!(server["capabilities"]["agentSteer"], json!(1));
         assert_eq!(server["capabilities"]["boundedReads"], json!(1));
         for capability in [
             "repositoryContext",
@@ -990,7 +994,7 @@ fn runtime_capabilities_are_added_only_when_on() {
             false,
             false
         )),
-        json!({ "liveState": true })
+        json!({ "liveState": true, "providerAuthFlow": 1 })
     );
     assert_eq!(
         caps(with_runtime_capabilities(
@@ -1001,6 +1005,7 @@ fn runtime_capabilities_are_added_only_when_on() {
         )),
         json!({
             "liveState": true,
+            "providerAuthFlow": 1,
             "remoteLinkTraffic": 1,
             "remoteMachines": 1,
             "remoteInitialAgent": 1,
@@ -1011,6 +1016,10 @@ fn runtime_capabilities_are_added_only_when_on() {
             "remoteMachineModels": 1,
             "remoteMachineClaim": 1,
             "machineOrder": 1,
+            "machineStrategy": 1,
+            "isolatedPlacement": 1,
+            "localRunners": 1,
+            "remoteSetupRetry": 1,
         })
     );
     assert_eq!(
@@ -1022,6 +1031,7 @@ fn runtime_capabilities_are_added_only_when_on() {
         )),
         json!({
             "liveState": true,
+            "providerAuthFlow": 1,
             "remoteLinkTraffic": 1,
             "remoteMachines": 1,
             "remoteInitialAgent": 1,
@@ -1032,8 +1042,32 @@ fn runtime_capabilities_are_added_only_when_on() {
             "remoteMachineModels": 1,
             "remoteMachineClaim": 1,
             "machineOrder": 1,
+            "machineStrategy": 1,
+            "isolatedPlacement": 1,
+            "localRunners": 1,
+            "remoteSetupRetry": 1,
             "startupStatus": 1,
         })
+    );
+    assert_eq!(
+        caps(with_runtime_capabilities(
+            Some(ok.clone()),
+            DaemonMode::Orchestrator,
+            false,
+            false
+        ))
+        .get("providerAuthFlow"),
+        None
+    );
+    assert_eq!(
+        caps(with_runtime_capabilities(
+            Some(ok.clone()),
+            DaemonMode::Node,
+            false,
+            false
+        ))
+        .get("providerAuthFlow"),
+        None
     );
     let homes = |mode: DaemonMode, remote: bool| {
         caps(with_runtime_capabilities(
@@ -1048,6 +1082,14 @@ fn runtime_capabilities_are_added_only_when_on() {
     assert_eq!(homes(DaemonMode::Orchestrator, true), Some(json!(1)));
     assert_eq!(homes(DaemonMode::Orchestrator, false), Some(json!(1)));
     assert_eq!(homes(DaemonMode::Regular, true), None);
+    let orchestrator = caps(with_runtime_capabilities(
+        Some(ok.clone()),
+        DaemonMode::Orchestrator,
+        false,
+        true,
+    ));
+    assert_eq!(orchestrator["isolatedPlacement"], json!(1));
+    assert_eq!(orchestrator.get("localRunners"), None);
     assert_eq!(homes(DaemonMode::Node, false), None);
     let error = json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32602 } }).to_string();
     let patched =
@@ -1059,6 +1101,31 @@ fn runtime_capabilities_are_added_only_when_on() {
     assert_eq!(
         with_runtime_capabilities(None, DaemonMode::Node, true, true),
         None
+    );
+}
+
+/// `localWhisper: 1` is added only when on, and only to a successful hello.
+#[test]
+fn local_whisper_capability_is_added_only_when_on() {
+    let ok = json!({ "jsonrpc": "2.0", "id": 1, "result": {
+        "server": { "capabilities": { "liveState": true } } } })
+    .to_string();
+    let caps = |frame: Option<String>| -> Value {
+        serde_json::from_str::<Value>(&frame.unwrap()).unwrap()["result"]["server"]["capabilities"]
+            .clone()
+    };
+    assert_eq!(
+        caps(with_local_whisper(Some(ok.clone()), false)),
+        json!({ "liveState": true })
+    );
+    assert_eq!(
+        caps(with_local_whisper(Some(ok), true)),
+        json!({ "liveState": true, "localWhisper": 1 })
+    );
+    let error = json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32600 } }).to_string();
+    assert_eq!(
+        with_local_whisper(Some(error.clone()), true).as_deref(),
+        Some(error.as_str())
     );
 }
 

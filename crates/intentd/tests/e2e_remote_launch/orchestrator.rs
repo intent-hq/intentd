@@ -125,9 +125,34 @@ async fn an_orchestrator_runs_nothing_itself() {
     let status = ok(&mut rpc_ws, 2, "host.status", json!({})).await;
     assert_eq!(status["daemonMode"], "orchestrator", "{status}");
 
+    // workspace.md "Local folders on an orchestrator": no folder is made or
+    // adopted on the orchestrator's disk, before any side effect.
+    assert_eq!(hello["server"]["capabilities"]["repoCreate"], 1, "{hello}");
+    let workspaces_before = ok(&mut rpc_ws, 200, "workspace.list", json!({})).await;
+    let fresh = scratch.path().join("fresh-folder");
+    for (id, params) in [
+        (201, json!({ "repositoryPath": fresh, "plainFolder": true })),
+        (202, json!({ "repositoryPath": fresh, "isNewRepo": true })),
+        (203, json!({ "repositoryPath": fresh })),
+    ] {
+        let refused = rpc(&mut rpc_ws, id, "workspace.create", params).await;
+        assert_eq!(
+            refused["error"],
+            json!({
+                "code": -32003,
+                "message": "New workspaces on an orchestrator use a GitHub or GitLab repository",
+                "data": { "code": "orchestrator-mode" }
+            }),
+            "{refused}"
+        );
+    }
+    assert!(!fresh.exists(), "no folder was made");
+    let workspaces_after = ok(&mut rpc_ws, 204, "workspace.list", json!({})).await;
+    assert_eq!(workspaces_before, workspaces_after);
+
     // No "This computer" row, and it cannot be added.
     let order = ok(&mut rpc_ws, 3, "remoteMachines.order", json!({})).await;
-    assert_eq!(order, json!({ "order": [] }));
+    assert_eq!(order, json!({ "order": [], "strategy": "order" }));
     let stale = rpc(
         &mut rpc_ws,
         4,

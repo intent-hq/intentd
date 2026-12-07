@@ -57,6 +57,8 @@ async fn integration_context_retains_integration_and_git_authorization() {
         "github.repos.list",
         "github.repos.search",
         "github.repos.get",
+        "github.repos.owners",
+        "github.repos.create",
         "github.branches.list",
         "github.branches.listCached",
         "github.repoConfig.get",
@@ -97,7 +99,7 @@ async fn integration_context_retains_integration_and_git_authorization() {
         "sentry.assignIssue",
     ] {
         for context in [None, Some(&allowed)] {
-            let mut params = json!({"provider":"github","owner":"o","repo":"r","number":7,"title":"Title","body":"Body","head":"feature","base":"main","query":"q","id":"issue","issueId":"issue","teamId":"team","commentId":9,"threadId":"thread"});
+            let mut params = json!({"provider":"github","owner":"o","repo":"r","name":"n","number":7,"title":"Title","body":"Body","head":"feature","base":"main","query":"q","id":"issue","issueId":"issue","teamId":"team","commentId":9,"threadId":"thread"});
             if let Some(context) = context {
                 params["workspaceId"] = json!(context);
             }

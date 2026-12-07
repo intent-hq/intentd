@@ -124,6 +124,66 @@ pub struct Row {
 /// the method becomes reachable.
 pub const CANNOT_EXERCISE: &[(&str, &str, &str)] = &[
     (
+        "app.audit.list",
+        "-32602",
+        "Intent apps (§5.60 M3): the fixture installs no app, so the sweep names none (appId is required / app-not-found). A page is at most 500 rows with summaries of at most 1024 chars.",
+    ),
+    (
+        "app.fs.list",
+        "-32003",
+        "App-principal method (§5.60 M3): an administrator connection is refused (`app principal required`). At most 1000 entries of fixed fields.",
+    ),
+    (
+        "app.fs.stat",
+        "-32003",
+        "App-principal method (§5.60 M3): an administrator connection is refused (`app principal required`). One path's metadata.",
+    ),
+    (
+        "app.pendingPermissions",
+        "ok",
+        "Intent apps (§5.60 M3): no app session is open in the fixture, so no prompt is pending. At most 2 open prompts per app, each with a description of at most 2048 chars.",
+    ),
+    (
+        "app.secrets.list",
+        "-32003",
+        "App-principal method (§5.60 M3): an administrator connection is refused (`app principal required`). At most 16 granted names, never a value.",
+    ),
+    (
+        "app.get",
+        "-32602",
+        "Intent apps (§5.60): the fixture installs no app, so the sweep's ids name none (app-not-found). One app record of fixed fields; bundle paths are capped at 512 bytes.",
+    ),
+    (
+        "app.list",
+        "ok",
+        "Intent apps (§5.60): the fixture installs no app (the library holds only apps the owner installed by hand). Each record is about 1 KiB of fixed fields.",
+    ),
+    (
+        "app.models.list",
+        "-32003",
+        "App-principal method (§5.60): an administrator connection is refused (`app principal required`). One row per one-shot provider with its cached models.",
+    ),
+    (
+        "app.storage.get",
+        "-32003",
+        "App-principal method (§5.60): an administrator connection is refused (`app principal required`). One value, at most 256 KiB by the set rule.",
+    ),
+    (
+        "app.storage.list",
+        "-32003",
+        "App-principal method (§5.60): an administrator connection is refused (`app principal required`). At most 1000 keys of at most 256 bytes.",
+    ),
+    (
+        "app.workspaces.get",
+        "-32003",
+        "App-principal method (§5.60 M2): an administrator connection is refused (`app principal required`). One workspace's fixed metadata fields.",
+    ),
+    (
+        "app.workspaces.list",
+        "-32003",
+        "App-principal method (§5.60 M2): an administrator connection is refused (`app principal required`). One page of at most 200 workspace metadata rows.",
+    ),
+    (
         "server.pairingInfo",
         "-32601",
         "Answered from the ServerPairingInfo the intentd composition root passes to its listeners; intent-app cannot build one. One fixed pairing record.",
@@ -558,6 +618,11 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
                     Items("/items", 20),
                 ),
             ],
+        ),
+        fixed(
+            "agent.rpcMethods",
+            "The compiled method catalog with one class per method; it does not grow with daemon state.",
+            vec![v("default", json!({}), Fixed("/methods"))],
         ),
         row(
             "agent.summary",
@@ -1489,6 +1554,14 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
             vec![v("default", json!({}), Fixed("/id"))],
         ),
         fixed(
+            "providers.authFlow.status",
+            "Active guided provider sign-in flow snapshot (at most one).",
+            vec![
+                v("default", json!({}), Fixed("")),
+                v("flowId", json!({ "flowId": "auth-flow-none" }), Fixed("")),
+            ],
+        ),
+        fixed(
             "providers.catalog",
             "The compiled-in provider registry.",
             vec![v("default", json!({}), Fixed("/providers"))],
@@ -1995,9 +2068,22 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
             vec![v("default", json!({}), Fixed("/running"))],
         ),
         fixed(
+            "storage.status",
+            "Downsampled disk space history (<=288 points) and capped reclaimable inventory (<=200 items).",
+            vec![
+                v("default", json!({}), Fixed("/inventory")),
+                v("maxRange", json!({ "rangeHours": 720 }), Fixed("/inventory")),
+            ],
+        ),
+        fixed(
             "voice.getWorkspaceVocabulary",
             "Derived vocabulary terms; capped by the deriver (default 50).",
             vec![v("default", w.clone(), Items("/terms", 40))],
+        ),
+        fixed(
+            "voice.whisperModels.list",
+            "The fixed six-model local Whisper catalog with download state.",
+            vec![v("default", json!({}), Items("/models", 6))],
         ),
         fixed(
             "workspace.detectProjectType",
@@ -2250,6 +2336,11 @@ pub const PROXY_CANNOT_EXERCISE: &[(&str, &str, &str)] = &[
         "Native checkout lease; page size capped at 100 by `page_scope` (limit outside 1–100 is -32602).",
     ),
     (
+        "sourceControl.checkout.namespaces",
+        "-32602",
+        "Native checkout lease; page size capped at 100 by `page_scope` (limit outside 1–100 is -32602).",
+    ),
+    (
         "sourceControl.checkout.project",
         "-32602",
         "Native checkout lease; one project, no page.",
@@ -2450,6 +2541,11 @@ pub fn proxy_rows() -> Vec<Row> {
             vec![v("default", gh.clone(), Fixed(""))],
         ),
         row("github.repos.list", paged(json!({}), "/repos", json!({}))),
+        fixed(
+            "github.repos.owners",
+            single("The user and its organizations, at most 10 GitHub pages of 100."),
+            vec![v("default", json!({}), Bytes(64 * 1024))],
+        ),
         row("github.repos.search", {
             let mut variants = paged(json!({ "query": "large" }), "/repos", json!({}));
             variants.retain(|v| v.name != "perPage=1000");

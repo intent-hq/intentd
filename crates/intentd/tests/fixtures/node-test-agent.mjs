@@ -22,6 +22,16 @@
 //   --crash-on-load         exit with 4 when asked to session/load, while a
 //                           helper keeps its stdout open (the load never
 //                           answers, so its exit is seen first)
+//   --reject-model          refuse session/set_config_option and
+//                           session/set_model with ACP's invalid-params error
+//   --thought-level <value> advertise a reasoning-effort select (`effort`,
+//                           category thought_level, low/medium/high) at
+//                           <value> on session/new
+//   --bare-model-ack        acknowledge session/set_config_option with `{}`,
+//                           as older adapters do
+//
+// session/set_config_option and session/set_model append their params as a
+// JSON line to `session-model.jsonl` in its working directory.
 //
 // With sessions, a prompt "recall <word>" streams "recall <word>: yes" when
 // an earlier prompt of the session contained <word>, else ": no".
@@ -32,11 +42,16 @@
 //
 // On start it writes `agent.pid` (its pid and a same-group `sleep` child's
 // pid) into its working directory, so tests can check that stop kills the
-// whole process tree. A prompt whose text contains "block" parks until
-// session/cancel; "slow" waits 300 ms; "many" streams 200 extra chunks;
-// The prompt "exit" (exactly) answers and then exits with code 0, leaving its `sleep` child
-// running; "spawn-exit" starts another `sleep` in its own process group,
-// writes its pid to `late-helper.pid`, answers and exits at once; every turn
+// whole process tree. Directives are a whole one-line user message (the last
+// prompt block) "@<name> [label]", never words inside a prompt (a stopped
+// "@block" redelivered with the next message is two lines and runs as an
+// ordinary turn):
+// "@block" parks until session/cancel, "@block-slow-cancel" likewise but
+// answers the cancel 1.5 s later, "@slow" waits 300 ms, "@many" streams 200
+// extra chunks, and "@spawn-exit" starts another `sleep` in its own process
+// group, writes its pid to `late-helper.pid`, answers and exits at once. An
+// unknown "@<name>" fails the turn. The prompt "exit" (exactly) answers and
+// then exits with code 0, leaving its `sleep` child running; every turn
 // first streams one agent_message_chunk "echo: <text>". A prompt
 // "wsapi <code>" instead runs <code> through the session's workspace MCP
 // server (the `--connect` address of its `workspace-mcp` entry in
@@ -47,13 +62,16 @@
 // stdio command of the session/new entry named <server> (as a real provider
 // starts a user MCP server), lists its tools and calls <tool>, and streams
 // "mcp: {tools, result}" (or "mcp-error: ..."). session/new writes the
-// servers it got to `session-mcp.json`. A `<system>` block in the prompt is
+// servers it got to `session-mcp.json`, and session/new and session/load
+// write the `_meta` they got (or null) to `session-meta.json`. A `<system>` block in the prompt is
 // ignored. "echo-skills" streams "skills: <names>" from every `<name>` of an
 // `<available_skills>` catalog anywhere in the raw prompt (or "skills: none").
 // A prompt with a block "echo-raw" streams "raw: {cwd, raw}" with its working
 // directory and the whole raw prompt (instructions included).
 // "sh <tag> <command>" runs <command> in the working directory with the
-// agent's environment and streams "sh-out <tag> {code, out}".
+// agent's environment and streams "sh-out <tag> {code, out}". "bash <tag>
+// <command>" does the same and also reports the run as a `Bash` tool_call /
+// tool_call_update, shaped as Claude Code reports its shell tool.
 import readline from 'node:readline';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -80,6 +98,29 @@ const failSetupAt = argv.indexOf('--fail-setup-echo');
 const failSetupVar = failSetupAt >= 0 ? argv[failSetupAt + 1] : undefined;
 const detachedHelper = argv.includes('--detached-helper');
 const authRequiredSetup = argv.includes('--auth-required-setup');
+const thoughtLevelAt = argv.indexOf('--thought-level');
+// With sessions, the level a session was set to survives a restart, and
+// session/load reports it as the current value.
+const effortFile = (id) => `${sessionsDir}/${id}.effort`;
+const currentEffort = () =>
+  (currentSession && fs.existsSync(effortFile(currentSession))
+    ? fs.readFileSync(effortFile(currentSession), 'utf8')
+    : undefined) ?? argv[thoughtLevelAt + 1];
+const thoughtLevel = () =>
+  thoughtLevelAt < 0
+    ? {}
+    : {
+        configOptions: [
+          {
+            id: 'effort',
+            name: 'Effort',
+            category: 'thought_level',
+            type: 'select',
+            currentValue: currentEffort(),
+            options: ['low', 'medium', 'high'].map((value) => ({ value, name: value })),
+          },
+        ],
+      };
 const sessionsAt = argv.indexOf('--sessions');
 const sessionsDir = sessionsAt >= 0 ? argv[sessionsAt + 1] : process.env.NODE_TEST_AGENT_SESSIONS;
 const sessionFile = (id) => `${sessionsDir}/${id}.json`;
@@ -203,6 +244,8 @@ function promptText(params) {
     .map((block) => block?.text ?? '')
     .join('')
     .replace(/<system>[\s\S]*?<\/system>/g, '')
+    // A local agent's first turn ends with the repository guidance block.
+    .replace(/\[Repository guidance — harness [^\]]*\][\s\S]*$/, '')
     .trim()
     // A message from another agent (a sub-agent's first prompt) carries a
     // header naming the sender; the behavior is the text after it.
@@ -218,7 +261,10 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   }
   if (msg.id === undefined || msg.method === undefined) {
     if (msg.method === 'session/cancel') {
-      while (parked.length) send({ id: parked.shift(), result: { stopReason: 'cancelled' } });
+      while (parked.length) {
+        const { id, delayMs } = parked.shift();
+        setTimeout(() => send({ id, result: { stopReason: 'cancelled' } }), delayMs);
+      }
     }
     return;
   }
@@ -236,6 +282,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       sessionCwd = msg.params?.cwd;
       mcpServers = msg.params?.mcpServers ?? [];
       fs.writeFileSync('session-mcp.json', JSON.stringify(mcpServers));
+      fs.writeFileSync('session-meta.json', JSON.stringify(msg.params?._meta ?? null));
       if (authRequiredSetup) return send({ id: msg.id, error: AUTH_REQUIRED });
       if (failSetupVar) {
         const value = process.env[failSetupVar];
@@ -244,11 +291,11 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
           error: { code: -32000, message: `rejected credential ${value}`, data: { credential: value } },
         });
       }
-      if (!sessionsDir) return send({ id: msg.id, result: { sessionId: SESSION } });
+      if (!sessionsDir) return send({ id: msg.id, result: { sessionId: SESSION, ...thoughtLevel() } });
       currentSession = `s-${crypto.randomUUID()}`;
       fs.mkdirSync(sessionsDir, { recursive: true });
       fs.writeFileSync(sessionFile(currentSession), '[]');
-      return send({ id: msg.id, result: { sessionId: currentSession } });
+      return send({ id: msg.id, result: { sessionId: currentSession, ...thoughtLevel() } });
     case 'session/load': {
       if (argv.includes('--crash-on-load')) {
         spawn('sleep', ['3'], { stdio: ['ignore', 'inherit', 'ignore'] });
@@ -259,6 +306,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       if (!stored) return send({ id: msg.id, error: { code: -32002, message: `Resource not found: ${id}` } });
       currentSession = id;
       mcpServers = msg.params?.mcpServers ?? [];
+      fs.writeFileSync('session-meta.json', JSON.stringify(msg.params?._meta ?? null));
       const replay = (text) =>
         send({
           method: 'session/update',
@@ -268,15 +316,31 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
           },
         });
       stored.forEach(replay);
-      send({ id: msg.id, result: {} });
+      send({ id: msg.id, result: { ...thoughtLevel() } });
       // A provider may flush the last of its replay just after the answer.
       if (stored.length) setTimeout(() => replay(stored[stored.length - 1]), 10);
       return;
     }
+    case 'session/set_config_option':
+    case 'session/set_model':
+      fs.appendFileSync('session-model.jsonl', `${JSON.stringify({ method: msg.method, ...msg.params })}\n`);
+      if (msg.params?.configId === 'effort' && currentSession && sessionsDir) {
+        fs.writeFileSync(effortFile(currentSession), msg.params.value);
+      }
+      if (argv.includes('--reject-model')) {
+        return send({ id: msg.id, error: { code: -32602, message: 'unknown model' } });
+      }
+      return send({
+        id: msg.id,
+        result:
+          msg.method === 'session/set_model' || argv.includes('--bare-model-ack')
+            ? {}
+            : { configOptions: thoughtLevel().configOptions ?? [] },
+      });
     case 'session/prompt': {
       const text = promptText(msg.params);
-      // A specialist's role reminder leads its prompts: only echo-raw and
-      // wsapi/wsapi-tool read the command after it.
+      // A specialist's role reminder leads its prompts: echo-raw,
+      // wsapi/wsapi-tool and the @ directives read the command after it.
       const command = text.replace(/^\[Role Reminder: [\s\S]*?\]\n\n/, '');
       const earlier = currentSession ? readHistory(currentSession) ?? [] : [];
       if (currentSession) fs.writeFileSync(sessionFile(currentSession), JSON.stringify([...earlier, text]));
@@ -425,18 +489,52 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       // context) runs <command> with sh in the working directory
       // and the agent's own environment (no terminal prompts), and streams
       // "sh-out <tag> {code, out}" with its exit code and combined output.
-      const shell = text.match(/(?:^|\n)sh (\S+) ([^\n]+)$/);
+      const shell = text.match(/(?:^|\n)(sh|bash) (\S+) ([^\n]+)$/);
       if (shell) {
-        const run = spawnSync('sh', ['-c', shell[2]], {
+        const [, how, tag, command] = shell;
+        const toolCallId = `tc_${process.hrtime.bigint()}`;
+        if (how === 'bash') {
+          send({
+            method: 'session/update',
+            params: {
+              sessionId: SESSION,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId,
+                title: command,
+                kind: 'execute',
+                status: 'pending',
+                rawInput: { command, description: 'node test agent shell' },
+                _meta: { claudeCode: { toolName: 'Bash' } },
+              },
+            },
+          });
+        }
+        const run = spawnSync('sh', ['-c', command], {
           encoding: 'utf8',
           env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
         });
         const out = `${run.stdout ?? ''}${run.stderr ?? ''}`.trim();
+        if (how === 'bash') {
+          send({
+            method: 'session/update',
+            params: {
+              sessionId: SESSION,
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId,
+                status: run.status === 0 ? 'completed' : 'failed',
+                rawOutput: out,
+                content: [{ type: 'content', content: { type: 'text', text: out } }],
+              },
+            },
+          });
+        }
         send({
           method: 'session/update',
           params: {
             sessionId: SESSION,
-            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `sh-out ${shell[1]} ${JSON.stringify({ code: run.status, out })}` } },
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `sh-out ${tag} ${JSON.stringify({ code: run.status, out })}` } },
           },
         });
         return send({ id: msg.id, result: { stopReason: 'end_turn' } });
@@ -453,7 +551,15 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         });
         return send({ id: msg.id, error: { code: -32000, message: `rejected credential ${value}`, data: { credential: value } } });
       }
-      if (text.includes('many')) {
+      // The user's message is the last block: a first turn's notices and
+      // skills catalog are blocks before it.
+      const message = promptText({ prompt: (msg.params?.prompt ?? []).slice(-1) })
+        .replace(/^\[Role Reminder: [\s\S]*?\]\n\n/, '');
+      const directive = message.match(/^@([a-z-]+)(?: [^\n]*)?$/)?.[1];
+      if (directive && !['block', 'block-slow-cancel', 'slow', 'many', 'spawn-exit'].includes(directive)) {
+        return send({ id: msg.id, error: { code: -32602, message: `unknown directive @${directive}` } });
+      }
+      if (directive === 'many') {
         for (let i = 0; i < 200; i++) {
           send({
             method: 'session/update',
@@ -464,7 +570,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
           });
         }
       }
-      if (text.includes('spawn-exit')) {
+      if (directive === 'spawn-exit') {
         const late = spawn('sleep', ['300'], { stdio: 'ignore', detached: true });
         fs.writeFileSync('late-helper.pid', String(late.pid));
         send({ id: msg.id, result: { stopReason: 'end_turn' } });
@@ -477,11 +583,11 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         setTimeout(() => process.exit(0), 50);
         return;
       }
-      if (text.includes('block')) {
-        parked.push(msg.id);
+      if (directive === 'block' || directive === 'block-slow-cancel') {
+        parked.push({ id: msg.id, delayMs: directive === 'block-slow-cancel' ? 1500 : 0 });
         return;
       }
-      if (text.includes('slow')) await new Promise((resolve) => setTimeout(resolve, 300));
+      if (directive === 'slow') await new Promise((resolve) => setTimeout(resolve, 300));
       return send({ id: msg.id, result: { stopReason: 'end_turn' } });
     }
     default:

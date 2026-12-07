@@ -175,6 +175,40 @@ fn attention_verb(kind: &str) -> &str {
     }
 }
 
+/// One line per open PR that newly edits this PR's files (most shared files
+/// first, at most [`super::review_wake::OVERLAPS_SHOWN`], then a count).
+/// Only PRs new against a known set report: an ending overlap is quiet.
+fn diff_overlapping_prs(old: &PrMonitorSnapshot, new: &PrMonitorSnapshot) -> Vec<String> {
+    let (Some(before), Some(after)) = (&old.overlapping_prs, &new.overlapping_prs) else {
+        return Vec::new();
+    };
+    let added: Vec<_> = after
+        .iter()
+        .filter(|o| !before.iter().any(|b| b.number == o.number))
+        .collect();
+    let shown = super::review_wake::OVERLAPS_SHOWN;
+    let mut lines: Vec<String> = added
+        .iter()
+        .take(shown)
+        .map(|o| {
+            format!(
+                "new overlapping open PR #{} also edits {} file{} this PR edits — rebase onto \
+                 it, coordinate, or wait before enqueueing",
+                o.number,
+                o.shared_files,
+                if o.shared_files == 1 { "" } else { "s" }
+            )
+        })
+        .collect();
+    if added.len() > shown {
+        lines.push(format!(
+            "+{} more new overlapping open PRs",
+            added.len() - shown
+        ));
+    }
+    lines
+}
+
 /// Per-reviewer review changes (intentd#2605: a repeated `changes
 /// requested` left the decision and counts unchanged, so no wake fired).
 /// Reported only when BOTH snapshots carry `latestReviews`, so a baseline
@@ -289,6 +323,18 @@ fn diff_checks(old: &PrMonitorSnapshot, new: &PrMonitorSnapshot) -> Vec<String> 
                     changes.push(format!(
                         "check {}: {} → {}",
                         check.name, prev.status, check.status
+                    ));
+                }
+                if prev.status == "failed"
+                    && check.status == "failed"
+                    && crate::pr_ops::is_new_check_run(
+                        old.check_run_link(prev),
+                        new.check_run_link(check),
+                    )
+                {
+                    changes.push(format!(
+                        "check {} is still failing on a new run",
+                        check.name
                     ));
                 }
                 if old_required.contains(&check.name)
@@ -1040,6 +1086,9 @@ impl Harness for V1 {
                 approvals.remove("latestReviews");
             }
         }
+        if let Some(overlaps) = &s.overlapping_prs {
+            requirements["overlappingPrs"] = serde_json::json!(overlaps);
+        }
         super::review_wake::checklist(
             &requirements,
             s.head_sha.as_deref(),
@@ -1340,6 +1389,7 @@ impl Harness for V1 {
                 None => "merge is no longer blocked".to_string(),
             });
         }
+        changes.extend(diff_overlapping_prs(old, new));
         changes
     }
 

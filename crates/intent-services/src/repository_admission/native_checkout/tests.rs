@@ -43,3 +43,33 @@ fn checkout_page_size_is_capped_at_100() {
         );
     }
 }
+
+#[test]
+fn new_project_names_follow_the_documented_rules() {
+    use super::valid_new_project_name as ok;
+    for name in [
+        "app",
+        "new-app",
+        "a.b_c",
+        "git",
+        "my.gitx",
+        "x".repeat(255).as_str(),
+    ] {
+        assert!(ok(name), "{name}");
+    }
+    for name in [
+        "",
+        ".",
+        "..",
+        "app.git",
+        "APP.GIT",
+        ".git",
+        "feed.atom",
+        "a/b",
+        "a b",
+        "é",
+        "x".repeat(256).as_str(),
+    ] {
+        assert!(!ok(name), "{name}");
+    }
+}

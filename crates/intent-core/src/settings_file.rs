@@ -15,7 +15,8 @@
 //!   live in `.secrets.json` ([`crate::FileSecretStore`]) and must never
 //!   appear in `config.toml`.
 //! - **Machine-state blobs** (`workspace.changeHistory`,
-//!   `workspaceInitializer.state`, `hardwareConsole.state`, `repos.known`,
+//!   `workspaceInitializer.state`, `hardwareConsole.state`,
+//!   `providerSwitch.state`, `setupScriptBanner.state`, `repos.known`,
 //!   `endUserRules`, `permissions.rules`, `userRules`, `workspaceRules`) —
 //!   high-churn state that stays SQLite-backed.
 //!
@@ -54,6 +55,9 @@ use crate::config::{
     TOOL_PAYLOAD_RETENTION_DAYS_MAX,
 };
 use crate::config::{
+    CONTEXT_THRESHOLD_TOKENS_MAX, CONTEXT_THRESHOLD_TOKENS_MIN, DEFAULT_CONTEXT_THRESHOLD_TOKENS,
+};
+use crate::config::{
     DEFAULT_SCRIPT_OUTPUT_MAX_BYTES_PER_RUN, DEFAULT_SCRIPT_OUTPUT_RETENTION_HOURS,
     SCRIPT_OUTPUT_MAX_BYTES_PER_RUN_MAX, SCRIPT_OUTPUT_MAX_BYTES_PER_RUN_MIN,
     SCRIPT_OUTPUT_RETENTION_HOURS_MAX,
@@ -80,6 +84,7 @@ pub struct SettingsFile {
     pub identity: IdentitySettings,
     pub accounts: AccountsSettings,
     pub voice: VoiceSettings,
+    pub autocomplete: AutocompleteSettings,
     pub context: ContextSettings,
     pub storage: StorageSettings,
     pub workspaces: WorkspacesSettings,
@@ -182,6 +187,13 @@ pub struct SpecialistsSettings {
 /// sweep is off until the user picks a number of days.
 pub const DEFAULT_AUTO_ARCHIVE_IDLE_AFTER_DAYS: u32 = 0;
 
+/// Default `workspace.repoCacheRefreshHours`: re-clone and re-warm each
+/// cached repository once a day.
+pub const DEFAULT_REPO_CACHE_REFRESH_HOURS: u32 = 24;
+
+/// Upper bound accepted for `workspace.repoCacheRefreshHours` (30 days).
+pub const REPO_CACHE_REFRESH_HOURS_MAX: u32 = 720;
+
 /// `[workspace]` — workspace/git-adjacent knobs (`workspace.*`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -208,6 +220,11 @@ pub struct WorkspaceSettings {
     /// loads; the boot migration rewrites it to the new key, and the purge
     /// sweep falls back to it while the new key is unset.
     pub auto_retire_archived_after_days: Option<u32>,
+    /// `workspace.repoCacheRefreshHours` — hours between fresh clones of a
+    /// cached repository that sets `cacheWarmScript` in its
+    /// `.intent/config.json`; the script runs in each fresh clone. `0` turns
+    /// the re-clone off. Defaults to [`DEFAULT_REPO_CACHE_REFRESH_HOURS`].
+    pub repo_cache_refresh_hours: u32,
 }
 
 impl Default for WorkspaceSettings {
@@ -220,6 +237,7 @@ impl Default for WorkspaceSettings {
             auto_archive_idle_after_days: DEFAULT_AUTO_ARCHIVE_IDLE_AFTER_DAYS,
             purge_archived_after_days: None,
             auto_retire_archived_after_days: None,
+            repo_cache_refresh_hours: DEFAULT_REPO_CACHE_REFRESH_HOURS,
         }
     }
 }
@@ -622,6 +640,10 @@ pub struct GitlabSettings {
     /// API calls to the bound host (test seam); never changes the reported
     /// `host`.
     pub api_base_url: Option<String>,
+    /// `sourceControl.gitlab.shareTokenWithRemoteMachines` — hand the
+    /// backend's GitLab token to its remote machines, where every remote
+    /// agent gets it as `GITLAB_TOKEN` (nodeProtocol 24). Off sends none.
+    pub share_token_with_remote_machines: bool,
 }
 
 impl Default for GitlabSettings {
@@ -631,6 +653,7 @@ impl Default for GitlabSettings {
             instance_base_url: None,
             oauth_client_id: String::new(),
             api_base_url: None,
+            share_token_with_remote_machines: true,
         }
     }
 }
@@ -736,6 +759,10 @@ pub struct VoiceSettings {
     pub language: Option<String>,
     /// `[voice.openai]` — `OpenAI` provider tuning.
     pub openai: VoiceOpenAiSettings,
+    /// Hosted fal.ai model settings.
+    pub fal: VoiceFalSettings,
+    /// `[voice.whisper]` — local Whisper provider tuning.
+    pub whisper: VoiceWhisperSettings,
     /// `[voice.workspaceVocabulary]` — auto-derived workspace vocabulary.
     pub workspace_vocabulary: VoiceWorkspaceVocabularySettings,
 }
@@ -747,6 +774,43 @@ pub enum VoiceProvider {
     #[default]
     Elevenlabs,
     Openai,
+    Fal,
+    /// Local whisper.cpp on the daemon host (no API key).
+    Whisper,
+}
+
+/// Hosted fal.ai dictation settings.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct VoiceFalSettings {
+    /// Transcription model identifier.
+    pub model: Option<String>,
+}
+
+/// `[voice.whisper]` — local Whisper tuning (`voice.whisper.*`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct VoiceWhisperSettings {
+    /// `voice.whisper.model` — downloaded ggml model used for transcription.
+    pub model: VoiceWhisperModel,
+}
+
+/// `voice.whisper.model` values (the intent-voice Whisper catalog).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoiceWhisperModel {
+    #[serde(rename = "tiny")]
+    Tiny,
+    #[default]
+    #[serde(rename = "base")]
+    Base,
+    #[serde(rename = "base.en")]
+    BaseEn,
+    #[serde(rename = "small")]
+    Small,
+    #[serde(rename = "small.en")]
+    SmallEn,
+    #[serde(rename = "large-v3-turbo-q5_0")]
+    LargeV3TurboQ5,
 }
 
 /// `[voice.openai]` — `OpenAI` speech-to-text tuning (`voice.openai.*`,
@@ -793,6 +857,41 @@ impl Default for VoiceWorkspaceVocabularySettings {
     }
 }
 
+/// `[autocomplete]` — composer autocomplete (`autocomplete.*`, served by
+/// `input.autocomplete`). The service API keys (`autocomplete.kilo.apiKey`,
+/// `autocomplete.openrouter.apiKey`) are secrets and live in `.secrets.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct AutocompleteSettings {
+    /// `autocomplete.enabled` — suggest a continuation while the user types.
+    pub enabled: bool,
+    /// `autocomplete.service` — the OpenAI-compatible gateway asked for
+    /// suggestions.
+    pub service: AutocompleteService,
+    /// `autocomplete.model` — base model id (without a `:free` suffix; the
+    /// daemon adds it when the service and key call for it).
+    pub model: AutocompleteModel,
+}
+
+/// `autocomplete.service` values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutocompleteService {
+    #[default]
+    Kilo,
+    Openrouter,
+}
+
+/// `autocomplete.model` values (base ids shared by both services).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutocompleteModel {
+    #[default]
+    #[serde(rename = "nvidia/nemotron-3.5-lightning")]
+    Nemotron35Lightning,
+    #[serde(rename = "particle-ai/particle-1")]
+    Particle1,
+}
+
 /// `[context]` — context engine (`context.*`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -815,12 +914,46 @@ impl Default for ContextSettings {
     }
 }
 
-/// `[storage]` — storage locations (`storage.*`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// `[storage]` — storage locations and proactive disk cleanup (`storage.*`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct StorageSettings {
     /// `storage.dataDir` — daemon data directory.
     pub data_dir: Option<String>,
+    /// `storage.autoCleanupEnabled` — enable proactive disk cleanup when space
+    /// is low or predicted to run out (off by default).
+    pub auto_cleanup_enabled: bool,
+    /// `storage.lowSpaceThresholdGb` — available GiB below which proactive
+    /// cleanup triggers.
+    pub low_space_threshold_gb: u32,
+    /// `storage.targetFreeSpaceGb` — target available GiB to reach when
+    /// proactive cleanup runs.
+    pub target_free_space_gb: u32,
+    /// `storage.predictHorizonHours` — trigger proactive cleanup when the
+    /// current consumption rate predicts running out within this many hours.
+    pub predict_horizon_hours: u32,
+    /// `storage.idleArtifactAgeHours` — minimum idle hours before untracked
+    /// build artifacts inside non-archived workspaces become eligible.
+    pub idle_artifact_age_hours: u32,
+    /// `storage.autoCleanupIncludeArchivedWorkspaces` — allow proactive
+    /// cleanup to also retire clean archived workspaces (Tier 5) when Tiers
+    /// 1-4 are not enough.
+    pub auto_cleanup_include_archived_workspaces: bool,
+}
+
+impl Default for StorageSettings {
+    fn default() -> Self {
+        Self {
+            data_dir: None,
+            auto_cleanup_enabled: crate::storage::DEFAULT_STORAGE_AUTO_CLEANUP_ENABLED,
+            low_space_threshold_gb: crate::storage::DEFAULT_STORAGE_LOW_SPACE_THRESHOLD_GB,
+            target_free_space_gb: crate::storage::DEFAULT_STORAGE_TARGET_FREE_SPACE_GB,
+            predict_horizon_hours: crate::storage::DEFAULT_STORAGE_PREDICT_HORIZON_HOURS,
+            idle_artifact_age_hours: crate::storage::DEFAULT_STORAGE_IDLE_ARTIFACT_AGE_HOURS,
+            auto_cleanup_include_archived_workspaces:
+                crate::storage::DEFAULT_STORAGE_AUTO_CLEANUP_INCLUDE_ARCHIVED,
+        }
+    }
 }
 
 /// `[workspaces]` — workspace roots (`workspaces.*`).
@@ -873,6 +1006,14 @@ pub struct AgentsSettings {
     /// positive = budget in MB (changes apply on daemon restart; max
     /// 1,024,000).
     pub memory_budget_mb: Option<u32>,
+    /// `agents.workloadMemoryMaxMb` — the memory ceiling (MB) of the shared
+    /// cgroup every workload (agents, scripts, terminals, `host.exec`, MCP
+    /// and model servers) runs in on Linux (intent-hq/intent#9809). Absent
+    /// (`None`, the default) = auto (total memory less the daemon reserve);
+    /// explicit `0` = no cgroup containment (workload roots still get a
+    /// raised `oom_score_adj`); positive = ceiling in MB (changes apply on
+    /// daemon restart; max 1,024,000).
+    pub workload_memory_max_mb: Option<u32>,
     /// `agents.acpNodeMaxOldSpaceMb` — V8 `--max-old-space-size` cap in MB
     /// injected via `NODE_OPTIONS` into Node/Electron ACP provider processes.
     /// Absent (`None`, the default) = [`DEFAULT_ACP_NODE_MAX_OLD_SPACE_MB`]
@@ -933,6 +1074,20 @@ pub struct AgentsSettings {
     /// `INTENTD_PERMISSION_POLICY` env var overrides this setting. Applies
     /// at each agent's next turn.
     pub permission_policy: AgentPermissionPolicy,
+    /// `agents.resumePromptEnabled` — whether clients ask before a user send
+    /// re-sends a large, cache-expired context (client-consumed;
+    /// intent-hq/intent#10787).
+    pub resume_prompt_enabled: bool,
+    /// `agents.resumePromptThresholdTokens` — the minimum
+    /// `contextUsage.used` for that prompt (client-consumed; range
+    /// [`CONTEXT_THRESHOLD_TOKENS_MIN`]–[`CONTEXT_THRESHOLD_TOKENS_MAX`]).
+    pub resume_prompt_threshold_tokens: u32,
+    /// `agents.autoCompactEnabled` — whether the daemon compacts a large idle
+    /// agent shortly before its prompt cache expires (read live).
+    pub auto_compact_enabled: bool,
+    /// `agents.autoCompactThresholdTokens` — the minimum `contextUsage.used`
+    /// for auto-compaction (read live; same range as the prompt threshold).
+    pub auto_compact_threshold_tokens: u32,
 }
 
 /// `agents.permissionPolicy` values (PROTOCOL §8).
@@ -964,6 +1119,7 @@ impl Default for AgentsSettings {
         Self {
             max_concurrent: 0,
             memory_budget_mb: None,
+            workload_memory_max_mb: None,
             acp_node_max_old_space_mb: None,
             max_concurrent_adapters: DEFAULT_MAX_CONCURRENT_ADAPTERS,
             max_top_level_agents: DEFAULT_MAX_TOP_LEVEL_AGENTS,
@@ -973,6 +1129,10 @@ impl Default for AgentsSettings {
             tool_payload_retention_days: DEFAULT_TOOL_PAYLOAD_RETENTION_DAYS,
             resume_interrupted_on_start: ResumeInterruptedOnStart::Auto,
             permission_policy: AgentPermissionPolicy::Allow,
+            resume_prompt_enabled: true,
+            resume_prompt_threshold_tokens: DEFAULT_CONTEXT_THRESHOLD_TOKENS,
+            auto_compact_enabled: false,
+            auto_compact_threshold_tokens: DEFAULT_CONTEXT_THRESHOLD_TOKENS,
         }
     }
 }
@@ -1144,7 +1304,7 @@ pub struct AgentFeaturesSettings {
     pub structured_questions: bool,
     /// `agentFeatures.secretRequests` — expose agent secret requests
     /// (`ws.secret.*` and the `ws.host.exec` `secretEnv` option) to new
-    /// top-level sessions (PROTOCOL §5.56). Defaults **off**; effective only
+    /// top-level sessions (PROTOCOL §5.56). Defaults **on**; effective only
     /// while `hostExec` is also on.
     pub secret_requests: bool,
     /// `agentFeatures.attentionRequests` — expose attention requests
@@ -1192,7 +1352,7 @@ impl Default for AgentFeaturesSettings {
             desktop_control: true,
             rich_chat_blocks: true,
             structured_questions: true,
-            secret_requests: false,
+            secret_requests: true,
             attention_requests: true,
             state_snapshot: true,
             pr_monitor: true,
@@ -1299,6 +1459,10 @@ pub struct RemoteAgentsSettings {
     /// `remoteAgents.allowHomes` — whether this machine may hold workspace
     /// homes for the backends it is exposed to (default `true`).
     pub allow_homes: bool,
+    /// `remoteAgents.workDir` — base directory for remote agent checkouts and
+    /// workspace homes (`<workDir>/<8 hex of the credential>/...`). Empty or
+    /// omitted uses `~/.intentd/w`; overridden by `INTENTD_EXECUTOR_WORK_DIR`.
+    pub work_dir: Option<String>,
 }
 
 impl Default for RemoteAgentsSettings {
@@ -1306,6 +1470,7 @@ impl Default for RemoteAgentsSettings {
         Self {
             permission: RemoteAgentPermission::default(),
             allow_homes: true,
+            work_dir: None,
         }
     }
 }
@@ -1316,6 +1481,113 @@ impl RemoteAgentsSettings {
     pub fn allows_homes(&self) -> bool {
         self.allow_homes
     }
+}
+
+/// Resolve the base directory for runner checkouts (`remoteAgents.workDir` or
+/// `INTENTD_EXECUTOR_WORK_DIR`), expanding `~` against `home` for configured
+/// values and falling back to `<home>/.intentd/w` when unset.
+///
+/// The returned path is stripped of redundant `.` segments and trailing slashes
+/// and rejects `..` parent-directory segments so pointer readers (`read_home`,
+/// `read_workspace_home`) always round-trip every accepted path.
+///
+/// # Errors
+///
+/// Returns `Error::InvalidParams` when a non-empty configured path contains a
+/// NUL byte, contains `..` segments, or does not resolve to an absolute path.
+pub fn resolve_remote_agents_work_dir(
+    configured: Option<&str>,
+    home: Option<&std::path::Path>,
+) -> crate::Result<Option<std::path::PathBuf>> {
+    use std::path::{Component, PathBuf};
+
+    let abs_home = home.filter(|h| h.is_absolute());
+    let trimmed = configured.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw) = trimmed {
+        if raw.contains('\0') {
+            return Err(crate::Error::InvalidParams(
+                "remoteAgents.workDir must not contain NUL bytes".into(),
+            ));
+        }
+        let expanded = match abs_home {
+            Some(h) => crate::expand_tilde_with(raw, h),
+            None => PathBuf::from(raw),
+        };
+        if !expanded.is_absolute() {
+            return Err(crate::Error::InvalidParams(format!(
+                "remoteAgents.workDir must be an absolute path, got `{raw}`"
+            )));
+        }
+        let mut clean = PathBuf::new();
+        for comp in expanded.components() {
+            match comp {
+                Component::ParentDir => {
+                    return Err(crate::Error::InvalidParams(format!(
+                        "remoteAgents.workDir must not contain `..` segments, got `{raw}`"
+                    )));
+                }
+                Component::CurDir => {}
+                other => clean.push(other.as_os_str()),
+            }
+        }
+        return Ok(Some(clean));
+    }
+    Ok(abs_home.map(|h| {
+        let mut clean = PathBuf::new();
+        for comp in h.components() {
+            if !matches!(comp, Component::CurDir) {
+                clean.push(comp.as_os_str());
+            }
+        }
+        clean.join(".intentd").join("w")
+    }))
+}
+
+/// Normalize an absolute path for overlap comparison, resolving symlinks on
+/// existing prefixes *before* folding `..` segments so `/link/../target`
+/// matches kernel resolution even when `target` does not exist yet.
+fn normalize_for_overlap(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+
+    if path.exists() {
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            return canon;
+        }
+    }
+    let mut resolved = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            other => {
+                resolved.push(other.as_os_str());
+                if resolved.exists() {
+                    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                        resolved = canon;
+                    }
+                }
+            }
+        }
+    }
+    resolved
+}
+
+/// Whether `parent` equals or encloses `child` after symlink-aware normalization.
+#[must_use]
+pub fn path_contains(parent: &std::path::Path, child: &std::path::Path) -> bool {
+    let np = normalize_for_overlap(parent);
+    let nc = normalize_for_overlap(child);
+    nc.starts_with(&np)
+}
+
+/// Whether `a` and `b` are the same directory or one lies inside the other.
+#[must_use]
+pub fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let na = normalize_for_overlap(a);
+    let nb = normalize_for_overlap(b);
+    na.starts_with(&nb) || nb.starts_with(&na)
 }
 
 /// `remoteAgents.permission` values.
@@ -1717,6 +1989,14 @@ impl SettingsFile {
                 ));
             }
         }
+        if let Some(mb) = self.agents.workload_memory_max_mb {
+            if mb > 1_024_000 {
+                return Err(bad(
+                    "agents.workloadMemoryMaxMb",
+                    &format!("must be absent (auto), 0 (off), or between 1 and 1024000, got {mb}"),
+                ));
+            }
+        }
         if let Some(mb) = self.agents.acp_node_max_old_space_mb {
             if !(ACP_NODE_MAX_OLD_SPACE_MB_MIN..=ACP_NODE_MAX_OLD_SPACE_MB_MAX).contains(&mb) {
                 return Err(bad(
@@ -1767,12 +2047,96 @@ impl SettingsFile {
                 ),
             ));
         }
+        for (path, tokens) in [
+            (
+                "agents.resumePromptThresholdTokens",
+                self.agents.resume_prompt_threshold_tokens,
+            ),
+            (
+                "agents.autoCompactThresholdTokens",
+                self.agents.auto_compact_threshold_tokens,
+            ),
+        ] {
+            if !(CONTEXT_THRESHOLD_TOKENS_MIN..=CONTEXT_THRESHOLD_TOKENS_MAX).contains(&tokens) {
+                return Err(bad(
+                    path,
+                    &format!(
+                        "must be between {CONTEXT_THRESHOLD_TOKENS_MIN} and {CONTEXT_THRESHOLD_TOKENS_MAX}, got {tokens}"
+                    ),
+                ));
+            }
+        }
+        let cache_hours = self.workspace.repo_cache_refresh_hours;
+        if cache_hours > REPO_CACHE_REFRESH_HOURS_MAX {
+            return Err(bad(
+                "workspace.repoCacheRefreshHours",
+                &format!(
+                    "must be 0 (off) or between 1 and {REPO_CACHE_REFRESH_HOURS_MAX}, got {cache_hours}"
+                ),
+            ));
+        }
         let script_hours = self.scripts.output_retention_hours;
         if script_hours > SCRIPT_OUTPUT_RETENTION_HOURS_MAX {
             return Err(bad(
                 "scripts.outputRetentionHours",
                 &format!(
                     "must be 0 (keep until deleted) or between 1 and {SCRIPT_OUTPUT_RETENTION_HOURS_MAX}, got {script_hours}"
+                ),
+            ));
+        }
+        let low_gb = self.storage.low_space_threshold_gb;
+        if !(crate::storage::STORAGE_LOW_SPACE_THRESHOLD_GB_MIN
+            ..=crate::storage::STORAGE_LOW_SPACE_THRESHOLD_GB_MAX)
+            .contains(&low_gb)
+        {
+            return Err(bad(
+                "storage.lowSpaceThresholdGb",
+                &format!(
+                    "must be between {} and {}, got {low_gb}",
+                    crate::storage::STORAGE_LOW_SPACE_THRESHOLD_GB_MIN,
+                    crate::storage::STORAGE_LOW_SPACE_THRESHOLD_GB_MAX
+                ),
+            ));
+        }
+        let target_gb = self.storage.target_free_space_gb;
+        if !(crate::storage::STORAGE_TARGET_FREE_SPACE_GB_MIN
+            ..=crate::storage::STORAGE_TARGET_FREE_SPACE_GB_MAX)
+            .contains(&target_gb)
+        {
+            return Err(bad(
+                "storage.targetFreeSpaceGb",
+                &format!(
+                    "must be between {} and {}, got {target_gb}",
+                    crate::storage::STORAGE_TARGET_FREE_SPACE_GB_MIN,
+                    crate::storage::STORAGE_TARGET_FREE_SPACE_GB_MAX
+                ),
+            ));
+        }
+        let horizon_h = self.storage.predict_horizon_hours;
+        if !(crate::storage::STORAGE_PREDICT_HORIZON_HOURS_MIN
+            ..=crate::storage::STORAGE_PREDICT_HORIZON_HOURS_MAX)
+            .contains(&horizon_h)
+        {
+            return Err(bad(
+                "storage.predictHorizonHours",
+                &format!(
+                    "must be between {} and {}, got {horizon_h}",
+                    crate::storage::STORAGE_PREDICT_HORIZON_HOURS_MIN,
+                    crate::storage::STORAGE_PREDICT_HORIZON_HOURS_MAX
+                ),
+            ));
+        }
+        let idle_h = self.storage.idle_artifact_age_hours;
+        if !(crate::storage::STORAGE_IDLE_ARTIFACT_AGE_HOURS_MIN
+            ..=crate::storage::STORAGE_IDLE_ARTIFACT_AGE_HOURS_MAX)
+            .contains(&idle_h)
+        {
+            return Err(bad(
+                "storage.idleArtifactAgeHours",
+                &format!(
+                    "must be between {} and {}, got {idle_h}",
+                    crate::storage::STORAGE_IDLE_ARTIFACT_AGE_HOURS_MIN,
+                    crate::storage::STORAGE_IDLE_ARTIFACT_AGE_HOURS_MAX
                 ),
             ));
         }
@@ -1854,12 +2218,7 @@ impl SettingsFile {
     /// Returns `Error::InvalidInput` if the file is malformed; `Error::Internal` if reading it or writing the default template fails.
     pub fn load_or_init_with_legacy(path: &Path) -> Result<(Self, LegacySettings)> {
         match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse_str_with_legacy(&text).map_err(|e| match e {
-                Error::InvalidInput(msg) => {
-                    Error::InvalidInput(format!("{}: {msg}", path.display()))
-                }
-                other => other,
-            }),
+            Ok(text) => Self::parse_file_text(path, &text),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| {
@@ -1882,6 +2241,33 @@ impl SettingsFile {
                 path.display()
             ))),
         }
+    }
+
+    /// Read `path` like [`SettingsFile::load_or_init`], but never create it:
+    /// `None` when the file does not exist. For startup checks that must run
+    /// before the daemon writes anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::InvalidInput` if the file is malformed; `Error::Internal` if reading it fails.
+    pub fn load_existing(path: &Path) -> Result<Option<Self>> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse_file_text(path, &text).map(|(file, _)| Some(file)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(Error::Internal(format!(
+                "could not read config {}: {err}",
+                path.display()
+            ))),
+        }
+    }
+
+    /// [`SettingsFile::parse_str_with_legacy`] with the file's path in the
+    /// error.
+    fn parse_file_text(path: &Path, text: &str) -> Result<(Self, LegacySettings)> {
+        Self::parse_str_with_legacy(text).map_err(|e| match e {
+            Error::InvalidInput(msg) => Error::InvalidInput(format!("{}: {msg}", path.display())),
+            other => other,
+        })
     }
 }
 
@@ -1963,6 +2349,10 @@ autoArchiveIdleAfterDays = 0
 # longer than this many days; conversations, notes and the git branch are
 # kept, and folders with uncommitted changes are skipped (absent = off).
 # purgeArchivedAfterDays = 7
+# Repo cache refresh hours -- hours between fresh clones of a cached repository
+# whose .intent/config.json sets cacheWarmScript; the script runs in each fresh
+# clone so new workspaces copy its output (0 = off, max 720; read live).
+repoCacheRefreshHours = 24
 
 [git]
 # Auto-commit -- allow agents to commit without explicit user request.
@@ -2086,6 +2476,10 @@ oauthClientId = ""
 # GitLab API base URL -- optional origin override for API calls to the bound
 # host (test seam); never changes the reported host. Unset means the host.
 # apiBaseUrl = "https://gitlab.acme.internal"
+# Share the GitLab token with remote machines -- every remote agent gets the
+# backend's GitLab token as GITLAB_TOKEN, and agents of a GitLab workspace can
+# push and use glab there. Off sends the machines none.
+shareTokenWithRemoteMachines = true
 
 [identity]
 # Identity provider -- the linked forge the primary user's identity is keyed
@@ -2099,9 +2493,9 @@ oauthClientId = ""
 # organization = "my-org"
 
 [voice]
-# Voice provider -- active speech-to-text provider: "elevenlabs" or "openai".
-# The API keys are secrets and live in .secrets.json (voice.elevenlabs.apiKey /
-# voice.openai.apiKey).
+# Voice provider -- active speech-to-text provider: "elevenlabs", "openai",
+# "fal", or "whisper" (local, no key). The API keys are secrets and live in
+# .secrets.json (voice.elevenlabs.apiKey / voice.openai.apiKey / voice.fal.apiKey).
 provider = "elevenlabs"
 # Voice language -- default transcription language hint (ISO-639-1 code)
 # used when a voice.transcribe call has no per-call language. Unset means
@@ -2113,12 +2507,30 @@ provider = "elevenlabs"
 # "gpt-4o-mini-transcribe", or "whisper-1".
 model = "gpt-4o-transcribe"
 
+[voice.whisper]
+# Whisper model -- local model used by the "whisper" provider: "tiny",
+# "base", "base.en", "small", "small.en", or "large-v3-turbo-q5_0". Download it
+# in Settings first.
+model = "base"
+
 [voice.workspaceVocabulary]
 # Workspace vocabulary max terms -- cap on the auto-derived workspace
 # vocabulary injected into voice.transcribe calls carrying a workspaceId and
 # served by voice.getWorkspaceVocabulary (0 disables derivation and injection
 # entirely; max 100).
 maxTerms = 50
+
+[autocomplete]
+# Suggest as you type -- ask the autocomplete service for a short
+# continuation of the composer draft (input.autocomplete).
+enabled = false
+# Autocomplete service -- "kilo" (Kilo Gateway; free models work without a
+# key) or "openrouter" (needs a key). The API keys are secrets and live in
+# .secrets.json (autocomplete.kilo.apiKey / autocomplete.openrouter.apiKey).
+service = "kilo"
+# Autocomplete model -- base model id: "nvidia/nemotron-3.5-lightning" or
+# "particle-ai/particle-1".
+model = "nvidia/nemotron-3.5-lightning"
 
 [context]
 # Context engine -- enable the auggie context engine.
@@ -2131,6 +2543,18 @@ allowIndexing = true
 [storage]
 # Data directory -- daemon data directory.
 # dataDir = "/path/to/data"
+# Proactive disk cleanup -- delete prioritized temporary artifacts when space is low.
+autoCleanupEnabled = false
+# Low-space threshold (GiB) -- trigger proactive cleanup below this free space.
+lowSpaceThresholdGb = 10
+# Target free space (GiB) -- stop proactive cleanup once free space reaches this target.
+targetFreeSpaceGb = 20
+# Predictive horizon (hours) -- trigger cleanup if consumption rate predicts running out within this window.
+predictHorizonHours = 4
+# Idle artifact age (hours) -- minimum idle hours before non-archived workspace build artifacts are eligible.
+idleArtifactAgeHours = 24
+# Include clean archived workspaces in proactive cleanup when caches and build artifacts are not enough.
+autoCleanupIncludeArchivedWorkspaces = false
 
 [workspaces]
 # Workspaces root -- root directory for workspaces.
@@ -2155,7 +2579,8 @@ maxConcurrent = 0
 # Agent memory budget (MB) -- aggregate resident memory of the daemon's whole
 # child-process tree. The budget reclaims only when two conditions hold at
 # once: the tree is over budget AND the host's available memory is below
-# 8 GiB plus one provisional agent (~660 MB). Then new agent spawns queue
+# 8 GiB plus one provisional agent (~660 MB; on hosts under 12 GiB, half of
+# RAM, at least 1 GiB, plus one provisional agent). Then new agent spawns queue
 # behind idle-process eviction, and a background sweep drains idle agents
 # largest-first (nothing running is ever killed; changes apply on daemon
 # restart). An over-budget tree on a host with more available memory than
@@ -2165,7 +2590,8 @@ maxConcurrent = 0
 # is crossed while tens of gigabytes are still free. When available memory
 # cannot be sampled the budget is strict: over budget alone reclaims.
 # Absent (the default, as in this file) = auto: the daemon picks the budget
-# ((RAM - 8 GB) / 2, min 4 GB). Explicit 0 = off, always. Upgrade note:
+# ((RAM - 8 GB) / 2, min 4 GB; under 12 GiB of RAM the lower of that and
+# (RAM - reserve) / 2, min 512 MB). Explicit 0 = off, always. Upgrade note:
 # config files written before this key defaulted to auto carry a literal
 # `memoryBudgetMb = 0`, which stays off -- delete the line to opt into
 # auto. A positive value is the budget in MB (max 1024000). A soft
@@ -2180,6 +2606,17 @@ maxConcurrent = 0
 # test suite) is never re-checked and can carry the tree past the budget by
 # itself.
 # memoryBudgetMb = 8192
+# Workload memory ceiling (MB) -- Linux only. Agents, scripts, terminals,
+# host.exec commands, MCP servers and model servers run in one shared
+# cgroup with this memory limit, so a runaway workload is killed inside it
+# while the daemon keeps running. Absent (the default, as in this file) =
+# auto: total memory less a daemon reserve (15%, between 768 MB and 2 GB).
+# 0 = no cgroup limit (workloads still get a higher OOM score than the
+# daemon). A positive value is the ceiling in MB (max 1024000). Needs a
+# writable cgroup v2: run as root, or in a systemd unit with
+# Delegate=memory pids; otherwise only the OOM score applies. Changes apply
+# on daemon restart.
+# workloadMemoryMaxMb = 3072
 # ACP Node heap limit (MB) -- V8 --max-old-space-size cap injected via
 # NODE_OPTIONS into Node/Electron ACP provider processes (1024-65536; applies
 # to newly started agent processes). Absent (the default, as in this file) =
@@ -2237,6 +2674,17 @@ toolPayloadRetentionDays = 0
 # headless hosts (no display detected), "on" always resumes, "off" never
 # resumes. --resume-all forces the sweep regardless of this setting.
 resumeInterruptedOnStart = "auto"
+# Resume prompt -- whether the app asks before a send re-sends a large
+# conversation whose prompt cache has expired, and the minimum context size in
+# tokens for that prompt (10000-10000000).
+resumePromptEnabled = true
+resumePromptThresholdTokens = 200000
+# Auto-compaction -- when on, the daemon compacts a large idle agent shortly
+# before its prompt cache expires (only providers with a cache of at least 30
+# minutes); the threshold is the minimum context size in tokens
+# (10000-10000000). Read live, no restart required.
+autoCompactEnabled = false
+autoCompactThresholdTokens = 200000
 
 [events]
 # Stream retention hours -- hours ephemeral events are retained before the
@@ -2290,9 +2738,6 @@ richChatBlocks = true
 # Structured questions -- expose structured questions (ws.app.question.ask)
 # to agents.
 structuredQuestions = true
-# Secret requests -- let new top-level agents ask the user for secrets
-# (ws.secret.*) that intentd holds in memory for ws.host.exec.
-secretRequests = false
 # Attention requests -- expose attention requests (ws.agent.reportBlocker /
 # ws.agent.requestDiscussion) to agents.
 attentionRequests = true
@@ -2355,6 +2800,13 @@ idleCheckIntervalMinutes = 60
 # Idle grace seconds -- how long (in seconds) the daemon must be continuously
 # idle before it requests an update check (minimum 10).
 idleGraceSeconds = 120
+
+[remoteAgents]
+# Runner work directory -- base directory for remote agent checkouts and
+# workspace homes when this host runs work for another host (empty/absent uses
+# ~/.intentd/w; INTENTD_EXECUTOR_WORK_DIR overrides; must not overlap the local
+# workspaces directory; short space-free paths are recommended).
+# workDir = "/path/to/runner-work"
 "#;
 
 #[cfg(test)]
@@ -2449,10 +2901,14 @@ mod tests {
         assert_eq!(d.voice.provider, VoiceProvider::Elevenlabs);
         assert_eq!(d.voice.language, None);
         assert_eq!(d.voice.openai.model, VoiceOpenAiModel::Gpt4oTranscribe);
+        assert_eq!(d.voice.whisper.model, VoiceWhisperModel::Base);
         assert_eq!(
             d.voice.workspace_vocabulary.max_terms,
             DEFAULT_VOICE_WORKSPACE_VOCABULARY_MAX_TERMS
         );
+        assert!(!d.autocomplete.enabled);
+        assert_eq!(d.autocomplete.service, AutocompleteService::Kilo);
+        assert_eq!(d.autocomplete.model, AutocompleteModel::Nemotron35Lightning);
         assert!(d.context.enabled);
         assert!(d.context.allow_indexing);
         assert_eq!(d.logging.level, LogLevel::Info);
@@ -2488,7 +2944,10 @@ mod tests {
         assert!(d.agent_features.desktop_control);
         assert!(d.agent_features.rich_chat_blocks);
         assert!(d.agent_features.structured_questions);
-        assert!(!d.agent_features.secret_requests);
+        assert!(d.agent_features.secret_requests);
+        // Configs seeded by older templates carry `secretRequests = false`; new
+        // ones leave it unset so they track the default.
+        assert!(!DEFAULT_CONFIG_TEMPLATE.contains("secretRequests"));
         assert!(d.agent_features.attention_requests);
         assert!(d.agent_features.state_snapshot);
         assert!(d.agent_features.peer_agents);
@@ -2889,6 +3348,33 @@ mod tests {
     }
 
     #[test]
+    fn load_existing_never_creates_a_missing_file() {
+        let dir = temp_path("existing-missing");
+        let path = dir.join("config.toml");
+        assert_eq!(SettingsFile::load_existing(&path).unwrap(), None);
+        assert!(
+            !dir.exists(),
+            "neither the file nor its directory is created"
+        );
+    }
+
+    #[test]
+    fn load_existing_reads_the_daemon_mode_and_rejects_malformed_files() {
+        let dir = temp_path("existing");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[daemon]\nmode = \"orchestrator\"\n").unwrap();
+        let loaded = SettingsFile::load_existing(&path)
+            .unwrap()
+            .expect("file exists");
+        assert_eq!(loaded.daemon.mode, DaemonMode::Orchestrator);
+        std::fs::write(&path, "[daemon]\nbogusKey = 1\n").unwrap();
+        let err = SettingsFile::load_existing(&path).unwrap_err().to_string();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn load_or_init_reads_existing_file() {
         let dir = temp_path("read");
         std::fs::create_dir_all(&dir).unwrap();
@@ -3003,6 +3489,29 @@ mod tests {
         let template = SettingsFile::parse_str(DEFAULT_CONFIG_TEMPLATE).unwrap();
         assert_eq!(template.workspace.auto_archive_idle_after_days, 0);
         assert_eq!(template.workspace.purge_archived_after_days, None);
+    }
+
+    #[test]
+    fn repo_cache_refresh_hours_defaults_to_a_day_and_is_bounded() {
+        let absent = SettingsFile::parse_str("[workspace]\n").unwrap();
+        assert_eq!(absent.workspace.repo_cache_refresh_hours, 24);
+        let template = SettingsFile::parse_str(DEFAULT_CONFIG_TEMPLATE).unwrap();
+        assert_eq!(template.workspace.repo_cache_refresh_hours, 24);
+        for legal in [0, 1, REPO_CACHE_REFRESH_HOURS_MAX] {
+            let parsed =
+                SettingsFile::parse_str(&format!("[workspace]\nrepoCacheRefreshHours = {legal}\n"))
+                    .unwrap();
+            assert_eq!(parsed.workspace.repo_cache_refresh_hours, legal);
+        }
+        let err = SettingsFile::parse_str(&format!(
+            "[workspace]\nrepoCacheRefreshHours = {}\n",
+            REPO_CACHE_REFRESH_HOURS_MAX + 1
+        ))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("workspace.repoCacheRefreshHours"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -3400,6 +3909,34 @@ mod tests {
     }
 
     #[test]
+    fn autocomplete_defaults_template_and_override_round_trip() {
+        let parsed = SettingsFile::parse_str("").expect("empty file parses");
+        assert_eq!(parsed.autocomplete, AutocompleteSettings::default());
+        assert!(DEFAULT_CONFIG_TEMPLATE.contains("[autocomplete]"));
+        let templated = SettingsFile::parse_str(DEFAULT_CONFIG_TEMPLATE).expect("template parses");
+        assert_eq!(templated.autocomplete, parsed.autocomplete);
+
+        let custom = SettingsFile::parse_str(
+            "[autocomplete]\nenabled = true\nservice = \"openrouter\"\nmodel = \"particle-ai/particle-1\"\n",
+        )
+        .expect("custom autocomplete parses");
+        assert!(custom.autocomplete.enabled);
+        assert_eq!(custom.autocomplete.service, AutocompleteService::Openrouter);
+        assert_eq!(custom.autocomplete.model, AutocompleteModel::Particle1);
+
+        for bad in [
+            "[autocomplete]\nservice = \"groq\"\n",
+            "[autocomplete]\nmodel = \"particle-ai/particle-1:free\"\n",
+            "[autocomplete]\napiKey = \"sk-x\"\n",
+        ] {
+            assert!(
+                SettingsFile::parse_str(bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn pr_cache_defaults_template_and_override_round_trip() {
         let parsed = SettingsFile::parse_str("").expect("empty file parses");
         assert_eq!(
@@ -3576,6 +4113,29 @@ mod tests {
         );
     }
 
+    /// The `agents.workloadMemoryMaxMb` parse matrix (intent-hq/intent#9809):
+    /// absent = auto, `0` = off, positive = MB, same upper bound as the budget.
+    #[test]
+    fn workload_memory_max_mb_absent_auto_zero_off_positive_explicit() {
+        let parsed = SettingsFile::parse_str("").expect("empty file parses");
+        assert_eq!(
+            parsed.agents.workload_memory_max_mb, None,
+            "absent key = auto"
+        );
+        assert!(!DEFAULT_CONFIG_TEMPLATE.contains("\nworkloadMemoryMaxMb ="));
+        let off = SettingsFile::parse_str("[agents]\nworkloadMemoryMaxMb = 0\n").expect("0 parses");
+        assert_eq!(off.agents.workload_memory_max_mb, Some(0));
+        let set = SettingsFile::parse_str("[agents]\nworkloadMemoryMaxMb = 3072\n")
+            .expect("value parses");
+        assert_eq!(set.agents.workload_memory_max_mb, Some(3072));
+        let err = SettingsFile::parse_str("[agents]\nworkloadMemoryMaxMb = 2000000\n")
+            .expect_err("out of range");
+        assert!(
+            err.to_string().contains("agents.workloadMemoryMaxMb"),
+            "{err}"
+        );
+    }
+
     /// The `agents.acpNodeMaxOldSpaceMb` parse matrix: an absent key is the
     /// default (`None`, resolved to 8192 by the spawn path), an in-range value
     /// is an explicit MB cap, both bounds are legal, and out-of-range values
@@ -3740,6 +4300,45 @@ mod tests {
                 msg.contains("agents.toolPayloadRetentionDays"),
                 "error names the offending key: {msg}"
             );
+        }
+    }
+
+    /// The resume-cost keys (intent-hq/intent#10787): defaults, the template,
+    /// a TOML round trip, and the shared 10k–10M threshold range.
+    #[test]
+    fn resume_cost_settings_defaults_template_and_ranges() {
+        let d = SettingsFile::default().agents;
+        assert!(d.resume_prompt_enabled);
+        assert!(!d.auto_compact_enabled);
+        assert_eq!(d.resume_prompt_threshold_tokens, 200_000);
+        assert_eq!(d.auto_compact_threshold_tokens, 200_000);
+        let templated = SettingsFile::parse_str(DEFAULT_CONFIG_TEMPLATE).expect("template parses");
+        assert_eq!(templated.agents, d);
+
+        let parsed = SettingsFile::parse_str(
+            "[agents]\nresumePromptEnabled = false\nresumePromptThresholdTokens = 50000\n\
+             autoCompactEnabled = true\nautoCompactThresholdTokens = 10000\n",
+        )
+        .expect("legal values parse");
+        assert!(!parsed.agents.resume_prompt_enabled);
+        assert_eq!(parsed.agents.resume_prompt_threshold_tokens, 50_000);
+        assert!(parsed.agents.auto_compact_enabled);
+        assert_eq!(parsed.agents.auto_compact_threshold_tokens, 10_000);
+
+        for key in ["resumePromptThresholdTokens", "autoCompactThresholdTokens"] {
+            for bound in [CONTEXT_THRESHOLD_TOKENS_MIN, CONTEXT_THRESHOLD_TOKENS_MAX] {
+                SettingsFile::parse_str(&format!("[agents]\n{key} = {bound}\n"))
+                    .expect("both bounds are legal");
+            }
+            for bad in ["9999", "10000001", "0"] {
+                let err = SettingsFile::parse_str(&format!("[agents]\n{key} = {bad}\n"))
+                    .expect_err("out-of-range value must be rejected");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(&format!("agents.{key}")) && msg.contains(bad),
+                    "error names the key and value: {msg}"
+                );
+            }
         }
     }
 
@@ -3986,6 +4585,8 @@ mod tests {
     fn node_mode_settings_are_limited_to_three_families() {
         for path in [
             "remoteAgents.permission",
+            "remoteAgents.allowHomes",
+            "remoteAgents.workDir",
             "daemon.mode",
             "server.wsApi.enabled",
             "server.tunnel.enabled",
@@ -4003,6 +4604,74 @@ mod tests {
             "serverx.port",
         ] {
             assert!(!node_mode_setting_allowed(path), "{path} must be refused");
+        }
+    }
+
+    #[test]
+    fn remote_agents_work_dir_parses_and_resolves() {
+        let parsed = SettingsFile::parse_str("[remoteAgents]\nworkDir = \"/mnt/nvme/runner\"\n")
+            .expect("parse workDir");
+        assert_eq!(
+            parsed.remote_agents.work_dir.as_deref(),
+            Some("/mnt/nvme/runner")
+        );
+        let home = std::path::Path::new("/home/tester");
+        assert_eq!(
+            resolve_remote_agents_work_dir(None, Some(home)).unwrap(),
+            Some(std::path::PathBuf::from("/home/tester/.intentd/w"))
+        );
+        assert_eq!(
+            resolve_remote_agents_work_dir(Some("  "), Some(home)).unwrap(),
+            Some(std::path::PathBuf::from("/home/tester/.intentd/w"))
+        );
+        assert_eq!(
+            resolve_remote_agents_work_dir(Some("/mnt/nvme/./runner/"), Some(home)).unwrap(),
+            Some(std::path::PathBuf::from("/mnt/nvme/runner"))
+        );
+        // Tilde expansion uses the passed `home`, never leaking process $HOME.
+        assert_eq!(
+            resolve_remote_agents_work_dir(Some("~/runner"), Some(home)).unwrap(),
+            Some(std::path::PathBuf::from("/home/tester/runner"))
+        );
+        assert_eq!(
+            resolve_remote_agents_work_dir(Some("~"), Some(home)).unwrap(),
+            Some(std::path::PathBuf::from("/home/tester"))
+        );
+        assert!(resolve_remote_agents_work_dir(Some("~/runner"), None).is_err());
+        assert!(resolve_remote_agents_work_dir(Some("relative/path"), Some(home)).is_err());
+        assert!(resolve_remote_agents_work_dir(Some("/mnt/a/../runner"), Some(home)).is_err());
+        assert!(resolve_remote_agents_work_dir(Some("~/../runner"), Some(home)).is_err());
+        assert!(resolve_remote_agents_work_dir(Some("/bad\0path"), Some(home)).is_err());
+        assert_eq!(resolve_remote_agents_work_dir(None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn paths_overlap_catches_equal_nested_symlinks_and_excludes_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("intent");
+        let child = a.join("runner");
+        let sibling = dir.path().join("intent2");
+        assert!(paths_overlap(&a, &a));
+        assert!(paths_overlap(&a, &child));
+        assert!(paths_overlap(&child, &a));
+        assert!(path_contains(&a, &child));
+        assert!(!path_contains(&child, &a));
+        assert!(!paths_overlap(&a, &sibling));
+        assert!(!paths_overlap(&sibling, &a));
+
+        #[cfg(unix)]
+        {
+            let real_sub = a.join("sub");
+            std::fs::create_dir_all(&real_sub).unwrap();
+            let link = dir.path().join("link-to-sub");
+            std::os::unix::fs::symlink(&real_sub, &link).unwrap();
+            let via_symlink_parent = link.join("..").join("workspaces");
+            let real_workspaces = a.join("workspaces");
+            assert!(
+                paths_overlap(&via_symlink_parent, &real_workspaces),
+                "symlink + `..` must resolve through the symlink target"
+            );
+            assert!(paths_overlap(&link, &real_sub));
         }
     }
 

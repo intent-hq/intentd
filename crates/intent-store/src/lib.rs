@@ -15,12 +15,29 @@ pub use intent_core::{Error, Result};
 /// Run `$call` against the backend of `$self`, bound to `$s`. Every backend
 /// must provide the method under the same name and signature, so a method
 /// moves here from `pending_postgres!` once its Postgres version exists.
+///
+/// An awaited call must have the form `backend.method(args).await`: its
+/// Postgres future is built and awaited through [`postgres::boxed_call`].
+/// Postgres futures are many times larger than the `SQLite` ones; held
+/// inline they grew every `Store` future, and every debug poll frame that
+/// awaits one, by up to hundreds of KiB in any build with the feature, and
+/// overflowed test stacks. Any other `$call` runs inside a closure on
+/// Postgres, so awaiting there does not compile.
 macro_rules! dispatch {
+    ($self:ident, $s:ident => $b:ident . $method:ident ( $($arg:tt)* ) . await $(,)?) => {
+        match &$self.backend {
+            $crate::Backend::Sqlite($s) => $b.$method($($arg)*).await,
+            #[cfg(feature = "postgres")]
+            $crate::Backend::Postgres($s) => {
+                $crate::postgres::boxed_call(|| $b.$method($($arg)*)).await
+            }
+        }
+    };
     ($self:ident, $s:ident => $call:expr) => {
         match &$self.backend {
             $crate::Backend::Sqlite($s) => $call,
             #[cfg(feature = "postgres")]
-            $crate::Backend::Postgres($s) => $call,
+            $crate::Backend::Postgres($s) => $crate::postgres::sync_call(|| $call),
         }
     };
 }
@@ -66,7 +83,11 @@ macro_rules! sqlite_only {
 }
 
 mod advisory_wake_delivery_repo;
+pub use advisory_wake_delivery_repo::AdvisoryWakeDelivery;
+mod app_repo;
+pub use app_repo::{AppStorageAdmit, AppStorageWrite};
 mod agent_flipped_completion_repo;
+mod agent_queue_merge;
 mod agent_queue_repo;
 mod agent_repo;
 mod agent_session_summary;
@@ -75,14 +96,20 @@ mod agent_session_summary;
 pub mod postgres;
 pub use agent_session_summary::{AgentSessionSummary, FullAgentSessionRow};
 mod attachment_repo;
+mod browser_sender_repo;
 mod browser_tab_repo;
 mod client_repo;
 mod comment_repo;
 mod completion_wake_delivery_repo;
 mod completion_watch_repo;
+mod connection_tracking;
+mod context_usage_repo;
 mod daemon_ownership;
 mod delegation_group_repo;
 mod derived_index;
+mod system_notice_repo;
+pub use context_usage_repo::{AgentContextUsageRow, StoredContextUsage};
+mod dismissal_notice_repo;
 pub use derived_index::{
     check_integrity, repair_derived_indexes, DerivedIndex, IntegrityProblem, IntegrityReport,
     RepairAction, RepairReport,
@@ -97,6 +124,8 @@ use store_pool::StorePool;
 /// database through `Store` methods alone.
 #[cfg(any(test, feature = "test-support"))]
 pub use store_pool::{StorePool, StorePoolOptions};
+mod delete_grace_repo;
+pub use delete_grace_repo::DeleteGrace;
 mod diffs_repo;
 mod discussion_activity_repo;
 mod discussion_agent_repo;
@@ -108,9 +137,23 @@ mod draft_repo;
 mod event_repo;
 mod event_subscription_repo;
 mod executor_repo;
+mod forge_budget_repo;
 mod hook_repo;
 mod host_membership_repo;
 mod idempotency_repo;
+mod job_repo;
+mod keyed_job_repo;
+pub use forge_budget_repo::{
+    ForgeBudgetPolicy, ForgeBudgetStatus, ForgeGrant, ForgePauseChange, ForgeProbe,
+    FORGE_BUDGET_MAX_PAUSE, FORGE_BUDGET_MAX_WAIT, FORGE_PROBE_MAX_RESET,
+};
+pub use job_repo::{
+    job_retry_delay, DueJob, JobResult, JobRun, JobSeed, JobState, JobStatus, JOB_DELAY_MAX,
+    JOB_ERROR_MAX_BYTES, JOB_LEASE_SCOPE_PREFIX,
+};
+pub use keyed_job_repo::{JobCap, KeyedKind, KeyedKindSql, KeyedReconcile, KEYED_KINDS};
+mod identity_transition_repo;
+pub use idempotency_repo::{IdempotencyClaim, IdempotencyReservation, IDEMPOTENCY_CLAIM_TTL};
 mod known_repo_repo;
 mod mcp_oauth_repo;
 mod message_payload;
@@ -126,9 +169,14 @@ mod note_version_repo;
 mod note_write_connection;
 mod note_write_lock;
 pub use note_write_lock::NoteWriteLock;
+mod orchestrator_only;
+pub use orchestrator_only::OrchestratorOnly;
 mod pr_monitor_repo;
+pub use intent_core::tenant_fence::TenantFence;
+mod invite_nonce_repo;
 mod presence_focus_repo;
 mod principal_repo;
+mod quota;
 mod repository_authority_repo;
 mod repository_lifecycle;
 mod repository_selection_repo;
@@ -137,12 +185,16 @@ pub use script_monitor_repo::ScriptNotificationJob;
 mod script_list_repo;
 mod script_repo;
 mod settings_repo;
+mod storage_repo;
+pub use storage_repo::DiskSpaceSampleRow;
 mod sharing_projection;
 mod stop_redelivery_repo;
 mod subscription_agent_repo;
 mod task_agent_link_repo;
 mod task_event_repo;
-pub use task_event_repo::TaskEventBaselines;
+pub use task_event_repo::{SharedTaskBaseline, TaskEventBaselines};
+mod tenant_state;
+pub use tenant_state::{TenantState, TenantStateMove};
 mod home_move_repo;
 mod home_rebuild_repo;
 pub use home_move_repo::{HomeAutoStart, HomeMove, HomeMoveSwitch};
@@ -157,9 +209,22 @@ mod workspace_context_repo;
 mod workspace_git_root_repo;
 mod workspace_home_repo;
 pub use workspace_home_repo::{backup_warning_in, BACKUP_WARNING_AFTER};
+mod lease_keeper;
+mod lease_repo;
+mod lease_write_guard;
+pub use lease_keeper::{LeaseFence, LeaseKeeper};
+mod lifecycle_leases;
+pub use lease_write_guard::{inherit_lease_write_guards, LeaseWriteGuards};
+#[cfg(any(test, feature = "test-support"))]
+pub use lifecycle_leases::contended_lease_attempts_for_tests;
+pub use lifecycle_leases::{
+    LifecycleLease, AGENT_RETIREMENT_SCOPE, ARCHIVE_FENCE_SCOPE, LIFECYCLE_LEASE_TTL,
+    WORKSPACE_DELETION_SCOPE, WORKSPACE_RETIREMENT_SCOPE,
+};
 mod workspace_mcp_repo;
 mod workspace_repo;
 mod workspace_ui_context_repo;
+pub use lease_repo::Lease;
 
 pub use repository_lifecycle::{
     RepositoryAcpCompatibilityEffect, RepositoryAcpCompatibilityOutcome,
@@ -172,25 +237,31 @@ pub use repository_lifecycle::{
 };
 
 pub use agent_flipped_completion_repo::AGENT_FLIPPED_COMPLETIONS_CAP;
-pub use agent_queue_repo::AgentQueueRow;
+pub use agent_queue_merge::{
+    agent_queue_base, agent_queue_row_digest, lost_agent_queue_claims, merge_agent_queue,
+    AgentQueueBase,
+};
+pub use agent_queue_repo::{AgentQueueRow, AgentQueueSync, QUEUE_ORDER_TAG_BITS};
 pub(crate) use agent_repo::AgentUsageRow;
 pub use agent_repo::{
     normalize_compound_model, project_user_message_index_metadata, AgentTurnEffort,
-    AgentUsageCellRow, ChildAgentCounts, MessageFtsMatch, MonitorMessageProvenance,
-    PreparedMonitorMessage, PrunedToolField, PrunedToolPayload, ReplaceMessage,
-    ReviewContextEnrollment, ReviewContextEnrollmentIntent, ReviewContextOwnerKey,
+    AgentUsageCellRow, AttentionRequestState, ChildAgentCounts, MessageFtsMatch, MetadataEdit,
+    MonitorMessageProvenance, PreparedMonitorMessage, PrunedToolField, PrunedToolPayload,
+    ReplaceMessage, ReviewContextEnrollment, ReviewContextEnrollmentIntent, ReviewContextOwnerKey,
     SessionMessageProjection, UsageMessageOrigin, UserMessageIndexItem, UserMessageIndexPage,
-    UserMessageIndexPageRequest, CREATED_BY_PRINCIPAL_METADATA_KEY, MANUAL_CHOICE_METADATA_KEY,
-    PROJECTION_TEXT_BLOCK_CAP, PROVIDER_RETURN_METADATA_KEY,
+    UserMessageIndexPageRequest, CREATED_BY_PRINCIPAL_METADATA_KEY, DAEMON_OWNED_METADATA_KEYS,
+    MANUAL_CHOICE_METADATA_KEY, PROJECTION_TEXT_BLOCK_CAP, PROVIDER_RETURN_METADATA_KEY,
 };
 pub use attachment_repo::{AttachmentIdempotencyBinding, AttachmentRecord};
-pub use completion_watch_repo::PersistedCompletionWatch;
+pub use completion_watch_repo::{
+    PersistedCompletionWatch, COMPLETION_WATCH_LEASE_SCOPE, DELEGATION_GROUP_LEASE_SCOPE,
+};
 pub use delegation_group_repo::PersistedDelegationGroup;
 pub use diagnostics::DiagnosticStore;
 pub use diffs_repo::NewDiff;
 pub use discussion_activity_repo::DiscussionActivityReceipt;
 pub use discussion_agent_repo::DiscussionDelivery;
-pub use event_repo::{EventQuery, NewEvent};
+pub use event_repo::{CommittedEvents, EventQuery, EventSeq, NewEvent, NoHandOff, TxEvents};
 pub use event_subscription_repo::PersistedEventSubscription;
 pub use executor_repo::ExecutorRevocation;
 pub use hook_repo::ActiveHookMetadata;
@@ -198,6 +269,8 @@ pub use host_membership_repo::{
     HostInviteJoinOutcome, HostJoinCredential, HostMemberRemoval, HostMembersSnapshot,
     OwnerQueuePermit,
 };
+pub use identity_transition_repo::IdentityWriteCheck;
+pub use invite_nonce_repo::{InviteNonce, InviteNonceCaps};
 pub use metrics_repo::{AgentMetricsRow, WorkspaceMetricsRow};
 pub use node_invite_repo::{NodeInvite, NodeInviteRefusal, NodeInviteRevocation};
 pub use note_search_repo::{NoteFtsCursor, NoteFtsMatch, NoteFtsOptions};
@@ -209,9 +282,10 @@ pub use pr_monitor_repo::{
     PreparedMonitorWrite, QualifiedPrMonitor, WorkspacePrMonitorReads, PR_MONITOR_PAUSE_MARKER,
 };
 pub use principal_repo::{
-    ArchivedGuestSweep, CollaboratorAddOutcome, EffectiveWorkspaceMember, InviteInsertOutcome,
-    InviteJoinOutcome, WorkspaceAuthorFallback, WorkspaceGuestCount,
+    ArchivedGuestSweep, CollaboratorAddOutcome, EffectiveWorkspaceMember, GuestCapFromSettings,
+    InviteInsertOutcome, InviteJoinOutcome, WorkspaceAuthorFallback, WorkspaceGuestCount,
 };
+pub use quota::QuotaWrite;
 pub use repository_authority_repo::{
     AuthorityRevision, RepositoryAuthoritySnapshot, RepositoryCredentialAuthority,
     RepositoryHostAuthoritySnapshot, RepositoryPrincipalAuthority, RepositoryWorkspaceAuthority,
@@ -224,12 +298,12 @@ pub use repository_selection_repo::{
 };
 pub use subscription_agent_repo::SubscriptionAgentProjection;
 pub use tracked_changes_repo::{NewTrackedChange, TrackedChangeRow};
-pub use transfer_repo::TRANSFER_TABLES;
+pub use transfer_repo::{AGENT_SESSION_PROMPT_COLUMNS, TRANSFER_TABLES};
 pub use usage_rate_repo::{UsageRateDelta, UsageRateRow};
 pub use usage_stats_repo::{LocalStamp, UsageStatsDelta, UsageStatsRow};
 pub use workspace_repo::{
-    PullRequestLink, RepositoryWorkspaceDeleteDisposition, RepositoryWorkspaceDeleteOutcome,
-    WorkspaceContentClock,
+    PendingDelete, PullRequestLink, RepositoryWorkspaceDeleteDisposition,
+    RepositoryWorkspaceDeleteOutcome, WorkspaceContentClock,
 };
 
 /// Total retry window for the `SQLITE_BUSY` retry helpers (monorepo#1139).
@@ -434,6 +508,9 @@ pub(crate) async fn commit_with_rollback_guard<T>(
     body_result: Result<T>,
     context: &str,
 ) -> Result<T> {
+    // Not a wrapper over `commit_with_rollback_guard_holding`: every SQLite
+    // write awaits this, and a nested future would grow every write's poll
+    // frame (the workspace.create stack budget, `tests/workspace_create_stack.rs`).
     match body_result {
         Ok(v) => {
             if let Err(e) = sqlx::query("COMMIT").execute(&mut *conn).await {
@@ -441,6 +518,30 @@ pub(crate) async fn commit_with_rollback_guard<T>(
                 return Err(Error::Internal(format!("{context}: {e}")));
             }
             Ok(v)
+        }
+        Err(e) => {
+            rollback_or_poison(conn).await;
+            Err(e)
+        }
+    }
+}
+
+/// [`commit_with_rollback_guard`], returning the connection after a
+/// successful COMMIT so the caller still holds the write connection (and so
+/// the next writer waits) while it finishes the commit's follow-up, as
+/// [`event_repo::SqliteEventTx`] does to hand its events off in seq order.
+pub(crate) async fn commit_with_rollback_guard_holding<T>(
+    mut conn: sqlx::pool::PoolConnection<sqlx::Sqlite>,
+    body_result: Result<T>,
+    context: &str,
+) -> Result<(T, sqlx::pool::PoolConnection<sqlx::Sqlite>)> {
+    match body_result {
+        Ok(v) => {
+            if let Err(e) = sqlx::query("COMMIT").execute(&mut *conn).await {
+                rollback_or_poison(conn).await;
+                return Err(Error::Internal(format!("{context}: {e}")));
+            }
+            Ok((v, conn))
         }
         Err(e) => {
             rollback_or_poison(conn).await;
@@ -465,7 +566,30 @@ mod tests;
 /// assets dir and git bundle are exported separately, and runtime state
 /// (hooks, PR monitors, agent queues) is rehydrated from imported rows on the
 /// target.
+///
+/// `sqlx::migrate!` embeds `migrations/` at compile time. `build.rs` makes
+/// the directory a tracked input (see [`MIGRATIONS_DIGEST`]), so cargo and
+/// the CI compile cache (sccache) rebuild on any add, rename or edit of a
+/// migration; `tests/embedded_migrations.rs` fails on a stale build.
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!();
+
+/// Digest of the migration file names and contents, computed by `build.rs`.
+/// Reading it with `env!` records an `env-dep` line in this crate's dep-info,
+/// which cargo and sccache both hash. sccache otherwise keys on the contents
+/// of the embedded files but not their names, so a rename or renumber alone
+/// was served the previous build (intentd#3861 renumbered 0203 to 0204 and
+/// got the old, duplicated embedding back).
+const MIGRATIONS_DIGEST: &str = env!("INTENT_STORE_MIGRATIONS_DIGEST");
+const _: () = assert!(!MIGRATIONS_DIGEST.is_empty());
+
+/// The `SQLite` migrations embedded in this build, for
+/// `tests/embedded_migrations.rs`, which checks them against the files.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[must_use]
+pub fn embedded_migrator() -> &'static sqlx::migrate::Migrator {
+    &MIGRATOR
+}
 
 /// Persistence handle: the one storage API the rest of the daemon uses.
 /// Cheaply cloneable. Every method dispatches to the backend the handle was
@@ -478,8 +602,10 @@ pub struct Store {
 #[derive(Clone)]
 enum Backend {
     Sqlite(SqliteStore),
+    /// Boxed so the feature does not grow every `Store` (and every future
+    /// and `Services` clone holding one) to the larger `PgStore`.
     #[cfg(feature = "postgres")]
-    Postgres(postgres::PgStore),
+    Postgres(Box<postgres::PgStore>),
 }
 
 impl Store {
@@ -487,6 +613,80 @@ impl Store {
         Self {
             backend: Backend::Sqlite(store),
         }
+    }
+}
+
+impl Store {
+    /// The tenant whose writes guard a lease kept on this store
+    /// (`lease_write_guard`); `None` on `SQLite`.
+    pub(crate) fn lease_guard_tenant(&self) -> Option<String> {
+        match &self.backend {
+            Backend::Sqlite(_) => None,
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(store) => Some(store.tenant().to_owned()),
+        }
+    }
+
+    /// This store for request writes: a Postgres handle with the request
+    /// write role (`postgres::WriteRole::Request`) sharing this one's process-local
+    /// gates (its claim included), for an owner process's RPC path. While
+    /// this process holds a claim its writes still compare the owner, so
+    /// they stop at a takeover; owner-only writes refuse it. Taken from a
+    /// store that never claimed, it is not an admin escape hatch: in a
+    /// process with no claim it skips the owner comparison, so it writes to
+    /// a tenant another process owns. On `SQLite` (one daemon per database)
+    /// it is this store.
+    #[must_use]
+    pub fn request_writer(&self) -> Self {
+        match &self.backend {
+            Backend::Sqlite(_) => self.clone(),
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(store) => Self {
+                backend: Backend::Postgres(Box::new(store.with_role(postgres::WriteRole::Request))),
+            },
+        }
+    }
+
+    /// Test-only: take an owner-only write transaction (`begin_owner_write`)
+    /// and roll it back. `Ok` on `SQLite`.
+    ///
+    /// # Errors
+    /// `Error::NotOwner` on a request handle or where an owner write is
+    /// fenced; otherwise as any write.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(clippy::unused_async, reason = "SQLite: always the owner")
+    )]
+    pub async fn probe_owner_write(&self) -> Result<()> {
+        match &self.backend {
+            Backend::Sqlite(_) => Ok(()),
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(store) => postgres::boxed_call(|| store.probe_owner_write()).await,
+        }
+    }
+
+    /// The fence of this process's current claim on the store's tenant:
+    /// `None` on `SQLite` (no lease) and on a Postgres store whose process
+    /// never claimed the tenant. See [`TenantFence`].
+    #[must_use]
+    pub fn tenant_fence(&self) -> Option<TenantFence> {
+        match &self.backend {
+            Backend::Sqlite(_) => None,
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(store) => store.tenant_fence(),
+        }
+    }
+
+    /// Whether `error` is the refusal of this process's own fired fence
+    /// ([`TenantFence::refused`]): expected once the process stopped serving
+    /// the tenant, so log it quietly and do not retry. Always `false` on
+    /// `SQLite`.
+    #[must_use]
+    pub fn refused_by_own_fence(&self, error: &Error) -> bool {
+        self.tenant_fence()
+            .is_some_and(|fence| fence.refused(error))
     }
 }
 
@@ -536,15 +736,16 @@ pub(crate) struct SqliteStore {
     desktop_writes: desktop_repo::DesktopWrites,
     #[cfg(test)]
     desktop_delete_barrier:
-        std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<desktop_repo::DeleteBarrier>>>>,
+        std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<intentd_test_support::PausePoint>>>>,
     task_event_baselines: std::sync::Arc<TaskEventBaselines>,
     task_events_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Per-note content-write locks; see `note_write_lock`.
     note_write_lanes: std::sync::Arc<note_write_lock::NoteWriteLanes>,
+    /// This process's leases; see `lease_repo`.
+    leases: lease_repo::LocalLeases,
     #[cfg(test)]
-    export_author_barrier: std::sync::Arc<
-        std::sync::Mutex<Option<std::sync::Arc<transfer_authorship::ExportAuthorBarrier>>>,
-    >,
+    export_author_barrier:
+        std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<intentd_test_support::PausePoint>>>>,
 }
 
 /// Exclusive database ownership prepared without opening `SQLite`.
@@ -560,11 +761,24 @@ impl PreparedDaemonStore {
     /// # Errors
     /// Returns initialization errors, preserving the database ownership guard.
     pub async fn open(self) -> Result<Store> {
+        self.open_observed(None).await
+    }
+
+    /// [`Self::open`], naming the slow preparing steps (leftover WAL replay,
+    /// pending migrations) on `startup` while they run.
+    ///
+    /// # Errors
+    /// Returns initialization errors, preserving the database ownership guard.
+    pub async fn open_observed(
+        self,
+        startup: Option<intent_core::startup::StartupStatus>,
+    ) -> Result<Store> {
         // SQLite initialization callbacks retain ownership even if this caller
         // disappears, matching open_for_daemon's existing cancellation guarantee.
-        tokio::spawn(crate::SqliteStore::finish_owned_startup(
+        intent_core::spawn_detached(crate::SqliteStore::finish_owned_startup(
             self.physical,
             self.owner,
+            startup,
         ))
         .await
         .map_err(|e| Error::Internal(format!("daemon database initialization task failed: {e}")))?
@@ -581,6 +795,20 @@ impl Store {
     /// Returns `Error::Internal` if the database cannot be opened or created, a migration fails, or the migration ledger records a version newer than this build (downgrade).
     pub async fn open(db_path: &Path) -> Result<Self> {
         crate::SqliteStore::open(db_path)
+            .await
+            .map(Self::from_sqlite)
+    }
+
+    /// Open an isolated, migrated in-memory `SQLite` database for tests that do
+    /// not exercise on-disk WAL or fsync behavior.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the in-memory database cannot be opened or
+    /// migrations fail.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn open_in_memory() -> Result<Self> {
+        crate::SqliteStore::open_in_memory()
             .await
             .map(Self::from_sqlite)
     }
@@ -627,9 +855,10 @@ impl Store {
         sqlite_only!(panic "read_pool", self, backend => backend.read_pool())
     }
 
-    /// Spawn a background task that periodically runs PRAGMA `wal_checkpoint(PASSIVE)`
-    /// to prevent unbounded WAL growth when continuous readers hold long-lived
-    /// transactions. Returns a handle that can be aborted to stop the task.
+    /// Spawn a background task that runs PRAGMA `wal_checkpoint(PASSIVE)` every
+    /// ~60s and forces a `wal_checkpoint(TRUNCATE)` once the WAL passes ~64 MiB,
+    /// so overlapping readers cannot keep the WAL from rewinding
+    /// (intent-hq/intent#10613). Returns a handle that can be aborted to stop the task.
     ///
     /// Call this after `open()` in the daemon composition root; the task will run
     /// every ~60s until the returned handle is dropped or aborted.
@@ -740,13 +969,64 @@ impl Store {
 
 impl crate::SqliteStore {
     pub async fn open(db_path: &Path) -> Result<Self> {
-        Self::open_with_owner(db_path, None).await
+        Self::open_with_owner(db_path, None, None).await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn open_in_memory() -> Result<Self> {
+        let opts = SqliteConnectOptions::new()
+            .in_memory(true)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .acquire_timeout(WRITE_ACQUIRE_TIMEOUT)
+            .connect_with(opts)
+            .await
+            .map_err(|e| Error::Internal(format!("failed to open in-memory store: {e}")))?;
+        MIGRATOR
+            .run(&pool)
+            .await
+            .map_err(|e| Error::Internal(format!("migrations failed: {e}")))?;
+        Ok(Self {
+            repository_lifecycle: repository_lifecycle::in_memory_domain(),
+            task_event_baselines: std::sync::Arc::default(),
+            task_events_enabled: std::sync::Arc::default(),
+            note_write_lanes: std::sync::Arc::default(),
+            leases: crate::lease_repo::LocalLeases::default(),
+            write_pool: StorePool::new(pool.clone(), false).for_writes(),
+            read_pool: StorePool::new(pool, false),
+            _daemon_owner: None,
+            browser_tab_displayed: browser_tab_repo::DisplayedOverlay::default(),
+            desktop_writes: desktop_repo::DesktopWrites::default(),
+            #[cfg(test)]
+            desktop_delete_barrier: std::sync::Arc::default(),
+            #[cfg(test)]
+            export_author_barrier: std::sync::Arc::default(),
+        })
     }
 
     async fn open_with_owner(
         db_path: &Path,
         owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
+        startup: Option<intent_core::startup::StartupStatus>,
     ) -> Result<Self> {
+        #[cfg(windows)]
+        if sqlite_file(db_path)
+            .as_os_str()
+            .to_string_lossy()
+            .starts_with(r"\\")
+        {
+            tracing::warn!(
+                path = %db_path.display(),
+                "SQLite opens the database on a path starting with \\\\, so it uses its \
+                 network-share locking, which can leave WAL read locks behind and pin the WAL \
+                 (intent-hq/intent#10613); a shorter plain data directory path avoids this"
+            );
+        }
+        let wal_replay = replay_leftover_wal(db_path, owner.clone(), startup.as_ref()).await;
         let write_pool = match &owner {
             Some(_) => connect_write_owned(db_path, WRITE_ACQUIRE_TIMEOUT, owner.clone()).await?,
             None => connect_write_with_acquire_timeout(db_path, WRITE_ACQUIRE_TIMEOUT).await?,
@@ -758,8 +1038,36 @@ impl crate::SqliteStore {
             Some(_) => connect_read_owned(db_path, owner.clone()).await?,
             None => connect_read(db_path).await?,
         };
+        if let Some(conn) = wal_replay {
+            use sqlx::Connection;
+            if let Err(error) = conn.close().await {
+                tracing::warn!(%error, "closing the WAL replay connection failed");
+            }
+        }
+        let pending = pending_migrations(&write_pool).await;
+        let started = std::time::Instant::now();
+        if pending > 0 {
+            tracing::info!(pending, "applying pending database migrations");
+            enter_preparing_step(
+                startup.as_ref(),
+                intent_core::startup::PreparingStep::MigratingDatabase,
+            )
+            .await;
+        }
         // Run migrations on the write pool (migrations are write operations).
-        MIGRATOR.run(&write_pool).await.map_err(|e| match e {
+        let migrated = MIGRATOR.run(&write_pool).await;
+        if pending > 0 {
+            if let Some(status) = &startup {
+                status.preparing_step(None);
+            }
+            tracing::info!(
+                pending,
+                ok = migrated.is_ok(),
+                elapsed_ms = elapsed_ms(started),
+                "finished applying database migrations"
+            );
+        }
+        migrated.map_err(|e| match e {
             sqlx::migrate::MigrateError::VersionMissing(version) => Error::Internal(format!(
                 "database schema is newer than this intentd build (found applied \
                  migration {version} not known to this build); downgrades are \
@@ -773,7 +1081,8 @@ impl crate::SqliteStore {
             task_event_baselines: std::sync::Arc::default(),
             task_events_enabled: std::sync::Arc::default(),
             note_write_lanes: std::sync::Arc::default(),
-            write_pool: StorePool::new(write_pool, owner.is_some()),
+            leases: crate::lease_repo::LocalLeases::default(),
+            write_pool: StorePool::new(write_pool, owner.is_some()).for_writes(),
             read_pool: StorePool::new(read_pool, owner.is_some()),
             _daemon_owner: owner,
             browser_tab_displayed: browser_tab_repo::DisplayedOverlay::default(),
@@ -820,8 +1129,9 @@ impl crate::SqliteStore {
     async fn finish_owned_startup(
         physical: std::path::PathBuf,
         owner: std::sync::Arc<daemon_ownership::DaemonOwnership>,
+        startup: Option<intent_core::startup::StartupStatus>,
     ) -> Result<Self> {
-        let store = Self::open_with_owner(&physical, Some(owner)).await?;
+        let store = Self::open_with_owner(&physical, Some(owner), startup).await?;
         // No Store has escaped this constructor yet, and the OS lock excludes
         // competing daemon startups. The delete trigger rebalances byte counts.
         let reaped = sqlx::query(
@@ -851,17 +1161,25 @@ impl crate::SqliteStore {
 
     pub fn spawn_periodic_wal_checkpoint(&self) -> tokio::task::JoinHandle<()> {
         let write_pool = self.write_pool.clone();
-        tokio::spawn(async move {
+        let read_pool = self.read_pool.clone();
+        intent_core::spawn_detached(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut checkpointer =
+                WalCheckpointer::new(WAL_FORCE_CHECKPOINT_FRAMES, WAL_FORCE_BACKOFF_TICKS);
             loop {
                 interval.tick().await;
-                // Best-effort PASSIVE checkpoint (does not block writers/readers).
-                let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
-                    .execute(&write_pool)
-                    .await;
+                checkpointer.tick(&write_pool, &read_pool).await;
             }
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wal_checkpoint_tick(
+        &self,
+        checkpointer: &mut WalCheckpointer,
+    ) -> WalTickOutcome {
+        checkpointer.tick(&self.write_pool, &self.read_pool).await
     }
 
     pub async fn freelist_count(&self) -> Result<i64> {
@@ -907,12 +1225,9 @@ impl crate::SqliteStore {
                 .await
                 .map_err(|e| Error::Internal(format!("activation VACUUM failed: {e}")))?;
         }
-        // The full VACUUM may renumber `agent_message`'s implicit rowids
-        // (TEXT primary key), which key the rowid-mapped `agent_message_fts`
-        // index (0074) — rebuild it so the mapping stays correct.
-        self.rebuild_agent_message_fts().await?;
-        // note_fts (0141) uses note_search_ctx.search_id, an explicit INTEGER
-        // PRIMARY KEY preserved by VACUUM, so it needs no recovery/rebuild.
+        // note_fts (0141) and agent_message_fts (0211) are keyed on explicit
+        // INTEGER PRIMARY KEY search ids, which VACUUM preserves, so neither
+        // needs a rebuild.
         let duration = started.elapsed();
         let pages_after = self.page_count().await?;
         Ok(AutoVacuumActivation::Activated {
@@ -1115,6 +1430,504 @@ pub async fn connect_write(db_path: &Path) -> Result<SqlitePool> {
     connect_write_with_acquire_timeout(db_path, WRITE_ACQUIRE_TIMEOUT).await
 }
 
+/// WAL frames (about 64 MiB at 4 KiB pages) above which the periodic tick
+/// forces a TRUNCATE checkpoint (intent-hq/intent#10613).
+pub(crate) const WAL_FORCE_CHECKPOINT_FRAMES: i64 = 16_384;
+/// Bytes of WAL file kept after `SQLite` rewinds it (64 MiB). A macro so the
+/// owned pools' `after_connect` batch can `concat!` it.
+macro_rules! wal_journal_size_limit {
+    () => {
+        "67108864"
+    };
+}
+const WAL_JOURNAL_SIZE_LIMIT: &str = wal_journal_size_limit!();
+/// Ticks skipped after a forced checkpoint stays pinned. Each further
+/// pinned attempt in a row doubles it, up to [`WAL_FORCE_BACKOFF_MAX_TICKS`]:
+/// a pin lasts hours, and every attempt stalls reads for the drain.
+const WAL_FORCE_BACKOFF_TICKS: u32 = 10;
+const WAL_FORCE_BACKOFF_MAX_TICKS: u32 = 60;
+/// How long a pinned forced checkpoint waits for the read connections that
+/// are checked out to come back. A transaction pinning the WAL lasts hours,
+/// so a short wait tells it apart. Readers never wait on the drain: it holds
+/// only idle connections, and the pool opens new ones for them.
+const WAL_DRAIN_WAIT: Duration = Duration::from_secs(2);
+/// How often the drain re-checks the read pool.
+const WAL_DRAIN_POLL: Duration = Duration::from_millis(10);
+
+/// What one [`WalCheckpointer::tick`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalTickOutcome {
+    /// The WAL is below the force threshold; only PASSIVE ran.
+    Passive,
+    /// Over the threshold, but backing off after a pinned attempt.
+    BackingOff,
+    /// The forced TRUNCATE checkpoint rewound the WAL.
+    Truncated,
+    /// The forced checkpoint stayed busy; after the drain saw every earlier
+    /// intentd read end (closing idle read connections that still held a
+    /// read transaction), a second one rewound the WAL.
+    TruncatedAfterDrain { closed_stale_readers: u32 },
+    /// The old pin is gone, but short readers kept the second checkpoint
+    /// busy; the next tick retries.
+    BusyAfterDrain,
+    /// Read-pool connections stayed checked out (or still opening) through
+    /// the drain. A long-lived intentd read transaction would do this, but
+    /// so would a connection whose setup outlasts the drain: inconclusive.
+    DrainTimedOut { connections_busy: u32 },
+    /// No read-pool connection was left from before the drain, yet the
+    /// checkpoint still stopped at the pinned frame: the reader is another
+    /// process, or a connection outside the read pool.
+    PinnedOutside,
+    /// A checkpoint or pool acquire failed.
+    Failed,
+}
+
+/// Periodic WAL checkpoint policy (intent-hq/intent#10613).
+///
+/// A PASSIVE checkpoint copies frames only up to the oldest open reader, and
+/// `SQLite` rewinds the WAL only after a checkpoint copies every frame. Under
+/// steady load the read pool always has some reader open, so PASSIVE alone
+/// never rewinds it and the file grows for the daemon's lifetime. When the
+/// WAL passes `force_frames`, a TRUNCATE checkpoint waits briefly for the
+/// open readers (new readers no longer pin the WAL once it is fully copied),
+/// then rewinds and truncates the file.
+///
+/// A reader that stays open for hours keeps that checkpoint busy for good.
+/// The tick then drains the read pool: it waits until every read connection
+/// is idle or its own, so every intentd read that was open before has
+/// ended. It hands them back at once, copies the WAL with a
+/// PASSIVE checkpoint, and retries the TRUNCATE. An unfinished copy that
+/// still stops at the pinned frame shows the reader is not intentd's; a
+/// drain that times out points at a long-lived intentd reader.
+pub(crate) struct WalCheckpointer {
+    force_frames: i64,
+    backoff_ticks: u32,
+    skip_force_ticks: u32,
+    pinned_in_a_row: u32,
+    drain_wait: Duration,
+    /// The frame a busy forced checkpoint first stopped at, the WAL size
+    /// last seen with it, and when it was first seen. Cleared when a tick
+    /// finds the WAL unpinned.
+    pin_seen: Option<(i64, i64, std::time::Instant)>,
+}
+
+impl WalCheckpointer {
+    pub(crate) fn new(force_frames: i64, backoff_ticks: u32) -> Self {
+        Self {
+            force_frames,
+            backoff_ticks,
+            skip_force_ticks: 0,
+            pinned_in_a_row: 0,
+            drain_wait: WAL_DRAIN_WAIT,
+            pin_seen: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_drain_wait(mut self, drain_wait: Duration) -> Self {
+        self.drain_wait = drain_wait;
+        self
+    }
+
+    async fn tick(&mut self, write_pool: &StorePool, read_pool: &StorePool) -> WalTickOutcome {
+        let frames = match wal_checkpoint(write_pool, "PRAGMA wal_checkpoint(PASSIVE)").await {
+            Ok((_, frames, _)) => frames,
+            Err(e) => {
+                tracing::warn!(error = %e, "periodic WAL checkpoint failed");
+                return WalTickOutcome::Failed;
+            }
+        };
+        // A pinned WAL only grows: a smaller one rewound since, so a later
+        // pin is a new one even at the same frame. Every tick records the
+        // size, so a rewind seen while backing off is not lost.
+        self.pin_seen = match self.pin_seen {
+            Some((at, log, since)) if frames >= log && frames > self.force_frames => {
+                Some((at, frames, since))
+            }
+            _ => None,
+        };
+        if frames <= self.force_frames {
+            return WalTickOutcome::Passive;
+        }
+        if self.skip_force_ticks > 0 {
+            self.skip_force_ticks -= 1;
+            return WalTickOutcome::BackingOff;
+        }
+        let outcome = match force_wal_checkpoint(write_pool).await {
+            Ok(((0, frames, checkpointed), _)) => {
+                tracing::info!(
+                    frames,
+                    checkpointed,
+                    "forced WAL checkpoint truncated the WAL"
+                );
+                WalTickOutcome::Truncated
+            }
+            Ok(((_, frames, pinned_at), writer)) => {
+                let since = match self.pin_seen {
+                    Some((at, log, since)) if at == pinned_at && frames >= log => since,
+                    _ => std::time::Instant::now(),
+                };
+                self.pin_seen = Some((pinned_at, frames, since));
+                let pin = Pin {
+                    frames,
+                    at: pinned_at,
+                    seen_for: since.elapsed(),
+                    writer,
+                };
+                force_after_draining(write_pool, read_pool, self.drain_wait, pin).await
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "forced WAL checkpoint failed");
+                WalTickOutcome::Failed
+            }
+        };
+        self.skip_force_ticks = match outcome {
+            WalTickOutcome::DrainTimedOut { .. } | WalTickOutcome::PinnedOutside => {
+                self.pinned_in_a_row = self.pinned_in_a_row.saturating_add(1);
+                let doublings = self.pinned_in_a_row.saturating_sub(1).min(31);
+                self.backoff_ticks
+                    .saturating_mul(1 << doublings)
+                    .min(WAL_FORCE_BACKOFF_MAX_TICKS.max(self.backoff_ticks))
+            }
+            WalTickOutcome::Failed => self.backoff_ticks,
+            _ => {
+                self.pinned_in_a_row = 0;
+                self.pin_seen = None;
+                0
+            }
+        };
+        outcome
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The connection report the last `PinnedOutside` tick logged.
+    pub(crate) static LAST_PIN_REPORT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A forced checkpoint that stayed busy at frame `at` of `frames`, first seen
+/// stopped there `seen_for` ago, on `writer`.
+struct Pin {
+    frames: i64,
+    at: i64,
+    seen_for: Duration,
+    writer: Option<connection_tracking::Writer>,
+}
+
+/// Handle a forced checkpoint that stayed busy (intent-hq/intent#10613):
+/// drain the read pool, copy, retry, and log where the pinning reader is.
+async fn force_after_draining(
+    write_pool: &StorePool,
+    read_pool: &StorePool,
+    drain_wait: Duration,
+    pin: Pin,
+) -> WalTickOutcome {
+    let Pin {
+        frames,
+        at: pinned_at,
+        seen_for,
+        writer,
+    } = pin;
+    let started = std::time::Instant::now();
+    let (held, drained) = drain_read_pool(read_pool, drain_wait).await;
+    if matches!(drained, Err(DrainError::Closed)) {
+        return WalTickOutcome::Failed;
+    }
+    let (closed_stale_readers, idle_without_read) = close_stale_readers(held).await;
+    match drained {
+        Ok(()) | Err(DrainError::Closed) => {}
+        Err(DrainError::InUse(connections_busy)) => {
+            tracing::warn!(
+                connections_busy,
+                closed_stale_readers,
+                frames,
+                checkpointed = pinned_at,
+                "forced WAL checkpoint stayed busy, and intentd read connections stayed checked \
+                 out or opening for the whole drain; a long-lived intentd read transaction is \
+                 the likely cause, but this attempt cannot rule out slow connection setup"
+            );
+            return WalTickOutcome::DrainTimedOut { connections_busy };
+        }
+    }
+    // Every intentd read open before the drain has ended. A reader started
+    // since then holds a newer frame, so the copy passes `pinned_at` unless
+    // the pinning reader is not one of ours.
+    let copied = match wal_checkpoint(write_pool, "PRAGMA wal_checkpoint(PASSIVE)").await {
+        Ok((_, log, checkpointed)) => (log, checkpointed),
+        Err(e) => {
+            tracing::warn!(error = %e, "WAL checkpoint after draining the read pool failed");
+            return WalTickOutcome::Failed;
+        }
+    };
+    // Only an unfinished copy that has not moved shows an outside reader: a
+    // busy TRUNCATE may have copied every frame and waited only on a reader
+    // at the newest frame, which has ended. A smaller log means SQLite
+    // rewound the WAL meanwhile.
+    let (log, checkpointed) = copied;
+    if log >= frames && checkpointed < log && checkpointed <= pinned_at {
+        // Every connection intentd opened, pooled or not: a count above the
+        // pool sizes, or a transaction opened about when the pin began,
+        // names the holder.
+        let connections =
+            connection_tracking::report(writer.as_ref(), seen_for, &idle_without_read);
+        #[cfg(test)]
+        LAST_PIN_REPORT.with(|last| *last.borrow_mut() = Some(connections.to_string()));
+        tracing::warn!(
+            frames = log,
+            checkpointed,
+            closed_stale_readers,
+            pinned_secs = seen_for.as_secs(),
+            intentd_connections = %connections.counts_text(),
+            read_pool_size = read_pool.size(),
+            read_pool_idle = read_pool.num_idle(),
+            write_pool_size = write_pool.size(),
+            idle_since_pin = %connections.oldest_text(),
+            "WAL checkpoint stayed pinned with no intentd read-pool connection holding a read \
+             from before (idle ones included); another process, or an intentd connection \
+             outside the read pool, holds a read transaction on the database. \
+             intentd_connections counts every open intentd connection; more than the pool \
+             sizes means one left its pool still open. idle_since_pin lists connections with \
+             no transaction started since the pin was first seen (pinned_secs ago), oldest \
+             first, and any whose close SQLite refused"
+        );
+        return WalTickOutcome::PinnedOutside;
+    }
+    match force_wal_checkpoint(write_pool).await {
+        Ok(((0, frames, checkpointed), _)) => {
+            tracing::info!(
+                frames,
+                checkpointed,
+                closed_stale_readers,
+                elapsed_ms = elapsed_ms(started),
+                "forced WAL checkpoint truncated the WAL after draining the read pool"
+            );
+            WalTickOutcome::TruncatedAfterDrain {
+                closed_stale_readers,
+            }
+        }
+        Ok(((busy, frames, checkpointed), _)) => {
+            tracing::info!(
+                busy,
+                frames,
+                checkpointed,
+                closed_stale_readers,
+                "forced WAL checkpoint after draining the read pool stayed busy behind short \
+                 readers; the next tick retries"
+            );
+            WalTickOutcome::BusyAfterDrain
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "forced WAL checkpoint after draining the read pool failed");
+            WalTickOutcome::Failed
+        }
+    }
+}
+
+/// Wait until every read-pool connection is idle or held here: then no read
+/// transaction open before the drain is still open on a checked-out
+/// connection. Idle connections are taken as they appear so other readers
+/// cannot reuse them; the drain never opens one, so slow connection setup is
+/// never counted as a reader. Returns the held connections, for
+/// [`close_stale_readers`]. `InUse` carries the fewest connections seen
+/// checked out by others or still opening (`SQLx` counts a connection in
+/// `size` before its setup ends); a pinning reader is one of them at every
+/// sample.
+async fn drain_read_pool(
+    read_pool: &StorePool,
+    wait: Duration,
+) -> (Vec<PooledReader>, std::result::Result<(), DrainError>) {
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut held = Vec::new();
+    let mut fewest_in_use = usize::MAX;
+    loop {
+        while let Some(conn) = read_pool.try_acquire() {
+            held.push(conn);
+        }
+        if read_pool.is_closed() {
+            return (held, Err(DrainError::Closed));
+        }
+        // Idle first: a connection checked out between the reads lowers
+        // `idle`, which only makes the check stricter.
+        let idle = read_pool.num_idle();
+        let size = read_pool.size() as usize;
+        let in_use = size.saturating_sub(idle + held.len());
+        if in_use == 0 {
+            return (held, Ok(()));
+        }
+        fewest_in_use = fewest_in_use.min(in_use);
+        if tokio::time::Instant::now() >= deadline {
+            let busy = u32::try_from(fewest_in_use).unwrap_or(u32::MAX);
+            return (held, Err(DrainError::InUse(busy)));
+        }
+        tokio::time::sleep(WAL_DRAIN_POLL).await;
+    }
+}
+
+type PooledReader = sqlx::pool::PoolConnection<sqlx::Sqlite>;
+
+/// How long closing one stale read connection may take before the tick moves on.
+const STALE_READER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Close every idle read connection the drain holds that still has a read
+/// transaction open, and hand the rest back to the pool. An idle connection
+/// should never hold one; one that does pins the WAL for good
+/// (intent-hq/intent#10613). Each is logged with what `SQLite` still knows
+/// about it, as a lead to the code that left it open. Returns how many were
+/// taken out of the pool, whether or not their close succeeded.
+async fn close_stale_readers(held: Vec<PooledReader>) -> (u32, Vec<usize>) {
+    use sqlx::Connection;
+
+    let mut closed = 0;
+    let mut clean = Vec::new();
+    for mut conn in held {
+        let open = match open_read_state(&mut conn).await {
+            Ok(Some(open)) => open,
+            Ok(None) => {
+                if let Ok(mut handle) = conn.lock_handle().await {
+                    clean.push(handle.as_raw_handle().as_ptr() as usize);
+                }
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not inspect an idle read connection");
+                continue;
+            }
+        };
+        tracing::warn!(
+            explicit_transaction = open.explicit_transaction,
+            running_sql = %open.running_sql,
+            opened_by = %open.opened_by,
+            opened_secs_ago = open.opened_ago.map(|ago| ago.as_secs()),
+            "an idle intentd read connection still held a read transaction, pinning the WAL; \
+             closing it"
+        );
+        match tokio::time::timeout(STALE_READER_CLOSE_TIMEOUT, conn.detach().close()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "closing a stale idle read connection failed"),
+            Err(_) => tracing::warn!("closing a stale idle read connection timed out"),
+        }
+        closed += 1;
+    }
+    (closed, clean)
+}
+
+/// What an idle connection still holding a transaction shows about it.
+pub(crate) struct OpenRead {
+    /// A `BEGIN` without its `COMMIT`/`ROLLBACK` (autocommit off), rather than
+    /// a statement that was never reset.
+    pub(crate) explicit_transaction: bool,
+    /// Statements stepped but not reset; `SQLx` resets each after use, so
+    /// usually none.
+    pub(crate) running_sql: String,
+    /// The statement that opened the transaction, and for a `BEGIN` the one
+    /// after it ([`connection_tracking`]).
+    pub(crate) opened_by: String,
+    /// How long ago the transaction opened.
+    pub(crate) opened_ago: Option<Duration>,
+}
+
+/// `Some` when `conn` holds a transaction.
+pub(crate) async fn open_read_state(conn: &mut PooledReader) -> sqlx::Result<Option<OpenRead>> {
+    const SQL_CHARS: usize = 200;
+    let mut handle = conn.lock_handle().await?;
+    let db = handle.as_raw_handle().as_ptr();
+    let mut running = Vec::new();
+    // SAFETY: `handle` locks the connection for this scope, so no statement
+    // runs on `db` concurrently; the statement pointers come from `db` and
+    // are only read here, and `sqlite3_sql` text lives as long as its
+    // statement, which is not finalized while the lock is held.
+    let explicit_transaction = unsafe {
+        if libsqlite3_sys::sqlite3_txn_state(db, std::ptr::null())
+            == libsqlite3_sys::SQLITE_TXN_NONE
+        {
+            return Ok(None);
+        }
+        let mut stmt = libsqlite3_sys::sqlite3_next_stmt(db, std::ptr::null_mut());
+        while !stmt.is_null() {
+            if libsqlite3_sys::sqlite3_stmt_busy(stmt) != 0 {
+                let sql = libsqlite3_sys::sqlite3_sql(stmt);
+                if !sql.is_null() {
+                    let text = std::ffi::CStr::from_ptr(sql).to_string_lossy();
+                    running.push(text.chars().take(SQL_CHARS).collect::<String>());
+                }
+            }
+            stmt = libsqlite3_sys::sqlite3_next_stmt(db, stmt);
+        }
+        libsqlite3_sys::sqlite3_get_autocommit(db) == 0
+    };
+    let (opened_by, opened_ago) =
+        connection_tracking::opened_by(db).unwrap_or_else(|| ("not tracked".to_string(), None));
+    Ok(Some(OpenRead {
+        explicit_transaction,
+        running_sql: if running.is_empty() {
+            "none".to_string()
+        } else {
+            running.join(" | ")
+        },
+        opened_by,
+        opened_ago,
+    }))
+}
+
+enum DrainError {
+    /// At least this many read connections stayed checked out or opening until the deadline.
+    InUse(u32),
+    Closed,
+}
+
+/// A `PRAGMA wal_checkpoint` row as `(busy, log_frames, checkpointed_frames)`.
+async fn wal_checkpoint<'e, E>(executor: E, pragma: &'static str) -> sqlx::Result<(i64, i64, i64)>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let row = sqlx::query(pragma).fetch_one(executor).await?;
+    Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
+}
+
+/// A forced checkpoint's row, and the write connection it ran on.
+async fn force_wal_checkpoint(
+    write_pool: &StorePool,
+) -> sqlx::Result<((i64, i64, i64), Option<connection_tracking::Writer>)> {
+    // Hold the writer at most 1 s while open readers finish, then restore
+    // the write pool's 5 s busy timeout. Until the restore succeeds the guard
+    // closes the connection instead of pooling it (error or cancellation), so
+    // the pool reopens it with the normal timeout.
+    let mut guard = ShortBusyTimeoutGuard(Some(write_pool.acquire().await?));
+    let conn = guard.0.as_mut().expect("connection held until disarmed");
+    let writer = connection_tracking::Writer::of(conn).await.ok();
+    sqlx::query("PRAGMA busy_timeout = 1000")
+        .execute(&mut **conn)
+        .await?;
+    let result = wal_checkpoint(&mut **conn, "PRAGMA wal_checkpoint(TRUNCATE)").await;
+    sqlx::query("PRAGMA busy_timeout = 5000")
+        .execute(&mut **conn)
+        .await?;
+    guard.0.take();
+    result.map(|row| (row, writer))
+}
+
+struct ShortBusyTimeoutGuard(Option<sqlx::pool::PoolConnection<sqlx::Sqlite>>);
+
+impl Drop for ShortBusyTimeoutGuard {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            drop(conn.detach());
+        }
+    }
+}
+
+/// The path to hand `SQLite` for `db_path`. On Windows, `canonicalize` returns
+/// a `\\?\C:\...` path, and `SQLite` treats any path starting with `\\` as a
+/// network share: all connections then take their `-shm` locks through one
+/// shared handle, where a read lock can leak and pin the WAL for good
+/// (intent-hq/intent#10613). Elsewhere, and for paths with no plain form,
+/// the path is unchanged.
+pub(crate) fn sqlite_file(db_path: &Path) -> &Path {
+    dunce::simplified(db_path)
+}
+
 /// How long a writer waits at `pool.acquire()` / `pool.begin()` for the
 /// single write connection before sqlx reports `PoolTimedOut`.
 const WRITE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1141,18 +1954,19 @@ async fn connect_write_owned(
     // Nor `create_if_missing`: a file missing here was removed after
     // `create_database_file`, and recreating it would skip `auto_vacuum`.
     let opts = SqliteConnectOptions::new()
-        .filename(db_path)
+        .filename(sqlite_file(db_path))
         .create_if_missing(false)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5));
     let opts = if owner.is_none() {
         opts.journal_mode(SqliteJournalMode::Wal)
             .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            .pragma("journal_size_limit", WAL_JOURNAL_SIZE_LIMIT)
     } else {
         opts
     };
 
-    retain_pool_owner(SqlitePoolOptions::new(), owner.clone())
+    retain_pool_owner(SqlitePoolOptions::new(), owner.clone(), "write")
         .max_connections(1)
         .acquire_timeout(acquire_timeout)
         .connect_with(retain_owner(opts, owner))
@@ -1163,6 +1977,232 @@ async fn connect_write_owned(
             }
             _ => Error::Internal(format!("failed to open write pool: {e}")),
         })
+}
+
+/// A leftover WAL at least this large is also checkpointed (TRUNCATE) before
+/// the pools open. The index rebuild is cheap next to that copy (473 MB: 0.2 s
+/// rebuild, 11.4 s copy), so smaller WALs skip it and the runtime checkpoint
+/// shrinks them; larger ones would hold the single writer that long while
+/// clients wait, so startup pays for them first.
+const PRE_POOL_CHECKPOINT_WAL_BYTES: u64 = 1 << 30;
+/// How often a long WAL replay logs that it is still running.
+const WAL_REPLAY_PROGRESS: Duration = Duration::from_secs(10);
+
+#[cfg(any(test, feature = "test-support"))]
+static PRE_POOL_CHECKPOINT_WAL_BYTES_OVERRIDE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(PRE_POOL_CHECKPOINT_WAL_BYTES);
+
+/// Lower the leftover-WAL size that triggers the pre-pool checkpoint, so a
+/// test can exercise it without a multi-GB file. Process-global.
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_pre_pool_checkpoint_wal_bytes_for_test(bytes: u64) {
+    PRE_POOL_CHECKPOINT_WAL_BYTES_OVERRIDE.store(bytes, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn pre_pool_checkpoint_wal_bytes() -> u64 {
+    PRE_POOL_CHECKPOINT_WAL_BYTES_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn pre_pool_checkpoint_wal_bytes() -> u64 {
+    PRE_POOL_CHECKPOINT_WAL_BYTES
+}
+
+/// Await `step`, logging every [`WAL_REPLAY_PROGRESS`] that it still runs.
+async fn with_wal_progress<T>(
+    step: impl std::future::Future<Output = T>,
+    wal_bytes: u64,
+    started: std::time::Instant,
+    what: &'static str,
+) -> T {
+    let mut step = std::pin::pin!(step);
+    loop {
+        if let Ok(output) = tokio::time::timeout(WAL_REPLAY_PROGRESS, &mut step).await {
+            return output;
+        }
+        tracing::info!(wal_bytes, elapsed_ms = elapsed_ms(started), "still {what}");
+    }
+}
+
+/// Rebuild the WAL index of a WAL left by a daemon that stopped without
+/// checkpointing, on a standalone connection before the pools exist.
+///
+/// The first connection to a database rebuilds the WAL index from the whole
+/// WAL. Inside the write pool's first connect that spent the acquire
+/// deadline, and startup failed with "write pool exhausted"
+/// (intent-hq/intent#10613). Here it runs with no deadline and logs
+/// progress. The caller keeps the returned connection open until the pools
+/// have connected: while it holds the `-shm` index, they reuse it instead of
+/// rebuilding. A WAL of at least [`PRE_POOL_CHECKPOINT_WAL_BYTES`] is also
+/// truncated here, before any client waits on the writer. Failures only
+/// warn: the pool open that follows reports them.
+async fn replay_leftover_wal(
+    db_path: &Path,
+    owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
+    startup: Option<&intent_core::startup::StartupStatus>,
+) -> Option<sqlx::SqliteConnection> {
+    let conn = replay_leftover_wal_inner(db_path, owner, startup).await;
+    if let Some(status) = startup {
+        status.preparing_step(None);
+    }
+    conn
+}
+
+/// Migrations this build would apply. An unmigrated (new) database counts
+/// none: creating it is not a slow upgrade worth naming. A recorded but
+/// failed (dirty) migration is not pending: the run refuses it at once.
+async fn pending_migrations(pool: &sqlx::SqlitePool) -> usize {
+    let Ok(rows) = sqlx::query("SELECT version FROM _sqlx_migrations")
+        .fetch_all(pool)
+        .await
+    else {
+        return 0;
+    };
+    let applied: std::collections::HashSet<i64> =
+        rows.iter().map(|row| row.get::<i64, _>(0)).collect();
+    if applied.is_empty() {
+        return 0;
+    }
+    MIGRATOR
+        .iter()
+        .filter(|m| m.migration_type.is_up_migration() && !applied.contains(&m.version))
+        .count()
+}
+
+#[cfg_attr(
+    not(all(unix, debug_assertions)),
+    expect(clippy::unused_async, reason = "only the debug unix test gate awaits")
+)]
+async fn enter_preparing_step(
+    startup: Option<&intent_core::startup::StartupStatus>,
+    step: intent_core::startup::PreparingStep,
+) {
+    let Some(status) = startup else { return };
+    status.preparing_step(Some(step));
+    #[cfg(all(unix, debug_assertions))]
+    preparing_step_test_gate(step).await;
+}
+
+/// Debug-only subprocess seam: hold a named preparing step until the test
+/// releases it, so status can be observed while the step is current.
+#[cfg(all(unix, debug_assertions))]
+async fn preparing_step_test_gate(step: intent_core::startup::PreparingStep) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(path) = std::env::var_os("INTENTD_TEST_PREPARING_STEP_GATE") else {
+        return;
+    };
+    let stage = match step {
+        intent_core::startup::PreparingStep::RecoveringDatabase => b'r',
+        intent_core::startup::PreparingStep::MigratingDatabase => b'm',
+    };
+    let held = async {
+        let mut gate = tokio::net::UnixStream::connect(path).await?;
+        gate.write_u8(stage).await?;
+        gate.read_u8().await
+    };
+    if let Err(error) = held.await {
+        tracing::warn!(%error, "preparing step test gate failed");
+    }
+}
+
+async fn replay_leftover_wal_inner(
+    db_path: &Path,
+    owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
+    startup: Option<&intent_core::startup::StartupStatus>,
+) -> Option<sqlx::SqliteConnection> {
+    use sqlx::ConnectOptions;
+
+    let mut wal_path = db_path.as_os_str().to_os_string();
+    wal_path.push("-wal");
+    let wal_bytes = match tokio::fs::metadata(&wal_path).await {
+        Ok(meta) if meta.len() > 0 => meta.len(),
+        _ => return None,
+    };
+    let checkpoint = wal_bytes >= pre_pool_checkpoint_wal_bytes();
+    tracing::info!(
+        wal_bytes,
+        checkpoint,
+        "replaying the SQLite WAL left by the previous run before startup"
+    );
+    enter_preparing_step(
+        startup,
+        intent_core::startup::PreparingStep::RecoveringDatabase,
+    )
+    .await;
+    let started = std::time::Instant::now();
+    let opts = retain_owner(
+        SqliteConnectOptions::new()
+            .filename(sqlite_file(db_path))
+            .create_if_missing(false)
+            .busy_timeout(Duration::from_secs(5)),
+        owner,
+    );
+    let replay = async {
+        let mut conn = opts.connect().await?;
+        connection_tracking::install(&mut conn, "replay").await?;
+        sqlx::query("PRAGMA schema_version")
+            .fetch_one(&mut conn)
+            .await?;
+        Ok::<_, sqlx::Error>(conn)
+    };
+    let mut conn =
+        match with_wal_progress(replay, wal_bytes, started, "replaying the SQLite WAL").await {
+            Ok(conn) => conn,
+            Err(error) => {
+                tracing::warn!(
+                    wal_bytes,
+                    %error,
+                    "could not replay the leftover SQLite WAL before startup"
+                );
+                return None;
+            }
+        };
+    tracing::info!(
+        wal_bytes,
+        elapsed_ms = elapsed_ms(started),
+        "replayed the leftover SQLite WAL"
+    );
+    if !checkpoint {
+        return Some(conn);
+    }
+    let truncate = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").fetch_one(&mut conn);
+    match with_wal_progress(truncate, wal_bytes, started, "checkpointing the SQLite WAL").await {
+        Ok(row) => {
+            let (busy, log, checkpointed) = (
+                row.get::<i64, _>(0),
+                row.get::<i64, _>(1),
+                row.get::<i64, _>(2),
+            );
+            if busy == 0 {
+                tracing::info!(
+                    wal_bytes,
+                    log,
+                    checkpointed,
+                    elapsed_ms = elapsed_ms(started),
+                    "checkpointed the leftover SQLite WAL"
+                );
+            } else {
+                tracing::warn!(
+                    wal_bytes,
+                    busy,
+                    log,
+                    checkpointed,
+                    elapsed_ms = elapsed_ms(started),
+                    "leftover SQLite WAL checkpoint was busy; another connection holds the database"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                wal_bytes,
+                elapsed_ms = elapsed_ms(started),
+                %error,
+                "could not checkpoint the leftover SQLite WAL before startup"
+            );
+        }
+    }
+    Some(conn)
 }
 
 /// Create a missing (or empty) database file in its final on-disk form —
@@ -1198,7 +2238,7 @@ async fn create_database_file(
     }
     let opts = retain_owner(
         SqliteConnectOptions::new()
-            .filename(db_path)
+            .filename(sqlite_file(db_path))
             .create_if_missing(true)
             .busy_timeout(Duration::from_secs(5)),
         owner,
@@ -1265,13 +2305,14 @@ async fn connect_read_owned_timeout(
     acquire_timeout: Duration,
 ) -> Result<SqlitePool> {
     let opts = SqliteConnectOptions::new()
-        .filename(db_path)
+        .filename(sqlite_file(db_path))
         .create_if_missing(false)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5));
     let opts = if owner.is_none() {
         opts.journal_mode(SqliteJournalMode::Wal)
             .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            .pragma("journal_size_limit", WAL_JOURNAL_SIZE_LIMIT)
     } else {
         opts
     };
@@ -1286,7 +2327,7 @@ async fn connect_read_owned_timeout(
     // database and still succeed under `query_only`.
     let opts = opts.pragma("query_only", "ON");
 
-    retain_pool_owner(SqlitePoolOptions::new(), owner.clone())
+    retain_pool_owner(SqlitePoolOptions::new(), owner.clone(), "read")
         .max_connections(32)
         .acquire_timeout(acquire_timeout)
         .connect_with(retain_owner(opts, owner))
@@ -1303,14 +2344,17 @@ async fn connect_read_owned_timeout(
 /// option PRAGMAs before this hook, so owned options contain only local settings.
 /// Internal acquisition timeouts may cancel this future; the `SQLite` destructor
 /// then retains the lease until the actual busy worker finishes and closes.
+/// Each connection is tracked under `role` ([`connection_tracking`]).
 fn retain_pool_owner(
     options: SqlitePoolOptions,
     owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
+    role: &'static str,
 ) -> SqlitePoolOptions {
-    match owner {
-        Some(owner) => options.after_connect(move |connection, _metadata| {
-            let owner = owner.clone();
-            Box::pin(async move {
+    options.after_connect(move |connection, _metadata| {
+        let owner = owner.clone();
+        Box::pin(async move {
+            connection_tracking::install(connection, role).await?;
+            if let Some(owner) = owner {
                 connection.lock_handle().await?.create_collation(
                     "intent_daemon_ownership",
                     move |left, right| {
@@ -1322,14 +2366,17 @@ fn retain_pool_owner(
                 // establishes it once (see `connect_write_owned`).
                 // Spaced like sqlx's own batch so intentd's rpc_profile
                 // marker (`PRAGMA journal_mode = `) recognizes it as setup.
-                sqlx::query("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL")
-                    .execute(connection)
-                    .await?;
-                Ok(())
-            })
-        }),
-        None => options,
-    }
+                sqlx::query(concat!(
+                    "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; ",
+                    "PRAGMA journal_size_limit = ",
+                    wal_journal_size_limit!()
+                ))
+                .execute(connection)
+                .await?;
+            }
+            Ok(())
+        })
+    })
 }
 
 /// Attach the lease to both future connection creation and the actual `SQLite`

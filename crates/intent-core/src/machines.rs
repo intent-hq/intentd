@@ -254,6 +254,10 @@ pub struct MachineUpdateRequired {
 /// nodeProtocol 10 and the workspace needs a prepared checkout.
 pub const PREPARED_CHECKOUT_REASON: &str = "prepared-checkout";
 
+/// `machine-update-required`'s `reason` when a setup retry needs a machine
+/// linking at nodeProtocol 22 or later.
+pub const SETUP_RETRY_REASON: &str = "setup-retry";
+
 impl MachineUpdateRequired {
     /// Placement's refusal of a machine that cannot prepare the workspace's
     /// checkout (submodules or a setup script).
@@ -269,6 +273,16 @@ impl MachineUpdateRequired {
         }
     }
 
+    /// A setup retry's refusal of a machine whose link is older than the
+    /// setup retry.
+    #[must_use]
+    pub fn setup_retry(machine_name: String, machine_version: String) -> Self {
+        Self {
+            reason: Some(SETUP_RETRY_REASON.to_owned()),
+            ..Self::prepared_checkout(machine_name, machine_version)
+        }
+    }
+
     /// The message, for example `Update Intent on mac-mini (it runs 0.11.0;
     /// this backend needs 0.12.0 or newer).`
     #[must_use]
@@ -281,6 +295,12 @@ impl MachineUpdateRequired {
     }
 
     fn bare_message(&self) -> String {
+        if self.reason.as_deref() == Some(SETUP_RETRY_REASON) {
+            return format!(
+                "Update Intent on {} to retry setup there.",
+                self.machine_name
+            );
+        }
         if self.reason.as_deref() == Some(PREPARED_CHECKOUT_REASON) {
             return format!(
                 "Update Intent on {} to run agents for this workspace: it has submodules or a setup script.",
@@ -345,37 +365,71 @@ impl ExecutorCredential {
     }
 }
 
+/// `error.data.code` of a machine none of whose routes bound: a dial may
+/// bind on the next try.
+pub const MACHINE_UNREACHABLE: &str = "machine-unreachable";
+
 /// `RemoteMachine.state` on the backend. `connected` describes a live link
 /// and is never persisted; the backend keeps the other, resting states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RemoteMachineState {
     Connected,
-    Disconnected,
+    #[serde(alias = "disconnected")]
+    Standby,
     Unreachable,
     Revoked,
     UpdateRequired,
 }
 
 impl RemoteMachineState {
-    /// The wire name, also the persisted value.
+    /// The wire name.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Connected => "connected",
-            Self::Disconnected => "disconnected",
+            Self::Standby => "standby",
             Self::Unreachable => "unreachable",
             Self::Revoked => "revoked",
             Self::UpdateRequired => "update-required",
         }
     }
 
-    /// Parse a wire name.
+    /// The persisted SQL column value in `exposed_machine.state`.
+    ///
+    /// Keeps `'disconnected'` on disk for [`Self::Standby`] so existing
+    /// SQLite/Postgres `CHECK` constraints and older daemons stay compatible
+    /// without a schema migration.
+    #[must_use]
+    pub fn db_str(self) -> &'static str {
+        match self {
+            Self::Standby => "disconnected",
+            other => other.as_str(),
+        }
+    }
+
+    /// The legacy wire name for `RemoteMachine.state` responses and events.
+    ///
+    /// Keeps `"disconnected"` on desktop-consumed `RemoteMachine` payloads so
+    /// older desktop builds (whose strict allowlist rejects `"standby"`) do not
+    /// drop standby runners; upgraded clients normalize `"disconnected"` to
+    /// `"standby"`, and `remoteMachines.models` (`ws.agent.machineModels`)
+    /// emits [`Self::as_str`] (`"standby"`) directly.
+    #[must_use]
+    pub fn legacy_wire_str(self) -> &'static str {
+        match self {
+            Self::Standby => "disconnected",
+            other => other.as_str(),
+        }
+    }
+
+    /// Parse a wire or persisted state name (accepting legacy `"disconnected"`
+    /// as [`Self::Standby`]).
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "connected" => Self::Connected,
-            "disconnected" => Self::Disconnected,
+            "standby" | "disconnected" => Self::Standby,
             "unreachable" => Self::Unreachable,
             "revoked" => Self::Revoked,
             "update-required" => Self::UpdateRequired,
@@ -399,7 +453,7 @@ pub struct ExposedMachine {
     pub fingerprint: String,
     pub credential_id: ExecutorCredentialId,
     pub platform: Option<AgentPlatform>,
-    /// The last capabilities report, kept while disconnected.
+    /// The last capabilities report, kept while on standby.
     pub capabilities: Option<MachineCapabilities>,
     /// When `capabilities` was reported.
     pub observed_at: Option<String>,
@@ -408,7 +462,7 @@ pub struct ExposedMachine {
     pub added_at: String,
     pub last_connected_at: Option<String>,
     /// The node-link protocol the last bind negotiated (`RemoteMachine.nodeProtocol`),
-    /// kept while disconnected; `None` before the first bind. Saved scripts
+    /// kept while on standby; `None` before the first bind. Saved scripts
     /// need 8.
     pub node_protocol: Option<u32>,
     /// Set on a machine the backend started itself in a cloud sandbox
@@ -435,12 +489,16 @@ pub const CLOUD_PROVIDER_NORTHFLANK_NAME: &str = "Northflank";
 /// The Agent37 cloud machine provider (listed in `providerKinds`).
 pub const CLOUD_PROVIDER_AGENT37: &str = "agent37";
 pub const CLOUD_PROVIDER_AGENT37_NAME: &str = "Agent37";
+/// The Vercel Sandbox cloud machine provider (listed in `providerKinds`).
+pub const CLOUD_PROVIDER_VERCEL: &str = "vercel";
+pub const CLOUD_PROVIDER_VERCEL_NAME: &str = "Vercel";
 /// The providers this backend can configure, in the order clients offer
 /// them (`cloudMachines.list` `providerKinds`).
-pub const CLOUD_PROVIDER_KINDS: [&str; 3] = [
+pub const CLOUD_PROVIDER_KINDS: [&str; 4] = [
     CLOUD_PROVIDER_E2B,
     CLOUD_PROVIDER_NORTHFLANK,
     CLOUD_PROVIDER_AGENT37,
+    CLOUD_PROVIDER_VERCEL,
 ];
 
 /// The display name of cloud provider `kind`, for messages.
@@ -449,6 +507,7 @@ pub fn cloud_provider_name(kind: &str) -> &'static str {
     match kind {
         CLOUD_PROVIDER_NORTHFLANK => CLOUD_PROVIDER_NORTHFLANK_NAME,
         CLOUD_PROVIDER_AGENT37 => CLOUD_PROVIDER_AGENT37_NAME,
+        CLOUD_PROVIDER_VERCEL => CLOUD_PROVIDER_VERCEL_NAME,
         _ => CLOUD_PROVIDER_E2B_NAME,
     }
 }
@@ -467,7 +526,8 @@ fn legacy_entry() -> String {
 }
 
 /// A cloud sandbox size, `<vCPU>x<GiB>`. Each provider offers some of
-/// them: [`Self::E2B`], [`Self::NORTHFLANK`], [`Self::AGENT37`].
+/// them: [`Self::E2B`], [`Self::NORTHFLANK`], [`Self::AGENT37`],
+/// [`Self::VERCEL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CloudMachineSize {
     #[serde(rename = "2x4")]
@@ -498,6 +558,9 @@ impl CloudMachineSize {
     pub const E2B: [Self; 4] = [Self::S2x4, Self::S4x8, Self::S8x16, Self::S16x32];
     /// The sizes an Agent37 entry offers, smallest first.
     pub const AGENT37: [Self; 4] = [Self::S2x4, Self::S4x8, Self::S4x16, Self::S4x32];
+    /// The sizes a Vercel entry offers, smallest first: Vercel gives 2 GiB
+    /// per vCPU, and its Pro plan at most 8 vCPUs.
+    pub const VERCEL: [Self; 3] = [Self::S2x4, Self::S4x8, Self::S8x16];
     /// The size new sandboxes use unless the owner picks another.
     pub const DEFAULT: Self = Self::S4x8;
 
@@ -587,7 +650,8 @@ impl CloudMachineSize {
         })
     }
 
-    /// `CloudMachineSizeInfo` of an Agent37 entry: no plan of either kind.
+    /// `CloudMachineSizeInfo` of an Agent37 or Vercel entry: no plan of
+    /// either kind.
     #[must_use]
     pub fn bare_info_json(self) -> serde_json::Value {
         serde_json::json!({
@@ -672,6 +736,10 @@ pub struct CloudMachine {
     /// wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_at: Option<String>,
+    /// The self-hosted relay map URL (`server.tunnel.derpUrl`) the sandbox's
+    /// tunnel uses; `None` for tailcat's default relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
 }
 
 impl CloudMachine {

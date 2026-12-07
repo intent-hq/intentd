@@ -15,7 +15,7 @@
 //! Text ordering uses `COLLATE "C"` to match `SQLite`'s byte order, with
 //! `row_seq` (insertion order) breaking ties.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use intent_core::prompt_breakdown::PromptBreakdown;
 use intent_core::{
@@ -29,15 +29,19 @@ use sqlx::Row;
 
 use super::{db, PgStore, WriteTx};
 use crate::agent_flipped_completion_repo::AGENT_FLIPPED_COMPLETIONS_CAP;
-use crate::agent_queue_repo::AgentQueueRow;
+use crate::agent_queue_merge::{
+    agent_queue_base, lost_agent_queue_claims, merge_agent_queue, AgentQueueBase,
+};
+use crate::agent_queue_repo::{AgentQueueRow, AgentQueueSync};
 use crate::agent_repo::prepared_monitor_message::{draft_monitor_message, MonitorMessageDraft};
-use crate::agent_repo::UsageMessageOrigin;
 use crate::agent_repo::{
     effort_levels_from_db, effort_levels_to_db, encode_metadata, json_col_from_db, json_col_to_db,
     normalize_compound_model, AgentTurnEffort, AgentUsageCellRow, AgentUsageRow, ChildAgentCounts,
     InterruptedAgent, ReviewContextEnrollment, DAEMON_OWNED_METADATA_KEYS,
     MANUAL_CHOICE_METADATA_KEY, SESSION_COLUMNS,
 };
+use crate::agent_repo::{AttentionRequestState, MetadataEdit, UsageMessageOrigin};
+use crate::event_repo::TxEvents;
 use crate::{
     enum_from_db, enum_to_db, AgentSessionSummary, FullAgentSessionRow, PreparedMonitorMessage,
     QualifiedPrMonitor,
@@ -141,6 +145,8 @@ pub(super) fn map_session(row: &PgRow, heavy: bool) -> Result<AgentSession> {
         notifications_muted: col::<i64>(row, "notifications_muted")? != 0,
         pinned: col::<i64>(row, "pinned")? != 0,
         permission_policy: col(row, "permission_policy")?,
+        goal: col(row, "goal")?,
+        goal_set_by: crate::agent_repo::goal_set_by_from_db(col(row, "goal_set_by")?),
         harness_version: col(row, "harness_version")?,
         harness_features: json_col_from_db(col(row, "harness_features")?, "harness_features")?,
         created_at: col(row, "created_at")?,
@@ -401,7 +407,7 @@ fn statuses(list: &[AgentStatus]) -> Result<Vec<String>> {
     list.iter().map(enum_to_db).collect()
 }
 
-/// Bind the 40 [`SESSION_COLUMNS`] values as `$2..$41`.
+/// Bind the 42 [`SESSION_COLUMNS`] values as `$2..$43`.
 fn bind_session<'q>(
     query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
     s: &'q AgentSession,
@@ -447,7 +453,11 @@ fn bind_session<'q>(
         .bind(&s.retired_at)
         .bind(i64::from(s.notifications_muted))
         .bind(i64::from(s.pinned))
-        .bind(&s.permission_policy))
+        .bind(&s.permission_policy)
+        .bind(&s.goal)
+        .bind(crate::agent_repo::goal_set_by_to_db(
+            s.goal_set_by.as_ref(),
+        )?))
 }
 
 fn decode_totals(raw: Option<String>) -> Option<TokenUsageTotals> {
@@ -554,11 +564,14 @@ impl PgStore {
         s: &AgentSession,
         task_graph_enabled: bool,
     ) -> Result<std::result::Result<(), sqlx::Error>> {
+        // A create in a workspace another process is deleting fails here.
+        self.refuse_if_workspace_deleting(tx, &s.workspace_id)
+            .await?;
         let sql = format!(
             "INSERT INTO agent_session (tenant_id, {SESSION_COLUMNS}) VALUES ($1, \
              $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, \
              $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, \
-             $36, $37, $38, $39, $40, $41)"
+             $36, $37, $38, $39, $40, $41, $42, $43)"
         );
         Ok(bind_session(
             sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(self.tenant()),
@@ -790,7 +803,9 @@ impl PgStore {
         tx.commit().await.map_err(db)?;
         let mut out: HashMap<WorkspaceId, Vec<AgentSessionSummary>> = HashMap::new();
         for row in &rows {
-            let session = map_summary(row)?;
+            let mut session = map_session(row, false)?;
+            crate::agent_repo::drop_list_card_metadata_keys(&mut session.metadata);
+            let session = AgentSessionSummary::from_session(session);
             out.entry(session.workspace_id.clone())
                 .or_default()
                 .push(session);
@@ -1495,17 +1510,27 @@ impl PgStore {
         &self,
         workspace_id: &WorkspaceId,
     ) -> Result<Vec<AgentUsageRow>> {
-        let mut tx = self.begin().await?;
-        let rows = self.agent_usage_rows(&mut tx, workspace_id).await?;
+        // Sessions, usage cells and the rest come from one snapshot.
+        let mut tx = self.begin_read_snapshot().await?;
+        let rows = self
+            .agent_usage_rows(
+                &mut tx,
+                workspace_id,
+                Some("get_workspace_agent_usage_data"),
+            )
+            .await?;
         tx.commit().await.map_err(db)?;
         Ok(rows)
     }
 
     /// `fetch_agent_usage_rows` in `agent_repo.rs`, on the caller's connection.
+    /// A reader names itself in `probe` for the test seam that pauses it
+    /// after the session read; writers pass `None`.
     pub(super) async fn agent_usage_rows(
         &self,
         conn: &mut PgConnection,
         workspace_id: &WorkspaceId,
+        probe: Option<&'static str>,
     ) -> Result<Vec<AgentUsageRow>> {
         let session_rows = sqlx::query(
             "SELECT id, name, COALESCE(NULLIF(resolved_model, ''), model) AS model, \
@@ -1529,6 +1554,9 @@ impl PgStore {
                 Vec::new(),
                 col::<Option<String>>(row, "name")?.unwrap_or_default(),
             ));
+        }
+        if let Some(reader) = probe {
+            super::read_seam::probe::between(self.tenant(), reader).await;
         }
         let by_agent: HashMap<String, usize> = result
             .iter()
@@ -1838,11 +1866,26 @@ impl PgStore {
     /// `NotFound` otherwise.
     async fn guarded_write(
         &self,
+        tx: WriteTx,
+        sql: &str,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        binds: &[Option<&str>],
+    ) -> Result<bool> {
+        self.guarded_write_with_events(tx, sql, workspace_id, id, binds, None)
+            .await
+    }
+
+    /// [`Self::guarded_write`], appending the events `events` builds from
+    /// whether the row changed in the same transaction.
+    async fn guarded_write_with_events(
+        &self,
         mut tx: WriteTx,
         sql: &str,
         workspace_id: &WorkspaceId,
         id: &AgentId,
         binds: &[Option<&str>],
+        events: Option<&TxEvents<'_, bool>>,
     ) -> Result<bool> {
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(self.tenant())
@@ -1853,11 +1896,12 @@ impl PgStore {
         }
         let rows = query.execute(&mut *tx).await.map_err(db)?.rows_affected();
         let exists = rows > 0 || self.session_exists(&mut tx, workspace_id, id).await?;
-        tx.commit().await.map_err(db)?;
         if !exists {
             return Err(not_found(id));
         }
-        Ok(rows > 0)
+        let changed = rows > 0;
+        tx.commit_with_events(&changed, events, || {}).await?;
+        Ok(changed)
     }
 
     pub async fn set_agent_permission_policy(
@@ -1875,6 +1919,27 @@ impl PgStore {
             workspace_id,
             id,
             &[policy],
+        )
+        .await
+    }
+
+    pub async fn set_agent_goal(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        expected: Option<&str>,
+        goal: Option<&str>,
+        set_by: Option<&str>,
+    ) -> Result<bool> {
+        let tx = self.begin_write().await?;
+        self.guarded_write(
+            tx,
+            "UPDATE agent_session SET goal = $4, goal_set_by = $6 \
+             WHERE tenant_id = $1 AND id = $2 AND workspace_id = $3 \
+             AND goal IS NOT DISTINCT FROM $5 AND goal IS DISTINCT FROM $4",
+            workspace_id,
+            id,
+            &[goal, expected, set_by],
         )
         .await
     }
@@ -2350,6 +2415,34 @@ impl PgStore {
         Ok(true)
     }
 
+    pub async fn set_agent_session_metadata_key_if_non_string(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        key: &str,
+        value: &str,
+        updated_at: Option<&str>,
+    ) -> Result<bool> {
+        let mut tx = self.begin_write().await?;
+        let Some(stored) = self.stored_metadata(&mut tx, workspace_id, id).await? else {
+            return Err(not_found(id));
+        };
+        let is_non_string_present = extractable_metadata(stored.as_deref())?
+            .as_ref()
+            .and_then(|meta| get_key(meta, key))
+            .is_some_and(|v| !matches!(v, Value::Null | Value::String(_)));
+        if !is_non_string_present {
+            tx.commit().await.map_err(db)?;
+            return Ok(false);
+        }
+        let mut doc = metadata_object(stored.as_deref())?;
+        set_key(&mut doc, key, Value::from(value));
+        self.write_metadata(&mut tx, workspace_id, id, Some(&encode(doc)?), updated_at)
+            .await?;
+        tx.commit().await.map_err(db)?;
+        Ok(true)
+    }
+
     pub async fn take_agent_session_metadata_key(
         &self,
         workspace_id: &WorkspaceId,
@@ -2413,6 +2506,7 @@ impl PgStore {
         expected: Option<Option<&str>>,
         question: &AgentMessage,
         updated_at: &str,
+        events: Option<&TxEvents<'_, bool>>,
     ) -> Result<bool> {
         let mut tx = self.begin_write().await?;
         let Some(stored) = self.stored_metadata(&mut tx, workspace_id, id).await? else {
@@ -2459,8 +2553,47 @@ impl PgStore {
             Some(updated_at),
         )
         .await?;
-        tx.commit().await.map_err(db)?;
+        tx.commit_with_events(&true, events, || {}).await?;
         Ok(true)
+    }
+
+    pub(crate) fn agent_queue_version(&self, agent_id: &AgentId) -> u64 {
+        u64::try_from(self.queue_versions.seen(agent_id)).unwrap_or(0)
+    }
+
+    pub async fn edit_agent_session_metadata(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        updated_at: &str,
+        edit: &(dyn Fn(Option<&Value>) -> Result<Option<MetadataEdit>> + Send + Sync),
+        events: Option<&TxEvents<'_, Option<MetadataEdit>>>,
+    ) -> Result<Option<MetadataEdit>> {
+        let mut tx = self.begin_write().await?;
+        // `FOR UPDATE` under the tenant writer lock: no other writer of the
+        // tenant, in any process, changes the row before this commits.
+        let Some(stored) = self.stored_metadata(&mut tx, workspace_id, id).await? else {
+            return Err(not_found(id));
+        };
+        let current = extractable_metadata(stored.as_deref())?;
+        let Some(edit) = edit(current.as_ref())? else {
+            return Ok(None);
+        };
+        let mut doc = metadata_object(stored.as_deref())?;
+        for (key, value) in &edit.writes {
+            set_key(&mut doc, key, value.clone());
+        }
+        self.write_metadata(
+            &mut tx,
+            workspace_id,
+            id,
+            Some(&encode(doc)?),
+            Some(updated_at),
+        )
+        .await?;
+        let edit = Some(edit);
+        tx.commit_with_events(&edit, events, || {}).await?;
+        Ok(edit)
     }
 
     #[expect(
@@ -2637,9 +2770,10 @@ impl PgStore {
         workspace_id: &WorkspaceId,
         id: &AgentId,
         updated_at: &str,
+        events: Option<&TxEvents<'_, bool>>,
     ) -> Result<bool> {
         let tx = self.begin_write().await?;
-        self.guarded_write(
+        self.guarded_write_with_events(
             tx,
             "UPDATE agent_session SET attention_request_kind = NULL, \
              attention_request_reason = NULL, attention_request_timestamp = NULL, updated_at = $4 \
@@ -2648,6 +2782,7 @@ impl PgStore {
             workspace_id,
             id,
             &[Some(updated_at)],
+            events,
         )
         .await
     }
@@ -2659,6 +2794,7 @@ impl PgStore {
         reason: &str,
         timestamp: Option<&str>,
         updated_at: &str,
+        events: Option<&TxEvents<'_, bool>>,
     ) -> Result<bool> {
         let mut tx = self.begin_write().await?;
         let rows = sqlx::query(
@@ -2678,8 +2814,37 @@ impl PgStore {
         .await
         .map_err(db)?
         .rows_affected();
-        tx.commit().await.map_err(db)?;
-        Ok(rows != 0)
+        let cleared = rows != 0;
+        tx.commit_with_events(&cleared, events, || {}).await?;
+        Ok(cleared)
+    }
+
+    pub async fn surface_attention_request(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        timestamp: &str,
+        events: &TxEvents<'_, AttentionRequestState>,
+    ) -> Result<AttentionRequestState> {
+        let mut tx = self.begin_write().await?;
+        // Under the tenant writer lock: a clear or a newer raise in any
+        // process either committed before this read or waits for this commit.
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT attention_request_kind, attention_request_timestamp FROM agent_session \
+             WHERE tenant_id = $1 AND id = $2 AND workspace_id = $3 FOR UPDATE",
+        )
+        .bind(self.tenant())
+        .bind(&id.0)
+        .bind(&workspace_id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        let Some((kind, stored)) = row else {
+            return Err(not_found(id));
+        };
+        let state = AttentionRequestState::of(kind.as_deref(), stored.as_deref(), timestamp);
+        tx.commit_with_events(&state, Some(events), || {}).await?;
+        Ok(state)
     }
 
     pub async fn set_agent_effort_levels(
@@ -3005,14 +3170,406 @@ impl PgStore {
 
     // ---- persisted queues -------------------------------------------------------
 
+    /// Checks that `agent_id`'s queue version is still the one this process
+    /// last saw, then bumps it, inside `tx` (under the writer lock, so no
+    /// other process writes between the check and the bump). Returns the
+    /// new version to record once `tx` commits, or `None` when the agent has
+    /// no session row (nothing to version; its queue rows cannot exist).
+    /// The principals among `rows`' instruction authors
+    /// (`messageMetadata.fromPrincipalId`) whose instructions are revoked
+    /// now: a removal recorded a revocation and no live credential was
+    /// issued since (the rule of `principal_instructions_revoked`). Read in
+    /// the queue write's own transaction, under the writer lock, so a
+    /// removal committed by any process before it is seen: the
+    /// cross-process half of the `human_instruction_authority` gate.
+    async fn revoked_instruction_authors(
+        &self,
+        conn: &mut PgConnection,
+        rows: &[AgentQueueRow],
+    ) -> Result<HashSet<String>> {
+        let mut authors: Vec<&str> = rows.iter().filter_map(instruction_author).collect();
+        if authors.is_empty() {
+            return Ok(HashSet::new());
+        }
+        authors.sort_unstable();
+        authors.dedup();
+        let revoked: Vec<String> = sqlx::query_scalar(
+            "SELECT r.principal_id FROM principal_revocation r \
+             WHERE r.tenant_id = $1 AND r.principal_id = ANY($2) \
+             AND NOT EXISTS (SELECT 1 FROM principal_credential c \
+                 WHERE c.tenant_id = $1 AND c.principal_id = r.principal_id \
+                 AND c.revoked_at IS NULL)",
+        )
+        .bind(self.tenant())
+        .bind(&authors)
+        .fetch_all(conn)
+        .await
+        .map_err(db)?;
+        Ok(revoked.into_iter().collect())
+    }
+
+    /// `rows` without the instructions of revoked authors
+    /// ([`Self::revoked_instruction_authors`]); `None` when none is dropped.
+    async fn without_revoked_instructions(
+        &self,
+        conn: &mut PgConnection,
+        rows: &[AgentQueueRow],
+    ) -> Result<Option<Vec<AgentQueueRow>>> {
+        let revoked = self.revoked_instruction_authors(conn, rows).await?;
+        if revoked.is_empty() {
+            return Ok(None);
+        }
+        let kept: Vec<AgentQueueRow> = rows
+            .iter()
+            .filter(|row| instruction_author(row).is_none_or(|author| !revoked.contains(author)))
+            .cloned()
+            .collect();
+        tracing::info!(
+            agent = rows.first().map_or("", |row| row.agent_id.0.as_str()),
+            dropped = rows.len() - kept.len(),
+            "agent queue write dropped instructions of revoked principals"
+        );
+        Ok(Some(kept))
+    }
+
+    /// Deletes `principal_id`'s queued instructions in a removal's `tx` and
+    /// bumps the queue version of every agent it touched, so another
+    /// process that still holds them refreshes or merges instead of writing
+    /// them back. This process's own version is recorded with the commit
+    /// only when it was current; otherwise its next write merges as usual.
+    /// The caller holds the process's queue write lock and commits with
+    /// [`Self::commit_queue_write`].
+    pub(super) async fn sweep_principal_queue_rows(
+        &self,
+        tx: &mut WriteTx,
+        principal_id: &intent_core::PrincipalId,
+        write_id: &str,
+    ) -> Result<Vec<QueueBump>> {
+        let mut agents: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM agent_queue WHERE tenant_id = $1 AND CASE WHEN \
+             sqlite_json_valid(payload) THEN sqlite_json_extract(payload, \
+             '$.messageMetadata.fromPrincipalId') END = $2 RETURNING agent_id",
+        )
+        .bind(self.tenant())
+        .bind(&principal_id.0)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)?;
+        agents.sort_unstable();
+        agents.dedup();
+        let mut bumped = Vec::with_capacity(agents.len());
+        for agent in agents {
+            let agent = AgentId(agent);
+            let Some(current) = self.stored_queue_version(tx, &agent).await? else {
+                continue;
+            };
+            let next = current + 1;
+            self.set_queue_version(tx, &agent, next, write_id).await?;
+            if current == self.queue_versions.seen(&agent) {
+                let rest = self.agent_queue_rows_in(tx, &agent).await?;
+                bumped.push((agent, Some(next), agent_queue_base(&rest)));
+            }
+        }
+        Ok(bumped)
+    }
+
+    /// The stored queue version of `agent_id` (0 when never written), or
+    /// `None` when the agent has no session row (nothing to version).
+    async fn stored_queue_version(
+        &self,
+        conn: &mut PgConnection,
+        agent_id: &AgentId,
+    ) -> Result<Option<i64>> {
+        Ok(self
+            .stored_queue_state(conn, agent_id)
+            .await?
+            .map(|state| state.version))
+    }
+
+    /// [`Self::stored_queue_version`] with whether another process's claim
+    /// on one of the agent's rows expired: the entry is queued again, but
+    /// no version moved to say so, so the caller must read the stored rows.
+    async fn stored_queue_state(
+        &self,
+        conn: &mut PgConnection,
+        agent_id: &AgentId,
+    ) -> Result<Option<StoredQueueState>> {
+        let row: Option<(bool, Option<i64>, bool)> = sqlx::query_as(
+            "SELECT TRUE, (SELECT v.version FROM agent_queue_version v \
+                 WHERE v.tenant_id = $1 AND v.agent_id = $2), \
+                 EXISTS (SELECT 1 FROM agent_queue q WHERE q.tenant_id = $1 \
+                     AND q.agent_id = $2 AND q.claim_token <> $3 \
+                     AND q.claim_expires_at <= clock_timestamp()) \
+             FROM agent_session s WHERE s.tenant_id = $1 AND s.id = $2",
+        )
+        .bind(self.tenant())
+        .bind(&agent_id.0)
+        .bind(self.process_token())
+        .fetch_optional(conn)
+        .await
+        .map_err(db)?;
+        Ok(row.map(|(_, stored, expired)| StoredQueueState {
+            version: stored.unwrap_or(0),
+            expired_claims: expired,
+        }))
+    }
+
+    async fn set_queue_version(
+        &self,
+        conn: &mut PgConnection,
+        agent_id: &AgentId,
+        version: i64,
+        write_id: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO agent_queue_version (tenant_id, agent_id, version, write_id) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (tenant_id, agent_id) DO UPDATE SET \
+             version = excluded.version, write_id = excluded.write_id",
+        )
+        .bind(self.tenant())
+        .bind(&agent_id.0)
+        .bind(version)
+        .bind(write_id)
+        .execute(conn)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    /// Compare-and-swap bump: `Conflict` when another process wrote the
+    /// queue since this process last read or wrote it.
+    async fn bump_queue_version(
+        &self,
+        tx: &mut WriteTx,
+        agent_id: &AgentId,
+        write_id: &str,
+    ) -> Result<Option<i64>> {
+        let seen = self.queue_versions.seen(agent_id);
+        let Some(current) = self.stored_queue_version(tx, agent_id).await? else {
+            return Ok(None);
+        };
+        if current != seen {
+            return Err(Error::Conflict {
+                current: serde_json::json!({
+                    "agentId": agent_id.0,
+                    "queueVersion": current,
+                    "seenQueueVersion": seen,
+                }),
+            });
+        }
+        let next = current + 1;
+        self.set_queue_version(tx, agent_id, next, write_id).await?;
+        Ok(Some(next))
+    }
+
+    /// One agent's stored queue rows (no admission rows), in queue order, as
+    /// this process sees the queue: rows no one claimed, and rows another
+    /// process claimed whose claim expired (its delivery is presumed dead).
+    /// This process's own claims are never queued for it: it is delivering
+    /// them.
+    async fn agent_queue_rows_in(
+        &self,
+        conn: &mut PgConnection,
+        agent_id: &AgentId,
+    ) -> Result<Vec<AgentQueueRow>> {
+        let rows = sqlx::query(
+            "SELECT id, position, payload, created_at, COALESCE(turn_id, id) AS turn_id \
+             FROM agent_queue WHERE tenant_id = $1 AND agent_id = $2 \
+             AND (claim_token IS NULL OR (claim_token <> $3 \
+                 AND claim_expires_at <= clock_timestamp())) \
+             ORDER BY position, row_seq",
+        )
+        .bind(self.tenant())
+        .bind(&agent_id.0)
+        .bind(self.process_token())
+        .fetch_all(conn)
+        .await
+        .map_err(db)?;
+        rows.iter()
+            .map(|row| {
+                let payload_raw: String = col(row, "payload")?;
+                Ok(AgentQueueRow {
+                    id: col(row, "id")?,
+                    agent_id: agent_id.clone(),
+                    position: col(row, "position")?,
+                    payload: serde_json::from_str(&payload_raw).unwrap_or(Value::Null),
+                    created_at: col(row, "created_at")?,
+                    turn_id: col(row, "turn_id")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Commits a queue write whose version bumps are `bumped`, recording them
+    /// as this process's versions. They are recorded before the commit,
+    /// while `tx` still holds the process's writer slot, so no other writer
+    /// of this process reads them in between. A failed commit may still have
+    /// landed on the server, so each agent's stored `write_id` is re-read:
+    /// this write's id means it landed and the new version stays; anything
+    /// else (rolled back, or another process wrote since) restores the
+    /// previous version, and a failed re-read does too, so the next write
+    /// conflicts and logs rather than overwrite. The caller holds the
+    /// process's queue write lock throughout, so no other queue write of
+    /// this process runs between the commit and this recovery.
+    pub(super) async fn commit_queue_write(
+        &self,
+        tx: WriteTx,
+        queue_write: tokio::sync::OwnedMutexGuard<()>,
+        write_id: String,
+        bumped: Vec<QueueBump>,
+    ) -> Result<()> {
+        // Commit and recovery run on their own task, so a caller that is
+        // cancelled meanwhile (a worker aborted at shutdown) cannot leave the
+        // recorded version ahead of the database; the task also holds the
+        // process's queue write lock until it is done.
+        let store = self.clone();
+        intent_core::spawn_detached(async move {
+            let _queue_write = queue_write;
+            store.commit_and_reconcile(tx, &write_id, &bumped).await
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("queue write commit task failed: {e}")))?
+    }
+
+    async fn commit_and_reconcile(
+        &self,
+        tx: WriteTx,
+        write_id: &str,
+        bumped: &[QueueBump],
+    ) -> Result<()> {
+        let previous: Vec<(&AgentId, (i64, Option<AgentQueueBase>))> = bumped
+            .iter()
+            .filter_map(|(agent, next, _)| {
+                next.map(|_| (agent, self.queue_versions.snapshot(agent)))
+            })
+            .collect();
+        for (agent, next, base) in bumped {
+            if let Some(next) = next {
+                self.queue_versions.record(agent, *next, base.clone());
+            }
+        }
+        if let Err(e) = tx.commit().await {
+            for (agent, (version, base)) in previous {
+                let landed = self
+                    .stored_queue_write_id(agent)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|stored| stored == write_id);
+                if !landed {
+                    self.queue_versions.restore(agent, version, base);
+                }
+            }
+            return Err(db(e));
+        }
+        Ok(())
+    }
+
+    /// The id of the last write of `agent_id`'s queue, read outside any write.
+    async fn stored_queue_write_id(&self, agent_id: &AgentId) -> Result<Option<String>> {
+        let mut tx = self.begin().await?;
+        let write_id = sqlx::query_scalar(
+            "SELECT write_id FROM agent_queue_version WHERE tenant_id = $1 AND agent_id = $2",
+        )
+        .bind(self.tenant())
+        .bind(&agent_id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(write_id)
+    }
+
+    /// Deletes the rows of `agent_id` that a rewrite of its queue replaces:
+    /// the rows this process sees as queued (see
+    /// [`Self::agent_queue_rows_in`]) and its own claimed rows whose ids
+    /// `written` holds again (a delivery that put its entry back). Live
+    /// claims stay: this process's undelivered drains and other processes'.
+    async fn delete_queue_rows(
+        &self,
+        tx: &mut WriteTx,
+        agent_id: &AgentId,
+        written: &[AgentQueueRow],
+    ) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM agent_queue WHERE tenant_id = $1 AND agent_id = $2 \
+             AND (claim_token IS NULL \
+                 OR (claim_token <> $3 AND claim_expires_at <= clock_timestamp()) \
+                 OR (claim_token = $3 AND id = ANY($4)))",
+        )
+        .bind(self.tenant())
+        .bind(&agent_id.0)
+        .bind(self.process_token())
+        .bind(written.iter().map(|r| r.id.as_str()).collect::<Vec<_>>())
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    /// Marks this process's claim on the rows `ids` of `agent_id` that it
+    /// sees as queued, for the claim TTL by the database clock. The rows
+    /// stay stored until [`Self::finish_agent_queue_claims`] deletes them,
+    /// so a process that dies before its delivery leaves them to recover.
+    async fn claim_queue_rows(
+        &self,
+        tx: &mut WriteTx,
+        agent_id: &AgentId,
+        ids: &[&str],
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE agent_queue SET claim_token = $3, \
+                 claim_expires_at = clock_timestamp() + $5::bigint * interval '1 millisecond' \
+             WHERE tenant_id = $1 AND agent_id = $2 AND id = ANY($4) \
+             AND (claim_token IS NULL \
+                 OR (claim_token <> $3 AND claim_expires_at <= clock_timestamp()))",
+        )
+        .bind(self.tenant())
+        .bind(&agent_id.0)
+        .bind(self.process_token())
+        .bind(ids)
+        .bind(i64::try_from(self.options.agent_queue_claim_ttl.as_millis()).unwrap_or(i64::MAX))
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    /// The ids of `agent_id`'s rows another process holds a live claim on.
+    async fn foreign_claimed_queue_ids(
+        &self,
+        tx: &mut WriteTx,
+        agent_id: &AgentId,
+    ) -> Result<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT id FROM agent_queue WHERE tenant_id = $1 AND agent_id = $2 \
+             AND claim_token <> $3 AND claim_expires_at > clock_timestamp()",
+        )
+        .bind(self.tenant())
+        .bind(&agent_id.0)
+        .bind(self.process_token())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)
+    }
+
+    /// Inserts `rows` under `agent_id` and returns the ones stored: an id
+    /// that is done ([`Self::mark_queue_done`]) or still has a row (another
+    /// process's live claim; this write deleted every row it rewrites) is
+    /// skipped. So no write, from any process and whatever its memory
+    /// holds, stores a delivered, cancelled or foreign-claimed entry again.
     async fn insert_queue_rows(
         &self,
         tx: &mut WriteTx,
         agent_id: &AgentId,
         rows: &[AgentQueueRow],
-    ) -> Result<()> {
+    ) -> Result<Vec<AgentQueueRow>> {
         if rows.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let payloads = rows
             .iter()
@@ -3021,11 +3578,15 @@ impl PgStore {
                     .map_err(|e| Error::Internal(format!("encode agent queue payload failed: {e}")))
             })
             .collect::<Result<Vec<_>>>()?;
-        sqlx::query(
+        let stored: Vec<String> = sqlx::query_scalar(
             "INSERT INTO agent_queue (tenant_id, id, agent_id, position, payload, created_at, turn_id) \
              SELECT $1, u.id, $2, u.position, u.payload, u.created_at, u.turn_id \
              FROM unnest($3::text[], $4::bigint[], $5::text[], $6::text[], $7::text[]) \
-                 AS u(id, position, payload, created_at, turn_id)",
+                 AS u(id, position, payload, created_at, turn_id) \
+             WHERE NOT EXISTS (SELECT 1 FROM agent_queue_done d \
+                 WHERE d.tenant_id = $1 AND d.id = u.id) \
+             ON CONFLICT (tenant_id, id) DO NOTHING \
+             RETURNING id",
         )
         .bind(self.tenant())
         .bind(&agent_id.0)
@@ -3034,10 +3595,71 @@ impl PgStore {
         .bind(payloads)
         .bind(rows.iter().map(|r| r.created_at.as_str()).collect::<Vec<_>>())
         .bind(rows.iter().map(|r| r.turn_id.as_str()).collect::<Vec<_>>())
-        .execute(&mut **tx)
+        .fetch_all(&mut **tx)
         .await
         .map_err(|e| Error::Internal(format!("bulk insert agent queue failed: {e}")))?;
+        if stored.len() == rows.len() {
+            return Ok(rows.to_vec());
+        }
+        let skipped: Vec<&str> = rows
+            .iter()
+            .map(|r| r.id.as_str())
+            .filter(|id| !stored.iter().any(|s| s == id))
+            .collect();
+        tracing::info!(agent = %agent_id, skipped = ?skipped, "agent queue write skipped entries that are done or claimed by another process");
+        Ok(rows
+            .iter()
+            .filter(|r| stored.contains(&r.id))
+            .cloned()
+            .collect())
+    }
+
+    /// Records `ids` of `agent_id` as done (delivered or cancelled) in `tx`,
+    /// the transaction that deleted their rows. The records are kept until
+    /// the agent's session row goes (cascade): a process may hold an old
+    /// copy of the queue for as long as the session lives, so no shorter
+    /// bound would be safe.
+    async fn mark_queue_done(
+        &self,
+        tx: &mut WriteTx,
+        agent_id: &AgentId,
+        ids: &[String],
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO agent_queue_done (tenant_id, id, agent_id, done_at) \
+             SELECT $1, u.id, $2, clock_timestamp() FROM unnest($3::text[]) AS u(id) \
+             ON CONFLICT (tenant_id, id) DO NOTHING",
+        )
+        .bind(self.tenant())
+        .bind(&agent_id.0)
+        .bind(ids)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
         Ok(())
+    }
+
+    /// The `ids` of `agent_id` that are done ([`Self::mark_queue_done`]).
+    async fn done_queue_ids(
+        &self,
+        tx: &mut WriteTx,
+        agent_id: &AgentId,
+        ids: &[String],
+    ) -> Result<Vec<String>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Ids are global: an entry moved to another agent stays done.
+        let _ = agent_id;
+        sqlx::query_scalar("SELECT id FROM agent_queue_done WHERE tenant_id = $1 AND id = ANY($2)")
+            .bind(self.tenant())
+            .bind(ids)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(db)
     }
 
     pub async fn replace_agent_queue(
@@ -3051,15 +3673,256 @@ impl PgStore {
                 row.id, row.agent_id.0, agent_id.0
             )));
         }
+        // Held through the commit and its recovery: see `QueueVersions`.
+        let queue_write = self.queue_versions.write_lock().await;
+        let write_id = uuid::Uuid::new_v4().to_string();
         let mut tx = self.begin_write().await?;
-        sqlx::query("DELETE FROM agent_queue WHERE tenant_id = $1 AND agent_id = $2")
-            .bind(self.tenant())
-            .bind(&agent_id.0)
-            .execute(&mut *tx)
+        let next = self
+            .bump_queue_version(&mut tx, agent_id, &write_id)
+            .await?;
+        let kept = self.without_revoked_instructions(&mut tx, rows).await?;
+        let rows = kept.as_deref().unwrap_or(rows);
+        self.delete_queue_rows(&mut tx, agent_id, rows).await?;
+        let stored = self.insert_queue_rows(&mut tx, agent_id, rows).await?;
+        self.commit_queue_write(
+            tx,
+            queue_write,
+            write_id,
+            vec![(agent_id.clone(), next, agent_queue_base(&stored))],
+        )
+        .await
+    }
+
+    pub async fn sync_agent_queue(
+        &self,
+        agent_id: &AgentId,
+        rows: &[AgentQueueRow],
+        claims: &[String],
+    ) -> Result<AgentQueueSync> {
+        self.sync_agent_queue_guarded(agent_id, rows, claims, None)
             .await
-            .map_err(db)?;
-        self.insert_queue_rows(&mut tx, agent_id, rows).await?;
+    }
+
+    pub async fn remove_from_agent_queue(
+        &self,
+        agent_id: &AgentId,
+        rows: &[AgentQueueRow],
+        removed: &[String],
+    ) -> Result<AgentQueueSync> {
+        self.write_agent_queue(agent_id, rows, removed, None, Removed::Deleted)
+            .await
+    }
+
+    /// [`Self::sync_agent_queue`], guarding `guard` (when given) in the
+    /// write transaction first: a lost lease fails with `LeaseLost` and
+    /// writes nothing.
+    pub async fn sync_agent_queue_guarded(
+        &self,
+        agent_id: &AgentId,
+        rows: &[AgentQueueRow],
+        claims: &[String],
+        guard: Option<&crate::lease_repo::Lease>,
+    ) -> Result<AgentQueueSync> {
+        self.write_agent_queue(agent_id, rows, claims, guard, Removed::Claimed)
+            .await
+    }
+
+    /// The write of [`Self::sync_agent_queue_guarded`] and
+    /// [`Self::remove_from_agent_queue`]: `taken` are ids the caller removed
+    /// from `rows`; those another process removed first come back lost, and
+    /// the rest are claimed or deleted as `removed` says.
+    async fn write_agent_queue(
+        &self,
+        agent_id: &AgentId,
+        rows: &[AgentQueueRow],
+        claims: &[String],
+        guard: Option<&crate::lease_repo::Lease>,
+        removed: Removed,
+    ) -> Result<AgentQueueSync> {
+        if let Some(row) = rows.iter().find(|r| r.agent_id != *agent_id) {
+            return Err(Error::Internal(format!(
+                "sync agent queue row {} belongs to agent {}, not {}",
+                row.id, row.agent_id.0, agent_id.0
+            )));
+        }
+        // Held through the commit and its recovery: see `QueueVersions`.
+        let queue_write = self.queue_versions.write_lock().await;
+        let write_id = uuid::Uuid::new_v4().to_string();
+        // The tenant writer lock orders this read-merge-write against every
+        // other process's queue write.
+        let mut tx = self.begin_write().await?;
+        if let Some(lease) = guard {
+            // Rolls back (drop) on `LeaseLost`: nothing is written and the
+            // seen version stays as it was.
+            self.guard_lease(&mut tx, lease).await?;
+        }
+        let seen = self.queue_versions.seen(agent_id);
+        let stored = self.stored_queue_state(&mut tx, agent_id).await?;
+        let mut sync = AgentQueueSync::default();
+        let next = match stored {
+            Some(state) if state.version != seen || state.expired_claims => {
+                let stored = self.agent_queue_rows_in(&mut tx, agent_id).await?;
+                let base = self.queue_versions.base(agent_id);
+                sync.lost = lost_agent_queue_claims(&base, &stored, claims);
+                let mut merged = merge_agent_queue(agent_id, &base, rows, &stored);
+                // Never rewrite a row another process is delivering.
+                let foreign = self.foreign_claimed_queue_ids(&mut tx, agent_id).await?;
+                merged.retain(|row| !foreign.contains(&row.id));
+                sync.merged = Some(merged);
+                Some(state.version + 1)
+            }
+            Some(state) => Some(state.version + 1),
+            None => None,
+        };
+        if let Some(next) = next {
+            self.set_queue_version(&mut tx, agent_id, next, &write_id)
+                .await?;
+        }
+        if let Some(kept) = self
+            .without_revoked_instructions(&mut tx, sync.merged.as_deref().unwrap_or(rows))
+            .await?
+        {
+            sync.merged = Some(kept);
+        }
+        // A taken id another process holds a live claim on is that
+        // process's delivery, whatever this process's view of the queue
+        // says (a merge of its own may have dropped the id from the base,
+        // so the base comparison above cannot see it): lost here.
+        if !claims.is_empty() {
+            let foreign = self.foreign_claimed_queue_ids(&mut tx, agent_id).await?;
+            // And one that is done: another process delivered or removed it.
+            let done = self.done_queue_ids(&mut tx, agent_id, claims).await?;
+            for id in claims {
+                if (foreign.contains(id) || done.contains(id)) && !sync.lost.contains(id) {
+                    sync.lost.push(id.clone());
+                }
+            }
+        }
+        if removed == Removed::Claimed {
+            let claimed: Vec<&str> = claims
+                .iter()
+                .filter(|id| !sync.lost.contains(id))
+                .map(String::as_str)
+                .collect();
+            self.claim_queue_rows(&mut tx, agent_id, &claimed).await?;
+        }
+        let written = sync.merged.as_deref().unwrap_or(rows);
+        self.delete_queue_rows(&mut tx, agent_id, written).await?;
+        let stored = self.insert_queue_rows(&mut tx, agent_id, written).await?;
+        if stored.len() != written.len() {
+            // Memory follows: the skipped entries are not this queue's.
+            sync.merged = Some(stored.clone());
+        }
+        if removed == Removed::Deleted {
+            let gone: Vec<String> = claims
+                .iter()
+                .filter(|id| !sync.lost.contains(id))
+                .cloned()
+                .collect();
+            self.mark_queue_done(&mut tx, agent_id, &gone).await?;
+        }
+        let base = agent_queue_base(&stored);
+        self.commit_queue_write(
+            tx,
+            queue_write,
+            write_id,
+            vec![(agent_id.clone(), next, base)],
+        )
+        .await?;
+        Ok(sync)
+    }
+
+    /// Takes this process's queue order tag from the tenant's counter, once
+    /// per process (every open of the tenant in it shares the tag): the
+    /// low bits of each queue submission order the process assigns, so two
+    /// processes of a tenant never assign the same order. A tag repeats
+    /// only after [`crate::QUEUE_ORDER_TAG_BITS`] worth of opens.
+    pub(super) async fn allocate_queue_order_tag_once(&self) -> Result<()> {
+        if self.tenant_state.queue_order_tag.get().is_some() {
+            return Ok(());
+        }
+        let mut tx = self.begin_write().await?;
+        let tag: i64 = sqlx::query_scalar(
+            "INSERT INTO queue_order_tag (tenant_id, last_tag) VALUES ($1, 1) \
+             ON CONFLICT (tenant_id) DO UPDATE SET last_tag = queue_order_tag.last_tag + 1 \
+             WHERE queue_order_tag.tenant_id = $1 \
+             RETURNING last_tag",
+        )
+        .bind(self.tenant())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        let mask = (1_u64 << crate::QUEUE_ORDER_TAG_BITS) - 1;
+        // A concurrent first open of the same process may have set it: one
+        // tag per process is enough, and the other is never used.
+        let _ = self
+            .tenant_state
+            .queue_order_tag
+            .set(u64::try_from(tag).unwrap_or_default() & mask);
+        Ok(())
+    }
+
+    /// This process's queue order tag, once allocated.
+    pub(crate) fn queue_order_tag(&self) -> Option<u64> {
+        self.tenant_state.queue_order_tag.get().copied()
+    }
+
+    pub async fn finish_agent_queue_claims(
+        &self,
+        agent_id: &AgentId,
+        ids: &[String],
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // Not a change to any process's queue view (a claimed row is in no
+        // one's queue while the claim lives), so no version moves.
+        let mut tx = self.begin_write().await?;
+        let finished: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM agent_queue WHERE tenant_id = $1 AND agent_id = $2 \
+             AND claim_token = $3 AND id = ANY($4) RETURNING id",
+        )
+        .bind(self.tenant())
+        .bind(&agent_id.0)
+        .bind(self.process_token())
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        // Delivered: no write stores these ids again, from any process.
+        self.mark_queue_done(&mut tx, agent_id, &finished).await?;
         tx.commit().await.map_err(db)
+    }
+
+    pub async fn refresh_agent_queue(
+        &self,
+        agent_id: &AgentId,
+        local: &[AgentQueueRow],
+    ) -> Result<Option<Vec<AgentQueueRow>>> {
+        // No write of this process is in flight while the view is replaced.
+        let _queue_write = self.queue_versions.write_lock().await;
+        let seen = self.queue_versions.seen(agent_id);
+        let mut tx = self.begin_read_snapshot().await?;
+        let Some(StoredQueueState {
+            version,
+            expired_claims,
+        }) = self.stored_queue_state(&mut tx, agent_id).await?
+        else {
+            tx.commit().await.map_err(db)?;
+            return Ok(None);
+        };
+        if version == seen && !expired_claims {
+            tx.commit().await.map_err(db)?;
+            return Ok(None);
+        }
+        let stored = self.agent_queue_rows_in(&mut tx, agent_id).await?;
+        tx.commit().await.map_err(db)?;
+        let base = self.queue_versions.base(agent_id);
+        let merged = merge_agent_queue(agent_id, &base, local, &stored);
+        self.queue_versions
+            .record(agent_id, version, agent_queue_base(&stored));
+        Ok(Some(merged))
     }
 
     pub async fn move_agent_queue(
@@ -3067,46 +3930,139 @@ impl PgStore {
         from: &AgentId,
         to: &AgentId,
         rows: &[AgentQueueRow],
-    ) -> Result<()> {
+        moved: &[String],
+        prepare: &(dyn Fn(&mut AgentQueueRow) + Send + Sync),
+    ) -> Result<AgentQueueSync> {
         if let Some(row) = rows.iter().find(|r| r.agent_id != *to) {
             return Err(Error::Internal(format!(
                 "move agent queue row {} belongs to agent {}, not {}",
                 row.id, row.agent_id.0, to.0
             )));
         }
+        if from == to {
+            return self.sync_agent_queue(to, rows, &[]).await;
+        }
+        // Held through the commit and its recovery: see `QueueVersions`.
+        let queue_write = self.queue_versions.write_lock().await;
+        let write_id = uuid::Uuid::new_v4().to_string();
+        // The tenant writer lock orders this read-merge-write against every
+        // other process's queue write, so nothing lands on either queue
+        // between the reads and the writes.
         let mut tx = self.begin_write().await?;
-        sqlx::query("DELETE FROM agent_queue WHERE tenant_id = $1 AND agent_id IN ($2, $3)")
-            .bind(self.tenant())
-            .bind(&from.0)
-            .bind(&to.0)
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
-        self.insert_queue_rows(&mut tx, to, rows).await?;
-        tx.commit().await.map_err(db)
+        let mut sync = AgentQueueSync::default();
+        // The source queue as stored: an entry this process moves that
+        // another process removed first (drained, cancelled) is lost, and an
+        // entry only the store holds (another process's enqueue) moves too.
+        let from_state = self.stored_queue_state(&mut tx, from).await?;
+        let source = self.agent_queue_rows_in(&mut tx, from).await?;
+        let source_base = self.queue_versions.base(from);
+        sync.lost = lost_agent_queue_claims(&source_base, &source, moved);
+        let mut local: Vec<AgentQueueRow> = rows
+            .iter()
+            .filter(|row| !sync.lost.contains(&row.id))
+            .cloned()
+            .collect();
+        for row in &source {
+            // Only entries this process never saw: one it saw and left out
+            // of `rows` is one it dropped.
+            if source_base.contains_key(&row.id) || local.iter().any(|r| r.id == row.id) {
+                continue;
+            }
+            let mut row = row.clone();
+            row.agent_id = to.clone();
+            prepare(&mut row);
+            local.push(row);
+        }
+        let to_state = self.stored_queue_state(&mut tx, to).await?;
+        let seen = self.queue_versions.seen(to);
+        let written = match to_state {
+            Some(state) if state.version != seen || state.expired_claims => {
+                let stored = self.agent_queue_rows_in(&mut tx, to).await?;
+                let mut merged =
+                    merge_agent_queue(to, &self.queue_versions.base(to), &local, &stored);
+                let foreign = self.foreign_claimed_queue_ids(&mut tx, to).await?;
+                merged.retain(|row| !foreign.contains(&row.id));
+                merged
+            }
+            _ => local,
+        };
+        // As every queue write: no revoked principal's instructions.
+        let written = self
+            .without_revoked_instructions(&mut tx, &written)
+            .await?
+            .unwrap_or(written);
+        if !same_queue_ids(&written, rows) {
+            sync.merged = Some(written.clone());
+        }
+        let from_next = from_state.map(|state| state.version + 1);
+        let to_next = to_state.map(|state| state.version + 1);
+        for (agent, next) in [(from, from_next), (to, to_next)] {
+            if let Some(next) = next {
+                self.set_queue_version(&mut tx, agent, next, &write_id)
+                    .await?;
+            }
+        }
+        // The source keeps only live claims (deliveries in progress).
+        self.delete_queue_rows(&mut tx, from, &[]).await?;
+        self.delete_queue_rows(&mut tx, to, &written).await?;
+        let stored = self.insert_queue_rows(&mut tx, to, &written).await?;
+        if stored.len() != written.len() {
+            sync.merged = Some(stored.clone());
+        }
+        let written = stored;
+        self.commit_queue_write(
+            tx,
+            queue_write,
+            write_id,
+            vec![
+                (from.clone(), from_next, AgentQueueBase::new()),
+                (to.clone(), to_next, agent_queue_base(&written)),
+            ],
+        )
+        .await?;
+        Ok(sync)
     }
 
     pub async fn load_all_agent_queues(&self) -> Result<Vec<AgentQueueRow>> {
-        let mut tx = self.begin().await?;
+        // Wait for this process's queue writes still committing on their own
+        // task (each holds the queue write lock until its commit and recovery
+        // finish), so the rows read here include them: the shutdown reconcile
+        // compares against this load and must not miss a commit landing later.
+        let _queue_write = self.queue_versions.write_lock().await;
+        // One snapshot: the versions adopted must be those of the rows read.
+        let mut tx = self.begin_read_snapshot().await?;
         let rows = sqlx::query(
             "SELECT q.id, q.agent_id COLLATE \"C\" AS agent_id, q.position, q.payload, q.created_at, \
-                    COALESCE(q.turn_id, q.id) AS turn_id \
+                    COALESCE(q.turn_id, q.id) AS turn_id, q.row_seq \
              FROM agent_queue q JOIN agent_session s ON s.tenant_id = $1 AND s.id = q.agent_id \
              WHERE q.tenant_id = $1 AND NOT EXISTS (SELECT 1 FROM agent_queue_admission d \
                  WHERE d.tenant_id = $1 AND d.id = q.id AND d.phase = 'completed') \
+             AND (q.claim_token IS NULL OR (q.claim_token <> $2 \
+                 AND q.claim_expires_at <= clock_timestamp())) \
              UNION ALL \
-             SELECT d.id, d.agent_id COLLATE \"C\", -1, d.payload, d.created_at, d.turn_id \
+             SELECT d.id, d.agent_id COLLATE \"C\", -1, d.payload, d.created_at, d.turn_id, d.row_seq \
              FROM agent_queue_admission d JOIN agent_session a ON a.tenant_id = $1 AND a.id = d.agent_id \
              WHERE d.tenant_id = $1 AND d.phase <> 'completed' AND NOT EXISTS (SELECT 1 \
                  FROM agent_queue q WHERE q.tenant_id = $1 AND q.id = d.id) \
-             ORDER BY agent_id, position",
+             ORDER BY agent_id, position, row_seq",
+        )
+        .bind(self.tenant())
+        .bind(self.process_token())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        // The versions this load saw, in the same snapshot: adopted on the
+        // process's first load only (see `QueueVersions`).
+        let versions: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT agent_id, version FROM agent_queue_version WHERE tenant_id = $1",
         )
         .bind(self.tenant())
         .fetch_all(&mut *tx)
         .await
         .map_err(db)?;
         tx.commit().await.map_err(db)?;
-        rows.iter()
+        let rows = rows
+            .iter()
             .map(|row| {
                 let payload_raw: String = col(row, "payload")?;
                 Ok(AgentQueueRow {
@@ -3118,7 +4074,24 @@ impl PgStore {
                     turn_id: col(row, "turn_id")?,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        // The base of each agent is its `agent_queue` rows (admission rows,
+        // position -1, are not stored there).
+        let mut bases: HashMap<String, Vec<AgentQueueRow>> = HashMap::new();
+        for row in rows.iter().filter(|row| row.position >= 0) {
+            bases
+                .entry(row.agent_id.0.clone())
+                .or_default()
+                .push(row.clone());
+        }
+        self.queue_versions.adopt_once(
+            versions,
+            bases
+                .into_iter()
+                .map(|(agent, rows)| (agent, agent_queue_base(&rows)))
+                .collect(),
+        );
+        Ok(rows)
     }
 
     // ---- task agent links -------------------------------------------------------
@@ -3312,22 +4285,50 @@ impl PgStore {
         parent_agent_id: &AgentId,
         child_agent_id: &AgentId,
         delivered_at: &str,
+        advised_prs: &[String],
     ) -> Result<()> {
         let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO advisory_wake_delivery \
-             (tenant_id, parent_agent_id, child_agent_id, delivered_at) VALUES ($1, $2, $3, $4) \
+             (tenant_id, parent_agent_id, child_agent_id, delivered_at, advised_prs) \
+             VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT (tenant_id, parent_agent_id, child_agent_id) DO UPDATE SET \
-             delivered_at = excluded.delivered_at",
+             delivered_at = excluded.delivered_at, \
+             advised_prs = excluded.advised_prs",
         )
         .bind(self.tenant())
         .bind(&parent_agent_id.0)
         .bind(&child_agent_id.0)
         .bind(delivered_at)
+        .bind(crate::advisory_wake_delivery_repo::encode_advised_prs(
+            advised_prs,
+        ))
         .execute(&mut *tx)
         .await
         .map_err(db)?;
         tx.commit().await.map_err(db)
+    }
+
+    pub async fn get_advisory_wake_delivery(
+        &self,
+        parent_agent_id: &AgentId,
+        child_agent_id: &AgentId,
+    ) -> Result<Option<crate::AdvisoryWakeDelivery>> {
+        let mut tx = self.begin().await?;
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT advised_prs FROM advisory_wake_delivery \
+             WHERE tenant_id = $1 AND parent_agent_id = $2 AND child_agent_id = $3",
+        )
+        .bind(self.tenant())
+        .bind(&parent_agent_id.0)
+        .bind(&child_agent_id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(row.map(|(raw,)| crate::AdvisoryWakeDelivery {
+            advised_prs: crate::advisory_wake_delivery_repo::decode_advised_prs(raw.as_deref()),
+        }))
     }
 
     pub async fn has_advisory_wake_delivery(
@@ -3456,7 +4457,13 @@ impl PgStore {
         if session.trim().is_empty() || session.len() > 256 || session.contains('\0') {
             return Err(unavailable());
         }
-        let mut tx = self.begin().await.map_err(|_| unavailable())?;
+        // The enrollment and the private-session check come from one
+        // snapshot: an enrollment written in between must not turn "none"
+        // into "unavailable".
+        let mut tx = self
+            .begin_read_snapshot()
+            .await
+            .map_err(|_| unavailable())?;
         let row: Option<(String, i64)> = sqlx::query_as(
             "SELECT e.owner_key, e.version FROM review_context_enrollment e \
              JOIN agent_session s ON s.tenant_id = $1 AND s.id = e.agent_id \
@@ -3471,6 +4478,7 @@ impl PgStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|_| unavailable())?;
+        super::read_seam::probe::between(self.tenant(), "get_review_context_enrollment").await;
         let Some((key, version)) = row else {
             let private: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM review_context_private_family \
@@ -3664,6 +4672,9 @@ impl PreparedPgMonitorMessage {
 }
 
 impl PgStore {
+    /// A bounded, resumable delete (see `purge`): a short transaction
+    /// records it, bounded batches drain the agent's heavy children, and one
+    /// final transaction deletes the rest, the session row and the record.
     pub async fn delete_agent_session(
         &self,
         workspace_id: &WorkspaceId,
@@ -3682,13 +4693,40 @@ impl PgStore {
         .await
         .map_err(db)?;
         if !exists {
+            // A record a stopped delete left has nothing more to do.
+            super::purge::clear_agent_purge(&mut tx, self.tenant(), workspace_id, id).await?;
+            tx.commit().await.map_err(db)?;
             return Ok(false);
         }
         lifecycle.begin(&[crate::RepositoryLifecycleKey::Agent(id.clone())])?;
-        let removed = delete_session_rows(&mut tx, self.tenant(), workspace_id, id, true).await?;
+        super::purge::record_purge(
+            &mut tx,
+            self.tenant(),
+            super::purge::PurgeKind::Agent,
+            workspace_id,
+            Some(id),
+        )
+        .await?;
         tx.commit().await.map_err(db)?;
-        lifecycle.settle_after_retirement().await?;
-        Ok(removed > 0)
+        // As on SQLite, the bounded sweep does not hold lifecycle
+        // serialization; the bracket stays owned through completion.
+        lifecycle.release_serialization();
+        // A recorded purge finishes even if the caller is cancelled.
+        let store = self.clone();
+        let workspace_id = workspace_id.clone();
+        let id = id.clone();
+        intent_core::caller::spawn_with_current_caller(async move {
+            store.purge_agent_children(&id).await?;
+            let mut tx = store.begin_write().await?;
+            let removed =
+                delete_session_rows(&mut tx, store.tenant(), &workspace_id, &id, true).await?;
+            super::purge::clear_agent_purge(&mut tx, store.tenant(), &workspace_id, &id).await?;
+            tx.commit().await.map_err(db)?;
+            lifecycle.settle_after_retirement().await?;
+            Ok(removed > 0)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("delete agent task failed: {e}")))?
     }
 
     pub async fn prepare_monitor_message(
@@ -3733,5 +4771,143 @@ impl PgStore {
             workspace_id: monitor.workspace_id.clone(),
             envelope_sha256,
         }))
+    }
+}
+
+/// The principal a queued instruction came from
+/// (`messageMetadata.fromPrincipalId`), as the removal sweep reads it.
+fn instruction_author(row: &AgentQueueRow) -> Option<&str> {
+    row.payload
+        .get("messageMetadata")?
+        .get("fromPrincipalId")?
+        .as_str()
+}
+
+/// The queue version this process last loaded or wrote, per agent, shared by
+/// every store of the tenant in the process (`tenant_registry`), like the
+/// note lanes. A queue replace compares the stored version with it (batch G
+/// 2e): equal means no other process wrote the queue since, so this
+/// process's in-memory queue, which is the source of truth, may replace it.
+/// An agent this process never saw counts as version 0 (never persisted).
+///
+/// Only the process's first `load_all_agent_queues` (startup rehydrate,
+/// before its queues exist in memory) adopts the stored versions. A later
+/// load (the shutdown reconcile) leaves them alone: adopting another
+/// process's newer version there would let this process's older in-memory
+/// queue replace it.
+///
+/// Queue writes of one process also take its `write_lock` for the whole
+/// write, commit and commit-error recovery, so the recovery never sees
+/// another of this process's writes.
+#[derive(Clone, Default)]
+pub(crate) struct QueueVersions {
+    map: std::sync::Arc<std::sync::Mutex<VersionMap>>,
+    write_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Default)]
+struct VersionMap {
+    loaded: bool,
+    versions: HashMap<String, i64>,
+    /// The queue as of `versions` (what this process last read or wrote),
+    /// the base of [`merge_agent_queue`]. Missing means empty.
+    bases: HashMap<String, AgentQueueBase>,
+}
+
+/// One agent's queue write: the agent, its new version (`None` when it has
+/// no session row) and the queue written.
+pub(super) type QueueBump = (AgentId, Option<i64>, AgentQueueBase);
+
+/// What a queue write does with the ids its caller took out of the queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removed {
+    /// A drain: the rows stay stored, claimed, until the delivery is done.
+    Claimed,
+    /// A removal (a cancel): the rows are deleted.
+    Deleted,
+}
+
+/// Whether two queues hold the same ids in the same order.
+fn same_queue_ids(a: &[AgentQueueRow], b: &[AgentQueueRow]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.id == b.id)
+}
+
+/// An agent's stored queue version, and whether another process's claim on
+/// one of its rows expired since (the entry is queued again with no version
+/// change, so the rows must be read).
+#[derive(Clone, Copy)]
+struct StoredQueueState {
+    version: i64,
+    expired_claims: bool,
+}
+
+impl QueueVersions {
+    fn map(&self) -> std::sync::MutexGuard<'_, VersionMap> {
+        // Every update is a single insert or a whole replace, so a poisoned
+        // map is still consistent.
+        self.map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) async fn write_lock(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        intent_core::request_scope::owner_local("queue_versions.write_lock");
+        std::sync::Arc::clone(&self.write_lock).lock_owned().await
+    }
+
+    fn seen(&self, agent_id: &AgentId) -> i64 {
+        self.map().versions.get(&agent_id.0).copied().unwrap_or(0)
+    }
+
+    fn base(&self, agent_id: &AgentId) -> AgentQueueBase {
+        self.map()
+            .bases
+            .get(&agent_id.0)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn snapshot(&self, agent_id: &AgentId) -> (i64, Option<AgentQueueBase>) {
+        let map = self.map();
+        (
+            map.versions.get(&agent_id.0).copied().unwrap_or(0),
+            map.bases.get(&agent_id.0).cloned(),
+        )
+    }
+
+    fn record(&self, agent_id: &AgentId, version: i64, base: AgentQueueBase) {
+        let mut map = self.map();
+        map.versions.insert(agent_id.0.clone(), version);
+        map.bases.insert(agent_id.0.clone(), base);
+    }
+
+    fn restore(&self, agent_id: &AgentId, version: i64, base: Option<AgentQueueBase>) {
+        let mut map = self.map();
+        map.versions.insert(agent_id.0.clone(), version);
+        match base {
+            Some(base) => map.bases.insert(agent_id.0.clone(), base),
+            None => map.bases.remove(&agent_id.0),
+        };
+    }
+
+    /// Adopts the stored versions, and the queues read with them, on the
+    /// process's first load only.
+    fn adopt_once(&self, versions: Vec<(String, i64)>, bases: HashMap<String, AgentQueueBase>) {
+        let mut map = self.map();
+        if map.loaded {
+            return;
+        }
+        map.loaded = true;
+        for (agent, version) in versions {
+            map.versions.entry(agent).or_insert(version);
+        }
+        for (agent, base) in bases {
+            map.bases.entry(agent).or_insert(base);
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.map, &other.map)
     }
 }

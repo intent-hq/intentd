@@ -1010,15 +1010,39 @@ async fn prompt_turn_streams_events_and_accumulates() {
         json!("Hello world"),
         "terminal stream:end carries the final preview from the full turn text"
     );
-    // Normal `end_turn` endings stay metadata-free: no `finishReason` on the
-    // terminal stream:end and no metadata on the persisted assistant row.
+    // Normal `end_turn` endings carry no `finishReason`; the row carries only
+    // the turn's wall-clock window (PROTOCOL §7.4).
     assert!(
         end.data.get("finishReason").is_none(),
         "finishReason omitted on a normal end_turn ending"
     );
-    assert!(
-        messages[0].metadata.is_none(),
-        "no row metadata on a normal end_turn ending"
+    assert_turn_timing(&messages[0]);
+    let metadata = messages[0].metadata.as_ref().expect("row metadata");
+    assert_eq!(
+        metadata.as_object().map(serde_json::Map::len),
+        Some(2),
+        "only the turn timing on a normal end_turn ending: {metadata}"
+    );
+}
+
+/// The turn's wall-clock window (PROTOCOL §7.4): `turnStartedAt` ≤
+/// `turnEndedAt`, both RFC 3339, and the end is the row's own timestamp.
+fn assert_turn_timing(message: &intent_core::AgentMessage) {
+    let metadata = message.metadata.as_ref().expect("row metadata");
+    let parse = |key: &str| {
+        let raw = metadata[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("{key} is a string: {metadata}"));
+        ::time::OffsetDateTime::parse(raw, &::time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|e| panic!("{key} is RFC 3339 ({raw}): {e}"))
+    };
+    let started = parse("turnStartedAt");
+    let ended = parse("turnEndedAt");
+    assert!(started <= ended, "turn starts before it ends: {metadata}");
+    assert_eq!(
+        metadata["turnEndedAt"],
+        json!(message.created_at),
+        "the turn ends when its row persists"
     );
 }
 
@@ -1072,6 +1096,7 @@ async fn abnormal_stop_reason_persists_finish_reason_on_row_and_stream_end() {
         messages[0].metadata.as_ref().expect("row metadata")["finishReason"],
         json!("refusal")
     );
+    assert_turn_timing(&messages[0]);
 
     // The terminal stream:end carries the same finishReason live.
     let end = events
@@ -3224,12 +3249,7 @@ async fn old_answer_cannot_clear_newer_pending_marker() {
                 .await
         })
     };
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("old answer reached clear window");
+    park.point.wait_reached().await;
 
     let newer = services
         .agent_append_message_op(
@@ -3241,7 +3261,7 @@ async fn old_answer_cannot_clear_newer_pending_marker() {
         .await
         .expect("append question B");
     let newer_id = newer["message"]["id"].as_str().unwrap().to_string();
-    park.release.notify_waiters();
+    park.point.release();
     answering
         .await
         .unwrap()
@@ -3277,12 +3297,7 @@ async fn older_question_completion_cannot_overwrite_newer_marker() {
                 .await
         })
     };
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("older question reached marker window");
+    park.point.wait_reached().await;
 
     let newer = services
         .agent_append_message_op(
@@ -3294,7 +3309,7 @@ async fn older_question_completion_cannot_overwrite_newer_marker() {
         .await
         .expect("append newer question");
     let newer_id = newer["message"]["id"].as_str().unwrap().to_string();
-    park.release.notify_waiters();
+    park.point.release();
     older
         .await
         .unwrap()
@@ -3330,12 +3345,7 @@ async fn delayed_question_set_cannot_resurrect_answered_marker() {
                 .await
         })
     };
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("question reached the pre-lock marker window");
+    park.point.wait_reached().await;
 
     let question = bus
         .store()
@@ -3365,7 +3375,7 @@ async fn delayed_question_set_cannot_resurrect_answered_marker() {
         None
     );
 
-    park.release.notify_waiters();
+    park.point.release();
     let asked = asking
         .await
         .expect("question task joins")
@@ -6185,7 +6195,9 @@ async fn suspend_late_enrollment_persists_after_early_close() {
             &agent_id,
             &workspace_id,
             uuid::Uuid::new_v4().to_string(),
+            now_iso(),
             vec![json!({"type":"text","text":"retained partial"})],
+            super::ToolTallyCell::default(),
             None,
             intent_acp::AcpError::Transport("Connection reset by peer".into()),
         )
@@ -8454,6 +8466,32 @@ async fn empty_harness_wake_keeps_stall_blocker_and_nonempty_wake_clears_it() {
     );
 }
 
+/// A harness wake turn's row carries the §7.4 turn window like a prompt turn's.
+#[tokio::test]
+async fn harness_wake_row_carries_the_turn_window() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let (_tx, mut notifications) = mpsc::unbounded_channel();
+    services
+        .run_harness_wake_turn(
+            &mut notifications,
+            message_note("back to work"),
+            &agent_id,
+            &workspace_id,
+            Duration::ZERO,
+        )
+        .await;
+    let messages = services
+        .store
+        .get_agent_messages(&agent_id, None)
+        .await
+        .expect("read messages");
+    let row = messages
+        .iter()
+        .find(|m| m.role == "assistant")
+        .expect("wake turn persisted an assistant row");
+    assert_turn_timing(row);
+}
+
 /// intent-hq/intent#7182 review: a clear cancelled mid-flight (here while
 /// waiting on the attention gate) loses nothing — recognition reads the
 /// persisted row, so the next successful turn still clears the blocker.
@@ -9810,7 +9848,7 @@ async fn pinned_live_turn_survives_the_guard_drop_until_the_interrupt_flush_clea
     {
         // Mid-turn: the worker holds the guard, the slot carries the partial
         // content.
-        let _guard = services.begin_live_turn(&agent_id, "m1");
+        let _guard = services.begin_live_turn(&agent_id, "m1", &now_iso());
         services.set_live_turn(&agent_id, "m1", blocks.clone());
         // The teardown path pins the slot, then aborts the worker — which
         // drops the guard, as this scope end does.
@@ -9861,7 +9899,7 @@ async fn unpinned_live_turn_slot_still_clears_on_the_guard_drop() {
 
     let (_tmp, services, _bus, agent_id, _ws) = setup().await;
     {
-        let _guard = services.begin_live_turn(&agent_id, "m1");
+        let _guard = services.begin_live_turn(&agent_id, "m1", &now_iso());
         services.set_live_turn(&agent_id, "m1", partial_blocks());
         assert!(
             services.agent_live_turn(agent_id.clone()).is_some(),
@@ -9893,7 +9931,7 @@ async fn interrupt_flush_releases_the_pin_when_the_worker_already_persisted_the_
     ]);
 
     {
-        let _guard = services.begin_live_turn(&agent_id, "m1");
+        let _guard = services.begin_live_turn(&agent_id, "m1", &now_iso());
         services.set_live_turn(&agent_id, "m1", partial_blocks());
         assert!(
             services.live_turn(&agent_id).is_some(),
@@ -9962,7 +10000,7 @@ async fn interrupt_flush_persists_the_update_routed_after_the_pin() {
 
     {
         // Mid-turn: the worker holds the guard and streams the first chunk.
-        let _guard = services.begin_live_turn(&agent_id, "m1");
+        let _guard = services.begin_live_turn(&agent_id, "m1", &now_iso());
         services
             .route_notification(
                 &chunk("I'll run "),
@@ -10039,7 +10077,7 @@ async fn zero_output_completion_in_the_abort_gap_still_flushes_a_marker_row() {
 
     {
         // Mid-turn: a slot is open but nothing has streamed into it yet.
-        let _guard = services.begin_live_turn(&agent_id, "m1");
+        let _guard = services.begin_live_turn(&agent_id, "m1", &now_iso());
         // The teardown path pins the slot…
         assert!(
             services.live_turn(&agent_id).is_some(),
@@ -10207,10 +10245,14 @@ async fn suspend_enrollment_flush_leaves_a_foreign_pin_to_its_teardown() {
         message_id: "m1".to_string(),
         blocks: partial_blocks(),
         final_text_block_open: false,
+        started_at: "2026-01-01T00:00:00Z".to_string(),
         last_activity_at: "2026-01-01T00:00:00Z".to_string(),
         last_activity_emit: None,
         flush_pending: false,
         flush_failed: false,
+        pending_prefix: None,
+        tool_tally: super::ToolTallyCell::default(),
+        held_text: None,
     };
     let enrolled = services
         .flush_partial_turn_on_interruption(
@@ -10302,10 +10344,14 @@ async fn interrupt_flush_records_pending_proposals_from_the_partial_tail() {
         message_id: "m1".to_string(),
         blocks,
         final_text_block_open: false,
+        started_at: "2026-01-01T00:00:00Z".to_string(),
         last_activity_at: "2026-01-01T00:00:00Z".to_string(),
         last_activity_emit: None,
         flush_pending: false,
         flush_failed: false,
+        pending_prefix: None,
+        tool_tally: super::ToolTallyCell::default(),
+        held_text: None,
     };
     let flushed = services
         .flush_partial_turn_on_interruption(
@@ -10338,6 +10384,50 @@ async fn interrupt_flush_records_pending_proposals_from_the_partial_tail() {
     );
 }
 
+/// An interrupted turn's row keeps the turn's real start (when its live slot
+/// opened), not the flush time, so a stopped turn reports how long it ran
+/// (PROTOCOL §7.4).
+#[tokio::test]
+async fn interrupt_flush_stamps_the_turn_window_from_the_live_slot() {
+    let (_tmp, services, _bus, agent_id, _ws) = setup().await;
+    let live = super::LiveTurn {
+        message_id: "m1".to_string(),
+        blocks: partial_blocks(),
+        final_text_block_open: false,
+        started_at: "2026-01-01T00:00:00Z".to_string(),
+        last_activity_at: "2026-01-01T00:00:05Z".to_string(),
+        last_activity_emit: None,
+        flush_pending: false,
+        flush_failed: false,
+        pending_prefix: None,
+        tool_tally: super::ToolTallyCell::default(),
+        held_text: None,
+    };
+    let flushed = services
+        .flush_partial_turn_on_interruption(
+            &agent_id,
+            live,
+            super::InterruptReason::UserStop,
+            None,
+            true,
+        )
+        .await;
+    assert_eq!(
+        flushed,
+        super::InterruptFlushOutcome::Appended("m1".to_string())
+    );
+
+    let messages = services
+        .store
+        .get_agent_messages(&agent_id, None)
+        .await
+        .expect("read messages");
+    let metadata = messages[0].metadata.as_ref().expect("row metadata");
+    assert_eq!(metadata["interruptReason"], json!("user_stop"));
+    assert_eq!(metadata["turnStartedAt"], json!("2026-01-01T00:00:00Z"));
+    assert_turn_timing(&messages[0]);
+}
+
 /// The abandoned mark must not widen either pin-respecting clear
 /// ([`LiveTurn::flush_failed`]'s contract): the aborted worker's
 /// [`LiveTurnGuard`] drop can run AFTER the flush gave up — `worker.abort()`
@@ -10354,7 +10444,7 @@ async fn abandoned_slot_survives_guard_drop_and_turn_end_clear() {
     // store error that drives the give-up arm.
     let agent_id = AgentId::from("agent-abandoned");
 
-    let guard = services.begin_live_turn(&agent_id, "m-abandoned");
+    let guard = services.begin_live_turn(&agent_id, "m-abandoned", &now_iso());
     services.set_live_turn(&agent_id, "m-abandoned", partial_blocks());
     services.pin_live_turn(&agent_id);
     let flushed = services
@@ -11409,7 +11499,10 @@ fn claude_expired_oauth_maps_startup_errors_to_login_remedy() {
             "{context}: {}",
             crate::provider_auth::not_authenticated_message("claude-code")
         );
-        assert!(expected.contains("claude auth login"), "{expected}");
+        assert!(
+            expected.contains(&intent_providers::login_command("claude-code")),
+            "{expected}"
+        );
         assert!(
             matches!(mapped, intent_core::Error::InvalidParams(ref message) if message == &expected),
             "{mapped:?}"
@@ -11540,10 +11633,10 @@ fn prompt_auth_required_turn_error_matches_mapped_shape() {
     let disabled = crate::agent_ops::ensure_provider_enabled(
         "session/prompt",
         "codex",
-        Some(&std::collections::BTreeMap::from([(
-            "codex".to_string(),
-            false,
-        )])),
+        crate::provider_enablement::ProviderEnablement::saved_for_test(
+            &std::collections::BTreeMap::from([("codex".to_string(), false)]),
+            None,
+        ),
     )
     .expect_err("codex disabled");
     assert!(
@@ -11597,6 +11690,13 @@ fn load_auth_required_error_matches_mapped_shape() {
             "{id}"
         );
     }
+    // An agent reopened with `session/resume` (dsh) maps the same way.
+    let msg = format!(
+        "session/resume: {}",
+        crate::provider_auth::not_authenticated_message("dsh")
+    );
+    assert!(msg.starts_with(super::RESUME_AUTH_REQUIRED_PREFIX), "{msg}");
+    assert!(super::load_auth_required_error(&Error::InvalidParams(msg)));
     // Ordinary load failures (the Internal wrapper) and other InvalidParams
     // shapes never classify — start_session still falls through to recreate.
     for err in [
@@ -12341,4 +12441,908 @@ mod profile_native_session_tests {
             assert!(!p.resumes().await, "{base}: no recorded settings, no load");
         }
     }
+}
+
+/// Usage stats (§5.36): a tool call counts once, at its first terminal
+/// status. Repeated terminal updates, `error` then `completed`, and calls
+/// still open at turn end never add to the tally.
+#[tokio::test]
+async fn tool_call_tally_counts_each_call_once_at_first_terminal_status() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let mut transcript = super::Transcript::new("m1".to_string());
+    let updates = [
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "ok", "title": "Read",
+                "kind": "read", "status": "in_progress" }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "ok", "status": "completed" }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "ok", "status": "completed" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "bad", "title": "Bash",
+                "kind": "execute", "status": "in_progress" }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "bad", "status": "failed" }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "bad", "status": "completed" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "instant", "title": "Glob",
+                "kind": "search", "status": "completed" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "open", "title": "Bash",
+                "kind": "execute", "status": "in_progress" }),
+    ];
+    for update in &updates {
+        services
+            .route_notification(
+                &tool_call_notification(update),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+    }
+    assert_eq!(
+        transcript.tool_tally.peek(),
+        super::ToolCallTally {
+            total: 3,
+            failed: 1,
+            ..Default::default()
+        }
+    );
+}
+
+/// Usage stats (§5.36, Code written card): the lines an agent's own edit
+/// tools change are read from the tool call's `diff` content, as
+/// claude-agent-acp sends it — a snippet diff at `tool_call`, then the
+/// post-tool hunks (with context) that replace it, possibly after the
+/// `completed` status. Each succeeded call counts its latest diff once; a
+/// text-only replacement (a Write over a file too large to diff) clears the
+/// optimistic creation diff; a failed call and a call still open at turn
+/// end count nothing.
+#[tokio::test]
+async fn tool_call_tally_counts_lines_from_edit_diffs() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let mut transcript = super::Transcript::new("m1".to_string());
+    let diff = |old: Option<&str>, new: &str| json!([{ "type": "diff", "path": "/w/a.rs", "oldText": old, "newText": new }]);
+    let updates = [
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "edit", "title": "Edit a.rs",
+                "kind": "edit", "status": "pending", "content": diff(Some("a\nb"), "A\nB") }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "edit", "status": "completed" }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "edit",
+                "content": diff(Some("ctx\na\nb\nctx\na\nb"), "ctx\nA\nB\nctx\nA\nB") }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "edit", "status": "completed",
+                "content": diff(Some("ctx\na\nb\nctx\na\nb"), "ctx\nA\nB\nctx\nA\nB") }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "write", "title": "Write b.rs",
+                "kind": "edit", "status": "pending", "content": diff(None, "1\n2\n3") }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "write", "status": "completed" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "big", "title": "Write big.rs",
+                "kind": "edit", "status": "pending", "content": diff(None, "1\n2\n3\n4\n5") }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "big", "status": "completed",
+                "content": [{ "type": "content", "content": { "type": "text",
+                              "text": "Updated big.rs (previous content too large to diff)" } }] }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "denied", "title": "Edit c.rs",
+                "kind": "edit", "status": "pending", "content": diff(Some("x"), "y\nz") }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "denied", "status": "failed" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "open", "title": "Edit d.rs",
+                "kind": "edit", "status": "pending", "content": diff(None, "q") }),
+    ];
+    for update in &updates {
+        services
+            .route_notification(
+                &tool_call_notification(update),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+    }
+    assert_eq!(
+        transcript.tool_tally.peek(),
+        super::ToolCallTally {
+            total: 4,
+            failed: 1,
+            lines_added: 4 + 3,
+            lines_deleted: 4,
+        }
+    );
+}
+
+/// Usage stats (§5.36): an agent stopped (or preempted) while its prompt is
+/// still pending loses its worker — and with it the turn `Transcript` — so
+/// the terminal tool-call tally rides the live-turn slot and is recorded by
+/// the interrupt flush that persists the interrupted row. It counts exactly
+/// once: a second flush of the same turn (the suspend enrollment racing a
+/// teardown) adds nothing, and a cancelled turn adds no run or run time.
+#[tokio::test]
+async fn interrupted_turn_records_its_tool_tally_exactly_once() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let mut transcript = super::Transcript::new("m-stop".to_string());
+    for update in [
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "ok", "title": "Read",
+                "kind": "read", "status": "completed" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "bad", "title": "Bash",
+                "kind": "execute", "status": "failed" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "open", "title": "Bash",
+                "kind": "execute", "status": "in_progress" }),
+    ] {
+        services
+            .route_notification(
+                &tool_call_notification(&update),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+    }
+    services.set_live_turn(&agent_id, "m-stop", Vec::new());
+    services.update_live_turn(&agent_id, &transcript);
+    services.pin_live_turn(&agent_id);
+    // The worker is gone; only the pinned slot remains.
+    drop(transcript);
+
+    // A suspend enrollment flushing the same turn first, then the teardown.
+    let enrolled = services
+        .flush_partial_turn_on_interruption(
+            &agent_id,
+            services.live_turn(&agent_id).expect("pinned slot"),
+            super::InterruptReason::SystemSuspend,
+            None,
+            false,
+        )
+        .await;
+    assert_eq!(
+        enrolled,
+        super::InterruptFlushOutcome::Appended("m-stop".to_string())
+    );
+    services
+        .flush_pinned_turn_on_interruption(&agent_id, super::InterruptReason::UserStop, None)
+        .await
+        .expect("pinned slot flushed");
+    services.store_tasks.drain_finite().await;
+
+    let rows = services
+        .store()
+        .list_usage_stats_hourly()
+        .await
+        .expect("rows");
+    let sum = |f: fn(&intent_store::UsageStatsRow) -> u64| rows.iter().map(f).sum::<u64>();
+    assert_eq!(sum(|r| r.tool_calls), 2, "counted once, open call excluded");
+    assert_eq!(sum(|r| r.tool_calls_failed), 1);
+    assert_eq!(sum(|r| r.runs), 0, "a cancelled turn is not a run");
+    assert_eq!(sum(|r| r.total_run_ms), 0);
+}
+
+/// Usage stats (§5.36): a wake turn schedules its tools-only write before
+/// it appends the envelope. A stop that aborts the worker in that gap must
+/// not let the interrupt flush record the same tally again — scheduling
+/// the write consumes the live slot's tally.
+#[tokio::test]
+async fn wake_writer_consumes_the_tally_before_an_interrupt_flush() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let mut transcript = super::Transcript::new("m-wake".to_string());
+    for update in [
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "ok", "title": "Read",
+                "kind": "read", "status": "completed" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "bad", "title": "Bash",
+                "kind": "execute", "status": "failed" }),
+    ] {
+        services
+            .route_notification(
+                &tool_call_notification(&update),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+    }
+    services.set_live_turn(&agent_id, "m-wake", Vec::new());
+    services.update_live_turn(&agent_id, &transcript);
+    // The wake worker schedules its write, then is aborted before it
+    // appends the envelope; a stop flushes the pinned slot.
+    services.flush_tool_tally_detached(&agent_id, &workspace_id, transcript.tool_tally.claim());
+    drop(transcript);
+    services.pin_live_turn(&agent_id);
+    services
+        .flush_pinned_turn_on_interruption(&agent_id, super::InterruptReason::UserStop, None)
+        .await
+        .expect("pinned slot flushed");
+    services.store_tasks.drain_finite().await;
+
+    let rows = services
+        .store()
+        .list_usage_stats_hourly()
+        .await
+        .expect("rows");
+    let sum = |f: fn(&intent_store::UsageStatsRow) -> u64| rows.iter().map(f).sum::<u64>();
+    assert_eq!(sum(|r| r.tool_calls), 2, "one tally, not two");
+    assert_eq!(sum(|r| r.tool_calls_failed), 1);
+    assert_eq!(sum(|r| r.runs), 0);
+    assert_eq!(sum(|r| r.total_run_ms), 0);
+}
+
+/// Usage stats (§5.36): the concurrent overlap — a stop snapshots the live
+/// slot (nonzero tally) BEFORE a still-running wake schedules its writer,
+/// then wins the envelope append. Both writers claim the one tally from the
+/// slot atomically, so only the first claim records it.
+#[tokio::test]
+async fn interrupt_snapshot_before_wake_claim_records_one_tally() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let mut transcript = super::Transcript::new("m-race".to_string());
+    for update in [
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "ok", "title": "Read",
+                "kind": "read", "status": "completed" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "bad", "title": "Bash",
+                "kind": "execute", "status": "failed" }),
+    ] {
+        services
+            .route_notification(
+                &tool_call_notification(&update),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+    }
+    services.set_live_turn(&agent_id, "m-race", Vec::new());
+    services.update_live_turn(&agent_id, &transcript);
+    services.pin_live_turn(&agent_id);
+    // The stop copies the slot (tally included) first…
+    let snapshot = services.live_turn(&agent_id).expect("pinned slot");
+    assert_eq!(snapshot.tool_tally.peek().total, 2);
+    // …the aborted wake still finishes scheduling its writer…
+    services.flush_tool_tally_detached(&agent_id, &workspace_id, transcript.tool_tally.claim());
+    drop(transcript);
+    // …then the stop appends the row with its earlier copy.
+    let outcome = services
+        .flush_partial_turn_on_interruption(
+            &agent_id,
+            snapshot,
+            super::InterruptReason::UserStop,
+            None,
+            true,
+        )
+        .await;
+    assert_eq!(
+        outcome,
+        super::InterruptFlushOutcome::Appended("m-race".to_string())
+    );
+    services.store_tasks.drain_finite().await;
+
+    let rows = services
+        .store()
+        .list_usage_stats_hourly()
+        .await
+        .expect("rows");
+    let sum = |f: fn(&intent_store::UsageStatsRow) -> u64| rows.iter().map(f).sum::<u64>();
+    assert_eq!(sum(|r| r.tool_calls), 2, "one claim, not two writes");
+    assert_eq!(sum(|r| r.tool_calls_failed), 1);
+    assert_eq!(sum(|r| r.runs), 0);
+}
+
+/// Usage stats (§5.36): the reverse cleanup order — the stop appends the
+/// interrupted row, claims the tally and removes the live slot BEFORE the
+/// already-running wake reaches its writer. The claim lives in a per-turn
+/// cell shared by the transcript and the slot, so it survives the slot's
+/// removal and the wake's late claim takes nothing.
+#[tokio::test]
+async fn interrupt_claim_and_cleanup_before_wake_claim_records_one_tally() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let mut transcript = super::Transcript::new("m-rev".to_string());
+    for update in [
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "ok", "title": "Read",
+                "kind": "read", "status": "completed" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "bad", "title": "Bash",
+                "kind": "execute", "status": "failed" }),
+    ] {
+        services
+            .route_notification(
+                &tool_call_notification(&update),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+    }
+    services.set_live_turn(&agent_id, "m-rev", Vec::new());
+    services.update_live_turn(&agent_id, &transcript);
+    services.pin_live_turn(&agent_id);
+    // The stop flushes first: appends, claims, and removes the slot.
+    services
+        .flush_pinned_turn_on_interruption(&agent_id, super::InterruptReason::UserStop, None)
+        .await
+        .expect("pinned slot flushed");
+    assert!(services.live_turn(&agent_id).is_none(), "slot removed");
+    // The aborted wake's final poll then reaches its writer.
+    services.flush_tool_tally_detached(&agent_id, &workspace_id, transcript.tool_tally.claim());
+    services.store_tasks.drain_finite().await;
+
+    let rows = services
+        .store()
+        .list_usage_stats_hourly()
+        .await
+        .expect("rows");
+    let sum = |f: fn(&intent_store::UsageStatsRow) -> u64| rows.iter().map(f).sum::<u64>();
+    assert_eq!(
+        sum(|r| r.tool_calls),
+        2,
+        "the late wake claim takes nothing"
+    );
+    assert_eq!(sum(|r| r.tool_calls_failed), 1);
+    assert_eq!(sum(|r| r.runs), 0);
+    assert_eq!(sum(|r| r.total_run_ms), 0);
+}
+
+/// Route `updates` into `transcript` as `session/update` notifications.
+async fn route_updates(
+    services: &Services,
+    agent_id: &AgentId,
+    workspace_id: &WorkspaceId,
+    transcript: &mut super::Transcript,
+    updates: &[Value],
+) {
+    for update in updates {
+        services
+            .route_notification(
+                &tool_call_notification(update),
+                agent_id,
+                workspace_id,
+                transcript,
+            )
+            .await;
+    }
+}
+
+/// A steer closes the assistant row (PROTOCOL §5.5): finished output stays
+/// in the old row, in order and under its ids. Only a tool call that is
+/// still running moves to the new row, re-stamped, so its completion
+/// patches the new row.
+#[tokio::test]
+async fn steer_split_moves_only_running_tool_calls_to_the_new_row() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let mut transcript = super::Transcript::new("before".to_string());
+    route_updates(&services, &agent_id, &workspace_id, &mut transcript, &[
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Looking." } }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "done", "title": "Read a.rs", "kind": "read", "status": "in_progress" }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "done", "status": "completed", "rawOutput": "ok" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "running", "title": "Run tests", "kind": "execute", "status": "in_progress" }),
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Still running." } }),
+    ])
+    .await;
+    let (old_id, kept) = transcript.split_off("after".into()).expect("split");
+    assert_eq!(old_id, "before");
+    let kept_ids: Vec<&str> = kept.iter().map(|b| b["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        kept_ids,
+        ["before:0", "before:1", "before:2", "before:4"],
+        "{kept:?}"
+    );
+    assert_eq!(kept[3]["text"], "Still running.");
+    assert_eq!(transcript.message_id, "after");
+    route_updates(&services, &agent_id, &workspace_id, &mut transcript, &[
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "running", "status": "completed", "rawOutput": "passed" }),
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Done." } }),
+    ])
+    .await;
+    let blocks = transcript.into_blocks();
+    let ids: Vec<&str> = blocks.iter().map(|b| b["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["after:0", "after:1", "after:2"], "{blocks:?}");
+    assert_eq!(blocks[0]["type"], "tool_use");
+    assert_eq!(blocks[0]["metadata"]["status"], "completed", "{blocks:?}");
+    assert_eq!(blocks[1]["type"], "tool_result");
+    assert_eq!(blocks[1]["output"], "passed");
+    assert_eq!(blocks[2]["text"], "Done.");
+}
+
+/// Regression: a tool call the provider abandoned (Claude drops a partial
+/// tool call when a steer arrives and never finishes it) stays open for the
+/// rest of the turn. The next steer must still close the row with the work
+/// finished after it, so that work shows above the steered row; only the
+/// abandoned call moves.
+#[tokio::test]
+async fn steer_split_keeps_finished_work_after_an_abandoned_tool_call() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let mut transcript = super::Transcript::new("before".to_string());
+    route_updates(&services, &agent_id, &workspace_id, &mut transcript, &[
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "abandoned", "title": "Terminal", "kind": "execute", "status": "pending" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "grep", "title": "grep -n token", "kind": "execute", "status": "in_progress" }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "grep", "status": "completed", "rawOutput": "3 matches" }),
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Delegating the GitLab task." } }),
+    ])
+    .await;
+    let (_, kept) = transcript.split_off("after".into()).expect("split");
+    let kept_ids: Vec<&str> = kept.iter().map(|b| b["id"].as_str().unwrap()).collect();
+    assert_eq!(kept_ids, ["before:1", "before:2", "before:3"], "{kept:?}");
+    assert_eq!(kept[1]["output"], "3 matches");
+    assert_eq!(kept[2]["text"], "Delegating the GitLab task.");
+    let blocks = transcript.into_blocks();
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert_eq!(blocks[0]["id"], "after:0");
+    assert_eq!(blocks[0]["metadata"]["status"], "started");
+}
+
+/// No tool call running: the whole output so far stays in the old row and
+/// the new row starts empty.
+#[test]
+fn steer_split_without_running_tools_keeps_all_output() {
+    let mut transcript = super::Transcript::new("before".to_string());
+    transcript.push_chunk("Output before the steer.", false);
+    let (_, kept) = transcript.split_off("after".into()).expect("split");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0]["text"], "Output before the steer.");
+    transcript.push_chunk("After.", false);
+    let blocks = transcript.into_blocks();
+    assert_eq!(blocks[0]["id"], "after:0");
+    assert_eq!(blocks[0]["text"], "After.");
+}
+
+/// A running call whose own block was staged mid-turn under the old id
+/// cannot move: the split is refused and the transcript is unchanged.
+#[test]
+fn steer_split_refuses_to_move_a_staged_block() {
+    let mut transcript = super::Transcript::new("before".to_string());
+    transcript.push_block(
+        json!({ "type": "tool_use", "name": "Bash", "metadata": { "status": "in_progress" } }),
+    );
+    transcript.tool_use_index.insert("running".into(), 0);
+    transcript.open_tool_calls.insert("running".into());
+    transcript.prestaged.insert(0);
+    assert!(transcript.split_off("after".into()).is_none());
+    assert_eq!(transcript.message_id, "before");
+    assert_eq!(transcript.blocks.len(), 1);
+}
+
+/// Regression: a heavy finished block after a running call keeps its stored
+/// body when the split closes the row. The running call leaves the closed
+/// row, so the staged body moves to the block's new position in the same
+/// write that stores the row.
+#[tokio::test]
+async fn steer_split_keeps_a_staged_body_that_shifts_in_the_closed_row() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let big_out = "o".repeat(64 * 1024);
+    let mut transcript = super::Transcript::new("before".to_string());
+    route_updates(&services, &agent_id, &workspace_id, &mut transcript, &[
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "running", "title": "Terminal", "kind": "execute", "status": "pending" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "read", "title": "Read big.log", "kind": "read", "status": "in_progress" }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "read", "status": "completed", "rawOutput": big_out }),
+    ])
+    .await;
+    assert_eq!(
+        transcript.blocks[2]["outputTruncated"],
+        json!(true),
+        "the heavy output is staged mid-turn: {:?}",
+        transcript.blocks
+    );
+    let mut segment_started_at = now_iso();
+    assert!(
+        services
+            .split_steered_segment(
+                &agent_id,
+                &workspace_id,
+                None,
+                &mut transcript,
+                &mut segment_started_at,
+            )
+            .await,
+        "the turn splits"
+    );
+    let closed = services
+        .store
+        .get_agent_message_by_id(&agent_id, "before")
+        .await
+        .expect("read")
+        .expect("the closed row is stored");
+    let blocks = closed.content.as_array().expect("blocks");
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert_eq!(blocks[1]["type"], "tool_result");
+    assert_eq!(blocks[1]["output"], json!(big_out), "full body hydrates");
+    assert!(blocks[1].get("outputTruncated").is_none());
+    assert_eq!(transcript.blocks.len(), 1, "only the running call moved");
+}
+
+/// The interrupt path stores a pending steer prefix with the same staged
+/// body moves as the split's own write.
+#[tokio::test]
+async fn interrupt_flush_moves_staged_bodies_of_a_steer_prefix() {
+    let (_tmp, services, _bus, agent_id, _ws) = setup().await;
+    let heavy = json!({
+        "type": "tool_result", "tool_use_id": "t1",
+        "output": "z".repeat(32 * 1024), "is_error": false
+    });
+    let mut placeholder = services
+        .store
+        .prestage_agent_message_payload(&agent_id, "a", 2, &heavy)
+        .await
+        .expect("prestage")
+        .expect("over-threshold body stages");
+    placeholder["id"] = json!("a:2");
+    let prefix = super::SplitPrefix {
+        message_id: "a".to_string(),
+        blocks: vec![
+            json!({ "id": "a:0", "type": "text", "text": "before" }),
+            placeholder,
+        ],
+        metadata: json!({}),
+        created_at: "2026-01-01T00:00:01Z".to_string(),
+        payload_moves: vec![(2, 1)],
+    };
+    assert!(services.store_split_prefix(&agent_id, prefix.clone()).await);
+    assert!(
+        services.store_split_prefix(&agent_id, prefix).await,
+        "a second store of the same prefix is a no-op"
+    );
+    let read = services
+        .store
+        .get_agent_message_by_id(&agent_id, "a")
+        .await
+        .expect("read")
+        .expect("stored");
+    let mut expected = heavy.clone();
+    expected["id"] = json!("a:2");
+    assert_eq!(
+        read.content[1], expected,
+        "the staged body follows its block"
+    );
+}
+
+/// Finding the split point changes nothing but the pending text, so a row
+/// that fails to store leaves the turn whole.
+#[test]
+fn steer_split_point_keeps_the_turn_whole_until_applied() {
+    let mut transcript = super::Transcript::new("before".to_string());
+    transcript.push_chunk("Output before the steer.", false);
+    assert_eq!(
+        transcript.split_point().map(|plan| plan.moved),
+        Some(Vec::new())
+    );
+    assert_eq!(transcript.message_id, "before");
+    let blocks = transcript.into_blocks();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["id"], "before:0");
+}
+
+/// A Stop that lands while a steer split is storing its closed row: the
+/// interrupt flush stores the closed row first, then the interrupted tail,
+/// whether or not the split's own write already committed.
+#[tokio::test]
+async fn interrupt_flush_stores_a_pending_steer_prefix_first() {
+    for prefix_committed in [false, true] {
+        let (_tmp, services, _bus, agent_id, _ws) = setup().await;
+        let prefix_blocks = vec![json!({ "id": "a:0", "type": "text", "text": "before" })];
+        if prefix_committed {
+            services
+                .store
+                .append_agent_message_prestaged(
+                    &agent_id,
+                    "a",
+                    "assistant",
+                    &Value::Array(prefix_blocks.clone()),
+                    None,
+                    "2026-01-01T00:00:01Z",
+                )
+                .await
+                .unwrap();
+        }
+        let live = super::LiveTurn {
+            message_id: "b".to_string(),
+            blocks: vec![json!({ "id": "b:0", "type": "tool_use", "name": "Bash" })],
+            final_text_block_open: false,
+            started_at: "2026-01-01T00:00:01Z".to_string(),
+            last_activity_at: "2026-01-01T00:00:01Z".to_string(),
+            last_activity_emit: None,
+            flush_pending: true,
+            flush_failed: false,
+            pending_prefix: Some(super::SplitPrefix {
+                message_id: "a".to_string(),
+                blocks: prefix_blocks.clone(),
+                metadata: json!({}),
+                created_at: "2026-01-01T00:00:01Z".to_string(),
+                payload_moves: Vec::new(),
+            }),
+            tool_tally: super::ToolTallyCell::default(),
+            held_text: None,
+        };
+        let outcome = services
+            .flush_partial_turn_on_interruption(
+                &agent_id,
+                live,
+                super::InterruptReason::UserStop,
+                None,
+                true,
+            )
+            .await;
+        assert_eq!(
+            outcome,
+            super::InterruptFlushOutcome::Appended("b".to_string())
+        );
+        let rows = services
+            .store
+            .get_agent_messages(&agent_id, None)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = rows.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"], "committed={prefix_committed}");
+    }
+}
+
+/// A split whose closed row cannot be stored is undone exactly.
+#[test]
+fn steer_split_restore_puts_the_turn_back() {
+    let mut transcript = super::Transcript::new("before".to_string());
+    transcript.push_block(
+        json!({ "type": "tool_use", "name": "Bash", "metadata": { "status": "in_progress" } }),
+    );
+    transcript.tool_use_index.insert("running".into(), 0);
+    transcript.open_tool_calls.insert("running".into());
+    transcript.push_chunk("Looking.", false);
+    let mut plan = transcript.split_point().expect("split point");
+    let saved = transcript.split_state();
+    let (old_id, prefix) = transcript.split_off_at(&mut plan, "after".into());
+    assert_eq!(old_id, "before");
+    assert_eq!(prefix.len(), 1);
+    assert_eq!(transcript.tool_use_index["running"], 0);
+    transcript.restore_split(saved);
+    assert_eq!(transcript.message_id, "before");
+    assert_eq!(transcript.tool_use_index["running"], 0);
+    let blocks = transcript.into_blocks();
+    let ids: Vec<&str> = blocks.iter().map(|b| b["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["before:0", "before:1"]);
+    assert_eq!(blocks[0]["type"], "tool_use");
+    assert_eq!(blocks[1]["text"], "Looking.");
+}
+
+/// A pending steer prefix that cannot be stored stops the interrupt flush:
+/// it reports `Failed` and the pinned slot keeps the prefix for a retry.
+#[tokio::test]
+async fn interrupt_flush_keeps_the_slot_when_the_steer_prefix_fails() {
+    let (_tmp, services, _bus, _seeded, _ws) = setup().await;
+    // No agent_session row: every append fails the foreign key, a genuine
+    // store error.
+    let agent_id = AgentId::from("agent-prefix-fails");
+    let prefix = super::SplitPrefix {
+        message_id: "a".to_string(),
+        blocks: vec![json!({ "id": "a:0", "type": "text", "text": "before" })],
+        metadata: json!({}),
+        created_at: "2026-01-01T00:00:01Z".to_string(),
+        payload_moves: Vec::new(),
+    };
+    assert!(!services.store_split_prefix(&agent_id, prefix.clone()).await);
+    services.set_live_turn(&agent_id, "b", partial_blocks());
+    services.pin_live_turn(&agent_id);
+    if let Ok(mut slots) = services.live_turns.lock() {
+        slots.get_mut(&agent_id).unwrap().pending_prefix = Some(prefix);
+    }
+    let flushed = services
+        .flush_pinned_turn_on_interruption(&agent_id, super::InterruptReason::UserStop, None)
+        .await
+        .expect("the pinned slot was there to flush");
+    assert_eq!(flushed.outcome, super::InterruptFlushOutcome::Failed);
+    let slot = services.live_turn(&agent_id).expect("slot kept");
+    assert!(slot.flush_pending && slot.flush_failed);
+    assert_eq!(
+        slot.pending_prefix.map(|p| p.message_id).as_deref(),
+        Some("a"),
+        "the prefix stays for the retry"
+    );
+}
+
+/// intent-hq/intent#10267: a Codex `::browser-complete{…}` directive that
+/// opens a text block is neither streamed nor stored, even when it arrives
+/// split across chunks; a held block start that is not the directive is
+/// streamed before the next block, and text after the start is untouched.
+#[tokio::test]
+async fn leading_browser_complete_directive_is_not_streamed_or_stored() {
+    fn text_chunk(text: &str) -> IncomingNotification {
+        tool_call_notification(&json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": text }
+        }))
+    }
+    let (_tmp, services, bus, agent_id, workspace_id) = setup().await;
+    let mut sub = bus.subscribe(SubscriptionFilter::default());
+    let mut transcript = super::Transcript::new("m1".into());
+    let notes = [
+        text_chunk("::browser-com"),
+        text_chunk("plete{title=\"Played the recording\"}"),
+        text_chunk("\nWatch the demo. "),
+        text_chunk("Then ::browser-complete{} stays."),
+        tool_call_notification(&json!({
+            "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read file",
+            "kind": "read", "status": "in_progress", "rawInput": {}
+        })),
+        text_chunk("::browser-comp"),
+        tool_call_notification(&json!({
+            "sessionUpdate": "tool_call", "toolCallId": "t2", "title": "Read file",
+            "kind": "read", "status": "in_progress", "rawInput": {}
+        })),
+        text_chunk("::browser-complete{title=\"only\"}"),
+    ];
+    for note in &notes {
+        assert!(
+            services
+                .route_notification(note, &agent_id, &workspace_id, &mut transcript)
+                .await
+        );
+    }
+    let blocks = transcript.into_blocks();
+    let mut streamed: Vec<(String, String)> = Vec::new();
+    while let Ok(Some(events)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(200)),
+        sub.recv(),
+    )
+    .await
+    {
+        for event in events {
+            if event.event_type == super::CHAT_STREAM_DELTA && event.data["blockType"] == "text" {
+                let id = event.data["blockId"].as_str().unwrap().to_string();
+                let text = event.data["content"].as_str().unwrap_or("").to_string();
+                match streamed.last_mut() {
+                    Some((last, acc)) if *last == id => acc.push_str(&text),
+                    _ => streamed.push((id, text)),
+                }
+            }
+        }
+    }
+    let texts: Vec<(String, String)> = blocks
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .map(|b| {
+            (
+                b["id"].as_str().unwrap().into(),
+                b["text"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            (
+                "m1:0".into(),
+                "Watch the demo. Then ::browser-complete{} stays.".into()
+            ),
+            ("m1:2".into(), "::browser-comp".into()),
+        ]
+    );
+    assert_eq!(
+        streamed, texts,
+        "the stream carries exactly the stored text"
+    );
+    assert_eq!(
+        blocks.len(),
+        4,
+        "directive-only block is dropped: {blocks:?}"
+    );
+}
+
+/// intent-hq/intent#10267: an imported session drops the directive too.
+#[test]
+fn replayed_session_drops_leading_browser_complete_directive() {
+    let notes = [tool_call_notification(&json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": { "type": "text", "text": "::browser-complete{title=\"x\"}Done." }
+    }))];
+    let messages = super::replay_to_messages(&notes);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(
+        messages[0].blocks,
+        vec![json!({ "type": "text", "text": "Done." })]
+    );
+}
+
+/// intent-hq/intent#10267 review: held text never reaches the
+/// subscriber-facing live slot (a subscriber seeded with a held prefix would
+/// mis-dedupe the stream once the directive completes), while the slot still
+/// carries non-text blocks and the interrupt flush keeps held text.
+#[tokio::test]
+async fn live_turn_slot_hides_held_text_but_interrupt_keeps_it() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let chunk = |content: Value| {
+        tool_call_notification(&json!({
+            "sessionUpdate": "agent_message_chunk", "content": content
+        }))
+    };
+    let text = |t: &str| chunk(json!({ "type": "text", "text": t }));
+    let image =
+        |data: &str| chunk(json!({ "type": "image", "data": data, "mimeType": "image/png" }));
+    {
+        let _guard = services.begin_live_turn(&agent_id, "m1", &now_iso());
+        let mut transcript = super::Transcript::new("m1".into());
+        for (note, expected) in [
+            // Held: a subscriber arriving now sees no text.
+            (text("::browser-complete{ti"), json!([])),
+            (text("tle=\"x\"}Watch"), json!(["Watch"])),
+            (image("AAAA"), json!(["Watch", "AAAA"])),
+            // Not a directive: released unchanged before the next block.
+            (text("::browser-comp"), json!(["Watch", "AAAA"])),
+            (
+                image("BBBB"),
+                json!(["Watch", "AAAA", "::browser-comp", "BBBB"]),
+            ),
+            (
+                text("::browser-comp"),
+                json!(["Watch", "AAAA", "::browser-comp", "BBBB"]),
+            ),
+        ] {
+            services
+                .route_notification(&note, &agent_id, &workspace_id, &mut transcript)
+                .await;
+            let live = services.live_turn(&agent_id).unwrap();
+            let seen: Vec<Value> = live
+                .blocks
+                .iter()
+                .map(|b| b.get("text").or_else(|| b.get("data")).cloned().unwrap())
+                .collect();
+            assert_eq!(Value::Array(seen), expected);
+        }
+        assert_eq!(
+            services.live_turn(&agent_id).unwrap().held_text.as_deref(),
+            Some("::browser-comp")
+        );
+        services.pin_live_turn(&agent_id);
+    }
+    services
+        .flush_pinned_turn_on_interruption(&agent_id, super::InterruptReason::UserStop, None)
+        .await
+        .expect("pinned slot flushes");
+    let row = services
+        .store
+        .get_agent_message_by_id(&agent_id, "m1")
+        .await
+        .unwrap()
+        .expect("interrupted row persisted");
+    let last = row.content.as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["type"], "text");
+    assert_eq!(last["text"], "::browser-comp");
+}
+
+/// The model's `ws.app.question.dismiss()` reads set A, then pauses before its
+/// dismissal write. Set B is shown and the user dismisses it in that window.
+/// When the model's call resumes it must not write A over B's dismissal (B's
+/// cards and `needs_attention` would come back) nor report withdrawing A.
+#[tokio::test]
+async fn model_dismiss_cannot_overwrite_newer_dismissal() {
+    let (_tmp, services, bus, agent_id, workspace_id) = setup().await;
+    services
+        .agent_append_message_op(
+            agent_id.clone(),
+            "assistant".to_string(),
+            question_blocks(),
+            None,
+        )
+        .await
+        .expect("append question A");
+    let park = Arc::new(crate::PendingMarkerMutationPark::new("model-dismiss"));
+    let services = services.with_pending_marker_mutation_park(Arc::clone(&park));
+    let dismissing = {
+        let services = services.clone();
+        let (agent_id, workspace_id) = (agent_id.clone(), workspace_id.clone());
+        tokio::spawn(async move {
+            services
+                .agent_question_dismiss_op(workspace_id, agent_id)
+                .await
+        })
+    };
+    park.point.wait_reached().await;
+
+    let newer = services
+        .agent_append_message_op(
+            agent_id.clone(),
+            "assistant".to_string(),
+            question_blocks(),
+            None,
+        )
+        .await
+        .expect("append question B");
+    let newer_id = newer["message"]["id"].as_str().unwrap().to_string();
+    services
+        .agent_dismiss_questions_op(workspace_id.clone(), agent_id.clone(), newer_id.clone())
+        .await
+        .expect("user dismisses B");
+    park.point.release();
+    let result = dismissing.await.unwrap().expect("model dismiss succeeds");
+
+    assert_eq!(result["dismissed"], 0, "{result}");
+    assert!(result.get("messageId").is_none(), "{result}");
+    let session = bus
+        .store()
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        session.dismissed_questions_message_id(),
+        Some(newer_id.as_str()),
+        "B's dismissal survives the stale model dismiss"
+    );
 }

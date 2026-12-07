@@ -1,7 +1,8 @@
 //! Settings repository (§9.2 / §9.8). The `settings` table is a flat
 //! `key` → JSON `value` store for **state blobs + non-TOML dynamic keys
 //! only** (e.g. `workspace.changeHistory`, `workspaceInitializer.state`,
-//! `hardwareConsole.state`, `repos.known`, `endUserRules`,
+//! `hardwareConsole.state`, `providerSwitch.state`,
+//! `setupScriptBanner.state`, `repos.known`, `endUserRules`,
 //! `permissions.rules`, `userRules`,
 //! `workspaceRules`). True configuration lives in `config.toml` (the
 //! `SettingsRegistry` in `intent-services`) and sensitive values (§9.8) live
@@ -33,6 +34,17 @@ impl Store {
         dispatch!(self, backend => backend.set_setting(key, value).await)
     }
 
+    /// Insert the raw JSON-encoded `value` for `key` only when `key` is
+    /// unset; an existing value is kept (first writer wins). Returns `true`
+    /// when this call stored the value.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn set_setting_if_absent(&self, key: &str, value: &str) -> Result<bool> {
+        dispatch!(self, backend => backend.set_setting_if_absent(key, value).await)
+    }
+
     /// Delete the persisted value for `key` (used by `settings.reset`). Returns
     /// `true` when a row was removed; absence is an idempotent no-op success.
     ///
@@ -41,6 +53,24 @@ impl Store {
     /// Returns `Error::Internal` if the database operation fails.
     pub async fn delete_setting(&self, key: &str) -> Result<bool> {
         dispatch!(self, backend => backend.delete_setting(key).await)
+    }
+
+    /// Undo a write of `written` to `key`: put back `prior` (`None` deletes
+    /// the key) only while `key` still holds `written`, in one statement.
+    /// Returns `false`, writing nothing, when another writer changed `key`
+    /// since. A writer that stored the very same value in between cannot be
+    /// told apart (the table keeps no version) and is undone too.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn restore_setting_if_unchanged(
+        &self,
+        key: &str,
+        written: &str,
+        prior: Option<&str>,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.restore_setting_if_unchanged(key, written, prior).await)
     }
 }
 
@@ -67,12 +97,45 @@ impl crate::SqliteStore {
         Ok(())
     }
 
+    pub async fn set_setting_if_absent(&self, key: &str, value: &str) -> Result<bool> {
+        let res = sqlx::query(
+            "INSERT INTO settings (key, value) VALUES (?,?) ON CONFLICT(key) DO NOTHING",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(self.write_pool())
+        .await
+        .map_err(|e| Error::Internal(format!("set setting if absent failed: {e}")))?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn delete_setting(&self, key: &str) -> Result<bool> {
         let res = sqlx::query("DELETE FROM settings WHERE key = ?")
             .bind(key)
             .execute(self.write_pool())
             .await
             .map_err(|e| Error::Internal(format!("delete setting failed: {e}")))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn restore_setting_if_unchanged(
+        &self,
+        key: &str,
+        written: &str,
+        prior: Option<&str>,
+    ) -> Result<bool> {
+        let query = match prior {
+            Some(prior) => {
+                sqlx::query("UPDATE settings SET value = ? WHERE key = ? AND value = ?").bind(prior)
+            }
+            None => sqlx::query("DELETE FROM settings WHERE key = ? AND value = ?"),
+        };
+        let res = query
+            .bind(key)
+            .bind(written)
+            .execute(self.write_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("restore setting failed: {e}")))?;
         Ok(res.rows_affected() > 0)
     }
 }

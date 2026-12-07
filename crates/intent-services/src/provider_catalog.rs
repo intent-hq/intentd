@@ -57,12 +57,14 @@ fn provider_row(p: &intent_providers::ProviderConfig, env_has: &dyn Fn(&str) -> 
     row.insert("command".into(), json!(p.command));
     row.insert("canBeDisabled".into(), json!(p.can_be_disabled));
     row.insert("supportsTestPrompt".into(), json!(p.supports_test_prompt));
-    row.insert(
-        "supportsProfiles".into(),
-        json!(intent_providers::PROFILE_BASE_PROVIDERS.contains(&p.id)),
-    );
+    // A capability, like the rest of the row: a gated-off base (Droid
+    // without `INTENTD_ENABLE_DROID`) keeps it and is hidden by `visible`.
+    row.insert("supportsProfiles".into(), json!(p.profile.is_some()));
     if let Some(hint) = p.login_command_hint {
         row.insert("loginCommandHint".into(), json!(hint));
+    }
+    if let Some(hint) = p.npx_login_command_hint() {
+        row.insert("npxLoginCommandHint".into(), json!(hint));
     }
     if let Some(url) = p.login_docs_url {
         row.insert("loginDocsUrl".into(), json!(url));
@@ -108,18 +110,30 @@ mod tests {
 
     /// Only the profile bases advertise `supportsProfiles: true`; every row
     /// carries the boolean, and rows stay one per provider type, so
-    /// onboarding (which reads `providers`) never sees a profile row.
+    /// onboarding (which reads `providers`) never sees a profile row. A
+    /// gated-off base (Droid without its env var) is hidden by `visible`.
     #[test]
-    fn supports_profiles_only_on_codex_and_claude_code() {
+    fn supports_profiles_follows_the_profile_spec() {
+        let bases = [
+            "antigravity",
+            "auggie",
+            "claude-code",
+            "codex",
+            "cursor",
+            "droid",
+            "dsh",
+            "grok",
+        ];
         let v = catalog(&|_| false);
         for provider in intent_providers::ACP_PROVIDERS {
             assert_eq!(
                 row(&v, provider.id)["supportsProfiles"],
-                matches!(provider.id, "codex" | "claude-code"),
+                bases.contains(&provider.id),
                 "{}",
                 provider.id
             );
         }
+        assert_eq!(row(&v, "droid")["visible"], false);
         assert!(
             v.get("profiles").is_none(),
             "the static builder adds no profiles"
@@ -138,14 +152,36 @@ mod tests {
         assert_eq!(cursor["command"], "cursor-agent");
         assert_eq!(cursor["canBeDisabled"], true);
         assert_eq!(cursor["supportsTestPrompt"], true);
-        assert_eq!(cursor["supportsProfiles"], false);
+        assert_eq!(cursor["supportsProfiles"], true);
         assert_eq!(cursor["visible"], true);
-        assert_eq!(cursor["loginCommandHint"], "cursor-agent login");
         assert_eq!(
             cursor["loginDocsUrl"],
             "https://cursor.com/docs/cli/reference/authentication"
         );
         assert!(cursor.get("requiresEnvVar").is_none());
+    }
+
+    /// Each row serves its provider's login hints, and omits an unset one
+    /// (never null). The hints themselves are the registry golden's facts
+    /// (intent-providers `provider_registry_golden`).
+    #[test]
+    fn rows_serve_the_registry_login_hints() {
+        let v = catalog(&|_| false);
+        for provider in intent_providers::ACP_PROVIDERS {
+            let row = row(&v, provider.id);
+            assert_eq!(
+                row.get("loginCommandHint").and_then(Value::as_str),
+                provider.login_command_hint,
+                "{}",
+                provider.id
+            );
+            assert_eq!(
+                row.get("npxLoginCommandHint").and_then(Value::as_str),
+                provider.npx_login_command_hint().as_deref(),
+                "{}",
+                provider.id
+            );
+        }
     }
 
     #[test]
@@ -158,7 +194,6 @@ mod tests {
         assert_eq!(auggie["command"], "auggie");
         assert_eq!(auggie["canBeDisabled"], true);
         assert_eq!(auggie["supportsTestPrompt"], true);
-        assert_eq!(auggie["loginCommandHint"], "auggie login");
         // The generic provider row's login CTA reads `loginDocsUrl`.
         assert!(auggie["loginDocsUrl"].is_string());
         assert!(auggie["authErrorPatterns"].is_array());

@@ -85,10 +85,28 @@ pub(crate) fn parse_repo_config_tolerant(content: &str, source: &str) -> RepoCon
     }
 }
 
+fn repo_config_lock(repo_path: &Path) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let key = std::fs::canonicalize(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+    let mut map = LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(
+        map.entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
 /// Write the repo config to `.intent/config.json`.
 /// Creates the `.intent/` directory and `.gitignore` if they don't exist.
 /// Preserves unknown keys by merging with the existing file.
 pub(crate) async fn write_repo_config(repo_path: &Path, config: RepoConfig) -> Result<()> {
+    let lock = repo_config_lock(repo_path);
+    let _guard = lock.lock().await;
     let intent_dir = get_intent_dir_path(repo_path);
     let config_path = get_config_file_path(repo_path);
     let gitignore_path = intent_dir.join(".gitignore");
@@ -130,6 +148,8 @@ pub(crate) async fn merge_repo_config(
     repo_path: &Path,
     patch: serde_json::Map<String, Value>,
 ) -> Result<RepoConfig> {
+    let lock = repo_config_lock(repo_path);
+    let _guard = lock.lock().await;
     ensure_intent_dir(repo_path).await?;
 
     let mut merged = read_raw_config_object(repo_path).await;
@@ -168,16 +188,48 @@ async fn read_raw_config_object(repo_path: &Path) -> serde_json::Map<String, Val
 }
 
 /// Serialize a config with pretty formatting + trailing newline (FE parity)
-/// and write it to `config_path`.
+/// and atomically write it to `config_path` via temp file + rename.
 async fn write_config_file(config_path: &Path, config: &RepoConfig) -> Result<()> {
     let content = serde_json::to_string_pretty(config).map_err(|e| {
         intent_core::Error::Internal(format!("Failed to serialize repo config: {e}"))
     })?;
     let content_with_newline = format!("{content}\n");
+    let parent = config_path.parent().ok_or_else(|| {
+        intent_core::Error::Internal("Repo config path has no parent directory".to_string())
+    })?;
+    let tmp_path = parent.join(format!("config.json.tmp.{}", uuid::Uuid::new_v4()));
 
-    tokio::fs::write(config_path, content_with_newline)
+    let existing_perms = tokio::fs::metadata(config_path)
         .await
-        .map_err(|e| intent_core::Error::Internal(format!("Failed to write repo config: {e}")))?;
+        .ok()
+        .map(|m| m.permissions());
+
+    let write_res: std::io::Result<()> = async {
+        use tokio::io::AsyncWriteExt;
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path).await?;
+        f.write_all(content_with_newline.as_bytes()).await?;
+        if let Some(perms) = existing_perms {
+            f.set_permissions(perms).await?;
+        }
+        f.sync_all().await?;
+        drop(f);
+        tokio::fs::rename(&tmp_path, config_path).await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(e) = write_res {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(intent_core::Error::Internal(format!(
+            "Failed to write repo config: {e}"
+        )));
+    }
 
     tracing::info!("Wrote repo config at {:?}", config_path);
     Ok(())
@@ -521,6 +573,7 @@ mod tests {
             instructions: Some("Use TypeScript strict mode".to_string()),
             run_script: Some("pnpm dev".to_string()),
             archive_script: Some("docker compose down".to_string()),
+            cache_warm_script: Some("pnpm install && pnpm build".to_string()),
             scripts: Some(vec![
                 RepoScript {
                     name: "dev".to_string(),
@@ -530,6 +583,7 @@ mod tests {
                     cwd: Some("frontend".to_string()),
                     env: Some(env),
                     auto_start: Some(true),
+                    extra: BTreeMap::new(),
                 },
                 RepoScript {
                     name: "test".to_string(),
@@ -539,6 +593,7 @@ mod tests {
                     cwd: None,
                     env: None,
                     auto_start: None,
+                    extra: BTreeMap::new(),
                 },
             ]),
             extra: BTreeMap::new(),
@@ -554,6 +609,7 @@ mod tests {
         assert_eq!(read_config.instructions, config.instructions);
         assert_eq!(read_config.run_script, config.run_script);
         assert_eq!(read_config.archive_script, config.archive_script);
+        assert_eq!(read_config.cache_warm_script, config.cache_warm_script);
         assert_eq!(read_config.scripts, config.scripts);
     }
 

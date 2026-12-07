@@ -97,8 +97,8 @@ fn aggregate_groups_by_agent_counts_tools_and_files() {
     assert_eq!(out[0].tool_calls, 1);
     // x.rs deduped across the tool-call + file:changed events; order preserved.
     assert_eq!(out[0].files_modified, vec!["x.rs", "y.rs"]);
-    // lastActive ends at the last-iterated event for the agent (the older one).
-    assert_eq!(out[0].last_active, "t2");
+    // lastActive keeps the latest event timestamp for the agent.
+    assert_eq!(out[0].last_active, "t3");
     assert_eq!(out[1].agent_id, "a2");
     assert_eq!(out[1].event_count, 1);
     assert_eq!(out[1].tool_calls, 0);

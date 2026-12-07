@@ -247,7 +247,7 @@ async fn timeout_settled(mgr: &AgentManager, agent: &AgentId) {
                     .status;
                 if matches!(status, AgentStatus::RuntimeIdle | AgentStatus::Error)
                     && !mgr.is_busy(agent)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                 {
                     break;
                 }
@@ -430,6 +430,50 @@ async fn quota_failure_before_output_fails_over_to_the_first_backup() {
 #[intent_test_macros::daemon_test]
 async fn quota_failure_after_partial_output_still_fails_over() {
     assert_fails_over_to_first_backup(Some("partial answer from the default")).await;
+}
+
+/// The first turn's provider (and, with `hops` > 1, each backup after it)
+/// printed only its own quota notice before the failure: no work happened,
+/// so the last backup receives the user's message itself rather than an
+/// instruction to continue a reply.
+async fn assert_notice_only_hops_send_the_message(hops: u32) {
+    let fx = Fixture::new(json!({
+        "promptRpcError": quota_error(),
+        "promptRpcErrorAttempts": hops,
+        "streamBeforeErrorText": "You've hit your weekly limit \u{b7} resets Nov 25",
+        "response": "answered on the backup",
+    }))
+    .await;
+    let mut backups = Vec::new();
+    for n in 0..hops {
+        backups.push(fx.profile(&format!("Backup {n}"), true).await);
+    }
+
+    let events = fx.send("default secret requests to on").await;
+
+    assert!(of_type(&events, "agent:failed").is_empty(), "{events:#?}");
+    assert_eq!(fx.row().await.provider.as_ref(), backups.last());
+    let prompts = fx.prompts();
+    assert_eq!(prompts.len(), hops as usize + 1, "{prompts:#?}");
+    let backup = prompts.last().unwrap();
+    assert!(
+        backup.ends_with("default secret requests to on"),
+        "{backup}"
+    );
+    assert!(
+        !backup.contains(crate::quota_failover::QUOTA_FAILOVER_CONTINUATION),
+        "{backup}"
+    );
+}
+
+#[intent_test_macros::daemon_test]
+async fn a_first_turn_with_only_a_quota_notice_sends_the_message_to_the_backup() {
+    assert_notice_only_hops_send_the_message(1).await;
+}
+
+#[intent_test_macros::daemon_test]
+async fn notice_only_hops_through_two_backups_still_send_the_message() {
+    assert_notice_only_hops_send_the_message(2).await;
 }
 
 /// Every backup out of quota: each switch is recorded once, then the turn
@@ -2855,4 +2899,205 @@ async fn a_stale_rename_does_not_restore_a_cleared_return_state() {
     }
     assert!(notices(&fx.messages().await, "provider_returned").is_empty());
     assert!(notices(&fx.messages().await, "provider_failover").is_empty());
+}
+
+// A first turn that fails with no output for a reason other than quota (a
+// runner that does not start, a transport error): whatever the retry, the
+// provider must still receive the user's message, exactly once.
+
+const FIRST_MESSAGE: &str = "default secret requests to on";
+
+/// How the first turn fails before any output.
+#[derive(Clone, Copy)]
+enum FirstTurnFailure {
+    /// The provider rejects the prompt.
+    Prompt,
+    /// The provider session never opens.
+    SessionStart,
+}
+
+async fn failed_first_turn(failure: FirstTurnFailure, extra: Value) -> Fixture {
+    let error = json!({"code": -32603, "message": "Internal error: the runner went away"});
+    let mut behavior = match failure {
+        FirstTurnFailure::Prompt => json!({
+            "promptRpcError": error,
+            "promptRpcErrorAttempts": 1,
+        }),
+        FirstTurnFailure::SessionStart => json!({
+            "sessionNewRpcError": error,
+            "sessionNewRpcErrorAttempts": 3,
+        }),
+    };
+    behavior["response"] = json!("answered");
+    for (key, value) in extra.as_object().into_iter().flatten() {
+        behavior[key] = value.clone();
+    }
+    let fx = Fixture::new(behavior).await;
+    fx.send(FIRST_MESSAGE).await;
+    assert_eq!(fx.row().await.status, AgentStatus::Error);
+    assert!(
+        !fx.prompts().iter().any(|p| p.contains("answered")),
+        "the first turn produced nothing"
+    );
+    fx
+}
+
+/// The prompt texts after the first turn's failed attempts.
+fn retry_prompts(fx: &Fixture, failure: FirstTurnFailure) -> Vec<String> {
+    let prompts = fx.prompts();
+    let skip = match failure {
+        FirstTurnFailure::Prompt => 1,
+        FirstTurnFailure::SessionStart => 0,
+    };
+    assert!(prompts.len() > skip, "{prompts:#?}");
+    prompts[skip..].to_vec()
+}
+
+async fn assert_try_again_resends_the_message(failure: FirstTurnFailure) {
+    let fx = failed_first_turn(failure, json!({})).await;
+
+    let result = fx
+        .mgr
+        .agent_retry(fx.agent.clone(), fx.ws.clone())
+        .await
+        .unwrap();
+    assert_eq!(result["redriven"], json!(true), "{result}");
+    timeout_settled(&fx.mgr, &fx.agent).await;
+
+    let prompts = retry_prompts(&fx, failure);
+    assert_eq!(prompts.len(), 1, "{prompts:#?}");
+    assert_eq!(
+        prompts[0].matches(FIRST_MESSAGE).count(),
+        1,
+        "{}",
+        prompts[0]
+    );
+    assert!(
+        prompts[0].trim_end().ends_with(FIRST_MESSAGE),
+        "{}",
+        prompts[0]
+    );
+    assert_eq!(user_rows(&fx.messages().await, FIRST_MESSAGE).len(), 1);
+    assert_eq!(fx.row().await.status, AgentStatus::RuntimeIdle);
+}
+
+async fn assert_a_new_message_carries_the_failed_one(failure: FirstTurnFailure) {
+    let fx = failed_first_turn(failure, json!({})).await;
+
+    fx.send("try again?").await;
+    timeout_settled(&fx.mgr, &fx.agent).await;
+
+    let sent = retry_prompts(&fx, failure).join("\n---\n");
+    assert_eq!(sent.matches(FIRST_MESSAGE).count(), 1, "{sent}");
+    let original = sent.find(FIRST_MESSAGE).unwrap();
+    let new = sent.find("try again?").expect("the new message is sent");
+    assert!(original < new, "{sent}");
+    assert_eq!(user_rows(&fx.messages().await, FIRST_MESSAGE).len(), 1);
+}
+
+#[intent_test_macros::daemon_test]
+async fn try_again_after_a_failed_first_prompt_resends_the_message() {
+    assert_try_again_resends_the_message(FirstTurnFailure::Prompt).await;
+}
+
+#[intent_test_macros::daemon_test]
+async fn try_again_after_a_first_turn_whose_session_never_opened_resends_the_message() {
+    assert_try_again_resends_the_message(FirstTurnFailure::SessionStart).await;
+}
+
+#[intent_test_macros::daemon_test]
+async fn a_new_message_after_a_failed_first_prompt_carries_the_failed_one() {
+    assert_a_new_message_carries_the_failed_one(FirstTurnFailure::Prompt).await;
+}
+
+#[intent_test_macros::daemon_test]
+async fn a_new_message_after_a_first_turn_whose_session_never_opened_carries_the_failed_one() {
+    assert_a_new_message_carries_the_failed_one(FirstTurnFailure::SessionStart).await;
+}
+
+/// The observed sequence: the first turn fails, "Try again" hangs with no
+/// output and the user stops it, then sends a new message. The provider
+/// still sees the original message ahead of the new one.
+#[intent_test_macros::daemon_test]
+async fn a_new_message_after_a_stopped_silent_retry_carries_the_failed_one() {
+    let fx = failed_first_turn(
+        FirstTurnFailure::Prompt,
+        json!({"parkIfPromptEndsWith": FIRST_MESSAGE}),
+    )
+    .await;
+    fx.mgr
+        .agent_retry(fx.agent.clone(), fx.ws.clone())
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(20)),
+        async {
+            while fx.prompts().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("the retry reaches the provider");
+    fx.mgr.stop(&fx.agent).await;
+    timeout_settled(&fx.mgr, &fx.agent).await;
+
+    fx.send("try again?").await;
+
+    let prompts = fx.prompts();
+    let last = prompts.last().unwrap();
+    assert!(last.contains("try again?"), "{prompts:#?}");
+    assert_eq!(last.matches(FIRST_MESSAGE).count(), 1, "{last}");
+    assert!(
+        last.find(FIRST_MESSAGE).unwrap() < last.find("try again?").unwrap(),
+        "{last}"
+    );
+}
+
+/// Review of intentd#3739: a failed entry flushed later than its own row (a
+/// recovery send ran alone first, then a batch carried the failed entry and
+/// a newer message) drops only its row from the replay, not the exchanges
+/// after it.
+#[intent_test_macros::daemon_test]
+async fn a_flushed_failed_entry_drops_only_its_own_row_from_the_replay() {
+    let fx = Fixture::new(json!({ "response": "unused" })).await;
+    let append = |role: &'static str, text: &'static str, metadata: Option<Value>| {
+        let store = fx.mgr.services.store.clone();
+        let agent = fx.agent.clone();
+        async move {
+            store
+                .append_agent_message_with_metadata(
+                    &agent,
+                    role,
+                    &json!([{ "type": "text", "text": text }]),
+                    metadata.as_ref(),
+                    &now_iso(),
+                )
+                .await
+                .unwrap()
+                .id
+        }
+    };
+    let failed = append("user", "the failed request", None).await;
+    append("user", "the recovery send", None).await;
+    append("assistant", "the recovery reply", None).await;
+    append(
+        "user",
+        "a later message",
+        Some(json!({ "queueInfo": { "queuedMessageId": "q-later" } })),
+    )
+    .await;
+    let flushed = vec![failed, "q-later".to_string()];
+
+    fx.mgr.recreated.lock().unwrap().insert(fx.agent.clone());
+    let body = fx
+        .mgr
+        .build_turn_body(&fx.agent, "batched request", Some(&flushed))
+        .await;
+
+    assert!(body.contains("the recovery send"), "{body}");
+    assert!(body.contains("the recovery reply"), "{body}");
+    assert!(!body.contains("the failed request"), "{body}");
+    assert!(!body.contains("a later message"), "{body}");
+    assert!(body.ends_with("batched request"), "{body}");
 }

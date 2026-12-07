@@ -7,6 +7,10 @@
 //! keeping a replace at O(1) statements for any plausible queue size. Rows
 //! cascade with their `agent_session` row (workspace/agent delete needs no
 //! explicit cleanup).
+//!
+//! Several processes may share one Postgres tenant: [`Store::sync_agent_queue`]
+//! and [`Store::refresh_agent_queue`] keep each process's in-memory queue a
+//! cache of the stored one (see `agent_queue_merge`).
 
 use intent_core::{AgentId, Error, Result};
 use sqlx::{Row, Sqlite, Transaction};
@@ -89,6 +93,25 @@ pub struct AgentQueueRow {
     pub turn_id: String,
 }
 
+/// How many low bits of a queue submission order hold the assigning
+/// process's tag on a shared store ([`Store::queue_order_tag`]); the
+/// process's own count sits above them.
+pub const QUEUE_ORDER_TAG_BITS: u32 = 20;
+
+/// The outcome of [`Store::sync_agent_queue`].
+#[derive(Debug, Clone, Default)]
+pub struct AgentQueueSync {
+    /// The queue written when another process had changed the stored queue
+    /// since this process last read or wrote it: this process's change
+    /// merged onto the stored queue ([`crate::merge_agent_queue`]). The
+    /// caller's memory must be refreshed from it. `None` when `rows` were
+    /// written as given.
+    pub merged: Option<Vec<AgentQueueRow>>,
+    /// The claimed ids another process removed from the stored queue first
+    /// ([`crate::lost_agent_queue_claims`]): the caller must not deliver them.
+    pub lost: Vec<String>,
+}
+
 impl Store {
     /// Replace the persisted queue for one agent with the given snapshot
     /// (delete-then-bulk-insert in a single transaction, O(1) statements).
@@ -96,15 +119,183 @@ impl Store {
     /// must belong to `agent_id` — a mismatch fails fast instead of silently
     /// persisting rows under the wrong agent.
     ///
+    /// On Postgres the replace is a compare-and-swap on the agent's queue
+    /// version (batch G 2e): it fails `Error::Conflict` and writes nothing
+    /// when another process persisted the queue since this process last
+    /// loaded ([`Store::load_all_agent_queues`]) or wrote it, so an older
+    /// snapshot never replaces a newer queue. `SQLite` has one writer.
+    ///
     /// # Errors
     ///
-    /// Returns `Error::Internal` if the database operation fails.
+    /// Returns `Error::Conflict` (Postgres) for an out-of-date snapshot, and
+    /// `Error::Internal` if the database operation fails.
     pub async fn replace_agent_queue(
         &self,
         agent_id: &AgentId,
         rows: &[AgentQueueRow],
     ) -> Result<()> {
         dispatch!(self, backend => backend.replace_agent_queue(agent_id, rows).await)
+    }
+
+    /// Write this process's queue for one agent so that no other process's
+    /// change is overwritten. Where [`Store::replace_agent_queue`] refuses an
+    /// out-of-date snapshot, this merges it: one write transaction (under the
+    /// tenant writer lock on Postgres) reads the stored queue version; when
+    /// it is the version this process last read or wrote, `rows` replace the
+    /// queue as is; otherwise this process's change since then is merged
+    /// onto the stored rows ([`crate::merge_agent_queue`]) and the result,
+    /// written, comes back in [`AgentQueueSync::merged`].
+    ///
+    /// `claims` are ids the caller removed from `rows` to deliver them (a
+    /// drain). Any of them another process removed from the stored queue
+    /// first comes back in [`AgentQueueSync::lost`]; exactly one of two
+    /// processes draining one entry keeps it. On Postgres the kept ones are
+    /// not deleted but claimed: their rows stay stored, out of every
+    /// process's queue, until [`Store::finish_agent_queue_claims`] once the
+    /// delivery is done. A claim another process left behind (it died) is
+    /// queued again when that process's claims are cleared (an unleased
+    /// open) or after the claim TTL
+    /// (`PostgresOptions::agent_queue_claim_ttl`). An id in `rows` that
+    /// this process had claimed is a delivery put back: its row is a plain
+    /// queue row again.
+    ///
+    /// `SQLite` has one writer, so this is [`Store::replace_agent_queue`]:
+    /// never merged, nothing lost.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails; nothing is
+    /// recorded then, so the next sync applies the same change.
+    pub async fn sync_agent_queue(
+        &self,
+        agent_id: &AgentId,
+        rows: &[AgentQueueRow],
+        claims: &[String],
+    ) -> Result<AgentQueueSync> {
+        match &self.backend {
+            crate::Backend::Sqlite(backend) => {
+                let _ = claims;
+                backend.replace_agent_queue(agent_id, rows).await?;
+                Ok(AgentQueueSync::default())
+            }
+            #[cfg(feature = "postgres")]
+            crate::Backend::Postgres(backend) => {
+                crate::postgres::boxed_call(|| backend.sync_agent_queue(agent_id, rows, claims))
+                    .await
+            }
+        }
+    }
+
+    /// [`Store::sync_agent_queue`] for a removal (a cancel): `removed` are
+    /// ids the caller took out of `rows` to drop them. Those another process
+    /// removed first (drained, cancelled) come back in
+    /// [`AgentQueueSync::lost`]: this removal did not take them. The rest
+    /// are deleted, not claimed. `SQLite` replaces the queue.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::sync_agent_queue`].
+    pub async fn remove_from_agent_queue(
+        &self,
+        agent_id: &AgentId,
+        rows: &[AgentQueueRow],
+        removed: &[String],
+    ) -> Result<AgentQueueSync> {
+        match &self.backend {
+            crate::Backend::Sqlite(backend) => {
+                let _ = removed;
+                backend.replace_agent_queue(agent_id, rows).await?;
+                Ok(AgentQueueSync::default())
+            }
+            #[cfg(feature = "postgres")]
+            crate::Backend::Postgres(backend) => {
+                crate::postgres::boxed_call(|| {
+                    backend.remove_from_agent_queue(agent_id, rows, removed)
+                })
+                .await
+            }
+        }
+    }
+
+    /// [`Store::sync_agent_queue`] for the holder of `claim` (a delivery
+    /// claim): the write guards the claim's lease in its own transaction,
+    /// so once the lease is lost it fails with `Error::LeaseLost` and writes
+    /// nothing. `SQLite` checks the lease, then replaces the queue (one
+    /// process: see `SqliteStore::guard_lease`).
+    ///
+    /// # Errors
+    ///
+    /// `Error::LeaseLost` when the claim is no longer held; otherwise as
+    /// [`Store::sync_agent_queue`].
+    pub async fn sync_agent_queue_guarded(
+        &self,
+        agent_id: &AgentId,
+        rows: &[AgentQueueRow],
+        claims: &[String],
+        claim: &crate::LeaseKeeper,
+    ) -> Result<AgentQueueSync> {
+        let held = claim.lease().await;
+        let lease = crate::completion_watch_repo::held_claim(&held, claim)?;
+        match &self.backend {
+            crate::Backend::Sqlite(backend) => {
+                let _ = claims;
+                backend.guard_lease(lease)?;
+                backend.replace_agent_queue(agent_id, rows).await?;
+                Ok(AgentQueueSync::default())
+            }
+            #[cfg(feature = "postgres")]
+            crate::Backend::Postgres(backend) => {
+                crate::postgres::boxed_call(|| {
+                    backend.sync_agent_queue_guarded(agent_id, rows, claims, Some(lease))
+                })
+                .await
+            }
+        }
+    }
+
+    /// Read-only refresh of this process's view of one agent's queue: when
+    /// another process wrote the queue since this process last read or wrote
+    /// it, returns `local` (this process's queue now) with the stored change
+    /// merged in ([`crate::merge_agent_queue`]), and remembers the stored
+    /// queue as read. `None` when nothing changed, and always on `SQLite`
+    /// (one writer: memory is current).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(
+            clippy::unused_async,
+            reason = "only the Postgres backend awaits; the signature is shared"
+        )
+    )]
+    pub async fn refresh_agent_queue(
+        &self,
+        agent_id: &AgentId,
+        local: &[AgentQueueRow],
+    ) -> Result<Option<Vec<AgentQueueRow>>> {
+        match &self.backend {
+            crate::Backend::Sqlite(_) => {
+                let _ = (agent_id, local);
+                Ok(None)
+            }
+            #[cfg(feature = "postgres")]
+            crate::Backend::Postgres(backend) => {
+                crate::postgres::boxed_call(|| backend.refresh_agent_queue(agent_id, local)).await
+            }
+        }
+    }
+
+    /// Whether other processes may write this store's agent queues
+    /// (Postgres), so a queue read or drain must consult the store first.
+    #[must_use]
+    pub fn agent_queues_shared(&self) -> bool {
+        match &self.backend {
+            crate::Backend::Sqlite(_) => false,
+            #[cfg(feature = "postgres")]
+            crate::Backend::Postgres(_) => true,
+        }
     }
 
     /// Atomically move the persisted queue between two agents: ONE write
@@ -117,16 +308,112 @@ impl Store {
     /// NEITHER queue — this op commits the hand-off as a single unit.
     /// Every row must belong to `to`; a mismatch fails fast.
     ///
+    /// On Postgres the move merges with other processes' changes, under
+    /// the tenant writer lock, as [`Store::sync_agent_queue`] does: `moved`
+    /// are the ids this process moves from `from`; any another process
+    /// removed from the stored `from` queue first come back in
+    /// [`AgentQueueSync::lost`] and are not moved. Entries only the stored
+    /// `from` queue holds (another process's enqueues) move too, after
+    /// `prepare` (which resets their per-session flags). A `to` queue
+    /// another process changed is merged with `rows`. The written `to`
+    /// queue comes back in [`AgentQueueSync::merged`] when it differs from
+    /// `rows`. Claimed rows (deliveries in progress) stay where they are.
+    /// `SQLite` (one writer) moves `rows` as given.
+    ///
     /// # Errors
     ///
-    /// Returns `Error::Internal` if the database operation fails.
+    /// Returns `Error::Internal` if the database operation fails; nothing
+    /// is moved then.
     pub async fn move_agent_queue(
         &self,
         from: &AgentId,
         to: &AgentId,
         rows: &[AgentQueueRow],
+        moved: &[String],
+        prepare: &(dyn Fn(&mut AgentQueueRow) + Send + Sync),
+    ) -> Result<AgentQueueSync> {
+        match &self.backend {
+            crate::Backend::Sqlite(backend) => {
+                let _ = (moved, prepare);
+                backend.move_agent_queue(from, to, rows).await?;
+                Ok(AgentQueueSync::default())
+            }
+            #[cfg(feature = "postgres")]
+            crate::Backend::Postgres(backend) => {
+                crate::postgres::boxed_call(|| {
+                    backend.move_agent_queue(from, to, rows, moved, prepare)
+                })
+                .await
+            }
+        }
+    }
+
+    /// Delete this process's claimed queue rows `ids` of `agent_id` once
+    /// their delivery is done (Postgres; see [`Store::sync_agent_queue`]).
+    /// A row whose claim lapsed and that another process claimed since is
+    /// left to that process. `SQLite` keeps no claimed rows: a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails; the rows
+    /// stay claimed until a later finish, a rewrite of the entry, or the
+    /// claim lapses.
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(
+            clippy::unused_async,
+            reason = "only the Postgres backend awaits; the signature is shared"
+        )
+    )]
+    pub async fn finish_agent_queue_claims(
+        &self,
+        agent_id: &AgentId,
+        ids: &[String],
     ) -> Result<()> {
-        dispatch!(self, backend => backend.move_agent_queue(from, to, rows).await)
+        match &self.backend {
+            crate::Backend::Sqlite(_) => {
+                let _ = (agent_id, ids);
+                Ok(())
+            }
+            #[cfg(feature = "postgres")]
+            crate::Backend::Postgres(backend) => {
+                crate::postgres::boxed_call(|| backend.finish_agent_queue_claims(agent_id, ids))
+                    .await
+            }
+        }
+    }
+
+    /// The stored version of `agent_id`'s queue as this process last read or
+    /// wrote it, on a store other processes share (Postgres): it orders the
+    /// queue snapshots this and other processes publish
+    /// (`agent:queue:updated.data.queueVersion`). `0` before this process
+    /// has read the queue. `None` on `SQLite` (one process: the publish
+    /// order is the queue order).
+    #[must_use]
+    pub fn agent_queue_version(&self, agent_id: &AgentId) -> Option<u64> {
+        match &self.backend {
+            crate::Backend::Sqlite(_) => {
+                let _ = agent_id;
+                None
+            }
+            #[cfg(feature = "postgres")]
+            crate::Backend::Postgres(backend) => Some(backend.agent_queue_version(agent_id)),
+        }
+    }
+
+    /// This process's queue order tag on a store other processes share
+    /// (Postgres): a number below `1 << QUEUE_ORDER_TAG_BITS` no other
+    /// live process of the tenant holds, for the low bits of the queue
+    /// submission orders it assigns. `None` on `SQLite` (one process: a
+    /// plain counter is unique), and on a Postgres store opened while its
+    /// tenant was closed (no tag could be taken).
+    #[must_use]
+    pub fn queue_order_tag(&self) -> Option<u64> {
+        match &self.backend {
+            crate::Backend::Sqlite(_) => None,
+            #[cfg(feature = "postgres")]
+            crate::Backend::Postgres(backend) => backend.queue_order_tag(),
+        }
     }
 
     /// Load every persisted queue entry, ordered by agent then queue position,

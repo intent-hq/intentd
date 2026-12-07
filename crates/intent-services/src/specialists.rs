@@ -278,6 +278,57 @@ pub(crate) const EMBEDDED_BUNDLED_V3_10: &[(&str, &str)] = &[
     ),
 ];
 
+/// The v3.15 embedded specialist bundle: the v3.10 set with the Maintenance
+/// Coordinator renamed to Maintainer. Its id stays `maintenance-coordinator`
+/// so saved choices and delegations keep resolving.
+pub(crate) const EMBEDDED_BUNDLED_V3_15: &[(&str, &str)] = &[
+    EMBEDDED_BUNDLED_V3_10[0],
+    EMBEDDED_BUNDLED_V3_10[1],
+    EMBEDDED_BUNDLED_V3_10[2],
+    EMBEDDED_BUNDLED_V3_10[3],
+    EMBEDDED_BUNDLED_V3_10[4],
+    EMBEDDED_BUNDLED_V3_10[5],
+    EMBEDDED_BUNDLED_V3_10[6],
+    (
+        "maintenance-coordinator",
+        include_str!("../resources/specialists/v3.15/maintenance-coordinator.md"),
+    ),
+];
+
+/// The v3.18 embedded specialist bundle: the v3.15 set with a Developer that
+/// writes every unit of work as a task block, also when it does the work
+/// itself.
+pub(crate) const EMBEDDED_BUNDLED_V3_18: &[(&str, &str)] = &[
+    EMBEDDED_BUNDLED_V3_15[0],
+    (
+        "developer",
+        include_str!("../resources/specialists/v3.18/developer.md"),
+    ),
+    EMBEDDED_BUNDLED_V3_15[2],
+    EMBEDDED_BUNDLED_V3_15[3],
+    EMBEDDED_BUNDLED_V3_15[4],
+    EMBEDDED_BUNDLED_V3_15[5],
+    EMBEDDED_BUNDLED_V3_15[6],
+    EMBEDDED_BUNDLED_V3_15[7],
+];
+
+/// The v3.19 embedded specialist bundle: the v3.18 set with a Developer for
+/// which tasks are optional; without tasks it marks finished work with
+/// `setStatusMessage(message, { done: true })`.
+pub(crate) const EMBEDDED_BUNDLED_V3_19: &[(&str, &str)] = &[
+    EMBEDDED_BUNDLED_V3_18[0],
+    (
+        "developer",
+        include_str!("../resources/specialists/v3.19/developer.md"),
+    ),
+    EMBEDDED_BUNDLED_V3_18[2],
+    EMBEDDED_BUNDLED_V3_18[3],
+    EMBEDDED_BUNDLED_V3_18[4],
+    EMBEDDED_BUNDLED_V3_18[5],
+    EMBEDDED_BUNDLED_V3_18[6],
+    EMBEDDED_BUNDLED_V3_18[7],
+];
+
 /// The empty embedded floor used when [`REPLACEMENT_DIR_ENV`] replaces the
 /// base tier: no shipped specialist survives the replacement.
 const EMPTY_BUNDLE: &[(&str, &str)] = &[];
@@ -1989,8 +2040,9 @@ impl SpecialistsService {
         self.resolve_prompt_injection_in(id, workspace_path, false)
     }
 
-    /// Apply plain-folder doctrine only to the shipped v3.8 prompts. File
-    /// overrides and older session-pinned bundles retain their authored text.
+    /// Apply plain-folder doctrine only to the shipped v3.8 prompts and the
+    /// v3.18 and v3.19 Developers. File overrides and older session-pinned
+    /// bundles retain their authored text.
     pub(crate) fn resolve_prompt_injection_in(
         &self,
         id: &str,
@@ -1999,7 +2051,11 @@ impl SpecialistsService {
     ) -> Option<(Option<String>, String, Option<String>)> {
         let mut def = self.resolve(id, workspace_path)?;
         if plain_folder && !self.base_replaced && def["source"] == "bundled" {
-            for (candidate, source) in EMBEDDED_BUNDLED_V3_8 {
+            for (candidate, source) in EMBEDDED_BUNDLED_V3_8
+                .iter()
+                .chain(&EMBEDDED_BUNDLED_V3_18[1..2])
+                .chain(&EMBEDDED_BUNDLED_V3_19[1..2])
+            {
                 if !matches!(*candidate, "developer" | "pr-reviewer") {
                     continue;
                 }
@@ -2454,8 +2510,8 @@ mod tests {
         assert_eq!(def["name"], "File Implementor");
     }
 
-    /// A 3.10-pinned session resolves the bundled Maintenance Coordinator, and
-    /// so does the current floor since 3.12 released the 3.10 bundle.
+    /// A 3.10-pinned session resolves the bundled Maintenance Coordinator
+    /// under its old name; the current floor resolves the same id.
     #[test]
     fn v3_10_session_resolves_the_maintenance_coordinator() {
         let empty = TempSpecialistsDir::new();
@@ -2471,9 +2527,10 @@ mod tests {
             .is_some_and(|d| d.starts_with("Keeps a steady pipeline")));
         assert!(def.get("model").is_none_or(Value::is_null));
         assert!(def.get("codingAgent").is_none_or(Value::is_null));
-        assert!(service_over(&empty)
+        let current = service_over(&empty)
             .resolve("maintenance-coordinator", None)
-            .is_some());
+            .expect("current floor resolves");
+        assert_eq!(current["name"], "Maintainer");
     }
 
     /// Role-based orchestrator resolution (§18.4): an explicit
@@ -3002,7 +3059,9 @@ mod tests {
                 original,
                 svc.resolve_prompt_injection_in(id, None, true).unwrap()
             );
-            let source = EMBEDDED_BUNDLED_V3_8
+            let source = crate::harness::latest_entry()
+                .doctrine
+                .specialists
                 .iter()
                 .find(|(name, _)| *name == id)
                 .unwrap()

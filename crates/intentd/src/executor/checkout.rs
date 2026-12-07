@@ -6,15 +6,16 @@
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 
 use intent_core::node_link::{
-    forge_agent_branch, ForgeFetchModule, ForgeLaunch, HomeRef, SubmodulePin,
+    forge_agent_branch, forge_home_branch, ForgeFetchModule, ForgeLaunch, HomeRef, SubmodulePin,
+    WarmCommand,
 };
 use intent_core::{AgentId, BoxFuture, HomeId, WorkspaceId};
-use intent_git::node_git::{self, AgentRemote, CheckoutCache, ModuleCheckout};
+use intent_git::node_git::{self, AgentRemote, CheckoutCache, ForgeSeed, ModuleCheckout};
 
 use super::storage::{ProviderSession, Storage};
 
@@ -47,21 +48,51 @@ pub(super) struct HomePush {
     pub(super) rewritten: Option<String>,
 }
 
+/// What a new checkout gets before its setup ([`Checkouts::prepare`]).
+#[derive(Clone, Copy, Default)]
+pub(super) struct FreshCheckout<'a> {
+    /// The GitHub repositories its caches are seeded from, with the
+    /// machine's forge token.
+    pub(super) seed: Option<(&'a ForgeSeed, Option<&'a str>)>,
+    /// Copy the repository's warm template output into it.
+    pub(super) warm: bool,
+}
+
 /// How the runner gets an agent's working directory and sends its work back.
 pub(super) trait Checkouts: Send + Sync {
     /// The agent's working directory at `base_commit`, with `submodules`
     /// (nodeProtocol 10) checked out at their pins. A relaunched agent
     /// (same id) keeps the checkout it already has, with its work; one whose
     /// checkout was removed starts from its saved `head` ref with its saved
-    /// `wip` changes restored on top, in every repository.
+    /// `wip` changes restored on top, in every repository. A new checkout
+    /// with `seed` first fetches from GitHub what its caches lack, with the
+    /// machine's forge token, so head sends only the rest. A new checkout
+    /// with `warm` gets the ignored build output of the repository's warm
+    /// template, when the machine has one.
     fn prepare<'a>(
         &'a self,
         agent_id: &'a AgentId,
         workspace_id: &'a WorkspaceId,
         base: (&'a str, &'a str),
         submodules: &'a [SubmodulePin],
+        fresh: FreshCheckout<'a>,
         progress: &'a (dyn Fn(&str) + Send + Sync),
     ) -> BoxFuture<'a, anyhow::Result<Prepared>>;
+
+    /// Build a new warm template of `repo_key` with `warm` (node-link
+    /// "Warm checkouts") at `base` and `submodules`, when one is due and
+    /// this machine can copy on write into `agent_id`'s checkouts folder.
+    /// One build per repository at a time is the caller's.
+    fn warm_build<'a>(
+        &'a self,
+        _agent_id: &'a AgentId,
+        (_base, _repo_key): (&'a str, &'a str),
+        _submodules: &'a [SubmodulePin],
+        _warm: &'a WarmCommand,
+        _pty: Arc<intent_pty::PtyHost>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 
     /// The machine-local directory a setup script gets as `MAIN_CHECKOUT`
     /// for the repository `repo_key`, created empty.
@@ -70,6 +101,13 @@ pub(super) trait Checkouts: Send + Sync {
     /// The agent's existing checkout on this machine, if it has one (it
     /// stays after the agent's process stops). Saved scripts run in it.
     fn existing(&self, agent_id: &AgentId) -> Option<PathBuf>;
+
+    /// Where the agent's own checkout is, or will be once prepared.
+    fn worktree(&self, agent_id: &AgentId) -> anyhow::Result<PathBuf>;
+
+    /// Remove the agent's own checkout and keep the rest of its directory,
+    /// so the next [`Self::prepare`] makes a fresh one.
+    fn discard_checkout<'a>(&'a self, agent_id: &'a AgentId) -> BoxFuture<'a, ()>;
 
     /// Push the agent's committed `HEAD` to its `head` ref and a commit of
     /// its dirty tree to its `wip` ref, within `timeout`; its pinned
@@ -117,6 +155,19 @@ pub(super) trait Checkouts: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Give the home checkout `worktree` of `home` its branch and
+    /// `origin` for a top-level agent's `forge` (nodeProtocol 23); whether
+    /// the checkout is on that branch.
+    fn forge_home<'a>(
+        &'a self,
+        home: &'a HomeRef,
+        worktree: &'a Path,
+        forge: &'a ForgeLaunch,
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
+        let _ = (home, worktree, forge);
+        Box::pin(async { Ok(true) })
+    }
+
     /// Give `worktree` an `origin` at `remote_url` when it has none, for a
     /// sub-agent that fetches GitHub through the backend (nodeProtocol 17).
     fn forge_origin<'a>(
@@ -129,15 +180,16 @@ pub(super) trait Checkouts: Send + Sync {
     }
 
     /// Give the submodule `module` of `checkout` its `origin` when it is
-    /// populated there, is no symlink, and is that module's repository.
+    /// populated there, is no symlink, and is that module's repository;
+    /// whether it has one now (set, or kept).
     fn forge_module_origin<'a>(
         &'a self,
         checkout: &'a Path,
         repo_key: &'a str,
         module: &'a ForgeFetchModule,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
         let _ = (checkout, repo_key, module);
-        Box::pin(async { Ok(()) })
+        Box::pin(async { Ok(false) })
     }
 
     /// The checkout of the workspace home `home` (nodeProtocol 19), made
@@ -206,6 +258,36 @@ impl GitCheckouts {
     pub(super) fn new(cache: CheckoutCache, storage: Arc<Storage>) -> Self {
         Self { cache, storage }
     }
+
+    /// Give the new checkout `worktree` the warm template's ignored build
+    /// output. Without a template, or when the disk cannot copy on write,
+    /// setup runs without it.
+    async fn copy_warm(
+        &self,
+        repo_key: &str,
+        worktree: &Path,
+        submodules: &[SubmodulePin],
+        progress: &(dyn Fn(&str) + Send + Sync),
+    ) {
+        let Some(checkouts) = worktree.parent() else {
+            return;
+        };
+        if !self.cache.warm_supported(checkouts) {
+            return;
+        }
+        let started = Instant::now();
+        match self.cache.warm_copy(repo_key, worktree, submodules).await {
+            Ok(Some(copied)) if copied.dirs > 0 => progress(&format!(
+                "Copied the warm build output in {}s",
+                started.elapsed().as_secs()
+            )),
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "node: could not copy the warm build output");
+                progress("Could not copy the warm build output; setup runs without it");
+            }
+        }
+    }
 }
 
 impl Checkouts for GitCheckouts {
@@ -230,12 +312,25 @@ impl Checkouts for GitCheckouts {
         worktree.join(".git").exists().then_some(worktree)
     }
 
+    fn worktree(&self, agent_id: &AgentId) -> anyhow::Result<PathBuf> {
+        self.storage.agent_worktree(agent_id)
+    }
+
+    fn discard_checkout<'a>(&'a self, agent_id: &'a AgentId) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(worktree) = self.storage.existing_worktree(agent_id) {
+                self.discard(&worktree).await;
+            }
+        })
+    }
+
     fn prepare<'a>(
         &'a self,
         agent_id: &'a AgentId,
         workspace_id: &'a WorkspaceId,
         (base_commit, repo_key): (&'a str, &'a str),
         submodules: &'a [SubmodulePin],
+        FreshCheckout { seed, warm }: FreshCheckout<'a>,
         progress: &'a (dyn Fn(&str) + Send + Sync),
     ) -> BoxFuture<'a, anyhow::Result<Prepared>> {
         Box::pin(async move {
@@ -245,12 +340,39 @@ impl Checkouts for GitCheckouts {
             let fresh = !worktree.join(".git").exists();
             let mut notices = Vec::new();
             if fresh {
+                if let Some((seed, token)) = seed {
+                    let started = Instant::now();
+                    let forge = seed.forge_name();
+                    let seeded = self
+                        .cache
+                        .seed(repo_key, base_commit, submodules, seed, token, &|| {
+                            progress(&format!("Fetching from {forge}…"));
+                        })
+                        .await;
+                    if seeded.fetched > 0 {
+                        progress(&format!(
+                            "Fetched from {forge} in {}s",
+                            started.elapsed().as_secs()
+                        ));
+                    }
+                    if seeded.failed > 0 {
+                        progress(&format!(
+                            "Could not fetch from {forge}; fetching it from the backend"
+                        ));
+                    }
+                }
                 progress("Fetching the checkout…");
+                let started = Instant::now();
                 let checkout = self
                     .cache
                     .checkout(repo_key, &remote, &worktree)
                     .await
                     .context("fetch the agent's refs from head")?;
+                progress(&format!(
+                    "Fetched {} from the backend in {}s",
+                    size(checkout.fetched_bytes),
+                    started.elapsed().as_secs()
+                ));
                 if checkout.base != base_commit {
                     self.discard(&worktree).await;
                     anyhow::bail!(
@@ -298,12 +420,63 @@ impl Checkouts for GitCheckouts {
                 let wip = unrestored_wip.as_ref()?;
                 Some(unrestored_module(&remote, path, at, wip))
             }));
+            if fresh && warm {
+                self.copy_warm(repo_key, &worktree, submodules, progress)
+                    .await;
+            }
             Ok(Prepared {
                 tmp: self.storage.agent_tmp(agent_id)?,
                 worktree,
                 unrestored: notices,
                 fresh,
             })
+        })
+    }
+
+    fn warm_build<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        (base, repo_key): (&'a str, &'a str),
+        submodules: &'a [SubmodulePin],
+        warm: &'a WarmCommand,
+        pty: Arc<intent_pty::PtyHost>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if !self
+                .cache
+                .warm_build_due(repo_key, &warm.script, warm.refresh_hours)
+            {
+                return;
+            }
+            let Ok(worktree) = self.storage.agent_worktree(agent_id) else {
+                return;
+            };
+            let Some(checkouts) = worktree.parent() else {
+                return;
+            };
+            if !self.cache.warm_supported(checkouts) {
+                return;
+            }
+            let started = Instant::now();
+            let built = self
+                .cache
+                .warm_build(repo_key, base, submodules, &warm.script, async |dir| {
+                    super::setup::run_warm(&pty, dir, &warm.script).await
+                })
+                .await;
+            match built {
+                Ok(true) => {
+                    tracing::info!(
+                        repo_key,
+                        secs = started.elapsed().as_secs(),
+                        "node: built a warm template"
+                    );
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(repo_key, %error, "node: could not build a warm template");
+                }
+            }
         })
     }
 
@@ -373,6 +546,25 @@ impl Checkouts for GitCheckouts {
         })
     }
 
+    fn forge_home<'a>(
+        &'a self,
+        home: &'a HomeRef,
+        worktree: &'a Path,
+        forge: &'a ForgeLaunch,
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
+        Box::pin(async move {
+            self.cache
+                .set_home_forge(
+                    worktree,
+                    &forge_home_branch(&home.home_id),
+                    &forge.remote_url,
+                    &forge.branch,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("set up the home's branch and origin: {e}"))
+        })
+    }
+
     fn forge_origin<'a>(
         &'a self,
         worktree: &'a Path,
@@ -391,7 +583,7 @@ impl Checkouts for GitCheckouts {
         checkout: &'a Path,
         repo_key: &'a str,
         module: &'a ForgeFetchModule,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
         Box::pin(async move {
             self.cache
                 .ensure_module_origin(
@@ -402,7 +594,6 @@ impl Checkouts for GitCheckouts {
                     &module.remote_url,
                 )
                 .await
-                .map(|_| ())
                 .map_err(|e| anyhow::anyhow!("set up the submodule's origin: {e}"))
         })
     }
@@ -556,10 +747,10 @@ impl Checkouts for GitCheckouts {
     fn remove_home<'a>(&'a self, home_id: &'a HomeId) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             self.storage.remove_home(home_id)?;
-            self.cache
-                .prune()
-                .await
-                .map_err(|e| anyhow::anyhow!("prune the checkout caches: {e}"))
+            let pruned = self.cache.prune().await;
+            // Also after a failed prune: the branch is the home's alone.
+            self.cache.delete_branch(&forge_home_branch(home_id)).await;
+            pruned.map_err(|e| anyhow::anyhow!("prune the checkout caches: {e}"))
         })
     }
 }
@@ -598,6 +789,17 @@ impl GitCheckouts {
         if let Err(error) = self.cache.prune().await {
             tracing::warn!(%error, "node: could not prune the checkout caches");
         }
+    }
+}
+
+/// `bytes` for a progress line.
+fn size(bytes: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    if bytes < MIB {
+        format!("{} KiB", bytes.div_ceil(1024))
+    } else {
+        let tenths = bytes * 10 / MIB;
+        format!("{}.{} MiB", tenths / 10, tenths % 10)
     }
 }
 
@@ -744,6 +946,22 @@ pub(super) struct PlainCheckouts {
     >,
     /// The home checkouts prepared, in order.
     pub(super) prepared_homes: std::sync::Mutex<Vec<HomeId>>,
+    /// Holds the next checkout once its directory exists: signals the
+    /// first sender and waits for the receiver.
+    pub(super) hold_prepare: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    /// Holds the next checkout removal before it removes anything, like
+    /// a cache prune waiting behind another agent's fetch.
+    pub(super) hold_discard: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 
 /// Beside the test home directories (so it outlives a removed checkout):
@@ -803,6 +1021,8 @@ impl PlainCheckouts {
             push_gate: None,
             hold_sweep: std::sync::Mutex::default(),
             prepared_homes: std::sync::Mutex::default(),
+            hold_prepare: std::sync::Mutex::default(),
+            hold_discard: std::sync::Mutex::default(),
         })
     }
 
@@ -839,12 +1059,30 @@ impl Checkouts for PlainCheckouts {
         self.storage.existing_agent_dir(agent_id)
     }
 
+    fn worktree(&self, agent_id: &AgentId) -> anyhow::Result<PathBuf> {
+        self.storage.agent_worktree(agent_id)
+    }
+
+    fn discard_checkout<'a>(&'a self, agent_id: &'a AgentId) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let hold = self.hold_discard.lock().unwrap().take();
+            if let Some((reached, release)) = hold {
+                let _ = reached.send(());
+                let _ = release.await;
+            }
+            if let Some(worktree) = self.storage.existing_agent_dir(agent_id) {
+                let _ = std::fs::remove_dir_all(worktree);
+            }
+        })
+    }
+
     fn prepare<'a>(
         &'a self,
         agent_id: &'a AgentId,
         _workspace_id: &'a WorkspaceId,
         _base: (&'a str, &'a str),
         submodules: &'a [SubmodulePin],
+        _fresh: FreshCheckout<'a>,
         progress: &'a (dyn Fn(&str) + Send + Sync),
     ) -> BoxFuture<'a, anyhow::Result<Prepared>> {
         Box::pin(async move {
@@ -861,8 +1099,14 @@ impl Checkouts for PlainCheckouts {
                     .context("fetch the agent's refs from head"));
             }
             let fresh = self.storage.existing_agent_dir(agent_id).is_none();
+            let worktree = self.storage.agent_dir(agent_id)?;
+            let hold = self.hold_prepare.lock().unwrap().take();
+            if let Some((reached, release)) = hold {
+                let _ = reached.send(());
+                let _ = release.await;
+            }
             Ok(Prepared {
-                worktree: self.storage.agent_dir(agent_id)?,
+                worktree,
                 tmp: self.storage.agent_tmp(agent_id)?,
                 unrestored: self.notice.lock().unwrap().take().into_iter().collect(),
                 fresh,

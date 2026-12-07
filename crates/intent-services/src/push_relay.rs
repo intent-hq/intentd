@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use intent_core::events::{
     AGENT_DELETED, AGENT_IDLE, AGENT_RENAMED, AGENT_STARTED, AGENT_STATUS_CHANGED,
-    WORKSPACE_ACTIVITY_CHANGED, WORKSPACE_ATTENTION_CHANGED, WORKSPACE_CREATED, WORKSPACE_DELETED,
-    WORKSPACE_DISPLAY_STATUS_CHANGED, WORKSPACE_UPDATED,
+    SETTINGS_CHANGED, WORKSPACE_ACTIVITY_CHANGED, WORKSPACE_ATTENTION_CHANGED, WORKSPACE_CREATED,
+    WORKSPACE_DELETED, WORKSPACE_DISPLAY_STATUS_CHANGED, WORKSPACE_UPDATED,
 };
 use intent_core::{
     AgentId, Caller, Error, HostRole, PrincipalId, Result, WorkspaceActivity, WorkspaceApi as _,
@@ -32,7 +32,7 @@ use tokio::time::Instant;
 use crate::{EventBus, Services, SubscriptionFilter};
 use client::{LinkCounts, RelayClient, RelayError};
 use proof::DaemonKey;
-use state::{Facts, IdleAgent, Notice, NoticeKind, Pending, Settled, WorkspaceState};
+use state::{Facts, IdleAgent, Notice, Pending, Settled, WorkspaceState};
 
 const KEY_ACCOUNT: &str = "push.relay.daemonKey";
 const STATE_ACCOUNT: &str = "push.relay.state";
@@ -53,6 +53,7 @@ const EVENT_TYPES: &[&str] = &[
     AGENT_STATUS_CHANGED,
     AGENT_RENAMED,
     AGENT_DELETED,
+    SETTINGS_CHANGED,
 ];
 
 /// Link bookkeeping kept in the secret store next to the key.
@@ -418,6 +419,14 @@ impl Services {
             let active = self.push_relay_enabled()
                 && !self.push_relay.dormant.load(Ordering::Relaxed)
                 && has_links;
+            if !active && publisher.online {
+                if !self.push_relay_enabled() {
+                    if let Err(e) = self.push_clear_all().await {
+                        tracing::debug!(error = %e, "push relay clear on disable failed");
+                    }
+                }
+                publisher.go_offline(Duration::ZERO);
+            }
             self.push_relay
                 .publishing
                 .store(active && publisher.online, Ordering::Relaxed);
@@ -477,6 +486,15 @@ impl Services {
                     };
                 }
             }
+            // Re-read enabled/dormant/links after waking so disabling the relay
+            // clears immediately rather than waiting for the next idle recheck.
+            let has_links_now = self
+                .push_persisted(|p| !p.links.is_empty())
+                .await
+                .unwrap_or(has_links);
+            let active = self.push_relay_enabled()
+                && !self.push_relay.dormant.load(Ordering::Relaxed)
+                && has_links_now;
             if !active {
                 if publisher.online && !self.push_relay_enabled() {
                     if let Err(e) = self.push_clear_all().await {
@@ -484,6 +502,7 @@ impl Services {
                     }
                 }
                 publisher.go_offline(Duration::ZERO);
+                self.push_relay.publishing.store(false, Ordering::Relaxed);
                 continue;
             }
             if !publisher.online {
@@ -604,7 +623,7 @@ impl Services {
             workspace,
             next.running,
             self.agent_turn_in_flight(workspace),
-            matches!(notice, Some((NoticeKind::Done, _))),
+            notice.is_some(),
         );
         if notice.is_none() && publisher.sent.get(workspace) == Some(&next) {
             return Ok(());

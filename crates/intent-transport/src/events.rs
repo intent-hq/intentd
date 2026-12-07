@@ -384,9 +384,11 @@ pub(crate) fn parse_subscribe_params(
     let event_types = match params.get("eventTypes") {
         Some(Value::Array(arr)) if !arr.is_empty() => arr
             .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect(),
+            .map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+            .collect::<Option<Vec<String>>>()
+            .ok_or_else(|| {
+                "eventTypes must be a non-empty array of event type strings".to_string()
+            })?,
         _ => return Err("eventTypes must be a non-empty array of event type strings".to_string()),
     };
     Ok(SubscribeParams {

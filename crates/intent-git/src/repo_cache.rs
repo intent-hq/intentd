@@ -28,6 +28,7 @@
 //! ([`crate::auth::token_helper_config`]) — never argv.
 
 pub mod qualified;
+pub mod upkeep;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -446,6 +447,7 @@ fn ensure_blocking_with_ttl(
         // cache-miss path below.
         emit(progress, CacheEnsureEvent::Step("re-clone"));
     }
+    upkeep::clear_slot_warm_state(cache_path);
     remove_cache_path(cache_path)?;
     clone(github_url, cache_path, token, progress)?;
     mark_fresh(cache_path);
@@ -597,9 +599,22 @@ fn refresh(
     // in the cache) survives a hard reset and would be byte-copied into every
     // hydrated checkout; clean it so refresh restores a pristine work tree.
     // Double `-f` so an orphaned submodule checkout — a nested repo left
-    // behind when upstream removed the submodule — is removable too.
+    // behind when upstream removed the submodule — is removable too. A
+    // warmed slot keeps its git-ignored files: they are the warm script's
+    // output (deps, build artifacts) that checkouts copy.
     emit(progress, CacheEnsureEvent::Step("clean"));
-    run_git(cache_path, &["clean", "-ffdx"], None, cache_fetch_timeout())?;
+    let keep_ignored = upkeep::slot_is_warmed(cache_path);
+    let (clean_super, clean_sub) = if keep_ignored {
+        ("-ffd", "-fd")
+    } else {
+        ("-ffdx", "-fdx")
+    };
+    run_git(
+        cache_path,
+        &["clean", clean_super],
+        None,
+        cache_fetch_timeout(),
+    )?;
     if has_submodules {
         // Untracked pollution inside live submodule work trees is invisible
         // to the superproject clean; drop it per submodule.
@@ -611,7 +626,7 @@ fn refresh(
                 "--recursive",
                 "git",
                 "clean",
-                "-fdx",
+                clean_sub,
             ],
             None,
             cache_fetch_timeout(),

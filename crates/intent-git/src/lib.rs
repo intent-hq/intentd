@@ -38,6 +38,7 @@ pub mod pull;
 pub mod push;
 pub mod rebase;
 pub mod redact;
+pub mod ref_storage;
 pub mod refs;
 pub mod remote;
 pub mod repo_cache;
@@ -86,4 +87,12 @@ pub(crate) fn is_conflict_error(e: &git2::Error) -> bool {
     use git2::ErrorCode;
     matches!(e.code(), ErrorCode::Conflict | ErrorCode::MergeConflict)
         || e.message().to_lowercase().contains("conflict")
+}
+
+/// Dead local proxy for every lib test: see
+/// [`intentd_test_support::block_test_egress`].
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn block_test_egress() {
+    intentd_test_support::block_test_egress();
 }

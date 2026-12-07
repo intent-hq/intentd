@@ -9,7 +9,6 @@ use intent_core::caller::{
 use intent_core::{
     AgentId, HostRole, PrincipalCredential, PrincipalId, WorkspaceId, WorkspaceRole,
 };
-use tokio::sync::Notify;
 
 use super::*;
 
@@ -18,7 +17,7 @@ struct FakeSource {
     observed: Mutex<RepositoryOperationFacts>,
     reads: AtomicUsize,
     unavailable: AtomicBool,
-    pause: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    pause: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
 }
 
 impl RepositoryAuthoritySource for FakeSource {
@@ -30,9 +29,8 @@ impl RepositoryAuthoritySource for FakeSource {
         Box::pin(async move {
             self.reads.fetch_add(1, Ordering::SeqCst);
             let pause = self.pause.lock().unwrap().take();
-            if let Some((entered, release)) = pause {
-                entered.notify_one();
-                release.notified().await;
+            if let Some(pause) = pause {
+                pause.pause().await;
             }
             if self.unavailable.load(Ordering::SeqCst) {
                 return Err(AdmissionError::Unavailable);
@@ -539,15 +537,21 @@ async fn refreshed_inventory_sequence_is_exact_and_never_orders_across_epoch() {
 async fn retirement_during_durable_read_cannot_produce_a_live_stage_stamp() {
     let rig = Rig::new(HostRole::Member, None);
     let operation = rig.capture(vec![NativeReviewStage::Commit]).await.unwrap();
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    *rig.source.pause.lock().unwrap() = Some((entered.clone(), release.clone()));
-    let worker = tokio::spawn(async move {
+    let pause = intentd_test_support::PausePoint::new("authority read");
+    *rig.source.pause.lock().unwrap() = Some(pause.clone());
+    let mut worker = tokio::spawn(async move {
         revalidate_repository_stage(&operation, NativeReviewStage::Commit).await
     });
-    entered.notified().await;
+    {
+        // The stage stamp is not `Debug`; report only whether it succeeded.
+        let mut running = std::pin::pin!(async { (&mut worker).await.map(|r| r.is_ok()) });
+        assert!(
+            pause.reached(&mut running).await.is_none(),
+            "the stage revalidation is held in its durable read"
+        );
+    }
     rig.retirement.retire();
-    release.notify_one();
+    pause.release();
     assert!(matches!(
         worker.await.unwrap(),
         Err(AdmissionError::Retired)

@@ -18,13 +18,14 @@ use std::sync::{Arc, Mutex};
 use intent_core::execution::HostExecutionContext;
 use intent_core::{
     AgentId, BoxFuture, BrowserTab, BrowserTabInput, ClientId, Error, HookId, Result,
-    ReverseDispatchError, ScriptCreateParams, WorkspaceApi, WorkspaceId,
+    ReverseDispatchError, ReverseTarget, ScriptCreateParams, WorkspaceApi, WorkspaceId,
 };
 
 use crate::browser_tabs::BrowserTabOpsExt;
 use crate::browser_tabs::BrowserTabRoutingExt;
 use crate::hook_manager::HookServicesExt;
 use crate::host_execution::HostExecutionExt;
+use crate::repo_cache_upkeep::RepoCacheUpkeepExt;
 use crate::script_monitor::ScriptMonitorExt;
 use crate::script_output_cleanup::ScriptOutputCleanupExt;
 use crate::{
@@ -122,9 +123,18 @@ pub trait RuntimeServicesExt {
     /// Start the periodic script output retention sweep.
     fn spawn_script_output_sweep_loop(&self) -> tokio::task::JoinHandle<()>;
 
+    /// Start the hourly repo cache upkeep (warm and evict cached repos); a
+    /// finished no-op task on an orchestrator or a node.
+    fn spawn_repo_cache_upkeep_loop(&self) -> tokio::task::JoinHandle<()>;
+
     /// Start the loop that republishes the host execution context when its
     /// inputs change.
     fn spawn_execution_context_loop(&self) -> tokio::task::JoinHandle<()>;
+
+    /// Release the machine-run registry's hooks, which hold these
+    /// `Services`, for good: for a tenant that stops while the process
+    /// lives on. A registry built later (by a manager) has no hooks.
+    fn release_machine_runs(&self);
 }
 
 impl RuntimeServicesExt for Services {
@@ -136,8 +146,19 @@ impl RuntimeServicesExt for Services {
         ScriptOutputCleanupExt::spawn_script_output_sweep_loop(self)
     }
 
+    fn spawn_repo_cache_upkeep_loop(&self) -> tokio::task::JoinHandle<()> {
+        RepoCacheUpkeepExt::spawn_repo_cache_upkeep_loop(self)
+    }
+
     fn spawn_execution_context_loop(&self) -> tokio::task::JoinHandle<()> {
         HostExecutionExt::spawn_execution_context_loop(self)
+    }
+
+    fn release_machine_runs(&self) {
+        self.runtime()
+            .machine_runs
+            .get_or_init(script_ops::machine_runs::MachineRuns::released)
+            .release_hooks();
     }
 }
 
@@ -273,7 +294,7 @@ impl RuntimePort for RuntimeFeature {
         })
     }
 
-    fn start_home_auto_start<'a>(
+    fn start_auto_start<'a>(
         &'a self,
         svc: &'a Services,
         workspace_id: intent_core::WorkspaceId,
@@ -282,13 +303,22 @@ impl RuntimePort for RuntimeFeature {
         Box::pin(async move {
             match mgr.start_auto_start(&workspace_id).await {
                 Ok(started) => {
-                    tracing::info!(workspace = %workspace_id, started, "home autoStart scripts started");
+                    tracing::info!(workspace = %workspace_id, started, "autoStart scripts started");
                 }
                 Err(error) => {
-                    tracing::warn!(workspace = %workspace_id, %error, "could not start the home's autoStart scripts");
+                    tracing::warn!(workspace = %workspace_id, %error, "could not start the autoStart scripts");
                 }
             }
         })
+    }
+
+    fn stop_archived_workspace_scripts<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a intent_core::WorkspaceId,
+    ) -> BoxFuture<'a, ()> {
+        let mgr = svc.script_manager();
+        Box::pin(async move { mgr.stop_for_archive(workspace_id).await })
     }
 
     fn machine_link_lost<'a>(
@@ -585,8 +615,8 @@ impl RuntimePort for RuntimeFeature {
             // Lock order: retirement gate, then archive fence
             // (`intent_services::lock_order`).
             let retirement = svc.feature_agent_wake().retirement_gate(svc, &agent_id);
-            let _retirement = retirement.lock().await;
-            let _archive = svc.feature_archive_fence().acquire(&workspace_id).await;
+            let _retirement = retirement.lock().await?;
+            let _archive = svc.feature_archive_fence().acquire(&workspace_id).await?;
             let key = (workspace_id.clone(), script_id.clone());
             let auto = self.auto_start_monitors.lock().unwrap().get(&key).cloned();
             let reply = svc
@@ -770,6 +800,24 @@ impl RuntimePort for RuntimeFeature {
         })
     }
 
+    fn script_output_cursor<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: WorkspaceId,
+        script_id: String,
+        max_lines: Option<i64>,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        let mgr = svc.script_manager();
+        Box::pin(async move {
+            svc.require_saved_script_operator(&workspace_id, &script_id, "script.output")
+                .await?;
+            mgr.ensure_known(&workspace_id, &script_id).await?;
+            let _read = mgr.scoped_read_guard(&workspace_id, &script_id).await?;
+            mgr.output_cursor(&workspace_id, &script_id, max_lines)
+                .await
+        })
+    }
+
     fn script_status<'a>(
         &'a self,
         svc: &'a Services,
@@ -930,7 +978,7 @@ impl RuntimePort for RuntimeFeature {
             // the row and sweeps the workspace's PTYs under the same fence,
             // so a create admitted before the flip finishes spawning before
             // the sweep lists terminals, and one after it is refused.
-            let _archive = svc.feature_archive_fence().acquire(&workspace_id).await;
+            let _archive = svc.feature_archive_fence().acquire(&workspace_id).await?;
             svc.refuse_if_retired(&workspace_id).await?;
             // On an orchestrator a workspace with a home runs its terminals
             // there (nodeProtocol 19).
@@ -1076,6 +1124,15 @@ impl RuntimePort for RuntimeFeature {
         })
     }
 
+    fn browser_list_hosted_tabs<'a>(
+        &'a self,
+        svc: &'a Services,
+        host: ClientId,
+    ) -> BoxFuture<'a, Result<Vec<BrowserTab>>> {
+        let svc = svc.clone();
+        Box::pin(async move { svc.browser_tabs_list_hosted(host).await })
+    }
+
     fn browser_upsert_tab<'a>(
         &'a self,
         svc: &'a Services,
@@ -1111,8 +1168,9 @@ impl RuntimePort for RuntimeFeature {
     /// When an agent triggers this via the MCP `ws.browser.exec` binding
     /// there is no per-connection reverse channel to use (the caller is the
     /// daemon-hosted MCP server, not a client connection), so we route the
-    /// batch through the injected [`AgentReverseDispatch`]. The target is
-    /// the workspace's **driving client** ([`Services::driving_client_target`],
+    /// batch through the injected [`AgentReverseDispatch`]. Named tabs route
+    /// to their registry host, including desktop automation. Explicit claims
+    /// and unnamed requests instead select the workspace's **driving client** ([`Services::driving_client_target`],
     /// REV-2 rules 2–5: pin → client of an active desktop session → host of
     /// the workspace's claimed tabs → first-connected eligible client); a
     /// driving client that is offline is
@@ -1160,10 +1218,8 @@ impl RuntimePort for RuntimeFeature {
                     "browser.exec: actions must be a non-empty array".to_string(),
                 ));
             }
-            // Every tab the batch names must be an open registry tab of this
-            // workspace — before anything is answered or dispatched; the
-            // driving client is the one host, so no per-tab host lookup is
-            // involved (Model 5).
+            // Validate every named tab before answering or dispatching. Native
+            // tabs retain their physical host independently of desktop assignment.
             let mut named_tabs: Vec<&str> = actions
                 .iter()
                 .filter_map(|a| a["tabId"].as_str())
@@ -1172,17 +1228,18 @@ impl RuntimePort for RuntimeFeature {
                 .collect();
             named_tabs.sort_unstable();
             named_tabs.dedup();
+            let mut registry_tabs = Vec::new();
             for id in &named_tabs {
-                let known = svc
-                    .store()
-                    .get_browser_tab(id)
-                    .await?
-                    .is_some_and(|tab| tab.workspace_id == workspace_id);
-                if !known {
+                let known = svc.store().get_browser_tab(id).await?;
+                if known
+                    .as_ref()
+                    .is_none_or(|tab| tab.workspace_id != workspace_id)
+                {
                     return Err(Error::InvalidParams(format!(
                         "browser.exec: tab not found: {id}"
                     )));
                 }
+                registry_tabs.push(known.expect("validated tab"));
             }
             let list_tabs_count = actions
                 .iter()
@@ -1224,7 +1281,135 @@ impl RuntimePort for RuntimeFeature {
                     "browser.exec: no client connected".to_string(),
                 ));
             };
-            let target = svc.browser_client_target(&workspace_id).await?;
+            let navigation = intent_core::browser_navigation_actions(&actions);
+            let claiming = actions.iter().any(|action| action["action"] == "claimTab");
+            let native_tabs: Vec<_> = registry_tabs
+                .iter()
+                .filter(|tab| tab.navigation_only)
+                .collect();
+            let target = if let Some(native) = native_tabs.first() {
+                if !navigation {
+                    return Ok(browser_tabs::navigation_failure(&actions, "browser-automation-unavailable", "This tab supports native navigation only; page automation requires a desktop tab."));
+                }
+                if registry_tabs
+                    .iter()
+                    .any(|tab| tab.host_client_id != native.host_client_id || !tab.navigation_only)
+                {
+                    return Ok(browser_tabs::navigation_failure(
+                        &actions,
+                        "browser-mixed-hosts",
+                        "Native browser batches must address tabs on one physical host.",
+                    ));
+                }
+                ReverseTarget::Client(native.host_client_id.clone())
+            } else if !claiming && !registry_tabs.is_empty() {
+                let host = &registry_tabs[0].host_client_id;
+                if registry_tabs.iter().any(|tab| &tab.host_client_id != host) {
+                    return Ok(browser_tabs::navigation_failure(
+                        &actions,
+                        "browser-mixed-hosts",
+                        "Browser batches must address tabs on one physical host.",
+                    ));
+                }
+                ReverseTarget::Client(host.clone())
+            } else {
+                let mut target = svc.browser_client_target(&workspace_id).await?;
+                let new_tabs =
+                    registry_tabs.is_empty() && actions.iter().all(|a| a["action"] == "openTab");
+                // A human's latest sending device is a preference for new opens,
+                // never an ownership change or permission to run native automation.
+                let starts_new_tab = registry_tabs.is_empty()
+                    && actions.first().is_some_and(|a| a["action"] == "openTab");
+                if starts_new_tab && !matches!(target, ReverseTarget::Pinned(_)) {
+                    if let Some(agent) = agent_id.as_ref() {
+                        if let Some(client) = svc
+                            .store()
+                            .preferred_browser_sender(agent, &workspace_id)
+                            .await?
+                        {
+                            let preferred = ReverseTarget::Client(client);
+                            let eligible = if navigation {
+                                dispatch
+                                    .resolve_navigation(&preferred, &workspace_id)
+                                    .is_ok()
+                            } else {
+                                dispatch
+                                    .connection_snapshot(
+                                        &workspace_id,
+                                        std::slice::from_ref(&preferred),
+                                    )
+                                    .routes
+                                    .first()
+                                    .is_some_and(|route| route.error.is_none())
+                            };
+                            if eligible {
+                                target = preferred;
+                            }
+                        }
+                    }
+                }
+                if new_tabs
+                    && !matches!(target, ReverseTarget::Pinned(_))
+                    && dispatch.resolve_navigation(&target, &workspace_id).is_err()
+                {
+                    target = ReverseTarget::Default;
+                }
+                if let ReverseTarget::Client(client) | ReverseTarget::Pinned(client) = &target {
+                    if svc.browser_client_navigation_only(client).await?
+                        && (!navigation || !registry_tabs.is_empty())
+                    {
+                        return Ok(browser_tabs::navigation_failure(&actions, "browser-automation-unavailable", "The selected client supports native navigation only; existing desktop tabs cannot move there."));
+                    }
+                }
+                target
+            };
+            if !navigation
+                && dispatch.resolve(&target).is_err()
+                && dispatch.resolve_navigation(&target, &workspace_id).is_ok()
+            {
+                return Ok(browser_tabs::navigation_failure(&actions, "browser-automation-unavailable", "Only native navigation is available on this client; page automation requires a desktop."));
+            }
+            // Explicit claims run on the driving client and may bring tabs
+            // from other hosts there. Other actions in the same batch must
+            // already belong there or follow a claim of that particular tab.
+            // Validate the whole batch before dispatch, including actions that
+            // precede a claim: no partial execution on an incompatible host.
+            // Use the same workspace authority filter as final automation
+            // dispatch: Chief excludes member connections even for Default.
+            let executed_on = if claiming {
+                dispatch
+                    .connection_snapshot(&workspace_id, std::slice::from_ref(&target))
+                    .routes
+                    .into_iter()
+                    .next()
+                    .filter(|route| route.error.is_none())
+                    .and_then(|route| route.client_id)
+            } else {
+                None
+            };
+            if claiming {
+                if let Some(destination) = executed_on.as_ref() {
+                    let mut claimed = std::collections::HashSet::new();
+                    for action in &actions {
+                        let Some(id) = action["tabId"].as_str().or(tab_id.as_deref()) else {
+                            continue;
+                        };
+                        if action["action"] == "claimTab" {
+                            claimed.insert(id);
+                        } else if !claimed.contains(id)
+                            && registry_tabs
+                                .iter()
+                                .any(|tab| tab.tab_id == id && &tab.host_client_id != destination)
+                        {
+                            return Ok(browser_tabs::navigation_failure(
+                                &actions,
+                                "browser-mixed-hosts",
+                                "Actions in a claim batch must address its destination host or follow a claim of that tab.",
+                            ));
+                        }
+                    }
+                }
+            }
             // Claims re-home their tab after the dispatch; record which
             // client executed them (the commit re-validates the host).
             let claims: Vec<String> = actions
@@ -1233,11 +1418,6 @@ impl RuntimePort for RuntimeFeature {
                 .filter_map(|a| a["tabId"].as_str().or(tab_id.as_deref()))
                 .map(str::to_string)
                 .collect();
-            let executed_on = if claims.is_empty() {
-                None
-            } else {
-                dispatch.resolve(&target).ok().map(|r| r.client_id)
-            };
             // Shape by *request* arity: the FE aborts a batch on the first
             // failing action, so the reply's results count can be shorter
             // than the batch (see `shape_agent_result`).
@@ -1273,9 +1453,9 @@ impl RuntimePort for RuntimeFeature {
     }
 
     /// `browser.navigateTab { tabId, url }` (REV-2 Model 4): route a
-    /// navigation request to the client that renders the live tab — the
-    /// workspace's driving client for a claimed tab, the physical host for
-    /// an unclaimed one — as a reverse `browser.exec { action: "navigate"
+    /// navigation request to the physical host that renders the live tab,
+    /// including native navigation-only tabs, as a reverse
+    /// `browser.exec { action: "navigate"
     /// }` and echo that action's result envelope. The host then reports the
     /// resulting navigation through `browser.upsertTab` and every client
     /// follows the canonical row.
@@ -1329,7 +1509,7 @@ impl RuntimePort for RuntimeFeature {
                 let target = svc.browser_tab_route_target(&tab).await?;
                 let reachable = svc
                     .feature_reverse_dispatch()
-                    .is_some_and(|d| d.resolve(&target).is_ok());
+                    .is_some_and(|d| d.resolve_navigation(&target, &tab.workspace_id).is_ok());
                 if reachable {
                     // The host is told directly; failures fall through to
                     // the tombstone, which its next sync reconciles.
@@ -1489,6 +1669,10 @@ impl RuntimePort for RuntimeFeature {
                 spec.args = args;
                 spec.size = intent_pty::PtySize { rows: 24, cols: 80 };
                 spec.name = Some(SETUP_TERMINAL_NAME.to_string());
+                spec.workload = Some(intent_core::workload::Workload::new(
+                    intent_core::workload::WorkloadKind::Script,
+                    format!("setup script in {}", workspace_id.as_str()),
+                ));
                 spec.cwd = Some(worktree_for_read.clone());
                 spec.env = vec![
                     ("MAIN_CHECKOUT".to_string(), repo_path),
@@ -1511,6 +1695,8 @@ impl RuntimePort for RuntimeFeature {
                     spec.env.push(("PATH".to_string(), path));
                 }
                 spec.env.extend(extra_env);
+                spec.env_remove =
+                    intent_services::feature_api::shell::scrubbed_env_vars_except(&spec.env);
                 match pty_for_setup.spawn(spec) {
                     Ok(pty_id) => {
                         let terminal_id = pty_id.to_string();
@@ -1529,14 +1715,18 @@ impl RuntimePort for RuntimeFeature {
                             pty_id,
                             terminal_id,
                         );
-                        // Wait for the script to actually complete before cleanup
-                        let exit = pty_for_setup.wait(pty_id).await;
+                        // Wait for the script and its output to end before
+                        // cleanup, so setup completes after its last output.
+                        let exit = pty_for_setup
+                            .wait_exit(pty_id, intent_pty::ExitWait::TERMINAL, None)
+                            .await
+                            .exit;
                         // Best-effort cleanup of the script + wrapper files (after exit)
                         let _ = tokio::fs::remove_file(&script_path).await;
                         if let Some(w) = &wrapper_path {
                             let _ = tokio::fs::remove_file(w).await;
                         }
-                        (true, exit.ok().filter(|e| e.observed).map(|e| e.exit_code))
+                        (true, exit.filter(|e| e.observed).map(|e| e.exit_code))
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -1711,6 +1901,19 @@ impl RuntimePort for RuntimeFeature {
         })
     }
 
+    fn try_guard_workspace_no_running_scripts<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, Option<Box<dyn ScriptsClosing>>> {
+        Box::pin(async move {
+            svc.script_manager()
+                .try_guard_no_running_scripts(workspace_id)
+                .await
+                .map(|guard| Box::new(guard) as Box<dyn ScriptsClosing>)
+        })
+    }
+
     fn hydrate_scripts<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<usize>> {
         Box::pin(async move {
             svc.script_manager().recover_monitors().await?;
@@ -1756,6 +1959,11 @@ impl RuntimePort for RuntimeFeature {
         script_ops::workspace_command_running(&svc.runtime().scripts, workspace_id)
     }
 
+    fn workspace_any_script_running(&self, svc: &Services, workspace_id: &WorkspaceId) -> bool {
+        svc.script_manager()
+            .workspace_has_live_scripts(workspace_id)
+    }
+
     fn stop_all_scripts<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, (usize, usize)> {
         Box::pin(async move { svc.script_manager().stop_all().await })
     }
@@ -1798,6 +2006,7 @@ impl RuntimePort for RuntimeFeature {
     fn agent_terminal_host(
         &self,
         svc: &Services,
+        agent_id: &AgentId,
         terminal_requires_shell: bool,
         session_cwd: Option<PathBuf>,
     ) -> Arc<dyn intent_acp::TerminalHost> {
@@ -1806,6 +2015,7 @@ impl RuntimePort for RuntimeFeature {
             svc.settings_registry(),
             terminal_requires_shell,
             session_cwd,
+            Some(intent_services::agent_terminal_scope(agent_id)),
         ))
     }
 }
@@ -1912,6 +2122,45 @@ mod merge_summary_page_tests {
         assert_eq!(
             page["nextCursor"], "c",
             "no machine rows: the stored page as is"
+        );
+    }
+}
+
+#[cfg(test)]
+mod release_machine_runs_tests {
+    use std::sync::Arc;
+
+    use super::{RuntimeServicesExt as _, RuntimeStateExt as _};
+    use intent_services::feature_api::test_support::fixtures::TempDb;
+    use intent_services::feature_api::Services;
+
+    /// A release before the machine-run registry exists (a tenant fenced
+    /// before its scripts were hydrated) still keeps a later manager (the
+    /// fence's own script shutdown builds one) from capturing the
+    /// `Services` in new hooks.
+    #[tokio::test]
+    async fn a_manager_built_after_the_release_does_not_keep_the_services() {
+        let tmp = TempDb::new();
+        let secrets: Arc<dyn intent_core::SecretStore> = Arc::new(
+            intent_core::FileSecretStore::with_path(tmp.path.with_extension("secrets.json")),
+        );
+        let alive = Arc::downgrade(&secrets);
+        let svc = crate::test_runtime::with_runtime(Services::new_isolated(
+            intent_store::Store::open(&tmp.path).await.unwrap(),
+        ))
+        .with_secret_store(secrets);
+
+        svc.release_machine_runs();
+        let manager = svc.script_manager();
+        assert!(
+            manager.machine_runs().is_some(),
+            "the released registry stays installed"
+        );
+        drop(manager);
+        drop(svc);
+        assert!(
+            alive.upgrade().is_none(),
+            "nothing captured the Services after the release"
         );
     }
 }

@@ -37,7 +37,10 @@ pub(super) struct SourceEvidence {
     published: Mutex<Option<Arc<AttestedSource>>>,
     pub(super) native_contexts:
         crate::repository_admission::lifecycle::native_allocation::NativeContextRetirements,
-    checkout_denials: Mutex<std::collections::HashMap<String, RepositorySecretRequest>>,
+    /// Project paths a checkout read was refused for, with the credential
+    /// that was refused and whether the refusal was only a `404` (the path
+    /// may simply not exist yet: §5.53 name checks). Both kinds block reads.
+    checkout_denials: Mutex<std::collections::HashMap<String, (RepositorySecretRequest, bool)>>,
     #[cfg(test)]
     read_probe: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -921,7 +924,10 @@ impl RepositorySettledConnection {
                 .checkout_denials
                 .lock()
                 .map_err(|_| Error::Indeterminate)?;
-            if projects.iter().any(|p| denials.get(*p) == Some(selected)) {
+            if projects
+                .iter()
+                .any(|p| denials.get(*p).map(|(refused, _)| refused) == Some(selected))
+            {
                 return Err(Error::AuthorityDenied);
             }
             action(selected, stamp)
@@ -1030,7 +1036,82 @@ impl RepositorySettledConnection {
                         .checkout_denials
                         .lock()
                         .map_err(|_| Error::Indeterminate)?
-                        .insert(project.into(), current.clone());
+                        .insert(project.into(), (current.clone(), false));
+                    Ok(())
+                });
+    }
+
+    /// Record a checkout read's `404` for `project`: it blocks reads like a
+    /// denial, but a name check answers it as `not-found` without asking the
+    /// forge again, and a confirmed create lifts it. Never downgrades a
+    /// genuine denial of the same credential.
+    pub(crate) fn reject_missing_checkout_project(
+        &self,
+        selected: &RepositorySecretRequest,
+        project: &str,
+    ) {
+        let _ =
+            self.owner
+                .directory
+                .with_settled_metadata(Some(&selected.binding), |_, current| {
+                    if current != selected {
+                        return Err(Error::SecretMismatch);
+                    }
+                    let mut denials = self
+                        .owner
+                        .evidence
+                        .checkout_denials
+                        .lock()
+                        .map_err(|_| Error::Indeterminate)?;
+                    let genuine = denials
+                        .get(project)
+                        .is_some_and(|(refused, missing)| refused == current && !missing);
+                    if !genuine {
+                        denials.insert(project.into(), (current.clone(), true));
+                    }
+                    Ok(())
+                });
+    }
+
+    /// Whether `project`'s only refusal for `selected` was a `404`.
+    pub(crate) fn checkout_project_missing(
+        &self,
+        selected: &RepositorySecretRequest,
+        project: &str,
+    ) -> bool {
+        self.owner
+            .evidence
+            .checkout_denials
+            .lock()
+            .is_ok_and(|denials| denials.get(project) == Some(&(selected.clone(), true)))
+    }
+
+    /// Lift a project denial for `selected` after the forge confirmed it
+    /// created that exact project with this credential (§5.53 "Creating a
+    /// project"): a name check's earlier 404 for the then-missing path must
+    /// not block selecting the new project. Other denials are untouched.
+    pub(crate) fn confirm_created_checkout_project(
+        &self,
+        selected: &RepositorySecretRequest,
+        project: &str,
+    ) {
+        let _ =
+            self.owner
+                .directory
+                .with_settled_metadata(Some(&selected.binding), |_, current| {
+                    if current != selected {
+                        return Err(Error::SecretMismatch);
+                    }
+                    let mut denials = self
+                        .owner
+                        .evidence
+                        .checkout_denials
+                        .lock()
+                        .map_err(|_| Error::Indeterminate)?;
+                    // Only a 404 record: a genuine denial is never lifted.
+                    if denials.get(project) == Some(&(current.clone(), true)) {
+                        denials.remove(project);
+                    }
                     Ok(())
                 });
     }
@@ -1584,7 +1665,7 @@ impl crate::Services {
     pub(crate) fn gitlab_repository_settled_connection(
         &self,
     ) -> Result<super::RepositorySettledConnection> {
-        let gate = self.gitlab_credential_gate.clone();
+        let gate = (*self.gitlab_credential_gate).clone();
         let owner = gate.repository.get().cloned().ok_or(Error::Unverified)?;
         RepositorySettledConnection::observe(gate, owner, None)
     }
@@ -1609,7 +1690,7 @@ impl crate::Services {
     pub(crate) fn gitlab_repository_secret_reader(
         &self,
     ) -> Result<Arc<dyn RepositorySecretReader>> {
-        let gate = self.gitlab_credential_gate.clone();
+        let gate = (*self.gitlab_credential_gate).clone();
         let owner = gate.repository.get().cloned().ok_or(Error::Unverified)?;
         let settings = owner.settings.get().ok_or(Error::Unverified)?;
         let store = settings.store.clone().ok_or(Error::Unverified)?;

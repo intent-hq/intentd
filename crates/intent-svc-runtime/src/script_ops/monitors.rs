@@ -586,6 +586,8 @@ impl ScriptManager {
                         }
                         .into(),
                     ),
+                    started_by: None,
+                    exit_reason: None,
                 });
                 self.complete_monitor(&mut row, result).await?;
             } else if row.state != "active" {
@@ -714,6 +716,8 @@ impl ScriptManager {
                     started_at: None,
                     stopped_at: now_iso(),
                     error: Some("bound run is no longer available".into()),
+                    started_by: None,
+                    exit_reason: None,
                 },
             )
             .await?;
@@ -797,8 +801,7 @@ impl ScriptManager {
         launch: Launch,
     ) -> Result<PtyId> {
         if let Some(park) = &self.parks.before_spawn {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         // Dialed before the monitor lane: a home's spawn below then finds
         // its link up and holds the lane only for the open.
@@ -822,8 +825,11 @@ impl ScriptManager {
             .unwrap()
             .get(&(ws.clone(), id.into()))
             .and_then(|m| m.state.run_id.clone());
+        let mut cursor = None;
         if let Some(run) = run {
-            launch.set_output_sink(self.open_output_sink(ws, id, &run).await);
+            let sink = self.open_output_sink(ws, id, &run).await;
+            cursor = sink.as_ref().map(|(_, base)| (run, *base));
+            launch.set_output_sink(sink.map(|(sink, _)| sink));
         }
         let pty = self.spawn_launch(ws, launch).await?;
         if let Some(m) = self
@@ -834,6 +840,7 @@ impl ScriptManager {
             .filter(|m| m.generation == generation)
         {
             m.monitor_attempt = Some(pty);
+            m.output_cursor = cursor.map(|(run, base)| super::OutputCursor { pty, run, base });
         }
         for window in self
             .locks

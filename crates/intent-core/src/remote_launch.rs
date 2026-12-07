@@ -111,6 +111,28 @@ pub struct FinalStopSubmodule {
     pub git_dir: String,
 }
 
+/// What draining a workspace's remote agents before its folder is purged
+/// did: the agents given a final stop, and the agents whose machine may
+/// still push into the folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteDrain {
+    /// Agents that got a final stop from this drain.
+    pub stopped: Vec<AgentId>,
+    /// Final stops not acknowledged when the drain gave up waiting.
+    pub holds: Vec<RemoteDrainHold>,
+}
+
+/// One remote agent whose machine has not acknowledged its final stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteDrainHold {
+    pub agent_id: AgentId,
+    pub machine_id: String,
+    /// The machine's display name, or its id when unknown.
+    pub machine_name: String,
+    /// Whether a link to the machine was up when the drain gave up.
+    pub online: bool,
+}
+
 /// How long head keeps an unacknowledged final stop before it drops the
 /// record anyway (the machine's next bind sweep removes the checkout).
 pub const FINAL_STOP_BOUND: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
@@ -122,6 +144,13 @@ pub const FINAL_STOP_BOUND: std::time::Duration = std::time::Duration::from_secs
 /// writes and create-time caller metadata can neither set nor clear it. The
 /// lease an agent runs under is the remote-agent record's.
 pub const REMOTE_PLACEMENT_METADATA_KEY: &str = "remotePlacement";
+
+/// Session `metadata` key of an agent that a workspace import brought in and
+/// that still needs a runner from this daemon's ordered machine list
+/// (nodes.md "Workspace homes" → "Imported workspaces"). Its value is the
+/// string `"1"`. Written by the import only; removed once the agent is
+/// placed or chosen to run here.
+pub const IMPORT_PLACEMENT_PENDING_METADATA_KEY: &str = "importPlacementPending";
 
 /// `effectiveIsolation` of a remote agent: `pending` until the node has its
 /// isolated checkout ready, then `isolated`.
@@ -332,8 +361,8 @@ pub struct RemotePlacementView {
     pub cloud_start: Option<crate::machines::CloudStart>,
 }
 
-/// Where a remote agent's sub-agent on another machine starts from: the
-/// owner of the parent's checkout, and how its work was copied.
+/// Where a sub-agent with its own checkout starts from: the owner of the
+/// parent's checkout, and how its work was copied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParentWork {
@@ -342,6 +371,16 @@ pub struct ParentWork {
     /// sub-agent then starts from the workspace's last commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copied: Option<ParentWorkCopy>,
+    /// The parent runs on the backend, in the workspace checkout: the copy
+    /// is that checkout's commit and uncommitted changes, not the parent's
+    /// refs (an isolated sub-agent of a local parent).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace: bool,
+    /// The parent works in this workspace home's checkout: the copy is the
+    /// home's `home/head` and `home/wip`, pushed when the sub-agent starts
+    /// (an isolated sub-agent of a parent in the home checkout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<crate::HomeId>,
 }
 
 /// How a sub-agent got its parent's work.
@@ -480,6 +519,25 @@ pub struct RemoteSetupStatus {
     pub output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_truncated: Option<bool>,
+}
+
+/// `error.data.code` values of `agent.retrySetup` and
+/// `ws.workspace.retrySetup()` (nodes.md "Retrying a remote agent's setup").
+pub mod setup_retry {
+    /// The agent is not a remote agent with a prepared checkout.
+    pub const NOT_REMOTE: &str = "setup-retry-not-remote";
+    /// Its setup is not `failed` (and no retry runs).
+    pub const NOT_FAILED: &str = "setup-retry-not-failed";
+    /// It works in another agent's checkout or in a home.
+    pub const SHARED_CHECKOUT: &str = "setup-retry-shared-checkout";
+    /// The workspace has no setup script now.
+    pub const NO_SCRIPT: &str = "setup-retry-no-script";
+    /// A user's call while the agent runs a turn.
+    pub const AGENT_BUSY: &str = "agent-busy";
+    /// The agent does not run on its machine now.
+    pub const AGENT_NOT_RUNNING: &str = "agent-not-running";
+    /// How long the backend waits for the machine's `setupRetryReply`.
+    pub const REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 }
 
 /// The longest `setup.error` a placement keeps, in bytes.
@@ -624,10 +682,10 @@ pub fn sub_agent_notice(view: &RemotePlacementView) -> Option<String> {
     let short = view.base_commit.get(..12).unwrap_or(&view.base_commit);
     match view.parent_work.as_ref()?.copied? {
         ParentWorkCopy::Pushed => Some(format!(
-            "The agent runs on execution node \"{node_name}\" and starts from its parent's work: commit {short} with the parent's uncommitted changes, saved when the agent was created. Later work of either agent is not shared."
+            "The agent runs on execution node \"{node_name}\" in its own checkout and starts from its parent's work: commit {short} with the parent's uncommitted changes, saved when the agent was created. Later work of either agent is not shared; its commits reach the parent through its `head` ref."
         )),
         ParentWorkCopy::LastPush => Some(format!(
-            "The agent runs on execution node \"{node_name}\" and starts from its parent's last saved work: commit {short} with the uncommitted changes the parent's machine last pushed (it could not push again now). Later work of either agent is not shared."
+            "The agent runs on execution node \"{node_name}\" in its own checkout and starts from its parent's last saved work: commit {short} with the uncommitted changes the parent's machine last pushed (it could not push again now). Later work of either agent is not shared; its commits reach the parent through its `head` ref."
         )),
     }
 }

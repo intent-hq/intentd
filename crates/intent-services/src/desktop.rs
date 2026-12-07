@@ -30,9 +30,9 @@ pub struct Runtime {
     watchers: Mutex<HashMap<AgentId, String>>,
     gates: Mutex<HashMap<AgentId, Arc<tokio::sync::Mutex<()>>>>,
     #[cfg(test)]
-    decision_barrier: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    decision_barrier: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
     #[cfg(test)]
-    action_barrier: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    action_barrier: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -399,7 +399,7 @@ impl Services {
             .list_browser_tabs(workspace_id)
             .await?
             .into_iter()
-            .find(|tab| tab.owner_agent_id.is_some())
+            .find(|tab| tab.owner_agent_id.is_some() && !tab.navigation_only)
             .map(|tab| tab.host_client_id);
         Ok(
             claimed_host.map_or((ReverseTarget::Default, "default"), |host| {
@@ -695,6 +695,7 @@ impl Services {
                 .as_ref()
                 .ok_or_else(|| error("desktop-offline", "No desktop connected"))?
                 .desktop_candidates(&owner);
+            // request-scope: allow — joined in place; desktop.* methods are owner-only (desktop connections live in this process)
             let mut prepares = tokio::task::JoinSet::new();
             for connection in connections {
                 let services = self.clone();
@@ -904,9 +905,8 @@ impl Services {
         #[cfg(test)]
         {
             let barrier = self.desktop.action_barrier.lock().unwrap().take();
-            if let Some((seen, resume)) = barrier {
-                seen.notify_one();
-                resume.notified().await;
+            if let Some(pause) = barrier {
+                pause.pause().await;
             }
         }
         let (session_id, sequence) = self.desktop.reserve_command(&live)?;
@@ -1254,9 +1254,8 @@ impl Services {
             #[cfg(test)]
             {
                 let barrier = self.desktop.decision_barrier.lock().unwrap().take();
-                if let Some((seen, resume)) = barrier {
-                    seen.notify_one();
-                    resume.notified().await;
+                if let Some(pause) = barrier {
+                    pause.pause().await;
                 }
             }
             live.binding = binding;
@@ -1790,11 +1789,24 @@ impl Services {
         self.store.desktop_invalidate_restart().await?;
         self.desktop_flush_outbox().await;
         let services = self.clone();
+        // An orchestrator tenant's store has a fence: the loop ends with the
+        // tenant, so it does not keep the stopped tenant's `Services` alive.
+        let fence = self.store.tenant_fence();
         intent_core::spawn_daemon(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let fenced = async {
+                match &fence {
+                    Some(fence) => fence.fenced().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(fenced);
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    () = &mut fenced => break,
+                }
                 if services
                     .draining_shutdown
                     .load(std::sync::atomic::Ordering::Acquire)

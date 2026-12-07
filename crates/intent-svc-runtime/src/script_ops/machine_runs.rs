@@ -26,7 +26,7 @@ use intent_core::node_link::{
 };
 use intent_core::{
     now_iso, AgentId, BoxFuture, Error, Result, Script, ScriptLastRun, ScriptMode,
-    ScriptRunOutcome, ScriptRuntimeState, ScriptStatus, WorkspaceId,
+    ScriptRunOutcome, ScriptRuntimeState, ScriptStartedBy, ScriptStatus, WorkspaceId,
 };
 use intent_services::feature_api::feature_ports::MachineScriptLink;
 use serde_json::{json, Value};
@@ -82,6 +82,17 @@ pub(crate) struct RunPlace {
     pub workspace_id: WorkspaceId,
     pub script_id: String,
     pub agent_id: AgentId,
+}
+
+/// Which runs a stop acts on.
+#[derive(Debug, Clone, Copy)]
+enum StopWhen<'a> {
+    /// Any run: a run that is not live is dismissed (its entry removed).
+    Always,
+    /// Only a live run: an ended run keeps its entry and `lastRun`.
+    Live,
+    /// Only while the monitor with this id still watches the live run.
+    Watched(&'a str),
 }
 
 /// How a process's run ended, for the monitor's final-line check.
@@ -165,10 +176,16 @@ struct Run {
     spawned_at: Option<tokio::time::Instant>,
     fast_restarts: u32,
     monitor: Option<Monitor>,
+    /// The exit reason of the `scriptExited` being settled.
+    exit_reason: Option<intent_core::ExitReason>,
 }
 
 struct Inner {
-    hooks: Hooks,
+    /// `None` once [`MachineRuns::release_hooks`] ran: the hooks hold the
+    /// owner's `Services`, which hold these runs.
+    hooks: Mutex<Option<Arc<Hooks>>>,
+    restart_backoff: Duration,
+    stop_wait: Duration,
     runs: Mutex<HashMap<RunPlace, Run>>,
     /// Bumped whenever a run settles (exit, loss, stop).
     settled: watch::Sender<u64>,
@@ -244,15 +261,44 @@ fn tail(text: &str, max: usize) -> &str {
 
 impl MachineRuns {
     pub(crate) fn new(hooks: Hooks) -> Self {
+        let (restart_backoff, stop_wait) = (hooks.restart_backoff, hooks.stop_wait);
+        Self::with_hooks(Some(Arc::new(hooks)), restart_backoff, stop_wait)
+    }
+
+    /// A registry whose hooks are already released: installed by an owner
+    /// released before it had one, so no later manager builds hooks over
+    /// the owner's `Services`.
+    pub(crate) fn released() -> Self {
+        Self::with_hooks(None, Duration::ZERO, Duration::ZERO)
+    }
+
+    fn with_hooks(
+        hooks: Option<Arc<Hooks>>,
+        restart_backoff: Duration,
+        stop_wait: Duration,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
-                hooks,
+                restart_backoff,
+                stop_wait,
+                hooks: Mutex::new(hooks),
                 runs: Mutex::default(),
                 settled: watch::channel(0).0,
                 ending: Mutex::default(),
                 publishing: tokio::sync::Mutex::default(),
             }),
         }
+    }
+
+    fn hooks(&self) -> Option<Arc<Hooks>> {
+        lock(&self.inner.hooks).clone()
+    }
+
+    /// Drop the hooks, and with them the owner's `Services`: for an owner
+    /// that stops while its process lives on (an orchestrator tenant).
+    /// Later links fail and later publications and wakes are skipped.
+    pub(crate) fn release_hooks(&self) {
+        lock(&self.inner.hooks).take();
     }
 
     fn refuse_if_ending(&self, place: &RunPlace) -> Result<()> {
@@ -263,7 +309,9 @@ impl MachineRuns {
     }
 
     async fn changed(&self, place: &RunPlace) {
-        (self.inner.hooks.changed)(place.workspace_id.clone(), place.script_id.clone()).await;
+        if let Some(hooks) = self.hooks() {
+            (hooks.changed)(place.workspace_id.clone(), place.script_id.clone()).await;
+        }
     }
 
     /// Publish `ended`'s terminal row, then wake its owner.
@@ -273,8 +321,8 @@ impl MachineRuns {
         if let Some(row) = ended.event {
             self.publish_monitor(place, row).await;
         }
-        if let Some(content) = ended.wake {
-            (self.inner.hooks.wake)(
+        if let (Some(content), Some(hooks)) = (ended.wake, self.hooks()) {
+            (hooks.wake)(
                 place.workspace_id.clone(),
                 place.agent_id.clone(),
                 content,
@@ -286,7 +334,9 @@ impl MachineRuns {
         // early. A wake that failed leaves the agent nothing to wait on, so
         // its watch settles.
         if monitor_ended {
-            (self.inner.hooks.ended)(place.agent_id.clone()).await;
+            if let Some(hooks) = self.hooks() {
+                (hooks.ended)(place.agent_id.clone()).await;
+            }
         }
     }
 
@@ -301,7 +351,9 @@ impl MachineRuns {
             Some("active") | None => "registered".to_owned(),
             Some(state) => state.to_owned(),
         };
-        (self.inner.hooks.monitor)(place.workspace_id.clone(), kind, row).await;
+        if let Some(hooks) = self.hooks() {
+            (hooks.monitor)(place.workspace_id.clone(), kind, row).await;
+        }
     }
 
     fn bump(&self) {
@@ -310,7 +362,10 @@ impl MachineRuns {
 
     /// A usable link for a run on `place`'s machine.
     async fn link(&self, place: &RunPlace) -> Result<MachineScriptLink> {
-        let link = (self.inner.hooks.link)(place.agent_id.clone()).await?;
+        let hooks = self
+            .hooks()
+            .ok_or_else(|| Error::Internal("the machine runs were released".to_owned()))?;
+        let link = (hooks.link)(place.agent_id.clone()).await?;
         if link.protocol < SCRIPT_PROTOCOL {
             return Err(Error::MachineUpdateRequired(Box::new(
                 MachineUpdateRequired {
@@ -336,7 +391,24 @@ impl MachineRuns {
     ///
     /// `machine-unreachable` when no link comes up; `machine-update-required`
     /// when the machine links below protocol 8.
-    pub(crate) async fn start(&self, place: &RunPlace, def: &Script) -> Result<ScriptRuntimeState> {
+    pub(crate) async fn start(
+        &self,
+        place: &RunPlace,
+        def: &Script,
+        started_by: Option<ScriptStartedBy>,
+    ) -> Result<ScriptRuntimeState> {
+        self.start_run(place, def, started_by, false).await
+    }
+
+    /// [`Self::start`]; with `existing`, a run removed meanwhile is
+    /// `no_run`, not created afresh.
+    async fn start_run(
+        &self,
+        place: &RunPlace,
+        def: &Script,
+        started_by: Option<ScriptStartedBy>,
+        existing: bool,
+    ) -> Result<ScriptRuntimeState> {
         self.refuse_if_ending(place)?;
         if let Some(state) = self.state(place).filter(is_live) {
             return Ok(state);
@@ -348,6 +420,9 @@ impl MachineRuns {
             // A final stop may have begun while the link was looked up.
             if lock(&self.inner.ending).contains(&place.agent_id) {
                 return Err(agent_ending(place));
+            }
+            if existing && !runs.contains_key(place) {
+                return Err(no_run(place));
             }
             // Another start may have won while the link was looked up: it
             // owns the process, so report its run instead of a second one.
@@ -368,6 +443,7 @@ impl MachineRuns {
                 spawned_at: None,
                 fast_restarts: 0,
                 monitor: None,
+                exit_reason: None,
             });
             run.node_id.clone_from(&link.node_id);
             run.machine_name.clone_from(&link.machine_name);
@@ -383,6 +459,7 @@ impl MachineRuns {
                 run_id: Some(new_id()),
                 status: ScriptStatus::Starting,
                 started_at: Some(now_iso()),
+                started_by,
                 ..ScriptRuntimeState::default()
             };
             run.state.clone()
@@ -411,27 +488,57 @@ impl MachineRuns {
     /// `InvalidParams` when `place` has no machine run.
     pub(crate) async fn stop(&self, place: &RunPlace) -> Result<ScriptRuntimeState> {
         Ok(self
-            .stop_because(place, "the run was stopped", None)
+            .stop_because(place, "the run was stopped", StopWhen::Always)
             .await?
             .unwrap_or_default())
     }
 
+    /// [`Self::stop`] only while `place`'s run is live: a run that ended
+    /// meanwhile keeps its entry. Its monitor is cancelled with `reason`.
+    /// Returns the state after the stop, or `None` when there was nothing
+    /// live to stop.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidParams` when `place` has no machine run.
+    pub(crate) async fn stop_live(
+        &self,
+        place: &RunPlace,
+        reason: &str,
+    ) -> Result<Option<ScriptRuntimeState>> {
+        self.stop_because(place, reason, StopWhen::Live).await
+    }
+
+    /// The places of `workspace_id`'s live machine runs.
+    pub(crate) fn live_in(&self, workspace_id: &WorkspaceId) -> Vec<RunPlace> {
+        lock(&self.inner.runs)
+            .iter()
+            .filter(|(place, run)| &place.workspace_id == workspace_id && is_live(&run.state))
+            .map(|(place, _)| place.clone())
+            .collect()
+    }
+
     /// [`Self::stop`], settling the run's monitor as cancelled with `reason`.
-    /// With `watched`, only while that monitor still watches the live run:
-    /// otherwise nothing is stopped and the result is `None`.
+    /// Unless `when` is [`StopWhen::Always`], a run it does not cover is
+    /// left as it is and the result is `None`.
     async fn stop_because(
         &self,
         place: &RunPlace,
         reason: &str,
-        watched: Option<&str>,
+        when: StopWhen<'_>,
     ) -> Result<Option<ScriptRuntimeState>> {
         let (live, link, spawn_id, cancelled) = {
             let mut runs = lock(&self.inner.runs);
             let run = runs.get_mut(place).ok_or_else(|| no_run(place))?;
-            if let Some(id) = watched {
-                if !is_live(&run.state) || run.monitor.as_ref().is_none_or(|m| m.id != id) {
-                    return Ok(None);
+            let covered = match when {
+                StopWhen::Always => true,
+                StopWhen::Live => is_live(&run.state),
+                StopWhen::Watched(id) => {
+                    is_live(&run.state) && run.monitor.as_ref().is_some_and(|m| m.id == id)
                 }
+            };
+            if !covered {
+                return Ok(None);
             }
             if is_live(&run.state) {
                 run.stopping = true;
@@ -452,7 +559,7 @@ impl MachineRuns {
         if let (Some(link), Some(spawn_id)) = (link, spawn_id) {
             let mut settled = self.inner.settled.subscribe();
             let _ = (link.send)(stop_frame(place, &spawn_id)).await;
-            let _ = tokio::time::timeout(self.inner.hooks.stop_wait, async {
+            let _ = tokio::time::timeout(self.inner.stop_wait, async {
                 while self.spawn_of(place).as_deref() == Some(spawn_id.as_str()) {
                     if settled.changed().await.is_err() {
                         return;
@@ -463,6 +570,12 @@ impl MachineRuns {
             // Unacknowledged within the wait: the machine stops it once
             // the link drops; settle it here so the run is not left live.
             if self.spawn_of(place).as_deref() == Some(spawn_id.as_str()) {
+                tracing::warn!(
+                    workspace = %place.workspace_id,
+                    script = %place.script_id,
+                    agent = %place.agent_id,
+                    "machine run: the machine did not acknowledge the stop; settled here"
+                );
                 self.settle(place, &spawn_id, None, None, Ending::StreamGap)
                     .await;
             }
@@ -483,11 +596,13 @@ impl MachineRuns {
     ///
     /// # Errors
     ///
-    /// As [`Self::start`]; `InvalidParams` when `place` has no machine run.
+    /// As [`Self::start`]; `InvalidParams` when `place` has no machine run,
+    /// or it is removed during the restart.
     pub(crate) async fn restart(
         &self,
         place: &RunPlace,
         def: &Script,
+        started_by: Option<ScriptStartedBy>,
     ) -> Result<ScriptRuntimeState> {
         // Check the final stop and the link before stopping, so a refused
         // restart stops nothing.
@@ -496,11 +611,13 @@ impl MachineRuns {
             return Err(no_run(place));
         }
         self.link(place).await?;
-        if self.state(place).as_ref().is_some_and(is_live) {
-            self.stop_because(place, "the run was restarted", None)
+        // The run may be removed during any await below; it stays removed.
+        let state = self.state(place).ok_or_else(|| no_run(place))?;
+        if is_live(&state) {
+            self.stop_because(place, "the run was restarted", StopWhen::Always)
                 .await?;
         }
-        self.start(place, def).await
+        self.start_run(place, def, started_by, true).await
     }
 
     /// Start a command run and wait for it to end (or `timeout`).
@@ -514,9 +631,10 @@ impl MachineRuns {
         def: &Script,
         timeout: Duration,
         max_lines: usize,
+        started_by: Option<ScriptStartedBy>,
     ) -> Result<Value> {
         let mut settled = self.inner.settled.subscribe();
-        let state = self.start(place, def).await?;
+        let state = self.start(place, def, started_by).await?;
         let run_id = state.run_id.clone();
         let done = tokio::time::timeout(timeout, async {
             loop {
@@ -678,8 +796,12 @@ impl MachineRuns {
                 spawn_id,
                 exit_code,
                 error,
+                exit_reason,
                 ..
             }) => {
+                if let Some(run) = lock(&self.inner.runs).get_mut(&place) {
+                    run.exit_reason = exit_reason;
+                }
                 self.settle(
                     &place,
                     &spawn_id,
@@ -764,6 +886,7 @@ impl MachineRuns {
                 return;
             }
             run.spawn_id = None;
+            let exit_reason = run.exit_reason.take();
             if !run.partial.is_empty() {
                 let rest = std::mem::take(&mut run.partial);
                 run.output.push_str(&rest);
@@ -803,6 +926,10 @@ impl MachineRuns {
                 run.state.status = ScriptStatus::Exited;
                 run.state.exit_code = Some(code);
                 run.state.error.clone_from(&error);
+                run.state.exit_reason = exit_reason.filter(|_| code != 0);
+                if let (Some(reason), None) = (run.state.exit_reason, &error) {
+                    run.state.error = Some(reason.message().to_owned());
+                }
                 run.state.stopped_at = Some(now_iso());
                 run.state.pid = None;
                 let outcome = if error
@@ -815,7 +942,7 @@ impl MachineRuns {
                 } else {
                     ScriptRunOutcome::Failed
                 };
-                let result = last_run(&run.state, outcome, Some(code), error.clone());
+                let result = last_run(&run.state, outcome, Some(code), run.state.error.clone());
                 if run.def.mode == ScriptMode::Command {
                     run.last_run = Some(result.clone());
                 }
@@ -864,7 +991,7 @@ impl MachineRuns {
         if restart {
             let this = self.clone();
             let place = place.clone();
-            let backoff = self.inner.hooks.restart_backoff;
+            let backoff = self.inner.restart_backoff;
             // caller-binding: allow — a machine run's service restart, as the home supervisor's backoff
             tokio::spawn(async move {
                 tokio::time::sleep(backoff).await;
@@ -1292,7 +1419,9 @@ impl MachineRuns {
         };
         self.publish_monitor(place, row).await;
         // A silent cancel wakes nobody: settle what it alone deferred.
-        (self.inner.hooks.ended)(place.agent_id.clone()).await;
+        if let Some(hooks) = self.hooks() {
+            (hooks.ended)(place.agent_id.clone()).await;
+        }
         true
     }
 
@@ -1409,7 +1538,7 @@ impl MachineRuns {
         // Another decision may have ended the monitor (or its run) since it
         // was found: then its run, or a successor, is never stopped.
         let stopped = self
-            .stop_because(&place, "the run was stopped", Some(monitor_id))
+            .stop_because(&place, "the run was stopped", StopWhen::Watched(monitor_id))
             .await?
             .is_some();
         Ok(Some(
@@ -1557,6 +1686,7 @@ fn idle_after(state: &ScriptRuntimeState) -> ScriptRuntimeState {
         started_at: state.started_at.clone(),
         stopped_at: Some(now_iso()),
         restart_count: state.restart_count,
+        started_by: state.started_by.clone(),
         ..ScriptRuntimeState::default()
     }
 }
@@ -1574,6 +1704,8 @@ fn last_run(
         started_at: state.started_at.clone(),
         stopped_at: now_iso(),
         error,
+        started_by: state.started_by.clone(),
+        exit_reason: state.exit_reason,
     }
 }
 

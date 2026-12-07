@@ -16,8 +16,14 @@
 mod agent_messages;
 #[path = "postgres_backend/agents.rs"]
 mod agents;
+#[path = "postgres_backend/apps.rs"]
+mod apps;
 #[path = "postgres_backend/attachments.rs"]
 mod attachments;
+#[path = "postgres_backend/bounded_deletes.rs"]
+mod bounded_deletes;
+#[path = "postgres_backend/browser_sender.rs"]
+mod browser_sender;
 #[path = "postgres_backend/clients.rs"]
 mod clients;
 #[path = "postgres_backend/completion_watches.rs"]
@@ -38,12 +44,20 @@ mod concurrency_pool;
 mod concurrency_queue_order;
 #[path = "postgres_backend/concurrency_support.rs"]
 mod concurrency_support;
+#[path = "postgres_backend/delete_grace.rs"]
+mod delete_grace;
 #[path = "postgres_backend/desktop.rs"]
 mod desktop;
 #[path = "postgres_backend/discussions.rs"]
 mod discussions;
+#[path = "postgres_backend/dismissal_notices.rs"]
+mod dismissal_notices;
+#[path = "postgres_backend/event_append.rs"]
+mod event_append;
 #[path = "postgres_backend/events.rs"]
 mod events;
+#[path = "postgres_backend/forge_budget.rs"]
+mod forge_budget;
 #[path = "postgres_backend/harness.rs"]
 mod harness;
 #[path = "postgres_backend/homes.rs"]
@@ -52,30 +66,72 @@ mod homes;
 mod hooks;
 #[path = "postgres_backend/idempotency.rs"]
 mod idempotency;
+#[path = "postgres_backend/jobs.rs"]
+mod jobs;
+#[path = "postgres_backend/keyed_jobs.rs"]
+mod keyed_jobs;
+#[path = "postgres_backend/leases.rs"]
+mod leases;
+#[path = "postgres_backend/lifecycle_leases.rs"]
+mod lifecycle_leases;
 #[path = "postgres_backend/mcp_oauth.rs"]
 mod mcp_oauth;
 #[path = "postgres_backend/nodes.rs"]
 mod nodes;
 #[path = "postgres_backend/notes.rs"]
 mod notes;
+#[path = "support/postgres_schema.rs"]
+mod postgres_schema;
 #[path = "postgres_backend/pr_monitors.rs"]
 mod pr_monitors;
 #[path = "postgres_backend/presence_focus.rs"]
 mod presence_focus;
 #[path = "postgres_backend/principals.rs"]
 mod principals;
+#[path = "postgres_backend/quotas.rs"]
+mod quotas;
+#[path = "postgres_backend/read_snapshots.rs"]
+mod read_snapshots;
 #[path = "postgres_backend/repositories.rs"]
 mod repositories;
+#[path = "postgres_backend/request_gates.rs"]
+mod request_gates;
+#[path = "postgres_backend/retention.rs"]
+mod retention;
+#[path = "postgres_backend/row_seq.rs"]
+mod row_seq;
+#[path = "postgres_backend/schema_gate.rs"]
+mod schema_gate;
 #[path = "postgres_backend/script_monitors.rs"]
 mod script_monitors;
 #[path = "postgres_backend/scripts.rs"]
 mod scripts;
+#[path = "postgres_backend/self_fence.rs"]
+mod self_fence;
 #[path = "postgres_backend/settings.rs"]
 mod settings;
+#[path = "postgres_backend/task_projection.rs"]
+mod task_projection;
+#[path = "postgres_backend/tenant_config.rs"]
+mod tenant_config;
+#[path = "postgres_backend/tenant_lease.rs"]
+mod tenant_lease;
+#[path = "postgres_backend/tenant_secrets.rs"]
+mod tenant_secrets;
+#[path = "postgres_backend/tenant_state.rs"]
+mod tenant_state;
+#[path = "postgres_backend/tx_events.rs"]
+mod tx_events;
 #[path = "postgres_backend/usage_metrics.rs"]
 mod usage_metrics;
 #[path = "postgres_backend/workspaces.rs"]
 mod workspaces;
+#[path = "postgres_backend/write_role.rs"]
+mod write_role;
+#[path = "postgres_backend/writer_lock.rs"]
+mod writer_lock;
+#[path = "support/writer_race.rs"]
+mod writer_race;
 
 use harness::{empty_db, exec, open, open_trapped, open_with, test_db, trapped_db};
 use intent_store::postgres::{self, TenantId};
@@ -153,6 +209,31 @@ async fn opening_a_tenant_provisions_its_seed_rows_once() {
     assert_eq!(chiefs, 2);
 }
 
+/// A table-less advisory lock carries no shard key: on Neki sharded by
+/// `tenant_id` the router runs it on another shard than the tenant's, and a
+/// single-shard pool fails with NK313 (0005's `intent_provision_tenant` lock
+/// made every tenant open fail on a non-authoritative shard). No function
+/// the migrations leave behind may take one; the session lock `migrate`
+/// takes on its own cross-shard connection is not in a function.
+#[tokio::test]
+async fn no_migrated_function_takes_an_advisory_lock() {
+    let Some(db) = test_db(false).await else {
+        return;
+    };
+    let offenders: Vec<String> = sqlx::query_scalar(
+        "SELECT p.proname::text FROM pg_proc p \
+         WHERE p.pronamespace = current_schema()::regnamespace \
+           AND p.prosrc ILIKE '%pg\\_advisory%' ORDER BY 1",
+    )
+    .fetch_all(&db.admin)
+    .await
+    .unwrap();
+    assert!(
+        offenders.is_empty(),
+        "functions taking an advisory lock: {offenders:?}"
+    );
+}
+
 #[tokio::test]
 async fn row_level_security_policies_work_with_the_guard_mode() {
     let Some(db) = test_db(true).await else {
@@ -173,14 +254,24 @@ async fn row_level_security_policies_work_with_the_guard_mode() {
         .await
         .unwrap();
     assert_eq!(seen, ["1"]);
-    let foreign =
-        sqlx::query("INSERT INTO settings (tenant_id, key, value) VALUES ('tenant-b', 'x', '1')")
-            .execute(&mut *tx)
-            .await;
-    assert!(
-        foreign.is_err(),
-        "the guard must reject a write for another tenant"
-    );
+    // Claim tenant B's writer lock marker directly (the guard hides B's lock
+    // row) and give an explicit row_seq, so the row_seq trigger neither
+    // refuses the insert nor reads tenant_writer: only the guard can reject.
+    sqlx::query("SELECT set_config('intent.writer_tenant', 'tenant-b', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let foreign = sqlx::query(
+        "INSERT INTO settings (tenant_id, key, value, row_seq) VALUES ('tenant-b', 'x', '1', 1)",
+    )
+    .execute(&mut *tx)
+    .await;
+    let code = match &foreign {
+        Err(sqlx::Error::Database(e)) => e.code().map(std::borrow::Cow::into_owned),
+        other => panic!("the guard must reject a write for another tenant: {other:?}"),
+    };
+    // 42501: new row violates row-level security policy.
+    assert_eq!(code.as_deref(), Some("42501"), "{foreign:?}");
     drop(tx);
 
     let unset: i64 = sqlx::query_scalar("SELECT count(*) FROM settings")
@@ -220,14 +311,14 @@ async fn migrate_resumes_a_part_way_file_and_refuses_unknown_history() {
         return;
     };
     let ledger = |sql: &str| exec(&db.admin, sql.to_owned());
-    // Every statement of 0002 committed, but the run stopped before the file
+    // Every statement of the schema file committed, but the run stopped before it
     // was marked complete: a re-run must not repeat its CREATE TABLEs.
-    ledger("UPDATE intent_schema_migrations SET complete = false WHERE version = 2").await;
+    ledger("UPDATE intent_schema_migrations SET complete = false WHERE version = 1").await;
     postgres::migrate(&db.admin)
         .await
         .expect("resume after the last applied statement");
     let (complete,): (bool,) =
-        sqlx::query_as("SELECT complete FROM intent_schema_migrations WHERE version = 2")
+        sqlx::query_as("SELECT complete FROM intent_schema_migrations WHERE version = 1")
             .fetch_one(&db.admin)
             .await
             .unwrap();
@@ -235,12 +326,12 @@ async fn migrate_resumes_a_part_way_file_and_refuses_unknown_history() {
 
     ledger(
         "UPDATE intent_schema_migrations SET complete = false, applied_prefix = '\\x00' \
-         WHERE version = 2",
+         WHERE version = 1",
     )
     .await;
     let changed = postgres::migrate(&db.admin).await.unwrap_err().to_string();
     assert!(changed.contains("changed since"), "{changed}");
-    ledger("UPDATE intent_schema_migrations SET complete = true WHERE version = 2").await;
+    ledger("UPDATE intent_schema_migrations SET complete = true WHERE version = 1").await;
 
     ledger(
         "INSERT INTO intent_schema_migrations \
@@ -266,6 +357,7 @@ async fn every_migration_statement_survives_a_replay() {
         admin,
         TenantId::new("replayed").unwrap(),
         intent_store::postgres::PostgresOptions::default(),
+        intent_store::OrchestratorOnly::for_tests(),
     )
     .await
     .expect("open a tenant on the replayed schema");
@@ -276,6 +368,17 @@ async fn every_migration_statement_survives_a_replay() {
 /// Runs one statement as the app role with `tenant` set, index scans off so
 /// every row is visited, and rolls back.
 async fn run_as(db: &harness::TestDb, tenant: &str, sql: &str) -> Result<(), String> {
+    run_as_writer_of(db, tenant, tenant, sql).await
+}
+
+/// [`run_as`], holding `writer`'s writer lock marker instead of `tenant`'s
+/// (set directly: `tenant` cannot see `writer`'s lock row under the trap).
+async fn run_as_writer_of(
+    db: &harness::TestDb,
+    tenant: &str,
+    writer: &str,
+    sql: &str,
+) -> Result<(), String> {
     let mut tx = db.app.begin().await.unwrap();
     for setup in [
         "SET LOCAL enable_indexscan = off",
@@ -289,6 +392,21 @@ async fn run_as(db: &harness::TestDb, tenant: &str, sql: &str) -> Result<(), Str
         .execute(&mut *tx)
         .await
         .unwrap();
+    // Writes need the tenant's writer lock (the schema's row_seq
+    // trigger); the lock statement is itself tenant-scoped.
+    if writer == tenant {
+        sqlx::query(postgres::WRITER_LOCK_SQL)
+            .bind(tenant)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    } else {
+        sqlx::query("SELECT set_config('intent.writer_tenant', $1, true)")
+            .bind(writer)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
     let outcome = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
         .bind(tenant)
         .execute(&mut *tx)
@@ -345,11 +463,15 @@ async fn the_leak_trap_fails_unscoped_statements_and_only_those() {
     ] {
         leak(run_as(&db, "subject", unscoped).await, unscoped);
     }
+    // With the decoy's lock marker and an explicit row_seq, so the row_seq
+    // trigger (which refuses another tenant's insert on its own) neither
+    // refuses it nor reads tenant_writer: the trap sees the inserted row.
     leak(
-        run_as(
+        run_as_writer_of(
             &db,
             "subject",
-            "INSERT INTO settings (tenant_id, key, value) VALUES ('decoy', 'x', $1)",
+            "decoy",
+            "INSERT INTO settings (tenant_id, key, value, row_seq) VALUES ('decoy', 'x', $1, 1)",
         )
         .await,
         "insert for another tenant",
@@ -375,6 +497,7 @@ async fn the_leak_trap_fails_unscoped_statements_and_only_those() {
         db.app.clone(),
         TenantId::new("subject").unwrap(),
         intent_store::postgres::PostgresOptions::default(),
+        intent_store::OrchestratorOnly::for_tests(),
     )
     .await;
     assert!(

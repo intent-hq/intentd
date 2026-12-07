@@ -26,7 +26,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::events::EventBus;
-use crate::host_exec::{self, build_command, HostExecArgs, HostExecError, INVALID_PARAMS};
+use crate::host_exec::{
+    self, build_command, HostExecArgs, HostExecError, HostExecErrorKind, INVALID_PARAMS,
+};
 use crate::system_actor;
 
 /// Grace period between SIGTERM and SIGKILL when reaping a cancelled / timed-out
@@ -105,6 +107,7 @@ pub fn parse_args(params: &Map<String, Value>) -> Result<HostExecStreamArgs, Hos
                     data: None,
                     code: INVALID_PARAMS,
                     message: "Invalid parameter: stdin must be a string".to_string(),
+                    kind: HostExecErrorKind::Failure,
                 });
             }
         },
@@ -115,6 +118,7 @@ pub fn parse_args(params: &Map<String, Value>) -> Result<HostExecStreamArgs, Hos
                     data: None,
                     code: INVALID_PARAMS,
                     message: "Invalid parameter: stdinBase64 must be a string".to_string(),
+                    kind: HostExecErrorKind::Failure,
                 });
             }
         },
@@ -124,6 +128,7 @@ pub fn parse_args(params: &Map<String, Value>) -> Result<HostExecStreamArgs, Hos
                 code: INVALID_PARAMS,
                 message: "Invalid parameter: pass either stdin or stdinBase64, not both"
                     .to_string(),
+                kind: HostExecErrorKind::Failure,
             });
         }
     };
@@ -143,6 +148,7 @@ fn decode_base64_field(s: &str, field: &str) -> Result<Vec<u8>, HostExecError> {
             data: None,
             code: INVALID_PARAMS,
             message: format!("Invalid parameter: {field} is not valid base64"),
+            kind: HostExecErrorKind::Failure,
         })
 }
 
@@ -227,6 +233,7 @@ impl HostExecStreamRegistry {
                 data: None,
                 code: -32603,
                 message: format!("host.execStream terminal writer failed: {error}"),
+                kind: HostExecErrorKind::Failure,
             })?;
         }
         Ok(())
@@ -281,6 +288,7 @@ impl HostExecStreamRegistry {
                     data: None,
                     code: -32603,
                     message: "daemon is shutting down".into(),
+                    kind: HostExecErrorKind::ShuttingDown,
                 });
             }
             map.streams.get(request_id).map(|h| h.stdin.clone())
@@ -289,6 +297,7 @@ impl HostExecStreamRegistry {
             data: None,
             code: -32603,
             message: format!("unknown host.execStream requestId: {request_id}"),
+            kind: HostExecErrorKind::Failure,
         })? {
             StreamStdin::Local(sender) => sender,
             StreamStdin::Home(control) => return write_home(&control, data, eof),
@@ -316,6 +325,7 @@ impl HostExecStreamRegistry {
                     data: None,
                     code: -32603,
                     message: format!("host.execStream {request_id} stdin closed"),
+                    kind: HostExecErrorKind::Failure,
                 })?;
             }
         }
@@ -402,6 +412,7 @@ pub async fn start_stream(
             data: None,
             code: -32603,
             message: "daemon is shutting down".into(),
+            kind: HostExecErrorKind::ShuttingDown,
         });
     }
     let HostExecStreamArgs {
@@ -439,6 +450,7 @@ pub async fn start_stream(
             data: None,
             code: -32603,
             message: "daemon is shutting down".into(),
+            kind: HostExecErrorKind::ShuttingDown,
         });
     }
     // A live ID owns its cancellation handle until terminal publication. Never
@@ -448,15 +460,18 @@ pub async fn start_stream(
             data: None,
             code: INVALID_PARAMS,
             message: "host.execStream requestId is already active".into(),
+            kind: HostExecErrorKind::Failure,
         });
     }
     // Spawn with piped stdin so follow-up writes reach the child.
     let mut cmd = build_command(&common, cwd_resolved.as_deref());
     cmd.stdin(Stdio::piped());
+    let leaf = host_exec::host_exec_workload().apply_tokio(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| HostExecError {
         data: None,
         code: -32603,
         message: format!("spawn failed: {}: {e}", common.command),
+        kind: HostExecErrorKind::Failure,
     })?;
 
     let pid = child.id();
@@ -534,7 +549,7 @@ pub async fn start_stream(
             ws_wait,
             req_wait,
             child,
-            pid,
+            (pid, leaf),
             cancel_token,
             timeout_ms,
         )
@@ -589,7 +604,7 @@ async fn run_wait_loop(
     workspace_id: WorkspaceId,
     request_id: String,
     mut child: tokio::process::Child,
-    pid: Option<u32>,
+    (pid, leaf): (Option<u32>, Option<intent_core::workload::Leaf>),
     cancel_token: Arc<AtomicBool>,
     timeout_ms: Option<u64>,
 ) {
@@ -602,12 +617,18 @@ async fn run_wait_loop(
         if cancel_token.load(Ordering::SeqCst) {
             cancelled = true;
             reap_child_group(&mut child, pid).await;
+            if let Some(leaf) = &leaf {
+                leaf.kill();
+            }
             break child.wait().await;
         }
         if let Some(dl) = deadline {
             if tokio::time::Instant::now() >= dl {
                 timed_out = true;
                 reap_child_group(&mut child, pid).await;
+                if let Some(leaf) = &leaf {
+                    leaf.kill();
+                }
                 break child.wait().await;
             }
         }
@@ -641,6 +662,9 @@ async fn run_wait_loop(
     }
     if cancelled {
         data["cancelled"] = json!(true);
+    }
+    if let Some(reason) = host_exec::memory_limit_reason(ok, leaf.as_ref()) {
+        data["exitReason"] = json!(reason);
     }
 
     let ev = NewEvent {
@@ -825,6 +849,7 @@ fn write_home(
             message: format!(
                 "{HOME_EXEC_EOF_UNSUPPORTED}: the stdin of a process on the workspace's home cannot be closed; nothing was written"
             ),
+            kind: HostExecErrorKind::Failure,
         });
     }
     match data {
@@ -847,12 +872,14 @@ fn home_write_error(error: &std::io::Error) -> HostExecError {
             code: -32603,
             message: failure.message.clone(),
             data: Some(failure.data.clone()),
+            kind: HostExecErrorKind::Failure,
         };
     }
     HostExecError {
         data: None,
         code: -32603,
         message: error.to_string(),
+        kind: HostExecErrorKind::Failure,
     }
 }
 
@@ -877,7 +904,7 @@ async fn run_home_wait(
     let mut killed_at: Option<tokio::time::Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let (exit_code, error) = loop {
+    let (exit_code, error, exit_reason) = loop {
         tokio::select! {
             event = events.recv() => match event {
                 Some(HomeExecEvent::Output { stderr, bytes }) => {
@@ -885,8 +912,8 @@ async fn run_home_wait(
                     let chunk = base64::engine::general_purpose::STANDARD.encode(&bytes);
                     let _ = bus.publish_transient(&chunk_event(&workspace_id, &request_id, kind, &chunk));
                 }
-                Some(HomeExecEvent::Exited { exit_code, error }) => break (exit_code, error),
-                None => break (None, Some("the home's process was dropped".to_owned())),
+                Some(HomeExecEvent::Exited { exit_code, error, exit_reason }) => break (exit_code, error, exit_reason),
+                None => break (None, Some("the home's process was dropped".to_owned()), None),
             },
             _ = tick.tick() => {
                 let now = tokio::time::Instant::now();
@@ -903,7 +930,7 @@ async fn run_home_wait(
                     }
                     // The machine ends it after its next bind; this
                     // stream ends here now, at once when shutting down.
-                    Some(at) if now.duration_since(at) >= kill_wait() => break (None, None),
+                    Some(at) if now.duration_since(at) >= kill_wait() => break (None, None, None),
                     _ => {}
                 }
             }
@@ -933,6 +960,9 @@ async fn run_home_wait(
     }
     if cancelled {
         data["cancelled"] = json!(true);
+    }
+    if let Some(reason) = exit_reason.filter(|_| exit_code != Some(0)) {
+        data["exitReason"] = json!(reason);
     }
     let ev = NewEvent {
         workspace_id,

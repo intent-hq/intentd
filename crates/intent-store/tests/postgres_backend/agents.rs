@@ -693,6 +693,39 @@ async fn state_writers(store: &Store, tenant: &str) {
     assert!(not_found(
         &store.set_agent_permission_policy(&w, &missing, None).await
     ));
+    // Conversation goal and its attribution: one compare-and-set write,
+    // read back on both projections, then cleared together.
+    let goal = format!("goal-{tenant}");
+    let set_by = intent_core::conversation_goal::GoalSetBy {
+        principal_id: format!("principal-{tenant}"),
+        display_name: Some(format!("Name {tenant}")),
+        login: None,
+    };
+    assert!(store
+        .set_agent_goal(&w, &a, None, Some(&goal), Some(&set_by))
+        .await
+        .unwrap());
+    assert!(!store
+        .set_agent_goal(&w, &a, None, Some("lost race"), None)
+        .await
+        .unwrap());
+    let summary = store.get_agent_session_summary(&a).await.unwrap();
+    assert_eq!(summary.goal.as_deref(), Some(goal.as_str()));
+    assert_eq!(summary.goal_set_by.as_ref(), Some(&set_by));
+    let full = store.get_agent_session_without_messages(&a).await.unwrap();
+    assert_eq!(full.goal_set_by.as_ref(), Some(&set_by));
+    assert!(store
+        .set_agent_goal(&w, &a, Some(&goal), None, None)
+        .await
+        .unwrap());
+    let summary = store.get_agent_session_summary(&a).await.unwrap();
+    assert_eq!(summary.goal, None);
+    assert_eq!(summary.goal_set_by, None);
+    assert!(not_found(
+        &store
+            .set_agent_goal(&w, &missing, None, Some("x"), None)
+            .await
+    ));
 
     let breakdown: PromptBreakdown = serde_json::from_value(json!({
         "harnessVersion": "1.0", "recordedAt": tenant, "systemPromptChars": 3,
@@ -1124,6 +1157,607 @@ fn queue_row(id: &str, agent: &str, position: i64, tenant: &str) -> AgentQueueRo
     }
 }
 
+// Batch G 2e: replacing a queue is a compare-and-swap on the agent's queue
+// version. Each process remembers the version it last loaded or wrote; a
+// snapshot from a process that missed a newer write gets `Conflict` and
+// leaves the newer queue in place. `SQLite` (one writer per file) keeps the
+// plain replace.
+parity_test!(
+    stale_queue_snapshot_from_another_handle_conflicts,
+    |store, tenant, db| {
+        seed_sessions(&store, tenant).await;
+        let Some(test_db) = db else {
+            return;
+        };
+        let other = crate::harness::open_as_process(test_db, tenant, "process-b").await;
+        let (a, b) = (&store, &other);
+        let agent = aid("agent-a");
+        a.load_all_agent_queues().await.unwrap();
+        b.load_all_agent_queues().await.unwrap();
+
+        // A persists the newer queue; B then persists its older (empty) one.
+        let newer = [queue_row("q1", "agent-a", 0, tenant)];
+        a.replace_agent_queue(&agent, &newer).await.unwrap();
+        let stale = b.replace_agent_queue(&agent, &[]).await;
+        assert!(
+            matches!(stale, Err(Error::Conflict { .. })),
+            "an out-of-date snapshot conflicts: {stale:?}"
+        );
+        let ids =
+            |rows: Vec<AgentQueueRow>| -> Vec<String> { rows.into_iter().map(|r| r.id).collect() };
+        assert_eq!(
+            ids(store.load_all_agent_queues().await.unwrap()),
+            ["q1"],
+            "A's queue survives"
+        );
+
+        // A later load (the shutdown reconcile) does not adopt A's version,
+        // so B's stale in-memory queue still cannot replace A's.
+        b.load_all_agent_queues().await.unwrap();
+        assert!(matches!(
+            b.replace_agent_queue(&agent, &[]).await,
+            Err(Error::Conflict { .. })
+        ));
+
+        // A process that starts now loads A's version and may replace it;
+        // A is then the stale one.
+        let fresh = crate::harness::open_as_process(test_db, tenant, "process-c").await;
+        fresh.load_all_agent_queues().await.unwrap();
+        let both = [
+            queue_row("q1", "agent-a", 0, tenant),
+            queue_row("q2", "agent-a", 1, tenant),
+        ];
+        fresh.replace_agent_queue(&agent, &both).await.unwrap();
+        assert!(matches!(
+            a.replace_agent_queue(&agent, &newer).await,
+            Err(Error::Conflict { .. })
+        ));
+        assert_eq!(
+            ids(store.load_all_agent_queues().await.unwrap()),
+            ["q1", "q2"]
+        );
+
+        // One process never conflicts with itself, including an empty replace
+        // for an agent with no session row (nothing to version).
+        fresh.replace_agent_queue(&agent, &[]).await.unwrap();
+        fresh.replace_agent_queue(&agent, &newer).await.unwrap();
+        fresh
+            .replace_agent_queue(&aid("agent-gone"), &[])
+            .await
+            .unwrap();
+        fresh.replace_agent_queue(&agent, &[]).await.unwrap();
+    }
+);
+
+// Stateless replicas groundwork: `sync_agent_queue` merges an out-of-date
+// process's change onto the stored queue instead of refusing it, and a
+// drain's claim is lost when another process removed the entry first.
+// `SQLite` (one writer) is a plain replace that never merges or loses.
+parity_test!(
+    queue_syncs_from_two_processes_merge_and_claim_once,
+    |store, tenant, db| {
+        seed_sessions(&store, tenant).await;
+        let agent = aid("agent-a");
+        let row = |id: &str| queue_row(id, "agent-a", 0, tenant);
+        let ids =
+            |rows: &[AgentQueueRow]| -> Vec<String> { rows.iter().map(|r| r.id.clone()).collect() };
+        let stored = |store: &Store| {
+            let store = store.clone();
+            async move {
+                let rows = store.load_all_agent_queues().await.unwrap();
+                rows.into_iter()
+                    .filter(|r| r.agent_id.0 == "agent-a")
+                    .map(|r| r.id)
+                    .collect::<Vec<_>>()
+            }
+        };
+        let Some(test_db) = db else {
+            let sync = store
+                .sync_agent_queue(&agent, &[row("q1")], &["gone".into()])
+                .await
+                .unwrap();
+            assert!(sync.merged.is_none() && sync.lost.is_empty());
+            assert!(store
+                .refresh_agent_queue(&agent, &[])
+                .await
+                .unwrap()
+                .is_none());
+            assert!(!store.agent_queues_shared());
+            assert_eq!(stored(&store).await, ["q1"]);
+            return;
+        };
+        assert!(store.agent_queues_shared());
+        let other = crate::harness::open_as_process(test_db, tenant, "process-b").await;
+        let (a, b) = (&store, &other);
+
+        // Concurrent enqueue: A appends q1; B, which never saw it, appends
+        // q2. Nothing is refused or overwritten; commit order is kept.
+        assert!(a
+            .sync_agent_queue(&agent, &[row("q1")], &[])
+            .await
+            .unwrap()
+            .merged
+            .is_none());
+        let sync = b.sync_agent_queue(&agent, &[row("q2")], &[]).await.unwrap();
+        assert_eq!(ids(sync.merged.as_deref().unwrap()), ["q1", "q2"]);
+        assert_eq!(stored(a).await, ["q1", "q2"]);
+
+        // A refreshes: it sees B's entry, merged after its own.
+        let refreshed = a.refresh_agent_queue(&agent, &[row("q1")]).await.unwrap();
+        assert_eq!(ids(refreshed.as_deref().unwrap()), ["q1", "q2"]);
+        assert!(a
+            .refresh_agent_queue(&agent, &[row("q1"), row("q2")])
+            .await
+            .unwrap()
+            .is_none());
+
+        // Double drain: both hold q1 at the head and claim it; the first
+        // sync keeps it, the second is told it is lost.
+        let first = a
+            .sync_agent_queue(&agent, &[row("q2")], &["q1".into()])
+            .await
+            .unwrap();
+        assert!(first.lost.is_empty(), "{first:?}");
+        let second = b
+            .sync_agent_queue(&agent, &[row("q2")], &["q1".into()])
+            .await
+            .unwrap();
+        assert_eq!(second.lost, ["q1"]);
+        assert_eq!(stored(a).await, ["q2"]);
+
+        // Cancel during drain: B removes q2 (no claim) and enqueues q3; A,
+        // out of date, then drains q2 and loses it.
+        b.sync_agent_queue(&agent, &[row("q3")], &[]).await.unwrap();
+        let drained = a
+            .sync_agent_queue(&agent, &[], &["q2".into()])
+            .await
+            .unwrap();
+        assert_eq!(drained.lost, ["q2"], "{drained:?}");
+        // A's removal of q2 does not take B's q3 with it.
+        assert_eq!(ids(drained.merged.as_deref().unwrap()), ["q3"]);
+        assert_eq!(stored(a).await, ["q3"]);
+
+        // An entry this process never saw stored is never lost.
+        let fresh = a
+            .sync_agent_queue(&agent, &[row("q3")], &["never-stored".into()])
+            .await
+            .unwrap();
+        assert!(fresh.lost.is_empty());
+    }
+);
+
+/// `store`'s process opened again as `process`, with a claim TTL of `ttl`.
+async fn open_with_claim_ttl(
+    db: &TestDb,
+    tenant: &str,
+    process: &str,
+    ttl: std::time::Duration,
+) -> Store {
+    Store::open_postgres_as_process(
+        db.app.clone(),
+        intent_store::postgres::TenantId::new(tenant).unwrap(),
+        intent_store::postgres::PostgresOptions {
+            rls_guard: true,
+            agent_queue_claim_ttl: ttl,
+            ..intent_store::postgres::PostgresOptions::default()
+        },
+        process,
+        intent_store::OrchestratorOnly::for_tests(),
+    )
+    .await
+    .expect("open tenant store as another process")
+}
+
+/// The ids of `agent`'s queue as `store`'s process sees it.
+async fn queue_ids(store: &Store, agent: &str) -> Vec<String> {
+    store
+        .load_all_agent_queues()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.agent_id.0 == agent)
+        .map(|r| r.id)
+        .collect()
+}
+
+// A drain's claim keeps the row stored until the delivery finishes: a
+// process that dies between its claim and its delivery leaves the entry to
+// the process that opens the tenant next (an unleased open puts other
+// processes' claims back), and that entry is then delivered once.
+parity_test!(
+    a_claimed_queue_row_outlives_a_dead_claimer_and_drains_once,
+    |store, tenant, db| {
+        seed_sessions(&store, tenant).await;
+        let agent = aid("agent-a");
+        let row = |id: &str| queue_row(id, "agent-a", 0, tenant);
+        let Some(test_db) = db else {
+            // One process: a claim is the plain shrink, and nothing is kept.
+            store
+                .sync_agent_queue(&agent, &[row("q1"), row("q2")], &[])
+                .await
+                .unwrap();
+            store
+                .sync_agent_queue(&agent, &[row("q2")], &["q1".into()])
+                .await
+                .unwrap();
+            store
+                .finish_agent_queue_claims(&agent, &["q1".into()])
+                .await
+                .unwrap();
+            assert_eq!(queue_ids(&store, "agent-a").await, ["q2"]);
+            assert_eq!(store.queue_order_tag(), None);
+            return;
+        };
+        let survivor = crate::harness::open_as_process(test_db, tenant, "survivor").await;
+        survivor.load_all_agent_queues().await.unwrap();
+        {
+            let dying = crate::harness::open_as_process(test_db, tenant, "dying").await;
+            dying.load_all_agent_queues().await.unwrap();
+            dying
+                .sync_agent_queue(&agent, &[row("q1"), row("q2")], &[])
+                .await
+                .unwrap();
+            // The claim: q1 leaves every process's queue, but stays stored.
+            let claim = dying
+                .sync_agent_queue(&agent, &[row("q2")], &["q1".into()])
+                .await
+                .unwrap();
+            assert!(claim.lost.is_empty(), "{claim:?}");
+            assert_eq!(queue_ids(&dying, "agent-a").await, ["q2"]);
+            assert_eq!(queue_ids(&survivor, "agent-a").await, ["q2"]);
+            assert_eq!(
+                count(
+                    &store,
+                    db,
+                    tenant,
+                    "agent_queue",
+                    "id = 'q1' AND claim_token IS NOT NULL"
+                )
+                .await,
+                1,
+                "the claimed row is kept"
+            );
+            // `dying` dies here, before its delivery finished the claim.
+        }
+        // The next unleased open puts the claim back: q1 is queued again,
+        // ahead of q2 as before.
+        let next = crate::harness::open_as_process(test_db, tenant, "next").await;
+        assert_eq!(queue_ids(&next, "agent-a").await, ["q1", "q2"]);
+        // The survivor's view is out of date; its next write merges q1 in
+        // rather than writing it away.
+        let sync = survivor
+            .sync_agent_queue(&agent, &[row("q2")], &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            sync.merged
+                .map(|rows| rows.into_iter().map(|r| r.id).collect::<Vec<_>>()),
+            Some(vec!["q1".to_owned(), "q2".to_owned()])
+        );
+        // Both drain q1: exactly one keeps it.
+        let first = next
+            .sync_agent_queue(&agent, &[row("q2")], &["q1".into()])
+            .await
+            .unwrap();
+        let second = survivor
+            .sync_agent_queue(&agent, &[row("q2")], &["q1".into()])
+            .await
+            .unwrap();
+        assert!(first.lost.is_empty(), "{first:?}");
+        assert_eq!(second.lost, ["q1"], "delivered once");
+        next.finish_agent_queue_claims(&agent, &["q1".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            count(&store, db, tenant, "agent_queue", "id = 'q1'").await,
+            0,
+            "a finished claim deletes its row"
+        );
+        let later = crate::harness::open_as_process(test_db, tenant, "later").await;
+        assert_eq!(queue_ids(&later, "agent-a").await, ["q2"]);
+    }
+);
+
+// A claim lasts its TTL by the database clock. While it lives no other
+// process sees the entry; once it expired (the claimer presumed dead) the
+// entry is queued again for the others, though no version moved, and the
+// first of them to claim it keeps it. The late claimer's finish then leaves
+// the new claim alone. A delivery put back rewrites its claimed row.
+parity_test!(
+    a_lapsed_queue_claim_is_queued_again_for_other_processes,
+    |store, tenant, db| {
+        seed_sessions(&store, tenant).await;
+        let agent = aid("agent-a");
+        let row = |id: &str| queue_row(id, "agent-a", 0, tenant);
+        let Some(test_db) = db else {
+            return;
+        };
+        let patient = open_with_claim_ttl(
+            test_db,
+            tenant,
+            "patient",
+            intent_store::postgres::DEFAULT_AGENT_QUEUE_CLAIM_TTL,
+        )
+        .await;
+        let hasty = open_with_claim_ttl(test_db, tenant, "hasty", std::time::Duration::ZERO).await;
+        let other = crate::harness::open_as_process(test_db, tenant, "other").await;
+        for store in [&patient, &hasty, &other] {
+            store.load_all_agent_queues().await.unwrap();
+        }
+        patient
+            .sync_agent_queue(&agent, &[row("q1"), row("q2")], &[])
+            .await
+            .unwrap();
+        other.refresh_agent_queue(&agent, &[]).await.unwrap();
+
+        // A live claim: the others never see q1.
+        patient
+            .sync_agent_queue(&agent, &[row("q2")], &["q1".into()])
+            .await
+            .unwrap();
+        let refreshed = other
+            .refresh_agent_queue(&agent, &[row("q1"), row("q2")])
+            .await
+            .unwrap();
+        assert_eq!(
+            refreshed.map(|rows| rows.into_iter().map(|r| r.id).collect::<Vec<_>>()),
+            Some(vec!["q2".to_owned()])
+        );
+        assert_eq!(queue_ids(&other, "agent-a").await, ["q2"]);
+
+        // A delivery put back: its claimed row is a plain row again.
+        patient
+            .sync_agent_queue(&agent, &[row("q1"), row("q2")], &[])
+            .await
+            .unwrap();
+        assert_eq!(queue_ids(&other, "agent-a").await, ["q1", "q2"]);
+
+        // A claim that lapses at once: the claimer never sees its own entry
+        // queued, the others do, with no version change to tell them.
+        hasty.refresh_agent_queue(&agent, &[]).await.unwrap();
+        hasty
+            .sync_agent_queue(&agent, &[row("q2")], &["q1".into()])
+            .await
+            .unwrap();
+        assert_eq!(queue_ids(&hasty, "agent-a").await, ["q2"]);
+        assert_eq!(queue_ids(&other, "agent-a").await, ["q1", "q2"]);
+        let refreshed = other
+            .refresh_agent_queue(&agent, &[row("q2")])
+            .await
+            .unwrap();
+        assert_eq!(
+            refreshed.map(|rows| rows.into_iter().map(|r| r.id).collect::<Vec<_>>()),
+            Some(vec!["q1".to_owned(), "q2".to_owned()]),
+            "a lapsed claim reads as a change"
+        );
+        // A version-equal write keeps the lapsed entry instead of deleting
+        // it: it takes the merge path (the rows are read again).
+        let kept = other
+            .sync_agent_queue(&agent, &[row("q1"), row("q2")], &[])
+            .await
+            .unwrap();
+        assert!(kept.merged.is_some(), "{kept:?}");
+        assert_eq!(queue_ids(&other, "agent-a").await, ["q1", "q2"]);
+        // Another process claims it (with a live claim); the lapsed
+        // claimer's finish leaves that claim alone.
+        let claim = other
+            .sync_agent_queue(&agent, &[row("q2")], &["q1".into()])
+            .await
+            .unwrap();
+        assert!(claim.lost.is_empty(), "{claim:?}");
+        hasty
+            .finish_agent_queue_claims(&agent, &["q1".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            count(&store, db, tenant, "agent_queue", "id = 'q1'").await,
+            1,
+            "the live claim stays"
+        );
+        assert_eq!(queue_ids(&patient, "agent-a").await, ["q2"]);
+        other
+            .finish_agent_queue_claims(&agent, &["q1".into()])
+            .await
+            .unwrap();
+        assert_eq!(queue_ids(&patient, "agent-a").await, ["q2"]);
+    }
+);
+
+// Stateless replicas groundwork: the poisoned-session queue move merges
+// with other processes' changes instead of failing on a stale version. An
+// entry another process enqueued to the source moves too (prepared), one it
+// removed first is lost and not moved, and the target keeps the entries
+// another process added to it.
+parity_test!(
+    queue_moves_from_an_out_of_date_process_merge,
+    |store, tenant, db| {
+        seed_sessions(&store, tenant).await;
+        let (from, to) = (aid("agent-a"), aid("agent-b"));
+        let row = |id: &str, agent: &str| queue_row(id, agent, 0, tenant);
+        let Some(test_db) = db else {
+            let moved = store
+                .move_agent_queue(&from, &to, &[row("q1", "agent-b")], &["q1".into()], &|_| {})
+                .await
+                .unwrap();
+            assert!(moved.merged.is_none() && moved.lost.is_empty());
+            return;
+        };
+        let other = crate::harness::open_as_process(test_db, tenant, "process-b").await;
+        let (a, b) = (&store, &other);
+        a.load_all_agent_queues().await.unwrap();
+        b.load_all_agent_queues().await.unwrap();
+        a.sync_agent_queue(&from, &[row("q1", "agent-a"), row("q3", "agent-a")], &[])
+            .await
+            .unwrap();
+        a.sync_agent_queue(&to, &[row("t1", "agent-b")], &[])
+            .await
+            .unwrap();
+        // B, which saw none of that: enqueues q2 to the source, drains q3
+        // from it, and enqueues t2 to the target.
+        b.sync_agent_queue(&from, &[row("q2", "agent-a")], &[])
+            .await
+            .unwrap();
+        let drained = b
+            .sync_agent_queue(
+                &from,
+                &[row("q1", "agent-a"), row("q2", "agent-a")],
+                &["q3".into()],
+            )
+            .await
+            .unwrap();
+        assert!(drained.lost.is_empty(), "{drained:?}");
+        b.sync_agent_queue(&to, &[row("t2", "agent-b")], &[])
+            .await
+            .unwrap();
+
+        // A, out of date on both queues, moves what it holds: q1 and q3.
+        let local = [
+            row("t1", "agent-b"),
+            row("q1", "agent-b"),
+            row("q3", "agent-b"),
+        ];
+        let moved = a
+            .move_agent_queue(&from, &to, &local, &["q1".into(), "q3".into()], &|row| {
+                row.payload["moved"] = json!(true);
+            })
+            .await
+            .unwrap();
+        assert_eq!(moved.lost, ["q3"], "B delivered q3 first");
+        let written: Vec<String> = moved
+            .merged
+            .expect("the target differs from what A wrote")
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(written, ["t1", "t2", "q1", "q2"]);
+        assert_eq!(queue_ids(b, "agent-b").await, ["t1", "t2", "q1", "q2"]);
+        assert!(queue_ids(b, "agent-a").await.is_empty());
+        let rows = b.load_all_agent_queues().await.unwrap();
+        let q2 = rows.iter().find(|r| r.id == "q2").unwrap();
+        assert_eq!(q2.payload["moved"], json!(true), "B's entry was prepared");
+        // A third process (fresh) sees the same.
+        let fresh = crate::harness::open_as_process(test_db, tenant, "process-c").await;
+        assert_eq!(queue_ids(&fresh, "agent-b").await, ["t1", "t2", "q1", "q2"]);
+    }
+);
+
+// Each process of a tenant takes its own queue order tag on its first open
+// (the low bits of the submission orders it assigns); every open in one
+// process shares it.
+parity_test!(
+    processes_take_distinct_queue_order_tags,
+    |store, tenant, db| {
+        let Some(test_db) = db else {
+            assert_eq!(store.queue_order_tag(), None);
+            return;
+        };
+        let a = crate::harness::open_as_process(test_db, tenant, "process-a").await;
+        let a_again = crate::harness::open_as_process(test_db, tenant, "process-a").await;
+        let b = crate::harness::open_as_process(test_db, tenant, "process-b").await;
+        let (ta, tb) = (a.queue_order_tag().unwrap(), b.queue_order_tag().unwrap());
+        assert_ne!(ta, tb);
+        assert_eq!(a_again.queue_order_tag(), Some(ta));
+        assert!(ta < 1 << intent_store::QUEUE_ORDER_TAG_BITS);
+        assert!(store.queue_order_tag().is_some());
+    }
+);
+
+// No write stores a done entry again, from any process and whatever its
+// memory holds: a delivered entry (its claim finished) and a cancelled one
+// are recorded as done in the transaction that deletes them, every queue
+// write skips them (sync at an equal or out-of-date version, replace, move)
+// and returns what it stored so memory follows, and a claim of one is lost.
+parity_test!(
+    a_done_queue_entry_is_never_stored_or_claimed_again,
+    |store, tenant, db| {
+        seed_sessions(&store, tenant).await;
+        let (agent, other) = (aid("agent-a"), aid("agent-b"));
+        let row = |id: &str| queue_row(id, "agent-a", 0, tenant);
+        let Some(test_db) = db else {
+            return;
+        };
+        let a = crate::harness::open_as_process(test_db, tenant, "process-a").await;
+        let b = crate::harness::open_as_process(test_db, tenant, "process-b").await;
+        for store in [&a, &b] {
+            store.load_all_agent_queues().await.unwrap();
+        }
+        a.sync_agent_queue(&agent, &[row("d1"), row("c1"), row("q1")], &[])
+            .await
+            .unwrap();
+        // B delivers d1 (claim, then finish) and cancels c1.
+        b.refresh_agent_queue(&agent, &[]).await.unwrap();
+        b.sync_agent_queue(&agent, &[row("c1"), row("q1")], &["d1".into()])
+            .await
+            .unwrap();
+        b.finish_agent_queue_claims(&agent, &["d1".into()])
+            .await
+            .unwrap();
+        b.remove_from_agent_queue(&agent, &[row("q1")], &["c1".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            count(&store, db, tenant, "agent_queue_done", "id IN ('d1', 'c1')").await,
+            2
+        );
+
+        // A, out of date, writes both back: neither is stored, and A is
+        // told so.
+        let sync = a
+            .sync_agent_queue(&agent, &[row("d1"), row("c1"), row("q1")], &[])
+            .await
+            .unwrap();
+        let ids = |rows: Vec<AgentQueueRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(sync.merged.map(ids), Some(vec!["q1".to_owned()]));
+        // Now at the current version (the plain write path), again.
+        let sync = a
+            .sync_agent_queue(&agent, &[row("d1"), row("q1"), row("q2")], &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            sync.merged.map(ids),
+            Some(vec!["q1".to_owned(), "q2".to_owned()])
+        );
+        // A replace and a move skip them too.
+        a.load_all_agent_queues().await.unwrap();
+        let _ = a
+            .replace_agent_queue(&agent, &[row("c1"), row("q1"), row("q2")])
+            .await;
+        assert_eq!(queue_ids(&b, "agent-a").await, ["q1", "q2"]);
+        let moved = a
+            .move_agent_queue(
+                &agent,
+                &other,
+                &[
+                    queue_row("d1", "agent-b", 0, tenant),
+                    queue_row("q1", "agent-b", 0, tenant),
+                ],
+                &["d1".into(), "q1".into()],
+                &|_| {},
+            )
+            .await
+            .unwrap();
+        assert!(!queue_ids(&b, "agent-b").await.contains(&"d1".to_owned()));
+        assert!(moved
+            .merged
+            .is_none_or(|rows| rows.iter().all(|r| r.id != "d1")));
+        // An edit of an entry nobody claimed still lands (the write
+        // rewrites its own rows; only live foreign claims and done entries
+        // are skipped).
+        let mut edited = queue_row("q2", "agent-a", 0, tenant);
+        edited.payload = json!({ "text": "edited" });
+        a.sync_agent_queue(&agent, &[edited], &[]).await.unwrap();
+        let rows = b.load_all_agent_queues().await.unwrap();
+        let q2 = rows.iter().find(|r| r.id == "q2").expect("q2 stored");
+        assert_eq!(q2.payload, json!({ "text": "edited" }));
+        // A claim of a done entry is lost.
+        let claim = b
+            .sync_agent_queue(&other, &[], &["d1".into()])
+            .await
+            .unwrap();
+        assert_eq!(claim.lost, ["d1"]);
+    }
+);
+
 parity_test!(agent_queues_round_trip, |store, tenant| {
     assert!(store.load_all_agent_queues().await.unwrap().is_empty());
     seed_sessions(&store, tenant).await;
@@ -1162,7 +1796,13 @@ parity_test!(agent_queues_round_trip, |store, tenant| {
         .await
         .is_err());
     store
-        .move_agent_queue(&a, &b, &[queue_row("q1", "agent-b", 0, tenant)])
+        .move_agent_queue(
+            &a,
+            &b,
+            &[queue_row("q1", "agent-b", 0, tenant)],
+            &["q1".into(), "q2".into()],
+            &|_| {},
+        )
         .await
         .unwrap();
     let got: Vec<(String, String)> = store
@@ -1174,7 +1814,13 @@ parity_test!(agent_queues_round_trip, |store, tenant| {
         .collect();
     assert_eq!(got, [("agent-b".to_owned(), "q1".to_owned())]);
     assert!(store
-        .move_agent_queue(&a, &b, &[queue_row("qy", "agent-a", 0, tenant)])
+        .move_agent_queue(
+            &a,
+            &b,
+            &[queue_row("qy", "agent-a", 0, tenant)],
+            &[],
+            &|_| {}
+        )
         .await
         .is_err());
     store.replace_agent_queue(&a, &[]).await.unwrap();
@@ -1303,19 +1949,44 @@ parity_test!(wake_delivery_markers_round_trip, |store, tenant| {
     let (a, b, c) = (aid("agent-a"), aid("agent-b"), aid("agent-c"));
     assert!(!store.has_advisory_wake_delivery(&a, &b).await.unwrap());
     store
-        .record_advisory_wake_delivery(&a, &b, tenant)
+        .record_advisory_wake_delivery(&a, &b, tenant, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_advisory_wake_delivery(&a, &b)
+            .await
+            .unwrap()
+            .unwrap()
+            .advised_prs,
+        Some(Vec::new())
+    );
+    let advised = vec!["monitor-1".to_string(), "monitor-2".to_string()];
+    store
+        .record_advisory_wake_delivery(&a, &b, "again", &advised)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_advisory_wake_delivery(&a, &b)
+            .await
+            .unwrap()
+            .unwrap()
+            .advised_prs,
+        Some(advised),
+        "a refresh replaces the advised set"
+    );
+    assert!(store
+        .get_advisory_wake_delivery(&b, &a)
+        .await
+        .unwrap()
+        .is_none());
+    store
+        .record_advisory_wake_delivery(&a, &c, tenant, &[])
         .await
         .unwrap();
     store
-        .record_advisory_wake_delivery(&a, &b, "again")
-        .await
-        .unwrap();
-    store
-        .record_advisory_wake_delivery(&a, &c, tenant)
-        .await
-        .unwrap();
-    store
-        .record_advisory_wake_delivery(&c, &b, tenant)
+        .record_advisory_wake_delivery(&c, &b, tenant, &[])
         .await
         .unwrap();
     assert!(store.has_advisory_wake_delivery(&a, &b).await.unwrap());
@@ -1329,11 +2000,11 @@ parity_test!(wake_delivery_markers_round_trip, |store, tenant| {
     assert!(!store.has_advisory_wake_delivery(&a, &b).await.unwrap());
     assert!(!store.has_advisory_wake_delivery(&c, &b).await.unwrap());
     store
-        .record_advisory_wake_delivery(&a, &b, tenant)
+        .record_advisory_wake_delivery(&a, &b, tenant, &[])
         .await
         .unwrap();
     store
-        .record_advisory_wake_delivery(&a, &c, tenant)
+        .record_advisory_wake_delivery(&a, &c, tenant, &[])
         .await
         .unwrap();
     store
@@ -1349,7 +2020,7 @@ parity_test!(wake_delivery_markers_round_trip, |store, tenant| {
     if tenant == "decoy" {
         for (parent, child) in [(&a, &b), (&a, &c), (&c, &b)] {
             store
-                .record_advisory_wake_delivery(parent, child, "decoy")
+                .record_advisory_wake_delivery(parent, child, "decoy", &[])
                 .await
                 .unwrap();
         }
@@ -1406,6 +2077,7 @@ async fn review_context_enrollment_reads_the_tenants_rows() {
         seed_sessions(store, tenant).await;
         store.set_acp_session_id(&w, &a, "acp-1").await.unwrap();
     }
+    let mut locked = crate::harness::hold_writer_lock(&db.admin, "tenant-a").await;
     sqlx::query(
         "INSERT INTO review_context_enrollment \
          (tenant_id, agent_id, workspace_id, acp_session_id, owner_key, version) \
@@ -1413,9 +2085,10 @@ async fn review_context_enrollment_reads_the_tenants_rows() {
     )
     .bind(WS)
     .bind(key)
-    .execute(&db.admin)
+    .execute(&mut *locked)
     .await
     .unwrap();
+    locked.commit().await.unwrap();
     let found = a_store
         .get_review_context_enrollment(&w, &a, "acp-1")
         .await
@@ -1427,13 +2100,15 @@ async fn review_context_enrollment_reads_the_tenants_rows() {
         .await
         .unwrap()
         .is_none());
+    let mut locked = crate::harness::hold_writer_lock(&db.admin, "tenant-a").await;
     sqlx::query(
         "INSERT INTO review_context_private_family (tenant_id, acp_session_id, version) \
          VALUES ('tenant-a', 'acp-2', 1)",
     )
-    .execute(&db.admin)
+    .execute(&mut *locked)
     .await
     .unwrap();
+    locked.commit().await.unwrap();
     assert!(a_store
         .get_review_context_enrollment(&w, &a, "acp-2")
         .await
@@ -1477,6 +2152,7 @@ async fn append(
         "user" => "human",
         _ => "excluded",
     };
+    let mut locked = crate::harness::hold_writer_lock(admin, tenant).await;
     let (id, seq): (String, i64) = sqlx::query_as(
         "INSERT INTO agent_message (tenant_id, id, agent_id, seq, role, content, created_at, \
          metadata, usage_model, usage_origin) \
@@ -1494,9 +2170,10 @@ async fn append(
     .bind(created_at)
     .bind(metadata.as_ref().map(Value::to_string))
     .bind(origin)
-    .fetch_one(admin)
+    .fetch_one(&mut *locked)
     .await
     .unwrap();
+    locked.commit().await.unwrap();
     if origin != "excluded" {
         sqlx::query(
             "UPDATE agent_session SET last_message_role = $3, last_message_id = $4 \
@@ -1509,6 +2186,7 @@ async fn append(
         .execute(admin)
         .await
         .unwrap();
+        let mut locked = crate::harness::hold_writer_lock(admin, tenant).await;
         sqlx::query(
             "INSERT INTO agent_usage_cell (tenant_id, agent_id, model, human_messages, agent_messages) \
              SELECT $1, $2, usage_model, CAST(usage_origin = 'human' AS INT), \
@@ -1521,9 +2199,10 @@ async fn append(
         .bind(tenant)
         .bind(agent)
         .bind(&id)
-        .execute(admin)
+        .execute(&mut *locked)
         .await
         .unwrap();
+        locked.commit().await.unwrap();
     }
     AgentMessage {
         id,
@@ -1690,13 +2369,15 @@ message_parity_test!(
         if let (Some(admin), "decoy") = (admin, tenant) {
             // An old-model cell the subject's decrement and prune must not reach.
             // Plus the subject's resolved-model cell key.
+            let mut locked = crate::harness::hold_writer_lock(admin, "decoy").await;
             sqlx::query(
                 "INSERT INTO agent_usage_cell (tenant_id, agent_id, model, human_messages) \
                  VALUES ('decoy', 'agent-b', 'opus', 1), ('decoy', 'agent-b', 'Opus subject', 1)",
             )
-            .execute(admin)
+            .execute(&mut *locked)
             .await
             .unwrap();
+            locked.commit().await.unwrap();
         }
 
         // No reported usage: the tally reads per-message usage instead.

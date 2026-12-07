@@ -1,6 +1,6 @@
 [package]
 name = "intent-sentry"
-version = "0.11.252"
+version = "0.11.370"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -8,17 +8,13 @@ license.workspace = true
 description = "SentryEngine + DTOs for the sentry.* surface (REST over reqwest)"
 
 [dependencies]
-intent-core = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true }
 thiserror = { workspace = true }
-tracing = { workspace = true }
 async-trait = "0.1"
 
 [dev-dependencies]
-tokio = { workspace = true }
 serde_json = { workspace = true }
 
 [lints]

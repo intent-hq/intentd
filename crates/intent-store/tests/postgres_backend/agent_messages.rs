@@ -14,7 +14,7 @@ use intent_store::{
 };
 use serde_json::{json, Value};
 
-use crate::harness::{exec, TestDb};
+use crate::harness::{admin_write, exec, TestDb};
 
 const WS: &str = "__chief__";
 /// An archived workspace, for the search ranking penalty.
@@ -96,8 +96,9 @@ async fn seed_sqlite(store: &Store) {
 
 async fn seed_postgres(db: &TestDb, store: &Store, tenant: &str) {
     seed_workspace(store).await;
-    exec(
+    admin_write(
         &db.admin,
+        tenant,
         format!(
             "INSERT INTO agent_session (tenant_id, {SESSION_COLUMNS}) VALUES {}",
             session_values(Some(tenant))
@@ -181,6 +182,26 @@ fn noise_png_base64(width: u32, height: u32) -> String {
         .expect("encode test png");
     base64::engine::general_purpose::STANDARD.encode(&buf)
 }
+
+// A turn that ended before any output leaves an empty `[]` row: not an
+// answer on either backend; a later real answer is.
+message_test!(empty_assistant_row_is_not_an_answer, |store, _tenant| {
+    let c1 = agent("c1");
+    store
+        .append_agent_message(&c1, "user", &text("q"), "2026-02-01T00:00:00Z")
+        .await
+        .unwrap();
+    store
+        .append_agent_message(&c1, "assistant", &json!([]), "2026-02-01T00:00:01Z")
+        .await
+        .unwrap();
+    assert!(!store.agent_has_assistant_message(&c1).await.unwrap());
+    store
+        .append_agent_message(&c1, "assistant", &text("a"), "2026-02-01T00:00:02Z")
+        .await
+        .unwrap();
+    assert!(store.agent_has_assistant_message(&c1).await.unwrap());
+});
 
 message_test!(messages_append_read_and_page, |store, tenant| {
     let a1 = agent("a1");
@@ -751,6 +772,7 @@ message_test!(compaction_and_prestaged_payloads, |store, tenant, db| {
         append("h3", content.clone()).await;
         // And the replay row the subject's compacted h3 keeps.
         if let Some(db) = db {
+            let mut locked = crate::harness::hold_writer_lock(&db.admin, "decoy").await;
             sqlx::query(
                 "INSERT INTO agent_message_payload \
                  (tenant_id, message_id, agent_id, block_ordinal, kind, encoding, body) \
@@ -759,9 +781,10 @@ message_test!(compaction_and_prestaged_payloads, |store, tenant, db| {
                  FROM agent_message_payload WHERE tenant_id = 'decoy' AND message_id = 'h3' \
                  LIMIT 1 ON CONFLICT DO NOTHING",
             )
-            .execute(&db.admin)
+            .execute(&mut *locked)
             .await
             .unwrap();
+            locked.commit().await.unwrap();
         }
         store
             .prestage_agent_message_payload(&a1, "p1", 0, &heavy)
@@ -1615,4 +1638,39 @@ crate::harness::parity_test!(agent_transcripts_insert_and_read, |store, tenant, 
             .await
             .unwrap();
     }
+});
+
+// A steer split's closed row (PROTOCOL §5.5 "Steered row order") moves the
+// body staged below a block the split took out, in the append's transaction;
+// a duplicate append fails and moves nothing.
+message_test!(split_append_moves_staged_bodies, |store, tenant| {
+    let a1 = agent("a1");
+    let heavy = heavy_tool_use(tenant);
+    let slim = store
+        .prestage_agent_message_payload(&a1, "s1", 2, &heavy)
+        .await
+        .unwrap()
+        .expect("heavy block is staged");
+    let content = json!([{ "type": "text", "text": "before" }, slim]);
+    let split = || {
+        store.append_split_agent_message(
+            &a1,
+            "s1",
+            &content,
+            None,
+            "2026-04-01T00:00:02Z",
+            &[(2, 1)],
+        )
+    };
+    split().await.unwrap();
+    assert!(split().await.is_err(), "the row is already stored");
+    let read = store
+        .get_agent_message_by_id(&a1, "s1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        read.content,
+        json!([{ "type": "text", "text": "before" }, heavy])
+    );
 });

@@ -286,6 +286,38 @@ fn args_dump_script() -> String {
     format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"${FAKE_DAEMON_LOG}\"\nexit 0\n")
 }
 
+/// Serve-mode [`args_dump_script`]: after the dump it stops its sitter, the
+/// only way a serve sitter ends supervision, then exits 0 on the forwarded
+/// SIGTERM.
+fn args_dump_then_stop_sitter_script() -> String {
+    format!(
+        "#!/bin/sh\n{PARKED_CHILD_CLEANUP}\
+         printf '%s\\n' \"$@\" >> \"${FAKE_DAEMON_LOG}\"\n\
+         trap 'exit 0' TERM INT\n\
+         sleep 60 &\n\
+         sleep_pid=$!\n\
+         kill -TERM \"$PPID\"\n\
+         wait \"$sleep_pid\"\n\
+         sleep_pid=\n\
+         exit 0\n"
+    )
+}
+
+/// Like [`long_running_script`] but the start line carries the daemon's own
+/// pid, so a test can signal the daemon behind the sitter's back.
+fn long_running_pid_script(version: &str) -> String {
+    format!(
+        "#!/bin/sh\n{PARKED_CHILD_CLEANUP}\
+         printf 'start {version} pid %s\\n' \"$$\" >> \"${FAKE_DAEMON_LOG}\"\n\
+         trap 'exit 0' TERM INT\n\
+         sleep 60 &\n\
+         sleep_pid=$!\n\
+         wait \"$sleep_pid\"\n\
+         sleep_pid=\n\
+         exit 0\n"
+    )
+}
+
 // The signal handlers exit the fake daemon while its wait is interrupted.
 // Reap only the background sleep owned by this shell before preserving that exit.
 const PARKED_CHILD_CLEANUP: &str = r#"sleep_pid=
@@ -742,6 +774,7 @@ fn wait_exit_giving_up_kills_the_fake_daemon_too() {
 #[test]
 #[ignore = "run by wait_helpers_stretch_with_the_timeout_multiplier at the maximum multiplier"]
 fn wait_helpers_scale_probe() {
+    // uncapped-budget: allow — reads the multiplier to skip outside the probe run, not a budget
     if intentd_test_support::test_timeout_multiplier() < 4.0 {
         eprintln!("skipped: run through wait_helpers_stretch_with_the_timeout_multiplier");
         return;
@@ -819,10 +852,10 @@ const MANIFEST_PATH: &str = "/channel-stable/stable.json";
 const BETA_MANIFEST_PATH: &str = "/channel-beta/beta.json";
 
 #[test]
-fn forwards_args_verbatim_and_clean_exit_passes_through() {
+fn forwards_args_verbatim_and_sitter_stop_exits_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let paths = SitterPaths::from_data_dir(dir.path());
-    preinstall(&paths, "0.1.0", &args_dump_script());
+    preinstall(&paths, "0.1.0", &args_dump_then_stop_sitter_script());
     let routes: Routes = Arc::new(Mutex::new(HashMap::from([(
         MANIFEST_PATH.to_string(),
         manifest_bare("0.1.0"),
@@ -830,7 +863,7 @@ fn forwards_args_verbatim_and_clean_exit_passes_through() {
     let (base_url, requests) = serve_recording(routes);
 
     // No timing overrides: the persisted schedule must use the real stable
-    // tick window (the sitter exits with the one-shot child long before).
+    // tick window (the fake daemon stops the sitter long before).
     let mut sitter = spawn_guarded(sitter_command(dir.path(), &base_url).args([
         "serve",
         "--sitter-channel=stable",
@@ -840,7 +873,7 @@ fn forwards_args_verbatim_and_clean_exit_passes_through() {
         "positional arg",
     ]));
     let status = wait_exit(&mut sitter, Duration::from_secs(30));
-    assert_eq!(status.code(), Some(0), "clean child exit passes through");
+    assert_eq!(status.code(), Some(0), "a stopped sitter exits cleanly");
 
     // All args verbatim and in order; --sitter-* stripped; nothing injected.
     assert_eq!(
@@ -869,7 +902,7 @@ fn forwards_args_verbatim_and_clean_exit_passes_through() {
 fn no_network_startup_falls_back_to_installed_version() {
     let dir = tempfile::tempdir().unwrap();
     let paths = SitterPaths::from_data_dir(dir.path());
-    preinstall(&paths, "0.1.0", &args_dump_script());
+    preinstall(&paths, "0.1.0", &args_dump_then_stop_sitter_script());
 
     let mut sitter =
         spawn_guarded(sitter_command(dir.path(), &dead_url()).args(["serve", "--resume-all"]));
@@ -2935,7 +2968,7 @@ fn publish(routes: &Routes, base_url: &str, path: &str, version: &str, script: &
 fn stable_startup_skips_the_check_when_already_checked_today() {
     let dir = tempfile::tempdir().unwrap();
     let paths = SitterPaths::from_data_dir(dir.path());
-    preinstall(&paths, "0.1.0", &args_dump_script());
+    preinstall(&paths, "0.1.0", &args_dump_then_stop_sitter_script());
     set_last_check_at(&paths, time::OffsetDateTime::now_utc());
     let routes: Routes = Arc::new(Mutex::new(HashMap::from([(
         MANIFEST_PATH.to_string(),
@@ -2968,7 +3001,7 @@ fn stable_startup_skips_the_check_when_already_checked_today() {
 fn stable_startup_checks_when_the_last_check_was_yesterday() {
     let dir = tempfile::tempdir().unwrap();
     let paths = SitterPaths::from_data_dir(dir.path());
-    preinstall(&paths, "0.1.0", &args_dump_script());
+    preinstall(&paths, "0.1.0", &args_dump_then_stop_sitter_script());
     rewind_last_check_to_yesterday(&paths);
     let routes: Routes = Arc::new(Mutex::new(HashMap::from([(
         MANIFEST_PATH.to_string(),
@@ -2996,7 +3029,7 @@ fn stable_startup_checks_when_the_last_check_was_yesterday() {
 fn beta_startup_checks_even_when_already_checked_today() {
     let dir = tempfile::tempdir().unwrap();
     let paths = SitterPaths::from_data_dir(dir.path());
-    preinstall(&paths, "0.1.0", &args_dump_script());
+    preinstall(&paths, "0.1.0", &args_dump_then_stop_sitter_script());
     set_last_check_at(&paths, time::OffsetDateTime::now_utc());
     let routes: Routes = Arc::new(Mutex::new(HashMap::from([(
         BETA_MANIFEST_PATH.to_string(),
@@ -3874,6 +3907,101 @@ fn sitter_initiated_stop_does_not_respawn() {
         .filter(|line| line.starts_with("start "))
         .count();
     assert_eq!(starts, 1, "sitter-initiated stop must not respawn");
+}
+
+fn daemon_pids(log_path: &Path) -> Vec<i32> {
+    read_or_empty(log_path)
+        .lines()
+        .filter_map(|line| line.split(" pid ").nth(1)?.trim().parse().ok())
+        .collect()
+}
+
+/// The 2026-12-03 outage: a stray `kill $(pgrep -f '<version>/intentd serve')`
+/// meant for a scratch daemon also sent SIGTERM to the live one. It exited 0 and
+/// the sitter took that as a stop, so the service stayed down. Only stopping
+/// the sitter may end supervision; any other child exit is respawned.
+#[test]
+fn child_stopped_behind_the_sitters_back_is_respawned() {
+    let _serial = SERVE_LOOP_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = SitterPaths::from_data_dir(dir.path());
+    preinstall(&paths, "0.1.0", &long_running_pid_script("0.1.0"));
+
+    let mut sitter = spawn_guarded(
+        sitter_command(dir.path(), &dead_url())
+            .env(BACKOFF_INITIAL_ENV, "50")
+            .env(KILL_TIMEOUT_ENV, "5000")
+            .arg("serve"),
+    );
+    let log_path = daemon_log_path(dir.path());
+    wait_until("daemon to start", Duration::from_secs(15), || {
+        daemon_pids(&log_path).len() == 1
+    });
+    let first = daemon_pids(&log_path)[0];
+
+    // SIGTERM to the daemon only: it exits 0, as it does for any requested stop.
+    kill(Pid::from_raw(first), nix::sys::signal::Signal::SIGTERM).unwrap();
+    wait_until("daemon to be respawned", Duration::from_secs(15), || {
+        daemon_pids(&log_path).len() == 2
+    });
+    assert!(
+        sitter.try_wait().unwrap().is_none(),
+        "the sitter must keep supervising"
+    );
+    let stderr = read_or_empty(&stderr_path(dir.path()));
+    assert!(
+        stderr.contains("intentd 0.1.0 exited unexpectedly (exit code 0)"),
+        "stderr: {stderr}"
+    );
+
+    // Stopping the sitter still stops everything, cleanly.
+    send_signal(&sitter, "TERM");
+    let status = wait_exit(&mut sitter, Duration::from_secs(10));
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(
+        daemon_pids(&log_path).len(),
+        2,
+        "a stopped sitter must not respawn"
+    );
+}
+
+/// Ctrl-C in a terminal (and a service manager stopping the whole cgroup)
+/// signals the sitter and the daemon together. The daemon's clean exit must
+/// not be mistaken for an unrequested one.
+#[test]
+fn process_group_interrupt_stops_without_respawn() {
+    let _serial = SERVE_LOOP_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = SitterPaths::from_data_dir(dir.path());
+    preinstall(&paths, "0.1.0", &long_running_pid_script("0.1.0"));
+
+    let mut sitter = spawn_guarded(
+        sitter_command(dir.path(), &dead_url())
+            .env(BACKOFF_INITIAL_ENV, "50")
+            .env(KILL_TIMEOUT_ENV, "5000")
+            .arg("serve"),
+    );
+    let log_path = daemon_log_path(dir.path());
+    wait_until("daemon to start", Duration::from_secs(15), || {
+        daemon_pids(&log_path).len() == 1
+    });
+
+    sitter
+        .signal_group(nix::sys::signal::Signal::SIGINT)
+        .unwrap();
+    let status = wait_exit(&mut sitter, Duration::from_secs(10));
+    assert_eq!(status.code(), Some(0));
+    // timing-guard: negative assertion
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        daemon_pids(&log_path).len(),
+        1,
+        "an interrupted sitter must not respawn"
+    );
 }
 
 /// Private background sessions need their own guard: the start caller exits,

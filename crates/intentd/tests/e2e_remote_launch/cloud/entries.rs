@@ -390,14 +390,14 @@ async fn two_named_entries_start_and_remove_their_own_sandboxes() {
         &mut rpc_ws,
         74,
         "agent.sendMessage",
-        json!({ "workspaceId": ws_id, "agentId": kid, "content": "block here" }),
+        json!({ "workspaceId": ws_id, "agentId": kid, "content": "@block here" }),
     )
     .await;
     // A remote turn's text is not served mid-turn: its first streamed
-    // chunk ("echo: block here") moves the stream stamp, and then it parks.
+    // chunk ("echo: @block here") moves the stream stamp, and then it parks.
     agent_until(&mut rpc_ws, (&ws_id, &kid), 75, |a| {
         a["turnInFlight"] == true
-            && a["lastUserMessage"] == "block here"
+            && a["lastUserMessage"] == "@block here"
             && streamed(a) != streamed_before
     })
     .await;
@@ -543,6 +543,7 @@ async fn a_removed_entrys_key_stays_until_the_reaper_deletes_its_sandbox() {
             ("INTENTD_E2B_ENVD_URL", &fake.url),
             ("INTENTD_E2B_DIRECT_HOST", "127.0.0.1"),
             ("INTENTD_E2B_MINUTE_MS", "100"),
+            ("INTENTD_E2B_RUN_CAP_MINUTES", NO_RUN_CAP),
         ],
     )
     .await;
@@ -592,7 +593,7 @@ async fn a_removed_entrys_key_stays_until_the_reaper_deletes_its_sandbox() {
     let listed = ok(&mut rpc_ws, 41, "cloudMachines.list", json!({})).await;
     assert_eq!(
         listed,
-        json!({ "providers": [], "machines": [], "providerKinds": ["e2b", "northflank", "agent37"] }),
+        json!({ "providers": [], "machines": [], "providerKinds": ["e2b", "northflank", "agent37", "vercel"], "diskSettings": disk_settings() }),
         "{listed}"
     );
     let rows = provider_rows(&head_dir).await;

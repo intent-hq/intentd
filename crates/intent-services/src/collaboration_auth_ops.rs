@@ -248,7 +248,11 @@ impl Services {
         repository::resolve_target(kind, host, "gitlab.com", None)
     }
 
-    fn collaboration_connect_target(&self, provider: &str, host: Option<&str>) -> Result<Target> {
+    pub(crate) fn collaboration_connect_target(
+        &self,
+        provider: &str,
+        host: Option<&str>,
+    ) -> Result<Target> {
         let mut target = Self::collaboration_target(provider, host)?;
         if let Target::Gitlab { host } = &mut target {
             // A configured API override belongs only to its bound instance.
@@ -261,7 +265,7 @@ impl Services {
             }
             .or_else(|| {
                 (host.host() == "gitlab.com")
-                    .then(|| std::env::var(repository::GITLAB_API_BASE_URI_ENV).ok())
+                    .then(|| self.gitlab_api_base_override())
                     .flatten()
             });
             if let Some(origin) = origin {
@@ -271,7 +275,7 @@ impl Services {
                     .map_err(crate::pr_ops::map_sc_err)?;
             }
         }
-        Ok(target)
+        self.isolate_gitlab_target(target)
     }
 
     fn collaboration_client_id(&self, target: &Target) -> Option<String> {
@@ -310,8 +314,9 @@ impl Services {
             .or_insert_with(|| {
                 let mut directory = self.gitlab_secret_store.path().as_os_str().to_os_string();
                 directory.push(".collaboration");
-                let store = FileSecretStore::with_path(
+                let store = self.gitlab_secret_store.derived(
                     std::path::PathBuf::from(directory).join(format!("{digest}.json")),
+                    &format!("collaboration/{digest}"),
                 );
                 Arc::new(Credential {
                     secrets: Arc::new(crate::settings::AsyncSecretStore::new(Arc::new(
@@ -1604,12 +1609,10 @@ mod tests {
             raw.store(ACCOUNT, &serde_json::to_string(&saved).unwrap())
                 .unwrap();
             drop(entry);
-            let entered = Arc::new(tokio::sync::Notify::new());
-            let (release, held) = std::sync::mpsc::channel();
+            let pause = intentd_test_support::PausePoint::new("held secret write");
             let backend = Arc::new(HeldRevoke {
                 store: raw.clone(),
-                entered: entered.clone(),
-                release: std::sync::Mutex::new(if disconnect { Some(held) } else { None }),
+                pause: std::sync::Mutex::new(disconnect.then(|| pause.clone())),
                 outcome: match outcome {
                     2 => 1,
                     3 => 2,
@@ -1628,13 +1631,10 @@ mod tests {
                 Duration::from_secs(60),
             );
             // Refresh uses the actual grant closure; disconnect uses the backend delete.
-            // Separate channels avoid moving the disconnect receiver into the refresh hook.
-            let (refresh_release, refresh_held) = std::sync::mpsc::channel();
             if !disconnect {
-                let signal = entered.clone();
+                let signal = pause.clone();
                 *secrets.before_gitlab_persistence.lock().unwrap() = Some(Box::new(move || {
-                    signal.notify_one();
-                    let _ = refresh_held.recv();
+                    signal.pause_blocking();
                     match outcome {
                         2 => Err(Error::Internal("controlled refresh write error".into())),
                         3 => panic!("controlled refresh backend panic"),
@@ -1669,7 +1669,7 @@ mod tests {
             });
             tokio::time::timeout(
                 intentd_test_support::test_timeout(Duration::from_secs(5)),
-                entered.notified(),
+                pause.wait_reached(),
             )
             .await
             .unwrap();
@@ -1719,11 +1719,7 @@ mod tests {
                 "settings-tasks"
             );
             assert!(!drain.is_finished());
-            if disconnect {
-                release.send(()).unwrap();
-            } else {
-                refresh_release.send(()).unwrap();
-            }
+            pause.release();
             tokio::time::timeout(
                 intentd_test_support::test_timeout(Duration::from_secs(5)),
                 drain,
@@ -1804,8 +1800,7 @@ mod tests {
     struct HeldCredentialTail {
         store: FileSecretStore,
         key: &'static str,
-        entered: Arc<tokio::sync::Notify>,
-        release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        pause: std::sync::Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
         outcome: u8,
     }
 
@@ -1818,10 +1813,9 @@ mod tests {
         }
         fn store(&self, key: &str, value: &str) -> Result<()> {
             if key == self.key {
-                let held = self.release.lock().unwrap().take();
+                let held = self.pause.lock().unwrap().take();
                 if let Some(held) = held {
-                    self.entered.notify_one();
-                    let _ = held.recv();
+                    held.pause_blocking();
                     match self.outcome {
                         2 => return Err(Error::Internal("controlled receipt write error".into())),
                         3 => panic!("controlled receipt backend panic"),
@@ -1868,8 +1862,7 @@ mod tests {
                 raw.store("identity.proof.77", &saved.generation).unwrap();
             }
             drop(entry);
-            let entered = Arc::new(tokio::sync::Notify::new());
-            let (release, held) = std::sync::mpsc::channel();
+            let pause = intentd_test_support::PausePoint::new("held secret write");
             let secrets = crate::settings::AsyncSecretStore::with_timings(
                 Arc::new(HeldCredentialTail {
                     store: raw.clone(),
@@ -1878,8 +1871,7 @@ mod tests {
                     } else {
                         "identity.proof.77"
                     },
-                    entered: entered.clone(),
-                    release: std::sync::Mutex::new(Some(held)),
+                    pause: std::sync::Mutex::new(Some(pause.clone())),
                     outcome,
                 }),
                 Duration::from_secs(5),
@@ -2005,7 +1997,7 @@ mod tests {
             });
             tokio::time::timeout(
                 intentd_test_support::test_timeout(Duration::from_secs(5)),
-                entered.notified(),
+                pause.wait_reached(),
             )
             .await
             .unwrap();
@@ -2059,7 +2051,7 @@ mod tests {
                 "settings-tasks"
             );
             assert!(!drain.is_finished());
-            release.send(()).unwrap();
+            pause.release();
             tokio::time::timeout(
                 intentd_test_support::test_timeout(Duration::from_secs(5)),
                 drain,
@@ -2137,14 +2129,12 @@ mod tests {
     }
 
     struct HeldGrantResult {
-        entered: Arc<tokio::sync::Notify>,
-        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        pause: Arc<intentd_test_support::PausePoint>,
     }
 
     impl Drop for HeldGrantResult {
         fn drop(&mut self) {
-            self.entered.notify_one();
-            let _ = self.release.lock().unwrap().recv();
+            self.pause.pause_blocking();
         }
     }
 
@@ -2275,11 +2265,9 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn collaboration_device_retains_late_grant_result_and_account() {
         let (tmp, service, bus, target, entry, server) = device_grant_fixture(false).await;
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let (release, held) = std::sync::mpsc::channel();
+        let pause = intentd_test_support::PausePoint::new("held secret write");
         *entry.commit_test_lease.lock().unwrap() = Some(Arc::new(HeldGrantResult {
-            entered: entered.clone(),
-            release: std::sync::Mutex::new(held),
+            pause: pause.clone(),
         }));
         service
             .identity_connect(
@@ -2292,7 +2280,7 @@ mod tests {
             .unwrap();
         tokio::time::timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
-            entered.notified(),
+            pause.wait_reached(),
         )
         .await
         .unwrap();
@@ -2307,7 +2295,7 @@ mod tests {
         // timing-guard: cross the legacy ten-second engine wait while its
         // completed physical write is held before returning the actual result.
         tokio::time::sleep(Duration::from_secs(11)).await;
-        release.send(()).unwrap();
+        pause.release();
         tokio::time::timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
             service.shutdown_store_writers(),
@@ -2364,8 +2352,7 @@ mod tests {
             drop(entry);
             let backend = Arc::new(HeldPat {
                 store: raw.clone(),
-                entered: Arc::new(tokio::sync::Notify::new()),
-                release: std::sync::Mutex::new(None),
+                pause: std::sync::Mutex::new(None),
                 arm_worker_failure: std::sync::Mutex::new(None),
                 outcome: 0,
             });
@@ -2376,13 +2363,11 @@ mod tests {
                 Duration::from_secs(60),
                 Duration::from_secs(60),
             );
-            let entered = Arc::new(tokio::sync::Notify::new());
-            let signal = entered.clone();
-            let (release, held) = std::sync::mpsc::channel();
+            let pause = intentd_test_support::PausePoint::new("held grant write");
+            let signal = pause.clone();
             let partial_store = raw.clone();
             let before: Box<dyn FnOnce() -> Result<()> + Send> = Box::new(move || {
-                signal.notify_one();
-                let _ = held.recv();
+                signal.pause_blocking();
                 match outcome {
                     1 => Err(Error::Internal("controlled grant prewrite error".into())),
                     2 => panic!("controlled grant backend panic"),
@@ -2433,7 +2418,7 @@ mod tests {
                 .unwrap();
             tokio::time::timeout(
                 intentd_test_support::test_timeout(Duration::from_secs(5)),
-                entered.notified(),
+                pause.wait_reached(),
             )
             .await
             .unwrap();
@@ -2507,7 +2492,7 @@ mod tests {
             );
             assert!(service.settings_tasks.is_closed());
             assert!(!drain.is_finished());
-            release.send(()).unwrap();
+            pause.release();
             tokio::time::timeout(
                 intentd_test_support::test_timeout(Duration::from_secs(5)),
                 drain,
@@ -2713,8 +2698,7 @@ mod tests {
         TempDb,
         Services,
         GitlabHost,
-        Arc<tokio::sync::Notify>,
-        Arc<tokio::sync::Notify>,
+        Arc<intentd_test_support::PausePoint>,
         tokio::task::JoinHandle<()>,
     ) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -2724,11 +2708,9 @@ mod tests {
             .unwrap()
             .with_api_origin(&format!("http://{}", listener.local_addr().unwrap()))
             .unwrap();
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
+        let pause = intentd_test_support::PausePoint::new("device authorization reply");
         let server = tokio::spawn({
-            let entered = entered.clone();
-            let release = release.clone();
+            let pause = pause.clone();
             async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut reader = BufReader::new(stream);
@@ -2749,8 +2731,7 @@ mod tests {
                     }
                 }
                 reader.read_exact(&mut vec![0; length]).await.unwrap();
-                entered.notify_one();
-                release.notified().await;
+                pause.pause().await;
                 let body=json!({"device_code":"private-code","user_code":"CODE","verification_uri":"https://gitlab.device.test/device","expires_in":900,"interval":3600}).to_string();
                 reader.get_mut().write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
             }
@@ -2774,14 +2755,13 @@ mod tests {
             tmp,
             service.with_settings_registry(registry),
             host,
-            entered,
-            release,
+            pause,
             server,
         )
     }
 
     async fn assert_device_start_refused(close_during_http: bool, final_close: bool) {
-        let (_tmp, service, host, entered, release, server) = device_start_fixture().await;
+        let (_tmp, service, host, pause, server) = device_start_fixture().await;
         let entry = service
             .collaboration_credential(&Target::Gitlab { host: host.clone() })
             .await
@@ -2792,24 +2772,22 @@ mod tests {
             } else {
                 service.begin_settings_shutdown();
             }
-            release.notify_one();
+            pause.release();
         }
         let generation = entry.state.lock().await.generation;
         let worker = service.clone();
-        let caller = intent_core::spawn_daemon(async move {
+        let mut caller = intent_core::spawn_daemon(async move {
             worker
                 .identity_connect("gitlab".into(), Some(host.host().into()), None, None)
                 .await
         });
         if close_during_http {
-            tokio::time::timeout(
-                intentd_test_support::test_timeout(Duration::from_secs(5)),
-                entered.notified(),
-            )
-            .await
-            .unwrap();
+            assert!(
+                pause.reached(&mut caller).await.is_none(),
+                "the device start is held in its HTTP request"
+            );
             service.begin_settings_shutdown();
-            release.notify_one();
+            pause.release();
         }
         let result = tokio::time::timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
@@ -2849,14 +2827,14 @@ mod tests {
 
     #[intent_test_macros::daemon_test]
     async fn collaboration_device_shutdown_joins_an_actually_sleeping_poll() {
-        let (_tmp, service, host, _entered, release, server) = device_start_fixture().await;
+        let (_tmp, service, host, pause, server) = device_start_fixture().await;
         let entry = service
             .collaboration_credential(&Target::Gitlab { host: host.clone() })
             .await
             .unwrap();
         let (pending, pending_rx) = tokio::sync::oneshot::channel();
         *entry.sleep_pending.lock().unwrap() = Some(pending);
-        release.notify_one();
+        pause.release();
         let result = service
             .identity_connect("gitlab".into(), Some(host.host().into()), None, None)
             .await
@@ -2967,7 +2945,9 @@ mod tests {
             user_code: "saved-code".into(),
             verification_uri: "https://github.com/login/device".into(),
             interval: 60,
-            deadline: Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(900)),
+            // uncapped-budget: allow — a device-flow expiry that must not lapse mid-test, not a wait
+            deadline: Instant::now()
+                + intentd_test_support::uncapped_test_timeout(Duration::from_secs(900)),
             phase: FlowPhase::Pending,
         });
         if final_close {
@@ -3110,8 +3090,7 @@ mod tests {
 
     struct HeldPat {
         store: FileSecretStore,
-        entered: Arc<tokio::sync::Notify>,
-        release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        pause: std::sync::Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
         arm_worker_failure: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
         outcome: u8,
     }
@@ -3122,10 +3101,9 @@ mod tests {
         }
         fn store(&self, key: &str, value: &str) -> Result<()> {
             if key == intent_sourcecontrol::gitlab_token::SECRET_ACCOUNT {
-                let held = self.release.lock().unwrap().take();
+                let held = self.pause.lock().unwrap().take();
                 if let Some(held) = held {
-                    self.entered.notify_one();
-                    let _ = held.recv();
+                    held.pause_blocking();
                     self.store.store(key, value)?;
                     match self.outcome {
                         1 => return Err(Error::Internal("controlled partial PAT write".into())),
@@ -3182,12 +3160,10 @@ mod tests {
                 raw.store(key, value).unwrap();
             }
             drop(entry);
-            let entered = Arc::new(tokio::sync::Notify::new());
-            let (release, held) = std::sync::mpsc::channel();
+            let pause = intentd_test_support::PausePoint::new("held secret write");
             let backend = Arc::new(HeldPat {
                 store: raw.clone(),
-                entered: entered.clone(),
-                release: std::sync::Mutex::new(Some(held)),
+                pause: std::sync::Mutex::new(Some(pause.clone())),
                 arm_worker_failure: std::sync::Mutex::new(None),
                 outcome,
             });
@@ -3237,7 +3213,7 @@ mod tests {
             });
             tokio::time::timeout(
                 intentd_test_support::test_timeout(Duration::from_secs(5)),
-                entered.notified(),
+                pause.wait_reached(),
             )
             .await
             .unwrap();
@@ -3293,7 +3269,7 @@ mod tests {
                 "settings-tasks"
             );
             assert!(!drain.is_finished());
-            release.send(()).unwrap();
+            pause.release();
             tokio::time::timeout(
                 intentd_test_support::test_timeout(Duration::from_secs(5)),
                 drain,
@@ -3340,8 +3316,7 @@ mod tests {
 
     struct HeldRevoke {
         store: FileSecretStore,
-        entered: Arc<tokio::sync::Notify>,
-        release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        pause: std::sync::Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
         outcome: u8,
     }
 
@@ -3353,10 +3328,9 @@ mod tests {
             self.store.store(key, value)
         }
         fn delete(&self, key: &str) -> Result<()> {
-            let held = self.release.lock().unwrap().take();
+            let held = self.pause.lock().unwrap().take();
             if let Some(held) = held {
-                self.entered.notify_one();
-                let _ = held.recv();
+                held.pause_blocking();
                 match self.outcome {
                     1 => return Err(Error::InvalidParams("controlled revoke failure".into())),
                     2 => panic!("controlled revoke backend panic"),
@@ -3387,13 +3361,11 @@ mod tests {
                 raw.store(key, "old-private-value").unwrap();
             }
             drop(entry);
-            let entered = Arc::new(tokio::sync::Notify::new());
-            let (release, held) = std::sync::mpsc::channel();
+            let pause = intentd_test_support::PausePoint::new("held secret write");
             let secrets = crate::settings::AsyncSecretStore::with_timings(
                 Arc::new(HeldRevoke {
                     store: raw.clone(),
-                    entered: entered.clone(),
-                    release: std::sync::Mutex::new(Some(held)),
+                    pause: std::sync::Mutex::new(Some(pause.clone())),
                     outcome,
                 }),
                 Duration::from_secs(5),
@@ -3431,7 +3403,7 @@ mod tests {
                 );
             tokio::time::timeout(
                 intentd_test_support::test_timeout(Duration::from_secs(5)),
-                entered.notified(),
+                pause.wait_reached(),
             )
             .await
             .unwrap();
@@ -3488,7 +3460,7 @@ mod tests {
                 ))
                 .await
             );
-            release.send(()).unwrap();
+            pause.release();
             tokio::time::timeout(
                 intentd_test_support::test_timeout(Duration::from_secs(5)),
                 drain,
@@ -3603,7 +3575,7 @@ mod tests {
             .await
             .unwrap();
         let second =
-            Services::new_with_file_secrets(second_store, service.gitlab_secret_store.clone());
+            Services::new_with_file_secrets(second_store, (*service.gitlab_secret_store).clone());
         let second_entry = second
             .collaboration_credential(&Target::Github)
             .await
@@ -3785,7 +3757,7 @@ mod tests {
             .unwrap();
         let restarted = Services::new_with_file_secrets(
             service.store.clone(),
-            service.gitlab_secret_store.clone(),
+            (*service.gitlab_secret_store).clone(),
         );
         let reloaded = restarted
             .collaboration_credential(&Target::Github)

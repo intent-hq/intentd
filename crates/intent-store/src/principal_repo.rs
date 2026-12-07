@@ -205,6 +205,13 @@ pub enum CollaboratorAddOutcome {
     WorkspaceArchived,
 }
 
+/// How [`Store::add_workspace_collaborator_reading_cap`] learns the guest
+/// cap (`sharing.maxGuestsPerWorkspace`): from the tenant's stored settings
+/// document, read inside the add's write. `cap` maps the document's text
+/// (`None` before the tenant's first settings write) to the cap. Only a
+/// store that keeps the document ([`Store::keeps_tenant_settings`]) has it.
+pub type GuestCapFromSettings<'a> = &'a (dyn Fn(Option<&str>) -> Result<u32> + Send + Sync);
+
 /// Result of [`Store::insert_workspace_invite`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InviteInsertOutcome {
@@ -577,6 +584,56 @@ impl Store {
         max_guests: u32,
     ) -> Result<CollaboratorAddOutcome> {
         dispatch!(self, backend => backend.add_workspace_collaborator_within_cap(workspace_id, principal_id, max_guests).await)
+    }
+
+    /// [`Self::add_workspace_collaborator_within_cap`] with the cap read
+    /// from the tenant's stored settings document in the same write, under
+    /// the tenant writer lock that every settings write also takes: a cap
+    /// another process changed is enforced from the add that commits after
+    /// it, with no follower lag.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::add_workspace_collaborator_within_cap`], plus what `cap`
+    /// returns; `Error::Internal` on a store without a tenant settings
+    /// document (`SQLite`: its settings are the daemon's `config.toml`).
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(clippy::unused_async, reason = "awaits only on the Postgres backend")
+    )]
+    pub async fn add_workspace_collaborator_reading_cap(
+        &self,
+        workspace_id: &WorkspaceId,
+        principal_id: &PrincipalId,
+        cap: GuestCapFromSettings<'_>,
+    ) -> Result<CollaboratorAddOutcome> {
+        match &self.backend {
+            crate::Backend::Sqlite(_) => {
+                let _ = (workspace_id, principal_id, cap);
+                Err(Error::Internal(
+                    "the SQLite store keeps no tenant settings document".into(),
+                ))
+            }
+            #[cfg(feature = "postgres")]
+            crate::Backend::Postgres(pg) => {
+                crate::postgres::boxed_call(|| {
+                    pg.add_workspace_collaborator_reading_cap(workspace_id, principal_id, cap)
+                })
+                .await
+            }
+        }
+    }
+
+    /// Whether this store keeps the tenant's settings document (an
+    /// orchestrator tenant's Postgres row), so a write can read a setting
+    /// from it ([`Self::add_workspace_collaborator_reading_cap`]).
+    #[must_use]
+    pub fn keeps_tenant_settings(&self) -> bool {
+        match &self.backend {
+            crate::Backend::Sqlite(_) => false,
+            #[cfg(feature = "postgres")]
+            crate::Backend::Postgres(_) => true,
+        }
     }
 
     /// Change an existing member's role. `workspace.owner_principal_id` is

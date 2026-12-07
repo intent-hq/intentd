@@ -18,24 +18,33 @@ fn disable_node_compile_cache() {
 
 pub mod agent_configs;
 pub(crate) mod agent_logs;
+pub mod agent_rpc;
 pub mod agent_runtime;
 pub mod agent_tmp;
 pub mod ansi;
+pub mod apps;
+pub mod blob;
+pub mod browser_message;
 pub mod caller;
 pub mod chief_cwd;
 pub mod cli_env;
 pub mod clock;
 pub mod config;
+pub mod conversation_goal;
+pub mod daemon_only_metadata;
 pub mod discovery_cache;
 pub mod discussion;
 pub mod error;
 pub mod events;
 pub mod execution;
+pub mod fd_limit;
 pub mod git_remote_url;
 pub mod host_membership;
 pub mod human_author;
 pub mod ids;
 pub mod link_traffic;
+pub mod machine_calls;
+pub mod machine_load;
 pub mod machine_order;
 pub mod machine_selection;
 pub mod machines;
@@ -68,17 +77,23 @@ pub mod repository_context;
 #[doc(hidden)]
 pub mod repository_request;
 pub mod repository_resource_pages;
+pub mod request_scope;
 pub mod secrets;
 pub mod server_control;
 pub mod settings_file;
+pub mod shutdown;
 pub mod slug;
 pub mod startup;
+pub mod storage;
+pub mod tailcat;
+pub mod tenant_fence;
 pub mod test_isolation;
 pub mod text_field_page;
 pub mod tilde;
 pub(crate) mod traits;
 pub mod transfer;
 pub mod turn_attachments;
+pub mod workload;
 
 pub use agent_configs::{
     agent_configs_root, create_agent_configs_dir, is_npx_launch_dir_name, sweep_agent_configs,
@@ -97,19 +112,22 @@ pub use caller::{
     current_caller, is_human_authored_metadata, project_queue_for_caller,
     queue_attribution_visible_to, queue_attribution_with, queue_contents_visible_to,
     queue_entry_attribution, queue_processing_event_attribution, queue_processing_event_metadata,
-    queue_visible_to, redact_self_queue_events, spawn_daemon, with_caller, Caller,
-    QueueAttribution, QUEUE_AUTHOR_UNKNOWN_HUMAN_KEY, SELF_QUEUE_DELIVERY_MESSAGE,
+    queue_visible_to, redact_self_queue_events, spawn_daemon, spawn_daemon_carrying_scope,
+    spawn_detached, with_caller, Caller, QueueAttribution, QUEUE_AUTHOR_UNKNOWN_HUMAN_KEY,
+    SELF_QUEUE_DELIVERY_MESSAGE,
 };
 pub use chief_cwd::{chief_cwd_root, create_chief_cwd_dir, sweep_chief_cwd};
 pub use clock::{
-    iso_from_unix_secs, iso_minutes_ago, iso_ms_from_now, now_epoch_ms, now_iso, parse_iso,
+    iso_from_unix_secs, iso_minutes_ago, iso_ms_from_now, iso_plus_ms, now_epoch_ms, now_iso,
+    parse_iso,
 };
 pub use config::Config;
 pub use discovery_cache::DiscoveryCache;
 pub use error::{
     BaseRefreshErrorCategory, BaseRefreshFailure, CloneErrorCategory, Error,
     IdentityProofErrorKind, InviteErrorKind, PlainFolderPathReason, PlainFolderPathRejection,
-    ProviderProfileFailure, Result,
+    ProviderProfileFailure, Result, RetireLocalWork, RetireRefusal, RetireRefusalMachine,
+    RetireRefusalReason, SchemaMismatch,
 };
 pub use events::is_known_event_type;
 pub use git_remote_url::GitRemoteUrl;
@@ -132,6 +150,7 @@ pub use model::harness_uses_repository_monitor_guidance;
 #[doc(hidden)]
 pub use model::harness_versions_after_current;
 pub use model::token_usage_reported;
+pub use model::GithubRepoCreate;
 pub use model::MessageOrigin;
 pub use model::CURRENT_HARNESS_VERSION;
 pub use model::DISMISSED_QUESTIONS_MESSAGE_ID_KEY;
@@ -148,6 +167,7 @@ pub use model::PROPOSAL_OUTCOME_DISMISSED;
 pub use model::PROPOSAL_RESOLUTIONS_KEY;
 pub use model::REPOSITORY_GUIDANCE_HARNESS_VERSIONS;
 pub use model::REPOSITORY_MONITOR_GUIDANCE_HARNESS_VERSIONS;
+pub use model::SECRET_REQUEST_RESOLUTIONS_KEY;
 pub use model::WORKSPACE_PURGED_STATUS_MESSAGE;
 pub use model::WORKSPACE_STATUS_MESSAGE_MAX_LENGTH;
 pub use model::{
@@ -174,24 +194,24 @@ pub use model::{
     CommentRespondResult, CommentRespondThread, CommentStatus, CommentThread, CommentThreadSummary,
     CommentType, CommentWire, ContentType, ContextItem, ContextLink, ContextLinkKind, ContextUsage,
     CreatedTaskEntry, CrossWorkspaceSearch, DiskUsageBreakdownEntry, Draft, Event, EventActor,
-    EventQueryParams, EventSubscribeResult, EventUnsubscribeResult, FileActivity, FileStatus,
-    GitAgentCommitResult, GitBranchStatus, GitBranches, GitFileStatus, GitMergeConflicts,
-    GitPullResult, GitStatus, Hook, HookListRow, HookState, HookSummary, InitialAgentLaunchFailure,
-    KnownRepo, LineAttributionAuthor, LineAttributionComputeResult, LineAttributionData,
-    LineAttributionInfo, Note, NoteAddInput, NoteAddResult, NoteCreate, NoteCreateResult,
-    NoteDeleteResult, NoteEditInput, NoteEditLinesInput, NoteEditLinesResult, NoteEditResult,
-    NoteMetadata, NoteRestoreVersionResult, NoteSetContentResult, NoteTaskRow, NoteUpdateInput,
-    NoteUpdateMetadataResult, NoteVersion, NoteVersionAuthor, NoteVersionSummary, NoteVisibility,
-    PendingProposal, PrMonitor, PrMonitorState, ProjectType, PullRequestInfo, PullRequestStatus,
-    PullRequestWorkspace, ReadAssetResult, RepoConfig, RepoScript, RepoScriptCategory,
-    RepoScriptMode, SaveAssetResult, Script, ScriptArchiveFilter, ScriptCreateParams,
-    ScriptLastRun, ScriptMode, ScriptPurpose, ScriptRemoteAuthor, ScriptRunOutcome,
-    ScriptRuntimeState, ScriptStatus, SessionStats, SetupScript, SetupScriptGeneratedBy,
-    TaskAgentLink, TaskAssignAgentResult, TaskConvertBlocksResult, TaskCreatePrerequisiteResult,
-    TaskGetMyTaskResult, TaskListPage, TaskListResult, TaskMarkAsTaskResult, TaskMetadata,
-    TaskRemoveAgentFromAllTasksResult, TaskSetRelationsResult, TaskStatus, TaskSubtask,
-    TaskUpdateNoteStatusResult, TaskUpdateResult, TaskUpdateStatusResult, TokenUsage,
-    TokenUsageCrossFilterRow, TokenUsageTotals, TopChangedFile, UsageCost, Workspace,
+    EventQueryParams, EventSubscribeResult, EventUnsubscribeResult, ExitReason, FileActivity,
+    FileStatus, GitAgentCommitResult, GitBranchStatus, GitBranches, GitFileStatus,
+    GitMergeConflicts, GitPullResult, GitStatus, Hook, HookListRow, HookState, HookSummary,
+    InitialAgentLaunchFailure, KnownRepo, LineAttributionAuthor, LineAttributionComputeResult,
+    LineAttributionData, LineAttributionInfo, Note, NoteAddInput, NoteAddResult, NoteCreate,
+    NoteCreateResult, NoteDeleteResult, NoteEditInput, NoteEditLinesInput, NoteEditLinesResult,
+    NoteEditResult, NoteMetadata, NoteRestoreVersionResult, NoteSetContentResult, NoteTaskRow,
+    NoteUpdateInput, NoteUpdateMetadataResult, NoteVersion, NoteVersionAuthor, NoteVersionSummary,
+    NoteVisibility, PendingProposal, PrMonitor, PrMonitorState, ProjectType, PullRequestInfo,
+    PullRequestStatus, PullRequestWorkspace, ReadAssetResult, RepoConfig, RepoScript,
+    RepoScriptCategory, RepoScriptMode, SaveAssetResult, Script, ScriptArchiveFilter,
+    ScriptCreateParams, ScriptLastRun, ScriptMode, ScriptPurpose, ScriptRemoteAuthor,
+    ScriptRunOutcome, ScriptRuntimeState, ScriptStartedBy, ScriptStatus, SessionStats, SetupScript,
+    SetupScriptGeneratedBy, TaskAgentLink, TaskAssignAgentResult, TaskConvertBlocksResult,
+    TaskCreatePrerequisiteResult, TaskGetMyTaskResult, TaskListPage, TaskListResult,
+    TaskMarkAsTaskResult, TaskMetadata, TaskRemoveAgentFromAllTasksResult, TaskSetRelationsResult,
+    TaskStatus, TaskSubtask, TaskUpdateNoteStatusResult, TaskUpdateResult, TaskUpdateStatusResult,
+    TokenUsage, TokenUsageCrossFilterRow, TokenUsageTotals, TopChangedFile, UsageCost, Workspace,
     WorkspaceActivity, WorkspaceAgentInfo, WorkspaceAgentSummary, WorkspaceAttention,
     WorkspaceCreate, WorkspaceCreateInitialAgent, WorkspaceCreateOrigin,
     WorkspaceCreateOriginRequest, WorkspaceCreateProposalOutcome, WorkspaceCreateResult,
@@ -242,7 +262,10 @@ pub use repository_context::{
     RepositoryUnresolvedReason, ReviewSelectionOutcome, ReviewSelectionRequiredReason,
     ReviewSelectionResolution, ReviewSelectionSource, ReviewTarget, SavedReviewSelection,
 };
-pub use secrets::{create_dir_private, write_private, write_private_hidden, FileSecretStore};
+pub use secrets::{
+    create_dir_private, write_private, write_private_hidden, FileSecretStore, InMemorySecretStore,
+    SecretStore, SharedSecretStore, WithoutHostCredentials,
+};
 pub use server_control::{
     InviteLinkBuilder, InviteLinkEnvelope, ResolvedInviteLinkEnvelope, ServerControl,
 };
@@ -251,10 +274,11 @@ pub use settings_file::{
 };
 pub use tilde::{expand_tilde, expand_tilde_string, expand_tilde_with};
 pub use traits::{
-    AgentReverseDispatch, BoxFuture, ContextEngine, ContextError, EngineAvailability, GitDiffPage,
-    PublishEvent, ResolvedClient, RetrieveRequest, RetrieveResult, RetrievedItem,
-    ReverseClientConnections, ReverseConnectionInfo, ReverseConnectionSnapshot,
+    browser_navigation_actions, AgentReverseDispatch, BoxFuture, ContextEngine, ContextError,
+    EngineAvailability, GitDiffPage, PublishEvent, ResolvedClient, RetrieveRequest, RetrieveResult,
+    RetrievedItem, ReverseClientConnections, ReverseConnectionInfo, ReverseConnectionSnapshot,
     ReverseDispatchError, ReverseLiveClient, ReverseRoute, ReverseTarget, WorkspaceApi,
+    HOOK_VALIDATION_BUDGET_PARAM,
 };
 pub use turn_attachments::{
     is_workspace_api_input, new_attachment_id, AttachmentPolicy, TurnAttachment,

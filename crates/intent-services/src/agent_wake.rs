@@ -3,7 +3,6 @@
 //! predicates that runtime code reaches through the port instead of naming
 //! `agent_ops` / `agent_manager` items. [`Services::new`] registers it.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use intent_core::{AgentId, AgentStatus, BoxFuture, MessageOrigin, Result, WorkspaceId};
@@ -78,7 +77,7 @@ impl AgentWakePort for AgentWakeFeature {
             .map(|manager| manager as Arc<dyn AgentQueueDrainer>)
     }
 
-    fn retirement_gate(&self, svc: &Services, agent_id: &AgentId) -> crate::OrderedGate {
+    fn retirement_gate(&self, svc: &Services, agent_id: &AgentId) -> crate::RetirementGate {
         svc.agent_retirement_gates.for_agent(agent_id)
     }
 
@@ -89,9 +88,12 @@ impl AgentWakePort for AgentWakeFeature {
     fn provider_is_disabled(
         &self,
         provider_id: &str,
-        enabled: Option<&BTreeMap<String, bool>>,
+        settings: &intent_core::settings_file::SettingsFile,
     ) -> bool {
-        crate::agent_ops::provider_is_disabled(provider_id, enabled)
+        crate::agent_ops::provider_is_disabled(
+            provider_id,
+            crate::provider_enablement::ProviderEnablement::of(settings),
+        )
     }
 }
 

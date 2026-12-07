@@ -172,8 +172,10 @@ fn stub_agent(id: &str, ws: &WorkspaceId) -> AgentLite {
         waiting_on_pr_monitors: vec![],
         waiting_on_script_monitors: vec![],
         turn_in_flight: false,
+        steerable: false,
         last_stream_activity_at: None,
         context_usage: None,
+        compactable: false,
         stats: None,
         created_at: "2026-01-01T00:00:00Z".to_string(),
         updated_at: "2026-01-01T00:00:00Z".to_string(),
@@ -198,6 +200,8 @@ fn stub_agent(id: &str, ws: &WorkspaceId) -> AgentLite {
         pinned: false,
         effective_permission_policy: None,
         permission_policy: None,
+        goal: None,
+        goal_set_by: None,
         metadata: AgentMetadata {
             attention_request_reason_truncated: false,
             completion_report_truncated: false,
@@ -216,6 +220,7 @@ fn stub_agent(id: &str, ws: &WorkspaceId) -> AgentLite {
             pending_proposals: Vec::new(),
             proposal_resolutions: Map::new(),
             proposal_created_workspaces: serde_json::Map::new(),
+            secret_request_resolutions: serde_json::Map::new(),
             last_seen_message_id: None,
             is_initial_agent: None,
             sponsor_agent_id: None,
@@ -375,6 +380,14 @@ impl WorkspaceApi for FakeApi {
                 )))
             }
         })
+    }
+
+    fn cross_workspace_lineage_target(
+        &self,
+        _workspace_id: WorkspaceId,
+        target_workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<Workspace>> {
+        Box::pin(async move { Ok(stub_workspace(target_workspace_id.as_str())) })
     }
 
     fn agent_list(&self, ws: WorkspaceId) -> BoxFuture<'_, Result<Vec<AgentLite>>> {

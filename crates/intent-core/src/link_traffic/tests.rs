@@ -5,8 +5,8 @@ use serde_json::{json, Value};
 
 use super::{Limits, LinkTap, LinkTraffic, PeerKind, TrafficDirection, TrafficPeer};
 use crate::node_link::{
-    JournalBody, JournalRecord, LaunchCommand, LaunchProfileEnv, LinkFrame, LinkOutcome,
-    LinkRequest,
+    JournalBody, JournalRecord, LaunchCommand, LaunchLabels, LaunchProfileEnv, LinkFrame,
+    LinkOutcome, LinkRequest,
 };
 use crate::nodes::NodeCounter;
 use crate::{AgentId, WorkspaceId};
@@ -38,11 +38,12 @@ fn traffic(limits: Limits) -> (Arc<LinkTraffic>, Arc<Mutex<Vec<Value>>>) {
 }
 
 fn launch_frame() -> LinkFrame {
-    LinkFrame::Launch(LaunchCommand {
+    LinkFrame::Launch(Box::new(LaunchCommand {
         agent_id: AgentId::from_string("agent-1"),
         workspace_id: WorkspaceId::from_string("ws-1"),
         provider: "claude-code".into(),
         model: Some("opus".into()),
+        reasoning_effort: None,
         base_commit: "abc123".into(),
         repo_key: "repo".into(),
         agent_features: json!({ "apiToken": "tok-secret", "inputTokens": 12 }),
@@ -54,11 +55,14 @@ fn launch_frame() -> LinkFrame {
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
         harness_version: None,
-        labels: Box::default(),
+        session_meta: None,
+        warm: None,
+        labels: LaunchLabels::default(),
         profile_env: Some(LaunchProfileEnv(json!({
             "providerRef": "claude-code@work",
             "fingerprint": "fp-1",
@@ -67,7 +71,7 @@ fn launch_frame() -> LinkFrame {
                 { "key": "UNSET_ME", "value": null }
             ]
         }))),
-    })
+    }))
 }
 
 fn journal_frame(seq: u64) -> LinkFrame {
@@ -909,6 +913,7 @@ async fn script_frames_are_summarized() {
                 spawn_id,
                 exit_code: Some(2),
                 error: None,
+                exit_reason: None,
             }),
             "scriptExited script-1 spawn run-1 for agent-1 code 2",
         ),

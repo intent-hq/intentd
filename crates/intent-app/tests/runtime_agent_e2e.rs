@@ -21,17 +21,9 @@ use intent_services::Services;
 use intent_store::Store;
 use serde_json::{json, Value};
 
-/// `base` stretched by `INTENTD_TEST_TIMEOUT_MULTIPLIER`, as
-/// `intentd_test_support::test_timeout` does (unset or invalid means 1,
-/// never below 1, capped at 20), for the hang guards below.
+/// Hang guard for the waits below: [`intentd_test_support::test_timeout`].
 fn hang_guard(base: Duration) -> Duration {
-    let multiplier = std::env::var("INTENTD_TEST_TIMEOUT_MULTIPLIER")
-        .ok()
-        .and_then(|value| value.trim().parse::<f64>().ok())
-        .filter(|value| value.is_finite())
-        .unwrap_or(1.0)
-        .clamp(1.0, 20.0);
-    base.mul_f64(multiplier)
+    intentd_test_support::test_timeout(base)
 }
 
 /// Every string value under `value`, one per line: message text and

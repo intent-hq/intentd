@@ -141,7 +141,7 @@ async fn service_pty_is_released_after_its_supervisor_settles() {
 async fn service_output_can_precede_its_recorded_pty() {
     let data = WorktreeDir::new();
     let mut h = harness().await;
-    let park = Arc::new(SupervisePark::default());
+    let park = script_park("script mark running");
     h.services = h
         .services
         .clone()
@@ -152,9 +152,7 @@ async fn service_output_can_precede_its_recorded_pty() {
         .script_start(h.ws.clone(), id.clone())
         .await
         .expect("start");
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .expect("mark_running parks before recording the pty");
+    park.wait_reached().await;
     tokio::time::timeout(LIVENESS, async {
         while !output_text(&h.services, &h.ws, &id, None)
             .await
@@ -169,7 +167,7 @@ async fn service_output_can_precede_its_recorded_pty() {
         recorded_pty(&h.services, &h.ws, &id).is_none(),
         "the pty is not recorded while mark_running is parked"
     );
-    park.release.notify_one();
+    park.release();
     let pty = tokio::time::timeout(LIVENESS, async {
         loop {
             if let Some(pty) = recorded_pty(&h.services, &h.ws, &id) {

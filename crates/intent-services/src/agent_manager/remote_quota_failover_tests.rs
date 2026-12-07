@@ -918,6 +918,12 @@ async fn a_remote_agents_due_return_home_replaces_the_live_backup_run() {
         1,
         "the backup run stops"
     );
+    let sent = prompt_text(&home_run, 0);
+    assert!(
+        sent.contains("hello") && sent.contains("fake runtime reply"),
+        "home's fresh run gets the conversation from the backup: {sent}"
+    );
+    assert!(sent.trim_end().ends_with("back home"), "{sent}");
     let session = mgr
         .services
         .store
@@ -981,14 +987,18 @@ async fn a_remote_return_home_the_node_cannot_start_stays_on_the_backup() {
     // Review of intentd#2957: the next message continues on the backup
     // (home's earlier output no longer skips the backoff).
     send_as_user(&mgr, &id, &ws, "carry on").await;
-    // The backup also takes the undelivered "back home" message, so it runs
-    // two turns.
-    backup_again.finish.add_permits(2);
-    backup_again.wait_prompts(2).await;
+    // The undelivered "back home" message rides the same turn, first.
+    backup_again.finish.add_permits(1);
+    backup_again.wait_prompts(1).await;
     wait_idle(&mgr, &id).await;
     assert_eq!(port.asked.load(Ordering::SeqCst), 4, "home is not retried");
-    let delivered = format!("{:?}", backup_again.prompts.lock().unwrap());
-    assert!(delivered.contains("carry on"), "{delivered}");
+    assert_eq!(backup_again.prompts.lock().unwrap().len(), 1, "one turn");
+    let delivered = prompt_text(&backup_again, 0);
+    let carry_on = delivered.find("carry on").expect("the new message is sent");
+    assert!(
+        delivered.find("back home").is_some_and(|at| at < carry_on),
+        "{delivered}"
+    );
     let session = mgr
         .services
         .store
@@ -1126,6 +1136,7 @@ async fn expose_claude_node(mgr: &AgentManager, models: &[&str]) {
             credential_id: intent_core::ExecutorCredentialId::from("cred-1".to_string()),
             platform: Some(platform),
             capabilities: Some(MachineCapabilities {
+                resources: None,
                 platform,
                 intentd_version: "0.11.87".into(),
                 capacity: MachineCapacity {
@@ -1133,12 +1144,15 @@ async fn expose_claude_node(mgr: &AgentManager, models: &[&str]) {
                     agent_cap: 4,
                     charged_memory_bytes: 0,
                     memory_budget_bytes: None,
+                    reclaimable_agents: 0,
+                    host_memory_short: None,
                 },
                 providers: vec![ProviderCapability {
                     id: "claude-code".into(),
                     visible: true,
                     status: ProviderStatus::SignedIn,
                     models: models.iter().map(|m| (*m).to_owned()).collect(),
+                    model_labels: std::collections::BTreeMap::new(),
                     models_stale: false,
                 }],
                 disabled_providers: vec![],
@@ -1146,7 +1160,7 @@ async fn expose_claude_node(mgr: &AgentManager, models: &[&str]) {
                 homes: None,
             }),
             observed_at: Some(observed_at),
-            state: intent_core::machines::RemoteMachineState::Disconnected,
+            state: intent_core::machines::RemoteMachineState::Standby,
             added_at: now_iso(),
             last_connected_at: None,
             node_protocol: None,
@@ -1464,3 +1478,584 @@ async fn a_remote_start_failure_is_requeued_but_never_redriven_on_its_own() {
     assert_eq!(queue.len(), 1, "{queue:?}");
     assert_eq!(queue[0]["requeuedAfterFailure"], json!(true), "{queue:?}");
 }
+
+/// The text of `run`'s `n`th prompt, its blocks joined.
+fn prompt_text(run: &FakeRuntime, n: usize) -> String {
+    let blocks = serde_json::to_value(&run.prompts.lock().unwrap()[n].1).unwrap();
+    blocks
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Turn one of a remote agent fails over after `before_quota` streamed:
+/// returns what the backup run was sent.
+async fn first_turn_remote_failover(name: &str, before_quota: (&str, Option<&str>)) -> String {
+    let ws = WorkspaceId::from(format!("ws-{name}"));
+    let id = AgentId::from(format!("agent-{name}"));
+    let primary = FakeRuntime::new();
+    primary.quota_failures.store(1, Ordering::SeqCst);
+    *primary.before_quota.lock().unwrap() =
+        Some((before_quota.0.to_owned(), before_quota.1.map(str::to_owned)));
+    let backup_run = FakeRuntime::new();
+    let port = ScriptedRemote::new(vec![
+        Launch::Runs(primary.clone()),
+        Launch::Runs(backup_run.clone()),
+    ]);
+    let (_tmp, mgr, backup) = remote_agent_with_backup(port.clone(), &id, &ws).await;
+
+    send(&mgr, &id, &ws, "default secret requests to on").await;
+    backup_run.wait_prompts(1).await;
+    backup_run.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+
+    let session = mgr
+        .services
+        .store
+        .get_agent_session_with_transcript(&id)
+        .await
+        .unwrap();
+    assert_eq!(session.provider.as_deref(), Some(backup.as_str()));
+    prompt_text(&backup_run, 0)
+}
+
+/// The first turn's provider printed only its quota notice before failing:
+/// nothing happened, so the backup receives the user's message itself, not
+/// an instruction to continue a reply it cannot see.
+#[intent_test_macros::daemon_test]
+async fn a_remote_first_turn_cut_short_by_a_quota_notice_sends_the_message_to_the_backup() {
+    let sent = first_turn_remote_failover(
+        "remote-failover-notice",
+        ("You've hit your weekly limit \u{b7} resets Nov 25", None),
+    )
+    .await;
+    assert!(
+        sent.trim_end().ends_with("default secret requests to on"),
+        "{sent}"
+    );
+    assert!(
+        !sent.contains(crate::quota_failover::QUOTA_FAILOVER_CONTINUATION),
+        "{sent}"
+    );
+}
+
+/// The first turn's provider did real work before running out: the backup
+/// continues it and sees the user's message and the tool call it made.
+#[intent_test_macros::daemon_test]
+async fn a_remote_first_turn_cut_short_after_work_replays_the_message_to_the_backup() {
+    let sent = first_turn_remote_failover(
+        "remote-failover-partial",
+        ("Turning it on now.", Some("touch partial-marker")),
+    )
+    .await;
+    assert!(sent.contains("default secret requests to on"), "{sent}");
+    assert!(sent.contains("touch partial-marker"), "{sent}");
+    assert!(
+        sent.ends_with(crate::quota_failover::QUOTA_FAILOVER_CONTINUATION),
+        "{sent}"
+    );
+}
+
+/// A later turn fails over before any output: the backup's fresh provider
+/// session receives the conversation so far ahead of the message.
+#[intent_test_macros::daemon_test]
+async fn a_remote_failover_replays_the_earlier_conversation_to_the_backup() {
+    let ws = WorkspaceId::from("ws-remote-failover-history");
+    let id = AgentId::from("agent-remote-failover-history");
+    let primary = FakeRuntime::new();
+    let backup_run = FakeRuntime::new();
+    let port = ScriptedRemote::new(vec![
+        Launch::Runs(primary.clone()),
+        Launch::Runs(backup_run.clone()),
+    ]);
+    let (_tmp, mgr, _backup) = remote_agent_with_backup(port.clone(), &id, &ws).await;
+
+    send(&mgr, &id, &ws, "remember the word kumquat").await;
+    primary.wait_prompts(1).await;
+    primary.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+
+    primary.quota_failures.store(1, Ordering::SeqCst);
+    send(&mgr, &id, &ws, "what was the word?").await;
+    backup_run.wait_prompts(1).await;
+    backup_run.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+
+    let sent = prompt_text(&backup_run, 0);
+    assert!(sent.contains("kumquat"), "history replayed: {sent}");
+    assert!(sent.trim_end().ends_with("what was the word?"), "{sent}");
+}
+
+const FIRST_MESSAGE: &str = "default secret requests to on";
+
+/// The first turn of a remote agent fails with no output: its Default runs
+/// out of quota and the backup cannot start on the machine
+/// (`remote-failover-unavailable`). `then` are the launches after that.
+async fn remote_failed_first_turn(
+    name: &str,
+    then: Vec<Launch>,
+) -> (TempDb, Arc<AgentManager>, WorkspaceId, AgentId) {
+    let ws = WorkspaceId::from(format!("ws-{name}"));
+    let id = AgentId::from(format!("agent-{name}"));
+    let primary = FakeRuntime::new();
+    primary.quota_failures.store(1, Ordering::SeqCst);
+    let mut launches = vec![
+        Launch::Runs(primary),
+        Launch::Fails("the machine's limit on awake memory is reached"),
+    ];
+    launches.extend(then);
+    let port = ScriptedRemote::new(launches);
+    let (tmp, mgr, _backup) = remote_agent_with_backup(port, &id, &ws).await;
+    send(&mgr, &id, &ws, FIRST_MESSAGE).await;
+    wait_idle(&mgr, &id).await;
+    let session = mgr
+        .services
+        .store
+        .get_agent_session_with_transcript(&id)
+        .await
+        .unwrap();
+    assert_eq!(session.status, AgentStatus::Error);
+    (tmp, mgr, ws, id)
+}
+
+/// Every prompt text `run` received, joined.
+fn all_prompts(run: &FakeRuntime) -> String {
+    let count = run.prompts.lock().unwrap().len();
+    (0..count)
+        .map(|n| prompt_text(run, n))
+        .collect::<Vec<_>>()
+        .join("\n---\n")
+}
+
+#[intent_test_macros::daemon_test]
+async fn try_again_after_a_failed_remote_first_turn_resends_the_message() {
+    let retry = FakeRuntime::new();
+    let (_tmp, mgr, ws, id) =
+        remote_failed_first_turn("remote-first-turn-retry", vec![Launch::Runs(retry.clone())])
+            .await;
+
+    mgr.agent_retry(id.clone(), ws.clone()).await.unwrap();
+    retry.wait_prompts(1).await;
+    retry.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+
+    let sent = all_prompts(&retry);
+    assert_eq!(sent.matches(FIRST_MESSAGE).count(), 1, "{sent}");
+    assert!(sent.trim_end().ends_with(FIRST_MESSAGE), "{sent}");
+}
+
+#[intent_test_macros::daemon_test]
+async fn a_new_message_after_a_failed_remote_first_turn_carries_the_failed_one() {
+    let next = FakeRuntime::new();
+    let (_tmp, mgr, ws, id) =
+        remote_failed_first_turn("remote-first-turn-new", vec![Launch::Runs(next.clone())]).await;
+
+    send(&mgr, &id, &ws, "try again?").await;
+    next.wait_prompts(1).await;
+    next.finish.add_permits(2);
+    wait_idle(&mgr, &id).await;
+
+    let sent = all_prompts(&next);
+    assert_eq!(sent.matches(FIRST_MESSAGE).count(), 1, "{sent}");
+    let new = sent.find("try again?").expect("the new message is sent");
+    assert!(sent.find(FIRST_MESSAGE).unwrap() < new, "{sent}");
+}
+
+/// The observed sequence: the first turn fails, "Try again" runs with no
+/// output until the user stops it, and the next message fails over to the
+/// backup, which starts this time. The backup's fresh session still gets
+/// the original message ahead of the new one.
+#[intent_test_macros::daemon_test]
+async fn a_backup_after_a_stopped_silent_retry_gets_the_failed_first_message() {
+    let silent = FakeRuntime::new();
+    let primary_again = FakeRuntime::new();
+    primary_again.quota_failures.store(1, Ordering::SeqCst);
+    let backup = FakeRuntime::new();
+    let (_tmp, mgr, ws, id) = remote_failed_first_turn(
+        "remote-first-turn-stopped",
+        vec![
+            Launch::Runs(silent.clone()),
+            Launch::Runs(primary_again.clone()),
+            Launch::Runs(backup.clone()),
+        ],
+    )
+    .await;
+
+    mgr.agent_retry(id.clone(), ws.clone()).await.unwrap();
+    silent.wait_prompts(1).await;
+    mgr.stop(&id).await;
+    wait_idle(&mgr, &id).await;
+
+    send(&mgr, &id, &ws, "try again?").await;
+    backup.wait_prompts(1).await;
+    backup.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+
+    let sent = prompt_text(&backup, 0);
+    assert_eq!(sent.matches(FIRST_MESSAGE).count(), 1, "{sent}");
+    let new = sent.find("try again?").expect("the new message is sent");
+    assert!(sent.find(FIRST_MESSAGE).unwrap() < new, "{sent}");
+}
+
+/// Review of intentd#3739: two messages sent at once to an agent whose
+/// first turn failed. Neither recovery may cancel the turn the other
+/// started: the failed message and both new ones each reach the provider
+/// exactly once. Sweeps interleavings by delaying the second send.
+#[intent_test_macros::daemon_test]
+async fn two_sends_after_a_failed_remote_first_turn_deliver_every_message_once() {
+    for yields in 0..6u32 {
+        let next = FakeRuntime::new();
+        next.finish.add_permits(8);
+        let (_tmp, mgr, ws, id) = remote_failed_first_turn(
+            &format!("remote-first-turn-race-{yields}"),
+            vec![Launch::Runs(next.clone())],
+        )
+        .await;
+
+        let second = async {
+            for _ in 0..yields {
+                tokio::task::yield_now().await;
+            }
+            send(&mgr, &id, &ws, "message beta").await;
+        };
+        tokio::join!(send(&mgr, &id, &ws, "message alpha"), second);
+        next.wait_prompts(1).await;
+        timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            async {
+                while !all_prompts(&next).contains("message beta")
+                    || !all_prompts(&next).contains("message alpha")
+                {
+                    tokio::task::yield_now().await;
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|_| panic!("yields={yields}: {}", all_prompts(&next)));
+        wait_idle(&mgr, &id).await;
+
+        let sent = all_prompts(&next);
+        for text in [FIRST_MESSAGE, "message alpha", "message beta"] {
+            assert_eq!(
+                sent.matches(text).count(),
+                1,
+                "yields={yields} {text}: {sent}"
+            );
+        }
+        assert!(
+            mgr.services.queue_snapshot(&id).is_empty(),
+            "yields={yields}"
+        );
+    }
+}
+
+/// Wait until every `texts` reached `run`, then until the agent settles.
+async fn wait_delivered(mgr: &Arc<AgentManager>, id: &AgentId, run: &FakeRuntime, texts: &[&str]) {
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            while !texts.iter().all(|text| all_prompts(run).contains(text)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .unwrap_or_else(|_| panic!("not every message was sent: {}", all_prompts(run)));
+    wait_idle(mgr, id).await;
+}
+
+/// Each of `texts` reached `run` exactly once, in order, and nothing waits.
+fn assert_delivered_once_in_order(
+    mgr: &AgentManager,
+    id: &AgentId,
+    run: &FakeRuntime,
+    texts: &[&str],
+) {
+    let sent = all_prompts(run);
+    let mut last = 0;
+    for text in texts {
+        assert_eq!(sent.matches(text).count(), 1, "{text}: {sent}");
+        let at = sent.find(text).unwrap();
+        assert!(at >= last, "{text} out of order: {sent}");
+        last = at;
+    }
+    assert!(mgr.services.queue_snapshot(id).is_empty(), "{sent}");
+    assert_eq!(
+        run.responses.load(Ordering::SeqCst),
+        run.prompts.lock().unwrap().len(),
+        "a turn was aborted mid-prompt: {sent}"
+    );
+}
+
+/// Arm the `agent_retry` pause and start a retry that parks after its
+/// unlocked Error check.
+async fn paused_retry(
+    mgr: &Arc<AgentManager>,
+    id: &AgentId,
+    ws: &WorkspaceId,
+) -> (
+    Arc<intentd_test_support::PausePoint>,
+    tokio::task::JoinHandle<Value>,
+) {
+    let pause = intentd_test_support::PausePoint::new("turn step");
+    mgr.turn_schedule.arm(
+        crate::agent_manager::turn_schedule::TurnStep::RetryChecked,
+        pause.clone(),
+    );
+    let retry = tokio::spawn({
+        let (mgr, id, ws) = (mgr.clone(), id.clone(), ws.clone());
+        async move { mgr.agent_retry(id, ws).await.unwrap() }
+    });
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        pause.wait_reached(),
+    )
+    .await
+    .expect("the retry reaches its pause");
+    (pause, retry)
+}
+
+/// Review of intentd#3739: Try again checked the Error status, then a new
+/// message's redrive started the turn. The retry must not abort that turn.
+#[intent_test_macros::daemon_test]
+async fn a_retry_racing_a_new_message_does_not_cancel_its_turn() {
+    let next = FakeRuntime::new();
+    let (_tmp, mgr, ws, id) =
+        remote_failed_first_turn("retry-vs-send", vec![Launch::Runs(next.clone())]).await;
+
+    let (pause, retry) = paused_retry(&mgr, &id, &ws).await;
+    send(&mgr, &id, &ws, "message alpha").await;
+    next.wait_prompts(1).await;
+    pause.release();
+    retry.await.unwrap();
+    next.finish.add_permits(8);
+    wait_delivered(&mgr, &id, &next, &[FIRST_MESSAGE, "message alpha"]).await;
+
+    assert_delivered_once_in_order(&mgr, &id, &next, &[FIRST_MESSAGE, "message alpha"]);
+    assert_eq!(
+        next.cancels.load(Ordering::SeqCst),
+        0,
+        "{}",
+        all_prompts(&next)
+    );
+}
+
+/// Two Try again clicks: the second must not abort the turn the first started.
+#[intent_test_macros::daemon_test]
+async fn a_second_retry_does_not_cancel_the_first_ones_turn() {
+    let next = FakeRuntime::new();
+    let (_tmp, mgr, ws, id) =
+        remote_failed_first_turn("retry-vs-retry", vec![Launch::Runs(next.clone())]).await;
+
+    let (pause, second) = paused_retry(&mgr, &id, &ws).await;
+    mgr.agent_retry(id.clone(), ws.clone()).await.unwrap();
+    next.wait_prompts(1).await;
+    pause.release();
+    second.await.unwrap();
+    next.finish.add_permits(8);
+    wait_delivered(&mgr, &id, &next, &[FIRST_MESSAGE]).await;
+
+    assert_delivered_once_in_order(&mgr, &id, &next, &[FIRST_MESSAGE]);
+    assert_eq!(
+        next.cancels.load(Ordering::SeqCst),
+        0,
+        "{}",
+        all_prompts(&next)
+    );
+}
+
+/// Try again and a new message at once, across interleavings: every message
+/// reaches the provider once, in order.
+/// The gap the sweep above can hit: `Try again` lifted the failed turn's
+/// park and freed the slot, but its drain has not started. A message sent
+/// then waits behind the failed one instead of running first on its own.
+#[intent_test_macros::daemon_test]
+async fn a_message_sent_after_try_again_lifts_the_park_follows_the_failed_one() {
+    let next = FakeRuntime::new();
+    next.finish.add_permits(8);
+    let (_tmp, mgr, ws, id) =
+        remote_failed_first_turn("lifted-then-send", vec![Launch::Runs(next.clone())]).await;
+
+    let session = mgr
+        .services
+        .store
+        .get_agent_session_summary(&id)
+        .await
+        .unwrap();
+    let (redriven, stale) = mgr.lift_failed_park(&id, &session, None).await.unwrap();
+    assert!(redriven);
+    if let Some(child) = stale {
+        child.kill_tree().await;
+    }
+
+    send(&mgr, &id, &ws, "message alpha").await;
+    wait_delivered(&mgr, &id, &next, &[FIRST_MESSAGE, "message alpha"]).await;
+    assert_delivered_once_in_order(&mgr, &id, &next, &[FIRST_MESSAGE, "message alpha"]);
+}
+
+#[intent_test_macros::daemon_test]
+async fn a_retry_and_a_new_message_at_once_deliver_every_message_once() {
+    for yields in 0..6u32 {
+        let next = FakeRuntime::new();
+        next.finish.add_permits(8);
+        let (_tmp, mgr, ws, id) = remote_failed_first_turn(
+            &format!("retry-and-send-{yields}"),
+            vec![Launch::Runs(next.clone())],
+        )
+        .await;
+
+        let delayed_send = async {
+            for _ in 0..yields {
+                tokio::task::yield_now().await;
+            }
+            send(&mgr, &id, &ws, "message alpha").await;
+        };
+        let (retried, ()) = tokio::join!(mgr.agent_retry(id.clone(), ws.clone()), delayed_send);
+        retried.unwrap();
+        wait_delivered(&mgr, &id, &next, &[FIRST_MESSAGE, "message alpha"]).await;
+
+        assert_delivered_once_in_order(&mgr, &id, &next, &[FIRST_MESSAGE, "message alpha"]);
+    }
+}
+
+/// Review of intentd#3739: the store fails while a new message lifts the
+/// failed turn's park. The message is already queued, so the send reports
+/// it queued (a failure would make the client send it again), and the next
+/// Try again delivers both.
+#[intent_test_macros::daemon_test]
+async fn a_store_error_after_queueing_reports_the_message_queued() {
+    let next = FakeRuntime::new();
+    next.finish.add_permits(8);
+    let (_tmp, mgr, ws, id) =
+        remote_failed_first_turn("redrive-store-error", vec![Launch::Runs(next.clone())]).await;
+
+    mgr.turn_schedule
+        .inject(crate::agent_manager::turn_schedule::TurnFault::RedriveStore);
+    let result = mgr
+        .send_message(
+            id.clone(),
+            ws.clone(),
+            "message alpha".into(),
+            None,
+            super::super::super::TurnOptions::default(),
+        )
+        .await
+        .expect("the queued message is not reported as failed");
+    assert_eq!(result["queued"], json!(true), "{result}");
+    assert_eq!(mgr.services.queue_snapshot(&id).len(), 2);
+
+    mgr.agent_retry(id.clone(), ws.clone()).await.unwrap();
+    wait_delivered(&mgr, &id, &next, &[FIRST_MESSAGE, "message alpha"]).await;
+
+    assert_delivered_once_in_order(&mgr, &id, &next, &[FIRST_MESSAGE, "message alpha"]);
+}
+
+/// A new message's turn starts but its `Active` write fails, so the store
+/// still says `Error`. Try again must not take that turn for the failed one
+/// and cancel it.
+#[intent_test_macros::daemon_test]
+async fn a_retry_does_not_cancel_a_turn_whose_active_write_failed() {
+    let next = FakeRuntime::new();
+    let (_tmp, mgr, ws, id) =
+        remote_failed_first_turn("retry-vs-unrecorded", vec![Launch::Runs(next.clone())]).await;
+    assert!(
+        mgr.services.clear_queue(&id),
+        "the failed message was queued"
+    );
+
+    mgr.turn_schedule
+        .inject(crate::agent_manager::turn_schedule::TurnFault::ActiveWrite);
+    send(&mgr, &id, &ws, "message alpha").await;
+    next.wait_prompts(1).await;
+    assert_eq!(
+        mgr.services
+            .store
+            .get_agent_session_status(&id)
+            .await
+            .unwrap(),
+        AgentStatus::Error,
+        "the Active write failed"
+    );
+
+    let retried = mgr.agent_retry(id.clone(), ws.clone()).await.unwrap();
+    assert_eq!(retried["ok"], json!(true), "{retried}");
+    assert_eq!(retried["redriven"], json!(true), "{retried}");
+    next.finish.add_permits(8);
+    wait_delivered(&mgr, &id, &next, &["message alpha"]).await;
+
+    assert_delivered_once_in_order(&mgr, &id, &next, &["message alpha"]);
+    assert_eq!(
+        next.cancels.load(Ordering::SeqCst),
+        0,
+        "{}",
+        all_prompts(&next)
+    );
+}
+
+/// The turn whose `Active` write failed then fails for real, requeues its
+/// message and still holds the slot: Try again owns that failure, tears the
+/// worker down and redrives the message on a fresh turn.
+#[intent_test_macros::daemon_test]
+async fn a_retry_still_recovers_a_real_failure_after_an_unrecorded_turn_start() {
+    let next = FakeRuntime::new();
+    let after = FakeRuntime::new();
+    after.finish.add_permits(8);
+    let (_tmp, mgr, ws, id) = remote_failed_first_turn(
+        "retry-after-unrecorded",
+        vec![Launch::Runs(next.clone()), Launch::Runs(after.clone())],
+    )
+    .await;
+    assert!(
+        mgr.services.clear_queue(&id),
+        "the failed message was queued"
+    );
+
+    mgr.turn_schedule
+        .inject(crate::agent_manager::turn_schedule::TurnFault::ActiveWrite);
+    send(&mgr, &id, &ws, "message alpha").await;
+    next.wait_prompts(1).await;
+    crate::agent_manager::persist_terminal_error_status_via_services(
+        &mgr.services,
+        &id,
+        &ws,
+        "the provider failed",
+    )
+    .await;
+    let options = super::super::super::TurnOptions::default();
+    mgr.services
+        .enqueue_submission(
+            &id,
+            None,
+            "message alpha".into(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            options.origin,
+        )
+        .unwrap();
+    assert!(mgr.is_busy(&id), "the failed worker still holds the slot");
+
+    let retried = mgr.agent_retry(id.clone(), ws.clone()).await.unwrap();
+    assert_eq!(retried["ok"], json!(true), "{retried}");
+    assert_eq!(retried["redriven"], json!(true), "{retried}");
+    wait_delivered(&mgr, &id, &after, &["message alpha"]).await;
+
+    assert_delivered_once_in_order(&mgr, &id, &after, &["message alpha"]);
+    assert_ne!(
+        mgr.services
+            .store
+            .get_agent_session_status(&id)
+            .await
+            .unwrap(),
+        AgentStatus::Error,
+        "the redriven turn ended the Error park"
+    );
+}
+
+#[path = "turn_interleaving_tests.rs"]
+mod turn_interleaving_tests;

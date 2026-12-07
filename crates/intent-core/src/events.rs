@@ -501,6 +501,17 @@ pub const MCP_SERVERS_STATUS_CHANGED: &str = "mcp.servers:status-changed";
 // in sync without leaking secrets.
 pub const SETTINGS_CHANGED: &str = "settings:changed";
 
+// Storage monitoring and cleanup events (PROTOCOL §5.61/§6.5). Global (empty
+// workspace id) and administrator-only.
+pub const STORAGE_UPDATED: &str = "storage:updated";
+pub const STORAGE_CLEANUP_COMPLETED: &str = "storage:cleanup-completed";
+
+// Guided provider auth flow events (PROTOCOL §5.62/§6.5). Emitted on each
+// phase transition or auth-URL/code-prompt update of a daemon-owned provider
+// CLI sign-in flow; global (empty workspace id) and administrator-only. Never
+// carries secret tokens or OAuth callback codes.
+pub const PROVIDERS_AUTH_FLOW_CHANGED: &str = "providers:auth-flow-changed";
+
 // Provider profile events (PROTOCOL §5.54/§6.5). Emitted once per committed
 // `providers.profiles.*` mutation (exactly one profile each); global like
 // `settings:changed` (empty workspace id) and administrator-only. The payload
@@ -566,6 +577,24 @@ pub const PRINCIPAL_IDENTITY_CHANGED: &str = "principal:identity-changed";
 pub const APP_UI_NAVIGATE: &str = "app:ui-navigate";
 pub const APP_UI_HIGHLIGHT: &str = "app:ui-highlight";
 pub const APP_WORKSPACE_OPEN: &str = "app:workspace-open";
+
+// App library events (PROTOCOL §5.60, Labs). Daemon-global, persisted,
+// administrator connections only; unrelated to the `app:ui-*` events above.
+// `app:installed` → `{ appId, version, bundleHash, replaced }`,
+// `app:removed` → `{ appId }`, `app:approval-changed` → `{ appId,
+// bundleHash, status, level, features }`.
+pub const APP_INSTALLED: &str = "app:installed";
+pub const APP_REMOVED: &str = "app:removed";
+pub const APP_APPROVAL_CHANGED: &str = "app:approval-changed";
+// M3 (privileged capabilities): transient, never persisted as history
+// rows; administrator connections only. `app:secret-requested` → `{ appId,
+// requestId, name, reason }`, `app:secrets-changed` → `{ appId, names }`,
+// `app:permission-request` → `AppPermissionRequest`,
+// `app:permission-resolved` → `{ appId, requestId, outcome }`.
+pub const APP_SECRET_REQUESTED: &str = "app:secret-requested";
+pub const APP_SECRETS_CHANGED: &str = "app:secrets-changed";
+pub const APP_PERMISSION_REQUEST: &str = "app:permission-request";
+pub const APP_PERMISSION_RESOLVED: &str = "app:permission-resolved";
 
 // Skills events (new in intentd; PROTOCOL §5.33/§6.5). Emitted when the
 // discovered skill set changes for a workspace (file-watch on skill roots).
@@ -778,6 +807,9 @@ pub const ALL_EVENT_TYPES: &[&str] = &[
     MCP_NOTIFICATION,
     MCP_SERVERS_STATUS_CHANGED,
     SETTINGS_CHANGED,
+    STORAGE_UPDATED,
+    STORAGE_CLEANUP_COMPLETED,
+    PROVIDERS_AUTH_FLOW_CHANGED,
     PROVIDERS_PROFILES_CHANGED,
     GITHUB_AUTH_CHANGED,
     SOURCE_CONTROL_AUTH_CHANGED,
@@ -792,6 +824,13 @@ pub const ALL_EVENT_TYPES: &[&str] = &[
     APP_UI_NAVIGATE,
     APP_UI_HIGHLIGHT,
     APP_WORKSPACE_OPEN,
+    APP_INSTALLED,
+    APP_REMOVED,
+    APP_APPROVAL_CHANGED,
+    APP_SECRET_REQUESTED,
+    APP_SECRETS_CHANGED,
+    APP_PERMISSION_REQUEST,
+    APP_PERMISSION_RESOLVED,
     SKILLS_CHANGED,
     SPECIALISTS_CHANGED,
     BROWSER_TAB_OPENED,
@@ -895,6 +934,7 @@ pub const EVENT_DISCRIMINATORS: &[EventDiscriminator] = &[
             "statusMessage",
             "tags",
             "title",
+            "workDone",
             "worktreePath",
         ],
         absent: None,

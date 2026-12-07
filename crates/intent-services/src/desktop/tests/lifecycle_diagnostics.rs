@@ -57,7 +57,7 @@ async fn desktop_lifecycle_explicit_release_ignores_late_environment_report() {
         let release = h.agent("endControl", json!({}));
         let late_report = async {
             if during_teardown {
-                h.executor.end_seen.notified().await;
+                h.executor.end_pause.wait_reached().await;
             }
             let result = h
                 .client(
@@ -66,7 +66,7 @@ async fn desktop_lifecycle_explicit_release_ignores_late_environment_report() {
                 )
                 .await
                 .unwrap();
-            h.executor.release_end.notify_one();
+            h.executor.end_pause.release();
             assert_eq!(result, json!({"revoked":false,"reported":false}));
         };
         let ended = if during_teardown {
@@ -308,7 +308,7 @@ async fn desktop_lifecycle_startup_revocation_keeps_one_terminal_reason_without_
     )
     .await
     .unwrap();
-    h.executor.start_seen.notified().await;
+    h.executor.start_pause.wait_reached().await;
     let start = h
         .executor
         .calls
@@ -330,7 +330,7 @@ async fn desktop_lifecycle_startup_revocation_keeps_one_terminal_reason_without_
         "desktop-execution-failed",
         "Local desktop readiness failed.",
     ));
-    h.executor.release_start.notify_one();
+    h.executor.start_pause.release();
     let gate = h.services.desktop.gate(&h.agent);
     let guard = gate.lock().await;
     drop(guard);

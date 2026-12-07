@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod browser_sender;
 mod pending_completion;
 mod user_message_pages;
 
@@ -817,7 +818,7 @@ async fn retire_and_restore_reject_cross_workspace_targets() {
 
 /// Link `child` under `parent` and pin its persisted status — the fixture
 /// for the retire guard/cascade tests below.
-async fn link_child(
+pub(super) async fn link_child(
     svc: &Services,
     ws: &WorkspaceId,
     child: &AgentId,
@@ -1100,7 +1101,7 @@ async fn user_retire_of_top_level_agent_waits_on_the_workspace_gate() {
     let target = create_agent(&svc, &ws, "Target").await;
     let _peer = create_agent(&svc, &ws, "Peer").await;
     let gate = svc.agent_retirement_gates.for_workspace(&ws);
-    let held = gate.lock().await;
+    let held = gate.lock().await.unwrap();
     let pending = {
         let (svc, ws, target) = (svc.clone(), ws.clone(), target.clone());
         tokio::spawn(async move { user_retire(&svc, &ws, &target).await })
@@ -1176,7 +1177,7 @@ async fn guarded_retire_reports_already_retired_after_waiting_on_the_gate() {
     let target = create_agent(&svc, &ws, "Target").await;
     let peer = create_agent(&svc, &ws, "Peer").await;
     let gate = svc.agent_retirement_gates.for_workspace(&ws);
-    let held = gate.lock().await;
+    let held = gate.lock().await.unwrap();
     let late = {
         let (svc, ws, target) = (svc.clone(), ws.clone(), target.clone());
         tokio::spawn(async move { self_retire(&svc, &ws, &target).await })
@@ -1491,7 +1492,7 @@ async fn monitoring_idle_advisory_to_retired_watcher_drops_watch_without_retry()
     let (_t, svc, _manager, _bus, ws) = setup_with_manager().await;
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
 
     svc.register_completion_watch(
         &ws,
@@ -2077,6 +2078,59 @@ async fn busy_misclassified_terminal_idle_heals_on_worker_exit_redelivery() {
     assert!(
         svc.find_watches_for_child(&child).is_empty(),
         "watch retired by the synthesized completion"
+    );
+}
+
+/// The rebuilt idle carries the skipped idle's turn fields: after a
+/// daemon-injected follow-up turn, the parent is often woken by the
+/// queue-retraction rebuild, and that wake must still show the child's reply
+/// summary. A later boot-style idle with no turn (no `reason`) must not wipe
+/// the stored copy.
+#[tokio::test]
+async fn queue_retraction_rebuild_carries_skipped_idle_summary() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+
+    svc.set_test_busy(&child, true);
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({
+            "agentId": child.0,
+            "reason": "stream_complete",
+            "status": "idle",
+            "finishReason": "end_turn",
+            "lastResponseSummary": "I will be notified when it finishes.",
+        }),
+    ))
+    .await;
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({ "agentId": child.0, "status": "idle" }),
+    ))
+    .await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 0);
+
+    svc.set_test_busy(&child, false);
+    svc.redeliver_completion_after_queue_mutation(&child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
+    let text = parent_messages_text(&svc, &parent).await;
+    assert!(
+        text.contains("Summary: I will be notified when it finishes."),
+        "the rebuilt idle's wake carries the summary: {text}"
     );
 }
 
@@ -3602,9 +3656,16 @@ async fn shrink_after_delivery_claim_does_not_recreate_settled_group_row() {
     // Same lane interleaving as `settle_delegation_group_persisted` racing a
     // shrink: Settle is queued, the shrink lands while it is in flight, then
     // the ack is awaited and the group leaves the registry.
+    let claim = svc
+        .store()
+        .claim_delegation_group(&gid, Duration::from_secs(60))
+        .await
+        .expect("claim")
+        .expect("the group is unclaimed");
     let ack = svc.enqueue_group_persist_acked(GroupPersistOp::Settle {
         group_id: gid.clone(),
         retain_children: Vec::new(),
+        claim: Arc::new(claim),
     });
     assert!(svc.remove_child_from_group(&gid, &child_a));
     Services::await_group_persist(ack).await.expect("settle");
@@ -5150,16 +5211,22 @@ async fn app_agents_send_persists_chief_attribution_and_source_link() {
         .expect("persist Chief source message");
     let source_id = source["messageId"].as_str().expect("source id");
 
-    let result = svc
-        .app_agents_send_op(
+    // Bound as the chief agent, as the MCP binding runs it: the sender stays
+    // "Assistant", not the chief session's name.
+    let result = intent_core::with_caller(
+        intent_core::Caller::Agent {
+            agent_id: chief.clone(),
+        },
+        svc.app_agents_send_op(
             chief_ws.clone(),
             chief.clone(),
             target.clone(),
             "Please send a status update".into(),
             Some("interrupt".into()),
-        )
-        .await
-        .expect("Chief send");
+        ),
+    )
+    .await
+    .expect("Chief send");
 
     let source_url = format!(
         "intent://local/{}/agent/{}/message/{source_id}",
@@ -5226,16 +5293,21 @@ async fn app_agents_send_delivers_despite_target_pending_questions() {
         "real question row must set the marker"
     );
 
-    let result = svc
-        .app_agents_send_op(
+    // Bound as the chief agent, as the MCP binding runs it.
+    let result = intent_core::with_caller(
+        intent_core::Caller::Agent {
+            agent_id: chief.clone(),
+        },
+        svc.app_agents_send_op(
             chief_ws.clone(),
             chief.clone(),
             target.clone(),
             "Not parked behind the questions".into(),
             Some("normal".into()),
-        )
-        .await
-        .expect("Chief send");
+        ),
+    )
+    .await
+    .expect("Chief send");
     assert_eq!(result["queued"], false, "{result}");
     assert!(result.get("heldForQuestions").is_none(), "{result}");
     assert!(
@@ -5949,6 +6021,70 @@ async fn app_agents_ask_fails_closed_when_completion_watch_persistence_fails() {
         }),
         "the documented send-before-registration side effect remains"
     );
+}
+
+/// A stored ungrouped watch for the pair that this process does not hold
+/// (another process registered it, or it is the leftover row of a watch
+/// this process removed whose best-effort delete has not landed) is reused
+/// by strict ask registration AND held here, so this process delivers it:
+/// trusting the row alone would leave a removed watch's row with no
+/// deliverer and the asker waiting forever.
+#[tokio::test]
+async fn strict_ask_registration_holds_a_stored_watch_it_did_not_have() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    svc.store()
+        .upsert_completion_watch(&intent_store::PersistedCompletionWatch {
+            id: "stored-watch".into(),
+            parent_workspace_id: ws.clone(),
+            child_workspace_id: ws.clone(),
+            parent_agent_id: parent.clone(),
+            parent_agent_name: "Parent".into(),
+            child_agent_id: child.clone(),
+            group_id: None,
+            report_delivered: false,
+            wake_on_attention: false,
+            completion_only: true,
+            created_at: now_iso(),
+        })
+        .await
+        .expect("seed the stored watch");
+    assert!(svc.find_watches_for_child(&child).is_empty());
+
+    let id = svc
+        .register_completion_watch_strict_durable(
+            &ws,
+            &ws,
+            parent.clone(),
+            "Parent".into(),
+            child.clone(),
+        )
+        .await
+        .expect("register ask-only watch");
+    assert_eq!(id, "stored-watch", "the stored watch is reused");
+    assert_eq!(
+        svc.find_watches_for_child(&child)
+            .iter()
+            .map(|w| w.id.as_str())
+            .collect::<Vec<_>>(),
+        ["stored-watch"],
+        "and held by this process"
+    );
+
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({ "agentId": child.0 }),
+    ))
+    .await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        1,
+        "this process delivers the reused watch"
+    );
+    assert!(svc.find_watches_for_child(&child).is_empty());
 }
 
 #[tokio::test]
@@ -9886,6 +10022,61 @@ async fn create_accepts_bare_dynamic_model_without_disproof() {
     .expect("version-key-mismatched entries are not ownership evidence");
 }
 
+/// A stale foreign default ("sonnet") against a warm dsh catalog falls through
+/// to dsh's `isDefault` row, while a valid non-exact claude-code preference
+/// ("opusplan") is retained under the asymmetric rule (intent-hq/intent#10394).
+#[tokio::test]
+async fn default_model_resolution_uses_provider_preferences() {
+    let (_t, svc, _ws) = setup().await;
+    let now = crate::model_catalog::ModelCatalogCache::now_ms();
+    let key = |provider: &str| {
+        (crate::model_catalog::source_for(provider)
+            .unwrap()
+            .version_key)()
+    };
+    svc.models_catalog.test_store(
+        "claude-code",
+        &key("claude-code"),
+        vec![
+            json!({ "id": "opus[1m]", "name": "Opus", "provider": "claude-code" }),
+            json!({ "id": "sonnet", "name": "Sonnet", "provider": "claude-code" }),
+        ],
+        now,
+    );
+    svc.models_catalog.test_store(
+        "dsh",
+        &key("dsh"),
+        vec![json!({
+            "id": r#"["deepseek-official","deepseek-v4-flash"]"#,
+            "name": "deepseek-v4-flash",
+            "provider": "dsh",
+            "isDefault": true
+        })],
+        now,
+    );
+    let apply = |provider: &str, model: &str| {
+        svc.settings_registry()
+            .expect("registry")
+            .apply(&[
+                ("model.defaultProvider".into(), json!(provider)),
+                ("model.default".into(), json!(model)),
+            ])
+            .expect("apply default");
+    };
+    // A valid non-exact claude preference is retained, not declared foreign.
+    apply("claude-code", "opusplan");
+    assert_eq!(
+        crate::agent_ops::resolve_agent_default_model(&svc, None, None, None).as_deref(),
+        Some("opusplan"),
+    );
+    // A stale claude default against dsh falls through to dsh's catalog default.
+    apply("dsh", "sonnet");
+    assert_eq!(
+        crate::agent_ops::resolve_agent_default_model(&svc, None, None, None).as_deref(),
+        Some(r#"["deepseek-official","deepseek-v4-flash"]"#),
+    );
+}
+
 /// `agent.setModel` applies the cached-catalog evidence too (monorepo#607):
 /// a bare dynamic-only model owned by another provider's cached catalog is
 /// rejected against the session's effective provider when that provider's
@@ -10603,17 +10794,6 @@ async fn worst_case_agent_list_row(
         intent_core::DISMISSED_QUESTIONS_MESSAGE_ID_KEY: "msg-01HZY8Q6W1V2K3M4N5P6R7S8T9",
         intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY: "msg-01HZY8Q6W1V2K3M4N5P6R7S8U0",
         intent_core::LAST_SEEN_MESSAGE_ID_KEY: "msg-01HZY8Q6W1V2K3M4N5P6R7S8U1",
-        intent_core::PENDING_PROPOSALS_KEY: [
-            { "proposalId": "prop-01", "messageId": "msg-01HZY8Q6W1V2K3M4N5P6R7S8U2" },
-            { "proposalId": "prop-02", "messageId": "msg-01HZY8Q6W1V2K3M4N5P6R7S8U3" },
-        ],
-        intent_core::PROPOSAL_RESOLUTIONS_KEY: {
-            "prop-00": intent_core::PROPOSAL_OUTCOME_APPLIED,
-            "prop-03": intent_core::PROPOSAL_OUTCOME_DISMISSED,
-        },
-        intent_core::PROPOSAL_CREATED_WORKSPACES_KEY: {
-            "prop-00": "ws-01HZY8Q6W1V2K3M4N5P6R7S8U4",
-        },
         "isInitialAgent": true,
         "sponsorAgentId": parent.0,
         "chiefPromptVersion": u32::MAX,
@@ -10622,6 +10802,50 @@ async fn worst_case_agent_list_row(
         .update_agent_session(ws, &s)
         .await
         .expect("populate session");
+    // The proposal maps are daemon-owned: only their single-key writer sets
+    // them.
+    for (key, value) in [
+        (
+            intent_core::PENDING_PROPOSALS_KEY,
+            json!([
+                { "proposalId": "prop-01", "messageId": "msg-01HZY8Q6W1V2K3M4N5P6R7S8U2" },
+                { "proposalId": "prop-02", "messageId": "msg-01HZY8Q6W1V2K3M4N5P6R7S8U3" },
+            ]),
+        ),
+        (
+            intent_core::PROPOSAL_RESOLUTIONS_KEY,
+            json!({
+                "prop-00": intent_core::PROPOSAL_OUTCOME_APPLIED,
+                "prop-03": intent_core::PROPOSAL_OUTCOME_DISMISSED,
+            }),
+        ),
+        (
+            intent_core::PROPOSAL_CREATED_WORKSPACES_KEY,
+            json!({ "prop-00": "ws-01HZY8Q6W1V2K3M4N5P6R7S8U4" }),
+        ),
+    ] {
+        svc.store()
+            .set_agent_session_metadata_key_json(ws, &s.id, key, &value.to_string(), &ts)
+            .await
+            .expect("populate proposal metadata");
+    }
+    // The goal is a preference column the full-row write leaves alone;
+    // fill it to its cap through its own writer, with 4-byte characters (the
+    // widest printable UTF-8): 1,000 characters serialize to ≈ 4,000 B.
+    let goal = "\u{1F3AF}".repeat(intent_core::conversation_goal::MAX_CHARS);
+    // Its attribution at its caps: a principal id and both profile names
+    // at `SET_BY_NAME_CAP_BYTES` of `"`, the widest name a snapshot can hold
+    // once serialized (2 B per byte; control characters are stripped).
+    let name = "\"".repeat(intent_core::conversation_goal::SET_BY_NAME_CAP_BYTES);
+    let set_by = intent_core::conversation_goal::GoalSetBy {
+        principal_id: intent_core::PrincipalId::new().0,
+        display_name: Some(name.clone()),
+        login: Some(name),
+    };
+    svc.store()
+        .set_agent_goal(ws, &s.id, None, Some(&goal), Some(&set_by))
+        .await
+        .expect("goal");
     svc.store()
         .set_attention_request(
             ws,
@@ -10702,7 +10926,7 @@ async fn worst_case_agent_list_row(
     seed_active_hook(svc, ws, &id, "Wait for shipped alpha").await;
     seed_active_pr_monitor(svc, ws, &id, 1993).await;
     seed_active_pr_monitor(svc, ws, &id, 5383).await;
-    svc.record_context_usage(&id, 123_456, 200_000);
+    svc.record_context_usage(&id, 123_456, 200_000).await;
     svc.register_completion_watch(ws, ws, id.clone(), "Worst-case row".into(), child, None)
         .expect("outgoing watch");
     svc.agent_schedule_delete_op(id.clone(), Some(ws.clone()), 60_000)
@@ -14843,7 +15067,7 @@ async fn queue_mutations_recheck_ownership_against_the_entry_at_mutation_time() 
     let store = Store::open(&tmp.path).await.expect("open store");
     let ws = WorkspaceId::new();
     store.insert_workspace(&workspace(&ws)).await.expect("ws");
-    let park = Arc::new(crate::runtime_config::SupervisePark::default());
+    let park = crate::runtime_config::SupervisePark::new("queue mutation gate");
     let svc = Services::new_isolated(store)
         .with_settings_registry(test_registry_with_default_provider(&tmp))
         .with_queue_mutation_gate_park(Arc::clone(&park));
@@ -14900,18 +15124,13 @@ async fn queue_mutations_recheck_ownership_against_the_entry_at_mutation_time() 
                 }
             }))
         };
-        timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(10)),
-            park.entered.notified(),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("{op}: the guest op never reached the mutation window"));
+        park.wait_reached().await;
 
         // The owner's send loses its slot (or its persist fails): the entry
         // is restored at the front of the live queue and leaves the overlay.
         svc.requeue_front(&id, popped);
         drop(draining);
-        park.release.notify_one();
+        park.release();
 
         let result = timeout(
             intentd_test_support::test_timeout(Duration::from_secs(10)),
@@ -16511,20 +16730,16 @@ async fn collaborator_sender_preamble_on_every_human_authored_entry_point() {
     );
 
     // Byte-identical controls on the same entry point: the owner-role wire
-    // caller, the administrator, an absent (UDS / legacy-token) caller, an
-    // agent caller, and a collaborator's non-user-origin send.
+    // caller, the administrator, an absent (UDS / legacy-token) caller, and
+    // a collaborator's non-user-origin send.
     let admin = Caller::Wire {
         principal_id: owner.clone(),
         host_role: intent_core::HostRole::Owner,
-    };
-    let peer = Caller::Agent {
-        agent_id: AgentId::from("agent-peer"),
     };
     for (label, caller, origin) in [
         ("owner role", Some(wire(&owner)), MessageOrigin::User),
         ("administrator", Some(admin.clone()), MessageOrigin::User),
         ("absent caller", None, MessageOrigin::User),
-        ("agent caller", Some(peer), MessageOrigin::Automatic),
         (
             "collaborator automatic origin",
             Some(wire(&guest)),
@@ -16558,6 +16773,38 @@ async fn collaborator_sender_preamble_on_every_human_authored_entry_point() {
             "{label}: content must stay byte-identical"
         );
     }
+    // An agent caller gets the agent header, never a person's preamble.
+    let peer = AgentId::from("agent-peer");
+    let out = with_caller(
+        Caller::Agent {
+            agent_id: peer.clone(),
+        },
+        svc.agent_send_message(
+            ws.clone(),
+            agent.clone(),
+            "control agent caller".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            MessageOrigin::Automatic,
+        ),
+    )
+    .await
+    .expect("agent caller sendMessage");
+    let id = out["messageId"].as_str().expect("messageId").to_string();
+    assert_eq!(
+        row_text(&svc, &agent, &id).await,
+        format!(
+            "{}\n\ncontrol agent caller",
+            crate::harness::latest().a2a_sender_note(None, &peer.0)
+        ),
+        "agent caller: the agent header heads the content"
+    );
 
     // agent.sendToTask (store-only delivery persists the row).
     let to_task = with_caller(wire(&guest), async {
@@ -16958,7 +17205,8 @@ async fn collaborator_sender_preamble_on_delegate_free_text() {
     );
 
     // Task-note fallback (no free text): the note's content is not the
-    // caller's text and stays byte-identical.
+    // caller's text and stays byte-identical, but the person who delegated
+    // is still the sender.
     let fallback_note = seed_task(&svc, &ws, "delegate fallback").await;
     let out = with_caller(wire(&guest), async {
         svc.agent_delegate(
@@ -16984,31 +17232,28 @@ async fn collaborator_sender_preamble_on_delegate_free_text() {
         "the task-note fallback gains no preamble"
     );
     assert_eq!(
-        stamp, None,
-        "the task-note fallback is note content and carries no principal stamp"
+        stamp.as_deref(),
+        Some(guest.0.as_str()),
+        "the task-note fallback is stamped with the delegating collaborator"
     );
     assert_eq!(
         author.as_deref(),
-        Some(owner.0.as_str()),
-        "an unstamped fallback row keeps resolving to the workspace owner"
+        Some(guest.0.as_str()),
+        "the fallback row is served as the collaborator's, not the owner's"
     );
 
     // Byte-identical controls on free text: owner role, administrator,
-    // absent (UDS / legacy-token) caller, agent caller. The stamp follows
-    // the `agent.sendMessage` rule (bound wire principal stamped, agents and
-    // absent callers not); every control is served as the owner.
+    // absent (UDS / legacy-token) caller. The stamp follows the
+    // `agent.sendMessage` rule (bound wire principal stamped, absent callers
+    // not); every control is served as the owner.
     let admin = Caller::Wire {
         principal_id: owner.clone(),
         host_role: intent_core::HostRole::Owner,
-    };
-    let peer = Caller::Agent {
-        agent_id: AgentId::from("agent-peer"),
     };
     for (label, caller, expected_stamp) in [
         ("owner role", Some(wire(&owner)), Some(owner.0.clone())),
         ("administrator", Some(admin), Some(owner.0.clone())),
         ("absent caller", None, None),
-        ("agent caller", Some(peer), None),
     ] {
         let text = format!("control {label}");
         let delegate = svc.agent_delegate(
@@ -17039,6 +17284,35 @@ async fn collaborator_sender_preamble_on_delegate_free_text() {
             "{label}: the delegate row is served as the owner"
         );
     }
+
+    // An agent caller is not a person: no stamp and no preamble, but the
+    // row is its agent message even without a parent.
+    let peer = AgentId::from("agent-peer");
+    let out = with_caller(
+        Caller::Agent {
+            agent_id: peer.clone(),
+        },
+        svc.agent_delegate(
+            ws.clone(),
+            AgentDelegateInput {
+                agent_instructions: Some("control agent caller".into()),
+                ..Default::default()
+            },
+            None,
+        ),
+    )
+    .await
+    .expect("agent caller delegate");
+    let (served_text, stamp, _) = first_user_row(&svc, &out).await;
+    assert_eq!(stamp, None, "an agent caller carries no principal stamp");
+    assert_eq!(
+        served_text,
+        format!(
+            "{}\n\ncontrol agent caller",
+            crate::harness::latest().a2a_sender_note(None, &peer.0)
+        ),
+        "an agent caller's text gains the agent header, not a person's preamble"
+    );
 }
 
 /// Multiplayer — `agent.appendMessage` with `role: user` is human-authored
@@ -17576,20 +17850,27 @@ async fn send_message_rejects_self_targeted_interrupt_before_runtime() {
     let (_t, svc, _manager, bus, ws) = setup_with_manager().await;
     let agent_id = create_agent(&svc, &ws, "SelfInterrupter").await;
     let mut sub = bus.subscribe(SubscriptionFilter::default());
-    let err = WorkspaceApi::agent_send_message(
-        &svc,
-        ws.clone(),
-        agent_id.clone(),
-        "note to self".into(),
-        None,
-        None,
-        None,
-        Some("interrupt".into()),
-        None,
-        None,
-        None,
-        Some(self_sender_metadata(&agent_id)),
-        MessageOrigin::Automatic,
+    // Sent as the agent itself: the sender fields are stamped from the
+    // caller, never taken from the daemon's or an unbound caller's metadata.
+    let err = intent_core::with_caller(
+        intent_core::Caller::Agent {
+            agent_id: agent_id.clone(),
+        },
+        WorkspaceApi::agent_send_message(
+            &svc,
+            ws.clone(),
+            agent_id.clone(),
+            "note to self".into(),
+            None,
+            None,
+            None,
+            Some("interrupt".into()),
+            None,
+            None,
+            None,
+            Some(self_sender_metadata(&agent_id)),
+            MessageOrigin::Automatic,
+        ),
     )
     .await
     .expect_err("self-targeted interrupt send must be rejected");
@@ -18136,9 +18417,18 @@ async fn workspace_create_rejects_every_invalid_input_before_side_effects() {
     // in settings, claude-code with a cached hard-false auth verdict, and
     // cached catalogs proving `sonnet4.5` belongs to auggie (with effort
     // evidence `low`/`high`) and not grok.
+    // A saved map turns unset providers off (PROTOCOL §5.12), so every
+    // other provider is turned on explicitly.
+    let enabled: serde_json::Map<String, serde_json::Value> = intent_providers::all_provider_ids()
+        .into_iter()
+        .map(|id| (id.to_owned(), json!(id != "opencode")))
+        .collect();
     svc.settings_registry()
         .expect("registry")
-        .apply(&[("providers.enabled".into(), json!({ "opencode": false }))])
+        .apply(&[(
+            "providers.enabled".into(),
+            serde_json::Value::Object(enabled),
+        )])
         .expect("disable opencode");
     let _auth_reset = AuthVerdictReset("claude-code");
     crate::provider_auth::seed_auth_verdict_for_tests("claude-code", Some(false));
@@ -19690,7 +19980,7 @@ async fn fetch_auggie_models_child_path_includes_binary_dir() {
 async fn fetch_session_stats_child_path_includes_binary_dir() {
     let (_dir, bin) =
         fake_path_gated_auggie(r#"{"creditsUsed":1.5,"messageCount":2,"toolCount":3}"#);
-    let stats = fetch_session_stats(Some(bin), &AgentId::from("agent-x"))
+    let stats = fetch_session_stats(Some(bin), "agent-x")
         .await
         .expect("stats when the child PATH carries the binary dir");
     assert_eq!(stats.credits_used, Some(1.5));
@@ -19710,11 +20000,9 @@ async fn auggie_fetches_return_none_for_unresolvable_binary() {
         .await
         .expect("no error")
         .is_none());
-    assert!(
-        fetch_session_stats(Some(missing), &AgentId::from("agent-x"))
-            .await
-            .is_none()
-    );
+    assert!(fetch_session_stats(Some(missing), "agent-x")
+        .await
+        .is_none());
 }
 
 #[tokio::test]
@@ -22100,7 +22388,7 @@ async fn get_subscriptions_preserves_chief_identity_and_runtime_overlays() {
     .unwrap();
     seed_active_hook(&svc, &ws, &child, "Build watcher").await;
     seed_active_pr_monitor(&svc, &ws, &child, 42).await;
-    svc.record_context_usage(&child, 123, 1000);
+    svc.record_context_usage(&child, 123, 1000).await;
     let _admission = manager.try_begin_turn(&child, &ws).await.unwrap();
     svc.set_live_turn(
         &child,
@@ -22238,11 +22526,23 @@ async fn get_subscriptions_projection_cost_is_batched_and_preview_only() {
     template.initial_message = Some("initial".repeat(10000));
     template.system_prompt = Some("prompt".repeat(10000));
     template.context_references = Some(json!([{"body":"context".repeat(10000)}]));
-    template.metadata = Some(json!({"pendingProposals":[{"body":"proposal".repeat(10000)}]}));
     svc.store()
         .update_agent_session(&ws, &template)
         .await
         .unwrap();
+    let proposals = json!([{"body":"proposal".repeat(10000)}]);
+    svc.store()
+        .set_agent_session_metadata_key_json(
+            &ws,
+            &first,
+            intent_core::PENDING_PROPOSALS_KEY,
+            &proposals.to_string(),
+            &now_iso(),
+        )
+        .await
+        .unwrap();
+    // The batch clones below are inserted, which writes metadata as given.
+    template.metadata = Some(json!({ intent_core::PENDING_PROPOSALS_KEY: proposals }));
     svc.store()
         .append_agent_message(
             &first,
@@ -22881,6 +23181,53 @@ async fn mcp_delegate_stamps_parent_but_rpc_path_does_not() {
         .await
         .expect("rpc child session");
     assert_eq!(rpc_child.parent_agent_id, None);
+}
+
+/// An agent's delegation kickoff is an agent-to-agent message: it names the
+/// delegating parent, so clients never credit it to a person (the
+/// workspace-owner fallback) — whether the text comes from the caller's
+/// instructions or the task-note fallback.
+#[intent_test_macros::daemon_test]
+async fn mcp_delegate_kickoff_is_attributed_to_the_parent_agent() {
+    use intent_core::{with_caller, Caller};
+
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Coordinator").await;
+    let note_id = seed_task(&svc, &ws, "review a PR").await;
+    for input in [
+        AgentDelegateInput {
+            agent_instructions: Some("do work".into()),
+            ..Default::default()
+        },
+        AgentDelegateInput {
+            task_note_id: Some(note_id.clone()),
+            ..Default::default()
+        },
+    ] {
+        let out = with_caller(
+            Caller::Agent {
+                agent_id: parent.clone(),
+            },
+            svc.agent_delegate(ws.clone(), input, Some(parent.clone())),
+        )
+        .await
+        .expect("delegate");
+        let child = AgentId::from(out["agentId"].as_str().expect("agentId"));
+        let session = svc
+            .store()
+            .get_agent_session_with_transcript(&child)
+            .await
+            .expect("child session");
+        let kickoff = session
+            .messages
+            .iter()
+            .find(|m| m.role == "user")
+            .expect("kickoff row");
+        let md = kickoff.metadata.as_ref().expect("kickoff metadata");
+        assert_eq!(md["fromAgentId"], parent.0, "{md}");
+        assert_eq!(md["fromAgentName"], "Coordinator", "{md}");
+        assert!(md.get("fromPrincipalId").is_none(), "{md}");
+    }
 }
 
 /// End-to-end parent-tracking loop driven entirely through the MCP front door
@@ -24240,7 +24587,7 @@ async fn wake_or_create_queued_skips_watch_when_caller_deleted() {
     assert!(svc.list_watches_for_parent(&caller).is_empty());
     assert!(svc.find_watches_for_child(&target).is_empty());
 
-    manager.release_slot(&target, admission).await;
+    manager.release_slot(admission).await;
 }
 
 /// monorepo#994: the #932 pre-gate is ALSO skipped for a Deleted caller —
@@ -24315,7 +24662,7 @@ async fn wake_or_create_queued_registers_watch() {
     assert_eq!(watches[0].id, sub_id);
     assert_eq!(watches[0].child_agent_id, target);
 
-    manager.release_slot(&target, admission).await;
+    manager.release_slot(admission).await;
 }
 
 /// SUB-2 (PR #104 thread `PRRT_kwDOS9Wxuc6QIRcq`), updated for pair
@@ -24387,7 +24734,7 @@ async fn wake_or_create_queued_adopts_existing_watch() {
     );
     assert_eq!(watches[0].id, seeded_sub_id);
 
-    manager.release_slot(&target, admission).await;
+    manager.release_slot(admission).await;
 }
 
 /// SUB-2 (Copilot #104 follow-up, thread `PRRT_kwDOS9Wxuc6QKWuU`):
@@ -25292,7 +25639,7 @@ async fn seed_active_hook(
 /// the idle-visibility lookups read persisted monitor rows, so no poll loop
 /// is needed. Mirrors [`seed_active_hook`] for the pr-monitor-waiting
 /// classification.
-async fn seed_active_pr_monitor(
+pub(super) async fn seed_active_pr_monitor(
     svc: &Services,
     ws: &WorkspaceId,
     agent: &AgentId,
@@ -25336,20 +25683,17 @@ async fn seed_active_pr_monitor(
     monitor
 }
 
-/// Monitoring-idle advisory (hook flavor, intent-hq/intent#4254): a watched
-/// child going idle while owning an active hook delivers ONE advisory wake
-/// that names the hook and LEAVES THE WATCH ARMED; the same watch stays
-/// SILENT through the next monitoring idle (once-per-episode marker); the
-/// child's later idle with no active hooks fires the still-armed watch
-/// exactly once as a normal completion, clearing the marker so a future
-/// episode can advise again.
+/// Hook-only waits are bounded and wake the child themselves, so a watched
+/// child going idle while owning only an active hook defers SILENTLY: no
+/// advisory, no period marker, the watch stays armed. The child's later idle
+/// with no active hooks fires the still-armed watch exactly once.
 #[tokio::test]
-async fn hook_waiting_idle_delivers_advisory_then_armed_watch_completes() {
+async fn hook_waiting_idle_defers_silently_then_armed_watch_completes() {
     let (_t, svc, ws) = setup().await;
     let svc = FakeRuntime::install(svc);
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    let hook = seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    let hook = seed_active_hook(&svc, &ws, &child, "deploy-check").await;
 
     svc.register_completion_watch(
         &ws,
@@ -25361,8 +25705,6 @@ async fn hook_waiting_idle_delivers_advisory_then_armed_watch_completes() {
     )
     .expect("register watch");
 
-    // (a) Idle while the hook is active: ONE advisory wake, watch stays
-    // armed.
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -25372,62 +25714,22 @@ async fn hook_waiting_idle_delivers_advisory_then_armed_watch_completes() {
     .await;
     assert_eq!(
         parent_message_count(&svc, &parent).await,
-        1,
-        "one advisory wake for the monitoring idle"
-    );
-    let text = parent_messages_text(&svc, &parent).await;
-    assert!(
-        text.contains("still waiting on external monitoring"),
-        "advisory wording: {text}"
-    );
-    assert!(text.contains("pr-watch"), "names the hook: {text}");
-    assert!(
-        text.contains("stays armed"),
-        "states the watch stays armed: {text}"
-    );
-    assert!(
-        text.contains("ws.agent.unwatch"),
-        "names the unwatch opt-out: {text}"
-    );
-    assert!(
-        !text.contains("ws.agent.watch("),
-        "no re-arm instruction: {text}"
+        0,
+        "a hook-only wait sends no advisory"
     );
     assert_eq!(
         svc.find_watches_for_child(&child).len(),
         1,
-        "the advisory leaves the watch armed"
+        "the deferred idle leaves the watch armed"
     );
     assert!(
-        svc.store()
+        !svc.store()
             .has_advisory_wake_delivery(&parent, &child)
             .await
             .expect("marker read"),
-        "once-per-episode marker persisted"
+        "no period marker without an advisory"
     );
 
-    // (b) The next monitoring idle defers SILENTLY (marker stands).
-    svc.handle_completion_event(&completion_event(
-        &ws,
-        AGENT_IDLE,
-        &child,
-        json!({ "agentId": child.0 }),
-    ))
-    .await;
-    assert_eq!(
-        parent_message_count(&svc, &parent).await,
-        1,
-        "no second advisory this episode"
-    );
-    assert_eq!(
-        svc.find_watches_for_child(&child).len(),
-        1,
-        "watch stays armed through the deferred idle"
-    );
-
-    // (c) The hook dispatches (terminal) and the wake turn ends: the next
-    // idle is the child's real completion — the still-armed watch fires
-    // once and the episode marker clears.
     svc.store()
         .update_hook_state(&hook.hook_id, intent_core::HookState::Dispatched)
         .await
@@ -25439,38 +25741,28 @@ async fn hook_waiting_idle_delivers_advisory_then_armed_watch_completes() {
         json!({ "agentId": child.0, "lastResponseSummary": "handled the dispatch" }),
     ))
     .await;
-    assert_eq!(parent_message_count(&svc, &parent).await, 2);
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
     let text = parent_messages_text(&svc, &parent).await;
     assert!(text.contains("completed"), "{text}");
     assert!(
         svc.find_watches_for_child(&child).is_empty(),
         "watch retires at the real completion"
     );
-    assert!(
-        !svc.store()
-            .has_advisory_wake_delivery(&parent, &child)
-            .await
-            .expect("marker read"),
-        "genuine completion clears the episode marker"
-    );
 }
 
-/// A real turn start ends the monitoring-idle waiting period: the advisory
-/// marker clears at the turn-start choke point (`try_begin_outcome`
-/// `Started`), so a child that leaves monitoring-idle for a real turn and
-/// then stalls monitoring-idle AGAIN delivers a fresh advisory to the SAME
-/// still-armed watch — the settlement-only clear parked the watcher in
-/// silence through every later waiting period. Because the armed watch
-/// keeps its id across periods, the second advisory also proves the
-/// per-period event-id discriminator in the stable message id (a bare
-/// `advisory-wake:{watch.id}` would be dedup-suppressed). Same-period dedup
-/// is unchanged: a second idle before any turn stays silent.
+/// The advisory period is one PR wait, not one child turn: a child that
+/// runs turns during the wait (monitor wakes, parent messages) keeps the
+/// marker, so its watcher hears ONE advisory. An interim idle with no
+/// active PR monitor ends the wait; the next PR wait advises the SAME
+/// still-armed watch again, which also proves the per-period event-id
+/// discriminator in the stable message id (a bare `advisory-wake:{watch.id}`
+/// would be dedup-suppressed).
 #[tokio::test]
-async fn turn_start_opens_new_waiting_period_for_armed_watch() {
+async fn pr_wait_keeps_advisory_period_across_child_turns() {
     let (_t, svc, manager, _bus, ws) = setup_with_manager_fake_runtime().await;
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    let first = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
 
     svc.register_completion_watch(
         &ws,
@@ -25482,8 +25774,6 @@ async fn turn_start_opens_new_waiting_period_for_armed_watch() {
     )
     .expect("register watch");
 
-    // Period 1: monitoring idle → ONE advisory, watch stays armed, marker
-    // set.
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -25494,8 +25784,52 @@ async fn turn_start_opens_new_waiting_period_for_armed_watch() {
     assert_eq!(parent_message_count(&svc, &parent).await, 1);
     assert_eq!(svc.find_watches_for_child(&child).len(), 1);
 
-    // A second idle in the SAME period defers silently (regression guard:
-    // the turn-start clear must not weaken same-period dedup).
+    // Tear down the parent's wake-turn worker (its background spawn attempt
+    // errors without a provider but holds the busy slot meanwhile) so a
+    // later advisory persists to the transcript instead of parking in the
+    // queue.
+    manager.stop(&parent).await;
+
+    // The child runs turns inside the same PR wait: the marker stands and
+    // its later monitoring idles stay silent.
+    for _ in 0..3 {
+        let admission = manager
+            .try_begin_turn(&child, &ws)
+            .await
+            .expect("claim slot");
+        manager.release_slot(admission).await;
+        assert!(
+            svc.store()
+                .has_advisory_wake_delivery(&parent, &child)
+                .await
+                .expect("marker read"),
+            "a child turn inside the PR wait keeps the marker"
+        );
+        svc.handle_completion_event(&completion_event(
+            &ws,
+            AGENT_IDLE,
+            &child,
+            json!({ "agentId": child.0 }),
+        ))
+        .await;
+    }
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        1,
+        "one advisory for the whole PR wait"
+    );
+
+    // The PR wait ends while a hook keeps the child interim: no wake, but
+    // the marker clears.
+    svc.store()
+        .update_pr_monitor_state(
+            &first.monitor_id,
+            intent_core::PrMonitorState::Completed,
+            &now_iso(),
+        )
+        .await
+        .expect("complete monitor");
+    seed_active_hook(&svc, &ws, &child, "deploy-check").await;
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -25503,37 +25837,18 @@ async fn turn_start_opens_new_waiting_period_for_armed_watch() {
         json!({ "agentId": child.0 }),
     ))
     .await;
-    assert_eq!(
-        parent_message_count(&svc, &parent).await,
-        1,
-        "no second advisory in the same waiting period"
-    );
-    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
-
-    // Tear down the parent's wake-turn worker (its background spawn attempt
-    // errors without a provider but holds the busy slot meanwhile — see
-    // `deliv1_wake_or_create_drives_turn_via_runtime`) so the period-2
-    // advisory persists to the transcript instead of parking in the queue.
-    manager.stop(&parent).await;
-
-    // The child starts a REAL turn (e.g. a user message or hook-dispatch
-    // wake): the period is over and the marker clears at the claim.
-    let admission = manager
-        .try_begin_turn(&child, &ws)
-        .await
-        .expect("claim slot");
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
     assert!(
         !svc.store()
             .has_advisory_wake_delivery(&parent, &child)
             .await
             .expect("marker read"),
-        "turn start clears the once-per-period advisory marker"
+        "an idle with no active PR monitor ends the PR wait"
     );
-    manager.release_slot(&child, admission).await;
+    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
 
-    // Period 2: the child stalls monitoring-idle again — the SAME armed
-    // watch hears a FRESH advisory instead of waiting in silence (the
-    // per-period stable id keeps it out of the durable-wake dedup).
+    // A new PR wait advises the same armed watch again.
+    seed_active_pr_monitor(&svc, &ws, &child, 43).await;
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -25544,40 +25859,23 @@ async fn turn_start_opens_new_waiting_period_for_armed_watch() {
     assert_eq!(
         parent_message_count(&svc, &parent).await,
         2,
-        "new waiting period delivers a fresh advisory"
+        "a new PR wait delivers a fresh advisory"
     );
     let text = parent_messages_text(&svc, &parent).await;
-    assert!(
-        text.contains("still waiting on external monitoring"),
-        "advisory wording: {text}"
-    );
-    assert_eq!(
-        svc.find_watches_for_child(&child).len(),
-        1,
-        "the watch survives both advisories"
-    );
-    assert!(
-        svc.store()
-            .has_advisory_wake_delivery(&parent, &child)
-            .await
-            .expect("marker read"),
-        "period-2 marker persisted"
-    );
+    assert!(text.contains("#43"), "names the new PR: {text}");
+    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
 }
 
-/// Grouped counterpart of the turn-start period boundary: an `after_all`
-/// group watch stays armed across periods and KEEPS ITS ID, so the second
-/// period's advisory must not be lost to the stable-message-id dedup — the
-/// stable id carries the triggering event id as the per-period
-/// discriminator (shared with the ungrouped shape). A bare
-/// `advisory-wake:{watch.id}` would silently swallow every advisory after
-/// the first even though the marker cleared.
+/// Grouped counterpart: an `after_all` group watch keeps its id across PR
+/// waits, keeps the marker through child turns inside one wait, and hears a
+/// fresh advisory (not lost to the stable-message-id dedup) in the next PR
+/// wait.
 #[tokio::test]
-async fn turn_start_opens_new_waiting_period_for_grouped_watch() {
+async fn pr_wait_keeps_advisory_period_for_grouped_watch() {
     let (_t, svc, manager, _bus, ws) = setup_with_manager_fake_runtime().await;
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    let first = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
 
     let gid = svc.get_or_create_delegation_group(&ws, &parent);
     svc.enroll_child_in_group(&gid, &child);
@@ -25591,7 +25889,6 @@ async fn turn_start_opens_new_waiting_period_for_grouped_watch() {
     )
     .expect("grouped watch");
 
-    // Period 1: ONE grouped advisory; the watch stays armed.
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -25600,39 +25897,43 @@ async fn turn_start_opens_new_waiting_period_for_grouped_watch() {
     ))
     .await;
     assert_eq!(parent_message_count(&svc, &parent).await, 1);
-    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
-
-    // Same period: a duplicate idle stays silent.
-    svc.handle_completion_event(&completion_event(
-        &ws,
-        AGENT_IDLE,
-        &child,
-        json!({ "agentId": child.0 }),
-    ))
-    .await;
-    assert_eq!(parent_message_count(&svc, &parent).await, 1);
-
-    // Tear down the parent's wake-turn worker (spawn errors without a
-    // provider but holds the busy slot meanwhile) so the period-2 advisory
-    // persists to the transcript instead of parking in the queue.
     manager.stop(&parent).await;
 
-    // Real turn: marker clears, period 2 opens.
     let admission = manager
         .try_begin_turn(&child, &ws)
         .await
         .expect("claim slot");
-    assert!(
-        !svc.store()
-            .has_advisory_wake_delivery(&parent, &child)
-            .await
-            .expect("marker read"),
-        "turn start clears the grouped pair's marker too"
+    manager.release_slot(admission).await;
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({ "agentId": child.0 }),
+    ))
+    .await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        1,
+        "a child turn inside the PR wait sends no second grouped advisory"
     );
-    manager.release_slot(&child, admission).await;
 
-    // Period 2: the SAME armed watch (same id) delivers a second advisory —
-    // the per-period stable id keeps it out of the durable-wake dedup.
+    svc.store()
+        .update_pr_monitor_state(
+            &first.monitor_id,
+            intent_core::PrMonitorState::Completed,
+            &now_iso(),
+        )
+        .await
+        .expect("complete monitor");
+    seed_active_hook(&svc, &ws, &child, "deploy-check").await;
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({ "agentId": child.0 }),
+    ))
+    .await;
+    seed_active_pr_monitor(&svc, &ws, &child, 43).await;
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -25643,7 +25944,7 @@ async fn turn_start_opens_new_waiting_period_for_grouped_watch() {
     assert_eq!(
         parent_message_count(&svc, &parent).await,
         2,
-        "grouped watch hears a fresh advisory in the new waiting period"
+        "grouped watch hears a fresh advisory in the next PR wait"
     );
     let session = svc
         .store()
@@ -25659,6 +25960,340 @@ async fn turn_start_opens_new_waiting_period_for_grouped_watch() {
         svc.find_watches_for_child(&child).len(),
         1,
         "grouped watch survives both advisories for group settlement"
+    );
+}
+
+/// A plain live `agent:idle` for `child`.
+async fn child_idles(svc: &Services, ws: &WorkspaceId, child: &AgentId) {
+    svc.handle_completion_event(&completion_event(
+        ws,
+        AGENT_IDLE,
+        child,
+        json!({ "agentId": child.0 }),
+    ))
+    .await;
+}
+
+async fn complete_pr_monitor(svc: &Services, monitor: &intent_core::PrMonitor) {
+    assert!(svc
+        .store()
+        .update_pr_monitor_state(
+            &monitor.monitor_id,
+            intent_core::PrMonitorState::Completed,
+            &now_iso(),
+        )
+        .await
+        .expect("complete monitor"));
+}
+
+/// The advisory set grows, never shrinks: within one PR wait a child that
+/// adds a PR monitor sends its watcher exactly one more advisory, which marks
+/// the new PR; a monitor that ends while another stays is not news.
+#[tokio::test]
+async fn pr_wait_readvises_when_the_child_adds_a_pr_monitor() {
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    let first = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+
+    child_idles(&svc, &ws, &child).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
+
+    seed_active_pr_monitor(&svc, &ws, &child, 43).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        2,
+        "a new PR monitor sends one more advisory"
+    );
+    let text = parent_messages_text(&svc, &parent).await;
+    assert!(
+        text.contains("acme/widgets#43 (new)"),
+        "marks the new PR: {text}"
+    );
+    assert!(
+        !text.contains("acme/widgets#42 (new)"),
+        "the PR already advised is not new: {text}"
+    );
+
+    child_idles(&svc, &ws, &child).await;
+    complete_pr_monitor(&svc, &first).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        2,
+        "repeat idles and a monitor ending stay silent"
+    );
+    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
+}
+
+/// A child that swaps its only PR monitor for another between two idles
+/// never leaves the PR wait, but the new PR is still news.
+#[tokio::test]
+async fn pr_wait_readvises_when_the_child_replaces_its_pr_monitor() {
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    let first = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
+
+    complete_pr_monitor(&svc, &first).await;
+    seed_active_pr_monitor(&svc, &ws, &child, 43).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 2);
+    assert!(parent_messages_text(&svc, &parent)
+        .await
+        .contains("acme/widgets#43 (new)"));
+}
+
+/// Re-monitoring a PR mints a new monitor row for the same PR: not news.
+#[tokio::test]
+async fn pr_wait_stays_silent_when_the_child_remonitors_the_same_pr() {
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    let first = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
+
+    complete_pr_monitor(&svc, &first).await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        1,
+        "the same PR under a new monitor row is not news"
+    );
+}
+
+/// A marker read that fails skips the advisory (fail closed) and leaves the
+/// watch armed.
+#[tokio::test]
+async fn advisory_marker_read_failure_defers_silently() {
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    sqlx::query("DROP TABLE advisory_wake_delivery")
+        .execute(svc.store().write_pool())
+        .await
+        .expect("break marker reads");
+
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 0);
+    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
+}
+
+/// A stored set that does not parse is treated like a legacy row: the idle
+/// records the current PRs without an advisory.
+#[tokio::test]
+async fn unreadable_advised_set_backfills_silently() {
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    sqlx::query(
+        "INSERT INTO advisory_wake_delivery \
+         (parent_agent_id, child_agent_id, delivered_at, advised_prs) VALUES (?, ?, ?, 'not json')",
+    )
+    .bind(&parent.0)
+    .bind(&child.0)
+    .bind(now_iso())
+    .execute(svc.store().write_pool())
+    .await
+    .expect("seed unreadable marker");
+
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 0);
+    assert_eq!(
+        svc.store()
+            .get_advisory_wake_delivery(&parent, &child)
+            .await
+            .expect("marker read")
+            .expect("marker")
+            .advised_prs,
+        Some(vec!["acme/widgets#42".to_string()])
+    );
+}
+
+/// The advised set is persisted: after the process-local mirror is lost
+/// (a restart), the same monitors stay silent and only a new one advises.
+#[tokio::test]
+async fn persisted_advised_pr_monitors_survive_process_local_loss() {
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(
+        svc.store()
+            .get_advisory_wake_delivery(&parent, &child)
+            .await
+            .expect("marker read")
+            .expect("marker")
+            .advised_prs,
+        Some(vec!["acme/widgets#42".to_string()])
+    );
+
+    svc.clear_advisory_wake_periods_in_memory_for_child(&child);
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        1,
+        "the persisted set still covers #42"
+    );
+
+    svc.clear_advisory_wake_periods_in_memory_for_child(&child);
+    seed_active_pr_monitor(&svc, &ws, &child, 43).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 2);
+}
+
+/// A marker written before the advised set existed covers the monitors the
+/// child holds at its next idle: that idle records them silently, and only a
+/// later new monitor advises.
+#[tokio::test]
+async fn legacy_marker_without_advised_set_backfills_silently() {
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    sqlx::query(
+        "INSERT INTO advisory_wake_delivery (parent_agent_id, child_agent_id, delivered_at) \
+         VALUES (?, ?, ?)",
+    )
+    .bind(&parent.0)
+    .bind(&child.0)
+    .bind(now_iso())
+    .execute(svc.store().write_pool())
+    .await
+    .expect("seed legacy marker");
+
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        0,
+        "the legacy marker covers the wait in progress"
+    );
+    assert_eq!(
+        svc.store()
+            .get_advisory_wake_delivery(&parent, &child)
+            .await
+            .expect("marker read")
+            .expect("marker")
+            .advised_prs,
+        Some(vec!["acme/widgets#42".to_string()]),
+        "the idle backfills the current set"
+    );
+
+    seed_active_pr_monitor(&svc, &ws, &child, 43).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
+}
+
+/// Grouped counterpart: an `after_all` watch also hears one more advisory
+/// when the child adds a PR monitor, and the group stays open.
+#[tokio::test]
+async fn grouped_watch_readvises_when_the_child_adds_a_pr_monitor() {
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    let gid = svc.get_or_create_delegation_group(&ws, &parent);
+    svc.enroll_child_in_group(&gid, &child);
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        Some(gid.clone()),
+    )
+    .expect("grouped watch");
+
+    child_idles(&svc, &ws, &child).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
+    seed_active_pr_monitor(&svc, &ws, &child, 43).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 2);
+    assert_eq!(
+        svc.find_watches_for_child(&child).len(),
+        1,
+        "the grouped watch stays armed for group settlement"
     );
 }
 
@@ -25989,7 +26624,7 @@ async fn busy_suppressed_monitoring_idle_advisory_heals_on_worker_exit() {
     let svc = FakeRuntime::install(svc);
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
 
     svc.register_completion_watch(
         &ws,
@@ -26032,7 +26667,7 @@ async fn busy_suppressed_monitoring_idle_advisory_heals_on_worker_exit() {
         text.contains("still waiting on external monitoring"),
         "advisory wording: {text}"
     );
-    assert!(text.contains("pr-watch"), "names the hook: {text}");
+    assert!(text.contains("#42"), "names the monitored PR: {text}");
     assert_eq!(
         svc.find_watches_for_child(&child).len(),
         1,
@@ -26069,7 +26704,7 @@ async fn failed_advisory_wake_retries_without_another_event() {
     let svc = FakeRuntime::install(svc);
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
     let watch_id = svc
         .register_completion_watch_durable(
             &ws,
@@ -26168,7 +26803,7 @@ async fn sustained_marker_write_failure_advises_once_per_period() {
     let svc = FakeRuntime::install(svc);
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
     svc.register_completion_watch_durable(
         &ws,
         &ws,
@@ -26292,7 +26927,7 @@ async fn ask_then_watch_adoption_receives_monitoring_idle_advisory() {
     let svc = FakeRuntime::install(svc);
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
 
     let ask_id = svc
         .register_completion_watch_strict_durable(
@@ -26439,7 +27074,7 @@ async fn advisory_marker_clears_at_settlement_without_armed_watch() {
     let svc = FakeRuntime::install(svc);
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    let hook = seed_active_hook(&svc, &ws, &child, "first-watch").await;
+    let monitor = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
 
     let watch_id = svc
         .register_completion_watch(
@@ -26472,12 +27107,16 @@ async fn advisory_marker_clears_at_settlement_without_armed_watch() {
     assert!(svc.remove_watch(&watch_id), "unwatch after the advisory");
     assert!(svc.find_watches_for_child(&child).is_empty());
 
-    // The hook dispatches and the child genuinely completes with NO watch
+    // The monitor completes and the child genuinely completes with NO watch
     // armed: the settlement must still clear the episode marker.
     svc.store()
-        .update_hook_state(&hook.hook_id, intent_core::HookState::Dispatched)
+        .update_pr_monitor_state(
+            &monitor.monitor_id,
+            intent_core::PrMonitorState::Completed,
+            &now_iso(),
+        )
         .await
-        .expect("dispatch hook");
+        .expect("complete monitor");
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -26495,7 +27134,7 @@ async fn advisory_marker_clears_at_settlement_without_armed_watch() {
 
     // Episode 2: a fresh waiting episode with a re-registered watch advises
     // again.
-    seed_active_hook(&svc, &ws, &child, "second-watch").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 43).await;
     svc.register_completion_watch(
         &ws,
         &ws,
@@ -26518,7 +27157,7 @@ async fn advisory_marker_clears_at_settlement_without_armed_watch() {
         "the next episode's advisory is not suppressed by a leaked marker"
     );
     let text = parent_messages_text(&svc, &parent).await;
-    assert!(text.contains("second-watch"), "names the new hook: {text}");
+    assert!(text.contains("#43"), "names the new PR: {text}");
 
     // Settlement flavors beyond idle-completion also end the episode: an
     // agent:failed wake clears the marker (and retires the still-armed
@@ -26544,7 +27183,7 @@ async fn advisory_marker_clears_at_settlement_without_armed_watch() {
     );
 
     // ... and so does an agent:deleted wake for a later episode.
-    seed_active_hook(&svc, &ws, &child, "third-watch").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 44).await;
     svc.register_completion_watch(
         &ws,
         &ws,
@@ -26619,7 +27258,7 @@ async fn agent_waiting_monitoring_idle_gets_no_advisory() {
 }
 
 /// Grouped (`after_all`) monitoring-idle advisory: a grouped child idling
-/// while only hook-waiting delivers ONE immediate advisory wake in the
+/// while only PR-monitor-waiting delivers ONE immediate advisory wake in the
 /// STAB-160 grouped shape — `watchStillArmed: true`, no re-arm instruction,
 /// the grouped watch stays armed, NO group settlement recorded — duplicate
 /// deferred idles stay silent (shared once-per-episode marker), and the
@@ -26630,7 +27269,7 @@ async fn grouped_monitoring_idle_delivers_one_advisory_and_group_settles_later()
     let svc = FakeRuntime::install(svc);
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    let hook = seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    let monitor = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
 
     let gid = svc.get_or_create_delegation_group(&ws, &parent);
     svc.enroll_child_in_group(&gid, &child);
@@ -26644,7 +27283,7 @@ async fn grouped_monitoring_idle_delivers_one_advisory_and_group_settles_later()
     )
     .expect("grouped watch");
 
-    // (a) Idle while the hook is active: ONE grouped advisory wake; the
+    // (a) Idle while the PR monitor is active: ONE grouped advisory wake; the
     // grouped watch stays armed and nothing is recorded in the group.
     svc.handle_completion_event(&completion_event(
         &ws,
@@ -26678,7 +27317,7 @@ async fn grouped_monitoring_idle_delivers_one_advisory_and_group_settles_later()
         text.contains("still waiting on external monitoring"),
         "advisory wording: {text}"
     );
-    assert!(text.contains("pr-watch"), "names the hook: {text}");
+    assert!(text.contains("#42"), "names the monitored PR: {text}");
     assert!(
         text.contains("grouped watch on it stays armed"),
         "grouped trailer: {text}"
@@ -26721,13 +27360,17 @@ async fn grouped_monitoring_idle_delivers_one_advisory_and_group_settles_later()
         "no second advisory this episode"
     );
 
-    // (c) Hook dispatches; the child's next idle is its genuine completion:
+    // (c) The monitor completes; the child's next idle is its genuine completion:
     // the group records it, seals at the parent's idle, and fires exactly
     // one aggregated wake; the episode marker clears.
     svc.store()
-        .update_hook_state(&hook.hook_id, intent_core::HookState::Dispatched)
+        .update_pr_monitor_state(
+            &monitor.monitor_id,
+            intent_core::PrMonitorState::Completed,
+            &now_iso(),
+        )
         .await
-        .expect("dispatch hook");
+        .expect("complete monitor");
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -26846,8 +27489,8 @@ async fn after_all_group_waits_for_hook_waiting_child() {
     .await;
     assert_eq!(
         parent_message_count(&svc, &parent).await,
-        1,
-        "sealed group waits for the hook-waiting child (only the grouped advisory delivered)"
+        0,
+        "sealed group waits silently for the hook-waiting child"
     );
     assert_eq!(
         svc.find_watches_for_child(&child).len(),
@@ -26870,7 +27513,7 @@ async fn after_all_group_waits_for_hook_waiting_child() {
     .await;
     assert_eq!(
         parent_message_count(&svc, &parent).await,
-        2,
+        1,
         "group settles with exactly one aggregated wake"
     );
     let text = parent_messages_text(&svc, &parent).await;
@@ -27080,6 +27723,398 @@ async fn pr_monitor_waiting_idle_delivers_advisory_then_armed_watch_completes() 
     );
 }
 
+async fn subscribe_child_to_notes(svc: &Services, ws: &WorkspaceId, child: &AgentId) -> String {
+    svc.register_event_subscription(ws, Some(child.clone()), &["note:*".to_string()], None, None)
+        .await
+        .0
+}
+
+/// intentd#3942: every caller asks the one shared probe, so an idle agent
+/// holding a hook, a PR monitor, an event subscription and an outgoing watch
+/// is reported waiting on each of them by exactly the caller policies that
+/// count that kind. A completion report settles only the external waits, and
+/// only for the policies that honour it.
+#[tokio::test]
+async fn waiting_reasons_report_each_live_wait_per_caller_policy() {
+    use crate::waiting_reasons::{WaitPolicy, WaitingKind, WaitingProbe};
+
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let agent = create_agent(&svc, &ws, "Waiter").await;
+    let target = create_agent(&svc, &ws, "Target").await;
+    seed_active_hook(&svc, &ws, &agent, "poll").await;
+    seed_active_pr_monitor(&svc, &ws, &agent, 7).await;
+    subscribe_child_to_notes(&svc, &ws, &agent).await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        agent.clone(),
+        "Waiter".into(),
+        target.clone(),
+        None,
+    )
+    .expect("register outgoing watch");
+    let session = svc
+        .store()
+        .get_agent_session_summary(&agent)
+        .await
+        .expect("session");
+    // The group record reads hooks from the idle emit's stamp.
+    let idle_data = json!({ "waitingOnHooks": [{ "hookId": "h", "name": "poll" }] });
+
+    let live = [
+        WaitingKind::Hooks,
+        WaitingKind::PrMonitors,
+        WaitingKind::EventSubscriptions,
+        WaitingKind::OutgoingWatches,
+    ];
+    for &policy in WaitPolicy::ALL {
+        let probe = WaitingProbe::session(&session).idle_event_data(&idle_data);
+        let reasons = svc.agent_waiting_reasons(probe, policy).await;
+        for &kind in WaitingKind::ALL {
+            assert_eq!(
+                reasons.has(kind),
+                policy.counts(kind) && live.contains(&kind),
+                "{policy:?} reports {kind:?} wrongly: {reasons:?}"
+            );
+        }
+
+        let reported = WaitingProbe::session(&session)
+            .idle_event_data(&idle_data)
+            .completion_reported(true);
+        let reasons = svc.agent_waiting_reasons(reported, policy).await;
+        for &kind in WaitingKind::ALL {
+            let settled_by_report = policy.report_settles(kind);
+            assert_eq!(
+                reasons.has(kind),
+                policy.counts(kind) && live.contains(&kind) && !settled_by_report,
+                "{policy:?} with a report reports {kind:?} wrongly: {reasons:?}"
+            );
+        }
+    }
+    let delivery = svc
+        .agent_waiting_reasons(
+            WaitingProbe::session(&session).completion_reported(true),
+            WaitPolicy::CompletionDelivery,
+        )
+        .await;
+    assert_eq!(
+        delivery.kinds(),
+        [WaitingKind::OutgoingWatches],
+        "a report settles external waits, never the wait on other agents"
+    );
+}
+
+/// A child that idles while it holds a live event subscription has not
+/// completed: it runs again when a matching event arrives. Its watcher gets
+/// ONE advisory naming the subscription and the watch stays armed; the next
+/// subscription-waiting idle stays silent; removing the last subscription
+/// settles the deferred watch with the genuine completion.
+#[tokio::test]
+async fn event_subscription_waiting_idle_advises_then_unsubscribe_settles_watch() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    let sub = subscribe_child_to_notes(&svc, &ws, &child).await;
+
+    let idle = || {
+        completion_event(
+            &ws,
+            AGENT_IDLE,
+            &child,
+            json!({ "agentId": child.0, "lastResponseSummary": "waiting for a note" }),
+        )
+    };
+    svc.handle_completion_event(&idle()).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        1,
+        "one advisory wake for the subscription wait"
+    );
+    let text = parent_messages_text(&svc, &parent).await;
+    assert!(
+        text.contains("still waiting on external monitoring"),
+        "advisory wording: {text}"
+    );
+    assert!(text.contains("note:*"), "names the subscription: {text}");
+    assert!(!text.contains("completed"), "no completion wake: {text}");
+    assert_eq!(
+        svc.find_watches_for_child(&child).len(),
+        1,
+        "the advisory leaves the watch armed"
+    );
+
+    svc.handle_completion_event(&idle()).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        1,
+        "no second advisory inside the same wait"
+    );
+
+    assert!(svc.remove_event_subscription(&sub).await, "unsubscribed");
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        2,
+        "removing the last subscription settles the deferred watch"
+    );
+    let text = parent_messages_text(&svc, &parent).await;
+    assert!(text.contains("completed"), "{text}");
+    assert!(
+        svc.find_watches_for_child(&child).is_empty(),
+        "watch retires at the real completion"
+    );
+}
+
+/// The advisory's metadata names the subscriptions machine-readably, and a
+/// subscription added inside the same wait advises once more, marked "(new)".
+#[tokio::test]
+async fn new_event_subscription_in_same_wait_advises_again() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    let first = subscribe_child_to_notes(&svc, &ws, &child).await;
+    let idle = || completion_event(&ws, AGENT_IDLE, &child, json!({ "agentId": child.0 }));
+
+    svc.handle_completion_event(&idle()).await;
+    let session = svc
+        .store()
+        .get_agent_session_with_transcript(&parent)
+        .await
+        .expect("parent session");
+    let metadata = serde_json::to_value(&session.messages[0].metadata).expect("metadata");
+    assert_eq!(
+        metadata["childExternallyWaiting"],
+        json!(true),
+        "{metadata}"
+    );
+    assert_eq!(
+        metadata["waitingOnEventSubscriptions"][0]["subscriptionId"],
+        json!(first),
+        "{metadata}"
+    );
+
+    let (second, _) = svc
+        .register_event_subscription(
+            &ws,
+            Some(child.clone()),
+            &["task:*".to_string()],
+            None,
+            None,
+        )
+        .await;
+    svc.handle_completion_event(&idle()).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        2,
+        "a new subscription advises once more"
+    );
+    let text = parent_messages_text(&svc, &parent).await;
+    assert!(text.contains(&format!("{second}) (new)")), "{text}");
+
+    svc.handle_completion_event(&idle()).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        2,
+        "no further advisory once every subscription was named"
+    );
+    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
+}
+
+/// A subscriber whose last subscription goes with a deleted workspace (a
+/// chief agent subscribed to another workspace) settles its deferred watch.
+#[tokio::test]
+async fn workspace_delete_sweep_settles_subscription_deferred_watch() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    let other = WorkspaceId::from("ws-watched-elsewhere");
+    svc.register_event_subscription(
+        &other,
+        Some(child.clone()),
+        &["note:*".to_string()],
+        None,
+        None,
+    )
+    .await;
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({ "agentId": child.0 }),
+    ))
+    .await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1, "advisory");
+
+    assert_eq!(
+        svc.remove_event_subscriptions_for_workspace(&other).await,
+        1
+    );
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        2,
+        "the sweep settles the deferred watch"
+    );
+    assert!(parent_messages_text(&svc, &parent)
+        .await
+        .contains("completed"));
+    assert!(svc.find_watches_for_child(&child).is_empty());
+}
+
+/// The child's explicit report settles the watch even while it still holds
+/// subscriptions (monorepo#1945 report bypass); the subscription stays live.
+#[tokio::test]
+async fn reported_idle_with_event_subscription_settles_watch() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    subscribe_child_to_notes(&svc, &ws, &child).await;
+
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({ "agentId": child.0, "completionReport": "done; still listening for notes" }),
+    ))
+    .await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
+    let text = parent_messages_text(&svc, &parent).await;
+    assert!(
+        !text.contains("still waiting on external monitoring"),
+        "a reported idle is not advised: {text}"
+    );
+    assert!(svc.find_watches_for_child(&child).is_empty());
+    assert_eq!(svc.list_event_subscriptions_for_agent(&child).len(), 1);
+}
+
+/// The deferred-completion redelivery (run by hook/monitor terminal
+/// transitions and queue mutations) keeps deferring while the child still
+/// holds a subscription.
+#[tokio::test]
+async fn redelivery_keeps_deferring_while_event_subscription_remains() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    subscribe_child_to_notes(&svc, &ws, &child).await;
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({ "agentId": child.0 }),
+    ))
+    .await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1, "advisory");
+
+    svc.redeliver_completion_after_queue_mutation(&child).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        1,
+        "redelivery does not settle a subscription-waiting child"
+    );
+    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
+}
+
+/// `after_all` groups: a subscription-waiting child does not count as
+/// settled; removing its last subscription settles the group with one
+/// aggregated wake.
+#[tokio::test]
+async fn after_all_group_waits_for_event_subscription_waiting_child() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    let sub = subscribe_child_to_notes(&svc, &ws, &child).await;
+
+    let gid = svc.get_or_create_delegation_group(&ws, &parent);
+    svc.enroll_child_in_group(&gid, &child);
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        Some(gid.clone()),
+    )
+    .expect("grouped watch");
+
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({ "agentId": child.0 }),
+    ))
+    .await;
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &parent,
+        json!({ "agentId": parent.0 }),
+    ))
+    .await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        1,
+        "sealed group waits for the subscription-waiting child (only the grouped advisory delivered)"
+    );
+    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
+
+    assert!(svc.remove_event_subscription(&sub).await, "unsubscribed");
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        2,
+        "group settles with exactly one aggregated wake"
+    );
+    let text = parent_messages_text(&svc, &parent).await;
+    assert!(
+        text.contains("All 1 delegated child agent(s) settled"),
+        "{text}"
+    );
+    assert!(svc.find_watches_for_child(&child).is_empty());
+}
+
 /// Unified external-wait classification in `after_all` groups: a
 /// pr-monitor-waiting child does NOT count as settled — the sealed group
 /// stays open past its idle — and settles with one aggregated wake once the
@@ -27192,7 +28227,7 @@ async fn external_hook_cancel_settles_deferred_watch() {
     // Advisory already delivered this episode: the monitoring idle defers
     // silently (marker recorded, watch armed) — the backstop under test.
     svc.store()
-        .record_advisory_wake_delivery(&parent, &child, &now_iso())
+        .record_advisory_wake_delivery(&parent, &child, &now_iso(), &[])
         .await
         .expect("seed advisory marker");
     svc.handle_completion_event(&completion_event(
@@ -27308,7 +28343,12 @@ async fn owner_pr_unmonitor_settles_deferred_watch() {
     // Advisory already delivered this episode: the monitoring idle defers
     // silently (marker recorded, watch armed) — the backstop under test.
     svc.store()
-        .record_advisory_wake_delivery(&parent, &child, &now_iso())
+        .record_advisory_wake_delivery(
+            &parent,
+            &child,
+            &now_iso(),
+            &["acme/widgets#55".to_string()],
+        )
         .await
         .expect("seed advisory marker");
     svc.handle_completion_event(&completion_event(
@@ -27558,7 +28598,7 @@ async fn unwatch_in_classify_mark_window_still_settles_watcher() {
     let store = Store::open(&tmp.path).await.expect("open store");
     let ws = WorkspaceId::new();
     store.insert_workspace(&workspace(&ws)).await.expect("ws");
-    let park = Arc::new(crate::CompletionClassifyPark::default());
+    let park = crate::CompletionClassifyPark::new("completion classify");
     let svc = Services::new_isolated(store).with_completion_classify_park(park.clone());
     let a = create_agent(&svc, &ws, "A").await;
     let b = create_agent(&svc, &ws, "B").await;
@@ -27576,12 +28616,7 @@ async fn unwatch_in_classify_mark_window_still_settles_watcher() {
         let event = completion_event(&ws, AGENT_IDLE, &b, json!({ "agentId": b.0 }));
         async move { svc.handle_completion_event(&event).await }
     });
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("delivery parked in the classify→mark window");
+    park.wait_reached().await;
 
     // Concurrent unwatch inside the window: removes B's last outgoing watch;
     // its backstop redelivery no-ops (no marker exists yet).
@@ -27597,14 +28632,9 @@ async fn unwatch_in_classify_mark_window_still_settles_watcher() {
     // Release the delivery: it marks the interim skip, defers on the stale
     // snapshot, then the tail re-probe observes the emptied watch set and
     // hands off to the redelivery — whose synthetic pass parks once more.
-    park.release.notify_one();
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("synthetic redelivery pass parked");
-    park.release.notify_one();
+    park.release();
+    park.wait_reached().await;
+    park.release();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         delivery,
@@ -27637,7 +28667,7 @@ async fn concurrent_completion_passes_deliver_one_terminal_wake() {
     let store = Store::open(&tmp.path).await.expect("open store");
     let ws = WorkspaceId::new();
     store.insert_workspace(&workspace(&ws)).await.expect("ws");
-    let park = Arc::new(crate::CompletionClassifyPark::default());
+    let park = crate::CompletionClassifyPark::new("completion claim");
     let svc = Services::new_isolated(store).with_completion_claim_park(park.clone());
     let a = create_agent(&svc, &ws, "A").await;
     let b = create_agent(&svc, &ws, "B").await;
@@ -27651,12 +28681,7 @@ async fn concurrent_completion_passes_deliver_one_terminal_wake() {
         let event = completion_event(&ws, AGENT_IDLE, &b, json!({ "agentId": b.0 }));
         async move { svc.handle_completion_event(&event).await }
     });
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("first pass parked in the claim→send window");
+    park.wait_reached().await;
 
     // Second pass for the same completion inside the window: the watch is
     // claimed, so it must neither wake A nor retire the watch.
@@ -27678,7 +28703,7 @@ async fn concurrent_completion_passes_deliver_one_terminal_wake() {
         "concurrent pass leaves the claimed watch armed"
     );
 
-    park.release.notify_one();
+    park.release();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         first,
@@ -27705,13 +28730,8 @@ async fn concurrent_completion_passes_deliver_one_terminal_wake() {
         let event = completion_event(&ws, AGENT_IDLE, &b, json!({ "agentId": b.0 }));
         async move { svc.handle_completion_event(&event).await }
     });
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("re-armed delivery claims the new watch");
-    park.release.notify_one();
+    park.wait_reached().await;
+    park.release();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         second,
@@ -27720,6 +28740,102 @@ async fn concurrent_completion_passes_deliver_one_terminal_wake() {
     .expect("re-armed delivery completes")
     .expect("re-armed delivery task");
     assert_eq!(parent_message_count(&svc, &a).await, 2);
+}
+
+/// A delivery claim left by a holder that crashed (held, never renewed or
+/// released) blocks the terminal wake only until it lapses. The pass that
+/// finds the watch claimed schedules a retry instead of skipping for good;
+/// once the claim lapsed the retry claims the watch, wakes the parent once
+/// and retires the watch with the claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crashed_holders_delivery_claim_lapses_and_the_retry_wakes_once() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let ws = WorkspaceId::new();
+    store.insert_workspace(&workspace(&ws)).await.expect("ws");
+    let svc = Services::new_isolated(store.clone());
+    let a = create_agent(&svc, &ws, "A").await;
+    let b = create_agent(&svc, &ws, "B").await;
+    svc.register_completion_watch(&ws, &ws, a.clone(), "A".into(), b.clone(), None)
+        .expect("A watches B");
+    let watch_id = svc.find_watches_for_child(&b)[0].id.clone();
+
+    // The crashed holder's claim: held for far longer than this test runs
+    // until the test lets it lapse below.
+    let mut crashed = store
+        .acquire_lease(
+            intent_store::COMPLETION_WATCH_LEASE_SCOPE,
+            &watch_id,
+            Duration::from_secs(600),
+        )
+        .await
+        .expect("acquire")
+        .expect("the crashed holder claims the watch");
+
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &b,
+        json!({ "agentId": b.0 }),
+    ))
+    .await;
+    assert_eq!(
+        parent_message_count(&svc, &a).await,
+        0,
+        "a held claim delivers nothing"
+    );
+    assert_eq!(
+        svc.find_watches_for_child(&b).len(),
+        1,
+        "the watch stays armed"
+    );
+    assert!(
+        svc.completion_delivery_retries
+            .lock()
+            .unwrap()
+            .contains_key(&b.0),
+        "the pass hands the watch to a retry instead of skipping it for good"
+    );
+
+    // The crash: nobody renews, so the claim lapses (a 1 ms TTL stands in
+    // for the TTL running out).
+    assert!(store
+        .renew_lease(&mut crashed, Duration::from_millis(1))
+        .await
+        .unwrap());
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(20)),
+        async {
+            while !svc.find_watches_for_child(&b).is_empty()
+                || svc
+                    .completion_delivery_retries
+                    .lock()
+                    .unwrap()
+                    .contains_key(&b.0)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("the retry delivers once the claim lapsed");
+    assert_eq!(
+        parent_message_count(&svc, &a).await,
+        1,
+        "exactly one terminal wake"
+    );
+    assert!(
+        !store.lease_is_held(&crashed).await.unwrap(),
+        "the crashed holder's claim is gone"
+    );
+    assert!(
+        store
+            .claim_completion_watch(&watch_id, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .is_some(),
+        "the retired watch left no claim behind"
+    );
 }
 
 /// Split-snapshot regression (intent-hq/intent#4367 review): with two
@@ -27739,8 +28855,8 @@ async fn concurrent_completion_passes_share_flipped_triggers_across_parents() {
     let store = Store::open(&tmp.path).await.expect("open store");
     let ws = WorkspaceId::new();
     store.insert_workspace(&workspace(&ws)).await.expect("ws");
-    let park = Arc::new(crate::CompletionClassifyPark::default());
-    let flip_park = Arc::new(crate::CompletionClassifyPark::default());
+    let park = crate::CompletionClassifyPark::new("completion claim");
+    let flip_park = crate::CompletionClassifyPark::new("completion claim");
     let svc = Services::new_isolated(store)
         .with_completion_claim_park(park.clone())
         .with_completion_flip_take_park(flip_park.clone());
@@ -27769,12 +28885,7 @@ async fn concurrent_completion_passes_share_flipped_triggers_across_parents() {
         let event = completion_event(&ws, AGENT_IDLE, &b, json!({ "agentId": b.0 }));
         async move { svc.handle_completion_event(&event).await }
     });
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("first pass parked on its claimed watch");
+    park.wait_reached().await;
     // Pass 2 skips the claimed watch, claims the other one, and parks too:
     // the snapshot is now split between the two passes.
     let second = tokio::spawn({
@@ -27782,32 +28893,22 @@ async fn concurrent_completion_passes_share_flipped_triggers_across_parents() {
         let event = completion_event(&ws, AGENT_IDLE, &b, json!({ "agentId": b.0 }));
         async move { svc.handle_completion_event(&event).await }
     });
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("second pass parked on the other claimed watch");
+    park.wait_reached().await;
 
     // Release pass 1 alone: it consumes the child's flips from the store and
     // parks before publishing them.
-    park.release.notify_one();
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        flip_park.entered.notified(),
-    )
-    .await
-    .expect("first pass parked between its flip take and the publish");
+    park.release();
+    flip_park.wait_reached().await;
     // Release pass 2 while pass 1 holds that window: it reaches the flip
     // take with the store already drained and must await pass 1's result
     // rather than take (and stamp) an empty set.
-    park.release.notify_one();
+    park.release();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         !second.is_finished(),
         "second pass must not settle its wake before the flips are published"
     );
-    flip_park.release.notify_one();
+    flip_park.release();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         first,
@@ -28720,6 +29821,49 @@ async fn pre_publish_group_record_skips_agent_waiting_child() {
     );
 }
 
+/// Event-subscription deferral in the pre-publish group record: the worker
+/// records a grouped child's settlement before publishing its idle, so a
+/// child holding a live subscription must not be recorded there either; a
+/// reported idle still records.
+#[tokio::test]
+async fn pre_publish_group_record_skips_event_subscription_waiting_child() {
+    let (_t, svc, ws) = setup().await;
+    let p = create_agent(&svc, &ws, "P").await;
+    let b = create_agent(&svc, &ws, "B").await;
+    let gid = svc.get_or_create_delegation_group(&ws, &p);
+    svc.enroll_child_in_group(&gid, &b);
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        p.clone(),
+        "P".into(),
+        b.clone(),
+        Some(gid.clone()),
+    )
+    .expect("grouped watch P→B");
+    subscribe_child_to_notes(&svc, &ws, &b).await;
+
+    svc.record_group_completion_pre_publish(&ws, &b, &json!({ "agentId": b.0 }))
+        .await;
+    let group = svc.delegation_group_for_parent(&p).expect("group exists");
+    assert!(
+        group.completed_agent_ids.is_empty(),
+        "subscription-waiting child not recorded pre-publish"
+    );
+
+    svc.record_group_completion_pre_publish(
+        &ws,
+        &b,
+        &json!({ "agentId": b.0, "completionReport": "done" }),
+    )
+    .await;
+    let group = svc.delegation_group_for_parent(&p).expect("group exists");
+    assert!(
+        group.completed_agent_ids.contains(&b),
+        "a reported idle records despite the subscription"
+    );
+}
+
 /// Idle-visibility on the read surfaces: `agent.get`/`agent.list` overlay
 /// `waitingOnHooks` for hook-owning agents (omitted when empty) and
 /// `agent.diagnostics` agent rows carry the same list.
@@ -29574,8 +30718,8 @@ async fn hook_waiting_child_settlement_still_deferred_after_seal() {
             .sealed
     );
 
-    // Child idles while its hook is active: deferred — not recorded, only
-    // the grouped monitoring-idle advisory wake delivers.
+    // Child idles while its hook is active: deferred silently — not recorded,
+    // and a hook-only wait sends no advisory.
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -29590,7 +30734,7 @@ async fn hook_waiting_child_settlement_still_deferred_after_seal() {
         group.completed_agent_ids.is_empty(),
         "hook-waiting idle is not recorded as settlement"
     );
-    assert_eq!(parent_message_count(&svc, &parent).await, 1);
+    assert_eq!(parent_message_count(&svc, &parent).await, 0);
     assert_eq!(
         svc.find_watches_for_child(&child).len(),
         1,
@@ -29612,7 +30756,7 @@ async fn hook_waiting_child_settlement_still_deferred_after_seal() {
     .await;
     assert_eq!(
         parent_message_count(&svc, &parent).await,
-        2,
+        1,
         "group settles with exactly one aggregated wake"
     );
     assert!(svc.delegation_group_for_parent(&parent).is_none());
@@ -36180,6 +37324,7 @@ async fn requeued_after_failure_marker_surfaces_in_queue_snapshot() {
         editing_message_id: None,
         latest_human_submission_at: None,
         provisional: false,
+        write_pending: false,
         submission_order: 0,
     };
 
@@ -36779,6 +37924,7 @@ async fn turn_id_fresh_enqueue_identity_and_restart_round_trip() {
             editing_message_id: None,
             latest_human_submission_at: None,
             provisional: false,
+            write_pending: false,
             submission_order: 0,
         },
     );
@@ -37243,6 +38389,7 @@ fn parked_entry(id: &str, content: &str) -> crate::agent_ops::QueuedMessage {
         editing_message_id: None,
         latest_human_submission_at: None,
         provisional: false,
+        write_pending: false,
         submission_order: 0,
     }
 }
@@ -37808,17 +38955,12 @@ async fn assert_suspend_claim_shutdown(reset: bool) {
     if let Some(manager) = &manager {
         svc.attach_agent_manager(manager);
     }
-    let park = Arc::new(crate::CompletionClassifyPark::default());
+    let park = crate::CompletionClassifyPark::new("interrupted resume");
     svc.interrupted_resume_park = Some(park.clone());
     let owner = svc.clone();
     let caller =
         intent_core::spawn_daemon(async move { owner.resume_suspend_interrupted_agents().await });
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(5)),
-        park.entered.notified(),
-    )
-    .await
-    .unwrap();
+    park.wait_reached().await;
     assert!(
         svc.store
             .get_interrupted_agent(&aid)
@@ -37847,7 +38989,7 @@ async fn assert_suspend_claim_shutdown(reset: bool) {
     )
     .await
     .unwrap();
-    park.release.notify_one();
+    park.release();
     if pending {
         timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
@@ -40452,6 +41594,47 @@ async fn truncation_redrive_counter_and_handoff_semantics() {
     );
 }
 
+/// Background job reminders: each job is reminded once; the end of a
+/// reminder turn never arms another; and the reminder-turn marker never
+/// outlives its turn, even when that turn's end does not reach the arm
+/// (the reminder turn registered a wait or its jobs finished).
+#[tokio::test]
+async fn background_job_reminder_state_semantics() {
+    use crate::agent_workers::RunningWorker;
+    let (_t, svc, ws) = setup().await;
+    let agent = create_agent(&svc, &ws, "Backgrounder").await;
+    let job = |id: &str| RunningWorker {
+        async_task_id: id.into(),
+        name: Some("npm test".into()),
+    };
+
+    assert!(svc.arm_background_job_reminder(&agent, "g1", &[job("bg-1")], false));
+    let reminder = svc.take_background_job_reminder(&agent).expect("armed");
+    assert!(reminder.contains("\"npm test\" (bg-1)"), "{reminder}");
+    assert!(
+        !svc.arm_background_job_reminder(&agent, "g1", &[job("bg-1")], false),
+        "a job is reminded once"
+    );
+
+    // The reminder turn's end: a job it started is not reminded.
+    svc.mark_background_job_reminder_turn(&agent);
+    assert!(svc.take_background_job_reminder_turn(&agent));
+    assert!(!svc.arm_background_job_reminder(&agent, "g1", &[job("bg-1"), job("bg-2")], true));
+
+    // A reminder turn whose end never reached the arm still clears its
+    // marker, so a later ordinary turn reminds a new job.
+    svc.mark_background_job_reminder_turn(&agent);
+    assert!(svc.take_background_job_reminder_turn(&agent));
+    assert!(!svc.take_background_job_reminder_turn(&agent), "consumed");
+    assert!(svc.arm_background_job_reminder(&agent, "g1", &[job("bg-3")], false));
+
+    // Abort paths discard both the armed reminder and the marker.
+    svc.mark_background_job_reminder_turn(&agent);
+    assert!(svc.take_background_job_reminder(&agent).is_some());
+    assert!(!svc.take_background_job_reminder_turn(&agent));
+    assert!(svc.take_background_job_reminder(&agent).is_none());
+}
+
 // ---------------------------------------------------------------------------
 // Empty harness-wake recovery (intent-hq/monorepo#3262)
 // ---------------------------------------------------------------------------
@@ -42313,9 +43496,9 @@ async fn dismiss_questions_event_omits_pending_marker_when_never_written() {
 /// be the stale top-of-op snapshot. A marker clear that commits after the
 /// dismissal's snapshot but before its event would otherwise be followed by
 /// a dismiss event re-announcing the already-cleared marker, letting clients
-/// re-derive a hold that no longer exists. The dismiss op re-reads the marker
-/// under the per-agent mutation lock at emit time, so it publishes the
-/// post-clear value.
+/// re-derive a hold that no longer exists. The dismissal marker and its event
+/// commit in one transaction that reads the stored marker, so a clear that
+/// commits while the dismissal waits shows in its event.
 #[tokio::test]
 async fn dismiss_questions_event_reflects_concurrent_marker_clear() {
     let (_t, svc, ws, bus) = setup_with_bus().await;
@@ -42336,8 +43519,8 @@ async fn dismiss_questions_event_reflects_concurrent_marker_clear() {
         ..Default::default()
     });
 
-    // Hold the agent's mutation lock so the dismiss op parks right before
-    // its emit-time marker re-read.
+    // Hold the agent's mutation lock so the dismiss op waits before its
+    // transaction.
     let gate = svc.pending_question_mutation_locks.lock_for(&id);
     let guard = gate.lock().await;
 
@@ -42348,29 +43531,9 @@ async fn dismiss_questions_event_reflects_concurrent_marker_clear() {
         let message_id = asked.id.clone();
         tokio::spawn(async move { svc.agent_dismiss_questions_op(ws, id, message_id).await })
     };
-    // The dismissal marker persists BEFORE the lock acquisition: poll for it
-    // to know the op is parked at the gate.
-    let deadline =
-        std::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(2));
-    loop {
-        let session = svc
-            .store()
-            .get_agent_session_summary(&id)
-            .await
-            .expect("session");
-        if session.dismissed_questions_message_id() == Some(asked.id.as_str()) {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "dismissal marker never persisted"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    // Concurrent clear commits while the dismiss is parked (in production the
-    // clear path holds this same lock across its write + event; the direct
-    // store write stands in for a clear that already finished).
+    // A concurrent clear commits while the dismiss waits (the direct store
+    // write stands in for another process's clear, which this process's
+    // lock does not order).
     assert!(svc
         .store()
         .set_agent_session_metadata_key(
@@ -42408,10 +43571,10 @@ async fn dismiss_questions_event_reflects_concurrent_marker_clear() {
     );
 }
 
-/// Registry hygiene (monorepo#3179): deleting an agent evicts its entries
-/// from the pending-question mutation-lock map AND the dismissal-notice
-/// registry, so neither in-memory map grows unboundedly as agents churn on a
-/// long-lived daemon.
+/// Registry hygiene (monorepo#3179): deleting an agent evicts its entry
+/// from the pending-question mutation-lock map, so it does not grow
+/// unboundedly as agents churn on a long-lived daemon. The dismissal-notice
+/// claims are store rows and go with the agent's session row.
 #[tokio::test]
 async fn agent_delete_evicts_pending_question_registries() {
     let (_t, svc, ws) = setup().await;
@@ -42422,8 +43585,8 @@ async fn agent_delete_evicts_pending_question_registries() {
         .await
         .expect("append question");
 
-    // Populate both registries: the marker write takes the mutation lock,
-    // the dismissal records a notice-dedup entry.
+    // Populate the registry and a claim: the marker write takes the
+    // mutation lock, the dismissal claims its notice.
     assert!(
         svc.record_pending_questions_marker(&ws, &id, &asked.id)
             .await
@@ -42432,11 +43595,13 @@ async fn agent_delete_evicts_pending_question_registries() {
         .await
         .expect("dismiss");
     assert!(svc.pending_question_mutation_locks.contains(&id));
-    assert!(svc
-        .dismissal_notices_sent
-        .lock()
-        .expect("dismissal notice registry poisoned")
-        .contains_key(&id));
+    assert!(
+        !svc.store()
+            .claim_dismissal_notice(&id, &asked.id)
+            .await
+            .expect("claim"),
+        "the dismissal claimed its notice"
+    );
 
     svc.agent_delete_op(id.clone(), Some(ws.clone()))
         .await
@@ -42446,12 +43611,56 @@ async fn agent_delete_evicts_pending_question_registries() {
         !svc.pending_question_mutation_locks.contains(&id),
         "delete must evict the agent's mutation-lock entry"
     );
-    assert!(
-        !svc.dismissal_notices_sent
-            .lock()
-            .expect("dismissal notice registry poisoned")
-            .contains_key(&id),
-        "delete must evict the agent's dismissal-notice entries"
+}
+
+/// The questions-dismissed notice goes out once per dismissed message id,
+/// also when an older id is dismissed again after a newer one (A -> B -> A)
+/// and when the dismissals come from two `Services` on one store (the
+/// claim is a store row, not process memory).
+#[tokio::test]
+async fn interleaved_dismissals_notify_once_per_message_id() {
+    let (_t, svc, ws) = setup().await;
+    let other = Services::new_isolated(svc.store().clone());
+    let id = create_agent(&svc, &ws, "Asker").await;
+    let mut asked = Vec::new();
+    for _ in 0..2 {
+        asked.push(
+            svc.store()
+                .append_agent_message(&id, "assistant", &question_blocks(), &now_iso())
+                .await
+                .expect("append question")
+                .id,
+        );
+    }
+    svc.agent_dismiss_questions_op(ws.clone(), id.clone(), asked[0].clone())
+        .await
+        .expect("dismiss A");
+    svc.agent_dismiss_questions_op(ws.clone(), id.clone(), asked[1].clone())
+        .await
+        .expect("dismiss B");
+    other
+        .agent_dismiss_questions_op(ws.clone(), id.clone(), asked[0].clone())
+        .await
+        .expect("dismiss A again, from another Services");
+
+    let notices: Vec<_> = svc
+        .store()
+        .get_agent_messages(&id, None)
+        .await
+        .expect("messages")
+        .into_iter()
+        .filter_map(|m| {
+            m.metadata
+                .filter(|meta| {
+                    meta["type"] == json!(crate::agent_ops::QUESTIONS_DISMISSED_METADATA_TYPE)
+                })
+                .map(|meta| meta["dismissedQuestionsMessageId"].clone())
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        vec![json!(asked[0]), json!(asked[1])],
+        "one notice per dismissed message id"
     );
 }
 
@@ -44397,7 +45606,7 @@ async fn retire_settles_hook_deferred_watch_with_retired_notice() {
     // idle defers silently — interim-skip marker recorded, no wake, watch
     // armed (the retire backstop under test).
     svc.store()
-        .record_advisory_wake_delivery(&watcher, &target, &now_iso())
+        .record_advisory_wake_delivery(&watcher, &target, &now_iso(), &[])
         .await
         .expect("seed advisory marker");
     svc.handle_completion_event(&completion_event(
@@ -44486,7 +45695,7 @@ async fn manual_archive_redelivers_script_monitor_completions_outside_the_fence(
     )
     .expect("register watch");
     svc.store()
-        .record_advisory_wake_delivery(&parent, &child, &now_iso())
+        .record_advisory_wake_delivery(&parent, &child, &now_iso(), &[])
         .await
         .expect("seed advisory marker");
     svc.handle_completion_event(&completion_event(
@@ -44564,7 +45773,15 @@ async fn archive_keeps_deferred_watch_armed_until_the_childs_real_turn_ends(
     // idle defers silently — interim-skip marker recorded, no wake, watch
     // armed.
     svc.store()
-        .record_advisory_wake_delivery(&parent, &child, &now_iso())
+        .record_advisory_wake_delivery(
+            &parent,
+            &child,
+            &now_iso(),
+            &monitor
+                .iter()
+                .map(|m| format!("acme/widgets#{}", m.pr_number))
+                .collect::<Vec<_>>(),
+        )
         .await
         .expect("seed advisory marker");
     svc.handle_completion_event(&completion_event(
@@ -46377,7 +47594,7 @@ async fn agent_snapshot_groups_tracked_open_prs_and_forces_injection() {
         v["prs"],
         json!({
             "draft": ["o/r#1", "o/r#2", "o/r#10"],
-            "blocked": ["o/r#3", "o/r#4"],
+            "blocked": ["o/r#3 (conflicts)", "o/r#4"],
             "mergeable": ["o/r#5", "o/r#6"],
             "unknown": ["o/r#7"],
         }),
@@ -46661,6 +47878,220 @@ async fn agent_snapshot_omits_prs_when_no_open_tracked_pr() {
     );
 }
 
+/// Seed an ACTIVE monitor in `ws` on `owner/name#number` whose persisted
+/// snapshot is `snapshot`.
+async fn seed_monitor_snapshot(
+    svc: &Services,
+    ws: &WorkspaceId,
+    agent: &AgentId,
+    (owner, name, number): (&str, &str, i64),
+    snapshot: &crate::pr_monitor::PrMonitorSnapshot,
+) {
+    let json = serde_json::to_string(snapshot).unwrap();
+    let inserted = svc
+        .store()
+        .insert_pr_monitor(&intent_core::PrMonitor {
+            monitor_id: intent_core::PrMonitorId::new(),
+            workspace_id: ws.clone(),
+            agent_id: agent.clone(),
+            repo_owner: owner.into(),
+            repo_name: name.into(),
+            pr_number: number,
+            state: intent_core::PrMonitorState::Active,
+            last_snapshot: Some(json.clone()),
+            baseline_snapshot: Some(json),
+            pending_changes: vec![],
+            pending_since: None,
+            last_change_at: None,
+            last_polled_at: None,
+            last_error: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        })
+        .await
+        .expect("insert monitor");
+    assert!(inserted);
+}
+
+/// A blocked label names why: an active monitor's checklist wins over the
+/// saved `mergeableState` (which only says `blocked`), and a PR that only a
+/// monitor tracks joins `prs` with its own reasons.
+#[tokio::test]
+async fn agent_snapshot_prs_name_block_reasons_from_monitors() {
+    let (_t, svc, ws) = setup().await;
+    let agent = create_agent(&svc, &ws, "Watcher").await;
+
+    let mut row = svc.store().get_workspace(&ws).await.expect("workspace");
+    row.repository_owner = Some("o".into());
+    row.repository_name = Some("r".into());
+    row.pull_requests = Some(vec![tracked_pr(
+        1,
+        PullRequestStatus::Open,
+        Some(true),
+        Some("blocked"),
+        None,
+    )]);
+    svc.store().update_workspace(&row).await.expect("update ws");
+
+    // Pending required build, review required, one required thread.
+    let checklist = crate::v1_goldens::pr_snapshot("open");
+    seed_monitor_snapshot(&svc, &ws, &agent, ("o", "r", 1), &checklist).await;
+    let mut conflicting = crate::v1_goldens::pr_snapshot("open");
+    conflicting.requirements.has_conflicts = true;
+    conflicting.requirements.mergeable = Some(false);
+    conflicting.requirements.checks.pending_required.clear();
+    conflicting.requirements.approvals.decision = "approved".into();
+    conflicting.requirements.approvals.have = 1;
+    conflicting.requirements.threads.unresolved = Some(0);
+    seed_monitor_snapshot(&svc, &ws, &agent, ("o2", "r2", 5), &conflicting).await;
+
+    let v = svc
+        .agent_snapshot_op(ws.clone(), agent.clone())
+        .await
+        .expect("snapshot");
+    assert_eq!(
+        v["prs"],
+        json!({
+            "blocked": [
+                "o/r#1 (checks pending, review required, unresolved threads)",
+                "o2/r2#5 (conflicts)",
+            ],
+        }),
+        "{v}"
+    );
+}
+
+/// Write `msg` as a commit on `refname` with a fixed signature, so the same
+/// history replays to the same SHAs in another repository.
+fn fixed_commit(
+    repo: &git2::Repository,
+    refname: &str,
+    parents: &[git2::Oid],
+    msg: &str,
+) -> git2::Oid {
+    let sig =
+        git2::Signature::new("t", "t@example.com", &git2::Time::new(1_700_000_000, 0)).unwrap();
+    let tree_id = repo.index().unwrap().write_tree().unwrap();
+    let tree = repo.find_tree(tree_id).unwrap();
+    let parents: Vec<_> = parents
+        .iter()
+        .map(|p| repo.find_commit(*p).unwrap())
+        .collect();
+    let refs: Vec<_> = parents.iter().collect();
+    let oid = repo.commit(None, &sig, &sig, msg, &tree, &refs).unwrap();
+    repo.reference(refname, oid, true, msg).unwrap();
+    oid
+}
+
+/// A registered git root holding the PR head branch with commits the PR
+/// head lacks shows them as unpushed on the label — for a saved PR (branch
+/// from `headRef`) and a monitor-only PR (branch from the monitor's
+/// snapshot), the latter rebased (diverged). Equal or absent branches show
+/// no hint.
+#[tokio::test]
+async fn agent_snapshot_prs_flag_unpushed_local_commits() {
+    let (_t, svc, ws) = setup().await;
+    let agent = create_agent(&svc, &ws, "Watcher").await;
+
+    let dir = crate::test_support::test_tempdir("snapshot-unpushed-");
+    let repo = git2::Repository::init(dir.path()).unwrap();
+    let base = fixed_commit(&repo, "refs/heads/main", &[], "base");
+    let pushed = fixed_commit(&repo, "refs/heads/feat", &[base], "feat");
+    fixed_commit(&repo, "refs/heads/feat", &[pushed], "fix");
+    let conflict_head = fixed_commit(&repo, "refs/heads/old-fix", &[base], "fix pr");
+    let main = fixed_commit(&repo, "refs/heads/main", &[base], "main moved");
+    fixed_commit(&repo, "refs/heads/fix", &[main], "fix pr rebased");
+
+    let mut saved = tracked_pr(7, PullRequestStatus::Open, Some(true), Some("clean"), None);
+    saved.head_ref = Some("feat".into());
+    saved.head_sha = Some(pushed.to_string());
+    let mut gone = tracked_pr(9, PullRequestStatus::Open, Some(true), Some("clean"), None);
+    gone.head_ref = Some("not-here".into());
+    gone.head_sha = Some(pushed.to_string());
+    svc.store()
+        .upsert_workspace_git_root(&tracked_git_root(
+            &ws,
+            &dir.path().to_string_lossy(),
+            Some("o"),
+            Some("r"),
+            vec![saved.clone(), gone],
+        ))
+        .await
+        .expect("upsert root");
+
+    let mut monitored = crate::v1_goldens::pr_snapshot("open");
+    monitored.requirements.has_conflicts = true;
+    monitored.requirements.mergeable = Some(false);
+    monitored.requirements.checks.pending_required.clear();
+    monitored.requirements.approvals.decision = "approved".into();
+    monitored.requirements.approvals.have = 1;
+    monitored.requirements.threads.unresolved = Some(0);
+    monitored.head_sha = Some(conflict_head.to_string());
+    monitored.head_ref = Some("fix".into());
+    seed_monitor_snapshot(&svc, &ws, &agent, ("o", "r", 8), &monitored).await;
+
+    let v = svc
+        .agent_snapshot_op(ws.clone(), agent.clone())
+        .await
+        .expect("snapshot");
+    assert_eq!(
+        v["prs"],
+        json!({
+            "blocked": ["o/r#8 (conflicts, 2 unpushed, diverged)"],
+            "mergeable": ["o/r#7 (1 unpushed)", "o/r#9"],
+        }),
+        "{v}"
+    );
+
+    // Pushed: the local branch now equals the PR head.
+    repo.reference("refs/heads/feat", pushed, true, "reset")
+        .unwrap();
+    let v = svc
+        .agent_snapshot_op(ws.clone(), agent.clone())
+        .await
+        .expect("snapshot");
+    assert_eq!(v["prs"]["mergeable"], json!(["o/r#7", "o/r#9"]), "{v}");
+}
+
+/// A submodule of the workspace worktree that is not a registered git root
+/// still answers for its own repository: a monitored PR on it whose branch
+/// leads the PR head shows the unpushed hint.
+#[tokio::test]
+async fn agent_snapshot_prs_flag_unpushed_commits_in_an_unregistered_submodule() {
+    let (_t, svc, ws) = setup().await;
+    let agent = create_agent(&svc, &ws, "Watcher").await;
+
+    let dir = crate::test_support::test_tempdir("snapshot-submodule-");
+    let sub = crate::pr_hints::tests::repo_with_submodule(dir.path());
+    let pushed = fixed_commit(&sub, "refs/heads/feat", &[], "feat");
+    fixed_commit(&sub, "refs/heads/feat", &[pushed], "fix");
+
+    let mut row = svc.store().get_workspace(&ws).await.expect("workspace");
+    row.repository_owner = Some("o".into());
+    row.repository_name = Some("parent".into());
+    row.worktree_path = Some(dir.path().to_string_lossy().into_owned());
+    svc.store().update_workspace(&row).await.expect("update ws");
+
+    let mut monitored = crate::v1_goldens::pr_snapshot("open");
+    monitored.head_sha = Some(pushed.to_string());
+    monitored.head_ref = Some("feat".into());
+    seed_monitor_snapshot(&svc, &ws, &agent, ("o", "sub", 3), &monitored).await;
+
+    let v = svc
+        .agent_snapshot_op(ws.clone(), agent.clone())
+        .await
+        .expect("snapshot");
+    assert_eq!(
+        v["prs"],
+        json!({
+            "blocked": [
+                "o/sub#3 (checks pending, review required, unresolved threads, 1 unpushed)",
+            ],
+        }),
+        "{v}"
+    );
+}
+
 /// Create a note and mark it as a task with the given wire status string.
 async fn seed_task_note(svc: &Services, ws: &WorkspaceId, title: &str, status: &str) {
     let note = svc
@@ -46936,6 +48367,7 @@ async fn batch_delegate_rejects_empty_and_mixed_addressing() {
                     reasoning_effort: None,
                     agent_instructions: Some("do it my way".into()),
                     placement: None,
+                    isolated: None,
                 })]),
                 ..Default::default()
             },
@@ -47002,6 +48434,7 @@ async fn batch_delegate_rejects_unknown_specialist_default_fast() {
                         reasoning_effort: None,
                         agent_instructions: None,
                         placement: None,
+                        isolated: None,
                     }),
                     BatchTaskEntry::Id(t2.clone()),
                 ]),
@@ -47455,6 +48888,7 @@ async fn batch_delegate_per_task_options_override_top_level_defaults() {
                         reasoning_effort: Some("high".into()),
                         agent_instructions: None,
                         placement: None,
+                        isolated: None,
                     }),
                 ]),
                 specialist: Some("developer".into()),
@@ -49291,6 +50725,7 @@ async fn wire_agent_delegate_rejects_compound_model_in_batch_tasks() {
                 reasoning_effort: None,
                 agent_instructions: None,
                 placement: None,
+                isolated: None,
             })]),
             ..Default::default()
         },
@@ -49666,20 +51101,15 @@ async fn startup_resume_listing_never_exposes_a_stale_successful_candidate() {
         .await
         .unwrap();
     let reservations = svc.prepare_startup_resume().await.unwrap();
-    let park = Arc::new(crate::runtime_config::SupervisePark::default());
+    let park = crate::runtime_config::SupervisePark::new("interrupted list");
     let mut listing = svc.clone();
     listing.interrupted_list_park = Some(park.clone());
     let (result, ()) = tokio::join!(listing.agent_list_interrupted(), async {
-        timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(5)),
-            park.entered.notified(),
-        )
-        .await
-        .unwrap();
+        park.wait_reached().await;
         svc.resume_startup_candidate(&reservations, &id)
             .await
             .unwrap();
-        park.release.notify_one();
+        park.release();
     });
     let result = result.unwrap();
     assert_eq!(
@@ -50182,7 +51612,7 @@ async fn completion_startup_stop_drains_claimed_wake_and_skips_next_child() {
             .unwrap();
     }
     wait_for_persisted_watches(&svc, 2).await;
-    let park = Arc::new(crate::CompletionClassifyPark::default());
+    let park = crate::CompletionClassifyPark::new("completion claim");
     let restarted = Services::new_isolated(Store::open(&tmp.path).await.unwrap())
         .with_completion_claim_park(park.clone());
     let recovery = restarted.prepare_startup_completion_recovery().await;
@@ -50195,12 +51625,7 @@ async fn completion_startup_stop_drains_claimed_wake_and_skips_next_child() {
                 .await;
         }
     });
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(5)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("recovery claimed first wake");
+    park.wait_reached().await;
     // Live completion racing deferred boot delivery yields to its existing claim.
     restarted
         .handle_completion_event(&completion_event(
@@ -50212,7 +51637,7 @@ async fn completion_startup_stop_drains_claimed_wake_and_skips_next_child() {
         .await;
     stop.send(true).unwrap();
     assert!(!worker.is_finished(), "an admitted wake must drain");
-    park.release.notify_one();
+    park.release();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         worker,
@@ -50443,7 +51868,7 @@ async fn shutdown_claimed_resume_at_barrier(inside_send: bool) {
     let (_tmp, svc, ws) = setup().await;
     let bus = EventBus::new(svc.store.clone());
     let mut svc = svc.with_event_bus(bus.clone());
-    let park = Arc::new(crate::CompletionClassifyPark::default());
+    let park = crate::CompletionClassifyPark::new("interrupted resume");
     if inside_send {
         svc.interrupted_resume_park = Some(park.clone());
     }
@@ -50490,12 +51915,7 @@ async fn shutdown_claimed_resume_at_barrier(inside_send: bool) {
     let resume = intent_core::spawn_daemon(async move {
         resuming.resume_startup_candidate(&candidates, &id).await
     });
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(5)),
-        park.entered.notified(),
-    )
-    .await
-    .unwrap();
+    park.wait_reached().await;
     assert!(
         svc.store
             .get_interrupted_agent(&agent)
@@ -50511,7 +51931,7 @@ async fn shutdown_claimed_resume_at_barrier(inside_send: bool) {
     manager.begin_shutdown();
     manager.checkpoint_shutdown().await;
     svc.shutdown_agent_deliveries().await;
-    park.release.notify_one();
+    park.release();
     let outcome = timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         resume,
@@ -50656,11 +52076,11 @@ async fn send_queued_message_now_store_only_processing_requires_successful_persi
 }
 
 #[intent_test_macros::daemon_test]
-async fn script_monitor_waiting_advisory_and_after_all_retire_on_silent_cancel() {
+async fn script_monitor_waiting_defers_silently_and_after_all_retire_on_silent_cancel() {
     for grouped in [false, true] {
         let (_t, svc, ws) = setup().await;
         let svc = FakeRuntime::install(svc);
-        let park = Arc::new(crate::CompletionClassifyPark::default());
+        let park = crate::CompletionClassifyPark::new("completion claim");
         let svc = if grouped {
             svc
         } else {
@@ -50697,10 +52117,11 @@ async fn script_monitor_waiting_advisory_and_after_all_retire_on_silent_cancel()
             .await;
         svc.handle_completion_event(&completion_event(&ws, AGENT_IDLE, &child, data))
             .await;
-        assert_eq!(parent_message_count(&svc, &parent).await, 1);
-        assert!(parent_messages_text(&svc, &parent)
-            .await
-            .contains("Monitor check"));
+        assert_eq!(
+            parent_message_count(&svc, &parent).await,
+            0,
+            "a script-monitor-only wait sends no advisory"
+        );
         assert_eq!(svc.find_watches_for_child(&child).len(), 1);
         if grouped {
             svc.handle_completion_event(&completion_event(
@@ -50725,12 +52146,7 @@ async fn script_monitor_waiting_advisory_and_after_all_retire_on_silent_cancel()
             }
         });
         if !grouped {
-            timeout(
-                intentd_test_support::test_timeout(Duration::from_secs(5)),
-                park.entered.notified(),
-            )
-            .await
-            .expect("cancellation redelivery claims the watch");
+            park.wait_reached().await;
             // The competing idle pass must yield to the existing delivery;
             // its return does not promise that the winner has retired yet.
             svc.handle_completion_event(&completion_event(
@@ -50741,8 +52157,8 @@ async fn script_monitor_waiting_advisory_and_after_all_retire_on_silent_cancel()
             ))
             .await;
             assert_eq!(svc.find_watches_for_child(&child).len(), 1);
-            assert_eq!(parent_message_count(&svc, &parent).await, 1);
-            park.release.notify_one();
+            assert_eq!(parent_message_count(&svc, &parent).await, 0);
+            park.release();
         }
         timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
@@ -50767,7 +52183,7 @@ async fn script_monitor_waiting_advisory_and_after_all_retire_on_silent_cancel()
         .expect("cancellation redelivery retires the in-memory watch");
         wait_for_persisted_watches(&svc, 0).await;
         assert!(svc.find_watches_for_child(&child).is_empty());
-        assert_eq!(parent_message_count(&svc, &parent).await, 2);
+        assert_eq!(parent_message_count(&svc, &parent).await, 1);
         assert!(svc
             .ports
             .runtime()
@@ -51199,4 +52615,41 @@ async fn agent_list_pages_walk_every_row_once() {
         .await
         .expect_err("bad token");
     assert!(matches!(err, Error::InvalidParams(_)), "{err:?}");
+}
+
+/// A regular daemon retries an import placement the background walk never
+/// finished: the next message walks the machine list and clears the mark,
+/// instead of returning early and leaving it stranded.
+#[tokio::test]
+async fn a_regular_daemon_retries_a_stranded_import_placement() {
+    use intent_core::remote_launch::IMPORT_PLACEMENT_PENDING_METADATA_KEY;
+    let (_t, svc, ws) = setup().await;
+    let id = create_agent(&svc, &ws, "Transferred").await;
+    svc.store()
+        .set_agent_session_metadata_key(
+            &ws,
+            &id,
+            IMPORT_PLACEMENT_PENDING_METADATA_KEY,
+            "1",
+            Some(None),
+            None,
+        )
+        .await
+        .expect("mark the agent");
+    assert!(svc.may_spawn_provider_locally());
+
+    svc.refuse_local_agent_in_orchestrator_mode(&id, "agent.sendMessage")
+        .await
+        .expect("a regular daemon admits the agent");
+
+    let session = svc
+        .store()
+        .get_agent_session_summary(&id)
+        .await
+        .expect("session");
+    assert!(
+        !crate::import_placement::placement_pending(session.metadata.as_ref()),
+        "the next message placed the agent: {:?}",
+        session.metadata
+    );
 }

@@ -1,0 +1,41 @@
+# Daily CI job time budget: compares each ci.yml job's recent merge-queue
+# run times with its timeout-minutes (scripts/ci-job-budget.py). A job near
+# its limit is ejected from the queue by a slow runner with every test green:
+# `check` hit its 40-minute limit in 5 of 60 queue runs on 2026-12-02/03
+# (run 47054288483) after its median grew from ~17 to ~29 minutes in two
+# weeks, unnoticed. This run warns at p90 >= 75 % of a job's limit and fails
+# at 85 % or on any timeout, so the drift shows before the ejections. The
+# fix is to split the job or raise its limit with a reason in ci.yml.
+name: CI job budget
+
+on:
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Completed merge-queue runs to read
+        default: '40'
+
+permissions: {}
+
+jobs:
+  budget:
+    name: Merge-queue job time budget
+    if: github.repository_owner == 'intent-hq'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python3 -m pip install 'PyYAML==6.0.3'
+      - name: Compare recent job run times with their limits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNS: ${{ inputs.runs || '40' }}
+        run: python3 -I -B scripts/ci-job-budget.py --repo "$GITHUB_REPOSITORY" --runs "$RUNS"

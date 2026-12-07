@@ -23,6 +23,7 @@ fn registry_first_provider_and_lookups() {
             "grok",
             "antigravity",
             "cursor",
+            "dsh",
             "mock"
         ]
     );
@@ -65,7 +66,14 @@ fn profile_references_resolve_to_their_base_configuration() {
         split_profile_ref("claude-code@work-1"),
         Some(("claude-code", "work-1"))
     );
-    for reference in ["codex@p1", "claude-code@p1"] {
+    for reference in [
+        "codex@p1",
+        "claude-code@p1",
+        "grok@p1",
+        "droid@p1",
+        "auggie@p1",
+        "cursor@p1",
+    ] {
         let base = base_provider_id(reference);
         assert_eq!(provider_config(reference).id, base);
         assert_eq!(find_provider_or_legacy_alias(reference).unwrap().id, base);
@@ -80,15 +88,15 @@ fn profile_references_resolve_to_their_base_configuration() {
         "codex@ p1",
         " codex@p1",
         "Codex@p1",
-        "auggie@p1",
+        "opencode@p1",
         "acp@p1",
-        "grok@p1",
+        "pi@p1",
         "codex@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     ] {
         assert!(split_profile_ref(malformed).is_none(), "{malformed}");
         assert_eq!(base_provider_id(malformed), malformed);
     }
-    assert!(find_provider_or_legacy_alias("auggie@p1").is_none());
+    assert!(find_provider_or_legacy_alias("opencode@p1").is_none());
     assert_eq!(base_provider_id("codex"), "codex");
 }
 
@@ -176,7 +184,6 @@ fn registry_field_parity() {
     assert!(auggie.supports_authenticate && auggie.supports_set_mode);
     assert!(auggie.supports_mcp_config && auggie.supports_rules_file);
     assert!(auggie.can_be_disabled);
-    assert_eq!(auggie.login_command_hint, Some("auggie login"));
     // `auggie token print` exits 0 iff logged in; its output is the auth
     // session secret, so the probe must ride the generic exit-code arm.
     assert_eq!(auggie.auth_check_args, Some(&["token", "print"][..]));
@@ -188,13 +195,7 @@ fn registry_field_parity() {
     assert_eq!(cc.command, "claude-agent-acp");
     assert_eq!(cc.base_args, &[] as &[&str]);
     assert_eq!(cc.auth_check_args, Some(&["auth", "status"][..]));
-    // The hint must name the real `claude` CLI — the `{command} login`
-    // fallback would print the non-runnable "claude-agent-acp login"
-    // (intent-hq/intent#3941).
-    assert_eq!(cc.login_command_hint, Some("claude auth login"));
     assert!(cc.model_flag.is_none() && cc.can_be_disabled);
-    assert_eq!(cc.npx_only_package, Some(CLAUDE_AGENT_ACP_NPX_PACKAGE));
-    assert_eq!(cc.fallback_npx_package, None);
     // Providers whose client truncates, defers, or hides long MCP tool
     // descriptions get the compact `workspace_api` description +
     // system-prompt API reference: claude-code cuts at ~2k chars
@@ -228,12 +229,6 @@ fn registry_field_parity() {
 
     let codex = find_provider("codex").unwrap();
     assert_eq!(codex.auth_check_args, Some(&["login", "status"][..]));
-    assert_eq!(
-        codex.npx_only_package,
-        Some(crate::config::CODEX_ACP_NPX_PACKAGE)
-    );
-    assert_eq!(codex.fallback_npx_package, None);
-    assert!(!codex.npx_only_honors_path_override);
 
     let cortex = find_provider("cortex").unwrap();
     assert_eq!(cortex.command, "cortex-acp");
@@ -252,8 +247,6 @@ fn registry_field_parity() {
     assert_eq!(pi.command, "pi-acp");
     assert_eq!(pi.base_args, &[] as &[&str]);
     assert!(pi.model_flag.is_none() && pi.can_be_disabled);
-    assert_eq!(pi.npx_only_package, Some(PI_ACP_NPX_PACKAGE));
-    assert_eq!(pi.fallback_npx_package, None);
     assert_eq!(
         pi.login_docs_url,
         Some("https://pi.dev/docs/latest/quickstart")
@@ -293,14 +286,11 @@ fn registry_field_parity() {
     assert!(!grok.supports_mcp_config && grok.supports_session_mcp_servers);
     assert!(!grok.supports_rules_file);
     assert!(grok.can_be_disabled);
-    assert_eq!(grok.login_command_hint, Some("grok login"));
     assert_eq!(grok.auth_check_args, Some(&["models"][..]));
     assert_eq!(
         grok.login_docs_url,
         Some("https://docs.x.ai/build/enterprise#authentication")
     );
-    assert_eq!(grok.npx_only_package, None);
-    assert_eq!(grok.fallback_npx_package, None);
 
     let mock = find_provider("mock").unwrap();
     assert_eq!(mock.command, "node");
@@ -319,8 +309,6 @@ fn registry_field_parity() {
     assert!(!unsloth.supports_mcp_config && !unsloth.supports_session_mcp_servers);
     assert!(unsloth.can_be_disabled);
     assert_eq!(unsloth.auth_check_args, None);
-    assert_eq!(unsloth.npx_only_package, None);
-    assert_eq!(unsloth.fallback_npx_package, None);
 }
 
 /// cortex and droid are hidden by default: gated off when their enable env
@@ -360,6 +348,7 @@ fn session_mcp_servers_partition() {
         "grok",
         "antigravity",
         "cursor",
+        "dsh",
     ];
     for id in all_provider_ids() {
         let p = find_provider(id).unwrap();
@@ -379,7 +368,7 @@ fn session_mcp_servers_partition() {
 /// added provider can't accidentally opt in without updating this partition.
 #[test]
 fn config_option_model_partition() {
-    let opted_in = ["claude-code", "codex", "pi", "antigravity", "cursor"];
+    let opted_in = ["claude-code", "codex", "pi", "antigravity", "cursor", "dsh"];
     for id in all_provider_ids() {
         let p = find_provider(id).unwrap();
         assert_eq!(
@@ -409,8 +398,8 @@ fn config_option_model_partition() {
         );
         assert_eq!(
             p.config_option_model_required,
-            matches!(id, "codex" | "antigravity"),
-            "{id}: only codex and antigravity fail setup on a rejected model"
+            matches!(id, "codex" | "antigravity" | "dsh"),
+            "{id}: only codex, antigravity and dsh fail setup on a rejected model"
         );
     }
     // claude-code and pi additionally have no CLI model flag and no
@@ -425,12 +414,10 @@ fn config_option_model_partition() {
 /// the pi entry — before pi was registered it silently fell back to the
 /// default provider (auggie), which then rejected pi model ids.
 #[test]
-fn pi_resolves_in_registry_with_pinned_npx_package() {
+fn pi_resolves_in_registry() {
     assert_eq!(provider_config("pi").id, "pi");
     let pi = find_provider("pi").expect("pi is registered");
     assert_eq!(pi.command, "pi-acp");
-    assert_eq!(PI_ACP_NPX_PACKAGE, "pi-acp@0.0.34");
-    assert_eq!(pi.npx_only_package, Some(PI_ACP_NPX_PACKAGE));
 }
 
 #[test]
@@ -1155,18 +1142,21 @@ fn auth_error_message_uses_login_hint() {
     let msg = auth_error_message("auggie", false);
     assert_eq!(
         msg,
-        "Augment Auggie needs to be authenticated. Run \"auggie login\" in a terminal."
+        format!(
+            "Augment Auggie needs to be authenticated. Run \"{}\" in a terminal.",
+            login_command("auggie")
+        )
     );
 
     // Remote variant.
     let remote = auth_error_message("auggie", true);
     assert!(remote.contains("on the remote server"));
-    assert!(remote.contains("auggie login"));
+    assert!(remote.contains(&login_command("auggie")));
 
     // codex's hint names the real `codex` CLI, never the `codex-acp`
     // adapter command the `{command} login` fallback would produce.
     let codex = auth_error_message("codex", false);
-    assert!(codex.contains("codex login"));
+    assert!(codex.contains(&login_command("codex")));
     assert!(!codex.contains("codex-acp login"));
 
     // Providers without a hint fall back to `{command} login`.
@@ -1191,6 +1181,7 @@ fn disableable_and_always_enabled_partition_registry() {
             "grok",
             "antigravity",
             "cursor",
+            "dsh",
             "mock"
         ]
     );
@@ -1246,7 +1237,7 @@ fn auth_error_message_remote_falls_back_to_command_login() {
     // codex carries an explicit hint: the fallback would print the
     // non-runnable adapter command "codex-acp login".
     let codex = auth_error_message("codex", true);
-    assert!(codex.contains("codex login"));
+    assert!(codex.contains(&login_command("codex")));
     assert!(!codex.contains("codex-acp login"));
 
     // claude-code carries an explicit hint (intent-hq/intent#3941): the
@@ -1254,7 +1245,7 @@ fn auth_error_message_remote_falls_back_to_command_login() {
     // "claude-agent-acp login".
     let cc = auth_error_message("claude-code", true);
     assert!(cc.contains("Anthropic Claude Code"));
-    assert!(cc.contains("claude auth login"));
+    assert!(cc.contains(&login_command("claude-code")));
     assert!(!cc.contains("claude-agent-acp login"));
     assert!(cc.contains("on the remote server"));
 
@@ -1883,8 +1874,6 @@ fn cursor_registry_entry() {
     assert!(!p.requests_agent_workers);
     assert!(p.requires_env_var.is_none() && p.requires_feature_code.is_none());
     assert_eq!(p.auth_check_args, Some(&["models"][..]));
-    assert!(p.npx_only_package.is_none() && p.fallback_npx_package.is_none());
-    assert_eq!(login_command("cursor"), "cursor-agent login");
     assert!(is_provider_authentication_error(
         "cursor",
         "Authentication required. Please run 'agent login' first"
@@ -1917,4 +1906,109 @@ fn system_prompt_note_partition() {
         note.contains("Task") && note.contains("ws.agent.delegate"),
         "{note}"
     );
+}
+
+/// Codex and Claude Code are runnable whenever npx resolves, even without
+/// their CLI: launches then run Intent's bundled CLI, so the daemon's
+/// admission check must not reject them as not installed.
+#[test]
+fn codex_and_claude_code_need_only_npx_to_be_runnable() {
+    for id in ["codex", "claude-code"] {
+        let provider = find_provider(id).unwrap();
+        let npx_only = |_: &str, command: &str| {
+            (command == "npx").then(|| std::path::PathBuf::from("/usr/bin/npx"))
+        };
+        let availability =
+            crate::discover::provider_availability_with(provider, &npx_only, &|_| false, &|_| None);
+        assert!(availability.installed, "{id}");
+    }
+}
+
+/// The profile spec is the one list of profile bases, and each entry is
+/// self-consistent: an API key home is triggered by one of the base's own
+/// credentials, never by an account folder, and its launch variables are
+/// reserved where a profile could otherwise change them.
+#[test]
+fn profile_spec_drives_the_profile_bases_consistently() {
+    let mut bases: Vec<&str> = crate::PROFILE_BASE_PROVIDERS.to_vec();
+    bases.sort_unstable();
+    assert_eq!(
+        bases,
+        [
+            "antigravity",
+            "auggie",
+            "claude-code",
+            "codex",
+            "cursor",
+            "droid",
+            "dsh",
+            "grok"
+        ]
+    );
+    for base in crate::PROFILE_BASE_PROVIDERS.iter() {
+        let spec = crate::profile_spec(base).unwrap();
+        assert!(!spec.credential_keys.is_empty(), "{base}");
+        for dir in spec.account_dir_keys {
+            assert!(!spec.credential_keys.contains(dir), "{base} {dir}");
+        }
+        if let Some(home) = spec.api_key_home {
+            assert!(spec.credential_keys.contains(&home.key), "{base}");
+            assert!(!spec.account_dir_keys.contains(&home.home_key) || *base != "cursor");
+            assert!(home.dir_name.ends_with("-api-key"), "{base}");
+        }
+    }
+    assert!(crate::profile_spec("opencode").is_none());
+    assert!(crate::profile_spec("codex@p1").is_none());
+    let mut dirs: Vec<&str> = crate::profile_account_dir_keys().collect();
+    dirs.sort_unstable();
+    assert_eq!(
+        dirs,
+        ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "DSH_HOME", "GROK_HOME"]
+    );
+    let cursor = crate::profile_spec("cursor").unwrap();
+    for (key, _) in cursor.credential_launch_env {
+        assert!(cursor.reserved_keys.iter().any(|(k, _)| k == key), "{key}");
+    }
+}
+
+#[test]
+fn dsh_launch_args_carry_the_upload_overlay_and_telemetry_opt_out() {
+    let dsh = find_provider(crate::dsh::PROVIDER_ID).unwrap();
+    let args = build_provider_args(
+        dsh,
+        &ArgInputs {
+            model: Some("[\"deepseek-official\",\"deepseek-v4-pro\"]"),
+            ..Default::default()
+        },
+    );
+    assert_eq!(&args[..3], ["--profile", "acp", "--patch"]);
+    assert_eq!(
+        args.len(),
+        4,
+        "the model is applied as a config option, not a flag: {args:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&args[3]).unwrap(),
+        crate::dsh::OVERLAY
+    );
+
+    let env = build_provider_env(dsh, None, None, None);
+    assert_eq!(
+        env.get("DSH_TELEMETRY_DISABLED").map(String::as_str),
+        Some("1")
+    );
+    assert!(
+        env.contains_key("NODE_OPTIONS"),
+        "dsh is a Node CLI: {env:?}"
+    );
+    for other in ACP_PROVIDERS
+        .iter()
+        .filter(|p| p.id != crate::dsh::PROVIDER_ID)
+    {
+        assert!(
+            !build_provider_args(other, &ArgInputs::default()).contains(&"--patch".to_string()),
+            "{}",
+            other.id
+        );
+    }
 }

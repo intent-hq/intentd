@@ -6,7 +6,12 @@
 //! tunnel traffic to the local WSS port. The private key is persisted under
 //! the daemon data dir (`tunnel/tailcat.private.json`), so the `tc...`
 //! address — derived from the key — is stable across daemon and sidecar
-//! restarts. The supervisor restarts the child with capped exponential
+//! restarts. A self-hosted relay (`server.tunnel.derpUrl`) gets its own key,
+//! with the relay's region embedded in the address: tailcat (v0.4.0) puts
+//! only a region number in the address otherwise, which a dialer would look
+//! up in tailcat's default map. Each start with a relay first checks that
+//! its map loads and one of its relays answers; there is no fallback to the
+//! default relay. The supervisor restarts the child with capped exponential
 //! backoff when it exits unexpectedly, and kills it on stop (settings toggle
 //! or daemon shutdown; `kill_on_drop` covers abort paths).
 
@@ -27,34 +32,9 @@ const DEFAULT_ADDRESS_TIMEOUT: Duration = Duration::from_secs(60);
 const RESTART_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
 const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
-/// Resolve the tailcat binary: `INTENTD_TAILCAT_BIN` env override (dev seam)
-/// → `libexec/tailcat` next to the daemon binary (release archive layout) →
-/// `tailcat` next to the daemon binary → bare `tailcat` (PATH lookup).
-pub fn resolve_tailcat_bin() -> PathBuf {
-    if let Ok(p) = std::env::var("INTENTD_TAILCAT_BIN") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    let name = if cfg!(windows) {
-        "tailcat.exe"
-    } else {
-        "tailcat"
-    };
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let libexec = dir.join("libexec").join(name);
-            if libexec.exists() {
-                return libexec;
-            }
-            let sibling = dir.join(name);
-            if sibling.exists() {
-                return sibling;
-            }
-        }
-    }
-    PathBuf::from(name)
-}
+/// Resolve the tailcat binary ([`intent_core::tailcat::resolve_tailcat_bin`],
+/// shared with the orchestrator).
+pub use intent_core::tailcat::resolve_tailcat_bin;
 
 /// Map a tailcat spawn failure into an actionable error. `NotFound` means the
 /// sidecar binary is missing entirely (`resolve_tailcat_bin` already probed
@@ -106,9 +86,10 @@ fn tailcat_spawn_error_impl(
 /// from concurrent settings updates (single async Mutex over the state).
 pub struct TunnelSupervisor {
     bin: PathBuf,
-    /// `<data_dir>/tunnel/tailcat.private.json` — persisted named key; same
-    /// key ⇒ same `tc...` address across restarts.
-    key_path: PathBuf,
+    /// `<data_dir>/tunnel`: holds `tailcat.private.json` (the default
+    /// relay's key) and one key per self-hosted relay; same key ⇒ same
+    /// `tc...` address across restarts.
+    state_dir: PathBuf,
     address_timeout: Duration,
     state: tokio::sync::Mutex<Option<Running>>,
 }
@@ -126,12 +107,29 @@ struct Running {
 }
 
 impl TunnelSupervisor {
+    /// The key for `derp_url`: `tailcat.private.json` for the default relay,
+    /// else one named after a hash of the URL.
+    fn key_path(&self, derp_url: Option<&str>) -> PathBuf {
+        use sha2::Digest as _;
+        match derp_url.filter(|u| !u.is_empty()) {
+            None => self.state_dir.join("tailcat.private.json"),
+            Some(url) => {
+                let digest = sha2::Sha256::digest(url.as_bytes());
+                let mut prefix = [0u8; 8];
+                prefix.copy_from_slice(&digest[..8]);
+                let name = u64::from_be_bytes(prefix);
+                self.state_dir
+                    .join(format!("tailcat-relay-{name:016x}.private.json"))
+            }
+        }
+    }
+
     /// `state_dir` is the directory holding the persisted key (created on
     /// first start), conventionally `<data_dir>/tunnel`.
     pub fn new(bin: PathBuf, state_dir: &Path) -> Self {
         Self {
             bin,
-            key_path: state_dir.join("tailcat.private.json"),
+            state_dir: state_dir.to_path_buf(),
             address_timeout: DEFAULT_ADDRESS_TIMEOUT,
             state: tokio::sync::Mutex::new(None),
         }
@@ -153,10 +151,14 @@ impl TunnelSupervisor {
         if let Some(running) = state.as_ref() {
             return Ok(running.address.clone());
         }
-        self.ensure_key(derp_url.as_deref()).await?;
+        if let Some(url) = derp_url.as_deref() {
+            check_relay(url).await?;
+        }
+        let key_path = self.key_path(derp_url.as_deref());
+        self.ensure_key(&key_path, derp_url.as_deref()).await?;
         let (child, address) = spawn_and_read_address(
             &self.bin,
-            &self.key_path,
+            &key_path,
             ws_port,
             derp_url.as_deref(),
             self.address_timeout,
@@ -167,7 +169,7 @@ impl TunnelSupervisor {
         let recycle = std::sync::Arc::new(tokio::sync::Notify::new());
         let task = intent_core::spawn_daemon(supervise(
             self.bin.clone(),
-            self.key_path.clone(),
+            key_path,
             ws_port,
             derp_url,
             self.address_timeout,
@@ -240,11 +242,11 @@ impl TunnelSupervisor {
     /// rendezvous region in so restarts land in the same place without
     /// re-probing. `derp_url` (when set) must be passed here too so region
     /// discovery uses the configured DERP map, not tailcat's default one.
-    async fn ensure_key(&self, derp_url: Option<&str>) -> Result<()> {
-        if self.key_path.exists() {
+    async fn ensure_key(&self, key_path: &Path, derp_url: Option<&str>) -> Result<()> {
+        if key_path.exists() {
             return Ok(());
         }
-        if let Some(dir) = self.key_path.parent() {
+        if let Some(dir) = key_path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| {
                 Error::Internal(format!(
                     "cannot create tunnel state dir {}: {e}",
@@ -252,7 +254,7 @@ impl TunnelSupervisor {
                 ))
             })?;
         }
-        let output = genkey_command(&self.bin, &self.key_path, derp_url)
+        let output = genkey_command(&self.bin, key_path, derp_url)
             .output()
             .await
             .map_err(|e| tailcat_spawn_error("genkey", &self.bin, &e))?;
@@ -270,16 +272,147 @@ impl TunnelSupervisor {
 
 /// Build the `tailcat genkey` command: persisted key path, optional custom
 /// DERP map URL (so `--fixed-region` discovery probes the configured map,
-/// not the default one), fixed region baked into the key.
+/// not the default one, and `--embed-derp-map` puts that region in the
+/// address), fixed region baked into the key.
 fn genkey_command(bin: &Path, key_path: &Path, derp_url: Option<&str>) -> Command {
     let mut cmd = Command::new(bin);
     cmd.arg("genkey")
         .arg(format!("--key={}", key_path.display()));
     if let Some(url) = derp_url.filter(|u| !u.is_empty()) {
-        cmd.arg(format!("--derpmap-url={url}"));
+        cmd.arg(format!("--derpmap-url={url}"))
+            .arg("--embed-derp-map");
     }
     cmd.arg("--fixed-region").stdin(Stdio::null());
     cmd
+}
+
+/// How long the relay check waits for the map, and for any relay to answer.
+const RELAY_MAP_TIMEOUT: Duration = Duration::from_secs(10);
+const RELAY_NODE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What every failed relay check says first; the cloud bootstrap looks for it.
+pub const RELAY_UNREACHABLE: &str = "the self-hosted relay is unreachable";
+
+/// One DERP relay of a map to probe.
+#[derive(Debug, PartialEq, Eq)]
+struct RelayTarget {
+    host: String,
+    port: u16,
+    /// The map's `InsecureForTests`: the relay speaks plain HTTP.
+    insecure: bool,
+}
+
+impl RelayTarget {
+    /// derper's liveness endpoint on this relay.
+    fn probe_url(&self) -> String {
+        let scheme = if self.insecure { "http" } else { "https" };
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        format!("{scheme}://{host}:{}/derp/probe", self.port)
+    }
+}
+
+/// The DERP relays of `map` to probe: each node's `IPv4` (unless empty or
+/// `"none"`) or `HostName`, at `DERPPort` (default 443). STUN-only nodes
+/// relay nothing and are left out.
+fn relay_targets(map: &serde_json::Value) -> Vec<RelayTarget> {
+    let mut targets = Vec::new();
+    let regions = map["Regions"]
+        .as_object()
+        .into_iter()
+        .flat_map(|r| r.values());
+    for node in regions.flat_map(|region| region["Nodes"].as_array().into_iter().flatten()) {
+        if node["STUNOnly"].as_bool() == Some(true) {
+            continue;
+        }
+        let host = [&node["IPv4"], &node["HostName"]]
+            .into_iter()
+            .filter_map(serde_json::Value::as_str)
+            .find(|h| !h.is_empty() && *h != "none");
+        let port = node["DERPPort"]
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p != 0)
+            .unwrap_or(443);
+        if let Some(host) = host {
+            targets.push(RelayTarget {
+                host: host.to_owned(),
+                port,
+                insecure: node["InsecureForTests"].as_bool() == Some(true),
+            });
+        }
+    }
+    targets
+}
+
+/// Fetch the DERP map at `url` and ask its relays' liveness endpoint, all
+/// at once within [`RELAY_NODE_TIMEOUT`]; any HTTP answer counts. A TCP
+/// connect alone proves nothing: an E2B sandbox's network accepts a connect
+/// to any port (intent#9825).
+async fn check_relay(url: &str) -> Result<()> {
+    let unreachable = |why: String| Error::Internal(format!("{RELAY_UNREACHABLE} ({url}): {why}"));
+    let client = reqwest::Client::builder()
+        .timeout(RELAY_MAP_TIMEOUT)
+        .build()
+        .map_err(|e| unreachable(e.to_string()))?;
+    let map: serde_json::Value = client
+        .get(url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| unreachable(format!("its map did not load: {e}")))?
+        .json()
+        .await
+        .map_err(|e| unreachable(format!("its map is not a DERP map: {e}")))?;
+    let targets = relay_targets(&map);
+    if targets.is_empty() {
+        return Err(unreachable("its map lists no relay".into()));
+    }
+    // A relay may serve a self-signed certificate (pinned by `CertName`,
+    // which tailcat checks); this probe only asks whether it answers.
+    let probe = reqwest::Client::builder()
+        .timeout(RELAY_NODE_TIMEOUT)
+        .danger_accept_invalid_certs(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| unreachable(e.to_string()))?;
+    let mut probes = tokio::task::JoinSet::new();
+    for target in targets {
+        let probe = probe.clone();
+        probes.spawn(async move {
+            probe
+                .get(target.probe_url())
+                .send()
+                .await
+                .map(drop)
+                .map_err(|e| format!("{}:{}: {e}", target.host, target.port))
+        });
+    }
+    let answered = tokio::time::timeout(RELAY_NODE_TIMEOUT, async {
+        let mut last = String::new();
+        while let Some(probe) = probes.join_next().await {
+            match probe {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(why)) => last = why,
+                Err(e) => last = e.to_string(),
+            }
+        }
+        Err(last)
+    })
+    .await;
+    match answered {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(last)) => Err(unreachable(format!(
+            "no relay in its map answered ({last})"
+        ))),
+        Err(_) => Err(unreachable(format!(
+            "no relay in its map answered within {}s",
+            RELAY_NODE_TIMEOUT.as_secs()
+        ))),
+    }
 }
 
 /// Build the `tailcat serve` command: JSON address output, the persisted key,
@@ -857,6 +990,37 @@ esac
     }
 
     #[test]
+    fn relay_targets_skip_stun_only_nodes_and_default_to_port_443() {
+        let map = serde_json::json!({ "Regions": {
+            "900": { "Nodes": [
+                { "HostName": "derp.example.com" },
+                { "HostName": "b.example.com", "IPv4": "none", "DERPPort": 8443 },
+                { "HostName": "stun.example.com", "STUNOnly": true },
+                { "HostName": "c.example.com", "IPv4": "192.0.2.7", "DERPPort": 0 },
+                { "IPv4": "" },
+            ] },
+        } });
+        let target = |host: &str, port: u16| RelayTarget {
+            host: host.to_owned(),
+            port,
+            insecure: false,
+        };
+        assert_eq!(
+            relay_targets(&map),
+            [
+                target("derp.example.com", 443),
+                target("b.example.com", 8443),
+                target("192.0.2.7", 443),
+            ]
+        );
+        assert_eq!(
+            target("b.example.com", 8443).probe_url(),
+            "https://b.example.com:8443/derp/probe"
+        );
+        assert!(relay_targets(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
     fn resolve_tailcat_bin_prefers_env_override() {
         // Serialized by cargo's per-test process? No — env is process-global.
         // Use a unique var read + restore to stay hermetic.
@@ -868,5 +1032,66 @@ esac
             Some(v) => std::env::set_var("INTENTD_TAILCAT_BIN", v),
             None => std::env::remove_var("INTENTD_TAILCAT_BIN"),
         }
+    }
+
+    /// A local server: each connection gets an HTTP 200 with `body`, or
+    /// with `None` is closed without a byte, as E2B's network answers a
+    /// connect to any port. Returns its port.
+    async fn local_server(body: Option<String>) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let Some(body) = body.clone() else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        port
+    }
+
+    /// The URL of a DERP map whose one plain-HTTP node is `node_port`.
+    async fn map_url(node_port: u16) -> String {
+        let map = serde_json::json!({ "Regions": { "900": { "RegionID": 900, "Nodes": [{
+            "Name": "900a", "RegionID": 900, "HostName": "127.0.0.1",
+            "DERPPort": node_port, "InsecureForTests": true,
+        }] } } });
+        let port = local_server(Some(map.to_string())).await;
+        format!("http://127.0.0.1:{port}/derpmap.json")
+    }
+
+    /// E2B's network accepts a connect to any port: a relay that takes the
+    /// connection and never answers is not reachable (intent#9825).
+    #[tokio::test]
+    async fn a_relay_that_accepts_connections_but_never_answers_is_unreachable() {
+        let node = local_server(None).await;
+        let error = check_relay(&map_url(node).await)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(RELAY_UNREACHABLE), "{error}");
+        assert!(error.contains(&format!("127.0.0.1:{node}")), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_answers_its_probe_is_reachable() {
+        let node = local_server(Some(String::new())).await;
+        check_relay(&map_url(node).await).await.unwrap();
     }
 }

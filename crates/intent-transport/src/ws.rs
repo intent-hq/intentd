@@ -48,6 +48,7 @@ use crate::auth::{
     extract_token, is_allowed_origin, validate_token, AsyncTokenStore, ResolvedCredential,
 };
 use crate::conn::{self, ConnSubs};
+use crate::connection_set::ConnectionHook;
 use crate::context::Caller;
 use crate::lifecycle::{StartState, DEFAULT_PORT, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT};
 use crate::reverse::{PrimaryReverseRegistry, ReverseChannel, ReverseTransport};
@@ -373,7 +374,15 @@ pub(crate) struct ClientHandle {
     /// Last pong receipt on the monotonic clock ([`mono_ms`]), NOT wall time.
     pub last_pong: Arc<AtomicI64>,
     pub abort: AbortHandle,
+    /// Membership in the installed [`crate::connection_set::ConnectionSet`]:
+    /// dropped with the handle, when the connection leaves the registry.
+    pub _connection: Option<crate::connection_set::ConnectionGuard>,
 }
+
+/// How long a connection closed through its
+/// [`crate::connection_set::ConnectionSet`] gets to send its `1001` close
+/// before its task is aborted.
+const SET_CLOSE_GRACE: Duration = Duration::from_secs(1);
 
 /// Shared listener state (the TS server instance). Lifecycle methods are in
 /// [`crate::lifecycle`]; transport mechanics are below.
@@ -394,6 +403,10 @@ pub(crate) struct WsInner {
     /// `WsOptions::locality_override`.
     pub locality_is_local: bool,
     pub bind_addresses: Vec<IpAddr>,
+    /// The addresses the running listener actually serves: `bind_addresses`
+    /// minus any not available yet (see `lifecycle::bind_all`), which join
+    /// once a retry binds them. Empty while stopped.
+    pub bound: Mutex<Vec<IpAddr>>,
     pub base_port: u16,
     /// Pinned SHA-256 cert fingerprint; `None` in insecure mode (no TLS cert).
     pub fingerprint: Option<String>,
@@ -431,6 +444,9 @@ pub(crate) struct WsInner {
     /// The executor link served on `/node/link` and `/node/git`; `None`
     /// answers those paths with `404`.
     pub executor_links: Option<Arc<crate::node_link::ExecutorLinks>>,
+    /// The set every accepted connection joins
+    /// ([`WsApiServer::install_connection_set`]); `None` in `intentd`.
+    pub connections: Option<crate::connection_set::ConnectionHook>,
 }
 
 /// The HTTPS+WSS listener. Cheap to clone (`Arc` inside); `start()`/`stop()` are
@@ -474,6 +490,7 @@ impl WsApiServer {
             // local/remote (§5.14).
             locality_is_local: crate::host::resolve_is_local(false, options.locality_override),
             bind_addresses: options.bind_addresses.clone(),
+            bound: Mutex::new(Vec::new()),
             base_port: options.base_port,
             fingerprint: Some(tls.fingerprint256.clone()),
             heartbeat_interval: options.heartbeat_interval,
@@ -492,6 +509,7 @@ impl WsApiServer {
             redeem_throttle: crate::invite::new_redeem_throttle(),
             guests: GuestRegistry::new(options.guest_limits),
             executor_links: None,
+            connections: None,
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -523,6 +541,7 @@ impl WsApiServer {
             auth_enabled: false,
             locality_is_local: crate::host::resolve_is_local(false, options.locality_override),
             bind_addresses: options.bind_addresses.clone(),
+            bound: Mutex::new(Vec::new()),
             base_port: options.base_port,
             fingerprint: None,
             heartbeat_interval: options.heartbeat_interval,
@@ -541,6 +560,7 @@ impl WsApiServer {
             redeem_throttle: crate::invite::new_redeem_throttle(),
             guests: GuestRegistry::new(options.guest_limits),
             executor_links: None,
+            connections: None,
         };
         Self {
             inner: Arc::new(inner),
@@ -566,6 +586,7 @@ impl WsApiServer {
             auth_enabled: tls.is_some() && options.auth_enabled,
             locality_is_local: crate::host::resolve_is_local(false, options.locality_override),
             bind_addresses: options.bind_addresses.clone(),
+            bound: Mutex::new(Vec::new()),
             base_port: options.base_port,
             fingerprint: tls.map(|t| t.fingerprint256.clone()),
             heartbeat_interval: options.heartbeat_interval,
@@ -584,6 +605,7 @@ impl WsApiServer {
             redeem_throttle: crate::invite::new_redeem_throttle(),
             guests: GuestRegistry::new(options.guest_limits),
             executor_links: None,
+            connections: None,
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -668,6 +690,18 @@ impl WsApiServer {
         inner.executor_links = Some(links);
     }
 
+    /// Join every connection this listener accepts to `set` (the
+    /// orchestrator's tenant connections), so closing the set closes them.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the inner state is already shared (called after `start`).
+    pub fn install_connection_set(&mut self, set: crate::connection_set::ConnectionHook) {
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("WsApiServer inner not yet shared before install_connection_set");
+        inner.connections = Some(set);
+    }
+
     /// Start the listener, returning the bound port (single-flight).
     ///
     /// # Errors
@@ -719,6 +753,22 @@ impl WsApiServer {
     /// The bound port, or `None` when not currently running.
     pub async fn bound_port(&self) -> Option<u16> {
         self.inner.state.lock().await.port
+    }
+
+    /// The addresses the running listener serves right now — the configured
+    /// set minus any not yet available on this machine (a Tailscale address
+    /// before Tailscale is up). Empty while stopped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the bound-set mutex is poisoned.
+    #[must_use]
+    pub fn bound_addresses(&self) -> Vec<IpAddr> {
+        self.inner
+            .bound
+            .lock()
+            .expect("ws bound set poisoned")
+            .clone()
     }
 
     /// The number of currently-connected WebSocket clients (the `/health` count).
@@ -960,6 +1010,16 @@ impl WsInner {
                 .bootstrap_upgrade(stream, path, target, authorization.as_deref(), ws_key)
                 .await;
         }
+        // A closed connection set (the orchestrator tenant's, after its
+        // fence) admits nothing: refused before the `101`, so no frame of a
+        // late connection reaches the router.
+        if self
+            .connections
+            .as_ref()
+            .is_some_and(ConnectionHook::is_closed)
+        {
+            return reject(&mut stream, 503, "Service Unavailable").await;
+        }
         // `/invite` (multiplayer w4): the ONE unauthenticated endpoint. It
         // has no bearer token by construction — the invitee holds only the
         // link — so it skips credential resolution and gets a dedicated loop
@@ -1027,6 +1087,12 @@ impl WsInner {
         let caller = credential.into_caller(self.api.as_ref()).await;
         if principal_credential && caller.is_none() {
             return reject(&mut stream, 401, "Unauthorized").await;
+        }
+        // A replica (stage D) opens no tunnel: it reaches loopback ports of
+        // the host this process runs on, which is the lease holder's reach,
+        // and a tunnel is not a frame loop the replica gate sees.
+        if path == "/tunnel" && self.api.is_replica() {
+            return reject(&mut stream, 403, "Forbidden").await;
         }
         // Members have the owner's loopback preview reach. Workspace guests
         // remain refused; hello fields cannot alter credential-derived authority.
@@ -1165,6 +1231,10 @@ impl WsInner {
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        // Checked again here: the set may have closed during the upgrade.
+        if self.set_closed() {
+            return;
+        }
         let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
         let (cmd_tx, cmd_rx) = mpsc::channel::<ConnCmd>(8);
         let last_pong = Arc::new(AtomicI64::new(mono_ms()));
@@ -1177,15 +1247,7 @@ impl WsInner {
                     .await;
             }
         });
-        let abort = handle.abort_handle();
-        self.clients.lock().expect("ws clients poisoned").insert(
-            id,
-            ClientHandle {
-                cmd_tx,
-                last_pong,
-                abort,
-            },
-        );
+        self.insert_client(id, cmd_tx, last_pong, handle.abort_handle());
     }
 
     /// Register a new `/tunnel` client and spawn its mux loop. Tunnel
@@ -1202,6 +1264,10 @@ impl WsInner {
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        // Checked again here: the set may have closed during the upgrade.
+        if self.set_closed() {
+            return;
+        }
         let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
         let (cmd_tx, cmd_rx) = mpsc::channel::<ConnCmd>(8);
         let last_pong = Arc::new(AtomicI64::new(mono_ms()));
@@ -1226,15 +1292,7 @@ impl WsInner {
                 this.deregister(id);
             }
         });
-        let abort = handle.abort_handle();
-        self.clients.lock().expect("ws clients poisoned").insert(
-            id,
-            ClientHandle {
-                cmd_tx,
-                last_pong,
-                abort,
-            },
-        );
+        self.insert_client(id, cmd_tx, last_pong, handle.abort_handle());
     }
 
     /// Register a new `/invite` client and spawn its redemption loop. Invite
@@ -1250,6 +1308,10 @@ impl WsInner {
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        // Checked again here: the set may have closed during the upgrade.
+        if self.set_closed() {
+            return;
+        }
         let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
         let (cmd_tx, cmd_rx) = mpsc::channel::<ConnCmd>(8);
         let last_pong = Arc::new(AtomicI64::new(mono_ms()));
@@ -1264,15 +1326,7 @@ impl WsInner {
                 this.deregister(id);
             }
         });
-        let abort = handle.abort_handle();
-        self.clients.lock().expect("ws clients poisoned").insert(
-            id,
-            ClientHandle {
-                cmd_tx,
-                last_pong,
-                abort,
-            },
-        );
+        self.insert_client(id, cmd_tx, last_pong, handle.abort_handle());
     }
 
     /// Drive one `/invite` connection (multiplayer w4). No caller is bound
@@ -1316,6 +1370,25 @@ impl WsInner {
                         };
                         match crate::invite::classify(&value) {
                             Some(req) if req.method.on_invite_endpoint() => {
+                                // A replica refuses the invite flow before
+                                // any throttle or store work (`replica_gate`):
+                                // its nonce and flow caps live in one process.
+                                if self.api.is_replica() {
+                                    if req.id_present {
+                                        let method = value
+                                            .get("method")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or_default();
+                                        let (code, message, data) = crate::replica_gate::refusal(
+                                            method,
+                                            self.api.replica_lease_holder().as_deref(),
+                                        );
+                                        let frame = crate::events::error_frame_with_data(
+                                            &req.id_echo, code, &message, &data);
+                                        if sink.send(Message::Text(frame.into())).await.is_err() { break; }
+                                    }
+                                    continue;
+                                }
                                 if let Err(refusal) = crate::invite::admit_redeem(
                                     &req, &self.redeem_throttle, Instant::now())
                                 {
@@ -1399,6 +1472,67 @@ impl WsInner {
         let _ = sink.close().await;
     }
 
+    /// Add a spawned connection to the registry, after joining it to the
+    /// installed connection set. Closing the set sends the connection its
+    /// `1001` close and aborts its task after [`SET_CLOSE_GRACE`]; a set that
+    /// is already closed closes the connection at once and it is not added.
+    fn insert_client(
+        self: &Arc<Self>,
+        id: u64,
+        cmd_tx: mpsc::Sender<ConnCmd>,
+        last_pong: Arc<AtomicI64>,
+        abort: AbortHandle,
+    ) {
+        let connection = self.connections.as_ref().map(|set| {
+            let close_tx = cmd_tx.clone();
+            let close_abort = abort.clone();
+            let listener = Arc::downgrade(self);
+            // An aborted task never deregisters itself: drop its entry here
+            // so it does not wait for the heartbeat reaper.
+            let abort_and_forget = move || {
+                close_abort.abort();
+                if let Some(listener) = listener.upgrade() {
+                    listener.deregister(id);
+                }
+            };
+            set.register(move || {
+                let _ = close_tx.try_send(ConnCmd::Close);
+                match tokio::runtime::Handle::try_current() {
+                    Ok(runtime) => {
+                        runtime.spawn(async move {
+                            tokio::time::sleep(SET_CLOSE_GRACE).await;
+                            abort_and_forget();
+                        });
+                    }
+                    Err(_) => abort_and_forget(),
+                }
+            })
+        });
+        let connection = match connection {
+            // The set is closed: the close already ran. Never registered, so
+            // a loop that ends before this insert cannot leave a stale entry.
+            Some(None) => return,
+            Some(Some(guard)) => Some(guard),
+            None => None,
+        };
+        self.clients.lock().expect("ws clients poisoned").insert(
+            id,
+            ClientHandle {
+                cmd_tx,
+                last_pong,
+                abort,
+                _connection: connection,
+            },
+        );
+    }
+
+    /// Whether the installed connection set is closed; `false` without one.
+    fn set_closed(&self) -> bool {
+        self.connections
+            .as_ref()
+            .is_some_and(ConnectionHook::is_closed)
+    }
+
     /// Remove a client from the registry (idempotent).
     fn deregister(&self, id: u64) {
         self.clients
@@ -1428,6 +1562,7 @@ impl WsInner {
     {
         enum Input {
             Revoked(std::result::Result<intent_core::PrincipalRevocation, ()>),
+            AppEnded,
             RoleChanged(bool),
             Incoming(Option<std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>),
             Outbound(crate::OutboundFrame),
@@ -1508,10 +1643,28 @@ impl WsInner {
         if revoked_principal.is_none() {
             revocations = None;
         }
+        // Replica mode (stage D): the owner's revocation feed and rotation
+        // watch are process-local, so a replica re-checks this connection's
+        // credential on a timer too, closing a connection that only listens
+        // (`replica_gate::credential_valid`). The check runs in its own task,
+        // so this loop's traffic never cancels it half-way; dropping the
+        // guard ends it with the connection.
+        let (mut replica_lost, _replica_watch) =
+            if self.api.is_replica() && credential_binding.is_some() {
+                let (lost, guard) = crate::replica_gate::watch_credential(
+                    self.api.clone(),
+                    credential_binding.clone(),
+                    caller.clone(),
+                );
+                (Some(lost), Some(guard))
+            } else {
+                (None, None)
+            };
         let connection = async {
             loop {
                 // Only revocation has priority; keep ordinary traffic fair so
                 // a queued request burst cannot starve replies or heartbeats.
+                let app_end = subs.app.end_signal();
                 let input = if subs.pairing.revoked {
                     Input::Revoked(Err(()))
                 } else {
@@ -1519,6 +1672,14 @@ impl WsInner {
                         biased;
                         () = crate::auth::await_rotation(&mut rotation) => Input::Revoked(Err(())),
                         revoked = recv_revocation(&mut revocations) => Input::Revoked(revoked),
+                        () = async {
+                            match replica_lost.as_mut() {
+                                // The watcher ended (lost or gone): fail closed.
+                                Some(lost) => { let _ = lost.await; }
+                                None => std::future::pending().await,
+                            }
+                        } => Input::Revoked(Err(())),
+                        () = crate::app_conn::wait_end(app_end) => Input::AppEnded,
                         input = async {
                             tokio::select! {
                                 change = async { role_changes.as_mut().expect("guarded").recv().await }, if role_changes.is_some() => Input::RoleChanged(change.is_some()),
@@ -1530,6 +1691,37 @@ impl WsInner {
                     }
                 };
                 match input {
+                    Input::AppEnded => {
+                        // Intent apps (§5.60): the app session ended or an
+                        // attach failed. Flush the replies already answered,
+                        // then close with 1008.
+                        read_connection.retire();
+                        subs = ConnSubs::default();
+                        reverse.close();
+                        let deadline = tokio::time::Instant::now() + REVOKE_FLUSH_GRACE;
+                        while !app_tx.priority_idle() {
+                            let next =
+                                tokio::time::timeout_at(deadline, app_rx.recv_priority()).await;
+                            let Ok(Some(frame)) = next else { break };
+                            if frame.is_private() || frame.len() > crate::MAX_OUTBOUND_MESSAGE_BYTES
+                            {
+                                continue;
+                            }
+                            if !matches!(
+                                tokio::time::timeout_at(deadline, frame.write_wss(&mut sink)).await,
+                                Ok(Ok(()))
+                            ) {
+                                break;
+                            }
+                        }
+                        let _ = sink
+                            .send(Message::Close(Some(CloseFrame {
+                                code: CloseCode::Policy,
+                                reason: "app session ended".into(),
+                            })))
+                            .await;
+                        break;
+                    }
                     Input::Revoked(revoked) => {
                         match revoked {
                             Ok(ref revocation)

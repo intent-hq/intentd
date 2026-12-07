@@ -22,6 +22,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use intent_core::daemon_only_metadata::{self, MetadataSource};
 use intent_core::transfer::TransferTableStat;
 use intent_core::{
     now_iso, AgentId, Error, KnownRepo, Principal, PrincipalId, RepositoryRootId,
@@ -54,25 +55,6 @@ use crate::{
     RepositoryInitializationOutcome, RepositoryInitializationPersistence, RepositoryLifecycleKey,
     RepositoryLifecycleObserver, RepositoryPendingDeleteGuard,
 };
-
-impl PgStore {
-    /// A read-only transaction with one snapshot for all its statements.
-    async fn begin_repository_snapshot(&self) -> Result<Transaction<'static, Postgres>> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            .await
-            .map_err(db)?;
-        if self.options.rls_guard {
-            sqlx::query("SELECT set_config('intent.tenant_id', $1, true)")
-                .bind(self.tenant())
-                .execute(&mut *tx)
-                .await
-                .map_err(db)?;
-        }
-        Ok(tx)
-    }
-}
 
 // ---- repository lifecycle ----------------------------------------------------
 
@@ -713,7 +695,7 @@ impl PgStore {
         principal_id: &PrincipalId,
         original_token_hash: Option<&str>,
     ) -> Result<RepositoryHostAuthoritySnapshot> {
-        let mut tx = self.begin_repository_snapshot().await?;
+        let mut tx = self.begin_read_snapshot().await?;
         let snapshot = self
             .read_host_authority_snapshot(&mut tx, principal_id, original_token_hash)
             .await?;
@@ -751,7 +733,7 @@ impl PgStore {
         &self,
         workspace_id: &WorkspaceId,
     ) -> Result<RepositoryWorkspaceAuthoritySnapshot> {
-        let mut tx = self.begin_repository_snapshot().await?;
+        let mut tx = self.begin_read_snapshot().await?;
         let workspace = self.workspace_authority(&mut tx, workspace_id).await?;
         let host_authorization_generation = self.host_generation(&mut tx).await?;
         tx.commit().await.map_err(authority_error)?;
@@ -768,7 +750,7 @@ impl PgStore {
         principal_id: &PrincipalId,
         original_token_hash: Option<&str>,
     ) -> Result<RepositoryAuthoritySnapshot> {
-        let mut tx = self.begin_repository_snapshot().await?;
+        let mut tx = self.begin_read_snapshot().await?;
         let snapshot = self
             .read_authority_snapshot(&mut tx, workspace_id, principal_id, original_token_hash)
             .await?;
@@ -935,7 +917,7 @@ impl PgStore {
         let domain = self.repository_lifecycle_domain()?;
         let _serial = domain.write().await?;
         let mut tx = self
-            .begin_repository_snapshot()
+            .begin_read_snapshot()
             .await
             .map_err(|_| selection::error())?;
         let snapshot = self.selection_read_at(&domain, root, &mut tx).await?;
@@ -1017,7 +999,7 @@ impl PgStore {
         }
         let mut lifecycle = domain.write().await?;
         let mut read = self
-            .begin_repository_snapshot()
+            .begin_read_snapshot()
             .await
             .map_err(|_| selection::error())?;
         let current = self
@@ -1346,7 +1328,13 @@ fn import_value(table: &str, key: &str, value: &serde_json::Value) -> Result<Imp
 }
 
 impl PgStore {
-    /// Every transfer table's [`TransferColumns`], in one statement.
+    /// Every transfer table's [`TransferColumns`], in one statement. Columns
+    /// that exist only on Postgres and only mean something to the live
+    /// processes of a tenant (`row_seq`, the process claims `claim_epoch` /
+    /// `claim_token`, which a database made before delivery claims moved
+    /// onto leases still has on `completion_watch` and `delegation_group`,
+    /// and an agent queue drain's `claim_token` / `claim_expires_at`) are
+    /// not exported: an imported row is unclaimed.
     async fn transfer_columns(&self, conn: &mut PgConnection) -> Result<TransferColumns> {
         let tables: Vec<&str> = TRANSFER_TABLES.iter().map(|(t, _)| *t).collect();
         let rows: Vec<(String, String, String)> = sqlx::query_as(
@@ -1356,7 +1344,8 @@ impl PgStore {
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname = current_schema() AND c.relname = ANY($1) \
              AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' \
-             AND a.attname NOT IN ('tenant_id', 'row_seq') \
+             AND a.attname NOT IN ('tenant_id', 'row_seq', 'claim_epoch', 'claim_token', \
+             'claim_expires_at') \
              ORDER BY c.relname, a.attnum",
         )
         .bind(&tables)
@@ -1374,8 +1363,10 @@ impl PgStore {
         &self,
         workspace_id: &WorkspaceId,
     ) -> Result<Vec<TransferTableStat>> {
-        let mut tx = self.begin().await?;
+        // One snapshot: the column read and the aggregate see one commit.
+        let mut tx = self.begin_read_snapshot().await?;
         let columns = self.transfer_columns(&mut tx).await?;
+        super::read_seam::probe::between(self.tenant(), "transfer_table_stats").await;
         let sql = transfer_predicates()?
             .enumerate()
             .map(|(i, (table, predicate))| {
@@ -1440,7 +1431,7 @@ impl PgStore {
         Transaction<'static, Postgres>,
         Vec<(String, Vec<serde_json::Value>)>,
     )> {
-        let mut tx = self.begin_repository_snapshot().await?;
+        let mut tx = self.begin_read_snapshot().await?;
         let columns = self.transfer_columns(&mut tx).await?;
         let mut out = Vec::new();
         for (table, predicate) in transfer_predicates()? {
@@ -1742,12 +1733,52 @@ impl PgStore {
         if !imported_agent_ids.is_empty() {
             self.materialize_imported_usage(&mut tx, &imported_agent_ids)
                 .await?;
+            self.drop_imported_sender_markers(&mut tx, &imported_agent_ids)
+                .await?;
         }
         tx.commit()
             .await
             .map_err(|e| Error::Internal(format!("transfer import commit failed: {e}")))?;
         lifecycle.settle_after_retirement().await?;
         Ok(inserted)
+    }
+
+    /// An archive cannot vouch that this daemon composed a message (PROTOCOL
+    /// §5.17 "Lineage sender capability"), so imported messages and queued
+    /// sends lose the composed provenance, as on the local store.
+    async fn drop_imported_sender_markers(
+        &self,
+        tx: &mut WriteTx,
+        agent_ids: &[&str],
+    ) -> Result<()> {
+        for key in daemon_only_metadata::dropped_keys(MetadataSource::History) {
+            for sql in [
+                "UPDATE agent_message SET metadata = (metadata::jsonb - $3::text)::text \
+                 WHERE tenant_id = $1 AND agent_id = ANY($2) AND strpos(metadata, $3::text) > 0 \
+                 AND CASE WHEN sqlite_json_valid(metadata) \
+                   THEN CASE WHEN jsonb_typeof(metadata::jsonb) = 'object' \
+                     THEN (metadata::jsonb) ? $3::text ELSE false END \
+                   ELSE false END",
+                "UPDATE agent_queue \
+                 SET payload = (payload::jsonb #- ARRAY['messageMetadata', $3::text])::text \
+                 WHERE tenant_id = $1 AND agent_id = ANY($2) AND strpos(payload, $3::text) > 0 \
+                 AND CASE WHEN sqlite_json_valid(payload) \
+                   THEN CASE WHEN jsonb_typeof(payload::jsonb -> 'messageMetadata') = 'object' \
+                     THEN (payload::jsonb -> 'messageMetadata') ? $3::text ELSE false END \
+                   ELSE false END",
+            ] {
+                sqlx::query(sql)
+                    .bind(self.tenant())
+                    .bind(agent_ids)
+                    .bind(key)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(|e| {
+                        Error::Internal(format!("drop imported sender markers failed: {e}"))
+                    })?;
+            }
+        }
+        Ok(())
     }
 
     /// The import's usage provenance and per-model usage cells, from the

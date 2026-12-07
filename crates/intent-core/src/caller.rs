@@ -50,6 +50,12 @@ pub enum Caller {
         /// The backend's head id the credential was minted for.
         backend_id: String,
     },
+    /// An app connection after `app.session.attach` (PROTOCOL §5.60). It
+    /// holds no authority: every capability gate refuses it, and the
+    /// transport admits only its level allowlist. The app-principal
+    /// methods (`app.storage.*`, `app.notify`, `app.models.list`,
+    /// `app.complete`) read the app from here.
+    App(std::sync::Arc<crate::apps::AppPrincipal>),
 }
 
 /// Queue contents reach the recipient through normal delivery, never through
@@ -124,7 +130,18 @@ impl Caller {
     pub fn principal_id(&self) -> Option<&PrincipalId> {
         match self {
             Caller::Wire { principal_id, .. } => Some(principal_id),
-            Caller::Agent { .. } | Caller::Daemon | Caller::Executor { .. } => None,
+            Caller::Agent { .. } | Caller::Daemon | Caller::Executor { .. } | Caller::App(_) => {
+                None
+            }
+        }
+    }
+
+    /// The bound app principal, for an attached app connection.
+    #[must_use]
+    pub fn app(&self) -> Option<&crate::apps::AppPrincipal> {
+        match self {
+            Caller::App(app) => Some(app),
+            _ => None,
         }
     }
 
@@ -135,7 +152,7 @@ impl Caller {
         match self {
             Caller::Wire { host_role, .. } => *host_role == crate::HostRole::Owner,
             Caller::Daemon => true,
-            Caller::Agent { .. } | Caller::Executor { .. } => false,
+            Caller::Agent { .. } | Caller::Executor { .. } | Caller::App(_) => false,
         }
     }
 }
@@ -239,12 +256,76 @@ pub fn with_wire_credential<F: Future>(
 /// unbound — and therefore refused — request. Work spawned *on behalf of* a
 /// request keeps that request's caller instead: capture [`current_caller`]
 /// and re-establish it with [`with_caller`].
+///
+/// Inside a request-write scope this is a tripwire hit
+/// ([`crate::request_scope::owner_local`]): the spawned task drops the
+/// scope and writes as the owner.
 pub fn spawn_daemon<F>(f: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    crate::request_scope::owner_local("spawn_daemon");
     tokio::spawn(with_caller(Caller::Daemon, f))
+}
+
+/// [`spawn_daemon`] for a task that finishes the current request's own
+/// work and that the caller awaits (the store's commit task): the task
+/// carries the request-write scope ([`crate::request_scope::carry`]), so
+/// it is not a tripwire hit and its work still runs as the request.
+pub fn spawn_daemon_carrying_scope<F>(f: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(with_caller(Caller::Daemon, crate::request_scope::carry(f)))
+}
+
+/// `tokio::spawn` as is, binding no caller (the task sees none unless `f`
+/// binds one, as `with_caller(captured, …)` does), for the store and for
+/// service work that must not change its caller. Inside a request-write
+/// scope this is a tripwire hit ([`crate::request_scope::owner_local`]): the
+/// spawned task drops the scope and writes as the owner. Service code
+/// prefers [`spawn_daemon`] or [`spawn_with_current_caller`]; the
+/// caller-binding lint treats this like a bare `tokio::spawn`.
+pub fn spawn_detached<F>(f: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    crate::request_scope::owner_local("spawn_detached");
+    tokio::spawn(f)
+}
+
+/// [`spawn_detached`] on `runtime`, for code that holds a runtime handle
+/// (a `Drop` guard that may run outside a runtime context). Inside a
+/// request-write scope this is a tripwire hit.
+pub fn spawn_detached_on<F>(
+    runtime: &tokio::runtime::Handle,
+    f: F,
+) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    crate::request_scope::owner_local("spawn_detached");
+    runtime.spawn(f)
+}
+
+/// [`spawn_detached_on`] for a task that does the current request's own
+/// store work (a guard renewing or releasing the request's reservation
+/// row): it carries the request-write scope
+/// ([`crate::request_scope::carry`]), so its writes run, and log, as the
+/// request instead of being a tripwire hit. Binds no caller.
+pub fn spawn_detached_on_carrying_scope<F>(
+    runtime: &tokio::runtime::Handle,
+    f: F,
+) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    runtime.spawn(crate::request_scope::carry(f))
 }
 
 /// Spawn work with the current caller and wire credential captured at spawn.
@@ -252,11 +333,13 @@ where
 /// authority. An absent caller stays absent, including for standalone tools.
 /// Dropping the returned handle detaches the task, just like `tokio::spawn`;
 /// resource owners can therefore finish cleanup after their waiter is canceled.
+/// Inside a request-write scope this is a tripwire hit, like [`spawn_daemon`].
 pub fn spawn_with_current_caller<F>(f: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    crate::request_scope::owner_local("spawn_with_current_caller");
     let caller = current_caller();
     let credential = current_wire_credential();
     tokio::spawn(with_wire_credential(credential, async move {

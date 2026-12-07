@@ -6,10 +6,13 @@ use std::pin::Pin;
 
 use super::*;
 
-async fn reached<F: Future>(operation: &mut Pin<Box<F>>, entered: &Notify) {
+async fn reached_hold<F: Future>(
+    operation: &mut Pin<Box<F>>,
+    pause: &intentd_test_support::PausePoint,
+) {
     timeout(BUDGET, async {
         tokio::select! {
-            () = entered.notified() => {},
+            () = pause.wait_reached() => {},
             _ = operation => panic!("HTTP completed before the required original authority fence"),
         }
     })
@@ -17,10 +20,13 @@ async fn reached<F: Future>(operation: &mut Pin<Box<F>>, entered: &Notify) {
     .expect("original authority fence was not reached");
 }
 
-async fn hold_final<F: Future>(operation: &mut Pin<Box<F>>, entered: &Notify, release: &Notify) {
-    reached(operation, entered).await;
-    release.notify_one(); // Consume the first, token-release fence.
-    reached(operation, entered).await; // The SAME authority, now after preparation.
+async fn hold_final<F: Future>(
+    operation: &mut Pin<Box<F>>,
+    pause: &intentd_test_support::PausePoint,
+) {
+    reached_hold(operation, pause).await;
+    pause.release(); // Consume the first, token-release fence.
+    reached_hold(operation, pause).await; // The SAME authority, now after preparation.
 }
 
 #[intent_test_macros::daemon_test]
@@ -36,14 +42,12 @@ async fn final_original_source_retirement_prevents_http_after_token_release() {
                 let stamp = start(&admission, NativeReviewStage::CreatePr).await;
                 let provider = f.callback(&stamp).into_provider().unwrap();
                 let binding = f.auth.request().binding;
-                let entered = Arc::new(Notify::new());
-                let release = Arc::new(Notify::new());
+                let pause = intentd_test_support::PausePoint::new("credential fence");
                 let mut call = Box::pin(RepositoryDispatchStamp::probe_credential_fence(
-                    entered.clone(),
-                    release.clone(),
+                    pause.clone(),
                     provider.get_repo("group", "project"),
                 ));
-                hold_final(&mut call, &entered, &release).await;
+                hold_final(&mut call, &pause).await;
                 assert_eq!(project_calls(server), 0);
                 drop(
                     timeout(BUDGET, f.auth.service.gitlab_credential_gate.lock())
@@ -78,7 +82,7 @@ async fn final_original_source_retirement_prevents_http_after_token_release() {
                             .unwrap();
                     }
                 }
-                release.notify_one();
+                pause.release();
                 assert!(matches!(
                     call.await,
                     Err(intent_sourcecontrol::Error::AdmissionRetired)
@@ -109,14 +113,12 @@ async fn final_same_or_different_account_replacement_refuses_the_original_prepar
                 let stamp = start(&admission, NativeReviewStage::CreatePr).await;
                 let provider = f.callback(&stamp).into_provider().unwrap();
                 let original = f.auth.request().binding;
-                let entered = Arc::new(Notify::new());
-                let release = Arc::new(Notify::new());
+                let pause = intentd_test_support::PausePoint::new("credential fence");
                 let mut call = Box::pin(RepositoryDispatchStamp::probe_credential_fence(
-                    entered.clone(),
-                    release.clone(),
+                    pause.clone(),
                     provider.get_repo("group", "project"),
                 ));
-                hold_final(&mut call, &entered, &release).await;
+                hold_final(&mut call, &pause).await;
                 f.auth
                     .service
                     .gitlab_connect_pat(server.host.clone(), token.into())
@@ -128,7 +130,7 @@ async fn final_same_or_different_account_replacement_refuses_the_original_prepar
                     replacement.account == original.account,
                     token == "stored-pat"
                 );
-                release.notify_one();
+                pause.release();
                 assert!(matches!(
                     call.await,
                     Err(intent_sourcecontrol::Error::AdmissionRetired)
@@ -167,19 +169,17 @@ async fn final_verified_refresh_rejects_old_header_then_reacquires_same_binding(
             let stamp = start(&admission, NativeReviewStage::CreatePr).await;
             let provider = f.callback(&stamp).into_provider().unwrap();
             let original = f.auth.request();
-            let entered = Arc::new(Notify::new());
-            let release = Arc::new(Notify::new());
+            let pause = intentd_test_support::PausePoint::new("credential fence");
             let mut call = Box::pin(RepositoryDispatchStamp::probe_credential_fence(
-                entered.clone(),
-                release.clone(),
+                pause.clone(),
                 provider.get_repo("group", "project"),
             ));
-            hold_final(&mut call, &entered, &release).await;
+            hold_final(&mut call, &pause).await;
             crate::source_control_auth_ops::repository_owner::secret_reader::tests::refresh_original(&f.auth.service, &server.host).await;
             let fresh = f.auth.request();
             assert_eq!(fresh.binding, original.binding);
             assert!(fresh.secret_revision > original.secret_revision);
-            release.notify_one();
+            pause.release();
             assert!(matches!(
                 call.await,
                 Err(intent_sourcecontrol::Error::AdmissionUnavailable(
@@ -208,17 +208,15 @@ async fn final_revalidation_observes_retryable_git_unavailability_after_token_re
         async move {
             let stamp = start(&admission, NativeReviewStage::CreatePr).await;
             let provider = f.callback(&stamp).into_provider().unwrap();
-            let entered = Arc::new(Notify::new());
-            let release = Arc::new(Notify::new());
+            let pause = intentd_test_support::PausePoint::new("credential fence");
             let mut call = Box::pin(RepositoryDispatchStamp::probe_credential_fence(
-                entered.clone(),
-                release.clone(),
+                pause.clone(),
                 provider.get_repo("group", "project"),
             ));
-            reached(&mut call, &entered).await;
+            reached_hold(&mut call, &pause).await;
             let moved = f.git.dir.path().join("http-unavailable-worktree");
             std::fs::rename(&f.git.path, &moved).unwrap();
-            release.notify_one();
+            pause.release();
             assert!(matches!(
                 call.await,
                 Err(intent_sourcecontrol::Error::AdmissionUnavailable(
@@ -248,24 +246,22 @@ async fn final_cancelled_or_detached_preparation_never_borrows_later_authority()
             async move {
                 let stamp = start(&admission, NativeReviewStage::CreatePr).await;
                 let provider = f.callback(&stamp).into_provider().unwrap();
-                let entered = Arc::new(Notify::new());
-                let release = Arc::new(Notify::new());
+                let pause = intentd_test_support::PausePoint::new("credential fence");
                 let (send, receive) = tokio::sync::oneshot::channel();
-                let (e, r) = (entered.clone(), release.clone());
+                let p = pause.clone();
                 let mut task = Box::pin(tokio::spawn(async move {
                     let result = RepositoryDispatchStamp::probe_credential_fence(
-                        e,
-                        r,
+                        p,
                         provider.get_repo("group", "project"),
                     )
                     .await;
                     let _ = send.send(result);
                 }));
-                hold_final(&mut task, &entered, &release).await;
+                hold_final(&mut task, &pause).await;
                 if detached {
                     drop(task);
                     f.owner.retirement().retire();
-                    release.notify_one();
+                    pause.release();
                     assert!(matches!(
                         timeout(BUDGET, receive).await.unwrap().unwrap(),
                         Err(intent_sourcecontrol::Error::AdmissionRetired)
@@ -274,7 +270,7 @@ async fn final_cancelled_or_detached_preparation_never_borrows_later_authority()
                     task.abort();
                     assert!(task.await.unwrap_err().is_cancelled());
                     assert!(receive.await.is_err());
-                    release.notify_one();
+                    pause.release();
                 }
                 assert_eq!(project_calls(server), 0);
                 drop(
@@ -317,7 +313,7 @@ async fn admitted_success_survives_original_retirement_but_cannot_send_again() {
                 server.entered().await;
                 assert_eq!(project_calls(server), 1);
                 f.owner.retirement().retire();
-                server.control.release.notify_one();
+                server.control.hold.release();
             };
             let (result, ()) = tokio::join!(call, retirement);
             assert_eq!(result.unwrap().name, "project");
@@ -343,8 +339,7 @@ struct Replies {
     project_status: std::sync::atomic::AtomicU16,
     post_status: std::sync::atomic::AtomicU16,
     pause: std::sync::atomic::AtomicU8,
-    entered: Notify,
-    release: Notify,
+    hold: intentd_test_support::PausePoint,
 }
 
 struct EffectServer {
@@ -355,7 +350,7 @@ struct EffectServer {
 
 impl Drop for EffectServer {
     fn drop(&mut self) {
-        self.replies.release.notify_waiters();
+        self.replies.hold.release();
         self.task.abort();
     }
 }
@@ -380,8 +375,7 @@ impl EffectServer {
             project_status: std::sync::atomic::AtomicU16::new(200),
             post_status: std::sync::atomic::AtomicU16::new(201),
             pause: std::sync::atomic::AtomicU8::new(0),
-            entered: Notify::new(),
-            release: Notify::new(),
+            hold: intentd_test_support::PausePoint::unshared("held provider effect"),
         });
         let control = replies.clone();
         let task = tokio::spawn(async move {
@@ -435,8 +429,7 @@ impl EffectServer {
                             .compare_exchange(should_pause, 0, Ordering::SeqCst, Ordering::SeqCst)
                             .is_ok()
                     {
-                        control.entered.notify_one();
-                        control.release.notified().await;
+                        control.hold.pause().await;
                     }
                     let (status, body) = if path == "/api/v4/user" {
                         (
@@ -622,16 +615,16 @@ async fn admitted_create_preserves_actual_success_uncertainty_and_completed_git_
                 let mut call = Box::pin(provider.create_same_project(&repo, intent_sourcecontrol::model::NewPullRequest {
                     title: "submitted title".into(), body: None, source_branch: "main".into(), target_branch: "target".into(), draft: false,
                 }, &source, &target));
-                reached(&mut call, &server.replies.entered).await;
+                reached_hold(&mut call, &server.replies.hold).await;
                 assert_eq!(server.calls("POST"), 1);
                 f.owner.retirement().retire();
                 let receipt = if status == 0 {
                     drop(call);
-                    server.replies.release.notify_one();
+                    server.replies.hold.release();
                     drop(stamp);
                     admission.execution().unwrap()
                 } else {
-                    server.replies.release.notify_one();
+                    server.replies.hold.release();
                     let result = call.await;
                     if status == 201 {
                         let created = result.unwrap();
@@ -678,11 +671,11 @@ async fn admitted_response_receipts_keep_actual_rejection_or_quota_on_original_b
                 let provider = f.callback(&stamp).into_provider().unwrap();
                 let original = f.auth.request().binding;
                 let mut call = Box::pin(provider.get_repo("group", "project"));
-                reached(&mut call, &server.replies.entered).await;
+                reached_hold(&mut call, &server.replies.hold).await;
                 if replacement {
                     f.auth.service.gitlab_connect_pat(server.fixture.host.clone(), "pat-second".into()).await.unwrap();
                 }
-                server.replies.release.notify_one();
+                server.replies.hold.release();
                 let result = call.await;
                 if status == 401 {
                     assert!(matches!(result, Err(intent_sourcecontrol::Error::Provider(failure)) if failure.kind == intent_sourcecontrol::error::ProviderFailureKind::CredentialRejected));

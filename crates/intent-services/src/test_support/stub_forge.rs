@@ -68,6 +68,9 @@ pub struct StubForge {
     /// token without push access), exercising the `pr_state` decision
     /// regression (intent-hq/monorepo#1524).
     pub blocked_pr: bool,
+    /// When set, `get_pr` reports this head SHA instead of `deadbeef`, so
+    /// a test can point the PR head at a real local commit.
+    pub head_sha: Option<String>,
     /// When true, `list_reviews` returns no reviews at all.
     pub no_reviews: bool,
     /// The forge's authoritative `reviewDecision` (`None` mirrors an
@@ -145,6 +148,10 @@ pub struct StubForge {
     /// before [`Self::get_user_gate`] is awaited, so a held call is
     /// still visible.
     pub get_user_calls: std::sync::atomic::AtomicU64,
+    /// While true, `get_user` fails as an unreachable forge (`Api`), which
+    /// the identity probe reads as an outage, not a missing connection.
+    /// Settable between calls.
+    pub get_user_unreachable: std::sync::atomic::AtomicBool,
     /// How many times `check_auth` was called (the unauthenticated
     /// refresh tests wait on the auth-gate probe, then assert no
     /// `get_user` followed).
@@ -153,23 +160,29 @@ pub struct StubForge {
     /// (`add_permits(1)`): the caller proves the read it triggered from
     /// returned while `GET /user` was still in flight.
     pub get_user_gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
-    /// When set, the FIRST `get_pr` signals `entered` and holds until
-    /// `release` is notified, so a test can land a concurrent
-    /// signal-bearing fold while a REST refresh's read is in flight
-    /// (intent-hq/intent#5654).
+    /// When set, the FIRST `get_pr` holds at the park's pause point, so a
+    /// test can land a concurrent signal-bearing fold while a REST
+    /// refresh's read is in flight (intent-hq/intent#5654).
     pub get_pr_park: Option<std::sync::Arc<GetPrPark>>,
     pub get_pr_error: Option<fn() -> ScError>,
     pub create_pr_error: Option<fn() -> ScError>,
     pub create_pr_calls: std::sync::atomic::AtomicU64,
 }
 
-/// One-shot park for [`StubForge::get_pr`]: `entered` fires when the
-/// held read begins, `release` lets it return.
-#[derive(Default)]
+/// One-shot park for [`StubForge::get_pr`]: the first read arrives at
+/// `pause` and returns once the test releases it.
 pub struct GetPrPark {
     claimed: std::sync::atomic::AtomicBool,
-    pub entered: tokio::sync::Notify,
-    pub release: tokio::sync::Notify,
+    pub pause: intentd_test_support::PausePoint,
+}
+
+impl Default for GetPrPark {
+    fn default() -> Self {
+        Self {
+            claimed: std::sync::atomic::AtomicBool::new(false),
+            pause: intentd_test_support::PausePoint::unshared("first get_pr"),
+        }
+    }
 }
 
 impl StubForge {
@@ -279,6 +292,12 @@ impl SourceControl for StubForge {
         }
         if self.unauthenticated {
             return Err(ScError::Auth("Bad credentials".into()));
+        }
+        if self
+            .get_user_unreachable
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(ScError::Api("connection refused".into()));
         }
         Ok(UserIdentity {
             login: "octocat".into(),
@@ -397,6 +416,42 @@ impl SourceControl for StubForge {
             updated_at: None,
         })
     }
+    async fn list_repo_owners(&self) -> ScResult<Vec<intent_sourcecontrol::RepoOwner>> {
+        Ok(vec![
+            intent_sourcecontrol::RepoOwner {
+                login: "octocat".into(),
+                kind: intent_sourcecontrol::RepoOwnerKind::User,
+                avatar_url: Some("https://avatars.example/octocat".into()),
+            },
+            intent_sourcecontrol::RepoOwner {
+                login: "acme".into(),
+                kind: intent_sourcecontrol::RepoOwnerKind::Organization,
+                avatar_url: None,
+            },
+        ])
+    }
+    /// `taken` → a confirmed taken name; `conflict` → another conflict; `denied` → an auth
+    /// failure (missing scope / org policy); anything else is created.
+    async fn create_repo(&self, input: intent_sourcecontrol::NewRepo) -> ScResult<Repo> {
+        match input.name.as_str() {
+            // A 422 whose repository a follow-up read found.
+            "taken" => Err(ScError::NameTaken(format!("{}/taken", input.owner))),
+            // Any other conflict (a 409, or a 422 nothing confirms).
+            "conflict" => Err(ScError::Conflict("409: conflict".into())),
+            "denied" => Err(ScError::Auth(
+                "You need admin access to the organization".into(),
+            )),
+            _ => Ok(Repo {
+                owner_avatar_url: None,
+                url: Some(format!("https://github.com/{}/{}", input.owner, input.name)),
+                owner: input.owner,
+                name: input.name,
+                default_branch: Some("main".into()),
+                created_at: None,
+                updated_at: None,
+            }),
+        }
+    }
     async fn list_remote_branches(
         &self,
         _: &str,
@@ -478,8 +533,7 @@ impl SourceControl for StubForge {
         }
         if let Some(park) = &self.get_pr_park {
             if !park.claimed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                park.entered.notify_one();
-                park.release.notified().await;
+                park.pause.pause().await;
             }
         }
         if self.missing_pr == Some(number) {
@@ -498,6 +552,9 @@ impl SourceControl for StubForge {
         if self.blocked_pr {
             pr.mergeable = Some(false);
             pr.mergeable_state = Some("blocked".into());
+        }
+        if let Some(sha) = &self.head_sha {
+            pr.head_sha = Some(sha.clone());
         }
         Ok(pr)
     }

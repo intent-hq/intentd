@@ -574,6 +574,7 @@ pub async fn store(state: &LargeState) -> Seeded {
                     owner_agent_name: Some(format!("Agent {i}")),
                     visibility: BrowserTabVisibility::Visible,
                     emulated_size: None,
+                    navigation_only: false,
                     displayed: Some(i % 2 == 0),
                 },
             )
@@ -854,7 +855,7 @@ pub async fn store(state: &LargeState) -> Seeded {
                 platform: None,
                 capabilities: None,
                 observed_at: None,
-                state: intent_core::machines::RemoteMachineState::Disconnected,
+                state: intent_core::machines::RemoteMachineState::Standby,
                 added_at: "2026-01-01T00:00:00.000Z".into(),
                 last_connected_at: None,
                 node_protocol: None,
@@ -893,7 +894,7 @@ pub async fn store(state: &LargeState) -> Seeded {
                 platform: None,
                 capabilities: None,
                 observed_at: None,
-                state: intent_core::machines::RemoteMachineState::Disconnected,
+                state: intent_core::machines::RemoteMachineState::Standby,
                 added_at: "2026-01-01T00:00:00.000Z".into(),
                 last_connected_at: None,
                 node_protocol: None,
@@ -915,6 +916,7 @@ pub async fn store(state: &LargeState) -> Seeded {
                     running_seconds: u64::MAX,
                     running_since: None,
                     paused_at: None,
+                    relay_url: None,
                 }),
             })
             .await

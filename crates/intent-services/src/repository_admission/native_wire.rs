@@ -108,6 +108,7 @@ const _: () = assert!(
 #[cfg(test)]
 fn request_wait(base: Duration) -> Duration {
     static SETTING: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+        // uncapped-budget: allow — feeds stretched_request_wait, bounded at REQUEST_WAIT_MAX_STRETCH × base
         std::env::var(intentd_test_support::TIMEOUT_MULTIPLIER_ENV).ok()
     });
     stretched_request_wait(base, SETTING.as_deref())
@@ -125,6 +126,7 @@ fn request_wait(base: Duration) -> Duration {
 const REQUEST_WAIT_MAX_STRETCH: u32 = 4;
 #[cfg(test)]
 fn stretched_request_wait(base: Duration, multiplier: Option<&str>) -> Duration {
+    // uncapped-budget: allow — bounded by REQUEST_WAIT_MAX_STRETCH × base instead
     intentd_test_support::scale_test_timeout(base, multiplier)
         .min(base.saturating_mul(REQUEST_WAIT_MAX_STRETCH))
 }
@@ -170,7 +172,7 @@ pub(crate) fn connection(
         return None;
     }
     let observer: Arc<dyn RepositoryLifecycleObserver> =
-        services.repository_lifecycle_registry.clone();
+        (*services.repository_lifecycle_registry).clone();
     if !services.store.has_repository_lifecycle_observer(&observer) {
         return None;
     }
@@ -356,7 +358,7 @@ impl Connection {
     }
     fn new_lifetime(&self) -> AdmissionResult<(RepositorySourceLifetime, RepositorySubscription)> {
         RepositorySourceLifetime::for_optional_request(
-            self.services.repository_lifecycle_registry.clone(),
+            (*self.services.repository_lifecycle_registry).clone(),
             self.origin.origin(),
             &self.parent,
         )
@@ -420,7 +422,7 @@ impl Connection {
                 .as_ref()
                 .map(RepositorySourceLifetime::retirement);
             // caller-binding: allow — only finishes the original request lifetime; no service capability calls
-            tokio::spawn(async move {
+            intent_core::spawn_detached(async move {
                 if let Some(retirement) = retirement {
                     tokio::select! { () = retirement.native_cancelled() => return, () = tokio::time::sleep(frame_ttl()) => {} }
                 } else {
@@ -1117,7 +1119,7 @@ async fn capture_inner(
     let expiry = tokio::time::Instant::from_std(lease.deadline);
     let watched = id.clone();
     // caller-binding: allow — only retires the original context lease; no service capability calls
-    tokio::spawn(async move {
+    intent_core::spawn_detached(async move {
         tokio::select! { () = retirement.native_cancelled() => {}, () = tokio::time::sleep_until(expiry) => {} }
         if let Some(c) = weak.upgrade() {
             c.retire_id(&watched);
@@ -1320,7 +1322,7 @@ async fn observe_locked(
     let caller = c.caller.caller().clone();
     let credential = c.caller.wire_credential().cloned();
     // caller-binding: allow — binds the original caller and wire credential in this future
-    tokio::spawn(with_caller(
+    intent_core::spawn_detached(with_caller(
         caller,
         with_wire_credential(credential, async move {
             let _job = job;

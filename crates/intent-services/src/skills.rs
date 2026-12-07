@@ -10,6 +10,9 @@
 //! 6. `<workspace>/.claude/skills` (p6)
 //! 7. `<workspace>/.augment/skills` (p7, auggie convention for back-compat)
 //! 8. `<workspace>/.intent/skills` (p8, app-owned)
+//!
+//! Below every tier: enabled plugins' skills, then the skills intentd ships
+//! (the `intent-app` kit, written to `<user dir>/bundled-skills/`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -519,10 +522,18 @@ fn scan_skills_sync(workspace_path: Option<&str>, home_override: Option<PathBuf>
     let mut scan_state = ScanState::default();
     let mut project_watch_directories = HashSet::new();
 
-    let plugin_paths = home_override
-        .as_ref()
-        .map(|home| crate::plugins::PluginPaths::new(home.join(".intent")))
+    let plugin_paths = crate::plugins::PluginPaths::from_env()
+        .or_else(|| {
+            home_override
+                .as_ref()
+                .map(|home| crate::plugins::PluginPaths::new(home.join(".intent")))
+        })
         .or_else(crate::plugins::PluginPaths::user);
+    // Unit tests list only the skills they write.
+    let bundled_root = plugin_paths
+        .as_ref()
+        .filter(|_| !cfg!(test))
+        .map(crate::plugins::PluginPaths::bundled_skills_dir);
     // Visit the winning tier first so canonical deduplication cannot erase it.
     for target in get_scan_targets(workspace_path, home_override)
         .into_iter()
@@ -592,6 +603,15 @@ fn scan_skills_sync(workspace_path: Option<&str>, home_override: Option<PathBuf>
     if let Some(paths) = plugin_paths {
         add_plugin_skills(
             &paths,
+            &mut discovered_by_name,
+            &mut observed_paths,
+            &mut scan_state,
+        );
+    }
+
+    if let Some(root) = bundled_root {
+        add_bundled_skills(
+            &root,
             &mut discovered_by_name,
             &mut observed_paths,
             &mut scan_state,
@@ -856,6 +876,89 @@ fn add_plugin_skills(
                 });
         }
     }
+}
+
+/// The marker file holding the written kit's [`intent_acp::intent_app_kit::skill_version`].
+const BUNDLED_VERSION_FILE: &str = ".intent-bundled-version";
+
+/// Serializes [`write_bundled_skill`] across concurrent scans.
+static BUNDLED_WRITE: Mutex<()> = Mutex::new(());
+
+/// The skills intentd ships: the `intent-app` kit (vendored from
+/// intent-hq/intent-apps), written under `root` when missing or out of date
+/// and listed below every directory tier and plugin, so a user's own
+/// `intent-app` skill wins.
+fn add_bundled_skills(
+    root: &Path,
+    discovered_by_name: &mut BTreeMap<String, DiscoveredSkill>,
+    observed_paths: &mut HashSet<PathBuf>,
+    scan_state: &mut ScanState,
+) {
+    let dir = root.join(intent_acp::intent_app_kit::SKILL_NAME);
+    if let Err(e) = write_bundled_skill(&dir) {
+        tracing::warn!(dir = %dir.display(), error = %e, "could not write the bundled intent-app skill");
+    }
+    let file = dir.join(SKILL_FILENAME);
+    observed_paths.insert(file.clone());
+    let Some(parsed) = parse_skill_file(&file, scan_state) else {
+        return;
+    };
+    discovered_by_name
+        .entry(parsed.metadata.name.clone())
+        .or_insert(DiscoveredSkill {
+            metadata: SkillMetadata {
+                scope: "user".to_string(),
+                ..parsed.metadata
+            },
+            precedence: 0,
+        });
+}
+
+/// Write the kit to `dir` unless its marker already names this build's
+/// kit. Files land in a sibling temp folder that replaces `dir`, so a
+/// reader never sees half a kit.
+fn write_bundled_skill(dir: &Path) -> std::io::Result<()> {
+    let version = intent_acp::intent_app_kit::skill_version();
+    let current = |dir: &Path| {
+        std::fs::read_to_string(dir.join(BUNDLED_VERSION_FILE)).is_ok_and(|v| v == version)
+    };
+    if current(dir) {
+        return Ok(());
+    }
+    let _guard = BUNDLED_WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if current(dir) {
+        return Ok(());
+    }
+    let parent = dir
+        .parent()
+        .ok_or_else(|| std::io::Error::other("bundled skill folder has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let staging = parent.join(format!(
+        ".{}.tmp-{}",
+        intent_acp::intent_app_kit::SKILL_NAME,
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&staging);
+    for (path, bytes) in intent_acp::intent_app_kit::skill_files() {
+        let file = staging.join(path);
+        if let Some(folder) = file.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        std::fs::write(file, bytes)?;
+    }
+    std::fs::write(staging.join(BUNDLED_VERSION_FILE), &version)?;
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+        _ => {}
+    }
+    std::fs::rename(&staging, dir).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&staging);
+    })
 }
 
 /// Parse a SKILL.md file
@@ -1749,5 +1852,66 @@ mod tests {
         assert!(catalog.contains("<available_skills>"), "{catalog}");
         assert!(catalog.contains("<name>mine</name>"), "{catalog}");
         assert!(machine_catalog(&[]).is_empty());
+    }
+
+    /// intentd writes the intent-app kit once per kit version and lists it
+    /// below every other tier: a user's own `intent-app` skill wins.
+    #[test]
+    fn the_bundled_intent_app_skill_is_written_and_listed_below_every_tier() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("bundled-skills");
+        let mut found = BTreeMap::new();
+        let mut observed = HashSet::new();
+        let mut state = ScanState::default();
+        add_bundled_skills(&root, &mut found, &mut observed, &mut state);
+        let skill = &found["intent-app"];
+        assert_eq!(skill.precedence, 0);
+        assert_eq!(skill.metadata.scope, "user");
+        let dir = root.join("intent-app");
+        assert_eq!(
+            PathBuf::from(&skill.metadata.location)
+                .canonicalize()
+                .unwrap(),
+            dir.join("SKILL.md").canonicalize().unwrap()
+        );
+        for file in [
+            "templates/quick-call/intent-app.json",
+            "templates/repo-glance/icon.png",
+            "intent-sdk/index.js",
+            "schema/intent-app.schema.json",
+        ] {
+            assert!(dir.join(file).is_file(), "{file}");
+        }
+        let skill_md = std::fs::read_to_string(dir.join("SKILL.md")).unwrap();
+        assert!(skill_md.contains("ws.appLibrary.scaffold"), "{skill_md}");
+
+        // An old kit is replaced; a current one is left alone.
+        std::fs::write(dir.join(BUNDLED_VERSION_FILE), "old").unwrap();
+        std::fs::write(dir.join("stale.txt"), "x").unwrap();
+        write_bundled_skill(&dir).unwrap();
+        assert!(!dir.join("stale.txt").exists());
+        std::fs::write(dir.join("kept.txt"), "x").unwrap();
+        write_bundled_skill(&dir).unwrap();
+        assert!(dir.join("kept.txt").exists());
+
+        let mut found = BTreeMap::new();
+        found.insert(
+            "intent-app".to_string(),
+            DiscoveredSkill {
+                metadata: SkillMetadata {
+                    name: "intent-app".to_string(),
+                    description: "mine".to_string(),
+                    location: "/home/me/.claude/skills/intent-app/SKILL.md".to_string(),
+                    resource_directory: None,
+                    scope: "user".to_string(),
+                    allowed_tools: None,
+                    compatibility: None,
+                    mcp_servers: Vec::new(),
+                },
+                precedence: 2,
+            },
+        );
+        add_bundled_skills(&root, &mut found, &mut observed, &mut state);
+        assert_eq!(found["intent-app"].metadata.description, "mine");
     }
 }

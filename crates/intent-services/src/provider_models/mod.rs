@@ -28,10 +28,11 @@
 //!   [`intent_providers::parse_grok_models_command_output`] (auth markers +
 //!   JSON payload + text rows; the exit code is never trusted).
 //! - `unsloth` — HTTP fetch of the Hugging Face `unsloth` org's GGUF repos
-//!   (`https://huggingface.co/api/models?author=unsloth&filter=gguf`), one
-//!   wire row per repo (never per-quant), filtered to repos estimated to fit
-//!   within ~70% of total system RAM (a parsed parameter count × a
-//!   Q4-class bytes/param estimate). See [`parse::build_unsloth_rows`].
+//!   ([`UNSLOTH_HF_API_URL`]), one wire row per repo (never per-quant),
+//!   limited to repos that output text and are estimated to fit within ~70%
+//!   of total system RAM (the larger of the GGUF parameter count and the
+//!   size in the repo name, × a Q4-class bytes/param estimate). See
+//!   [`parse::build_unsloth_rows`].
 //!
 //! auggie (existing CLI path in `agent_ops`) and cortex (open-gate empty
 //! list — the provider CLI owns model selection) are deliberately NOT
@@ -48,7 +49,9 @@ use serde_json::Value;
 mod parse;
 mod probe;
 
-pub(crate) use parse::{gguf_bytes_fit_within_ram, is_auth_required_error, is_default_pseudo_row};
+pub(crate) use parse::{
+    gguf_bytes_fit_within_ram, is_auth_required_error, is_default_pseudo_row, ram_budget_bytes,
+};
 use probe::{run_acp_probe, AcpProbeCommand, ProbeError};
 
 /// Timeout for the one-shot `opencode models` CLI invocation.
@@ -60,12 +63,21 @@ const GROK_CLI_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for the Hugging Face `unsloth` catalog HTTP fetch.
 const UNSLOTH_HF_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Upper bound on the Hugging Face catalog body, both as downloaded and once
+/// decompressed (~2.3 MB uncompressed as of 2026-11, ~0.5 MB gzipped).
+const UNSLOTH_HF_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 /// Hugging Face `models` list API, scoped to the `unsloth` org's GGUF repos.
-/// `limit=1000` covers the org's full catalog (~350 repos as of 2026-07) in
+/// `limit=1000` covers the org's full catalog (~400 repos as of 2026-11) in
 /// one request — HF's default page size (~50) would otherwise require
-/// pagination we don't need.
-const UNSLOTH_HF_API_URL: &str =
-    "https://huggingface.co/api/models?author=unsloth&filter=gguf&limit=1000";
+/// pagination we don't need. With any `expand[]` HF returns only the
+/// expanded fields, so every field the parser reads is listed; `gguf`
+/// carries the real parameter count (`gguf.total`).
+const UNSLOTH_HF_API_URL: &str = concat!(
+    "https://huggingface.co/api/models?author=unsloth&filter=gguf&limit=1000",
+    "&expand%5B%5D=downloads&expand%5B%5D=trendingScore&expand%5B%5D=private",
+    "&expand%5B%5D=pipeline_tag&expand%5B%5D=gguf",
+);
 
 /// Result of a provider model-catalog fetch.
 ///
@@ -156,7 +168,56 @@ impl ProviderModelsFetch {
 fn finish(provider_id: &str, outcome: Result<Vec<Value>, ProbeError>) -> ProviderModelsFetch {
     match outcome {
         Ok(models) => ProviderModelsFetch::ok(models),
-        Err(err) => ProviderModelsFetch::unavailable(provider_id, err),
+        Err(err) => {
+            let timed_out = matches!(err, ProbeError::Timeout | ProbeError::QueueTimeout { .. });
+            ProviderModelsFetch {
+                warning_kind: timed_out.then_some(crate::model_catalog::ModelWarningKind::Timeout),
+                ..ProviderModelsFetch::unavailable(provider_id, err)
+            }
+        }
+    }
+}
+
+/// The model catalog of a named profile of a provider without an installed
+/// context (PROTOCOL §5.54): the base provider's own probe, run with the
+/// profile's overlay and launch-only API key home, so the list is the one
+/// the profile's account sees. Installed CLIs (Codex, Claude Code) use
+/// [`installed_model_command`] instead.
+pub(crate) async fn fetch_profile_models(
+    base: &str,
+    profile: std::sync::Arc<intent_acp::ProfileEnv>,
+    override_path: Option<String>,
+) -> ProviderModelsFetch {
+    match base {
+        "grok" => {
+            fetch_grok_models_for(Some(crate::agent_manager::local_launch_overlay(&profile))).await
+        }
+        "droid" => fetch_droid_models_for(Some(profile)).await,
+        "cursor" => {
+            fetch_cursor_models_for(cursor_binary(override_path.as_deref()), Some(profile)).await
+        }
+        intent_providers::dsh::PROVIDER_ID => {
+            fetch_dsh_models_for(
+                dsh_binary(override_path.as_deref()),
+                Some(crate::agent_manager::local_launch_overlay(&profile)),
+            )
+            .await
+        }
+        intent_providers::antigravity::PROVIDER_ID => {
+            fetch_antigravity_models_for(
+                antigravity_binary(override_path.as_deref()),
+                Some(crate::agent_manager::local_launch_overlay(&profile)),
+            )
+            .await
+        }
+        "auggie" => match crate::agent_ops::fetch_auggie_models_for(None, Some(&profile)).await {
+            Some(models) => ProviderModelsFetch::ok(models),
+            None => ProviderModelsFetch::unavailable(
+                "auggie",
+                "auggie CLI unavailable or returned no models",
+            ),
+        },
+        other => ProviderModelsFetch::unavailable(other, "no model source for this profile"),
     }
 }
 
@@ -180,18 +241,116 @@ pub(crate) async fn fetch_provider_models(provider_id: &str) -> ProviderModelsFe
         "opencode" => fetch_opencode_models().await,
         "grok" => fetch_grok_models().await,
         "cursor" => fetch_cursor_models_at(cursor_binary(None)).await,
+        intent_providers::dsh::PROVIDER_ID => fetch_dsh_models_at(dsh_binary(None)).await,
         "unsloth" => fetch_unsloth_models().await,
         other => ProviderModelsFetch::unavailable(other, "no dynamic model source"),
     }
 }
 
+/// The `dsh` a launch would exec: `providers.paths.dsh`, else PATH.
+pub(crate) fn dsh_binary(explicit_path: Option<&str>) -> Option<PathBuf> {
+    find_provider_binary(
+        intent_providers::dsh::PROVIDER_ID,
+        intent_providers::dsh::COMMAND,
+        explicit_path,
+    )
+}
+
+/// `dsh --profile acp` catalog: the grouped `configOptions[id="model"]`
+/// select (one group per DSH model provider) with the `thought_level`
+/// efforts. Runs only after the upload guard passes, under the same launch
+/// environment the guard judged (overlay, telemetry opt-out, login-shell
+/// `DEEPSEEK_API_KEY` and `DSH_HOME` gap-fill; the list depends on the key).
+/// Never prompts; DSH keeps an empty session folder per probe.
+pub(crate) async fn fetch_dsh_models_at(binary: Option<PathBuf>) -> ProviderModelsFetch {
+    fetch_dsh_models_for(binary, None).await
+}
+
+/// [`fetch_dsh_models_at`] under a named profile's launch overlay (its key
+/// and own DSH home); `None` = Default. The guard judges the same overlay.
+pub(crate) async fn fetch_dsh_models_for(
+    binary: Option<PathBuf>,
+    profile: Option<intent_acp::ProfileEnv>,
+) -> ProviderModelsFetch {
+    let provider_id = intent_providers::dsh::PROVIDER_ID;
+    let Some(bin) = binary else {
+        return ProviderModelsFetch::unavailable(provider_id, "dsh binary not found");
+    };
+    let Some(config) = intent_providers::find_provider(provider_id) else {
+        return ProviderModelsFetch::unavailable(provider_id, "dsh provider not registered");
+    };
+    let probe_bin = bin.clone();
+    let probe_profile = profile.clone();
+    let status = match tokio::task::spawn_blocking(move || {
+        crate::dsh_cli::probe_dsh_cli_at(Some(probe_bin), probe_profile.as_ref())
+    })
+    .await
+    {
+        Ok(status) => status,
+        Err(e) => {
+            return ProviderModelsFetch::unavailable(
+                provider_id,
+                format!("dsh probe task failed: {e}"),
+            );
+        }
+    };
+    if let Some(reason) = status.unavailable_reason() {
+        return ProviderModelsFetch::unavailable(provider_id, reason);
+    }
+    let args =
+        intent_providers::build_provider_args(config, &intent_providers::ArgInputs::default());
+    // DSH's first `--profile acp` run downloads its runtime before the ACP
+    // server answers, so the probe gets the extended cold-start budget rather
+    // than the short resolved-binary budget.
+    let mut cmd = AcpProbeCommand::binary(bin, args).cold_start();
+    let env = crate::dsh_cli::launch_env(profile.as_ref());
+    for key in env.removes() {
+        cmd = cmd.env_remove(key);
+    }
+    for (key, value) in env.sets() {
+        cmd = cmd.env(key, value);
+    }
+    finish(
+        provider_id,
+        run_acp_probe(cmd, |value| {
+            parse::parse_acp_config_option_models(value, provider_id)
+        })
+        .await,
+    )
+}
+
+/// The `agy` a launch would exec: `providers.paths.antigravity`, else PATH.
+pub(crate) fn antigravity_binary(explicit_path: Option<&str>) -> Option<PathBuf> {
+    find_provider_binary(
+        intent_providers::antigravity::PROVIDER_ID,
+        intent_providers::antigravity::COMMAND,
+        explicit_path,
+    )
+}
+
 /// `agy acp` catalog: the base models of `configOptions[id="model"]` with the
 /// `thought_level` efforts. The probe never sends `authenticate` or a prompt.
 pub(crate) async fn fetch_antigravity_models_at(binary: Option<PathBuf>) -> ProviderModelsFetch {
+    fetch_antigravity_models_for(binary, None).await
+}
+
+/// [`fetch_antigravity_models_at`] under a profile's launch overlay (`None` = Default).
+pub(crate) async fn fetch_antigravity_models_for(
+    binary: Option<PathBuf>,
+    profile: Option<intent_acp::ProfileEnv>,
+) -> ProviderModelsFetch {
+    fetch_antigravity_models_in(binary, user_antigravity_app_data_dir().as_deref(), profile).await
+}
+
+async fn fetch_antigravity_models_in(
+    binary: Option<PathBuf>,
+    user_app_data_dir: Option<&Path>,
+    profile: Option<intent_acp::ProfileEnv>,
+) -> ProviderModelsFetch {
     let Some(bin) = binary else {
         return ProviderModelsFetch::unavailable("antigravity", "agy binary not found");
     };
-    match antigravity_probe(bin, false, |value| {
+    match antigravity_probe_in(bin, user_app_data_dir, profile, false, |value| {
         parse::parse_acp_config_option_models(value, "antigravity")
     })
     .await
@@ -203,10 +362,22 @@ pub(crate) async fn fetch_antigravity_models_at(binary: Option<PathBuf>) -> Prov
     }
 }
 
-/// A valid `session/new` proves authentication, even with an empty catalog.
-pub(crate) async fn probe_antigravity_auth(bin: PathBuf) -> Option<bool> {
+/// A valid `session/new` proves authentication, even with an empty catalog,
+/// under a profile's launch overlay (`None` = Default).
+pub(crate) async fn probe_antigravity_auth_for(
+    bin: PathBuf,
+    profile: Option<intent_acp::ProfileEnv>,
+) -> Option<bool> {
+    probe_antigravity_auth_in(bin, user_antigravity_app_data_dir().as_deref(), profile).await
+}
+
+async fn probe_antigravity_auth_in(
+    bin: PathBuf,
+    user_app_data_dir: Option<&Path>,
+    profile: Option<intent_acp::ProfileEnv>,
+) -> Option<bool> {
     antigravity_auth_outcome(
-        antigravity_probe(bin, true, |value| {
+        antigravity_probe_in(bin, user_app_data_dir, profile, true, |value| {
             value
                 .get("sessionId")
                 .and_then(Value::as_str)
@@ -228,32 +399,166 @@ fn antigravity_auth_outcome(outcome: Result<Vec<Value>, ProbeError>) -> Option<b
     }
 }
 
-async fn antigravity_probe<F>(
+/// The user's default `agy` app-data directory: `~/.gemini/antigravity-cli`.
+fn user_antigravity_app_data_dir() -> Option<PathBuf> {
+    let non_empty = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
+    let home = non_empty("HOME").or_else(|| non_empty("USERPROFILE"))?;
+    Some(
+        PathBuf::from(home)
+            .join(intent_providers::antigravity::DEFAULT_GEMINI_DIR)
+            .join(intent_providers::antigravity::DEFAULT_APP_DATA_DIR),
+    )
+}
+
+/// Auth files copied from the user's default `agy` app-data directory into an
+/// ephemeral probe `--gemini-dir`. Keeps file-backed headless-Linux logins
+/// visible while deliberately excluding conversation history, settings, hooks,
+/// plugins, and MCP servers.
+const ANTIGRAVITY_AUTH_SEED_FILES: &[&str] = &[
+    intent_providers::antigravity::OAUTH_TOKEN_FILE,
+    intent_providers::antigravity::ACP_AUTH_STATE_REL_PATH,
+];
+
+/// Copy a credential file into a private (`0700`) directory with `0600`
+/// permissions from creation (never world-readable, never logged).
+fn copy_private_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(parent)?;
+    }
+    let mut reader = std::fs::File::open(src)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut writer = options.open(dst)?;
+    let _ = std::io::copy(&mut reader, &mut writer)?;
+    Ok(())
+}
+
+/// Create a fresh ephemeral `--gemini-dir` for one Antigravity probe. Seeds
+/// only the file-backed auth files from `user_app_data_dir` into
+/// `<tempdir>/antigravity-cli/` so headless Linux (no OS keyring) recognizes
+/// standard `agy acp --login` credentials while probe sessions stay out of the
+/// user's conversation history and vanish when the returned `TempDir` drops.
+fn isolated_antigravity_gemini_dir(
+    user_app_data_dir: Option<&Path>,
+) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("intentd-antigravity-probe-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir()?;
+    if let Some(user_dir) = user_app_data_dir {
+        let probe_app_data = dir
+            .path()
+            .join(intent_providers::antigravity::DEFAULT_APP_DATA_DIR);
+        for rel in ANTIGRAVITY_AUTH_SEED_FILES {
+            let src = user_dir.join(rel);
+            if src.is_file() {
+                if let Err(e) = copy_private_file(&src, &probe_app_data.join(rel)) {
+                    tracing::warn!(
+                        file = *rel,
+                        error = %e,
+                        "failed to seed antigravity auth file into isolated probe dir"
+                    );
+                }
+            }
+        }
+    }
+    Ok(dir)
+}
+
+/// Create a fresh ephemeral `--gemini-dir` for one Antigravity Gemini API key
+/// probe, seeding only `antigravity-cli/settings.json` (`modelProvider: "gemini"`)
+/// so the probe never reads the user's OAuth files and never writes probe
+/// sessions into the profile's persistent directory.
+fn isolated_antigravity_api_key_dir() -> std::io::Result<tempfile::TempDir> {
+    use std::io::Write as _;
+    let dir = isolated_antigravity_gemini_dir(None)?;
+    let app_data = dir
+        .path()
+        .join(intent_providers::antigravity::DEFAULT_APP_DATA_DIR);
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&app_data)?;
+    let settings = app_data.join(intent_providers::antigravity::SETTINGS_FILE);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(&settings)?
+        .write_all(intent_providers::antigravity::GEMINI_API_SETTINGS_JSON.as_bytes())?;
+    Ok(dir)
+}
+
+async fn antigravity_probe_in<F>(
     bin: PathBuf,
+    user_app_data_dir: Option<&Path>,
+    profile: Option<intent_acp::ProfileEnv>,
     session_only: bool,
     extract: F,
 ) -> Result<Vec<Value>, ProbeError>
 where
     F: Fn(&Value) -> Vec<Value>,
 {
-    let args = [
-        "acp",
-        "--app-data-dir",
-        intent_providers::antigravity::PROBE_APP_DATA_DIR,
-    ]
-    .map(String::from)
-    .to_vec();
+    let api_key_mode = profile
+        .as_ref()
+        .is_some_and(intent_acp::ProfileEnv::uses_antigravity_api_key);
+    let probe_dir = if api_key_mode {
+        isolated_antigravity_api_key_dir()
+    } else {
+        isolated_antigravity_gemini_dir(user_app_data_dir)
+    }
+    .map_err(|e| {
+        ProbeError::Spawn(format!(
+            "failed to create isolated antigravity probe dir: {e}"
+        ))
+    })?;
+    let Some(gemini_dir) = probe_dir.path().to_str() else {
+        return Err(ProbeError::Spawn(
+            "isolated antigravity probe dir path is not valid UTF-8".to_string(),
+        ));
+    };
+    let args = vec![
+        "acp".to_string(),
+        "--gemini-dir".to_string(),
+        gemini_dir.to_string(),
+    ];
     if !session_only {
         crate::agy_cli::ensure_current(&bin)
             .await
             .map_err(ProbeError::Spawn)?;
     }
-    let cmd = AcpProbeCommand::binary(bin, args);
-    if session_only {
+    let cmd = AcpProbeCommand::binary(bin, args).with_profile(profile.map(std::sync::Arc::new));
+    let outcome = if session_only {
         probe::run_acp_session_probe(cmd, extract).await
     } else {
         run_acp_probe(cmd, extract).await
-    }
+    };
+    drop(probe_dir);
+    outcome
 }
 
 /// claude-code: ACP probe via the pinned npx adapter. Models arrive in the
@@ -473,6 +778,13 @@ pub(crate) async fn fetch_pi_models() -> ProviderModelsFetch {
 /// (`droid exec --output-format acp`). An explicit ACP auth-required error is
 /// surfaced as a distinct warning (parity with the FE `droid-acp-probe.ts`).
 pub(crate) async fn fetch_droid_models() -> ProviderModelsFetch {
+    fetch_droid_models_for(None).await
+}
+
+/// [`fetch_droid_models`] under a named profile's overlay (`None` = Default).
+async fn fetch_droid_models_for(
+    profile: Option<std::sync::Arc<intent_acp::ProfileEnv>>,
+) -> ProviderModelsFetch {
     let Some(bin) = find_provider_binary("droid", "droid", None) else {
         return ProviderModelsFetch::unavailable("droid", "droid binary not found");
     };
@@ -481,10 +793,8 @@ pub(crate) async fn fetch_droid_models() -> ProviderModelsFetch {
         "--output-format".to_string(),
         "acp".to_string(),
     ];
-    let outcome = run_acp_probe(AcpProbeCommand::binary(bin, args), |v| {
-        parse::parse_acp_models(v, "droid")
-    })
-    .await;
+    let cmd = AcpProbeCommand::binary(bin, args).with_profile(profile);
+    let outcome = run_acp_probe(cmd, |v| parse::parse_acp_models(v, "droid")).await;
     match outcome {
         Err(ProbeError::Rpc(err)) if parse::is_auth_required_error(err.code, &err.message) => {
             ProviderModelsFetch::unavailable("droid", "authentication required")
@@ -499,16 +809,17 @@ pub(crate) async fn fetch_droid_models() -> ProviderModelsFetch {
 /// auth-required error ⇒ not authenticated, anything else (timeout, spawn
 /// failure, empty catalog) ⇒ unknown. `bin` is the caller-resolved `droid`
 /// binary (the caller's install gate).
-pub(crate) async fn probe_droid_auth(bin: PathBuf) -> Option<bool> {
+pub(crate) async fn probe_droid_auth(
+    bin: PathBuf,
+    profile: Option<std::sync::Arc<intent_acp::ProfileEnv>>,
+) -> Option<bool> {
     let args = vec![
         "exec".to_string(),
         "--output-format".to_string(),
         "acp".to_string(),
     ];
-    let outcome = run_acp_probe(AcpProbeCommand::binary(bin, args), |v| {
-        parse::parse_acp_models(v, "droid")
-    })
-    .await;
+    let cmd = AcpProbeCommand::binary(bin, args).with_profile(profile);
+    let outcome = run_acp_probe(cmd, |v| parse::parse_acp_models(v, "droid")).await;
     match outcome {
         Ok(models) if !models.is_empty() => Some(true),
         Err(ProbeError::Rpc(err)) if parse::is_auth_required_error(err.code, &err.message) => {
@@ -592,14 +903,20 @@ fn claude_code_acp_auth_verdict(outcome: Result<Vec<Value>, ProbeError>) -> Opti
     }
 }
 
-/// opencode: native CLI — run `opencode models` and parse one
-/// `provider/model` per line (parity with the FE `opencode.ipc.ts`, which
-/// routes the same command through `host.exec`).
+/// opencode: run `opencode models` (the installed CLI, else the pinned npm
+/// package through npx, [`crate::provider_cli_launch`]) and parse one
+/// `provider/model` per line.
 pub(crate) async fn fetch_opencode_models() -> ProviderModelsFetch {
-    let Some(bin) = find_provider_binary("opencode", "opencode", None) else {
+    let Some(cli) = crate::provider_cli_launch::ProviderCli::resolve("opencode", None) else {
         return ProviderModelsFetch::unavailable("opencode", "opencode binary not found");
     };
-    match run_opencode_models_cli(bin, OPENCODE_CLI_TIMEOUT).await {
+    cli.remove_unfinished_install(
+        "opencode",
+        crate::provider_cli_launch::UNFINISHED_INSTALL_GRACE,
+    )
+    .await;
+    let timeout = cli.timeout(OPENCODE_CLI_TIMEOUT);
+    match run_opencode_models_cli(cli.command(&["models"]), timeout).await {
         Ok(stdout) => {
             let models = parse::parse_opencode_models(&stdout);
             if models.is_empty() {
@@ -612,18 +929,14 @@ pub(crate) async fn fetch_opencode_models() -> ProviderModelsFetch {
     }
 }
 
-/// Run `opencode models` with a hard timeout, returning stdout on exit 0.
-/// On timeout the `output()` future is dropped, and `kill_on_drop` reaps the
-/// child so a wedged CLI does not leak past the failed probe. The timeout is
-/// injectable for tests; production passes [`OPENCODE_CLI_TIMEOUT`]. The
-/// child runs with the enhanced PATH (binary's parent dir prepended,
-/// matching the ACP probe spawns) so anything the opencode CLI shells out to
-/// resolves in a packaged-app (minimal PATH) environment.
-async fn run_opencode_models_cli(bin: PathBuf, timeout: Duration) -> Result<String, String> {
-    let mut cmd = tokio::process::Command::new(&bin);
-    cmd.arg("models")
-        .env("PATH", intent_providers::enhanced_path(Some(&bin)))
-        .stdin(std::process::Stdio::null())
+/// Run an `opencode models` command with a hard timeout, returning stdout on
+/// exit 0. On timeout the `output()` future is dropped, and `kill_on_drop`
+/// reaps the child so a wedged CLI does not leak past the failed probe.
+async fn run_opencode_models_cli(
+    mut cmd: tokio::process::Command,
+    timeout: Duration,
+) -> Result<String, String> {
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -657,10 +970,23 @@ fn stderr_tail(stderr: &str) -> String {
 /// [`intent_providers::parse_grok_models_command_output`] (auth markers, then
 /// a JSON payload, then text rows — parity with the FE grok probe).
 pub(crate) async fn fetch_grok_models() -> ProviderModelsFetch {
-    let Some(bin) = find_provider_binary("grok", "grok", None) else {
+    fetch_grok_models_for(None).await
+}
+
+/// [`fetch_grok_models`] under a named profile's launch overlay (its own
+/// Grok home for an API key profile); `None` = Default.
+async fn fetch_grok_models_for(overlay: Option<intent_acp::ProfileEnv>) -> ProviderModelsFetch {
+    let Some(cli) = crate::provider_cli_launch::ProviderCli::resolve("grok", None) else {
         return ProviderModelsFetch::unavailable("grok", "grok binary not found");
     };
-    match run_grok_models_cli(bin, GROK_CLI_TIMEOUT).await {
+    cli.remove_unfinished_install("grok", crate::provider_cli_launch::UNFINISHED_INSTALL_GRACE)
+        .await;
+    let timeout = cli.timeout(GROK_CLI_TIMEOUT);
+    let mut command = cli.command(&["models"]);
+    if let Some(overlay) = &overlay {
+        overlay.apply_to_command(&mut command);
+    }
+    match run_grok_models_cli(command, timeout).await {
         Ok(output) => grok_fetch_outcome(
             &String::from_utf8_lossy(&output.stdout),
             output.status,
@@ -685,10 +1011,19 @@ pub(crate) fn cursor_binary(explicit_path: Option<&str>) -> Option<PathBuf> {
 /// auth-required error. Auth itself stays on `cursor-agent models`
 /// (`provider_auth`).
 pub(crate) async fn fetch_cursor_models_at(binary: Option<PathBuf>) -> ProviderModelsFetch {
+    fetch_cursor_models_for(binary, None).await
+}
+
+/// [`fetch_cursor_models_at`] under a named profile's overlay (`None` =
+/// Default).
+async fn fetch_cursor_models_for(
+    binary: Option<PathBuf>,
+    profile: Option<std::sync::Arc<intent_acp::ProfileEnv>>,
+) -> ProviderModelsFetch {
     let Some(bin) = binary else {
         return ProviderModelsFetch::unavailable("cursor", "cursor-agent binary not found");
     };
-    let mut cmd = AcpProbeCommand::binary(bin, vec!["acp".to_string()]);
+    let mut cmd = AcpProbeCommand::binary(bin, vec!["acp".to_string()]).with_profile(profile);
     for (key, value) in intent_providers::cursor::CURSOR_PLAIN_OUTPUT_ENV {
         cmd = cmd.env(*key, *value);
     }
@@ -749,13 +1084,10 @@ fn grok_fetch_outcome(
 /// [`GROK_CLI_TIMEOUT`]. The child runs with the enhanced PATH (binary's
 /// parent dir prepended, matching the opencode CLI and ACP probe spawns).
 async fn run_grok_models_cli(
-    bin: PathBuf,
+    mut cmd: tokio::process::Command,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
-    let mut cmd = tokio::process::Command::new(&bin);
-    cmd.arg("models")
-        .env("PATH", intent_providers::enhanced_path(Some(&bin)))
-        .stdin(std::process::Stdio::null())
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -779,18 +1111,21 @@ pub(crate) async fn fetch_unsloth_models() -> ProviderModelsFetch {
     unsloth_fetch_outcome(&body, crate::agent_manager::total_memory_bytes())
 }
 
-/// GET [`UNSLOTH_HF_API_URL`] with a hard timeout, returning the raw JSON
-/// response body. The timeout is injectable for tests (this function is not
-/// itself unit-tested against the network; see [`unsloth_fetch_outcome`] for
-/// the pure, fixture-driven parsing/filtering logic).
+/// GET [`UNSLOTH_HF_API_URL`] with a hard timeout, returning the JSON
+/// response body. The request asks for gzip, which shrinks the catalog about
+/// 4x; this crate's reqwest build has no automatic decompression (enabling
+/// it would apply to every client in the workspace), so
+/// [`decode_hf_body`] inflates it. Not unit-tested against the network; see
+/// [`decode_hf_body`] and [`unsloth_fetch_outcome`] for the pure logic.
 async fn fetch_unsloth_hf_catalog(timeout: Duration) -> Result<String, String> {
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .build()
         .map_err(|e| format!("failed to build http client: {e}"))?;
-    let resp = client
+    let mut resp = client
         .get(UNSLOTH_HF_API_URL)
         .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
         .send()
         .await
         .map_err(|e| format!("huggingface request failed: {e}"))?;
@@ -798,9 +1133,62 @@ async fn fetch_unsloth_hf_catalog(timeout: Duration) -> Result<String, String> {
     if !status.is_success() {
         return Err(format!("huggingface returned {status}"));
     }
-    resp.text()
+    let encoding = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("failed to read huggingface response: {e}"))
+        .map_err(|e| format!("failed to read huggingface response: {e}"))?
+    {
+        if body.len() + chunk.len() > UNSLOTH_HF_MAX_BODY_BYTES {
+            return Err(format!(
+                "huggingface response exceeds {UNSLOTH_HF_MAX_BODY_BYTES} bytes"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    decode_hf_body(encoding.as_deref(), &body, UNSLOTH_HF_MAX_BODY_BYTES)
+}
+
+/// Decode a Hugging Face response body by its `Content-Encoding`: gzip (or
+/// its `x-gzip` alias, every member) is inflated, an absent or `identity` encoding passes through, and any other
+/// encoding (never requested) is an error. The decoded body may not exceed
+/// `max_bytes`, so a small compressed body cannot expand without bound.
+fn decode_hf_body(
+    content_encoding: Option<&str>,
+    body: &[u8],
+    max_bytes: usize,
+) -> Result<String, String> {
+    use std::io::Read as _;
+    let decoded = match content_encoding.map(str::trim) {
+        None | Some("") => body.to_vec(),
+        Some(enc) if enc.eq_ignore_ascii_case("identity") => body.to_vec(),
+        Some(enc) if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") => {
+            let mut out = Vec::new();
+            flate2::read::MultiGzDecoder::new(body)
+                .take(
+                    u64::try_from(max_bytes)
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(1),
+                )
+                .read_to_end(&mut out)
+                .map_err(|e| format!("failed to decompress huggingface response: {e}"))?;
+            out
+        }
+        Some(other) => {
+            return Err(format!(
+                "huggingface returned unsupported content-encoding {other}"
+            ))
+        }
+    };
+    if decoded.len() > max_bytes {
+        return Err(format!("huggingface response exceeds {max_bytes} bytes"));
+    }
+    Ok(String::from_utf8_lossy(&decoded).into_owned())
 }
 
 /// Map one fetched HF catalog response onto the fetch contract (the pure

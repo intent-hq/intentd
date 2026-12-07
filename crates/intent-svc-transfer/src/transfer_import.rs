@@ -545,6 +545,10 @@ impl TransferImportExt for Services {
         })
         .await
         .map_err(|e| Error::Internal(format!("import selection resolution failed: {e}")))?;
+        let pending_placements = crate::transfer_placement::mark_imported_placements(
+            &mut outcome.rows,
+            !self.may_spawn_provider_locally(),
+        );
 
         // Materialize the git payload BEFORE the rows land, so the seam can
         // rewrite the transformed workspace row to the target checkout
@@ -647,6 +651,14 @@ impl TransferImportExt for Services {
             workspace_setup_completed_event(&workspace_id, false, None),
         )
         .await;
+        // A home (on an orchestrator) and runners for the marked agents,
+        // after the reply: choosing them may wait on machines to connect.
+        if self.workspace_homes() || !pending_placements.is_empty() {
+            let services = self.clone();
+            let workspace_id = workspace_id.clone();
+            // caller-binding: allow — places the imported workspace on this daemon's machines
+            tokio::spawn(async move { services.place_imported_workspace(&workspace_id).await });
+        }
 
         Ok(serde_json::json!({
             "workspace": ws,
@@ -1305,7 +1317,9 @@ const IN_FLIGHT_STATUSES: &[&str] = &["active", "Processing", "Waiting"];
 ///   the imported workspace starts unpinned; `owner_principal_id` /
 ///   `legacy_author_principal_id` are nulled — they name source-daemon
 ///   principals (the `principal` table never transfers), and the target's
-///   workspace insert trigger re-derives the owner from its own primary.
+///   workspace insert trigger re-derives the owner from its own primary;
+///   `parent_workspace_id` is nulled — lineage does not transfer (§5.1
+///   "Workspace lineage").
 /// - **`agent_session`**: `acp_session_id` / `backend_session_id` nulled (no
 ///   stale resume, ACP sessions are process-local), `is_active` forced 0;
 ///   in-flight statuses (`active`/`Processing`/`Waiting`) become `idle` with
@@ -1322,6 +1336,12 @@ const IN_FLIGHT_STATUSES: &[&str] = &["active", "Processing", "Waiting"];
 ///   provider) keeps its model / effort on legacy model-prefix or last-turn
 ///   evidence for the provider, else the selection is cleared so the target's defaults apply
 ///   as a unit (intent-hq/intent#5815); `last_turn_*` history is untouched.
+///   The conversation `goal` rides as-is, but its `goal_set_by` attribution
+///   is nulled: its `principalId` names a source-daemon principal that could
+///   collide with (or be forged to match) a target member, the same reason
+///   the principal columns above are nulled, and an undecodable archive
+///   value must not reach the target (PROTOCOL §5.5 "Conversation goal" →
+///   "Attribution": no resolvable writer stores no attribution).
 /// - **sandbox** (older archives only): never read — the table no longer
 ///   exists, so its rows file is skipped. The retired `agent_session`
 ///   sandbox link columns (`sandbox_id` / `sandbox_path` / `sandbox_branch`)
@@ -1401,6 +1421,7 @@ fn transform_rows(
                         "browser_client_id",
                         "owner_principal_id",
                         "legacy_author_principal_id",
+                        "parent_workspace_id",
                     ] {
                         if map.contains_key(key) {
                             map.insert(key.into(), serde_json::Value::Null);
@@ -1426,6 +1447,9 @@ fn transform_rows(
                     map.insert("acp_session_id".into(), serde_json::Value::Null);
                     map.insert("backend_session_id".into(), serde_json::Value::Null);
                     map.insert("is_active".into(), serde_json::json!(0));
+                    if map.contains_key("goal_set_by") {
+                        map.insert("goal_set_by".into(), serde_json::Value::Null);
+                    }
                     for retired in ["sandbox_id", "sandbox_path", "sandbox_branch"] {
                         map.remove(retired);
                     }
@@ -1724,6 +1748,33 @@ mod tests {
         let row = &find(&outcome, "workspace")[0];
         assert!(row.get("owner_principal_id").is_none());
         assert!(row.get("legacy_author_principal_id").is_none());
+    }
+
+    /// The goal attribution names a source-daemon principal that could match
+    /// a target member, so the import keeps the goal and nulls `goal_set_by`;
+    /// archives predating the column import untouched.
+    #[test]
+    fn transform_keeps_goal_and_nulls_goal_set_by() {
+        let set_by = serde_json::json!({"principalId":"principal-target-member","displayName":"Forged","login":null});
+        let outcome = transform_one(
+            "agent_session",
+            serde_json::json!({
+                "id": "agent-import",
+                "status": "idle",
+                "goal": "ship it",
+                "goal_set_by": set_by.to_string(),
+            }),
+        );
+        let row = &find(&outcome, "agent_session")[0];
+        assert_eq!(row["goal"], "ship it");
+        assert_eq!(row["goal_set_by"], serde_json::Value::Null);
+
+        let outcome = transform_one(
+            "agent_session",
+            serde_json::json!({ "id": "agent-import", "status": "idle" }),
+        );
+        let row = &find(&outcome, "agent_session")[0];
+        assert!(row.get("goal_set_by").is_none());
     }
 
     #[test]

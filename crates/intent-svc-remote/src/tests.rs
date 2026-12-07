@@ -15,8 +15,8 @@ use intent_acp::AcpError;
 use intent_core::agent_runtime::AgentRuntime;
 use intent_core::machines::ExecutorCredential;
 use intent_core::node_link::{
-    JournalBody, JournalRecord, LaunchCommand, LinkFrame, LinkHello, LinkOutcome, LinkWelcome,
-    MachineCapabilities, StopId, StopOutcome,
+    JournalBody, JournalRecord, LaunchCommand, LaunchLabels, LinkFrame, LinkHello, LinkOutcome,
+    LinkWelcome, MachineCapabilities, StopId, StopOutcome,
 };
 use intent_core::nodes::{NodeArch, NodeCounter, NodeOs};
 use intent_core::placement::AgentPlatform;
@@ -47,6 +47,7 @@ mod launch;
 mod methods;
 #[cfg(unix)]
 mod resume_dial;
+mod tenants;
 
 fn wait() -> Duration {
     intentd_test_support::test_timeout(Duration::from_secs(5))
@@ -79,12 +80,14 @@ fn tuning() -> Tuning {
         forge_refresh: Duration::from_secs(600),
         forge_check: Duration::from_millis(20),
         home_stop_resend: Duration::from_millis(200),
+        head_session: None,
         fail_ack_writes: Arc::default(),
         fail_claim_reads: Arc::default(),
         before_publish: crate::connector::BeforePublish::default(),
         before_claim: crate::connector::BeforePublish::default(),
         forge_resolver: crate::connector::ForgeResolver::default(),
         grace_gate: crate::connector::GraceGate::default(),
+        ownership: crate::connector::OwnershipSeam::default(),
     }
 }
 
@@ -108,6 +111,7 @@ fn capabilities(running: u32) -> MachineCapabilities {
             visible: true,
             status: intent_core::node_link::ProviderStatus::SignedIn,
             models: vec!["mock-model".into()],
+            model_labels: std::collections::BTreeMap::new(),
             models_stale: false,
         });
     capabilities
@@ -535,6 +539,15 @@ impl Backend {
     }
 
     async fn with_tuning(tuning: Tuning) -> Self {
+        Self::build(tuning, false).await
+    }
+
+    /// A backend in orchestrator mode: it runs no agent itself.
+    async fn orchestrator() -> Self {
+        Self::build(tuning(), true).await
+    }
+
+    async fn build(tuning: Tuning, orchestrator: bool) -> Self {
         let tmp = TempDb::new();
         let store = Store::open(&tmp.path).await.unwrap();
         let config = tempfile::TempDir::new().unwrap();
@@ -544,7 +557,8 @@ impl Backend {
             Services::new(store)
                 .with_settings_registry(registry)
                 .with_secret_store(Arc::new(InMemorySecretStore::default()))
-                .with_event_bus(bus.clone()),
+                .with_event_bus(bus.clone())
+                .with_orchestrator_mode(orchestrator),
         );
         *crate::lock(&services.remote_feature().unwrap().tuning) = Some(tuning);
         Self {
@@ -585,12 +599,9 @@ impl Backend {
     }
 
     async fn node(&self, id: &str) -> RemoteNode {
-        self.services
-            .remote_feature()
-            .unwrap()
-            .node(&self.services, id)
-            .await
-            .unwrap()
+        let feature = self.services.remote_feature().unwrap();
+        feature.node(&self.services, id).await.unwrap();
+        feature.connections.0.remote_node(id).unwrap()
     }
 
     async fn target(&self, machine: &Machine) -> MachineTarget {
@@ -1270,6 +1281,575 @@ async fn a_rebind_never_acks_more_than_head_persisted() {
     node.shutdown();
 }
 
+/// Link ownership another process can take over: a claim below
+/// `owned_from` is fenced, as when another process claimed a newer
+/// generation. Claims still advance the generation through the store.
+struct Revocable {
+    local: intent_node_connections::LocalOwnership,
+    owned_from: std::sync::atomic::AtomicU64,
+    claims_held: tokio::sync::watch::Sender<bool>,
+}
+
+impl Revocable {
+    fn new(store: &Store) -> Arc<Self> {
+        Arc::new(Self {
+            local: intent_node_connections::LocalOwnership::new(store.clone()),
+            owned_from: std::sync::atomic::AtomicU64::new(0),
+            claims_held: tokio::sync::watch::Sender::new(false),
+        })
+    }
+
+    /// Another process owns every generation below `generation`.
+    fn taken_until(&self, generation: NodeCounter) {
+        self.owned_from
+            .store(generation.0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// New claims wait until [`Self::release_claims`], so a test can read
+    /// state before the connector's reconnect claims the link back.
+    fn hold_claims(&self) {
+        self.claims_held.send_replace(true);
+    }
+
+    fn release_claims(&self) {
+        self.claims_held.send_replace(false);
+    }
+}
+
+impl intent_node_connections::LinkOwnership for Revocable {
+    fn claim<'a>(
+        &'a self,
+        owner: &'a intent_core::nodes::LeaseOwner,
+    ) -> intent_core::BoxFuture<'a, intent_core::Result<intent_node_connections::LinkClaim>> {
+        Box::pin(async move {
+            let mut held = self.claims_held.subscribe();
+            let _ = held.wait_for(|held| !*held).await;
+            self.local.claim(owner).await
+        })
+    }
+
+    fn fence<'a>(
+        &'a self,
+        claim: &'a intent_node_connections::LinkClaim,
+    ) -> intent_core::BoxFuture<'a, Result<(), intent_node_connections::Fenced>> {
+        let owned = claim.generation.0 >= self.owned_from.load(std::sync::atomic::Ordering::SeqCst);
+        let fenced = intent_node_connections::Fenced {
+            machine_id: claim.owner.node_id.clone(),
+            epoch: claim.epoch,
+        };
+        Box::pin(async move {
+            if owned {
+                Ok(())
+            } else {
+                Err(fenced)
+            }
+        })
+    }
+
+    fn head_session(&self) -> &str {
+        self.local.head_session()
+    }
+}
+
+/// Wait until head closes `end`'s link, failing on any ack or stop it sends
+/// first.
+async fn closed_without_writes(end: &mut NodeEnd, below: NodeCounter) {
+    tokio::time::timeout(wait(), async {
+        while let Some(event) = end.events.recv().await {
+            match event {
+                LinkEvent::Frame(LinkFrame::Ack { seq }) => {
+                    assert!(seq < below, "a fenced head acked {seq:?}");
+                }
+                LinkEvent::Frame(LinkFrame::Stop { agent_id, .. }) => {
+                    panic!("a fenced head stopped {agent_id}");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("head closes the fenced link");
+}
+
+#[tokio::test]
+async fn a_fenced_ack_is_not_written_and_closes_the_link() {
+    let (mut machine, backend, bare) = exposed().await;
+    bare.shutdown();
+    let ownership = Revocable::new(backend.store());
+    let mut owned = tuning();
+    owned.ownership = crate::connector::OwnershipSeam(Some(ownership.clone()));
+    let node = backend.bare_with(&machine, owned).await;
+    let agent = AgentId::new();
+    let runtime = node.attach(&agent, &workspace());
+
+    let mut first = machine.accept().await;
+    first.replay_complete(0).await;
+    first.journal(note(1, &agent, "one")).await;
+    first.acked(1).await;
+    assert_eq!(backend.persisted_ack(&node).await, NodeCounter(1));
+
+    // Another process claims the next generation: this link's next ack is
+    // neither written nor sent, and head closes the link.
+    // Claims are held so the reconnect cannot persist under its new claim
+    // before the fenced state is read.
+    let taken = NodeCounter(first.hello.binding.generation.0 + 1);
+    ownership.taken_until(taken);
+    ownership.hold_claims();
+    first.journal(note(2, &agent, "two")).await;
+    assert_eq!(texts(&runtime, 2).await, ["one", "two"]);
+    closed_without_writes(&mut first, NodeCounter(2)).await;
+    assert_eq!(backend.persisted_ack(&node).await, NodeCounter(1));
+    ownership.release_claims();
+
+    // This process claims the link back with a newer generation, and only
+    // then persists what it ingested: under the new claim, so the hello
+    // offers it and the machine replays nothing head already took in.
+    let second = machine.accept().await;
+    assert!(second.hello.binding.generation >= taken);
+    assert_eq!(second.hello.acked_seq, NodeCounter(2));
+    assert_eq!(backend.persisted_ack(&node).await, NodeCounter(2));
+    second.replay_complete(2).await;
+    node.shutdown();
+}
+
+#[tokio::test]
+async fn a_fenced_welcome_claims_and_stops_nothing() {
+    let (mut machine, backend, bare) = exposed().await;
+    bare.shutdown();
+    let ownership = Revocable::new(backend.store());
+    let mut owned = tuning();
+    owned.ownership = crate::connector::OwnershipSeam(Some(ownership.clone()));
+    // The machine runs an agent head never recorded: an owner stops it at
+    // bind; a fenced head leaves it and closes the link.
+    *machine.host.running.lock().unwrap() = vec![AgentId::new()];
+    let node = backend.bare_with(&machine, owned).await;
+    let lease_id = node.status().lease_id;
+    let stored = backend
+        .store()
+        .list_owned_node_leases(&backend.id().await)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|lease| lease.owner.lease_id == lease_id)
+        .unwrap()
+        .link_generation;
+    // Another process owns the next two generations this process claims.
+    let served_from = NodeCounter(stored.0 + 3);
+    ownership.taken_until(served_from);
+    let _runtime = node.attach(&AgentId::new(), &workspace());
+
+    let mut fenced = 0;
+    let served = loop {
+        let mut end = machine.accept().await;
+        if end.hello.binding.generation >= served_from {
+            break end;
+        }
+        closed_without_writes(&mut end, NodeCounter(1)).await;
+        fenced += 1;
+    };
+    assert!(fenced >= 1);
+    // The first generation this process owns again is served.
+    served.replay_complete(0).await;
+    served.journal(note(1, &AgentId::new(), "one")).await;
+    let mut served = served;
+    served.acked(1).await;
+    node.shutdown();
+}
+
+/// Leased ownership (as the orchestrator uses) on a live link: when the
+/// lease is lost mid-link (renewals fail until it lapses, then another
+/// process takes it), head closes the link at once with no ack, its redial
+/// waits out the other holder, and a clean stop frees the lease.
+#[tokio::test]
+async fn a_leased_link_closes_once_its_lease_is_lost_and_releases_it_on_stop() {
+    let (mut machine, backend, bare) = exposed().await;
+    bare.shutdown();
+    // Long enough that a renewal (every ttl/2) slipping on a loaded runner
+    // does not lapse the lease while it is meant to be held.
+    let ttl = Duration::from_secs(2);
+    let ownership = Arc::new(intent_node_connections::LeaseLinkOwnership::new(
+        backend.store().clone(),
+        uuid::Uuid::new_v4().to_string().into(),
+        ttl,
+    ));
+    let mut owned = tuning();
+    owned.ownership = crate::connector::OwnershipSeam(Some(ownership.clone()));
+    let node = backend.bare_with(&machine, owned).await;
+    let machine_id = node.status().node_id;
+    let agent = AgentId::new();
+    let runtime = node.attach(&agent, &workspace());
+
+    let mut first = machine.accept().await;
+    first.replay_complete(0).await;
+    first.journal(note(1, &agent, "one")).await;
+    first.acked(1).await;
+    // Held past its TTL: the keeper renews it.
+    tokio::time::sleep(ttl * 2).await;
+    first.journal(note(2, &agent, "two")).await;
+    assert_eq!(texts(&runtime, 2).await, ["one", "two"]);
+    first.acked(2).await;
+
+    // Cut off from the store: the lease lapses and another process takes
+    // it. Once renewal finds that, the link closes without waiting for a
+    // write.
+    ownership.stall_renewals().await;
+    let other = tokio::time::timeout(intentd_test_support::test_timeout(ttl * 10), async {
+        loop {
+            if let Some(lease) = backend
+                .store()
+                .acquire_lease(
+                    intent_node_connections::LINK_LEASE_SCOPE,
+                    &machine_id,
+                    ttl * 20,
+                )
+                .await
+                .unwrap()
+            {
+                break lease;
+            }
+            // timing-guard: poll interval while the stalled lease lapses
+            tokio::time::sleep(ttl / 8).await;
+        }
+    })
+    .await
+    .expect("the stalled lease lapses and is taken over");
+    // Back in touch: the next renewal finds the lease taken.
+    ownership.resume_renewals();
+    closed_without_writes(&mut first, NodeCounter(3)).await;
+    assert_eq!(backend.persisted_ack(&node).await, NodeCounter(2));
+
+    // Once the other holder lets go, this process claims the link again with
+    // a higher epoch and a newer generation.
+    backend.store().release_lease(other).await.unwrap();
+    let second = machine.accept().await;
+    assert!(second.hello.binding.generation > first.hello.binding.generation);
+    assert_eq!(second.hello.acked_seq, NodeCounter(2));
+
+    // A stopped connector releases its lease at once.
+    node.shutdown();
+    tokio::time::timeout(wait(), async {
+        loop {
+            if backend
+                .store()
+                .acquire_lease(intent_node_connections::LINK_LEASE_SCOPE, &machine_id, ttl)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the stopped connector released the link lease");
+}
+
+/// Credential replacement under leased ownership on a machine with no
+/// running agent: the old connector is not awaited, and the replacement
+/// claims (reusing this process's lease) and binds before the old one's
+/// cleanup runs. That cleanup must not release the lease the replacement
+/// now links under, nor close its link.
+#[tokio::test]
+async fn a_replaced_leased_connector_stopping_late_keeps_the_replacements_link() {
+    let (mut machine, backend, bare) = exposed().await;
+    bare.shutdown();
+    let ttl = Duration::from_secs(2);
+    let ownership = Arc::new(intent_node_connections::LeaseLinkOwnership::new(
+        backend.store().clone(),
+        uuid::Uuid::new_v4().to_string().into(),
+        ttl,
+    ));
+    let owned = || {
+        let mut owned = tuning();
+        owned.ownership = crate::connector::OwnershipSeam(Some(ownership.clone()));
+        owned
+    };
+    // The old connector is linked, with no agent.
+    let old = backend.bare_with(&machine, owned()).await;
+    let machine_id = old.status().node_id;
+    old.connect().await.unwrap();
+    let mut first = machine.accept().await;
+
+    // Its replacement claims and binds while it still runs.
+    let new = backend.bare_with(&machine, owned()).await;
+    let agent = AgentId::new();
+    let runtime = new.attach(&agent, &workspace());
+    let mut second = machine.accept().await;
+    assert!(second.hello.binding.generation > first.hello.binding.generation);
+    second.replay_complete(0).await;
+    second.journal(note(1, &agent, "one")).await;
+    assert_eq!(texts(&runtime, 1).await, ["one"]);
+    second.acked(1).await;
+
+    // Only now does the old connector stop and run its cleanup.
+    old.shutdown();
+    first.closed_by_head().await;
+    // timing-guard: negative path: give a wrongful release time to close the link
+    tokio::time::sleep(ttl).await;
+
+    second.journal(note(2, &agent, "two")).await;
+    second.acked(2).await;
+    assert!(
+        backend
+            .store()
+            .acquire_lease(intent_node_connections::LINK_LEASE_SCOPE, &machine_id, ttl)
+            .await
+            .unwrap()
+            .is_none(),
+        "the replacement still holds the link lease"
+    );
+    new.shutdown();
+}
+
+/// The head's domain as a recording of what the connector calls back with.
+#[derive(Default)]
+struct Recording {
+    changed: Mutex<Vec<String>>,
+    requests: Mutex<Vec<(String, Option<intent_core::node_link::LeaseBinding>, String)>>,
+    after_binds: Mutex<Vec<String>>,
+    stop_acks: Mutex<Vec<String>>,
+}
+
+impl intent_node_connections::NodeInbound for Recording {
+    fn link_request(
+        &self,
+        link: Arc<dyn intent_node_connections::LinkView>,
+        request: intent_transport::node_link::IncomingRequest,
+    ) {
+        self.requests.lock().unwrap().push((
+            link.machine_id(),
+            link.current_binding(),
+            request.request().method.clone(),
+        ));
+        tokio::spawn(async move {
+            let _ = request
+                .respond(LinkOutcome::Ok(json!({ "ok": true })))
+                .await;
+        });
+    }
+
+    fn home_events<'a>(
+        &'a self,
+        _: &'a str,
+        _: intent_core::node_link::HomeEvents,
+    ) -> intent_core::BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn machine_script_frame<'a>(
+        &'a self,
+        _: &'a str,
+        _: LinkFrame,
+    ) -> intent_core::BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn machine_runs_live(&self, _: &str) -> bool {
+        false
+    }
+
+    fn end_agents_machine_runs<'a>(
+        &'a self,
+        _: &'a [AgentId],
+        _: tokio::time::Instant,
+        _: &'a str,
+    ) -> intent_core::BoxFuture<'a, Vec<AgentId>> {
+        Box::pin(async { Vec::new() })
+    }
+
+    fn machine_runs_lost<'a>(&'a self, _: &'a str, _: &'a str) -> intent_core::BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn final_stop_begun(&self, _: &AgentId) {}
+
+    fn final_stop_settled<'a>(
+        &'a self,
+        _: &'a AgentId,
+        _: &'a str,
+    ) -> intent_core::BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn homes_after_bind(&self, link: Arc<dyn intent_node_connections::LinkView>) {
+        self.after_binds.lock().unwrap().push(link.machine_id());
+    }
+
+    fn home_record<'a>(
+        &'a self,
+        _: &'a dyn intent_node_connections::LinkView,
+        _: JournalRecord,
+    ) -> intent_core::BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn home_stop_acked(
+        &self,
+        _: Arc<dyn intent_node_connections::LinkView>,
+        ack: intent_core::node_link::HomeStopAck,
+    ) -> intent_core::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.stop_acks.lock().unwrap().push(ack.stop_id);
+        })
+    }
+
+    fn homes_link_lost<'a>(
+        &'a self,
+        _: &'a dyn intent_node_connections::LinkView,
+        _: &'a str,
+    ) -> intent_core::BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn machine_changed<'a>(
+        &'a self,
+        link: &'a dyn intent_node_connections::LinkView,
+    ) -> intent_core::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.changed.lock().unwrap().push(link.machine_id());
+        })
+    }
+
+    fn home_setup_output<'a>(
+        &'a self,
+        _: &'a intent_core::node_link::HomeRef,
+        _: u64,
+        _: &'a str,
+    ) -> intent_core::BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn agent_placement_changed<'a>(
+        &'a self,
+        _: &'a WorkspaceId,
+        _: &'a AgentId,
+    ) -> intent_core::BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn agent_skills_changed<'a>(
+        &'a self,
+        _: &'a WorkspaceId,
+        _: &'a AgentId,
+    ) -> intent_core::BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn machine_became_orchestrator(&self, _: String, _: String) {}
+
+    fn homes_enabled(&self) -> bool {
+        false
+    }
+
+    fn forge_token(&self) -> intent_core::BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
+
+    fn git_storage(&self) -> Arc<dyn intent_git::ref_storage::GitStorage> {
+        Arc::new(intent_git::ref_storage::LocalGitStorage)
+    }
+}
+
+#[tokio::test]
+async fn link_callbacks_reach_the_inbound_with_the_live_link() {
+    let (mut machine, backend, bare) = exposed().await;
+    bare.shutdown();
+    let inbound = Arc::new(Recording::default());
+    let node = RemoteNode::start(
+        backend.store().clone(),
+        backend.target(&machine).await,
+        tuning(),
+        Some(inbound.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    node.connect().await.unwrap();
+    let end = machine.accept().await;
+
+    // A machine request is answered by the domain, which sees the link it
+    // arrived on.
+    let outcome = end
+        .link
+        .call(
+            AgentId::new(),
+            "workspace.call",
+            json!({ "method": "note.list" }),
+            wait(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, LinkOutcome::Ok(_)), "{outcome:?}");
+    assert_eq!(
+        *inbound.requests.lock().unwrap(),
+        [(
+            machine.id(),
+            Some(end.hello.binding.clone()),
+            "workspace.call".to_owned()
+        )]
+    );
+    // The bind announced the machine: the announcement precedes serving, so
+    // the answered call above proves it is done.
+    assert!(inbound.changed.lock().unwrap().contains(&machine.id()));
+    node.shutdown();
+}
+
+/// The connector's home hooks reach the head's domain: a bind on the
+/// homes protocol asks it to open the machine's homes, and a `homeStopAck`
+/// reaches it off the ingest loop.
+#[tokio::test]
+async fn home_hooks_reach_the_inbound() {
+    let (mut machine, backend, bare) = exposed().await;
+    bare.shutdown();
+    let inbound = Arc::new(Recording::default());
+    let node = RemoteNode::start(
+        backend.store().clone(),
+        backend.target(&machine).await,
+        tuning(),
+        Some(inbound.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    node.connect().await.unwrap();
+    let end = machine.accept().await;
+    intentd_test_support::assert_link_supports(
+        end.link.protocol(),
+        intent_core::node_link::HOMES_PROTOCOL,
+    );
+    tokio::time::timeout(wait(), async {
+        while inbound.after_binds.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the bind asks the domain to open the machine's homes");
+    assert_eq!(*inbound.after_binds.lock().unwrap(), [machine.id()]);
+
+    end.link
+        .send(&LinkFrame::HomeStopAck(
+            intent_core::node_link::HomeStopAck {
+                stop_id: "stop-1".into(),
+                workspace_id: workspace(),
+                home_id: intent_core::HomeId::from("home-1"),
+                outcome: intent_core::node_link::HomeStopOutcome::Removed,
+                orphaned: None,
+            },
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(wait(), async {
+        while inbound.stop_acks.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the stop ack reaches the domain");
+    assert_eq!(*inbound.stop_acks.lock().unwrap(), ["stop-1".to_owned()]);
+    node.shutdown();
+}
+
 /// On-demand connect, idle disconnect and reconnect while agents are live.
 mod on_demand {
     use super::*;
@@ -1411,6 +1991,7 @@ mod stop_acks {
             workspace_id: workspace(),
             provider: "codex".into(),
             model: None,
+            reasoning_effort: None,
             base_commit: "0".repeat(40),
             repo_key: "repo".into(),
             agent_features: serde_json::json!({}),
@@ -1422,11 +2003,14 @@ mod stop_acks {
             forge: None,
             forge_fetch: None,
             forge_fetch_modules: Vec::new(),
+            forge_modules: Vec::new(),
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
             harness_version: None,
-            labels: Box::default(),
+            session_meta: None,
+            warm: None,
+            labels: LaunchLabels::default(),
             profile_env: None,
         }
     }
@@ -2735,7 +3319,7 @@ mod final_stops {
         let mut machine = backend.machine().await;
         backend.expose(&mut machine).await.shutdown();
         let clock = crate::final_stop::Clock::default();
-        let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        let gate = intentd_test_support::PausePoint::new("final stop grace");
         let mut quick = tuning();
         quick.clock = clock.clone();
         quick.grace_gate = crate::connector::GraceGate(Some(gate.clone()));
@@ -2764,9 +3348,7 @@ mod final_stops {
         link.ack_stop(stop_id, &agent, StopOutcome::Stopped).await;
 
         // The grace task stops at its gate, between its two steps.
-        tokio::time::timeout(wait(), gate.0.notified())
-            .await
-            .expect("the grace task reaches its gate");
+        gate.wait_reached().await;
         assert_eq!(shared.final_settles_for_test(), vec![agent.clone()]);
         clock.offset_secs.store(
             i64::try_from(intent_core::remote_launch::FINAL_STOP_BOUND.as_secs()).unwrap(),
@@ -2778,7 +3360,7 @@ mod final_stops {
             vec![agent.clone()],
             "the ack settled it; the load must not settle it again"
         );
-        gate.1.notify_one();
+        gate.release();
         let store = backend.store().clone();
         until("the grace task drops the record", || {
             let store = store.clone();
@@ -3042,8 +3624,8 @@ async fn an_unsolicited_capabilities_report_replaces_the_recorded_one() {
 /// forget never wipes the newer, confirmed value.
 #[tokio::test]
 async fn a_queued_secret_forget_never_lands_after_a_newer_put() {
+    use intent_core::machine_calls::{MachineSecretAnswer, MachineSecretOp};
     use intent_core::node_link::{SecretOutcome, SecretReply, SecretValue};
-    use intent_services::feature_api::feature_ports::{MachineSecretAnswer, MachineSecretOp};
     let backend = Backend::new().await;
     let mut machine = Machine::start(&backend.id().await).await;
     backend.expose(&mut machine).await.shutdown();
@@ -3790,5 +4372,172 @@ mod home_stops {
             .home_stop_discards_push(&HomeId::from("h-old"))
             .await
             .unwrap());
+    }
+
+    /// A machine holding a home that restarts as an orchestrator is
+    /// removed (nodes.md "An orchestrator leaves its backends"), and its
+    /// homes are detached at once rather than left attached to a machine
+    /// the backend no longer knows: a detached home can move, from its last
+    /// backup, while an attached one would first ask the gone machine for a
+    /// push and fail.
+    #[tokio::test]
+    async fn a_machine_that_becomes_an_orchestrator_detaches_its_homes() {
+        let backend = Backend::orchestrator().await;
+        let mut machine = backend.machine().await;
+        let node = backend.expose(&mut machine).await;
+        let repo = tempfile::tempdir().unwrap();
+        committed_repo(repo.path());
+        workspace_at(&backend, repo.path()).await;
+        backend
+            .store()
+            .set_workspace_home(
+                &workspace(),
+                &machine_home("h1", &machine.id(), intent_core::HomeState::Attached),
+            )
+            .await
+            .unwrap();
+        let mut changes = backend
+            .bus
+            .subscribe(intent_services::feature_api::SubscriptionFilter {
+                event_types: vec![
+                    intent_core::events::WORKSPACE_UPDATED.to_owned(),
+                    intent_core::events::REMOTE_MACHINE_CHANGED.to_owned(),
+                ],
+                ..Default::default()
+            });
+
+        crate::methods::forget_orchestrator(
+            backend.services.clone(),
+            machine.id(),
+            machine.token.clone(),
+        );
+        let store = backend.store().clone();
+        let id = machine.id();
+        tokio::time::timeout(wait(), async {
+            while store.get_exposed_machine(&id).await.unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the machine is removed");
+
+        let home = store
+            .get_workspace_home(&workspace())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(home.home_id, HomeId::from("h1"));
+        assert_eq!(home.state, intent_core::HomeState::Detached);
+        assert_eq!(home.node_id.as_deref(), Some(id.as_str()));
+        let (mut detached, mut removed) = (false, None);
+        tokio::time::timeout(wait(), async {
+            while !detached || removed.is_none() {
+                for event in changes.recv().await.expect("subscription open") {
+                    detached |= event.data["changes"]["home"]["state"] == "detached";
+                    if event.data["removed"] == true {
+                        removed = Some(event.data.clone());
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the detached home and the removal are announced");
+        let removed = removed.unwrap();
+        assert_eq!(removed["machineId"], id.as_str(), "{removed}");
+        assert_eq!(removed["reason"], "orchestrator", "{removed}");
+        node.shutdown();
+
+        // Move home: the detached home asks the gone machine for no last
+        // push, so the move reaches the new machine's `homeOpen`.
+        let mut other = backend.machine().await;
+        let other_node = backend.expose(&mut other).await;
+        assert!(store
+            .begin_home_move(&intent_store::HomeMove {
+                workspace_id: workspace(),
+                target: machine_home("h-new", &other.id(), intent_core::HomeState::Attached),
+                from_home_id: home.home_id.clone(),
+                from_state: home.state,
+                from_since: home.since.clone(),
+                pushed: false,
+                started_at: intent_core::now_iso(),
+            })
+            .await
+            .unwrap());
+        other_node.connect().await.unwrap();
+        let mut link = other.accept().await;
+        link.replay_complete(0).await;
+        bound(&other_node).await;
+        let services = backend.services.clone();
+        let run = tokio::spawn(async move { crate::home_move::run(&services, &workspace()).await });
+        let open = link
+            .expect(|frame| match frame {
+                LinkFrame::HomeOpen(open) => Some(open),
+                _ => None,
+            })
+            .await;
+        assert_eq!(open.home_id, HomeId::from("h-new"));
+        other.stop().await;
+        tokio::time::timeout(wait(), run)
+            .await
+            .expect("the move ends with the link")
+            .unwrap();
+    }
+
+    /// A home that is moving when its runner becomes an orchestrator is not
+    /// detached then (it is `moving`); when the move fails, its rollback
+    /// detaches it instead of restoring `attached` to a machine the backend
+    /// no longer knows (a later move would ask that machine for a push).
+    #[tokio::test]
+    async fn a_failed_move_from_a_machine_that_became_an_orchestrator_detaches_its_home() {
+        let backend = Backend::orchestrator().await;
+        let mut machine = backend.machine().await;
+        let node = backend.expose(&mut machine).await;
+        let repo = tempfile::tempdir().unwrap();
+        workspace_at(&backend, repo.path()).await;
+        let store = backend.store().clone();
+        let old = machine_home("h1", &machine.id(), intent_core::HomeState::Attached);
+        store.set_workspace_home(&workspace(), &old).await.unwrap();
+        assert!(store
+            .begin_home_move(&intent_store::HomeMove {
+                workspace_id: workspace(),
+                target: machine_home("h-new", "node-gone", intent_core::HomeState::Attached),
+                from_home_id: old.home_id.clone(),
+                from_state: old.state,
+                from_since: old.since.clone(),
+                pushed: true,
+                started_at: intent_core::now_iso(),
+            })
+            .await
+            .unwrap());
+
+        crate::methods::forget_orchestrator(
+            backend.services.clone(),
+            machine.id(),
+            machine.token.clone(),
+        );
+        let id = machine.id();
+        tokio::time::timeout(wait(), async {
+            while store.get_exposed_machine(&id).await.unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the machine is removed");
+        node.shutdown();
+
+        tokio::time::timeout(
+            wait(),
+            crate::home_move::run(&backend.services, &workspace()),
+        )
+        .await
+        .expect("the move to an unknown machine fails");
+        assert!(store.get_home_move(&workspace()).await.unwrap().is_none());
+        let home = store
+            .get_workspace_home(&workspace())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(home.home_id, HomeId::from("h1"));
+        assert_eq!(home.state, intent_core::HomeState::Detached);
     }
 }

@@ -13,7 +13,8 @@
 # - <source glob>: a Bash pattern matched against the repo-relative path of a
 #   changed file; `*` also matches `/`.
 # - <crate>::<test binary>: the nextest binary id, e.g. intentd::suite_wss_g_r
-#   (the cargo [[test]] target, root file crates/<crate>/tests/<binary>.rs),
+#   (the cargo [[test]] target, root file crates/<crate>/tests/<binary>.rs
+#   or crates/<crate>/tests/<binary>/main.rs),
 #   or <crate>::lib for the crate's library unit tests (root file
 #   crates/<crate>/src/lib.rs; the crate must not also have a tests/lib.rs).
 # - <module path>: the test-name prefix inside that binary, e.g.
@@ -24,7 +25,9 @@
 #
 # `scripts/changed-tests.sh --check-map` (CI's release-scripts job, and every
 # selection run) fails when a glob matches no file or a binary or module no
-# longer exists. Editing this file runs every module it names.
+# longer exists, and when a test that reads another crate's source has no
+# entry (see "Source readers" below). Editing this file runs every module it
+# names.
 
 # Script bindings (ws.script.*): the MCP binding drives script creation,
 # start/run and monitors end to end.
@@ -88,12 +91,23 @@ crates/intent-providers/data/adapter-cli-packages.json   intent-services::lib   
 crates/intent-providers/data/adapter-cli-packages.json   intent-services::lib      model_preference::tests
 crates/intent-providers/data/adapter-cli-packages.json   intentd::suite_wss_agents e2e_wss_agent_workers
 
+# Provider registry: host_provider_auth_status_over_wss reads its expected
+# providers from ACP_PROVIDERS, and the sweep order lives in provider_auth.rs.
+# Without these entries a new provider's local test-changed run skipped it and
+# CI found the gap (intentd#3790). See ADDING_A_PROVIDER.md "Lists a new
+# provider must join".
+crates/intent-providers/src/config.rs                    intentd::suite_wss_g_r    e2e_wss_host
+crates/intent-services/src/provider_auth.rs              intentd::suite_wss_g_r    e2e_wss_host
+
 # Remote launch: the head connector and port, the node runtime and its git
 # checkouts, and the git-over-link pieces they compose, against a real
 # `intentd node` process.
 crates/intent-svc-remote/src/*                       intentd::suite_e2e        e2e_remote_launch
+crates/intent-node-connections/src/*                 intentd::suite_e2e        e2e_remote_launch
+crates/intent-node-connections/src/*                 intent-svc-remote::lib
 crates/intent-git/src/node_git.rs                    intentd::suite_e2e        e2e_remote_launch
-crates/intent-transport/src/node_link/*              intentd::suite_e2e        e2e_remote_launch
+crates/intent-node-link/src/*                        intentd::suite_e2e        e2e_remote_launch
+crates/intent-node-link/src/*                        intent-transport::lib     node_link::tests
 crates/intent-core/src/remote_launch.rs              intentd::suite_e2e        e2e_remote_launch
 crates/intent-nodes/src/northflank*                  intentd::suite_e2e        e2e_remote_launch::cloud::northflank
 crates/intent-nodes/src/cloud*                       intentd::suite_e2e        e2e_remote_launch::cloud
@@ -142,3 +156,63 @@ crates/intent-services/src/note_write.rs             intentd::suite_wss_g_r    e
 crates/intent-services/src/note_write.rs             intentd::suite_wss_g_r    e2e_wss_note_set_content_merge
 crates/intent-services/src/codex_diagnostics/process/linux_fallback.rs intentd::suite_e2e e2e_linux_probe_owner
 crates/intent-services/src/codex_diagnostics/process/linux.rs intentd::suite_e2e e2e_linux_probe_owner
+# Human sender-device capture and browser routing across the secure transport.
+crates/intent-core/src/browser_message.rs intentd::suite_wss_a_f e2e_wss_browser_tabs
+crates/intent-transport/src/conn.rs intentd::suite_wss_a_f e2e_wss_browser_tabs
+crates/intent-services/src/agent_ops.rs intentd::suite_wss_a_f e2e_wss_browser_tabs
+crates/intent-store/src/browser_sender_repo.rs intentd::suite_wss_a_f e2e_wss_browser_tabs
+# Composer autocomplete (input.autocomplete) over the secure transport.
+crates/intent-services/src/autocomplete_ops.rs intentd::suite_wss_g_r e2e_wss_input_autocomplete
+crates/intent-services/src/test_support/mock_chat_upstream.rs intentd::suite_wss_g_r e2e_wss_input_autocomplete
+
+# Test egress guard: a spawned daemon's GitHub transport must honor the dead
+# test proxy that intentd-test-support installs (a forge client that ignored
+# proxy env sent fake tokens to api.github.com).
+crates/intent-sourcecontrol/src/github_transport.rs  intentd::suite_e2e  e2e_test_egress_guard
+crates/intentd-test-support/src/egress.rs            intentd::suite_e2e  e2e_test_egress_guard
+
+# The device-flow login client shares the GitHub transport's pool; the WSS
+# device-flow suite drives it end to end against a mock login host.
+crates/intent-sourcecontrol/src/device_flow.rs       intentd::suite_wss_repo  e2e_wss_github_device_flow
+crates/intent-sourcecontrol/src/github_transport.rs  intentd::suite_wss_repo  e2e_wss_github_device_flow
+
+# The auto-archive and auto-retire jobs run on both daemons' job runners:
+# their runner tests live in intent-app (desktop runner) and
+# intentd-orchestrator (Postgres tenant runner, lost job lease).
+crates/intent-services/src/auto_archive.rs            intent-app::tenant_startup
+crates/intent-services/src/auto_archive.rs            intentd-orchestrator::store_sweeps
+crates/intent-services/src/auto_archive.rs            intentd-orchestrator::job_runner
+crates/intent-services/src/auto_retire.rs             intent-app::tenant_startup
+crates/intent-services/src/auto_retire.rs             intentd-orchestrator::store_sweeps
+crates/intent-services/src/auto_retire.rs             intentd-orchestrator::job_runner
+
+# The purge's lost-lease test (Postgres, two processes) lives in
+# intentd-orchestrator.
+crates/intent-services/src/retire.rs                  intentd-orchestrator::lifecycle_gates
+
+# Source readers: tests that read another crate's source text (scan it or run
+# it). A change to that source selects only its own crate, so each reader is
+# mapped from the files it reads. changed-tests.sh keeps this section
+# complete: it fails the map when a test outside the source lints (which run
+# on every crates/ change) names a path in another crate's src/ or resolves
+# the crates/ directory, and no entry here targets that test. intentd#3835
+# changed only intent-services/src and was ejected from the merge queue by the
+# event-taxonomy golden (CI run 45971066229). Readers of intent-core/src need
+# no entry: every crate depending on intent-core runs on an intent-core change.
+crates/intent-services/src/*.rs                       intent-transport::lib          events::tests::emit_path_taxonomy
+crates/*/src/*.rs                                     intent-core::secret_store_roots
+crates/*/src/*.rs                                     intent-app::token_usage_scan_is_a_job
+crates/*/src/*.rs                                     intent-app::attachment_sweep_is_a_job
+crates/*/src/*.rs                                     intent-app::auto_archive_is_a_job
+crates/*/src/*.rs                                     intent-app::auto_retire_is_a_job
+crates/*/src/*.rs                                     intent-app::primary_identity_refresh_is_a_job
+crates/intentd/src/main.rs                            intentd-orchestrator::startup_parity
+crates/intent-app/src/lib.rs                          intentd-orchestrator::startup_parity
+crates/intent-app/src/tenant.rs                       intentd-orchestrator::startup_parity
+crates/intent-app/src/agents.rs                       intentd-orchestrator::startup_parity
+crates/intent-app/src/shutdown.rs                     intentd-orchestrator::startup_parity
+crates/intent-services/src/self_fence.rs              intentd-orchestrator::startup_parity
+crates/intent-services/src/pi_mcp_extension.ts        intentd::suite_e2e             pi_mcp_extension_node
+crates/intent-transport/src/router.rs                 intent-app::payload_budget
+crates/intent-transport/src/events/fixtures/*         intentd::suite_wss_a_f         e2e_wss_egress_conflation
+crates/intent-services/src/codex_diagnostics/catalog_fixture.cjs intentd::suite_e2e e2e_doctor_codex

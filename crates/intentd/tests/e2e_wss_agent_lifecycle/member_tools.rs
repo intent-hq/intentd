@@ -150,7 +150,6 @@ async fn member_provider_enablement_commits_safe_snapshots_over_wss_and_restart(
     let mut all = intent_providers::all_provider_ids();
     all.sort_unstable();
     all.dedup();
-    let without_auggie: Vec<_> = all.iter().copied().filter(|id| *id != "auggie").collect();
     let before = wss_rpc_envelope(&mut member, 2, "host.executionContext", json!({})).await;
     assert_eq!(before["jsonrpc"], "2.0");
     assert_eq!(before["id"], 2);
@@ -188,31 +187,23 @@ async fn member_provider_enablement_commits_safe_snapshots_over_wss_and_restart(
         ..Default::default()
     };
     let mut delivered = Vec::new();
+    // PROTOCOL §5.12: with a saved map an unset provider is off (no default
+    // provider here); no saved map turns every provider on.
     for (method, params, expected) in [
         (
             "settings.update",
-            json!({"changes":[{"path":"providers.enabled","value":{"auggie":false,"unknown-private":true,"augment":false}}]}),
-            json!(without_auggie),
+            json!({"changes":[{"path":"providers.enabled","value":{"auggie":false,"codex":true,"unknown-private":true,"augment":false}}]}),
+            json!(["codex"]),
         ),
         (
             "settings.update",
             json!({"changes":[{"path":"providers.enabled","value":{"auggie":true}}]}),
-            json!(all),
-        ),
-        (
-            "settings.update",
-            json!({"changes":[{"path":"providers.enabled","value":{"auggie":false}}]}),
-            json!(without_auggie),
+            json!(["auggie"]),
         ),
         (
             "settings.update",
             json!({"changes":[{"path":"providers.enabled","value":{}}]}),
-            json!(all),
-        ),
-        (
-            "settings.update",
-            json!({"changes":[{"path":"providers.enabled","value":{"auggie":false}}]}),
-            json!(without_auggie),
+            json!([]),
         ),
         (
             "settings.reset",
@@ -222,7 +213,7 @@ async fn member_provider_enablement_commits_safe_snapshots_over_wss_and_restart(
         (
             "settings.update",
             json!({"changes":[{"path":"providers.enabled","value":{"auggie":false}}]}),
-            json!(without_auggie),
+            json!([]),
         ),
     ] {
         wss_rpc(&mut owner, 4, method, params).await;
@@ -948,6 +939,7 @@ async fn member_provider_safe_reads_use_host_cache_and_preserve_administration_o
         "readiness changes do not expose the probe output"
     );
     assert!(!changed.to_string().contains("private-probe-secret"));
+    // live-store-write: allow — the test revokes the member's durable host row behind its open socket, which only an out-of-band write reaches; each write retries busy upgrades or is one autocommit statement
     let store = Store::open(&dir.path().join("intentd.db")).await.unwrap();
     let events = store
         .query_events(&intent_store::EventQuery {

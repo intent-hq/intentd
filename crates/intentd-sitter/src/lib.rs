@@ -16,6 +16,7 @@ pub mod config;
 pub mod manifest;
 pub mod paths;
 pub mod readiness;
+pub mod self_update;
 pub mod startup;
 pub mod state;
 pub mod supervisor;

@@ -1,6 +1,6 @@
 [package]
 name = "intent-svc-remote"
-version = "0.11.252"
+version = "0.11.370"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -11,6 +11,7 @@ description = "Remote agent runtime for intentd: the backend connector to expose
 intent-services = { workspace = true }
 intent-core = { workspace = true }
 intent-store = { workspace = true }
+intent-node-connections = { workspace = true }
 intent-transport = { workspace = true }
 intent-acp = { workspace = true }
 intent-git = { workspace = true }
@@ -32,6 +33,7 @@ zeroize = "1.9"
 libc = { workspace = true }
 
 [dev-dependencies]
+intent-node-connections = { workspace = true, features = ["test-support"] }
 base64 = { workspace = true }
 intent-services = { workspace = true, features = ["test-hooks"] }
 # Tests seed and inspect SQLite through the test-only raw pools.

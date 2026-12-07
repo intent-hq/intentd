@@ -10,7 +10,10 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use intent_core::{AgentId, BoxFuture, Event, MessageOrigin, Result, Workspace, WorkspaceId};
+use intent_core::{
+    AgentId, BoxFuture, Event, MessageOrigin, Principal, Result, Workspace, WorkspaceId,
+};
+use intent_sourcecontrol::UserIdentity;
 use serde_json::Value;
 
 use crate::agent_manager::AgentManager;
@@ -137,9 +140,157 @@ impl Services {
         self.has_ready_to_send(agent_id)
     }
 
+    /// Test seam: `with_invite_mint_park`.
+    #[must_use]
+    pub fn with_invite_mint_park_for_test(
+        self,
+        park: Arc<intentd_test_support::PausePoint>,
+    ) -> Self {
+        self.with_invite_mint_park(park)
+    }
+
+    /// Test seam: `with_note_metadata_write_park`.
+    #[must_use]
+    pub fn with_note_metadata_write_park_for_test(
+        self,
+        park: Arc<intentd_test_support::PausePoint>,
+    ) -> Self {
+        self.with_note_metadata_write_park(park)
+    }
+
+    /// Test seam: `with_note_content_write_park`.
+    #[must_use]
+    pub fn with_note_content_write_park_for_test(
+        self,
+        park: Arc<intentd_test_support::PausePoint>,
+    ) -> Self {
+        self.with_note_content_write_park(park)
+    }
+
+    /// Test seam: `with_identity_write_park`.
+    #[must_use]
+    pub fn with_identity_write_park_for_test(
+        self,
+        park: Arc<intentd_test_support::PausePoint>,
+    ) -> Self {
+        self.with_identity_write_park(park)
+    }
+
+    /// Test seam: `apply_primary_identity` (the locking variant).
+    pub async fn apply_primary_identity_for_test(
+        &self,
+        principal: Principal,
+        user: &UserIdentity,
+    ) -> Result<Principal> {
+        self.apply_primary_identity(principal, user).await
+    }
+
     /// Test seam: `persist_queue_snapshot`.
     pub async fn persist_queue_snapshot_for_test(&self, agent_id: &AgentId) {
         self.persist_queue_snapshot(agent_id).await;
+    }
+
+    /// Test seam: `agent_get_queue_op` without a workspace scope.
+    pub async fn agent_get_queue_op_for_test(&self, agent_id: &AgentId) -> Result<Value> {
+        self.agent_get_queue_op(agent_id.clone(), None).await
+    }
+
+    /// Test seam: the drain's claimed pop of the queue head
+    /// (`claim_queue_pop` over `dequeue_message_draining`). Returns the
+    /// popped entry's id and the claimed ids another process took first;
+    /// the draining guard is dropped before returning.
+    pub async fn claim_next_queued_message_for_test(
+        &self,
+        agent_id: &AgentId,
+    ) -> Option<(String, Vec<String>)> {
+        self.claim_queue_pop(agent_id, || self.dequeue_message_draining(agent_id))
+            .await
+            .map(|((next, _draining), lost)| (next.id, lost))
+    }
+
+    /// Test seam: [`Self::claim_next_queued_message_for_test`] that keeps
+    /// the draining guard (opaque): the claim ends when it drops, and never
+    /// when it is leaked (a crash before the delivery).
+    pub async fn claim_next_queued_message_held_for_test(
+        &self,
+        agent_id: &AgentId,
+    ) -> Option<(String, Vec<String>, impl Sized)> {
+        self.claim_queue_pop(agent_id, || self.dequeue_message_draining(agent_id))
+            .await
+            .map(|((next, draining), lost)| (next.id, lost, draining))
+    }
+
+    /// Test seam: `agent_remove_queued_message_op`.
+    pub async fn agent_remove_queued_message_op_for_test(
+        &self,
+        agent_id: AgentId,
+        message_id: String,
+    ) -> Result<Value> {
+        self.agent_remove_queued_message_op(agent_id, message_id)
+            .await
+    }
+
+    /// Test seam: `agent_remove_queued_message_owned_op`.
+    pub async fn agent_remove_queued_message_owned_op_for_test(
+        &self,
+        agent_id: AgentId,
+        message_id: String,
+        caller_agent_id: AgentId,
+    ) -> Result<Value> {
+        self.agent_remove_queued_message_owned_op(agent_id, message_id, caller_agent_id)
+            .await
+    }
+
+    /// Test seam: `pop_then_claim`.
+    pub async fn pop_then_claim_for_test(
+        &self,
+        agent_id: &AgentId,
+        between: impl Future<Output = ()>,
+    ) -> Option<(String, Vec<String>)> {
+        self.pop_then_claim(agent_id, between).await
+    }
+
+    /// Test seam: `pop_then_abandon`.
+    pub async fn pop_then_abandon_for_test(
+        &self,
+        agent_id: &AgentId,
+        between: impl Future<Output = ()>,
+    ) -> Option<String> {
+        self.pop_then_abandon(agent_id, between).await
+    }
+
+    /// Test seam: `with_queue_claim_retry_park`.
+    #[must_use]
+    pub fn with_queue_claim_retry_park_for_test(
+        self,
+        base: std::time::Duration,
+        park: Arc<CompletionClassifyPark>,
+    ) -> Self {
+        self.with_queue_claim_retry_park(base, park)
+    }
+
+    /// Test seam: resolves once a queue claim retry ran its drain.
+    pub async fn queue_claim_retried_for_test(&self) {
+        self.queue_claim_retried().await;
+    }
+
+    /// Test seam: the flush drain's claimed batch pop (`claim_queue_pop`
+    /// over `dequeue_ready_batch_draining`, at least `min_ready` entries),
+    /// running `before_pop` after the claim's snapshot and right before the
+    /// pop: the window in which another worker can enqueue. Returns the
+    /// popped ids and the claimed ids another process took first.
+    pub async fn claim_queue_batch_for_test(
+        &self,
+        agent_id: &AgentId,
+        min_ready: usize,
+        before_pop: impl FnOnce(),
+    ) -> Option<(Vec<String>, Vec<String>)> {
+        self.claim_queue_pop(agent_id, || {
+            before_pop();
+            self.dequeue_ready_batch_draining(agent_id, false, min_ready)
+        })
+        .await
+        .map(|((batch, _draining), lost)| (batch.into_iter().map(|m| m.id).collect(), lost))
     }
 
     /// Test seam: `queue_snapshot`.
@@ -181,6 +332,198 @@ impl Services {
         self.with_completion_claim_park(park)
     }
 
+    /// Test seam: `with_browser_pin_park`.
+    #[must_use]
+    pub fn with_browser_pin_park_for_test(self, park: Arc<CompletionClassifyPark>) -> Self {
+        self.with_browser_pin_park(park)
+    }
+
+    /// Test seam: `with_write_step_park` (see [`Services::park_write_step`]).
+    #[must_use]
+    pub fn with_write_step_park_for_test(
+        self,
+        step: &'static str,
+        park: Arc<intentd_test_support::PausePoint>,
+    ) -> Self {
+        self.with_write_step_park(step, park)
+    }
+
+    /// Test seam: `record_pending_questions_marker`.
+    pub async fn record_pending_questions_marker_for_test(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        message_id: &str,
+    ) -> bool {
+        self.record_pending_questions_marker(workspace_id, agent_id, message_id)
+            .await
+    }
+
+    /// Test seam: `clear_pending_questions_marker`.
+    pub async fn clear_pending_questions_marker_for_test(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        expected: Option<&str>,
+    ) -> bool {
+        self.clear_pending_questions_marker(workspace_id, agent_id, expected)
+            .await
+    }
+
+    /// Test seam: `record_pending_proposals`.
+    pub async fn record_pending_proposals_for_test(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        message_id: &str,
+        proposal_ids: &[String],
+    ) -> bool {
+        self.record_pending_proposals(workspace_id, agent_id, message_id, proposal_ids)
+            .await
+    }
+
+    /// Test seam: `agent_request_attention_op` for `caller`.
+    pub async fn agent_request_attention_op_for_test(
+        &self,
+        workspace_id: WorkspaceId,
+        kind: &str,
+        reason: &str,
+        caller: AgentId,
+    ) -> Result<Value> {
+        self.agent_request_attention_op(workspace_id, kind.into(), reason.into(), Some(caller))
+            .await
+    }
+
+    /// Test seam: `agent_resolve_blocker_op` for `caller`.
+    pub async fn agent_resolve_blocker_op_for_test(
+        &self,
+        workspace_id: WorkspaceId,
+        reason: &str,
+        caller: AgentId,
+    ) -> Result<Value> {
+        self.agent_resolve_blocker_op(workspace_id, reason.into(), Some(caller))
+            .await
+    }
+
+    /// Test seam: `refresh_queue_from_store`.
+    pub async fn refresh_queue_from_store_for_test(&self, agent_id: &AgentId) {
+        self.refresh_queue_from_store(agent_id).await;
+    }
+
+    /// Test seam: `publish_queue_updated_after_drain_persist` (publish the
+    /// current snapshot without a write-through).
+    pub async fn publish_queue_snapshot_for_test(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+    ) {
+        self.publish_queue_updated_after_drain_persist(agent_id, workspace_id)
+            .await;
+    }
+
+    /// Test seam: `publish_queue_updated` (persist, then publish).
+    pub async fn publish_queue_updated_for_test(&self, agent_id: &AgentId) {
+        self.publish_queue_updated(agent_id).await;
+    }
+
+    /// Test seam: `with_completion_send_park`.
+    #[must_use]
+    pub fn with_completion_send_park_for_test(self, park: Arc<CompletionClassifyPark>) -> Self {
+        self.with_completion_send_park(park)
+    }
+
+    /// Test seam: `with_guarded_enqueue_park`.
+    #[must_use]
+    pub fn with_guarded_enqueue_park_for_test(self, park: Arc<CompletionClassifyPark>) -> Self {
+        self.with_guarded_enqueue_park(park)
+    }
+
+    /// Test seam: park a poisoned-queue migration right before it takes the
+    /// queue persist gate.
+    #[must_use]
+    pub fn with_migration_park_for_test(self, park: Arc<CompletionClassifyPark>) -> Self {
+        let _ = self.delivery_guards.migration_park.set(park);
+        self
+    }
+
+    /// Test seam: `migrate_queue_and_gc_poisoned_session`.
+    pub async fn migrate_queue_and_gc_poisoned_session_for_test(
+        &self,
+        poisoned_id: &AgentId,
+        target_id: &AgentId,
+        workspace_id: &WorkspaceId,
+    ) -> Result<usize> {
+        self.migrate_queue_and_gc_poisoned_session(poisoned_id, target_id, workspace_id)
+            .await
+    }
+
+    /// Test seam: `persist_shutdown_queues`.
+    pub async fn persist_shutdown_queues_for_test(&self) {
+        self.persist_shutdown_queues().await;
+    }
+
+    /// Test seam: `agent_send_queued_message_now_op`.
+    pub async fn agent_send_queued_message_now_op_for_test(
+        &self,
+        agent_id: AgentId,
+        message_id: String,
+    ) -> Result<Value> {
+        self.agent_send_queued_message_now_op(agent_id, message_id)
+            .await
+    }
+
+    /// Test seam: `with_watch_registration_park`.
+    #[must_use]
+    pub fn with_watch_registration_park_for_test(self, park: Arc<CompletionClassifyPark>) -> Self {
+        self.with_watch_registration_park(park)
+    }
+
+    /// Test seam: `register_completion_watch_strict_durable` (an ask-only
+    /// watch, parent and child in `workspace_id`).
+    pub async fn register_completion_watch_strict_for_test(
+        &self,
+        workspace_id: &WorkspaceId,
+        parent_agent_id: AgentId,
+        child_agent_id: AgentId,
+    ) -> Result<String> {
+        self.register_completion_watch_strict_durable(
+            workspace_id,
+            workspace_id,
+            parent_agent_id,
+            "parent".into(),
+            child_agent_id,
+        )
+        .await
+    }
+
+    /// Test seam: `register_completion_watch_durable`.
+    pub async fn register_completion_watch_durable_for_test(
+        &self,
+        workspace_id: &WorkspaceId,
+        parent_agent_id: AgentId,
+        child_agent_id: AgentId,
+        group_id: Option<String>,
+    ) -> Result<String> {
+        self.register_completion_watch_durable(
+            workspace_id,
+            workspace_id,
+            parent_agent_id,
+            "parent".into(),
+            child_agent_id,
+            group_id,
+        )
+        .await
+    }
+
+    /// Test seam: the ids of `find_watches_for_child`.
+    #[must_use]
+    pub fn watch_ids_for_child_for_test(&self, child_agent_id: &AgentId) -> Vec<String> {
+        self.find_watches_for_child(child_agent_id)
+            .into_iter()
+            .map(|watch| watch.id)
+            .collect()
+    }
+
     /// Test seam: `execution_call`.
     pub fn execution_call_for_test<'a, T: Send + 'a>(
         &'a self,
@@ -198,13 +541,16 @@ impl AgentManager {
         self.is_busy(agent_id)
     }
 
-    /// Test seam: `try_begin_turn`; the turn admission is opaque.
+    /// Test seam: `try_begin_turn`; the turn admission is opaque and the
+    /// slot stays held until the test releases it another way.
     pub async fn try_begin_turn_for_test(
-        &self,
+        self: &Arc<Self>,
         agent_id: &AgentId,
         workspace_id: &WorkspaceId,
     ) -> Option<impl Sized + Send> {
-        self.try_begin_turn(agent_id, workspace_id).await
+        self.try_begin_turn(agent_id, workspace_id)
+            .await
+            .map(crate::agent_manager::TurnSlotClaim::hand_off)
     }
 }
 

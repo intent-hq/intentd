@@ -31,7 +31,7 @@ impl HostExecutionExt for Services {
         let agents = self.feature_agent_wake();
         let mut enabled_provider_ids: Vec<_> = intent_providers::all_provider_ids()
             .into_iter()
-            .filter(|id| !agents.provider_is_disabled(id, settings.providers.enabled.as_ref()))
+            .filter(|id| !agents.provider_is_disabled(id, &settings))
             .map(str::to_owned)
             .collect();
         enabled_provider_ids.sort_unstable();
@@ -48,16 +48,23 @@ impl HostExecutionExt for Services {
         } else {
             false
         };
+        let secrets = self.secret_source();
         let github_configured = self.feature_source_control().is_some()
             || stored
             || match source {
                 GithubTokenSource::Explicit => false,
                 GithubTokenSource::Auto => {
-                    token::resolve(&TokenSource::Env).await.is_some()
-                        || token::resolve(&TokenSource::GhCli).await.is_some()
+                    token::resolve(&TokenSource::Env, &secrets).await.is_some()
+                        || token::resolve(&TokenSource::GhCli, &secrets)
+                            .await
+                            .is_some()
                 }
-                GithubTokenSource::Env => token::resolve(&TokenSource::Env).await.is_some(),
-                GithubTokenSource::GhCli => token::resolve(&TokenSource::GhCli).await.is_some(),
+                GithubTokenSource::Env => {
+                    token::resolve(&TokenSource::Env, &secrets).await.is_some()
+                }
+                GithubTokenSource::GhCli => token::resolve(&TokenSource::GhCli, &secrets)
+                    .await
+                    .is_some(),
             };
         let mut repository_connections = vec![RepositoryConnection {
             provider: "github".into(),

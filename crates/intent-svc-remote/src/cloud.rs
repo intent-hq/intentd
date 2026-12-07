@@ -21,7 +21,7 @@ pub(crate) mod config;
 pub(crate) mod home;
 pub(crate) mod lifecycle;
 mod methods;
-mod start;
+pub(crate) mod start;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,6 +96,8 @@ pub(crate) struct CloudState {
     /// What the supervisor remembers about each running sandbox.
     activity: Mutex<HashMap<String, lifecycle::Activity>>,
     supervisor: AtomicBool,
+    /// While the supervisor's task runs.
+    supervisor_running: Arc<AtomicBool>,
     /// Pauses begun per machine.
     pauses: Mutex<HashMap<String, u64>>,
     /// When the reaper first saw each orphan whose start time it cannot read.
@@ -211,6 +213,11 @@ impl CloudState {
         self.transition_lock(machine_id).lock_owned().await
     }
 
+    /// The machine's pause/resume lock, unless a pause or resume holds it.
+    fn try_transition(&self, machine_id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.transition_lock(machine_id).try_lock_owned().ok()
+    }
+
     /// Whether a pause or resume of the machine is under way.
     fn in_transition(&self, machine_id: &str) -> bool {
         self.transition_lock(machine_id).try_lock().is_err()
@@ -237,14 +244,37 @@ impl CloudState {
         *entry
     }
 
-    /// The machine just ran or resumed: its idle time starts now.
+    /// The machine just ran: its idle time starts now. A session cap the
+    /// provider reported stays until a new session starts.
     fn touch(&self, machine_id: &str) {
+        let mut activity = crate::lock(&self.activity);
+        let mut fresh = lifecycle::Activity::fresh();
+        if activity
+            .get(machine_id)
+            .is_some_and(lifecycle::Activity::is_capped)
+        {
+            fresh.cap();
+        }
+        activity.insert(machine_id.to_owned(), fresh);
+    }
+
+    /// The machine resumed in a new session: its idle time starts now, and
+    /// no cap applies yet.
+    fn touch_new_session(&self, machine_id: &str) {
         crate::lock(&self.activity).insert(machine_id.to_owned(), lifecycle::Activity::fresh());
     }
 
     fn renewed(&self, machine_id: &str) {
         if let Some(entry) = crate::lock(&self.activity).get_mut(machine_id) {
             entry.renewed();
+        }
+    }
+
+    /// The provider refused to renew the machine's session: pause and
+    /// resume it at its next idle moment.
+    fn cap(&self, machine_id: &str) {
+        if let Some(entry) = crate::lock(&self.activity).get_mut(machine_id) {
+            entry.cap();
         }
     }
 
@@ -282,6 +312,12 @@ impl CloudState {
 
     fn supervisor_started(&self) -> bool {
         self.supervisor.swap(true, Ordering::SeqCst)
+    }
+
+    /// Whether the supervisor's task is running.
+    #[cfg(test)]
+    pub(crate) fn supervisor_running(&self) -> bool {
+        self.supervisor_running.load(Ordering::SeqCst)
     }
 
     /// The agents whose sandbox start is in flight (and the keys of

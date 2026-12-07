@@ -431,6 +431,7 @@ fn sh_wait_polls(barrier: &Barrier) -> u64 {
 #[test]
 #[ignore = "run by barrier_default_deadline_scales_with_the_test_timeout with the multiplier at 3"]
 fn barrier_default_deadline_probe() {
+    // uncapped-budget: allow — reads the setting to skip outside the probe run, not a budget
     if std::env::var(crate::TIMEOUT_MULTIPLIER_ENV).as_deref() != Ok("3") {
         eprintln!("skipped: run through barrier_default_deadline_scales_with_the_test_timeout");
         return;

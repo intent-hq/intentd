@@ -96,6 +96,8 @@ pub enum ModelWarningKind {
     CliMissing,
     /// A runtime the pinned adapter needs (Node.js with `npx`) is missing.
     PrerequisiteMissing,
+    /// The probe, or its wait for a free adapter slot, timed out.
+    Timeout,
 }
 
 impl ModelWarningKind {
@@ -105,6 +107,7 @@ impl ModelWarningKind {
         match self {
             Self::CliMissing => "cli-missing",
             Self::PrerequisiteMissing => "prerequisite-missing",
+            Self::Timeout => "timeout",
         }
     }
 }
@@ -220,6 +223,65 @@ impl CursorModelSource {
             version_key,
         }
     }
+}
+
+/// The `dsh` a DSH catalog probe runs, resolved once so the cache key and
+/// the probe agree (`providers.paths.dsh` honored). The key also records
+/// whether a DeepSeek API key is known: a signed-out DSH lists only its
+/// built-in fallback model.
+pub(crate) struct DshModelSource {
+    pub binary: Option<PathBuf>,
+    pub version_key: String,
+}
+
+impl DshModelSource {
+    pub(crate) fn resolve(explicit_path: Option<&str>) -> Self {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write;
+        const PREFIX: &str = "dsh-executable-v1:";
+        let key = if crate::dsh_cli::api_key_known() {
+            "key"
+        } else {
+            "nokey"
+        };
+        let binary = crate::provider_models::dsh_binary(explicit_path);
+        let mut version_key = binary.as_ref().map_or_else(
+            || format!("{PREFIX}missing"),
+            |path| {
+                Sha256::digest(path.as_os_str().as_encoded_bytes())
+                    .iter()
+                    .fold(PREFIX.to_string(), |mut acc, byte| {
+                        let _ = write!(acc, "{byte:02x}");
+                        acc
+                    })
+            },
+        );
+        let _ = write!(version_key, ":{key}");
+        Self {
+            binary,
+            version_key,
+        }
+    }
+}
+
+/// The base version part of a named profile's catalog cache key: Cursor and
+/// DSH follow the configured executable (`providers.paths.<base>`) their
+/// profile probe runs, other bases their source's own key.
+pub(crate) fn profile_base_version_key(base: &str, override_path: Option<&str>) -> String {
+    match base {
+        "cursor" => CursorModelSource::resolve(override_path).version_key,
+        intent_providers::dsh::PROVIDER_ID => DshModelSource::resolve(override_path).version_key,
+        intent_providers::antigravity::PROVIDER_ID => {
+            AntigravityModelSource::resolve(override_path).version_key
+        }
+        _ => source_for(base)
+            .map(|source| (source.version_key)())
+            .unwrap_or_default(),
+    }
+}
+
+fn dsh_version_key() -> String {
+    DshModelSource::resolve(None).version_key
 }
 
 fn cursor_version_key() -> String {
@@ -426,6 +488,11 @@ static SOURCES: &[ModelSource] = &[
         provider_id: "cursor",
         version_key: cursor_version_key,
         fetch: || provider_models_fetch("cursor"),
+    },
+    ModelSource {
+        provider_id: intent_providers::dsh::PROVIDER_ID,
+        version_key: dsh_version_key,
+        fetch: || provider_models_fetch(intent_providers::dsh::PROVIDER_ID),
     },
     ModelSource {
         provider_id: "unsloth",
@@ -812,6 +879,8 @@ struct InstalledSelection {
     key: String,
     command:
         Result<crate::acp_adapter::AcpAdapterCommand, crate::provider_models::CatalogUnavailable>,
+    /// Claude only: set when the launch cannot refresh its account models.
+    account_models: Option<crate::claude_account_models::AccountModelsCheck>,
 }
 
 /// Whether a prior installed selection still describes the requested launch:
@@ -903,11 +972,21 @@ impl ModelCatalogCache {
                     .unwrap_or_else(|| {
                         unavailable_key(provider, command.as_ref().err().and_then(|e| e.kind))
                     });
+                let account_models = command
+                    .as_ref()
+                    .ok()
+                    .filter(|_| base == "claude-code")
+                    .and_then(|c| {
+                        crate::claude_account_models::AccountModelsCheck::from_env(|k| {
+                            c.installed_env_var(k)
+                        })
+                    });
                 let selection = InstalledSelection {
                     observed: tokio::time::Instant::now(),
                     profile_key: profile_key.clone(),
                     key,
                     command,
+                    account_models,
                 };
                 self.installed
                     .lock()
@@ -917,6 +996,24 @@ impl ModelCatalogCache {
             }
         };
         let key = selection.key.clone();
+        let account_models = selection.account_models.clone();
+        if let Some(check) = account_models.as_ref().filter(|_| force) {
+            match check.clear_stale(Self::now_ms()).await {
+                Ok(true) => {
+                    tracing::info!(
+                        provider,
+                        "cleared Claude Code's stale saved account models before the refresh"
+                    );
+                    self.retire_inflight(provider, &key).await;
+                }
+                Ok(false) => {}
+                Err(e) => tracing::warn!(
+                    provider,
+                    error = %e,
+                    "could not clear Claude Code's stale saved account models"
+                ),
+            }
+        }
         let cache = self.clone();
         let provider_owned = provider.to_owned();
         let fetch_key = key.clone();
@@ -960,6 +1057,13 @@ impl ModelCatalogCache {
                 warning: Some(crate::provider_models::INSTALLED_SOURCE_CHANGED.to_owned()),
                 warning_kind: None,
             };
+        }
+        let mut result = result;
+        // Checked on every read: a cache hit would otherwise drop it.
+        if let Some(check) = account_models.filter(|_| {
+            result.warning.is_none() && result.models.as_ref().is_some_and(|m| !m.is_empty())
+        }) {
+            result.warning = check.warning(Self::now_ms()).await;
         }
         result
     }
@@ -1153,6 +1257,24 @@ impl ModelCatalogCache {
         }
     }
 
+    /// Let a probe already running for this key record its outcome, then drop
+    /// its slot, so the next read starts a new probe instead of joining one
+    /// whose inputs changed after it started (a cleared Claude config).
+    pub(crate) async fn retire_inflight(&self, provider_id: &str, version_key: &str) {
+        let cell = self
+            .inflight
+            .lock()
+            .expect("model inflight map poisoned")
+            .get(&(provider_id.to_string(), version_key.to_string()))
+            .cloned();
+        let Some(cell) = cell else { return };
+        // Waits for a running initializer; never sets a value of its own.
+        let _ = cell
+            .get_or_try_init(|| async { Err::<ModelFetchResult, ()>(()) })
+            .await;
+        self.finish_inflight(provider_id, version_key, &cell);
+    }
+
     /// Release the in-flight slot once its outcome has been recorded in the
     /// success/negative caches. Only removes `cell` itself (`ptr_eq`), so a
     /// late finisher cannot evict a newer probe's slot.
@@ -1197,6 +1319,7 @@ impl ModelCatalogCache {
                     profile_key: None,
                     key: unavailable_key(provider, err.kind),
                     command: Err(err),
+                    account_models: None,
                 },
             );
     }

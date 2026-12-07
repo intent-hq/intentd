@@ -33,6 +33,34 @@ pub struct Repo {
     pub updated_at: Option<String>,
 }
 
+/// Kind of account a new repository can be created under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepoOwnerKind {
+    User,
+    Organization,
+}
+
+/// An account a new repository can be created under (`github.repos.owners`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoOwner {
+    pub login: String,
+    pub kind: RepoOwnerKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+}
+
+/// A repository to create (`github.repos.create`). The provider always
+/// initializes it with one README commit so it has its default branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewRepo {
+    pub owner: String,
+    pub name: String,
+    pub private: bool,
+    pub description: Option<String>,
+}
+
 /// A remote branch (`GET /repos/{owner}/{name}/branches` item).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -566,6 +594,31 @@ pub struct BranchRules {
     pub required_conversation_resolution: Option<bool>,
     /// Names of the status checks the base branch requires.
     pub required_status_checks: Vec<String>,
+}
+
+/// One open pull request and the paths it changes, as listed by
+/// [`crate::SourceControl::open_pr_files`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenPrFiles {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub base_branch: String,
+    /// Up to the host's per-PR read limit, in host order.
+    pub files: Vec<String>,
+    /// False when the PR changes more files than were read.
+    pub files_complete: bool,
+}
+
+/// One bounded page of a repository's open pull requests with their files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenPrFilesListing {
+    /// Most recently updated first.
+    pub prs: Vec<OpenPrFiles>,
+    /// False when the repository has more open PRs than were read.
+    pub complete: bool,
 }
 
 /// The PR's latest merge-queue removal event (GitHub GraphQL

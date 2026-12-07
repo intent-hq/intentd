@@ -39,6 +39,11 @@ fn normalize(topic: &str) -> &str {
         .trim_end_matches('.')
 }
 
+/// Whether `ws.help(topic)` is the workspace namespace.
+pub(crate) fn is_workspace_topic(topic: Option<&str>) -> bool {
+    topic.is_some_and(|topic| normalize(topic) == "workspace")
+}
+
 /// Whether `ws.help(topic)` should carry the remote-placement reference.
 pub(crate) fn wants_placement_help(topic: Option<&str>) -> bool {
     topic.is_some_and(|topic| PLACEMENT_HELP_TOPICS.contains(&normalize(topic)))
@@ -52,7 +57,13 @@ pub(crate) fn dispatch(
     method: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    let shape = |docs: String| {
+    let shape = |mut docs: String| {
+        if docs
+            .lines()
+            .any(|line| line.trim_start().starts_with("ws.agent.watch("))
+        {
+            docs.push_str("\n\nFor ws.agent.watch, the target's own out-of-turn continuation keeps the same waiting period and does not send another advisory.");
+        }
         Value::String(if plain_folder {
             plain_folder_description(&docs)
         } else {

@@ -143,13 +143,7 @@ impl RunningFlagGate {
 /// a test can interleave a newer script start (one-shot).
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
-#[derive(Default)]
-pub struct ScriptsRunningPark {
-    /// Signaled by the parked recompute on entering the window.
-    pub entered: tokio::sync::Notify,
-    /// Held by the parked recompute until the test releases it.
-    pub release: tokio::sync::Notify,
-}
+pub type ScriptsRunningPark = intentd_test_support::PausePoint;
 
 struct CacheInner<T> {
     map: HashMap<WorkspaceId, T>,
@@ -182,6 +176,7 @@ impl<T: Copy + PartialEq> LastObservedCache<T> {
     /// a stale seed for an id with no surviving entry is dropped (eviction
     /// race, see the type docs). Best-effort — a poisoned lock is ignored.
     fn seed(&self, workspace_id: &WorkspaceId, value: T, generation: u64) {
+        intent_core::request_scope::accepted_owner_local("display_status_cache");
         if let Ok(mut inner) = self.0.lock() {
             if inner.evictions != generation && !inner.map.contains_key(workspace_id) {
                 return;
@@ -197,6 +192,9 @@ impl<T: Copy + PartialEq> LastObservedCache<T> {
     /// emission). `generation` is the pre-read snapshot from
     /// [`generation`](Self::generation).
     fn record(&self, workspace_id: &WorkspaceId, value: T, generation: u64) -> Option<bool> {
+        // A process-local baseline decides the emission: accepted
+        // owner-local state for stage C (`request_scope`).
+        intent_core::request_scope::accepted_owner_local("display_status_cache");
         match self.0.lock() {
             Ok(mut inner) => {
                 if inner.evictions != generation && !inner.map.contains_key(workspace_id) {
@@ -369,8 +367,11 @@ impl Services {
                 Some(snapshot) => snapshot.waiting,
                 None => self.workspace_is_waiting(&ws.id).await,
             };
-            self.last_waiting_statuses
-                .seed(&ws.id, waiting, waiting_generation);
+            // A replica keeps no transition baseline: the owner emits.
+            if !self.is_replica() {
+                self.last_waiting_statuses
+                    .seed(&ws.id, waiting, waiting_generation);
+            }
             waiting
         };
         // `scriptsRunning` reads the in-memory script registry directly (no
@@ -448,10 +449,15 @@ impl Services {
             ws.pr_url.as_deref(),
             ws.pr_status,
             monitor_prs,
-            ws.task_stats.as_ref(),
+            ws.task_stats
+                .as_ref()
+                .map(|stats| derivation_task_stats(stats, ws.work_done))
+                .as_ref(),
         );
-        self.last_display_statuses
-            .seed(&ws.id, display_status, generation);
+        if !self.is_replica() {
+            self.last_display_statuses
+                .seed(&ws.id, display_status, generation);
+        }
         ws.display_status = Some(display_status);
     }
 
@@ -553,6 +559,12 @@ impl Services {
     /// insert have no await between them, so the window is negligible and
     /// self-heals on the next transition.
     pub async fn maybe_emit_display_status_changed(&self, workspace_id: &WorkspaceId) {
+        // The owner runs the agents and holds the baseline, so it is the one
+        // process that emits transitions (`display_status_cache`); a
+        // replica's write is caught by the owner's next compute.
+        if self.is_replica() {
+            return;
+        }
         // Pre-read generation snapshot: an eviction (workspace.delete)
         // landing between the store reads below and the cache write must
         // drop this compute rather than re-insert a baseline for the
@@ -596,7 +608,7 @@ impl Services {
             ws.pr_url.as_deref(),
             ws.pr_status,
             monitor_prs,
-            Some(&task_stats),
+            Some(&derivation_task_stats(&task_stats, ws.work_done)),
         );
         let Some(transitioned) =
             self.last_display_statuses
@@ -627,6 +639,10 @@ impl Services {
     /// baseline absorbs: a transient flap emits at most one pair of
     /// transitions, and the next recompute converges on truth.
     pub async fn maybe_emit_waiting_changed(&self, workspace_id: &WorkspaceId) {
+        // As for displayStatus: only the owner emits transitions.
+        if self.is_replica() {
+            return;
+        }
         // Chief is a fixed virtual workspace synthesized on read
         // (`workspace.get` returns `chief_workspace()` before enrichment and
         // `workspace.list` excludes it), so its rows can never carry
@@ -726,7 +742,11 @@ impl Services {
         let cache = &self.scripts_running_state.gate(flag).cache;
         let generation = cache.generation();
         let running = self.read_running_flag(workspace_id, flag);
-        cache.seed(workspace_id, running, generation);
+        // A replica runs no scripts or workers, so it replies `false` and
+        // keeps no baseline: the owner emits.
+        if !self.is_replica() {
+            cache.seed(workspace_id, running, generation);
+        }
         running
     }
 
@@ -763,7 +783,7 @@ impl Services {
     /// and re-read after the store await below, so a recompute that observed
     /// an older state can never publish (or record) it after a newer one.
     async fn maybe_emit_running_flag_changed(&self, workspace_id: &WorkspaceId, flag: RunningFlag) {
-        if workspace_id.is_chief() {
+        if workspace_id.is_chief() || self.is_replica() {
             return;
         }
         let state = self.scripts_running_state.gate(flag);
@@ -803,7 +823,7 @@ impl Services {
     /// Arm [`ScriptsRunningPark`]: the next transitioning recompute parks.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn arm_scripts_running_park(&self) -> Arc<ScriptsRunningPark> {
-        let park = Arc::new(ScriptsRunningPark::default());
+        let park = ScriptsRunningPark::new("scriptsRunning recompute");
         *self
             .scripts_running_state
             .park
@@ -821,8 +841,7 @@ impl Services {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(park) = park {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
     }
 
@@ -966,9 +985,16 @@ impl Services {
         // in-memory pending requests, so it ends when the request is answered
         // or lost on restart, and a card dropped with a cancelled turn never
         // strands the workspace.
-        if !signals.needs_attention {
+        // A replica runs no agents, so no secret request waits in it: its
+        // derivation leaves them out (`agent_attention`, documented).
+        if !signals.needs_attention && !self.is_replica() {
             if let Some(first) = top_level.first() {
-                let awaiting = self.secret_vault.agents_awaiting_user(&first.workspace_id);
+                // Accepted owner-local read for stage C (`request_scope`).
+                let awaiting = intent_core::request_scope::ProcessLocal::accepted_read(
+                    &self.secret_vault,
+                    "agent_attention",
+                )
+                .agents_awaiting_user(&first.workspace_id);
                 signals.needs_attention = !awaiting.is_empty()
                     && top_level
                         .iter()
@@ -1161,7 +1187,9 @@ pub(crate) struct MonitorPrSignals {
 /// 6. Latest PR (linked, else most recently updated entry of the same pool)
 ///    merged — or `prStatus == Merged`, or a COMPLETED monitor whose final
 ///    snapshot shows the PR merged — → `pr_merged`.
-/// 7. All tasks complete → `complete`; else `not_started`.
+/// 7. All tasks complete → `complete`; with no counted tasks the declared
+///    `workDone` flag stands in ([`derivation_task_stats`]); else
+///    `not_started`.
 /// 8. Without a running agent, a task-stage rollup (`in_progress` /
 ///    `not_started` from steps 5/7) demotes to `idle`; the PR stages and
 ///    `complete` pass through unchanged.
@@ -1213,6 +1241,27 @@ fn compute_display_status(
             WorkspaceDisplayStatus::Idle
         }
         other => other,
+    }
+}
+
+/// The task rollup the [`compute_display_status`] rungs read: the counted
+/// tasks when there are any, else the declared `workDone` flag (§5.1
+/// `Workspace.workDone`) as one completed unit. A completed unit can only
+/// reach step 7 (`complete`): it never opens step 5, so it never hides
+/// `pr_merged`, and every rung above step 5 still wins. Never served — the
+/// wire `taskStats` stays the counted tasks.
+pub(crate) fn derivation_task_stats(
+    task_stats: &WorkspaceTaskStats,
+    work_done: bool,
+) -> WorkspaceTaskStats {
+    if task_stats.total == 0 && work_done {
+        WorkspaceTaskStats {
+            total: 1,
+            completed: 1,
+            in_progress: 0,
+        }
+    } else {
+        task_stats.clone()
     }
 }
 
@@ -1850,6 +1899,111 @@ mod display_status {
             completed,
             in_progress,
         }
+    }
+
+    /// The derivation's task input with the declared `workDone` flag folded
+    /// in (§5.1 `Workspace.workDone`).
+    fn declared(task_stats: &WorkspaceTaskStats, work_done: bool) -> WorkspaceTaskStats {
+        super::derivation_task_stats(task_stats, work_done)
+    }
+
+    #[test]
+    fn work_done_without_tasks_is_complete() {
+        assert_eq!(
+            compute_display_status(
+                sig(false),
+                false,
+                None,
+                &[],
+                None,
+                Some(&declared(&stats(0, 0, 0), true))
+            ),
+            WorkspaceDisplayStatus::Complete
+        );
+        assert_eq!(
+            compute_display_status(
+                sig(false),
+                false,
+                None,
+                &[],
+                None,
+                Some(&declared(&stats(0, 0, 0), false))
+            ),
+            WorkspaceDisplayStatus::Idle
+        );
+    }
+
+    #[test]
+    fn tasks_win_over_work_done() {
+        // Open tasks keep the rollup off `complete` whatever the flag says.
+        assert_eq!(
+            compute_display_status(
+                sig(false),
+                false,
+                None,
+                &[],
+                None,
+                Some(&declared(&stats(3, 1, 1), true))
+            ),
+            WorkspaceDisplayStatus::Idle
+        );
+        // All tasks done reads complete even with the flag off.
+        assert_eq!(
+            compute_display_status(
+                sig(false),
+                false,
+                None,
+                &[],
+                None,
+                Some(&declared(&stats(2, 2, 0), false))
+            ),
+            WorkspaceDisplayStatus::Complete
+        );
+    }
+
+    #[test]
+    fn work_done_never_outranks_pr_attention_or_agent_rungs() {
+        let done = declared(&stats(0, 0, 0), true);
+        let open = pr(PullRequestStatus::Open, "2026-01-02T00:00:00Z");
+        let merged = pr(PullRequestStatus::Merged, "2026-01-02T00:00:00Z");
+        assert_eq!(
+            compute_display_status(sig(false), false, Some(&open), &[], None, Some(&done)),
+            WorkspaceDisplayStatus::PrOpen
+        );
+        assert_eq!(
+            compute_display_status(sig(false), false, Some(&merged), &[], None, Some(&done)),
+            WorkspaceDisplayStatus::PrMerged
+        );
+        assert_eq!(
+            compute_display_status(sig(false), true, None, &[], None, Some(&done)),
+            WorkspaceDisplayStatus::InProgress
+        );
+        assert_eq!(
+            compute_display_status(sig(true), false, None, &[], None, Some(&done)),
+            WorkspaceDisplayStatus::NeedsAttention
+        );
+        assert_eq!(
+            compute_display_status(blocked(), false, None, &[], None, Some(&done)),
+            WorkspaceDisplayStatus::Blocked
+        );
+    }
+
+    #[test]
+    fn work_done_off_never_hides_a_merged_pr() {
+        // Unlike open tasks, a status update that does not say done leaves a
+        // merged PR reading merged.
+        let merged = pr(PullRequestStatus::Merged, "2026-01-02T00:00:00Z");
+        assert_eq!(
+            compute_display_status(
+                sig(false),
+                false,
+                Some(&merged),
+                &[],
+                None,
+                Some(&declared(&stats(0, 0, 0), false))
+            ),
+            WorkspaceDisplayStatus::PrMerged
+        );
     }
 
     #[test]
@@ -4164,10 +4318,21 @@ mod workspace_needs_attention {
         assert_eq!(
             listing.answered,
             vec![(
-                request_id,
+                request_id.clone(),
                 "KEY".to_string(),
                 crate::secret_requests::Outcome::Declined
             )]
+        );
+        let resolved = svc
+            .store
+            .get_agent_session_summary(&session.id)
+            .await
+            .unwrap()
+            .secret_request_resolutions();
+        assert_eq!(
+            serde_json::Value::Object(resolved),
+            json!({ request_id.clone(): "declined" }),
+            "dismissing records the decline durably"
         );
         svc.agent_dismiss_questions_op(ws.clone(), session.id.clone(), asked.id)
             .await

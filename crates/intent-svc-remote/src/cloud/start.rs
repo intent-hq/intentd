@@ -30,6 +30,11 @@ use crate::RemoteFeature;
 /// Longest wait for a sandbox start: create, boot, tunnel and probe.
 pub(crate) const START_WAIT: Duration = Duration::from_secs(10 * 60);
 
+/// Longest a new sandbox's first bind may take. Its intentd has minted the
+/// backend's credential, so it is up, but on a busy host its first
+/// handshake can miss one connect's budget.
+const FIRST_BIND_WAIT: Duration = Duration::from_secs(60);
+
 /// Longest cloud machine row name, in bytes.
 const MAX_NAME_BYTES: usize = 128;
 
@@ -70,7 +75,7 @@ impl EntryRef {
 
 /// The view of an agent placed on cloud machine `node`, or that waits for
 /// its sandbox (`node` `None`), with E2B entry `entry`.
-fn view(node: Option<(&crate::RemoteNode, &str)>, entry: &EntryRef) -> RemotePlacementView {
+fn view(node: Option<(&crate::Node, &str)>, entry: &EntryRef) -> RemotePlacementView {
     let (node_id, lease_id) = match node {
         Some((node, node_id)) => (node_id.to_owned(), node.status().lease_id),
         None => (String::new(), String::new()),
@@ -419,7 +424,7 @@ pub(crate) async fn begin_start(
     let svc = svc.clone();
     let workspace_id = workspace_id.clone();
     let agent_id = agent_id.clone();
-    tokio::spawn(async move {
+    crate::spawn_until_closed(svc.clone(), async move {
         let outcome = match start(&svc, &workspace_id, &agent_id, &entry.id, started_by).await {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -652,8 +657,8 @@ async fn create(
                 .or_else(|| a37.map(|a37| a37.disk_for(saved.size))),
             machine_type: a37.map(|a37| a37.instance_type.clone()),
             region: a37.map(|a37| a37.region.clone()),
-            vcpu: a37.map(|_| saved.size.vcpu()),
-            memory_gib: a37.map(|_| saved.size.memory_gib()),
+            vcpu: (a37.is_some() || saved.vercel.is_some()).then(|| saved.size.vcpu()),
+            memory_gib: (a37.is_some() || saved.vercel.is_some()).then(|| saved.size.memory_gib()),
         })
         .await
         .map_err(|error| match a37 {
@@ -691,7 +696,8 @@ async fn mint(
         .await
         .map(|routes| routes.fingerprint);
     let params = bootstrap::mint_params(&backend_id, &backend_name, fingerprint.as_deref());
-    bootstrap::run(&*prepared.client, created, &params).await
+    let relay = bootstrap::wanted_relay(svc);
+    bootstrap::run(&*prepared.client, created, &params, relay.as_deref()).await
 }
 
 /// Who a new sandbox's machine row is for: the agent it starts for (or a
@@ -729,6 +735,7 @@ async fn add_row(
         running_seconds: 0,
         running_since: Some(now_iso()),
         paused_at: None,
+        relay_url: minted.relay_url,
     };
     let machine_id = minted.machine_id.clone();
     crate::methods::add_machine(
@@ -1144,6 +1151,7 @@ async fn link(
     shares: Option<intent_core::HomeId>,
 ) -> Result<()> {
     let node = feature.node(svc, machine_id).await?;
+    first_bind(&node, FIRST_BIND_WAIT).await?;
     let lease_id = node.status().lease_id;
     let session = svc.store().get_agent_session_summary(agent_id).await?;
     let mut view =
@@ -1184,6 +1192,35 @@ async fn link(
     svc.publish_agent_placement_changed(workspace_id, agent_id)
         .await;
     Ok(())
+}
+
+/// Bind the first link to a new sandbox: a connect that finds it
+/// unreachable dials again, until `budget` is spent. No dial starts after
+/// `budget`; the last one may end up to one connect's budget later. The
+/// delay between dials grows to an eighth of `budget`, at most 4 s.
+///
+/// # Errors
+///
+/// The last connect's error: `machine-unreachable` once `budget` is spent,
+/// any other at once.
+pub(crate) async fn first_bind(node: &crate::Node, budget: Duration) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let longest = (budget / 8).min(Duration::from_secs(4));
+    let mut delay = Duration::from_millis(250).min(longest);
+    loop {
+        let error = match node.connect().await {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        let unreachable = matches!(&error, Error::RemoteMachine(failure)
+            if failure.data["code"] == crate::connect::MACHINE_UNREACHABLE);
+        if !unreachable || tokio::time::Instant::now() + delay >= deadline {
+            return Err(error);
+        }
+        tracing::info!(machine = %node.machine_id(), %error, "cloud machine: the new sandbox did not answer its first dial; dialing again");
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(longest);
+    }
 }
 
 /// Remove cloud machine `row` for good: final stops for its agents (at most
@@ -1283,12 +1320,12 @@ pub(crate) async fn remove_machine(
         feature.node_locked(svc, &row.id).await.ok()
     } else {
         if let Some(node) = feature.running_node(&row.id) {
-            node.shared_ref().drop_stops();
+            node.drop_stops();
             let turn_error = match removal {
                 Removal::Unlinkable => super::lifecycle::outdated_turn_error(),
                 Removal::Stop | Removal::FailedStart | Removal::Unneeded(_) | Removal::Lost(_) => "cloud-machine-unavailable: the agent's E2B sandbox was deleted without a final stop; work it pushed is kept".to_owned(),
             };
-            node.shared_ref().agents.end_all(&turn_error);
+            node.end_all_agents(&turn_error);
         }
         None
     };

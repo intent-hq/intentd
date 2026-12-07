@@ -40,6 +40,9 @@ let effectiveEffort = null;
 // with `promptCount > 1` proves the daemon resumed the SAME process (keep-alive)
 // rather than respawning it.
 let promptCount = 0;
+// Text of this process's first prompt: the identity the `@wake` trigger
+// directive matches against (see the harness-wake trigger below).
+let firstPromptText = null;
 // Codex 2.1.1 modes: set_mode updates local state; turn/start validates policy.
 let sandboxMode = process.env.INITIAL_AGENT_MODE || 'agent-full-access';
 function sandboxRejection(mode, allowed) {
@@ -49,6 +52,33 @@ function sandboxRejection(mode, allowed) {
   } };
 }
 const pendingPromptIds = [];
+// Agent steer (PROTOCOL §5.5 "Steering a running turn"), driven by
+// `behavior.steering`: `{ advertise?, holdOn }`. `advertise: true` answers
+// `initialize` with `_meta.steering.supported: true`. A prompt containing
+// `holdOn` streams one chunk and parks until a steer arrives:
+// - `_session/steering` (advertised): answers `{ outcome: "injected" }`,
+//   streams `STEERED:<text>` and resolves the parked prompt `end_turn`. With
+//   no parked prompt it answers `{ outcome: "promptRequired" }`. With
+//   `backgroundOnSteer` it also backgrounds a task (see `spawnAsyncTask`);
+//   `backgroundBeforeAckMs` reports that task before the steer reply.
+// - a second `session/prompt` (not advertised; the agy shape): the parked
+//   prompt resolves `end_turn` at once, then the second streams
+//   `STEERED:<text>` and resolves `end_turn`.
+// Every steer is logged to MOCK_AGENT_STEER_LOG ({ method, text }).
+let steerParkedPromptId = null;
+function logSteer(method, text) {
+  const path = process.env.MOCK_AGENT_STEER_LOG;
+  if (!path) return;
+  try {
+    fs.appendFileSync(path, JSON.stringify({ method, text }) + '\n');
+  } catch (err) {
+    log(`steer log write failed: ${err.message}`);
+  }
+}
+function steerChunk(sessionId, text) {
+  note('session/update', { sessionId: sessionId || SESSION_ID,
+    update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } });
+}
 // Tool calls parked by `parkMidToolCall`; on `session/cancel` each gets a
 // title-less failed `tool_call_update` echo before the prompt resolves (STAB-124).
 const cancelledToolCallIds = [];
@@ -97,6 +127,25 @@ function log(msg) {
 // MOCK_AGENT_LOG_TMPDIR opts into `tmp`: the child's TMPDIR / TMP / TEMP,
 // Node's `os.tmpdir()` and a file `mktemp` created from a shell, so tests can
 // prove each agent gets its own temp folder that shells and tools honor.
+// MOCK_AGENT_LOG_NPM_ENV opts into `shellNpmEnv`: the npm variables
+// (`npm_*` in any case, INIT_CWD, NODE), `INTENTD_NPX_*`, NODE_OPTIONS and PATH a
+// shell started by this agent sees, so tests can prove npx's own variables
+// never reach agent tools.
+function shellNpmEnv() {
+  const env = {};
+  let out = '';
+  try {
+    out = execFileSync('sh', ['-c', 'env'], { encoding: 'utf8' });
+  } catch (err) {
+    log(`env failed: ${err.message}`);
+  }
+  for (const line of out.split('\n')) {
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line);
+    if (m && (/^(npm_|INTENTD_NPX_)/i.test(m[1]) || ['INIT_CWD', 'NODE', 'NODE_OPTIONS', 'PATH'].includes(m[1]))) env[m[1]] = m[2];
+  }
+  return env;
+}
+
 function tmpReport() {
   let mktemp = null;
   try {
@@ -136,6 +185,7 @@ function logSessionCall(method, sessionId, meta, cwd) {
             } }
           : {}),
         ...(process.env.MOCK_AGENT_LOG_TMPDIR === '1' ? { tmp: tmpReport() } : {}),
+        ...(process.env.MOCK_AGENT_LOG_NPM_ENV === '1' ? { shellNpmEnv: shellNpmEnv() } : {}),
       }) + '\n'
     );
   } catch (err) {
@@ -446,7 +496,13 @@ function maybeSpawnAsyncTask(behavior, params) {
   if (!workers || typeof workers.spawnOn !== 'string' || !extractPromptText(params).includes(workers.spawnOn)) {
     return;
   }
-  const sessionId = (params && params.sessionId) || SESSION_ID;
+  const autoComplete = typeof workers.autoCompleteOn === 'string'
+    && extractPromptText(params).includes(workers.autoCompleteOn);
+  spawnAsyncTask(workers, (params && params.sessionId) || SESSION_ID, autoComplete);
+}
+// Background one task (the shape claude-agent-acp reports) and, when
+// `autoComplete`, complete it `completeAfterMs` later with the optional tails.
+function spawnAsyncTask(workers, sessionId, autoComplete) {
   const taskId = `bg-${asyncTasks.size + 1}`;
   const toolCallId = `tool-${taskId}`;
   const command = workers.command || 'sleep 300';
@@ -462,19 +518,28 @@ function maybeSpawnAsyncTask(behavior, params) {
   asyncTasks.set(taskId, 'running');
   update({ sessionUpdate: 'async_task_spawned', asyncTaskId: taskId, name: command, taskType: 'shell',
     canStop: true, showInTranscript: true, toolCallId });
-  const autoComplete = typeof workers.autoCompleteOn === 'string'
-    && extractPromptText(params).includes(workers.autoCompleteOn);
+  // `tailText` / `tailAfterText` model Claude's trailing work after a steer:
+  // unprompted output shortly after the prompt resolves, silence while the
+  // task runs, then a final reply once it completes.
+  const chunk = (text) => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+  if (autoComplete && typeof workers.tailText === 'string') {
+    setTimeout(() => chunk(workers.tailText), Number.isFinite(workers.tailDelayMs) ? workers.tailDelayMs : 300);
+  }
   if (autoComplete && Number.isFinite(workers.completeAfterMs)) {
     setTimeout(() => {
       if (asyncTasks.get(taskId) !== 'running') return;
       asyncTasks.set(taskId, 'completed');
       update({ sessionUpdate: 'async_task_state_update', asyncTaskId: taskId, state: 'completed', toolCallId });
+      if (typeof workers.tailAfterText === 'string') {
+        setTimeout(() => chunk(workers.tailAfterText), 200);
+      }
     }, workers.completeAfterMs);
   }
 }
 
 async function handlePrompt(id, params) {
   promptCount += 1;
+  if (firstPromptText === null) firstPromptText = extractPromptText(params);
   // Record every prompt this child receives when MOCK_AGENT_PROMPT_LOG points
   // at a file — one JSON line per prompt ({ turn, text, blockTypes, blocks }) — so
   // e2e tests can assert exact outbound prompt assembly (e.g. the
@@ -509,6 +574,24 @@ async function handlePrompt(id, params) {
     behavior = JSON.parse(process.env.MOCK_AGENT_BEHAVIOR || '{}');
   } catch {
     behavior = {};
+  }
+  if (behavior.steering && steerParkedPromptId !== null && !behavior.steering.advertise) {
+    // Concurrent-prompt steer: the running prompt resolves at once and this
+    // prompt carries the rest of the turn.
+    const text = extractPromptText(params);
+    logSteer('session/prompt', text);
+    result(steerParkedPromptId, { stopReason: 'end_turn' });
+    steerParkedPromptId = null;
+    await new Promise((r) => setTimeout(r, 300));
+    steerChunk(params && params.sessionId, `STEERED:${text}\n`);
+    return result(id, { stopReason: 'end_turn' });
+  }
+  if (behavior.steering && typeof behavior.steering.holdOn === 'string'
+    && extractPromptText(params).includes(behavior.steering.holdOn)) {
+    maybeSpawnAsyncTask(behavior, params);
+    steerChunk(params && params.sessionId, 'working-before-steer\n');
+    steerParkedPromptId = id;
+    return;
   }
   maybeSpawnAsyncTask(behavior, params);
   if (behavior.sandboxPolicy) {
@@ -1062,6 +1145,21 @@ async function handlePrompt(id, params) {
   for (const update of rawUpdates) {
     note('session/update', { sessionId: SESSION_ID, update });
   }
+  // Rule-level prompt failure after the canned updates: `rpcErrorAfterUpdates`
+  // (a JSON-RPC error object) answers `session/prompt` with it, modelling an
+  // adapter whose `/compact` fails mid-turn (intent-hq/intent#10787).
+  if (active.rpcErrorAfterUpdates && typeof active.rpcErrorAfterUpdates === 'object') {
+    log(`failing session/prompt after raw updates with ${active.rpcErrorAfterUpdates.code}`);
+    return send({ jsonrpc: '2.0', id, error: active.rpcErrorAfterUpdates });
+  }
+  // Rule-level park: `parkUntilCancel: true` leaves this prompt pending after
+  // the canned updates until a `session/cancel` resolves it as cancelled
+  // (an `agent.stop` during `/compact`, intent-hq/intent#10787).
+  if (active.parkUntilCancel === true) {
+    log('parking session/prompt until session/cancel');
+    pendingPromptIds.push(id);
+    return;
+  }
 
   // Emit text response. `omitResponse: true` on the active behavior/rule
   // suppresses it entirely — a turn with NO session/update traffic that still
@@ -1174,6 +1272,11 @@ async function handlePrompt(id, params) {
   if (active.promptMeta && typeof active.promptMeta === 'object') {
     payload._meta = active.promptMeta;
   }
+  // `usageAfterResult` ({ used, size }): one `usage_update` written right
+  // after the prompt response, as antigravity reports a compaction's smaller
+  // context (intent-hq/intent#10787).
+  const usageAfterResult = active.usageAfterResult && typeof active.usageAfterResult === 'object'
+    ? active.usageAfterResult : null;
   // Test-owned barrier after real output but before completing the first
   // prompt, so WSS tests can admit and edit queued input without a timing race.
   const resultGate = process.env.MOCK_AGENT_PROMPT_RESULT_GATE_FILE;
@@ -1187,6 +1290,30 @@ async function handlePrompt(id, params) {
     fs.writeFileSync(checkpointFile, JSON.stringify(checkpointContext));
   }
   result(id, payload);
+  if (usageAfterResult) {
+    note('session/update', {
+      sessionId: SESSION_ID,
+      update: { sessionUpdate: 'usage_update', ...usageAfterResult },
+    });
+  }
+  // `exitAfterResult: true`: the process exits right after answering, so the
+  // agent's next turn must start (or resume) a provider session first
+  // (an `agent.compact` on an agent with no live session, intent#10787).
+  if (active.exitAfterResult === true) {
+    log('exiting after the prompt result');
+    setTimeout(() => process.exit(0), 100);
+  }
+}
+
+// `availableCommands` (an array of ACP command objects): announce them with
+// `available_commands_update` right after `session/new` / `session/load`
+// answers, as claude-agent-acp does (intent-hq/intent#10787).
+function announceCommands(behavior) {
+  if (!Array.isArray(behavior.availableCommands)) return;
+  note('session/update', {
+    sessionId: SESSION_ID,
+    update: { sessionUpdate: 'available_commands_update', availableCommands: behavior.availableCommands },
+  });
 }
 
 // Attempt-counting for deterministic failure modes. Reads/writes a counter file
@@ -1389,6 +1516,8 @@ async function dispatch(msg) {
           } } : {}),
         },
         ...(behavior.agentInfo ? { agentInfo: behavior.agentInfo } : {}),
+        ...(behavior.steering && behavior.steering.advertise
+          ? { _meta: { steering: { supported: true } } } : {}),
       });
     case 'authenticate':
       return result(msg.id, {});
@@ -1434,7 +1563,8 @@ async function dispatch(msg) {
       sessionFromLoad = false;
       checkpointContext = [];
       logSessionCall('session/new', SESSION_ID, msg.params && msg.params._meta, msg.params && msg.params.cwd);
-      return result(msg.id, { sessionId: SESSION_ID, ...sessionConfigOptions(behavior) });
+      result(msg.id, { sessionId: SESSION_ID, ...sessionConfigOptions(behavior) });
+      return announceCommands(behavior);
     }
     case 'session/load':
       if (behavior.modelSelection) {
@@ -1671,6 +1801,46 @@ async function dispatch(msg) {
         result(pendingPromptIds.shift(), { stopReason: 'cancelled' });
       }
       return;
+    case '_session/steering': {
+      const p = msg.params || {};
+      const text = extractPromptText(p);
+      logSteer('_session/steering', text);
+      if (!behavior.steering || !behavior.steering.advertise) {
+        return send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'no _session/steering' } });
+      }
+      if (steerParkedPromptId === null) {
+        return result(msg.id, { outcome: 'promptRequired', reason: 'noRunningTurn' });
+      }
+      const parked = steerParkedPromptId;
+      steerParkedPromptId = null;
+      // `backgroundOnSteer` (an `asyncTasks`-shaped config): like Claude,
+      // move the running command to the background and end the prompt early;
+      // the tails carry the rest of the work. `backgroundBeforeAckMs` reports
+      // the backgrounded task first and answers the steer that many ms later
+      // (the order the reader may deliver them in when they race).
+      const background = () => {
+        if (behavior.steering.backgroundOnSteer) {
+          spawnAsyncTask(behavior.steering.backgroundOnSteer, p.sessionId || SESSION_ID, true);
+        }
+      };
+      const ackDelay = behavior.steering.backgroundBeforeAckMs;
+      const finish = () => setTimeout(() => {
+        steerChunk(p.sessionId, `STEERED:${text}\n`);
+        result(parked, { stopReason: 'end_turn' });
+      }, 300);
+      if (Number.isFinite(ackDelay)) {
+        background();
+        setTimeout(() => {
+          result(msg.id, { outcome: 'injected' });
+          finish();
+        }, ackDelay);
+        return;
+      }
+      result(msg.id, { outcome: 'injected' });
+      background();
+      finish();
+      return;
+    }
     case '_session/async_task/stop': {
       const p = msg.params || {};
       if (process.env.MOCK_AGENT_STOP_LOG) {
@@ -1726,8 +1896,15 @@ if (treePidFile) {
 // file is a writer caught between create and write (a non-atomic publish),
 // not a trigger, so keep polling instead of clearing on it and losing the
 // wake for the life of the process (intent-hq/intent#4943).
+//
+// Repeatable, targeted bursts: a first line `@wake <seq> <needle>` makes the
+// trigger fire only in a process whose FIRST prompt contains `<needle>` (the
+// env is daemon-wide, so every mock child polls the same file), once per
+// distinct `<seq>` — the poll keeps running, so rewriting the file with a new
+// `<seq>` fires another burst in the same process.
 const wakeTriggerFile = process.env.MOCK_AGENT_WAKE_TRIGGER_FILE;
 if (wakeTriggerFile) {
+  let lastWakeSeq = null;
   const poll = setInterval(() => {
     let lines;
     try {
@@ -1741,7 +1918,17 @@ if (wakeTriggerFile) {
     if (lines.length === 0) {
       return; // created but not yet written
     }
-    clearInterval(poll);
+    const directive = /^@wake (\S+) (.+)$/.exec(lines[0]);
+    if (directive) {
+      const [, seq, needle] = directive;
+      if (seq === lastWakeSeq || firstPromptText === null || !firstPromptText.includes(needle)) {
+        return;
+      }
+      lastWakeSeq = seq;
+      lines = lines.slice(1);
+    } else {
+      clearInterval(poll);
+    }
     log(`wake trigger fired: emitting ${lines.length} unsolicited chunk(s)`);
     for (const line of lines) {
       const text = line === '<NEWLINE_ONLY>' ? '\n' : line;

@@ -153,16 +153,104 @@ pub async fn serve_uds_with_reverse<F>(
 where
     F: Future<Output = ()>,
 {
+    serve_uds_with_connections(
+        api,
+        bus,
+        socket_path,
+        control,
+        server_pairing_info,
+        reverse_registry,
+        limiter,
+        None,
+        shutdown,
+    )
+    .await
+}
+
+/// [`serve_uds_with_reverse`] that also joins every accepted connection to
+/// `connections` when set (the orchestrator's tenant connections): closing
+/// the set ends each connection, and a connection accepted after the set
+/// closed ends at once. `None` is exactly [`serve_uds_with_reverse`].
+///
+/// # Errors
+///
+/// Returns the underlying I/O error if binding or serving the local socket fails.
+#[cfg(unix)]
+#[expect(clippy::too_many_arguments)]
+pub async fn serve_uds_with_connections<F>(
+    api: Arc<dyn WorkspaceApi>,
+    bus: EventBus,
+    socket_path: &Path,
+    control: Option<Arc<dyn SystemControl>>,
+    server_pairing_info: Option<Arc<dyn crate::server::ServerPairingInfo>>,
+    reverse_registry: Arc<PrimaryReverseRegistry>,
+    limiter: RpcLimiter,
+    connections: Option<crate::connection_set::ConnectionHook>,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()>,
+{
+    let listener = bind_uds(socket_path)?;
+    serve_bound_uds_with_connections(
+        listener,
+        api,
+        bus,
+        socket_path,
+        control,
+        server_pairing_info,
+        reverse_registry,
+        limiter,
+        connections,
+        shutdown,
+    )
+    .await
+}
+
+/// Bind the local socket at `socket_path` with mode `0600`, removing a stale
+/// socket file first (§5.1). The socket accepts connections once this
+/// returns: a caller that binds before spawning the serve loop can announce
+/// the socket without racing its `listen(2)`.
+///
+/// # Errors
+///
+/// Returns the underlying I/O error if the socket cannot be bound.
+#[cfg(unix)]
+pub fn bind_uds(socket_path: &Path) -> std::io::Result<UnixListener> {
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Remove a stale socket file before binding (§5.1).
     if socket_path.exists() {
         let _ = std::fs::remove_file(socket_path);
     }
-
     let listener = UnixListener::bind(socket_path)?;
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// [`serve_uds_with_connections`] on a socket [`bind_uds`] bound at
+/// `socket_path`; the socket file is removed when serving stops.
+///
+/// # Errors
+///
+/// Returns the underlying I/O error if serving the local socket fails.
+#[cfg(unix)]
+#[expect(clippy::too_many_arguments)]
+pub async fn serve_bound_uds_with_connections<F>(
+    listener: UnixListener,
+    api: Arc<dyn WorkspaceApi>,
+    bus: EventBus,
+    socket_path: &Path,
+    control: Option<Arc<dyn SystemControl>>,
+    server_pairing_info: Option<Arc<dyn crate::server::ServerPairingInfo>>,
+    reverse_registry: Arc<PrimaryReverseRegistry>,
+    limiter: RpcLimiter,
+    connections: Option<crate::connection_set::ConnectionHook>,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()>,
+{
     tracing::info!(path = %socket_path.display(), "intentd listening on UDS");
     // REV-2: `client:*` events for the shared registry (no-op when the WSS
     // listener already spawned the publisher).
@@ -186,10 +274,37 @@ where
                         let reverse_registry = reverse_registry.clone();
                         let limiter = limiter.clone();
                         let read_owners = read_listener.0.clone();
+                        // Closing the set ends the connection: the serve
+                        // future (and with it the socket) is dropped.
+                        let closed = Arc::new(tokio::sync::Notify::new());
+                        let membership = match connections.as_ref() {
+                            // A closed set admits nothing: drop the
+                            // connection unread, so none of its frames
+                            // reaches the router.
+                            Some(set) if set.is_closed() => continue,
+                            Some(set) => {
+                                let closed = closed.clone();
+                                match set.register(move || closed.notify_one()) {
+                                    Some(guard) => Some(guard),
+                                    None => continue,
+                                }
+                            }
+                            None => None,
+                        };
                         tokio::spawn(async move {
+                            let _membership = membership;
                             let (read_half, write_half) = stream.into_split();
-                            if let Err(e) = handle_connection(read_half, write_half, api, bus, control, server_pairing_info, reverse_registry, limiter, read_owners).await {
-                                tracing::debug!(error = %e, "uds connection ended");
+                            tokio::select! {
+                                // The close wins over a frame already read.
+                                biased;
+                                () = closed.notified() => {
+                                    tracing::debug!("uds connection closed by its connection set");
+                                }
+                                served = handle_connection(read_half, write_half, api, bus, control, server_pairing_info, reverse_registry, limiter, read_owners) => {
+                                    if let Err(e) = served {
+                                        tracing::debug!(error = %e, "uds connection ended");
+                                    }
+                                }
                             }
                         });
                     }
@@ -230,6 +345,40 @@ impl Drop for AbortWriter {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+/// Serve one in-process connection with exactly the UDS semantics (primary
+/// principal, administrator, local) and return the client half. Used by the
+/// Assistant's `ws.rpc` loopback ([`crate::agent_rpc`]). It registers with a
+/// private reverse registry, so it is never a reverse-RPC or relay target.
+#[cfg(any(unix, windows))]
+pub(crate) fn spawn_loopback_connection(
+    api: Arc<dyn WorkspaceApi>,
+    bus: EventBus,
+    control: Option<Arc<dyn SystemControl>>,
+    server_pairing_info: Option<Arc<dyn crate::server::ServerPairingInfo>>,
+    limiter: RpcLimiter,
+) -> tokio::io::DuplexStream {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let (read_half, write_half) = tokio::io::split(server);
+        if let Err(e) = handle_connection(
+            read_half,
+            write_half,
+            api,
+            bus,
+            control,
+            server_pairing_info,
+            Arc::new(PrimaryReverseRegistry::new()),
+            limiter,
+            Arc::new(crate::context::ReadConnectionOwners::default()),
+        )
+        .await
+        {
+            tracing::debug!(error = %e, "agent rpc loopback connection ended");
+        }
+    });
+    client
 }
 
 /// Serve one connection: read newline-delimited frames, answer requests, push
@@ -326,11 +475,22 @@ where
     // Per-connection logical-client binding (§16): `None` until `client.hello`.
     let mut client_id: Option<intent_core::ClientId> = None;
     let mut line = Vec::new();
+    let mut app_ended = false;
     let connection = async {
         loop {
             line.clear();
-            match read_line_bounded(&mut reader, &mut line, crate::MAX_INBOUND_MESSAGE_BYTES).await
-            {
+            // Intent apps (§5.60): an ended app session (or a failed attach)
+            // closes the connection: EOF after the queued replies flush.
+            let app_end = subs.app.end_signal();
+            let read = tokio::select! {
+                biased;
+                () = crate::app_conn::wait_end(app_end) => {
+                    app_ended = true;
+                    break Ok(());
+                }
+                read = read_line_bounded(&mut reader, &mut line, crate::MAX_INBOUND_MESSAGE_BYTES) => read,
+            };
+            match read {
                 // An orderly input half-close leaves the peer's response
                 // reader alive. Drain admitted replies during cleanup; only
                 // recovery/security failure hard-cancels the writer.
@@ -420,9 +580,26 @@ where
     drop(reverse_guard);
     drop(reverse);
     drop(out_tx);
-    let _ = writer.await;
+    if app_ended {
+        // In-flight app calls hold sender clones; the app must still see
+        // EOF promptly (§5.60 "Session end"), so the flush is bounded.
+        let mut writer = writer;
+        if tokio::time::timeout(APP_END_FLUSH_GRACE, &mut writer)
+            .await
+            .is_err()
+        {
+            writer.abort();
+        }
+    } else {
+        let _ = writer.await;
+    }
     io_result
 }
+
+/// How long an ended app connection may keep flushing answered replies
+/// before its socket closes.
+#[cfg(any(unix, windows))]
+const APP_END_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Outcome of one bounded line read (see [`read_line_bounded`]).
 #[cfg(any(unix, windows))]
@@ -786,7 +963,8 @@ mod tests {
         use std::sync::Arc;
         use std::task::{Context, Poll};
 
-        use crate::conn::read_delivery_tests::{FixtureApi, Gate};
+        use crate::conn::read_delivery_tests::FixtureApi;
+        use intentd_test_support::PausePoint;
         use tokio::io::{AsyncWrite, AsyncWriteExt as _};
         use tokio::sync::Notify;
 
@@ -825,7 +1003,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let handler = Arc::new(Gate::default());
+        let handler = PausePoint::new("handler");
         let api = Arc::new(FixtureApi::holding_handler(handler.clone()));
         let failed = Arc::new(Notify::new());
         let limiter = crate::rpc_limit::RpcLimiter::new(1);
@@ -844,7 +1022,7 @@ mod tests {
         input.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"settings.get\",\"params\":{\"path\":\"private\"}}\n").await.unwrap();
         tokio::time::timeout(
             intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
-            handler.entered.notified(),
+            handler.wait_reached(),
         )
         .await
         .unwrap();
@@ -877,7 +1055,7 @@ mod tests {
         )
         .await
         .expect("writer failure must cancel the physical connection");
-        handler.release.notify_one();
+        handler.release();
         tokio::time::timeout(
             intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
             async {
@@ -901,7 +1079,8 @@ mod tests {
 
     #[tokio::test]
     async fn read_carrier_late_local_binding_cannot_escape_listener_retirement() {
-        use crate::conn::read_delivery_tests::{FixtureApi, Gate};
+        use crate::conn::read_delivery_tests::FixtureApi;
+        use intentd_test_support::PausePoint;
         use std::sync::Arc;
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
@@ -914,7 +1093,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let primary = Arc::new(Gate::default());
+        let primary = PausePoint::new("primary");
         let api = Arc::new(FixtureApi::holding_primary(primary.clone()));
         let listener = crate::context::ReadListenerGuard::default();
         let (mut input, reader) = tokio::io::duplex(2048);
@@ -932,13 +1111,13 @@ mod tests {
         ));
         tokio::time::timeout(
             intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
-            primary.entered.notified(),
+            primary.wait_reached(),
         )
         .await
         .unwrap();
         assert!(api.connections.lock().unwrap().is_empty());
         drop(listener);
-        primary.release.notify_one();
+        primary.release();
         let mut lines = BufReader::new(output).lines();
         for path in ["private", "ordinary"] {
             let request = serde_json::json!({"jsonrpc":"2.0","id":7,"method":"settings.get","params":{"path":path}});

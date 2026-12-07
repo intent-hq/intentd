@@ -135,7 +135,7 @@ pub(super) async fn serve(
     agent_id: &AgentId,
     workspace_id: &WorkspaceId,
     worktree: &Path,
-    (gates, setup_status): (&Gates, Option<Value>),
+    (gates, setup_status): (&Gates, Arc<super::setup::SetupView>),
     (head, push): (HeadLink, PushNow),
     bridge_exe: &Path,
 ) -> std::io::Result<(Bridges, Vec<McpServer>)> {
@@ -144,7 +144,7 @@ pub(super) async fn serve(
             agent_id,
             workspace_id,
             worktree,
-            (gates, setup_status),
+            (gates, Some(setup_status)),
             (head.clone(), Some(push)),
         )
         .await?,
@@ -190,7 +190,7 @@ const PROXY_WATCHDOG_MARGIN: Duration = Duration::from_secs(30);
 
 /// The `session/new` entry named `name` that runs `intentd mcp-bridge`
 /// against `bridge`, with the listener's secret in its environment and
-/// `GH_TOKEN` blanked.
+/// `GH_TOKEN` and `GITLAB_TOKEN` blanked.
 fn bridge_entry(name: &str, bridge: &McpBridge, bridge_exe: &Path) -> std::io::Result<McpServer> {
     let (command, path) = intent_acp::normalize_spaced_bridge_command(
         bridge_exe,
@@ -206,10 +206,11 @@ fn bridge_entry(name: &str, bridge: &McpBridge, bridge_exe: &Path) -> std::io::R
         // The provider has the backend's GitHub token (nodeProtocol 15); a
         // provider that merges its own environment into an MCP child's must
         // not hand it on.
-        .chain(std::iter::once((
-            super::runner::GH_TOKEN_ENV.to_owned(),
-            String::new(),
-        )))
+        .chain(
+            [super::runner::GH_TOKEN_ENV, super::runner::GITLAB_TOKEN_ENV]
+                .into_iter()
+                .map(|key| (key.to_owned(), String::new())),
+        )
         .collect();
     let servers = std::collections::BTreeMap::from([(
         name.to_owned(),
@@ -253,7 +254,7 @@ fn server_with_setup(
     agent_id: &AgentId,
     workspace_id: &WorkspaceId,
     worktree: &Path,
-    (gates, setup_status): (&Gates, Option<Value>),
+    (gates, setup_status): (&Gates, Option<Arc<super::setup::SetupView>>),
     (head, push): (HeadLink, Option<PushNow>),
 ) -> std::io::Result<WorkspaceMcpServer> {
     let mut features: AgentFeaturesSettings = serde_json::from_value(gates.agent_features.clone())
@@ -271,7 +272,7 @@ fn server_with_setup(
         agent_id: agent_id.clone(),
         head,
         timeout: DEFAULT_TIMEOUT,
-        setup_status: setup_status.map(Arc::new),
+        setup_status,
         checkout: Some(Arc::new(worktree.to_path_buf())),
         push: push.clone(),
     };
@@ -309,7 +310,7 @@ async fn described_server(
     agent_id: &AgentId,
     workspace_id: &WorkspaceId,
     worktree: &Path,
-    gates: (&Gates, Option<Value>),
+    gates: (&Gates, Option<Arc<super::setup::SetupView>>),
     (head, push): (HeadLink, Option<PushNow>),
 ) -> std::io::Result<WorkspaceMcpServer> {
     let help = Router {
@@ -337,6 +338,10 @@ async fn described_server(
 
 /// The forwarded call whose `setupStatus` the machine replaces.
 const DETAILS_METHOD: &str = "workspace.details";
+
+/// What a setup retry's wait leaves of the `workspace_api` call's budget,
+/// so its answer still reaches the agent.
+const RETRY_SETUP_MARGIN: Duration = Duration::from_secs(5);
 
 /// Head's `git.listRoots` rows with each relative `path` made absolute in
 /// `checkout`, with that repository's branch read there. A relative row
@@ -389,8 +394,9 @@ struct Router {
     head: HeadLink,
     timeout: Duration,
     /// The agent's checkout's setup status, shown as `setupStatus` in
-    /// `workspace.details` (nodeProtocol 10) instead of head's worktree's.
-    setup_status: Option<Arc<Value>>,
+    /// `workspace.details` (nodeProtocol 10) instead of head's worktree's,
+    /// and followed by `workspace.retrySetup` (nodeProtocol 22).
+    setup_status: Option<Arc<super::setup::SetupView>>,
     /// The agent's checkout, where the git roots head lists relative to it
     /// are resolved.
     checkout: Option<Arc<PathBuf>>,
@@ -414,6 +420,9 @@ impl HostFrameRouter for Router {
             Route::Unsupported => {
                 let message = workspace_api::unsupported_message(method);
                 Some(Box::pin(async move { Err(message) }))
+            }
+            Route::Forward if method == workspace_api::RETRY_SETUP_METHOD => {
+                Some(Box::pin(self.retry_setup(args)))
             }
             Route::Forward if method == REPORT_METHOD => {
                 let push = self.push.clone();
@@ -481,8 +490,9 @@ impl Router {
         let timeout = self.timeout;
         let overlay = self
             .setup_status
-            .clone()
-            .filter(|_| method == DETAILS_METHOD);
+            .as_ref()
+            .filter(|_| method == DETAILS_METHOD)
+            .and_then(|view| view.overlay());
         let roots_in = self.checkout.clone().filter(|_| method == GIT_ROOTS_METHOD);
         async move {
             let link = link.ok_or_else(|| {
@@ -498,7 +508,7 @@ impl Router {
                         overlay.filter(|_| link.protocol() >= PREPARED_CHECKOUT_PROTOCOL),
                         value.as_object_mut(),
                     ) {
-                        details.insert("setupStatus".to_owned(), (*status).clone());
+                        details.insert("setupStatus".to_owned(), status);
                     }
                     if let Some(checkout) = roots_in {
                         value =
@@ -511,6 +521,44 @@ impl Router {
                 Ok(LinkOutcome::Err(error)) => Err(error.message),
                 Err(error) => Err(format!("the call did not reach head: {error}")),
             }
+        }
+    }
+
+    /// `ws.workspace.retrySetup()`: head checks and starts the run on this
+    /// machine; a started run is then followed here until it ends or the
+    /// call's budget (less [`RETRY_SETUP_MARGIN`]) does, and answered with
+    /// its result and the last of its output.
+    fn retry_setup(
+        &self,
+        args: &Value,
+    ) -> impl std::future::Future<Output = std::result::Result<Value, String>> + Send + 'static
+    {
+        let deadline =
+            tokio::time::Instant::now() + self.timeout.saturating_sub(RETRY_SETUP_MARGIN);
+        let view = self.setup_status.clone();
+        let forward = self.forward(workspace_api::RETRY_SETUP_METHOD, args);
+        async move {
+            let started = forward.await?;
+            let Some(view) = view else {
+                return Ok(started);
+            };
+            let mut follow = view.subscribe();
+            let ended = |overlay: &Option<Value>| {
+                overlay
+                    .as_ref()
+                    .and_then(|status| status.get("state"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|state| state != "running")
+            };
+            let _ = tokio::time::timeout_at(deadline, follow.wait_for(ended)).await;
+            let mut result = view.overlay().unwrap_or(started);
+            if let Value::Object(fields) = &mut result {
+                fields.remove("unsentSubmodules");
+                if let Some(tail) = view.retry_tail().filter(|tail| !tail.is_empty()) {
+                    fields.insert("output".to_owned(), Value::String(tail));
+                }
+            }
+            Ok(result)
         }
     }
 
@@ -774,6 +822,14 @@ async fn on_blocking<T: Send + 'static>(
 }
 
 impl WorkspaceApi for NodeApi {
+    fn app_guide_help(&self, topic: &str) -> Option<std::result::Result<String, String>> {
+        intent_services::app_guide_help(topic)
+    }
+
+    fn offers_setup_retry(&self) -> bool {
+        self.head.head.last_protocol() >= intent_core::node_link::SETUP_RETRY_PROTOCOL
+    }
+
     fn agent_placement_help(&self, workspace_id: WorkspaceId) -> BoxFuture<'_, Option<String>> {
         Box::pin(async move {
             self.check(&workspace_id).ok()?;
@@ -1051,17 +1107,23 @@ fn commit(
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     };
-    match files {
-        Some(files) if !files.is_empty() => {
+    let named_files: Option<&[String]> = files.filter(|f| !f.is_empty());
+    match named_files {
+        Some(files) => {
             let mut args = vec!["add", "--"];
             args.extend(files.iter().map(String::as_str));
             checked(&args)?;
         }
-        _ => {
+        None => {
             checked(&["add", "-A"])?;
         }
     }
-    if git(&["diff", "--cached", "--quiet"])?.status.success() {
+    let mut diff_args = vec!["diff", "--cached", "--quiet"];
+    if let Some(files) = named_files {
+        diff_args.push("--");
+        diff_args.extend(files.iter().map(String::as_str));
+    }
+    if git(&diff_args)?.status.success() {
         return Err(Error::InvalidParams("nothing to commit".into()));
     }
     let mut args = Vec::new();
@@ -1074,6 +1136,10 @@ fn commit(
         ]);
     }
     args.extend(["commit", "--quiet", "-m", message]);
+    if let Some(files) = named_files {
+        args.push("--");
+        args.extend(files.iter().map(String::as_str));
+    }
     checked(&args)?;
     let hash = checked(&["rev-parse", "HEAD"])?;
     let changed = checked(&[

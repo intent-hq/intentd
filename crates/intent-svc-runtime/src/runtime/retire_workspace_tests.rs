@@ -160,7 +160,7 @@ async fn retired_workspace_refuses_disk_mutations_and_still_deletes() {
 async fn script_create_admitted_before_retire_commits_before_the_flip() {
     let f = fixture().await;
     let park =
-        std::sync::Arc::new(intent_services::feature_api::runtime_config::SupervisePark::default());
+        intent_services::feature_api::runtime_config::SupervisePark::new("script create admitted");
     let svc = f.svc.clone().with_script_create_admitted_park(park.clone());
     let ws = create_workspace(&f).await;
     svc.archive_workspace(ws.id.clone(), None)
@@ -185,12 +185,7 @@ async fn script_create_admitted_before_retire_commits_before_the_flip() {
             .await
         }
     });
-    tokio::time::timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(10)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("create parks after its checks");
+    park.wait_reached().await;
     let retire = intent_core::spawn_daemon({
         let svc = svc.clone();
         let id = ws.id.clone();
@@ -202,7 +197,7 @@ async fn script_create_admitted_before_retire_commits_before_the_flip() {
         "retire must wait for the admitted create before flipping"
     );
     assert!(!f.store.get_workspace(&ws.id).await.unwrap().is_retired());
-    park.release.notify_one();
+    park.release();
 
     tokio::time::timeout(
         intentd_test_support::test_timeout(Duration::from_secs(10)),
@@ -368,7 +363,7 @@ async fn script_mutations_after_retire_returns_are_refused_and_write_nothing() {
 async fn terminal_create_racing_retire_spawns_nothing() {
     let f = fixture().await;
     let ws = create_workspace(&f).await;
-    let guard = f.svc.feature_archive_fence().acquire(&ws.id).await;
+    let guard = f.svc.feature_archive_fence().acquire(&ws.id).await.unwrap();
     let create = intent_core::spawn_daemon({
         let svc = f.svc.clone();
         let id = ws.id.clone();

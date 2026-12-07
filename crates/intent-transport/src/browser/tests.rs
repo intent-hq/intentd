@@ -254,6 +254,7 @@ impl MemTabs {
         api.tabs.lock().unwrap().insert(
             tab_id.to_string(),
             BrowserTab {
+                navigation_only: false,
                 tab_id: tab_id.to_string(),
                 workspace_id: WorkspaceId("ws-1".to_string()),
                 host_client_id: ClientId(host.to_string()),
@@ -293,6 +294,26 @@ impl WorkspaceApi for MemTabs {
         Box::pin(async move { Ok(tabs) })
     }
 
+    fn browser_list_hosted_tabs(&self, host: ClientId) -> BoxFuture<'_, Result<Vec<BrowserTab>>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("list-hosted:{}", host.0));
+        let mut tabs: Vec<BrowserTab> = self
+            .tabs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|t| t.host_client_id == host)
+            .cloned()
+            .collect();
+        tabs.sort_by(|a, b| {
+            (a.created_at.as_str(), a.tab_id.as_str())
+                .cmp(&(b.created_at.as_str(), b.tab_id.as_str()))
+        });
+        Box::pin(async move { Ok(tabs) })
+    }
+
     fn browser_upsert_tab(
         &self,
         host: ClientId,
@@ -316,6 +337,7 @@ impl WorkspaceApi for MemTabs {
             }
             None => {
                 let tab = BrowserTab {
+                    navigation_only: false,
                     tab_id: input.tab_id.clone(),
                     workspace_id: input.workspace_id.clone(),
                     host_client_id: host,
@@ -501,8 +523,157 @@ fn only_host_reports_need_the_bound_identity() {
     ] {
         let req = classify(&json!({ "jsonrpc": "2.0", "id": 1, "method": method }))
             .unwrap_or_else(|| panic!("{method} is classified"));
-        assert_eq!(req.method.reports_as_host(), expected, "{method}");
+        assert_eq!(req.reports_as_host(), expected, "{method}");
     }
+}
+
+/// `browser.listTabs { hosted: true }` reads "rows hosted by me", so it is the
+/// one listing form that resolves the hello-bound identity; every other
+/// `hosted` value keeps the identity-free fast path.
+#[test]
+fn hosted_list_tabs_needs_the_bound_identity() {
+    for (params, expected) in [
+        (json!({ "hosted": true }), true),
+        (json!({ "hosted": false, "workspaceId": "ws-1" }), false),
+        (json!({ "workspaceId": "ws-1" }), false),
+        (json!({ "hosted": "yes" }), false),
+    ] {
+        let req = classify(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "browser.listTabs", "params": params
+        }))
+        .expect("classified");
+        assert_eq!(req.reports_as_host(), expected, "{params}");
+    }
+}
+
+fn tab_in(tab_id: &str, ws: &str, host: &str, created_at: &str) -> BrowserTab {
+    BrowserTab {
+        navigation_only: false,
+        tab_id: tab_id.to_string(),
+        workspace_id: WorkspaceId(ws.to_string()),
+        host_client_id: ClientId(host.to_string()),
+        url: format!("https://{tab_id}.test/"),
+        requested_url: None,
+        title: None,
+        owner_agent_id: None,
+        owner_agent_name: None,
+        visibility: BrowserTabVisibility::Visible,
+        emulated_size: None,
+        displayed: None,
+        created_at: created_at.to_string(),
+        updated_at: created_at.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn hosted_list_tabs_returns_the_callers_rows_across_workspaces() {
+    let api = MemTabs::default();
+    for tab in [
+        tab_in("b-late", "ws-2", "client-a", "2026-09-06T00:00:02Z"),
+        tab_in("a-early", "ws-1", "client-a", "2026-09-06T00:00:01Z"),
+        tab_in("c-tie", "ws-3", "client-a", "2026-09-06T00:00:02Z"),
+        tab_in("foreign", "ws-1", "client-b", "2026-09-06T00:00:00Z"),
+    ] {
+        api.tabs.lock().unwrap().insert(tab.tab_id.clone(), tab);
+    }
+    let (registry, _guard) = registry_with_live("client-a", "Desktop A");
+    let me = client("client-a");
+    let res = call(
+        "browser.listTabs",
+        json!({ "hosted": true }),
+        &api,
+        Some(&me),
+        Some(&registry),
+    )
+    .await;
+    let tabs = res["result"]["tabs"].as_array().expect("tabs array");
+    let ids: Vec<&str> = tabs.iter().map(|t| t["tabId"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        ["a-early", "b-late", "c-tie"],
+        "oldest first, then tabId"
+    );
+    let workspaces: Vec<&str> = tabs
+        .iter()
+        .map(|t| t["workspaceId"].as_str().unwrap())
+        .collect();
+    assert_eq!(workspaces, ["ws-1", "ws-2", "ws-3"]);
+    for tab in tabs {
+        assert_eq!(tab["hostClientId"], "client-a");
+        assert_eq!(tab["hostConnected"], true);
+        assert_eq!(tab["hostName"], "Desktop A");
+    }
+    assert_eq!(
+        api.calls.lock().unwrap().as_slice(),
+        ["list-hosted:client-a"],
+        "one host-wide read, never a per-workspace one"
+    );
+}
+
+#[tokio::test]
+async fn hosted_list_tabs_rejects_bad_params_before_reading() {
+    let api = MemTabs::with_tab("tab-1", "client-a");
+    let me = client("client-a");
+    for (params, client_id, message) in [
+        (
+            json!({ "hosted": true }),
+            None,
+            "browser.listTabs: client.hello is required before hosting tabs",
+        ),
+        (
+            json!({ "hosted": "true" }),
+            Some(&me),
+            "Invalid parameter: hosted must be a boolean",
+        ),
+        (
+            json!({ "hosted": 1, "workspaceId": "ws-1" }),
+            Some(&me),
+            "Invalid parameter: hosted must be a boolean",
+        ),
+        (
+            json!({ "hosted": true, "workspaceId": "ws-1" }),
+            Some(&me),
+            "Invalid parameter: workspaceId and hosted are exclusive",
+        ),
+    ] {
+        let res = call("browser.listTabs", params.clone(), &api, client_id, None).await;
+        assert_eq!(res["error"]["code"], -32602, "{params}");
+        assert_eq!(res["error"]["message"], message, "{params}");
+        assert_eq!(res["error"]["data"]["code"], "invalid-params", "{params}");
+    }
+    assert!(
+        api.calls.lock().unwrap().is_empty(),
+        "nothing reached the api"
+    );
+}
+
+#[tokio::test]
+async fn list_tabs_with_hosted_false_keeps_the_per_workspace_form() {
+    let api = MemTabs::with_tab("tab-1", "client-a");
+    let me = client("client-b");
+    let res = call(
+        "browser.listTabs",
+        json!({ "hosted": false, "workspaceId": "ws-1" }),
+        &api,
+        Some(&me),
+        None,
+    )
+    .await;
+    assert_eq!(res["result"]["tabs"][0]["tabId"], "tab-1");
+    let res = call(
+        "browser.listTabs",
+        json!({ "hosted": false }),
+        &api,
+        Some(&me),
+        None,
+    )
+    .await;
+    assert_eq!(res["error"]["code"], -32602);
+    assert_eq!(
+        res["error"]["message"],
+        "Invalid parameter: workspaceId is required"
+    );
+    assert_eq!(api.calls.lock().unwrap().as_slice(), ["list:ws-1"]);
 }
 
 #[tokio::test]
@@ -603,6 +774,7 @@ async fn list_tabs_decorates_host_presence() {
     api.tabs.lock().unwrap().insert(
         "tab-2".to_string(),
         BrowserTab {
+            navigation_only: false,
             tab_id: "tab-2".to_string(),
             host_client_id: client("client-offline"),
             displayed: None,

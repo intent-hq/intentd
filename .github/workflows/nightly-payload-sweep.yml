@@ -67,16 +67,13 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # Same no-op-or-install probe as ci.yml's check job (monorepo#1515).
       - name: Install libssl-dev if missing
         run: |
           if ! pkg-config --exists openssl; then
-            for i in 1 2 3; do
-              if sudo -n apt-get -o DPkg::Lock::Timeout=300 update -qq; then break; fi
-              if [ "$i" -eq 3 ]; then exit 1; fi
-              sleep $((i * 15))
-            done
-            sudo -n apt-get -o DPkg::Lock::Timeout=300 install -y -qq libssl-dev
+            ./scripts/apt-retry.sh libssl-dev
           fi
       - name: Resolve pinned Rust channel
         id: toolchain

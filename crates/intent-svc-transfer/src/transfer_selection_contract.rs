@@ -12,7 +12,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
 
 use base64::Engine as _;
 use intent_core::{AgentId, Caller, WorkspaceApi, WorkspaceId};
@@ -119,7 +118,7 @@ fn run_imports(root: &Path, contract: &Value, fault: &str) -> Result<Value, Stri
     }
     let mut child = GuardedChild::spawn(&mut command).unwrap();
     let status = child
-        .wait_with_timeout(intentd_test_support::test_timeout(Duration::from_secs(180)))
+        .wait_with_timeout(intentd_test_support::TEST_BUDGET)
         .unwrap();
     if !status.is_some_and(|status| status.success()) {
         return Err(format!(
@@ -191,8 +190,9 @@ async fn import_case(
     let bin = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".augment/bin");
     registry
         .apply(&[
-            // Keep the model-selection snapshots on their explicit feature opt-out.
+            // Keep the model-selection snapshots on their explicit feature opt-outs.
             ("agentFeatures.peerAgents".into(), json!(false)),
+            ("agentFeatures.secretRequests".into(), json!(false)),
             ("model.defaultProvider".into(), defaults["provider"].clone()),
             ("model.default".into(), defaults["model"].clone()),
             (

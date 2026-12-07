@@ -11,7 +11,7 @@
 //! then transition). The connector's dial gate takes only the transition
 //! lock, since a kill waits for stops that need a dial.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,13 +22,13 @@ use intent_core::machines::{
 };
 use intent_core::remote_launch::PlacementError;
 use intent_core::{now_iso, Error, Result};
-use intent_nodes::cloud::{CloudProvider, InstanceState, ListInstances};
+use intent_nodes::cloud::{CloudErrorKind, CloudProvider, InstanceState, ListInstances};
 use intent_services::feature_api::Services;
 
 use super::config::{self, Provider};
 use super::start::Removal;
 use crate::connect::ConnectFailure;
-use crate::connector::Shared;
+use crate::link::gate::GateLink;
 use crate::RemoteFeature;
 
 /// The E2B timeout a live sandbox is kept ahead by. E2B pauses it (never
@@ -54,6 +54,9 @@ const REAP_GRACE_MINUTES: u32 = 15;
 /// settings and timers, in milliseconds.
 const MINUTE_MS_ENV: &str = "INTENTD_E2B_MINUTE_MS";
 const DAY_MS_ENV: &str = "INTENTD_E2B_DAY_MS";
+/// Test seam: the run cap in settings minutes, so a test can keep planned
+/// pauses out of steps that do not test them.
+const RUN_CAP_MINUTES_ENV: &str = "INTENTD_E2B_RUN_CAP_MINUTES";
 /// Test seam: a wait between an idle pause's home pushes and the pause, in
 /// milliseconds, so a test can try to use the sandbox in between.
 const AFTER_PUSH_MS_ENV: &str = "INTENTD_E2B_AFTER_PUSH_MS";
@@ -74,11 +77,13 @@ pub(crate) enum Loss {
     Outdated,
 }
 
-/// The lifecycle's clock: the length of a settings minute and day.
+/// The lifecycle's clock: the length of a settings minute and day, and
+/// the run cap.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Clock {
     minute: Duration,
     day: Duration,
+    run_cap_minutes: u32,
 }
 
 impl Clock {
@@ -93,6 +98,11 @@ impl Clock {
         Self {
             minute: ms(MINUTE_MS_ENV, 60_000),
             day: ms(DAY_MS_ENV, 86_400_000),
+            run_cap_minutes: std::env::var(RUN_CAP_MINUTES_ENV)
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(RUN_CAP_MINUTES),
         }
     }
 
@@ -102,6 +112,10 @@ impl Clock {
 
     fn days(self, n: u32) -> Duration {
         self.day * n
+    }
+
+    fn run_cap(self) -> Duration {
+        self.minutes(self.run_cap_minutes)
     }
 
     /// How often the supervisor checks the machines.
@@ -124,6 +138,9 @@ fn since(iso: Option<&str>) -> Duration {
 pub(crate) struct Activity {
     last_busy: Instant,
     last_renew: Option<Instant>,
+    /// The provider refused to keep the session alive longer (its session
+    /// cap): pause and resume at the next idle moment.
+    capped: bool,
 }
 
 impl Activity {
@@ -131,6 +148,7 @@ impl Activity {
         Self {
             last_busy: Instant::now(),
             last_renew: Some(Instant::now()),
+            capped: false,
         }
     }
 
@@ -145,6 +163,14 @@ impl Activity {
 
     pub(super) fn renewed(&mut self) {
         self.last_renew = Some(Instant::now());
+    }
+
+    pub(super) fn cap(&mut self) {
+        self.capped = true;
+    }
+
+    pub(super) fn is_capped(&self) -> bool {
+        self.capped
     }
 }
 
@@ -162,15 +188,20 @@ impl CloudGate {
             machine_id: machine_id.to_owned(),
         })
     }
+}
 
+/// Why a dial-gate call was refused: the tenant's links are closed.
+const LINKS_CLOSED: &str = "this backend's machine links are closed";
+
+impl crate::link::gate::DialGate for CloudGate {
     /// How many pauses of this machine began, so a dial that binds after
     /// one knows it reached a frozen sandbox.
-    pub(crate) fn pauses(&self) -> u64 {
+    fn pauses(&self) -> u64 {
         super::feature(&self.svc).map_or(0, |feature| feature.cloud.pauses(&self.machine_id))
     }
 
     /// Whether the sandbox is paused: no dial until something asks.
-    pub(crate) fn parked(&self) -> bool {
+    fn parked(&self) -> bool {
         super::feature(&self.svc).is_ok_and(|feature| feature.cloud.is_parked(&self.machine_id))
     }
 
@@ -182,9 +213,70 @@ impl CloudGate {
     /// pause count as seen under its transition lock, for the connector to
     /// tell whether a pause began after this check, and whether the sandbox
     /// was resumed now.
-    pub(crate) async fn before_dial(
+    fn before_dial<'a>(
+        &'a self,
+        link: &'a dyn GateLink,
+        asked: bool,
+    ) -> intent_core::BoxFuture<'a, std::result::Result<Dialable, ConnectFailure>> {
+        Box::pin(async move {
+            // A fenced tenant's connector makes no provider call: the
+            // resume is dropped once the links close, and the fence waits
+            // for it.
+            let Ok(feature) = super::feature(&self.svc) else {
+                return self.before_dial_inner(link, asked).await;
+            };
+            feature
+                .until_closed(self.before_dial_inner(link, asked))
+                .await
+                .unwrap_or_else(|| Err(ConnectFailure::Local(LINKS_CLOSED.to_owned())))
+        })
+    }
+
+    /// The sandbox runs an intentd this backend shares no link protocol
+    /// with, so it can never link again. See [`sandbox_outdated`].
+    fn outdated(&self, link: &dyn GateLink) {
+        if let Ok(feature) = super::feature(&self.svc) {
+            sandbox_outdated(&self.svc, feature, link, &self.machine_id);
+        }
+    }
+
+    /// Nothing answered the dials right after a resume: restart the
+    /// sandbox's tunnel through the provider. See [`revive`].
+    fn revive<'a>(&'a self, link: &'a dyn GateLink) -> intent_core::BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let Ok(feature) = super::feature(&self.svc) else {
+                return false;
+            };
+            // As for before_dial: no provider call once the links close.
+            feature
+                .until_closed(async {
+                    let revived = revive(&self.svc, feature, &self.machine_id).await;
+                    if revived {
+                        self.refresh_address(link).await;
+                    }
+                    revived
+                })
+                .await
+                .unwrap_or(false)
+        })
+    }
+}
+
+impl CloudGate {
+    /// A relay change gives the sandbox a new tunnel address: dial that.
+    async fn refresh_address(&self, link: &dyn GateLink) {
+        if let Ok(Some(fresh)) = self.svc.store().get_exposed_machine(&self.machine_id).await {
+            let mut target = link.target();
+            if target.tc_address != fresh.tc_address {
+                target.tc_address = fresh.tc_address;
+                link.set_target(target);
+            }
+        }
+    }
+
+    async fn before_dial_inner(
         &self,
-        shared: &Shared,
+        link: &dyn GateLink,
         asked: bool,
     ) -> std::result::Result<Dialable, ConnectFailure> {
         let Ok(feature) = super::feature(&self.svc) else {
@@ -209,6 +301,10 @@ impl CloudGate {
                 "the sandbox was paused; it resumes when something asks for it".into(),
             ));
         }
+        let relay = super::bootstrap::wanted_relay(&self.svc);
+        if let Some(refused) = held_relay_refusal(&self.machine_id, relay.as_deref(), None) {
+            return Err(refused);
+        }
         let row = match self.svc.store().get_exposed_machine(&self.machine_id).await {
             Ok(Some(row)) => row,
             Ok(None) => return Ok(as_is),
@@ -227,28 +323,30 @@ impl CloudGate {
             return Ok(as_is);
         };
         match resume(&self.svc, feature, &*client, &row).await {
-            Ok(resumed) => Ok(Dialable { pauses, resumed }),
+            Ok(resumed) => {
+                forget_relay_refusal(&self.machine_id);
+                self.refresh_address(link).await;
+                Ok(Dialable { pauses, resumed })
+            }
             Err(Resumed::Lost) => {
-                sandbox_lost(&self.svc, feature, Some(shared), &row);
+                sandbox_lost(&self.svc, feature, Some(link), &row);
                 Err(lost_failure())
             }
-            Err(Resumed::Refused(error)) => Err(match error {
-                Error::RemoteMachine(failure) => ConnectFailure::Cloud {
-                    message: failure.message,
-                    data: failure.data,
-                    lost: false,
-                },
-                other => ConnectFailure::Local(other.to_string()),
-            }),
-        }
-    }
-
-    /// The sandbox answered the dial with `machine-update-required`: it
-    /// runs an intentd this backend shares no link protocol with, so it
-    /// can never link again. See [`sandbox_outdated`].
-    pub(crate) fn outdated(&self, shared: &Shared) {
-        if let Ok(feature) = super::feature(&self.svc) {
-            sandbox_outdated(&self.svc, feature, shared, &self.machine_id);
+            Err(Resumed::Refused(error)) => {
+                let failure = match error {
+                    Error::RemoteMachine(failure) => ConnectFailure::Cloud {
+                        message: failure.message,
+                        data: failure.data,
+                        lost: false,
+                    },
+                    other => ConnectFailure::Local(other.to_string()),
+                };
+                if matches!(&failure, ConnectFailure::Cloud { data, .. } if data["reason"] == "relay-unreachable")
+                {
+                    held_relay_refusal(&self.machine_id, relay.as_deref(), Some(&failure));
+                }
+                Err(failure)
+            }
         }
     }
 }
@@ -284,14 +382,7 @@ pub(crate) enum Resumed {
     Refused(Error),
 }
 
-/// What [`CloudGate::before_dial`] saw.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Dialable {
-    /// The machine's pause count under its transition lock.
-    pub pauses: u64,
-    /// The sandbox was resumed (or its intentd started again) just now.
-    pub resumed: bool,
-}
+use crate::link::gate::Dialable;
 
 /// Make E2B run `row`'s sandbox: resume it when paused, else check it and
 /// extend its timeout. The caller holds the machine's transition lock.
@@ -314,12 +405,27 @@ pub(crate) async fn resume(
         .await
     {
         Ok(connected) => {
+            let relay = super::bootstrap::wanted_relay(svc);
+            if let Some(Err(error)) = relay
+                .as_deref()
+                .map(|url| super::bootstrap::check_relay_url(url, super::bootstrap::Moment::Resume))
+            {
+                if paused || connected.resumed {
+                    pause_after_relay_failure(svc, feature, client, &row.id, &cloud.sandbox_id)
+                        .await;
+                }
+                return Err(Resumed::Refused(
+                    intent_core::machines::with_cloud_provider(error, client.kind()),
+                ));
+            }
             // A machine that keeps only its disk runs no intentd after a
             // resume or a container restart: start it, and tell each agent
             // that ran there what it lost at its next launch.
             let mut restarted = false;
             if !client.keeps_memory() {
-                match super::bootstrap::start_daemon(client, &connected.instance).await {
+                match super::bootstrap::start_daemon(client, &connected.instance, relay.as_deref())
+                    .await
+                {
                     Ok(true) => {
                         tracing::info!(machine = %row.id, "cloud machine: intentd started again from the machine's disk");
                         disk_resumed(svc, feature, &row.id).await;
@@ -334,13 +440,62 @@ pub(crate) async fn resume(
                     }
                 }
             }
+            // The backend's relay setting reaches the sandbox here, at each
+            // resume or restart, when it changed, or after a failed attempt
+            // (which leaves the tunnel off on a relay the row does not name).
+            // The sandbox's tunnel is moved to it and its relay checked.
+            let unsettled = relay_unsettled(&row.id, None);
+            if (relay.is_some() || cloud.relay_url.is_some() || unsettled)
+                && (relay != cloud.relay_url
+                    || paused
+                    || connected.resumed
+                    || restarted
+                    || unsettled)
+            {
+                match super::bootstrap::ensure_relay(
+                    client,
+                    &connected.instance,
+                    relay.as_deref(),
+                    true,
+                    super::bootstrap::Moment::Resume,
+                )
+                .await
+                {
+                    Ok(address) => {
+                        relay_unsettled(&row.id, Some(false));
+                        record_relay(svc, feature, &row.id, relay, address).await;
+                    }
+                    Err(error) => {
+                        relay_unsettled(&row.id, Some(true));
+                        tracing::warn!(machine = %row.id, %error, "cloud machine: the sandbox could not use the backend's relay");
+                        if paused || connected.resumed {
+                            pause_after_relay_failure(
+                                svc,
+                                feature,
+                                client,
+                                &row.id,
+                                &cloud.sandbox_id,
+                            )
+                            .await;
+                        }
+                        return Err(Resumed::Refused(
+                            intent_core::machines::with_cloud_provider(error, client.kind()),
+                        ));
+                    }
+                }
+            }
             let resumed = paused || connected.resumed;
             if resumed {
                 tracing::info!(machine = %row.id, sandbox = %cloud.sandbox_id, "cloud machine: sandbox resumed");
                 set_state(svc, feature, &row.id, CloudSandboxState::Running).await;
             }
             feature.cloud.unpark(&row.id);
-            feature.cloud.touch(&row.id);
+            if resumed || restarted {
+                // A new session: the provider's session cap starts again.
+                feature.cloud.touch_new_session(&row.id);
+            } else {
+                feature.cloud.touch(&row.id);
+            }
             Ok(resumed || restarted)
         }
         Err(error) if error.is_not_found() => Err(Resumed::Lost),
@@ -355,6 +510,186 @@ pub(crate) async fn resume(
                 client.kind(),
             )))
         }
+    }
+}
+
+/// The dials right after a resume of cloud machine `machine_id` got no
+/// answer: restart its sandbox's tunnel through the provider's process API
+/// (the relay step, which turns the tunnel off and on). A tailcat that
+/// starts while its network still looks down never picks its home relay
+/// and, with no peers, never looks again: it serves an address nothing can
+/// reach (intent#9895). Takes the machine's transition lock; a sandbox that
+/// is not running is left alone. Returns whether the tunnel was restarted.
+pub(crate) async fn revive(svc: &Services, feature: &RemoteFeature, machine_id: &str) -> bool {
+    let _transition = feature.cloud.transition(machine_id).await;
+    if feature.cloud.is_parked(machine_id) {
+        return false;
+    }
+    let Ok(Some(row)) = svc.store().get_exposed_machine(machine_id).await else {
+        return false;
+    };
+    let Some(cloud) = row
+        .cloud
+        .as_ref()
+        .filter(|cloud| cloud.state == CloudSandboxState::Running)
+    else {
+        return false;
+    };
+    let Ok(client) = config::saved_client(svc, super::methods::row_entry(&row)).await else {
+        return false;
+    };
+    let connected = match client
+        .connect(&cloud.sandbox_id, SANDBOX_TIMEOUT_SECS)
+        .await
+    {
+        Ok(connected) => connected,
+        Err(error) => {
+            tracing::warn!(machine = %machine_id, %error, "cloud machine: could not reach the sandbox to restart its tunnel");
+            return false;
+        }
+    };
+    let relay = super::bootstrap::wanted_relay(svc);
+    // The relay step turns the tunnel off first: until it is back on, the
+    // next resume must run the relay step again, even if this one is dropped.
+    relay_unsettled(machine_id, Some(true));
+    match super::bootstrap::ensure_relay(
+        &*client,
+        &connected.instance,
+        relay.as_deref(),
+        true,
+        super::bootstrap::Moment::Resume,
+    )
+    .await
+    {
+        Ok(address) => {
+            tracing::info!(machine = %machine_id, "cloud machine: no answer after the resume; the sandbox's tunnel was restarted");
+            relay_unsettled(machine_id, Some(false));
+            record_relay(svc, feature, machine_id, relay, address).await;
+            true
+        }
+        Err(error) => {
+            tracing::warn!(machine = %machine_id, %error, "cloud machine: the sandbox's tunnel could not be restarted");
+            false
+        }
+    }
+}
+
+/// The provider resumed the sandbox but it cannot use the backend's relay:
+/// pause it again so it stops billing, and park it until something asks for
+/// it. When the provider refuses the pause, the row says it runs.
+async fn pause_after_relay_failure(
+    svc: &Services,
+    feature: &RemoteFeature,
+    client: &dyn CloudProvider,
+    machine_id: &str,
+    sandbox_id: &str,
+) {
+    feature.cloud.park(machine_id);
+    feature.cloud.count_pause(machine_id);
+    match client.pause(sandbox_id).await {
+        Ok(()) => {
+            feature.cloud.forget_activity(machine_id);
+            set_state(svc, feature, machine_id, CloudSandboxState::Paused).await;
+        }
+        Err(error) => {
+            tracing::warn!(machine = %machine_id, %error, "cloud machine: the provider refused the pause after a relay failure; it stays running");
+            feature.cloud.unpark(machine_id);
+            feature.cloud.touch(machine_id);
+            set_state(svc, feature, machine_id, CloudSandboxState::Running).await;
+        }
+    }
+}
+
+/// How long a relay refusal answers new dials of its machine without
+/// another resume, while the relay setting is unchanged: one message asks
+/// for the link again after a refusal (a redriven turn relaunches its
+/// agent), and each ask resumed and paused the sandbox again (intent#9825).
+const RELAY_REFUSAL_HOLD: Duration = Duration::from_secs(60);
+
+type RelayRefusals = HashMap<String, (Option<String>, Instant, ConnectFailure)>;
+
+fn relay_refusals() -> std::sync::MutexGuard<'static, RelayRefusals> {
+    static REFUSALS: std::sync::LazyLock<std::sync::Mutex<RelayRefusals>> =
+        std::sync::LazyLock::new(Default::default);
+    REFUSALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The relay refusal `machine_id` had for `relay` within
+/// [`RELAY_REFUSAL_HOLD`]; `hold` records a new one first.
+fn held_relay_refusal(
+    machine_id: &str,
+    relay: Option<&str>,
+    hold: Option<&ConnectFailure>,
+) -> Option<ConnectFailure> {
+    let mut refusals = relay_refusals();
+    if let Some(failure) = hold {
+        refusals.insert(
+            machine_id.to_owned(),
+            (relay.map(str::to_owned), Instant::now(), failure.clone()),
+        );
+    }
+    let (refused_for, at, failure) = refusals.get(machine_id)?;
+    (refused_for.as_deref() == relay && at.elapsed() < RELAY_REFUSAL_HOLD).then(|| failure.clone())
+}
+
+fn forget_relay_refusal(machine_id: &str) {
+    relay_refusals().remove(machine_id);
+}
+
+/// Whether a relay step failed for `machine_id` since its last success;
+/// `set` records a new outcome first.
+fn relay_unsettled(machine_id: &str, set: Option<bool>) -> bool {
+    static UNSETTLED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut unsettled = UNSETTLED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match set {
+        Some(true) => {
+            unsettled.insert(machine_id.to_owned());
+        }
+        Some(false) => {
+            unsettled.remove(machine_id);
+        }
+        None => {}
+    }
+    unsettled.contains(machine_id)
+}
+
+/// Record the relay cloud machine `machine_id` now uses, and its new tunnel
+/// address, and announce the row.
+async fn record_relay(
+    svc: &Services,
+    feature: &RemoteFeature,
+    machine_id: &str,
+    relay: Option<String>,
+    address: Option<String>,
+) {
+    let Ok(Some(mut row)) = svc.store().get_exposed_machine(machine_id).await else {
+        return;
+    };
+    if let Some(address) = address.filter(|address| row.tc_address.as_ref() != Some(address)) {
+        if let Err(error) = svc
+            .store()
+            .record_exposed_machine_connection(machine_id, &row.hosts, Some(&address), &now_iso())
+            .await
+        {
+            tracing::warn!(machine = %machine_id, %error, "cloud machine: could not record its tunnel address");
+        }
+    }
+    let Some(cloud) = row.cloud.as_mut() else {
+        return;
+    };
+    cloud.relay_url = relay;
+    if let Err(error) = svc.store().update_cloud_machine(machine_id, cloud).await {
+        tracing::warn!(machine = %machine_id, %error, "cloud machine: could not record its relay");
+        return;
+    }
+    if let Ok(Some(row)) = svc.store().get_exposed_machine(machine_id).await {
+        let live = feature.running_node(machine_id);
+        crate::methods::publish_machine(svc, &row, live.as_ref().map(|node| node.view())).await;
     }
 }
 
@@ -382,8 +717,7 @@ pub(crate) async fn set_state(
         return None;
     }
     let live = feature.running_node(machine_id);
-    crate::methods::publish_machine(svc, &row, live.as_ref().map(crate::RemoteNode::shared_ref))
-        .await;
+    crate::methods::publish_machine(svc, &row, live.as_ref().map(|node| node.view())).await;
     Some(row)
 }
 
@@ -417,7 +751,7 @@ fn apply_state(cloud: &mut CloudMachine, state: CloudSandboxState) {
 pub(crate) fn sandbox_lost(
     svc: &Services,
     feature: &RemoteFeature,
-    shared: Option<&Shared>,
+    link: Option<&dyn GateLink>,
     row: &ExposedMachine,
 ) {
     if !feature.cloud.mark_lost(&row.id, Loss::Removed) {
@@ -426,15 +760,15 @@ pub(crate) fn sandbox_lost(
     tracing::warn!(machine = %row.id, sandbox = %row.cloud.as_ref().map(|c| c.sandbox_id.as_str()).unwrap_or_default(), "cloud machine: E2B removed the sandbox");
     let turn_error = format!("cloud-machine-unavailable (sandbox-lost): {SANDBOX_LOST_MESSAGE}");
     let node = feature.running_node(&row.id);
-    let shared = shared.or_else(|| node.as_ref().map(crate::RemoteNode::shared_ref));
-    if let Some(shared) = shared {
+    let link = link.or_else(|| node.as_ref().map(|node| &**node as &dyn GateLink));
+    if let Some(link) = link {
         // The sandbox took its agents with it: their stops are moot.
-        shared.drop_stops();
-        shared.agents.end_all(&turn_error);
+        link.drop_stops();
+        link.end_all_agents(&turn_error);
     }
     let svc = svc.clone();
     let row = row.clone();
-    tokio::spawn(async move {
+    crate::spawn_until_closed(svc.clone(), async move {
         let Ok(feature) = super::feature(&svc) else {
             return;
         };
@@ -450,7 +784,12 @@ pub(crate) fn sandbox_lost(
 /// then delete the sandbox without a final stop (none can reach it) and
 /// remove the machine in the background. Its agents become agents without
 /// a sandbox; the next message starts a new one from their pushed work.
-fn sandbox_outdated(svc: &Services, feature: &RemoteFeature, shared: &Shared, machine_id: &str) {
+fn sandbox_outdated(
+    svc: &Services,
+    feature: &RemoteFeature,
+    link: &dyn GateLink,
+    machine_id: &str,
+) {
     if !feature.cloud.mark_lost(machine_id, Loss::Outdated) {
         return;
     }
@@ -458,11 +797,11 @@ fn sandbox_outdated(svc: &Services, feature: &RemoteFeature, shared: &Shared, ma
     // A prompt waiting for the link fails with this refusal. Ending the
     // agents here would close their transport first, and a prompt closed
     // before any output is silently redriven instead of told.
-    shared.refuse_turns(&outdated_turn_error());
-    shared.drop_stops();
+    link.refuse_turns(&outdated_turn_error());
+    link.drop_stops();
     let svc = svc.clone();
     let machine_id = machine_id.to_owned();
-    tokio::spawn(async move {
+    crate::spawn_until_closed(svc.clone(), async move {
         let Ok(feature) = super::feature(&svc) else {
             return;
         };
@@ -520,7 +859,7 @@ pub(crate) async fn pause(
     }
     let node = feature.running_node(machine_id);
     if let Some(node) = &node {
-        let turns = node.shared_ref().agents.turns_in_flight();
+        let turns = node.turns_in_flight();
         if turns > 0 {
             return Err(crate::methods::in_use(&row.name, turns));
         }
@@ -529,7 +868,7 @@ pub(crate) async fn pause(
     // and a dial in flight is dropped when it binds.
     feature.cloud.park(machine_id);
     if let Some(node) = &node {
-        node.shared_ref().close_link();
+        node.close_link();
     }
     feature.cloud.count_pause(machine_id);
     set_state(svc, feature, machine_id, CloudSandboxState::Pausing).await;
@@ -564,8 +903,8 @@ pub(crate) async fn pause(
             feature.cloud.touch(machine_id);
             set_state(svc, feature, machine_id, CloudSandboxState::Running).await;
             if let Some(node) = &node {
-                if node.shared_ref().link_wanted() {
-                    node.shared_ref().wake();
+                if node.link_wanted() {
+                    node.wake();
                 }
             }
             Err(config::to_error(
@@ -591,7 +930,7 @@ async fn disk_resumed(svc: &Services, feature: &RemoteFeature, machine_id: &str)
             // an agent the machine does not know.
             if let Some(node) = feature.running_node(machine_id) {
                 let ids: Vec<_> = agents.into_iter().map(|agent| agent.agent_id).collect();
-                node.shared_ref().processes_lost(
+                node.processes_lost(
                     &ids,
                     &format!(
                         "transport closed: {}",
@@ -669,25 +1008,57 @@ pub(crate) fn spawn_supervisor(svc: &Services) {
         return;
     }
     let svc = svc.clone();
+    let running = RunningFlag::set(&feature.cloud.supervisor_running);
     intent_core::spawn_daemon(async move {
-        if let Err(error) = config::migrate(&svc).await {
-            tracing::warn!(%error, "cloud machines: could not migrate the saved E2B provider");
-        }
-        if svc.workspace_homes() {
-            super::home::reset_after_restart(&svc).await;
-        }
-        let mut last_reap: Option<Instant> = None;
-        loop {
-            let clock = Clock::current();
-            tokio::time::sleep(clock.tick()).await;
-            let Ok(feature) = super::feature(&svc) else {
-                return;
-            };
-            if let Err(error) = tick(&svc, feature, clock, &mut last_reap).await {
-                tracing::debug!(%error, "cloud machines: lifecycle check failed");
-            }
+        let _running = running;
+        // A fenced tenant's links close: its supervisor ends with them,
+        // mid-check included, so it makes no more E2B calls.
+        let Ok(feature) = super::feature(&svc) else {
+            return;
+        };
+        let _task = crate::BackgroundTask::of(feature);
+        tokio::select! {
+            () = feature.closed() => {}
+            () = supervise(&svc) => {}
         }
     });
+}
+
+/// `true` while held.
+struct RunningFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl RunningFlag {
+    fn set(flag: &Arc<std::sync::atomic::AtomicBool>) -> Self {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self(flag.clone())
+    }
+}
+
+impl Drop for RunningFlag {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The supervisor's work: one-time startup steps, then a check every tick.
+async fn supervise(svc: &Services) {
+    if let Err(error) = config::migrate(svc).await {
+        tracing::warn!(%error, "cloud machines: could not migrate the saved E2B provider");
+    }
+    if svc.workspace_homes() {
+        super::home::reset_after_restart(svc).await;
+    }
+    let mut last_reap: Option<Instant> = None;
+    loop {
+        let clock = Clock::current();
+        tokio::time::sleep(clock.tick()).await;
+        let Ok(feature) = super::feature(svc) else {
+            return;
+        };
+        if let Err(error) = tick(svc, feature, clock, &mut last_reap).await {
+            tracing::debug!(%error, "cloud machines: lifecycle check failed");
+        }
+    }
 }
 
 /// One check of every cloud machine, and the reaper when due, per E2B
@@ -766,11 +1137,12 @@ async fn check(
     let settled = !feature.cloud.in_transition(&row.id);
     match cloud.state {
         CloudSandboxState::Running => {
-            let busy = node.as_ref().is_some_and(|node| node.shared_ref().busy());
-            let last_active = node.as_ref().map(|node| node.shared_ref().last_activity());
+            let busy = node.as_ref().is_some_and(|node| node.busy());
+            let last_active = node.as_ref().map(|node| node.last_activity());
             let activity = feature.cloud.activity(&row.id, busy, last_active);
             // A provider without a lease has nothing to renew: only the
-            // idle pause below stops it. Only E2B caps a continuous run.
+            // idle pause below stops it. E2B caps a continuous run; Vercel
+            // refuses a renewal past its session cap.
             let lease = client.has_lease();
             if lease
                 && activity
@@ -788,8 +1160,8 @@ async fn check(
                 return;
             }
             let idle = activity.last_busy.elapsed() >= clock.minutes(saved.idle_pause_minutes);
-            let capped = client.caps_run()
-                && since(cloud.running_since.as_deref()) >= clock.minutes(RUN_CAP_MINUTES);
+            let capped = activity.capped
+                || (client.caps_run() && since(cloud.running_since.as_deref()) >= clock.run_cap());
             if idle || capped {
                 spawn_pause(
                     svc,
@@ -805,17 +1177,34 @@ async fn check(
                 spawn_kill(svc, feature, client, row);
             }
         }
-        // A transition a backend restart cut: finish it.
-        CloudSandboxState::Pausing if settled => {
-            spawn_pause(svc, client, &row.id, PauseFor::Restart);
-        }
-        CloudSandboxState::Resuming if settled => {
-            feature.cloud.park(&row.id);
-            set_state(svc, feature, &row.id, CloudSandboxState::Paused).await;
+        // A transition a backend restart cut: finish it. `row` was read
+        // before this check, so a pause or resume may have ended since:
+        // act only on the state read again under the transition lock.
+        CloudSandboxState::Pausing | CloudSandboxState::Resuming if settled => {
+            let Some(transition) = feature.cloud.try_transition(&row.id) else {
+                return;
+            };
+            match current_state(svc, &row.id).await {
+                Some(CloudSandboxState::Pausing) => {
+                    drop(transition);
+                    spawn_pause(svc, client, &row.id, PauseFor::Restart);
+                }
+                Some(CloudSandboxState::Resuming) => {
+                    feature.cloud.park(&row.id);
+                    set_state(svc, feature, &row.id, CloudSandboxState::Paused).await;
+                }
+                _ => {}
+            }
         }
         CloudSandboxState::Stopping if settled => spawn_kill(svc, feature, client, row),
         CloudSandboxState::Pausing | CloudSandboxState::Resuming | CloudSandboxState::Stopping => {}
     }
+}
+
+/// Machine `machine_id`'s sandbox state as stored now.
+async fn current_state(svc: &Services, machine_id: &str) -> Option<CloudSandboxState> {
+    let row = svc.store().get_exposed_machine(machine_id).await.ok()??;
+    row.cloud.map(|cloud| cloud.state)
 }
 
 /// Keep the sandbox's timeout ahead.
@@ -831,6 +1220,13 @@ async fn renew(
         .await
     {
         Ok(()) => feature.cloud.renewed(&row.id),
+        // The session cannot outlive the provider's cap: a planned pause
+        // and resume at the next idle moment starts a new one.
+        Err(error) if error.kind() == CloudErrorKind::SessionCap => {
+            tracing::info!(machine = %row.id, "cloud machine: the session reached the provider's cap; pausing and resuming when idle");
+            feature.cloud.renewed(&row.id);
+            feature.cloud.cap(&row.id);
+        }
         Err(error) if error.is_not_found() => match lookup(svc, client, cloud).await {
             // E2B paused it itself (its timeout ran out while this backend
             // was away): a demand resumes it.
@@ -867,11 +1263,11 @@ fn spawn_pause(svc: &Services, client: &Provider, machine_id: &str, why: PauseFo
     let idle_since = super::feature(svc)
         .ok()
         .and_then(|feature| feature.running_node(machine_id))
-        .map(|node| node.shared_ref().last_activity());
+        .map(|node| node.last_activity());
     let svc = svc.clone();
     let client = client.clone();
     let machine_id = machine_id.to_owned();
-    tokio::spawn(async move {
+    crate::spawn_until_closed(svc.clone(), async move {
         let Ok(feature) = super::feature(&svc) else {
             return;
         };
@@ -893,7 +1289,7 @@ fn spawn_pause(svc: &Services, client: &Provider, machine_id: &str, why: PauseFo
         }
         if why == PauseFor::Cap {
             if let Some(node) = feature.running_node(&machine_id) {
-                if node.shared_ref().link_wanted() {
+                if node.link_wanted() {
                     tracing::info!(machine = %machine_id, "cloud machine: planned pause before the run cap; resuming");
                     if let Err(error) = node.connect().await {
                         tracing::warn!(machine = %machine_id, %error, "cloud machine: could not resume after the planned pause");
@@ -909,7 +1305,7 @@ fn spawn_pause(svc: &Services, client: &Provider, machine_id: &str, why: PauseFo
 const USE_WAIT: Duration = Duration::from_secs(5);
 
 /// An idle pause. It holds its machine's use gate exclusively
-/// ([`crate::connector::Shared::quiesce`]): the uses in flight (home calls,
+/// ([`intent_node_connections::MachineLifecycle::quiesce`]): the uses in flight (home calls,
 /// terminal and script opens, turns) end first, and new ones wait until the
 /// link is closed, then dial, which resumes the sandbox. Under the gate it
 /// checks the sandbox is still idle (nothing busy, no activity since the
@@ -926,15 +1322,15 @@ async fn idle_pause(
     // Held until the pause ends: new uses wait for it.
     let mut quiet = None;
     if let Some(node) = &node {
-        quiet = node.shared_ref().quiesce(USE_WAIT).await;
+        quiet = node.quiesce(USE_WAIT).await;
         if quiet.is_none() {
             feature.cloud.touch(machine_id);
             return Err(Error::Internal("the sandbox kept being used".into()));
         }
     }
-    let used = node.as_ref().is_some_and(|node| {
-        node.shared_ref().busy() || Some(node.shared_ref().last_activity()) != idle_since
-    });
+    let used = node
+        .as_ref()
+        .is_some_and(|node| node.busy() || Some(node.last_activity()) != idle_since);
     if used {
         feature.cloud.touch(machine_id);
         return Err(Error::Internal("the sandbox is in use".into()));
@@ -998,7 +1394,7 @@ fn spawn_kill(svc: &Services, feature: &RemoteFeature, client: &Provider, row: &
     let svc = svc.clone();
     let client = client.clone();
     let row = row.clone();
-    tokio::spawn(async move {
+    crate::spawn_until_closed(svc.clone(), async move {
         let Ok(feature) = super::feature(&svc) else {
             return;
         };

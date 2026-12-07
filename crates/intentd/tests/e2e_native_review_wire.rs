@@ -156,7 +156,9 @@ impl FixtureMetadata {
             host: intent_transport::host_env::detect_host_environment(),
             has_display: intent_transport::host_env::detect_has_display(),
             started: std::time::Instant::now(),
-            process: std::sync::Mutex::new(sysinfo::System::new()),
+            process: std::sync::Mutex::new(
+                sysinfo::System::new().expect("sysinfo supports this host"),
+            ),
             pid: sysinfo::get_current_pid().unwrap(),
             dir,
             token,
@@ -208,6 +210,7 @@ impl FixtureMetadata {
             device_kind: self.host.device_kind.clone(),
             hardware_model: self.host.hardware_model.clone(),
             cpu_percent: process.cpu_usage(),
+            load_average: None,
             memory_bytes: process.memory(),
             child_processes: None,
             child_memory_bytes: None,
@@ -225,6 +228,7 @@ impl FixtureMetadata {
             update_supported: false,
             idle_update_check: intent_transport::IdleUpdateCheckStatus::default(),
             remote_links: None,
+            workload_containment: None,
         }
     }
     fn unsupported(&self) {

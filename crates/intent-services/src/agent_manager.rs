@@ -62,7 +62,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::agent_ops::{
-    new_message_id, user_message_blocks, DrainingGuard, QueuedMessage, RecoverySendClaim,
+    new_message_id, user_message_blocks, DrainingGuard, QueuePop, QueuedMessage, RecoverySendClaim,
     MAX_MESSAGE_ID_LEN,
 };
 use crate::agent_session::{
@@ -106,8 +106,16 @@ impl OriginalTurn {
     }
 }
 
+pub(crate) mod auto_compact;
+pub(crate) mod compaction;
 mod monitor_wake;
 mod repository_origin;
+mod steer;
+mod turn_lifecycle;
+#[cfg(test)]
+mod turn_schedule;
+pub(crate) use turn_lifecycle::TurnAdmission;
+use turn_lifecycle::{RetryOwnership, TurnSlots};
 pub(crate) mod scratch_adapter;
 use crate::repository_admission::lifecycle::physical_owner::RepositoryCreationIntent;
 pub(crate) use monitor_wake::QueuedMonitorTurn;
@@ -188,6 +196,23 @@ use crate::harness::v1::DEQUEUE_WAIT_NOTE_PREFIX;
 /// (no [SYSTEM NOTE], no `queueInfo` stamp). Waits at/above the threshold are
 /// annotated unchanged (PROTOCOL §5.5).
 const DEQUEUE_WAIT_ANNOTATION_MIN_MS: i128 = 5_000;
+
+/// The section a remote workspace agent's instructions end with unless it
+/// works in the workspace home's checkout: the app reads
+/// `intent://local/file/` links from the workspace's own checkout, and the
+/// agent's work reaches it only as git refs (intent-hq/intent#10853).
+pub(crate) const REMOTE_FILES_NOTICE: &str = "## Files on this machine\n\n\
+You run on another machine. The user's app reads workspace files from the workspace's \
+own checkout, not from yours, and your changes reach it only as git refs. This replaces \
+the guidance above on app file links and media embeds for files you create or change: \
+`intent://local/file/...` links to them do not open in the app, or open an older \
+version, and media shows \"Media could not load.\" To share any file you create or change \
+(images, videos, PDFs, reports, archives, or binaries), call \
+`ws.file.publish({ path, originalName?, mimeType? })` and use the returned `markdownLink` \
+or `url` — it transfers the file directly from your checkout to the workspace asset store \
+without base64 encoding and stays viewable after this machine or sandbox stops. \
+For generated base64 media bytes not on disk, `ws.note.saveAsset({ data, mimeType, originalName? })` \
+also works. Put prose the user must read in a note or in chat.";
 
 /// Transcript text of the `auto_unarchived` system row persisted when a turn
 /// start auto-unarchives an archived workspace (spec Contract wording).
@@ -538,6 +563,28 @@ const SESSION_CANCEL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// an unrelated cancel much later.
 const STALE_CANCEL_WINDOW: Duration = Duration::from_secs(60);
 
+/// The placeholder session id a remote agent's turns run under; its
+/// runtime ignores it, and no ACP session id is stored for it.
+fn remote_session_id(agent_id: &AgentId) -> String {
+    format!("remote:{agent_id}")
+}
+
+/// What a cancel can reach for an agent, read from its live runtime handle
+/// (never from the stored `acpSessionId`, which not every runtime kind has).
+enum LiveCancel {
+    /// No runtime is installed: nothing runs to cancel.
+    NoRuntime,
+    /// A runtime is installed, but no turn's session was started on it yet.
+    NoSession,
+    /// The live runtime and the session its turns prompt on.
+    Session {
+        runtime: Arc<runtime::Runtime<'static>>,
+        notifications: Arc<TokioMutex<mpsc::UnboundedReceiver<IncomingNotification>>>,
+        repository_origin: Arc<RepositoryOrigin>,
+        session_id: String,
+    },
+}
+
 /// Settle a hung `session/prompt` after the idle timeout WITHOUT killing the
 /// child: send `session/cancel` so the agent resolves/abandons the hung turn
 /// server-side (its in-flight prompt already had its client-side pending-map
@@ -703,6 +750,31 @@ pub struct TurnOptions {
     /// failure needs: replace only the oversized entries with a recovery
     /// marker and keep the small siblings intact (intent-hq/intent#4703).
     pub(crate) flushed_entries: Option<Vec<QueuedMessage>>,
+    /// The delivery claim (a completion watch's or delegation group's
+    /// lease) a parent wake is sent under: the write that makes the wake
+    /// durable (its transcript row, or its queue row) guards the claim's
+    /// lease, so a claim lost before it fails the send with
+    /// `Error::LeaseLost` and writes nothing. [`AgentManager::send_message`]
+    /// takes it out of the options, so no worker or requeue carries it.
+    pub(crate) delivery_claim: Option<DeliveryClaim>,
+    /// Set only on an `agent.compact` turn (intent-hq/intent#10787): the
+    /// bare `/compact` prompt, with no envelope, user row or completion.
+    pub(crate) compaction: Option<Arc<compaction::CompactionTurn>>,
+}
+
+/// A delivery claim shared with the wake send it guards; see
+/// [`TurnOptions::delivery_claim`].
+#[derive(Clone)]
+pub(crate) struct DeliveryClaim(pub(crate) Arc<intent_store::LeaseKeeper>);
+
+impl std::fmt::Debug for DeliveryClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeliveryClaim")
+            .field("scope", &self.0.scope())
+            .field("key", &self.0.key())
+            .field("token", &self.0.token())
+            .finish()
+    }
 }
 
 impl TurnOptions {
@@ -856,10 +928,47 @@ const DEFAULT_PROCESS_CAP: usize = 8;
 /// cap while high-RAM machines are not artificially throttled (for exact byte
 /// counts: 16 GB → 8, 32 GB → 24, 64 GB → 56, ≥108 GB → 100; Linux `MemTotal`
 /// runs slightly below nominal RAM, so a nominal 16 GB box may compute 7).
+///
+/// Below [`SMALL_HOST_BYTES`] the small-host cap applies when it is lower
+/// (intent-hq/intent#9809): a 4 GB host gets 2 slots, not 4.
 #[must_use]
 pub fn compute_process_cap(total_memory_bytes: u64) -> usize {
     let budget_gb = total_memory_bytes.saturating_sub(8 * GB) / GB;
-    budget_gb.clamp(4, 100) as usize
+    let today = budget_gb.clamp(4, 100) as usize;
+    match small_host_reserve_bytes(total_memory_bytes) {
+        Some(reserve) => {
+            let small = (total_memory_bytes.saturating_sub(reserve) / GB).clamp(2, 100) as usize;
+            today.min(small)
+        }
+        None => today,
+    }
+}
+
+/// Hosts with less RAM than this get the small-host defaults
+/// (intent-hq/intent#9809); at or above it every auto value is unchanged.
+pub const SMALL_HOST_BYTES: u64 = 12 * GB;
+
+/// The OS/other-apps reserve of a small host, `clamp(total / 2, 1 GiB,
+/// 8 GiB)`; `None` at or above [`SMALL_HOST_BYTES`] and for an unknown (`0`)
+/// total, where the fixed 8 GB reserve applies. Every small-host value is
+/// combined with today's by `min`, so it can only lower a default.
+#[must_use]
+pub fn small_host_reserve_bytes(total_memory_bytes: u64) -> Option<u64> {
+    (total_memory_bytes > 0 && total_memory_bytes < SMALL_HOST_BYTES)
+        .then(|| (total_memory_bytes / 2).clamp(GB, 8 * GB))
+}
+
+/// Host headroom [`budget_admits`] defends on a host with
+/// `total_memory_bytes` of RAM: [`HOST_MEMORY_RESERVE_BYTES`], or on a small
+/// host its own reserve plus one provisional agent when that is lower. An
+/// unknown total keeps the fixed reserve.
+#[must_use]
+pub fn host_memory_reserve_bytes(total_memory_bytes: Option<u64>) -> u64 {
+    total_memory_bytes
+        .and_then(small_host_reserve_bytes)
+        .map_or(HOST_MEMORY_RESERVE_BYTES, |reserve| {
+            HOST_MEMORY_RESERVE_BYTES.min(reserve + PROVISIONAL_AGENT_BYTES)
+        })
 }
 
 /// Aggregate memory budget recommended for `total_memory_bytes` (monorepo#2063).
@@ -883,9 +992,17 @@ pub fn compute_process_cap(total_memory_bytes: u64) -> usize {
 /// browsers started through `ws.script` / `host.exec` included, with shared
 /// pages double-counted — so on a large host it crosses this number while
 /// tens of gigabytes are still free.
+///
+/// Below [`SMALL_HOST_BYTES`] the small-host budget, `max((total − reserve) /
+/// 2, 512 MiB)`, applies when it is lower (intent-hq/intent#9809): today's
+/// 4 GB floor is the whole of a 4 GB host.
 #[must_use]
 pub fn recommended_memory_budget_bytes(total_memory_bytes: u64) -> u64 {
-    (total_memory_bytes.saturating_sub(8 * GB) / 2).max(4 * GB)
+    let today = (total_memory_bytes.saturating_sub(8 * GB) / 2).max(4 * GB);
+    match small_host_reserve_bytes(total_memory_bytes) {
+        Some(reserve) => today.min((total_memory_bytes.saturating_sub(reserve) / 2).max(GB / 2)),
+        None => today,
+    }
 }
 
 /// Best-effort process cap from detected system RAM, falling back to
@@ -1001,6 +1118,8 @@ struct ProcessEntry {
     last_active_ms: u64,
     is_active: bool,
     kill: KillFn,
+    /// Runs on a machine, not on this host.
+    remote: bool,
 }
 
 #[derive(Default)]
@@ -1162,6 +1281,21 @@ fn idle_older_than(
         .into_iter()
         .map(|(id, _, kill)| (id, kill))
         .collect()
+}
+
+/// Whether a local spawn is parked in the admission queue.
+fn has_live_waiter(inner: &RegistryInner) -> bool {
+    inner.wait_queue.iter().any(|(_, tx, _)| !tx.is_closed())
+}
+
+/// What evicting `id` frees for the budget: its attributed subtree, never
+/// less than the provisional cost `deregister` credits.
+fn attributed_bytes(samples: &HashMap<AgentId, u64>, id: &AgentId) -> u64 {
+    samples
+        .get(id)
+        .copied()
+        .unwrap_or(0)
+        .max(PROVISIONAL_AGENT_BYTES)
 }
 
 /// Idle entries ordered for the budget drain (monorepo#2063 level 2): largest
@@ -1328,32 +1462,17 @@ impl BusEventSink {
             additions: summary.as_ref().map_or(0, |s| s.additions),
             deletions: summary.as_ref().map_or(0, |s| s.deletions),
         };
-        let attributed_agent = change.agent_id.clone();
-        let (lines_added, lines_deleted) =
-            match crate::file_tracking::track_change(store, change).await {
-                Ok(delta) => delta,
-                Err(e) => {
-                    tracing::warn!(error = %e, "file-tracking: track_change failed");
-                    return;
-                }
-            };
+        if let Err(e) = crate::file_tracking::track_change(store, change).await {
+            tracing::warn!(error = %e, "file-tracking: track_change failed");
+            return;
+        }
         // Recompute the durable line-change aggregates so the metrics.* reads
         // (§17.5) reflect this edit. Best-effort: attribution is already recorded.
         if let Err(e) = crate::metrics::recompute(store, &workspace_id).await {
             tracing::warn!(error = %e, "metrics: recompute failed");
         }
-        // Global usage-stats (D5): fold the attributed lines-changed delta into
-        // the current `usage_stats_hourly` bucket under the acting agent's
-        // normalized model. Independent of the clearable metrics aggregates
-        // above. Best-effort inside.
-        crate::usage_stats::record_lines_changed(
-            store,
-            &workspace_id,
-            attributed_agent.as_deref(),
-            lines_added,
-            lines_deleted,
-        )
-        .await;
+        // No usage-stats lines here: the edit tool call's `diff` content
+        // already counts them at turn end (§5.36).
     }
 }
 
@@ -1495,6 +1614,7 @@ pub const HOST_MEMORY_RESERVE_BYTES: u64 = 8 * GB + PROVISIONAL_AGENT_BYTES;
 /// An installed aggregate memory budget (monorepo#2063).
 struct MemoryBudget {
     budget_bytes: u64,
+    host_reserve_bytes: u64,
     probe: Arc<dyn TreeMemoryProbe>,
 }
 
@@ -1587,7 +1707,7 @@ fn charged_bytes(sampled: u64, pending: i64) -> u64 {
 ///
 /// Otherwise the budget denies only when the tree is over budget **and** the
 /// host is actually short: `available_memory` below
-/// [`HOST_MEMORY_RESERVE_BYTES`]. An over-budget tree with ample host headroom
+/// `host_reserve_bytes` ([`host_memory_reserve_bytes`]). An over-budget tree with ample host headroom
 /// admits — the tree sums RSS of every descendant, dev servers and test runs
 /// included, and crossed a 63 GB budget with 63 GB still available. `None`
 /// (probe does not measure host memory) keeps the tree-only criterion.
@@ -1596,10 +1716,11 @@ fn budget_admits(
     budget_bytes: u64,
     live: usize,
     available_memory: Option<u64>,
+    host_reserve_bytes: u64,
 ) -> bool {
     live == 0
         || charged < budget_bytes
-        || available_memory.is_some_and(|available| available >= HOST_MEMORY_RESERVE_BYTES)
+        || available_memory.is_some_and(|available| available >= host_reserve_bytes)
 }
 
 impl ProcessRegistry {
@@ -1634,6 +1755,9 @@ impl ProcessRegistry {
         self.memory
             .set(MemoryBudget {
                 budget_bytes,
+                host_reserve_bytes: host_memory_reserve_bytes(
+                    crate::settings::host_total_memory_bytes(),
+                ),
                 probe,
             })
             .is_ok()
@@ -1667,6 +1791,7 @@ impl ProcessRegistry {
             budget.budget_bytes,
             inner.entries.len(),
             available_memory,
+            budget.host_reserve_bytes,
         ))
         .then_some(BudgetDenial {
             charged,
@@ -1765,6 +1890,22 @@ impl ProcessRegistry {
         self.inner.lock().unwrap().entries.len()
     }
 
+    /// Number of registered processes running on this host: [`Self::size`]
+    /// without the agents on machines.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
+    pub fn local_size(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .filter(|entry| !entry.remote)
+            .count()
+    }
+
     /// Whether `agent_id` is currently registered.
     #[cfg(test)]
     pub(crate) fn is_registered(&self, agent_id: &AgentId) -> bool {
@@ -1778,20 +1919,156 @@ impl ProcessRegistry {
     ///
     /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
     pub fn register(&self, agent_id: AgentId, kill: KillFn) {
+        self.insert_idle(agent_id, kill, false);
+    }
+
+    /// [`Self::register`] for an agent running on a machine.
+    pub(crate) fn register_remote(&self, agent_id: AgentId, kill: KillFn) {
+        self.insert_idle(agent_id, kill, true);
+    }
+
+    fn insert_idle(&self, agent_id: AgentId, kill: KillFn, remote: bool) {
         self.inner.lock().unwrap().entries.insert(
             agent_id,
             ProcessEntry {
                 last_active_ms: now_ms(),
                 is_active: false,
                 kill,
+                remote,
             },
         );
     }
 
+    /// What a backend needs to predict [`Self::reclaim_for_remote`] and
+    /// [`Self::try_admit`]: the idle processes a remote launch may take back,
+    /// and whether the host is short of its reserve (the budget denies only
+    /// then; `None` without a budget or a sample). Busy and remote entries
+    /// are never reclaimable, and nothing is while a local spawn is queued.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
+    pub fn remote_capacity_facts(&self) -> (u32, Option<bool>) {
+        let idle = {
+            let inner = self.inner.lock().unwrap();
+            if has_live_waiter(&inner) {
+                0
+            } else {
+                inner.entries.values().filter(|e| !e.is_active).count()
+            }
+        };
+        let short = self.memory.get().and_then(|budget| {
+            let sample = budget.probe.sample()?;
+            Some(
+                sample
+                    .available_memory
+                    .is_none_or(|available| available < budget.host_reserve_bytes),
+            )
+        });
+        (u32::try_from(idle).unwrap_or(u32::MAX), short)
+    }
+
+    /// Make room for a remote (executor) launch the way [`Self::acquire`]
+    /// does for a local spawn: while the slot cap or the memory budget would
+    /// deny it, evict an idle process (same claim-before-kill contract and
+    /// re-validation). For the slot cap the LRU one goes; for the budget the
+    /// largest attributed one, credited at its attributed size, and only when
+    /// the idle processes together could clear the overshoot, so a launch
+    /// that would be refused anyway kills nothing. Never queues: when nothing
+    /// idle can be claimed it returns, and [`Self::try_admit`] refuses.
+    /// Admitted remote entries are always active, so they are never
+    /// candidates, and a queued local spawn keeps its priority: nothing is
+    /// taken back while one waits.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
+    pub async fn reclaim_for_remote<C, R>(&self, try_claim: C, release: R)
+    where
+        C: Fn(&AgentId) -> bool,
+        R: Fn(&AgentId),
+    {
+        loop {
+            let (candidates, reason, samples) = {
+                let mut inner = self.inner.lock().unwrap();
+                if has_live_waiter(&inner) {
+                    return;
+                }
+                if let Some(denial) = self.budget_denies(&mut inner) {
+                    let samples = self
+                        .memory
+                        .get()
+                        .map(|b| b.probe.agent_samples())
+                        .unwrap_or_default();
+                    let candidates = idle_largest_first(&inner, &samples, self.keep_alive.as_ref());
+                    let reclaimable: u64 = candidates
+                        .iter()
+                        .map(|(id, _)| attributed_bytes(&samples, id))
+                        .sum();
+                    let budget = self.memory.get().map_or(0, |b| b.budget_bytes);
+                    if denial.charged.saturating_sub(reclaimable) >= budget {
+                        return;
+                    }
+                    (candidates, REASON_MEMORY_BUDGET, samples)
+                } else if inner.entries.len() >= self.cap {
+                    (
+                        lru_idle_ordered(&inner, None, self.keep_alive.as_ref()),
+                        REASON_SLOTS,
+                        HashMap::new(),
+                    )
+                } else {
+                    return;
+                }
+            };
+            let mut evicted_one = false;
+            for (id, kill) in candidates {
+                if !try_claim(&id) {
+                    continue;
+                }
+                let guard = ClaimGuard {
+                    release: &release,
+                    id: Some(&id),
+                };
+                let still_idle = {
+                    let inner = self.inner.lock().unwrap();
+                    inner.entries.get(&id).is_some_and(|e| !e.is_active)
+                };
+                if !still_idle {
+                    drop(guard);
+                    continue;
+                }
+                let used = self.size();
+                tracing::info!(
+                    evicted = %id,
+                    used = used,
+                    cap = self.cap,
+                    reason = reason,
+                    "process registry: LRU idle process evicted for a remote launch"
+                );
+                if let Some(ref f) = self.event_fn {
+                    let fut = f(&id, "agent:process:evicted", used, self.cap, reason);
+                    let _ = self.event_tasks.spawn_draining(fut);
+                }
+                kill().await;
+                self.deregister(&id);
+                self.budget_credit_extra_bytes(
+                    attributed_bytes(&samples, &id).saturating_sub(PROVISIONAL_AGENT_BYTES),
+                );
+                drop(guard);
+                evicted_one = true;
+                break;
+            }
+            if !evicted_one {
+                return;
+            }
+        }
+    }
+
     /// Admit a remote (executor) agent against the same slot cap and memory
     /// budget as local spawns, or refuse it at once: a remote launch is never
-    /// queued and never evicts a local process, so the backend's model decides
-    /// what to do next. The admitted entry is marked active, so no local spawn
+    /// queued, so the backend's model decides what to do next. It does not
+    /// evict either; [`Self::reclaim_for_remote`], run first, takes back idle
+    /// local processes. The admitted entry is marked active, so no local spawn
     /// or reap evicts it; [`Self::deregister`] releases it. The budget's
     /// refusal wins when both limits bind, as in [`Self::acquire`].
     ///
@@ -1831,6 +2108,7 @@ impl ProcessRegistry {
                 last_active_ms: now_ms(),
                 is_active: true,
                 kill,
+                remote: false,
             },
         );
         Ok(())
@@ -2092,7 +2370,7 @@ impl ProcessRegistry {
                             charged_memory_bytes = denial.charged,
                             budget_bytes = self.memory.get().map(|b| b.budget_bytes),
                             host_available_memory_bytes = denial.available_memory,
-                            host_memory_reserve_bytes = HOST_MEMORY_RESERVE_BYTES,
+                            host_memory_reserve_bytes = self.memory.get().map(|b| b.host_reserve_bytes),
                             "process registry: spawn queued (aggregate memory budget)"
                         );
                     } else {
@@ -2280,7 +2558,7 @@ impl ProcessRegistry {
                             charged_memory_bytes = denial.charged,
                             budget_bytes = self.memory.get().map(|b| b.budget_bytes),
                             host_available_memory_bytes = denial.available_memory,
-                            host_memory_reserve_bytes = HOST_MEMORY_RESERVE_BYTES,
+                            host_memory_reserve_bytes = self.memory.get().map(|b| b.host_reserve_bytes),
                             "process registry: turn start queued (aggregate memory budget)"
                         );
                         if let Some(ref f) = self.event_fn {
@@ -2870,6 +3148,9 @@ struct AgentHandle {
     /// The per-agent idle-notification listener (monorepo#855), installed by
     /// `create_agent` after the handle lands; aborted when the handle drops.
     wake_listener: Option<JoinHandle<()>>,
+    /// The steer route of this child's handshake (PROTOCOL §5.5, agent
+    /// steer); dropping the handle clears it and reports `steerable: false`.
+    steer_lease: Option<crate::agent_steer::SteerLease>,
 }
 
 #[cfg(test)]
@@ -2946,9 +3227,9 @@ impl Drop for TeardownFence {
 /// prompt worker owns the slot and its receiver); `ReapClaimed` lost to the
 /// idle-reap sweep holding the agent mid-kill (monorepo#2118) — nobody owns
 /// the slot, the handle is being torn down, so no work may be handed to it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum TryBeginOutcome {
-    Started(TurnAdmission),
+    Started(TurnSlotClaim),
     Busy,
     ReapClaimed,
     /// The claim won, but the workspace is Retired and its revive failed:
@@ -2956,10 +3237,95 @@ enum TryBeginOutcome {
     ReviveFailed,
 }
 
-/// Identity of a claimed slot. Teardown invalidates it, so an admitted send
-/// cannot register a worker against a later claim after retirement/restore.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TurnAdmission(usize);
+/// A claimed in-flight slot that no running turn owns yet. Every claim is
+/// handed out as this guard: dropping it without [`Self::hand_off`] (a caller
+/// cancelled between the claim and the worker spawn) releases the slot and
+/// re-checks the queue, so no caller can leave the agent busy with no turn
+/// (intent-hq/intent#9927, intent-hq/intent#9985).
+#[must_use = "dropping an unhanded claim releases the slot"]
+pub(crate) struct TurnSlotClaim {
+    manager: Arc<AgentManager>,
+    agent_id: AgentId,
+    workspace_id: WorkspaceId,
+    admission: TurnAdmission,
+    armed: bool,
+    /// Whether the drop-release persists `RuntimeIdle`. Off once a release
+    /// that keeps the persisted status (`Error`) has started.
+    persist_idle: bool,
+}
+
+impl TurnSlotClaim {
+    pub(crate) fn admission(&self) -> TurnAdmission {
+        self.admission
+    }
+
+    /// Give the slot to its next owner: a spawned worker, the running worker
+    /// itself, retirement teardown, or a release that already ran.
+    pub(crate) fn hand_off(mut self) -> TurnAdmission {
+        self.armed = false;
+        self.admission
+    }
+
+    /// Release the slot without starting a turn. A cancellation during the
+    /// release still completes it from `Drop`.
+    pub(crate) async fn release(mut self, persist_idle: bool) {
+        self.persist_idle = persist_idle;
+        self.manager
+            .finish_admission(&self.agent_id, self.admission, persist_idle)
+            .await;
+        self.armed = false;
+    }
+}
+
+#[cfg(test)]
+impl TurnSlotClaim {
+    /// An unarmed copy, so a test can replay a stale claim.
+    fn duplicate_for_test(&self) -> Self {
+        Self {
+            manager: self.manager.clone(),
+            agent_id: self.agent_id.clone(),
+            workspace_id: self.workspace_id.clone(),
+            admission: self.admission,
+            armed: false,
+            persist_idle: self.persist_idle,
+        }
+    }
+}
+
+impl std::fmt::Debug for TurnSlotClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnSlotClaim")
+            .field("agent_id", &self.agent_id)
+            .field("admission", &self.admission)
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for TurnSlotClaim {
+    fn drop(&mut self) {
+        if !self.armed || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        // `Drop` is sync and the release takes the turn-start gate, so it
+        // runs as a small detached task. `finish_admission` releases only
+        // while this claim still owns the slot.
+        let manager = self.manager.clone();
+        let agent_id = self.agent_id.clone();
+        let workspace_id = self.workspace_id.clone();
+        let (admission, persist_idle) = (self.admission, self.persist_idle);
+        tracing::debug!(agent = %agent_id, "releasing a turn slot claim dropped before its turn started");
+        drop(intent_core::spawn_daemon(async move {
+            manager
+                .finish_admission(&agent_id, admission, persist_idle)
+                .await;
+            manager
+                .redrive_parked_recovery_send(&agent_id, &workspace_id)
+                .await;
+            manager.try_drain_queue(agent_id, workspace_id).await;
+        }));
+    }
+}
 
 /// Why [`AgentManager::claim_slot_sync`] did not claim: the two
 /// [`TryBeginOutcome`] losses, or the caller's own claim precondition
@@ -2968,39 +3334,6 @@ enum SlotClaimLoss<E> {
     Busy,
     ReapClaimed,
     Refused(E),
-}
-
-/// Test seam for the lost-claim hand-back in
-/// [`AgentManager::send_queued_message_now`] (intent-hq/intent#4962): once
-/// armed, the hand-back sets `reached` after its queue-updated publish and
-/// parks until [`HandbackGate::resume`], so a test can act between the
-/// hand-back and the re-probe without depending on task scheduling.
-#[cfg(test)]
-#[derive(Default)]
-struct HandbackGate {
-    reached: std::sync::atomic::AtomicBool,
-    resume: tokio::sync::Notify,
-}
-
-/// Pause a claimed turn before startup side effects for retirement race tests.
-#[cfg(test)]
-#[derive(Default)]
-struct TurnStartPause {
-    reached: tokio::sync::Notify,
-    resume: tokio::sync::Notify,
-}
-
-#[cfg(test)]
-impl HandbackGate {
-    /// Whether the hand-back has landed (entry requeued, publish done).
-    fn reached(&self) -> bool {
-        self.reached.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// Let the parked hand-back continue into its re-probe.
-    fn resume(&self) {
-        self.resume.notify_one();
-    }
 }
 
 /// Central multiplexer over the ACP client + process registry (§6.8). Owns a
@@ -3037,16 +3370,16 @@ pub struct AgentManager {
     /// (STAB-50). The composition root wires `<data_dir>/chief-cwd`; `None`
     /// (tests / bare wiring) falls back to the temp dir.
     chief_cwd_root: Option<PathBuf>,
-    /// Agents with an in-flight turn loop (a worker is draining their stream).
-    /// `agent.sendMessage` consults this to flip a message to the queue while a
-    /// turn is mid-stream (the TS "queue while streaming" semantics).
-    busy: Arc<Mutex<HashSet<AgentId>>>,
-    // Lock order: admission_closed → retired/busy/stopping/workers. Never
-    // held across awaits; claims, worker registration, and closure serialize.
+    /// The in-flight slot of each agent with a turn (a worker is draining
+    /// its stream), the admission that holds it, and its turn worker.
+    /// `agent.sendMessage` consults it to flip a message to the queue while
+    /// a turn is mid-stream. Every release and worker abort names the
+    /// admission it targets (see `turn_lifecycle`).
+    slots: TurnSlots,
+    // Lock order: admission_closed → retired/slots/stopping. Never held
+    // across awaits; claims, worker registration, and closure serialize.
     admission_closed: Mutex<bool>,
     shutdown_retirement: Mutex<()>,
-    turn_admissions: Mutex<HashMap<AgentId, TurnAdmission>>,
-    next_admission: AtomicUsize,
     /// Claimed startup side effects must finish before retirement detaches.
     turn_start_gates: crate::agent_ops::TurnStartGates,
     active_discussion_turns: Mutex<HashMap<AgentId, String>>,
@@ -3073,9 +3406,6 @@ pub struct AgentManager {
     /// derived `WorkspaceActivity` (§9.9) even on the `stop` path, which only
     /// knows the agent id.
     agent_ws: Arc<Mutex<HashMap<AgentId, WorkspaceId>>>,
-    /// Abortable background turn workers, keyed by agent. `stop` aborts the
-    /// in-flight worker (interrupting the current stream).
-    workers: Arc<Mutex<HashMap<AgentId, JoinHandle<()>>>>,
     /// Workers whose slot is released but whose persistence tail is still live.
     finishing_workers: Mutex<Vec<JoinHandle<()>>>,
     /// Agents whose ACP session was recreated (the resume-impossible fallback in
@@ -3105,6 +3435,11 @@ pub struct AgentManager {
     /// prompt). Consumed by [`AgentManager::build_turn_prompt`] so the block
     /// fires exactly once per fresh session and re-fires after a recreate.
     prepend_pending: Arc<Mutex<HashSet<AgentId>>>,
+    /// Assistant agents whose current provider session already got the app
+    /// guide's rules and section list; their later turns get a one-line
+    /// pointer (intent-hq/intent#10785). Cleared with a fresh session or a
+    /// teardown, so the next session gets the list again.
+    guide_index_sent: Arc<Mutex<HashSet<AgentId>>>,
     /// When the daemon last wrote `session/cancel` for each agent (the
     /// keep-alive interrupt and the idle-timeout settle). ACP cancels are
     /// notifications the adapter may apply late, after the NEXT prompt has
@@ -3193,11 +3528,11 @@ pub struct AgentManager {
     /// User-retired sessions remain fenced until explicit restore. This lock
     /// orders retirement with slot claims, worker spawns and handle installs.
     retired: Arc<Mutex<HashSet<AgentId>>>,
-    /// Daemon-owned singleton Unsloth server (spec "Proposed design" §4,
-    /// monorepo#878): started on demand when an `unsloth`-provider agent
-    /// spawns, reused while the served model matches, restarted on model
-    /// switch, and killed on daemon [`AgentManager::shutdown`].
-    unsloth: Arc<crate::unsloth_server::UnslothServerManager>,
+    /// Daemon-owned Unsloth servers, one per model (spec "Proposed design"
+    /// §4, monorepo#878): started on demand when an `unsloth`-provider agent
+    /// spawns, reused while it runs, stopped to make room when memory is
+    /// short, and killed on daemon [`AgentManager::shutdown`].
+    unsloth: Arc<crate::unsloth_server::UnslothServerPool>,
     /// Descendant-tree memory probe for read-only visibility (monorepo#2063
     /// A2): installed unconditionally by the composition root (unlike the
     /// budget probe on the registry, which only exists when
@@ -3230,20 +3565,15 @@ pub struct AgentManager {
     /// startup heal to record as a crashed turn. Shutdown finishes them.
     pending_idle_writes: Mutex<HashMap<AgentId, (WorkspaceId, u64)>>,
     next_idle_write: AtomicU64,
-    /// Armed by [`AgentManager::arm_send_now_handback_gate`]; see
-    /// [`HandbackGate`].
+    /// Test seam for the lost-claim hand-back in
+    /// [`AgentManager::send_queued_message_now`] (intent-hq/intent#4962):
+    /// armed by [`AgentManager::arm_send_now_handback_gate`], the hand-back
+    /// pauses here after its queue-updated publish and before its re-probe.
     #[cfg(test)]
-    send_now_handback_gate: Mutex<Option<Arc<HandbackGate>>>,
+    send_now_handback_gate: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
+    /// Named pause points and store faults for interleaving tests.
     #[cfg(test)]
-    turn_start_pause: Mutex<Option<Arc<TurnStartPause>>>,
-    #[cfg(test)]
-    shutdown_persist_pause: Mutex<Option<Arc<TurnStartPause>>>,
-    #[cfg(test)]
-    user_persist_pause: Mutex<Option<Arc<TurnStartPause>>>,
-    #[cfg(test)]
-    worker_finish_pause: Mutex<Option<Arc<TurnStartPause>>>,
-    #[cfg(test)]
-    failed_wake_disposal_pause: Mutex<Option<Arc<TurnStartPause>>>,
+    turn_schedule: turn_schedule::TurnSchedule,
 }
 
 fn spawn_unsloth_status_publisher(
@@ -3253,7 +3583,7 @@ fn spawn_unsloth_status_publisher(
 ) -> tokio::sync::mpsc::UnboundedSender<(crate::unsloth_server::StatusLevel, String)> {
     let (status_tx, mut status_rx) =
         tokio::sync::mpsc::unbounded_channel::<(crate::unsloth_server::StatusLevel, String)>();
-    let tasks = services.store_tasks.clone();
+    let tasks = (*services.store_tasks).clone();
     let _ = tasks.spawn_draining(async move {
         while let Some((level, message)) = status_rx.recv().await {
             services
@@ -3264,20 +3594,330 @@ fn spawn_unsloth_status_publisher(
     status_tx
 }
 
-/// The overlay a local agent launch of `provider_id` runs a resolved profile
-/// with: a Codex API key profile signs in in its own home under `home`. The
-/// machine-side counterpart is the node runner's `node_profile`; the parity
-/// test in `intentd`'s executor runner tests keeps the two in step.
+/// The overlay a local agent launch runs a resolved profile with (keyed by
+/// the profile's own base, so a mock standing in for a provider is fine): an API key profile of a base with an API key home (Codex, Grok,
+/// Cursor) runs in its own home under `home`. The machine-side counterpart
+/// is the node runner's `node_profile`; the parity test in `intentd`'s
+/// executor runner tests keeps the two in step.
 pub(crate) fn local_launch_profile(
-    provider_id: &str,
-    profile: Arc<intent_acp::ProfileEnv>,
+    profile: &intent_acp::ProfileEnv,
     home: Option<&Path>,
 ) -> Arc<intent_acp::ProfileEnv> {
-    if provider_id == "codex" {
-        Arc::new((*profile).clone().with_codex_api_key_home(home))
-    } else {
-        profile
+    Arc::new(profile.clone().with_api_key_home(home))
+}
+
+/// [`local_launch_profile`] against the daemon user's home: the overlay a
+/// probe or one-shot of a provider without an installed context runs with.
+pub(crate) fn local_launch_overlay(profile: &intent_acp::ProfileEnv) -> intent_acp::ProfileEnv {
+    let home = crate::provider_profiles::daemon_home();
+    local_launch_overlay_in(profile, home.as_deref())
+}
+
+/// [`local_launch_overlay`] against `home` (the parity test's seam).
+pub(crate) fn local_launch_overlay_in(
+    profile: &intent_acp::ProfileEnv,
+    home: Option<&Path>,
+) -> intent_acp::ProfileEnv {
+    profile.clone().with_api_key_home(home)
+}
+
+/// Best-effort post-session model application, gated per provider
+/// capability (parity with the reference acp-provider): `session/set_model`
+/// for providers whose ACP subcommand has no CLI model flag
+/// (`supports_set_model`; grok today), and
+/// `session/set_config_option { configId: "model" }` for providers that
+/// expose the model as a session config option
+/// (`supports_config_option_model`; claude-code, pi, and codex today —
+/// codex's pinned npx adapter ignores `-c model=…` argv overrides and
+/// its `session/set_model` handler rejects our id formats, but it
+/// advertises a bare-id `configOptions[id="model"]` select). Compound ids
+/// are honored only when their provider prefix matches the running
+/// provider (a stale id from a pre-spawn provider switch must not be
+/// sent); bare ids are treated as provider-local. The `default` sentinel
+/// and empty ids are no-ops. A rejected required selection (codex, cursor,
+/// antigravity) fails startup; the caller discards the child. Other providers
+/// retain best-effort behavior.
+/// Returns the config-option response so thinking choices can follow the
+/// selected model before the stored reasoning effort is applied.
+/// Shared by local spawns and machine (remote) launches, which open the
+/// session themselves (intent-hq/intent#10197).
+///
+/// # Errors
+///
+/// A selection the provider must apply (`config_option_model_required`, or
+/// any Cursor pick) that it rejects or cannot be sent.
+pub async fn apply_session_model(
+    conn: &Connection,
+    provider: &ProviderConfig,
+    acp_session_id: &str,
+    stored_model: Option<&str>,
+    advertised_options: Option<&Value>,
+) -> Result<Option<Value>> {
+    if provider.id == "cursor" {
+        return apply_cursor_session_model(conn, acp_session_id, stored_model, advertised_options)
+            .await;
     }
+    if provider.id == intent_providers::dsh::PROVIDER_ID {
+        return apply_dsh_session_model(conn, acp_session_id, stored_model, advertised_options)
+            .await;
+    }
+    if let Some(model_id) = AgentManager::set_model_target(provider, stored_model) {
+        match intent_acp::session::set_session_model(conn, acp_session_id, model_id).await {
+            Ok(()) => {
+                tracing::debug!(
+                    provider = provider.id,
+                    session_id = acp_session_id,
+                    model = %model_id,
+                    "session/set_model accepted"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    provider = provider.id,
+                    session_id = acp_session_id,
+                    model = %model_id,
+                    error = %e,
+                    "session/set_model failed; provider keeps its default model"
+                );
+            }
+        }
+    }
+    if let Some(model_id) = AgentManager::config_option_model_target(provider, stored_model) {
+        match intent_acp::session::set_session_config_option_response(
+            conn,
+            acp_session_id,
+            "model",
+            model_id,
+        )
+        .await
+        {
+            Ok(response) => {
+                tracing::debug!(
+                    provider = provider.id,
+                    session_id = acp_session_id,
+                    model = %model_id,
+                    "session/set_config_option accepted"
+                );
+                return Ok(Some(response));
+            }
+            Err(e) => {
+                // Codex and Antigravity: an explicit selection must
+                // succeed before any prompt (or successful model-change
+                // notice) is sent.
+                if provider.config_option_model_required {
+                    return Err(match &e {
+                        intent_acp::AcpError::Rpc(rpc) if rpc.code == -32602 => {
+                            Error::InvalidParams(format!(
+                                "Could not apply {} model '{model_id}': {e}. Select a supported model and retry.",
+                                provider.short_name
+                            ))
+                        }
+                        // Preserve the ACP detail for the existing spawn
+                        // retry classifier; a transport or timeout failure
+                        // does not mean the selected model is unsupported.
+                        _ => Error::Internal(format!(
+                            "session/set_config_option failed: {e}"
+                        )),
+                    });
+                }
+                tracing::warn!(
+                    provider = provider.id,
+                    session_id = acp_session_id,
+                    model = %model_id,
+                    error = %e,
+                    "session/set_config_option failed; provider keeps its default model"
+                );
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// DSH: map the stored model id (a bare name or an already-resolved opaque
+/// `[provider, model]` pair) to the session's advertised `model` option value
+/// and apply it with `session/set_config_option`. DSH's `model` values are
+/// opaque JSON pairs (`["deepseek-official","deepseek-v4-pro"]`), not bare ids,
+/// so a bare id sent verbatim is rejected (intent-hq/intent#10394). A stored
+/// model the session does not offer, or one DSH rejects, fails setup before any
+/// prompt is sent.
+async fn apply_dsh_session_model(
+    conn: &Connection,
+    acp_session_id: &str,
+    stored_model: Option<&str>,
+    advertised_options: Option<&Value>,
+) -> Result<Option<Value>> {
+    let Some(model) = stored_model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return Ok(None);
+    };
+    // `"default"` is the "use the provider default" sentinel (PROTOCOL §5.5):
+    // like the pre-DSH `provider_local_model_target` path, it must not be
+    // resolved against the advertised options.
+    if model.eq_ignore_ascii_case("default") {
+        return Ok(None);
+    }
+    let Some(value) = advertised_options
+        .and_then(|options| intent_providers::dsh::dsh_session_model_value(options, model))
+    else {
+        return Err(Error::InvalidParams(format!(
+            "DSH does not offer model '{model}' for this account. Refresh the DSH model list and pick an available model; no prompt was sent."
+        )));
+    };
+    match intent_acp::session::set_session_config_option_response(
+        conn,
+        acp_session_id,
+        "model",
+        &value,
+    )
+    .await
+    {
+        Ok(response) => Ok(Some(response)),
+        Err(error) => Err(match &error {
+            intent_acp::AcpError::Rpc(rpc) if rpc.code == -32602 => Error::InvalidParams(format!(
+                "DSH rejected model '{model}' ({value}): {error}. Refresh the DSH model list and pick another model; no prompt was sent."
+            )),
+            _ => Error::Internal(format!("session/set_config_option failed: {error}")),
+        }),
+    }
+}
+
+/// Cursor: map the stored base model (`cursor/list_available_models`
+/// ids; `default` = Auto) onto this session's own `model` option variant
+/// and apply it with `session/set_config_option`. No stored model applies
+/// Auto (skipped only when the session offers no Auto option). A model the session does not offer,
+/// or one Cursor rejects, fails setup with an actionable error before
+/// any prompt is sent. Cursor also saves the applied model as the
+/// user's CLI default (accepted product behavior).
+async fn apply_cursor_session_model(
+    conn: &Connection,
+    acp_session_id: &str,
+    stored_model: Option<&str>,
+    advertised_options: Option<&Value>,
+) -> Result<Option<Value>> {
+    let explicit = stored_model
+        .map(|m| m.strip_prefix("cursor:").unwrap_or(m).trim())
+        .filter(|m| !m.is_empty());
+    // No stored model means Auto, not whatever the user's Cursor CLI
+    // default became after an earlier pick (every applied pick is saved
+    // as that default), so API and delegated agents never inherit it.
+    let pick = explicit.unwrap_or(intent_providers::cursor::CURSOR_AUTO_MODEL);
+    let Some(value) = advertised_options
+        .and_then(|options| intent_providers::cursor::cursor_session_model_value(options, pick))
+    else {
+        if explicit.is_none() {
+            return Ok(None);
+        }
+        return Err(Error::InvalidInput(format!(
+            "Cursor does not offer model '{pick}' for this account. Refresh the Cursor model list and pick an available model; no prompt was sent."
+        )));
+    };
+    match intent_acp::session::set_session_config_option_response(
+        conn,
+        acp_session_id,
+        "model",
+        &value,
+    )
+    .await
+    {
+        Ok(response) => Ok(Some(response)),
+        Err(error) => Err(Error::InvalidInput(format!(
+                "Cursor rejected model '{pick}' ({value}): {error}. Refresh the Cursor model list and pick another model; no prompt was sent."
+        ))),
+    }
+}
+
+/// Where a session's default reasoning effort comes from for
+/// [`apply_session_effort`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffortBaseline<'a> {
+    /// A new session: the level it opened on (after the model) is the
+    /// provider's default.
+    Opening,
+    /// A loaded session: its current level may be an earlier override, so
+    /// only the default recorded when the session was new counts, if known.
+    Recorded(Option<&'a str>),
+}
+
+/// Apply a reasoning effort to a session opened outside an agent handle (a
+/// machine launch), through its `thought_level` option, with the local
+/// path's rules: the options are a valid `configOptions` list in the model
+/// change's `model_response` (an explicit list without the option clears
+/// it), else the `opening` ones from `session/new` / `session/load`. An
+/// explicit effort is matched case-insensitively and sent in the adapter's
+/// spelling; a level the option does not offer is skipped. Without an effort
+/// the default is restored: the adapter's own `default` value when offered,
+/// else the `baseline` (never a loaded session's current level). Nothing is
+/// sent when the provider is already on the target. Failures are logged; the
+/// provider keeps its current effort.
+///
+/// Returns the session's default level, for the caller to record as the
+/// baseline of a later load; `None` without a `thought_level` option or a
+/// known default.
+pub async fn apply_session_effort(
+    conn: &Connection,
+    acp_session_id: &str,
+    opening: Option<&Value>,
+    model_response: Option<&Value>,
+    effort: Option<&str>,
+    baseline: EffortBaseline<'_>,
+) -> Option<String> {
+    let parse = |options: &Value| {
+        serde_json::from_value::<Vec<SessionConfigOption>>(
+            options.get("configOptions").unwrap_or(options).clone(),
+        )
+        .ok()
+    };
+    let options = model_response
+        .and_then(|response| response.get("configOptions"))
+        .and_then(parse)
+        .or_else(|| opening.and_then(parse));
+    let selector = discover_thought_level(options.as_deref())?;
+    let offered = |level: &str| {
+        selector
+            .values
+            .iter()
+            .find(|v| v.eq_ignore_ascii_case(level))
+            .cloned()
+            .or_else(|| selector.values.is_empty().then(|| level.to_string()))
+    };
+    let default = selector
+        .values
+        .iter()
+        .find(|v| v.eq_ignore_ascii_case("default"))
+        .cloned()
+        .or_else(|| match baseline {
+            EffortBaseline::Opening => Some(selector.current_value.clone()),
+            EffortBaseline::Recorded(level) => level.and_then(offered),
+        })
+        .filter(|level| !level.is_empty());
+    let requested = effort.map(str::trim).filter(|e| !e.is_empty());
+    let target = match requested {
+        Some(effort) => {
+            let Some(value) = offered(effort) else {
+                tracing::warn!(
+                    session_id = acp_session_id,
+                    effort,
+                    "the provider does not offer this reasoning effort; it keeps its current one"
+                );
+                return default;
+            };
+            value
+        }
+        None => default.clone()?,
+    };
+    if !selector.current_value.eq_ignore_ascii_case(&target) {
+        if let Err(e) = intent_acp::session::set_session_config_option_response(
+            conn,
+            acp_session_id,
+            &selector.config_id,
+            &target,
+        )
+        .await
+        {
+            tracing::warn!(session_id = acp_session_id, error = %e, effort = %target,
+                "session/set_config_option failed; provider keeps its current reasoning effort");
+        }
+    }
+    default
 }
 
 impl AgentManager {
@@ -3318,7 +3958,7 @@ impl AgentManager {
 
         // Keep idle agents with running provider workers (§5.5b) out of the
         // TTL sweep and last in pressure eviction.
-        let workers = services.agent_workers.clone();
+        let workers = (*services.agent_workers).clone();
         let keep_alive: KeepAliveFn = Arc::new(move |id| workers.has_running_workers(id));
 
         Self {
@@ -3339,22 +3979,20 @@ impl AgentManager {
             agent_config_root: None,
             agent_tmp_root: None,
             chief_cwd_root: None,
-            busy: Arc::new(Mutex::new(HashSet::new())),
+            slots: TurnSlots::default(),
             admission_closed: Mutex::new(false),
             shutdown_retirement: Mutex::new(()),
-            turn_admissions: Mutex::new(HashMap::new()),
-            next_admission: AtomicUsize::new(0),
             turn_start_gates: crate::agent_ops::TurnStartGates::default(),
             active_discussion_turns: Mutex::default(),
             idle_since: Arc::new(Mutex::new(Some(Instant::now()))),
             reap_claims: Arc::new(Mutex::new(HashSet::new())),
             agent_ws: Arc::new(Mutex::new(HashMap::new())),
-            workers: Arc::new(Mutex::new(HashMap::new())),
             finishing_workers: Mutex::new(Vec::new()),
             recreated: Arc::new(Mutex::new(HashSet::new())),
             remote_machine_sign_in: Arc::new(Mutex::new(HashMap::new())),
             setup_failure_notified: Arc::new(Mutex::new(HashSet::new())),
             prepend_pending: Arc::new(Mutex::new(HashSet::new())),
+            guide_index_sent: Arc::new(Mutex::new(HashSet::new())),
             stale_cancels: Arc::new(Mutex::new(HashMap::new())),
             interrupt_ids: Arc::new(Mutex::new(HashMap::new())),
             active_delivery_groups: Arc::new(Mutex::new(HashMap::new())),
@@ -3363,7 +4001,7 @@ impl AgentManager {
             spawn_attempt_provider: Arc::new(Mutex::new(HashMap::new())),
             stopping: Arc::new(Mutex::new(HashSet::new())),
             retired: Arc::new(Mutex::new(HashSet::new())),
-            unsloth: Arc::new(crate::unsloth_server::UnslothServerManager::default()),
+            unsloth: Arc::new(crate::unsloth_server::UnslothServerPool::default()),
             tree_probe: std::sync::OnceLock::new(),
             auto_unarchived: Arc::new(Mutex::new(HashMap::new())),
             settled_turns: Mutex::new(HashSet::new()),
@@ -3372,15 +4010,7 @@ impl AgentManager {
             #[cfg(test)]
             send_now_handback_gate: Mutex::new(None),
             #[cfg(test)]
-            turn_start_pause: Mutex::new(None),
-            #[cfg(test)]
-            shutdown_persist_pause: Mutex::new(None),
-            #[cfg(test)]
-            user_persist_pause: Mutex::new(None),
-            #[cfg(test)]
-            worker_finish_pause: Mutex::new(None),
-            #[cfg(test)]
-            failed_wake_disposal_pause: Mutex::new(None),
+            turn_schedule: turn_schedule::TurnSchedule::default(),
         }
     }
 
@@ -3401,23 +4031,21 @@ impl AgentManager {
     }
 
     /// Arm the lost-claim hand-back seam of
-    /// [`AgentManager::send_queued_message_now`]; see [`HandbackGate`].
+    /// [`AgentManager::send_queued_message_now`].
     #[cfg(test)]
-    fn arm_send_now_handback_gate(&self) -> Arc<HandbackGate> {
-        let gate = Arc::new(HandbackGate::default());
+    fn arm_send_now_handback_gate(&self) -> Arc<intentd_test_support::PausePoint> {
+        let gate = intentd_test_support::PausePoint::new("send-now hand-back");
         *self.send_now_handback_gate.lock().unwrap() = Some(gate.clone());
         gate
     }
 
-    /// Park at the hand-back seam while a [`HandbackGate`] is armed; a no-op
+    /// Pause at the hand-back seam while its gate is armed; a no-op
     /// otherwise.
     #[cfg(test)]
     async fn park_at_send_now_handback(&self) {
         let gate = self.send_now_handback_gate.lock().unwrap().clone();
         if let Some(gate) = gate {
-            gate.reached
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            gate.resume.notified().await;
+            gate.pause().await;
         }
     }
 
@@ -3611,6 +4239,14 @@ impl AgentManager {
         &self.registry
     }
 
+    /// Take back idle local processes so a remote launch the shared limits
+    /// would deny can be admitted ([`ProcessRegistry::reclaim_for_remote`]),
+    /// with the same claims a local spawn's eviction uses.
+    pub async fn reclaim_for_remote(&self) {
+        let (try_claim, release) = self.admission_claim_fns();
+        self.registry.reclaim_for_remote(try_claim, release).await;
+    }
+
     /// Install the descendant-tree memory probe for read-only visibility
     /// (monorepo#2063 A2). Called once by the composition root after the
     /// sampler exists; a second call is a no-op. Deliberately separate from
@@ -3739,17 +4375,79 @@ impl AgentManager {
     /// Number of currently-tracked agents spawned with the given provider id
     /// (e.g. `"unsloth"`), for `unsloth.status`'s `attachedAgentCount`.
     pub(crate) fn count_agents_with_provider(&self, provider_id: &str) -> usize {
+        self.agents_with_provider(provider_id).len()
+    }
+
+    /// Live `unsloth` agents per model they were spawned on, leaving out
+    /// `except`.
+    pub(crate) fn unsloth_agents_by_model(
+        &self,
+        except: Option<&AgentId>,
+    ) -> std::collections::HashMap<String, usize> {
+        let mut counts = std::collections::HashMap::new();
+        for (id, model) in self.agents_with_provider("unsloth") {
+            if Some(&id) == except {
+                continue;
+            }
+            if let Some(model) = model {
+                *counts.entry(model).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    /// Currently-tracked agents spawned under the given base provider id,
+    /// with the model each was spawned on. Keyed on the selection, not the
+    /// command: an `unsloth` agent runs `opencode`.
+    pub(crate) fn agents_with_provider(&self, provider_id: &str) -> Vec<(AgentId, Option<String>)> {
         self.handles
             .lock()
             .unwrap()
-            .values()
-            .filter(|h| h.spawned_provider == provider_id)
-            .count()
+            .iter()
+            .filter(|(_, h)| {
+                intent_providers::base_provider_id(&h.spawned_selection) == provider_id
+            })
+            .map(|(id, h)| (id.clone(), h.spawned_model.clone()))
+            .collect()
     }
 
-    /// The daemon-owned singleton Unsloth server manager, for the
-    /// `unsloth.status` / `unsloth.stop` RPCs.
-    pub(crate) fn unsloth_manager(&self) -> &Arc<crate::unsloth_server::UnslothServerManager> {
+    /// Stop Unsloth servers no live agent has used for
+    /// [`crate::unsloth_server::UNSLOTH_IDLE_STOP_AFTER`] as of `now`.
+    pub(crate) async fn reap_idle_unsloth_servers(&self, now: std::time::Instant) -> Vec<String> {
+        let attached = self.unsloth_agents_by_model(None);
+        self.unsloth
+            .reap_idle(
+                &attached,
+                now,
+                crate::unsloth_server::UNSLOTH_IDLE_STOP_AFTER,
+            )
+            .await
+    }
+
+    /// Check for idle Unsloth servers every
+    /// [`crate::unsloth_server::UNSLOTH_IDLE_CHECK_EVERY`] until the manager
+    /// is dropped.
+    pub fn start_unsloth_idle_reaper(self: &Arc<Self>) {
+        let manager = Arc::downgrade(self);
+        intent_core::spawn_daemon(async move {
+            let every = crate::unsloth_server::UNSLOTH_IDLE_CHECK_EVERY;
+            let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let Some(manager) = manager.upgrade() else {
+                    break;
+                };
+                manager
+                    .reap_idle_unsloth_servers(std::time::Instant::now())
+                    .await;
+            }
+        });
+    }
+
+    /// The daemon-owned Unsloth servers (one per model), for the
+    /// `unsloth.status` / `unsloth.stop` RPCs and the switch confirmation.
+    pub(crate) fn unsloth_manager(&self) -> &Arc<crate::unsloth_server::UnslothServerPool> {
         &self.unsloth
     }
 
@@ -3986,6 +4684,29 @@ impl AgentManager {
             .map_err(|e| Error::Internal(format!("Cursor CLI probe task failed: {e}")))?;
             crate::cursor_cli::check_cursor_cli_for_spawn(&status)?;
         }
+        // DeepSeek Harness: refuse a `dsh` that is not DSH, or one whose
+        // composed profile would still upload sessions (`dsh_cli`), judged
+        // under this launch's profile overlay. Blocking probe; cached.
+        if opts.provider.id == intent_providers::dsh::PROVIDER_ID {
+            let override_path = self
+                .services
+                .effective_settings()
+                .providers
+                .paths
+                .get(intent_providers::dsh::PROVIDER_ID)
+                .cloned();
+            let binary = opts
+                .provider_binary
+                .map(Path::to_path_buf)
+                .or_else(|| crate::provider_models::dsh_binary(override_path.as_deref()));
+            let profile = opts.profile_env.cloned();
+            let status = tokio::task::spawn_blocking(move || {
+                crate::dsh_cli::probe_dsh_cli_at(binary, profile.as_ref())
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("DSH CLI probe task failed: {e}")))?;
+            crate::dsh_cli::check_dsh_cli_for_spawn(&status)?;
+        }
         let pi_extension = pi_extension_delivery(opts.provider, &config_dir)?;
 
         // For providers that consume MCP servers from the ACP session setup
@@ -4057,7 +4778,7 @@ impl AgentManager {
                 None
             };
             let skills_environment = self
-                .skill_environment(agent_type, &cwd, opts.profile_env.cloned())
+                .skill_environment(opts.provider.id, &cwd, opts.profile_env.cloned())
                 .await;
             if let Some(mut assembled) = crate::rules::assemble_system_prompt_sections(
                 &self.services.store,
@@ -4213,12 +4934,13 @@ impl AgentManager {
         {
             // A named profile resolves before account lookup; the spawn layer
             // applies the same overlay to the prepared command.
-            let mut context = crate::installed_cli::InstalledContext::discover_for(
+            let mut context = crate::installed_cli::InstalledContext::discover_or_bundled(
                 cli,
                 spawn_opts.profile_env.cloned().map(Arc::new),
+                true,
             )
             .await
-            .map_err(Error::InvalidInput)?;
+            .map_err(|error| Error::InvalidInput(error.message))?;
             let prepared = prepare_installed_launch(&context, &spawn_opts)?;
             let prepared = intent_core::caller::spawn_with_current_caller(async move {
                 let prepared = Arc::new(prepared);
@@ -4254,6 +4976,7 @@ impl AgentManager {
         let terminal_host: Arc<dyn intent_acp::TerminalHost> =
             self.services.ports.runtime().agent_terminal_host(
                 &self.services,
+                &agent_id,
                 opts.provider.terminal_requires_shell,
                 Some(cwd.clone()),
             );
@@ -4341,6 +5064,7 @@ impl AgentManager {
             session_open_filled_model: None,
             wake_gate: Arc::new(AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         };
         // Concurrency safety: fully reap any stale handle + child for this agent
         // BEFORE installing the new one, reusing the process-group teardown.
@@ -4507,7 +5231,7 @@ impl AgentManager {
     /// skills an agent's prompt lists.
     async fn skill_environment(
         &self,
-        agent_type: &str,
+        provider_id: &str,
         cwd: &std::path::Path,
         profile_env: Option<intent_acp::ProfileEnv>,
     ) -> crate::skill_catalog::SkillEnvironment {
@@ -4518,12 +5242,13 @@ impl AgentManager {
         )
         .await;
         let mut environment = crate::skill_catalog::SkillEnvironment::new(
-            agent_type,
+            provider_id,
             Some(crate::skill_catalog::intent_mcp_servers(
                 &settings, &configs,
             )),
         );
-        if let Some(cli) = intent_providers::installed_cli::InstalledCli::for_provider(agent_type) {
+        if let Some(cli) = intent_providers::installed_cli::InstalledCli::for_provider(provider_id)
+        {
             if let Ok(context) =
                 crate::installed_cli::InstalledContext::discover_for(cli, profile_env.map(Arc::new))
                     .await
@@ -4696,9 +5421,9 @@ impl AgentManager {
         cwd: PathBuf,
         provider: &ProviderConfig,
     ) -> Result<String> {
-        self.start_session_owned(agent_id, cwd, provider)
-            .await
-            .map(|started| started.session_id)
+        let started = self.start_session_owned(agent_id, cwd, provider).await?;
+        self.bind_started(agent_id, &started);
+        Ok(started.session_id)
     }
 
     async fn start_session_owned(
@@ -4862,6 +5587,15 @@ impl AgentManager {
                 }
             }
         }
+        boxed_await(|| {
+            self.install_steer_route(
+                agent_id,
+                &session_record.workspace_id,
+                provider,
+                handshake.initialize.meta.as_ref(),
+            )
+        })
+        .await;
 
         // Per the ACP schema, http/sse `McpServer` entries are only valid when
         // the agent advertised `mcpCapabilities.http`/`sse` in `initialize` —
@@ -4964,7 +5698,8 @@ impl AgentManager {
         } {
             Ok(Some((opened, delivery))) => {
                 // `session/load` replays the prior conversation as a buffered
-                // `session/update` burst; discard it before the first turn so it
+                // `session/update` burst (`session/resume` sends none, so the
+                // drain just settles); discard it before the first turn so it
                 // is neither re-published as events nor re-accumulated into the
                 // transcript (parity with TS's "no active streaming handler ⇒
                 // drop"). Only the resume path needs this settle-window drain —
@@ -4972,10 +5707,15 @@ impl AgentManager {
                 {
                     let mut guard = notes.lock().await;
                     let (guard_mut, ws) = (&mut guard, &session_record.workspace_id);
-                    boxed_await(move || {
+                    let compact = boxed_await(move || {
                         Services::drain_replay_notifications(guard_mut, agent_id, Some(ws))
                     })
                     .await;
+                    if let Some(compactable) = compact {
+                        self.services
+                            .record_compact_command(agent_id, compactable)
+                            .await;
+                    }
                 }
                 boxed_await(|| {
                     Self::maybe_bypass_permissions(
@@ -5045,9 +5785,9 @@ impl AgentManager {
             Err(e) if crate::agent_session::load_auth_required_error(&e) => {
                 return Err(e);
             }
-            // `session/load` was attempted but failed → fall through to recreate.
+            // `session/load` or `session/resume` failed → fall through to recreate.
             Err(e) => {
-                tracing::warn!(agent = %agent_id, error = %e, "session/load failed; recreating");
+                tracing::warn!(agent = %agent_id, error = %e, "session reopen failed; recreating");
             }
         }
 
@@ -5527,24 +6267,9 @@ impl AgentManager {
         }
     }
 
-    /// Best-effort post-session model application, gated per provider
-    /// capability (parity with the reference acp-provider): `session/set_model`
-    /// for providers whose ACP subcommand has no CLI model flag
-    /// (`supports_set_model`; grok today), and
-    /// `session/set_config_option { configId: "model" }` for providers that
-    /// expose the model as a session config option
-    /// (`supports_config_option_model`; claude-code, pi, and codex today —
-    /// codex's pinned npx adapter ignores `-c model=…` argv overrides and
-    /// its `session/set_model` handler rejects our id formats, but it
-    /// advertises a bare-id `configOptions[id="model"]` select). Compound ids
-    /// are honored only when their provider prefix matches the running
-    /// provider (a stale id from a pre-spawn provider switch must not be
-    /// sent); bare ids are treated as provider-local. The `default` sentinel
-    /// and empty ids are no-ops. Codex rejection fails startup and discards
-    /// the child so a retry cannot reuse its default model. Other providers
-    /// retain best-effort behavior.
-    /// Retain the config-option response so thinking choices can follow the
-    /// selected model before applying the stored reasoning effort.
+    /// Best-effort post-session model application ([`apply_session_model`]);
+    /// a failure that must stop startup also discards the child so a retry
+    /// cannot reuse its default model.
     async fn maybe_apply_session_model(
         &self,
         conn: &Connection,
@@ -5554,139 +6279,18 @@ impl AgentManager {
         stored_model: Option<&str>,
         advertised_options: Option<&Value>,
     ) -> Result<Option<Value>> {
-        if provider.id == "cursor" {
-            return self
-                .apply_cursor_session_model(
-                    conn,
-                    agent_id,
-                    acp_session_id,
-                    stored_model,
-                    advertised_options,
-                )
-                .await;
-        }
-        if let Some(model_id) = Self::set_model_target(provider, stored_model) {
-            match intent_acp::session::set_session_model(conn, acp_session_id, model_id).await {
-                Ok(()) => {
-                    tracing::debug!(
-                        provider = provider.id,
-                        session_id = acp_session_id,
-                        model = %model_id,
-                        "session/set_model accepted"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        provider = provider.id,
-                        session_id = acp_session_id,
-                        model = %model_id,
-                        error = %e,
-                        "session/set_model failed; provider keeps its default model"
-                    );
-                }
-            }
-        }
-        if let Some(model_id) = Self::config_option_model_target(provider, stored_model) {
-            match intent_acp::session::set_session_config_option_response(
-                conn,
-                acp_session_id,
-                "model",
-                model_id,
-            )
-            .await
-            {
-                Ok(response) => {
-                    tracing::debug!(
-                        provider = provider.id,
-                        session_id = acp_session_id,
-                        model = %model_id,
-                        "session/set_config_option accepted"
-                    );
-                    return Ok(Some(response));
-                }
-                Err(e) => {
-                    // Codex and Antigravity: an explicit selection must
-                    // succeed before any prompt (or successful model-change
-                    // notice) is sent.
-                    if provider.config_option_model_required {
-                        self.kill_child_only(agent_id).await;
-                        return Err(match &e {
-                            intent_acp::AcpError::Rpc(rpc) if rpc.code == -32602 => {
-                                Error::InvalidParams(format!(
-                                    "Could not apply {} model '{model_id}': {e}. Select a supported model and retry.",
-                                    provider.short_name
-                                ))
-                            }
-                            // Preserve the ACP detail for the existing spawn
-                            // retry classifier; a transport or timeout failure
-                            // does not mean the selected model is unsupported.
-                            _ => Error::Internal(format!(
-                                "session/set_config_option failed: {e}"
-                            )),
-                        });
-                    }
-                    tracing::warn!(
-                        provider = provider.id,
-                        session_id = acp_session_id,
-                        model = %model_id,
-                        error = %e,
-                        "session/set_config_option failed; provider keeps its default model"
-                    );
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// Cursor: map the stored base model (`cursor/list_available_models`
-    /// ids; `default` = Auto) onto this session's own `model` option variant
-    /// and apply it with `session/set_config_option`. No stored model applies
-    /// Auto (skipped only when the session offers no Auto option). A model the session does not offer,
-    /// or one Cursor rejects, fails setup with an actionable error before
-    /// any prompt is sent. Cursor also saves the applied model as the
-    /// user's CLI default (accepted product behavior).
-    async fn apply_cursor_session_model(
-        &self,
-        conn: &Connection,
-        agent_id: &AgentId,
-        acp_session_id: &str,
-        stored_model: Option<&str>,
-        advertised_options: Option<&Value>,
-    ) -> Result<Option<Value>> {
-        let explicit = stored_model
-            .map(|m| m.strip_prefix("cursor:").unwrap_or(m).trim())
-            .filter(|m| !m.is_empty());
-        // No stored model means Auto, not whatever the user's Cursor CLI
-        // default became after an earlier pick (every applied pick is saved
-        // as that default), so API and delegated agents never inherit it.
-        let pick = explicit.unwrap_or(intent_providers::cursor::CURSOR_AUTO_MODEL);
-        let Some(value) = advertised_options.and_then(|options| {
-            intent_providers::cursor::cursor_session_model_value(options, pick)
-        }) else {
-            if explicit.is_none() {
-                return Ok(None);
-            }
-            self.kill_child_only(agent_id).await;
-            return Err(Error::InvalidInput(format!(
-                "Cursor does not offer model '{pick}' for this account. Refresh the Cursor model list and pick an available model; no prompt was sent."
-            )));
-        };
-        match intent_acp::session::set_session_config_option_response(
+        let applied = apply_session_model(
             conn,
+            provider,
             acp_session_id,
-            "model",
-            &value,
+            stored_model,
+            advertised_options,
         )
-        .await
-        {
-            Ok(response) => Ok(Some(response)),
-            Err(error) => {
-                self.kill_child_only(agent_id).await;
-                Err(Error::InvalidInput(format!(
-                    "Cursor rejected model '{pick}' ({value}): {error}. Refresh the Cursor model list and pick another model; no prompt was sent."
-                )))
-            }
+        .await;
+        if applied.is_err() {
+            self.kill_child_only(agent_id).await;
         }
+        applied
     }
 
     /// Resolve the model id `maybe_apply_session_model` should send via
@@ -5835,7 +6439,10 @@ impl AgentManager {
     /// for a brand-new agent, or the resume-impossible recreate) — never on a
     /// `session/load` resume, where the provider retained the prior context
     /// that already carried the prompt.
+    /// A fresh session has none of the earlier turns' context, so the
+    /// Assistant's app guide list is sent again too.
     fn arm_first_turn_prepend(&self, agent_id: &AgentId, provider: &ProviderConfig) {
+        self.guide_index_sent.lock().unwrap().remove(agent_id);
         if provider.injection_mechanism == InjectionMechanism::FirstTurnPrepend {
             self.prepend_pending
                 .lock()
@@ -5951,6 +6558,9 @@ impl AgentManager {
             .filter(|_| {
                 prepend.is_some()
                     || provider.injection_mechanism == InjectionMechanism::FirstTurnPrepend
+                    // agy's `_meta` append rides `session/new` only, and an
+                    // imported session is opened with `session/load`.
+                    || provider.id == "antigravity"
             });
         let body = match system_prompt {
             Some(prompt) => format!("{prompt}\n\n{note}"),
@@ -5998,6 +6608,45 @@ impl AgentManager {
         }
     }
 
+    /// The fire-once hidden lineage note (§5.1 "Workspace lineage") for the
+    /// agent's first turn: the workspace's parent, which never changes, so
+    /// the agent can choose to look it up. Children change over the
+    /// workspace's life and are left to `ws.workspace.details()`. `None`
+    /// after the first turn, without a visible parent, in the Assistant
+    /// workspace, and while the workspace has guest collaborators (lineage
+    /// access is off then).
+    async fn build_lineage_note(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+    ) -> Option<String> {
+        if workspace_id.is_chief() {
+            return None;
+        }
+        let store = &self.services.store;
+        let current = store.get_workspace(workspace_id).await.ok()?;
+        let parent_id = current
+            .parent_workspace_id
+            .filter(|id| !id.is_chief() && !id.is_home_record())?;
+        if store.agent_has_assistant_message(agent_id).await.ok()? {
+            return None;
+        }
+        let parent = store.get_workspace(&parent_id).await.ok()?;
+        if parent.status == intent_core::WorkspaceStatus::Deleted {
+            return None;
+        }
+        if store
+            .count_workspace_guests(workspace_id)
+            .await
+            .ok()?
+            .collaborators
+            > 0
+        {
+            return None;
+        }
+        crate::harness::latest().lineage_note(parent.id.as_str(), &parent.title)
+    }
+
     /// The workspace setup-stage notice for a turn starting now (§6.5),
     /// prompt-only: while the setup script is `pending` / `running` every
     /// turn carries the in-progress notice (the worktree is provisional until
@@ -6036,7 +6685,9 @@ impl AgentManager {
     /// `agent-backend-handler.service.ts` (`namingInstructions` block):
     ///
     /// * Fires only on the agent's **first** turn — detected by the absence of
-    ///   any prior `assistant` message in the persisted transcript.
+    ///   any prior non-empty `assistant` message in the persisted transcript
+    ///   (a turn that failed before any output, such as a remote failover
+    ///   that could not start, leaves an empty one).
     /// * Agent naming fires only for generated generic/specialist placeholders
     ///   whose name was not explicitly set — plus, in the Assistant (chief)
     ///   workspace, the chat placeholders ([`is_assistant_chat_placeholder_name`]),
@@ -6142,6 +6793,33 @@ impl AgentManager {
     /// combined delivery), the preempted message's text is delivered ahead of
     /// `content` in the same prompt body, so the interrupt turn honors both
     /// messages in order.
+    /// One notice block per `noteIds` entry (Fidelity B, PROTOCOL §5.5):
+    /// the note's id, title and embedded image URLs, never its content.
+    async fn note_reference_blocks(
+        &self,
+        workspace_id: &WorkspaceId,
+        note_ids: Option<&Value>,
+    ) -> Vec<ContentBlock> {
+        let ids: Vec<String> = note_ids
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut blocks = Vec::new();
+        if ids.is_empty() {
+            return blocks;
+        }
+        for note in self.services.load_note_references(workspace_id, &ids).await {
+            let notice =
+                note_reference_notice(&note.title, &note.id, &note.image_urls, note.omitted);
+            blocks.extend(text_prompt(&notice));
+        }
+        blocks
+    }
+
     async fn build_turn_prompt(
         &self,
         agent_id: &AgentId,
@@ -6149,6 +6827,15 @@ impl AgentManager {
         content: &str,
         options: &TurnOptions,
     ) -> Result<Vec<ContentBlock>> {
+        // A compaction is the bare command (intent-hq/intent#10787): CLIs run
+        // `/compact` only when it leads the prompt, so no envelope layer
+        // (role reminder, goal, context, snapshot, setup notice, first-turn
+        // or replay prepend) is added, and none of the one-shot prepend flags
+        // is consumed — the next real turn still delivers them.
+        if options.compaction.is_some() {
+            self.active_delivery_groups.lock().unwrap().remove(agent_id);
+            return Ok(text_prompt(content));
+        }
         // Combined interrupt delivery (monorepo#1014): the preempted
         // message's text precedes the interrupt message's own content.
         // For legacy prepends when the ACP session was recreated, history
@@ -6220,6 +6907,15 @@ impl AgentManager {
         // agents; absent for non-specialist agents. Because it fires every turn
         // it also covers the session-recreated case handled by `build_turn_body`.
         let reminder = self.services.agent_role_reminder(agent_id).await;
+        // Conversation goal (PROTOCOL §5.5): resolved next to the role
+        // reminder on every turn (summary read, no transcript load) and
+        // rendered with the latest harness wording, so a session pinned to an
+        // older harness still gets the block. Never persisted.
+        let goal_block = self
+            .services
+            .agent_conversation_goal(agent_id)
+            .await
+            .and_then(|goal| crate::harness::latest().conversation_goal_block(&goal));
         let authoritative_saved_groups = options.delivery_groups.is_some()
             || options.prepend_delivery_groups.is_some()
             || options.flushed_entries.iter().flatten().any(|entry| {
@@ -6230,7 +6926,9 @@ impl AgentManager {
             .iter()
             .flatten()
             .flat_map(|entry| {
-                std::iter::once(entry.id.clone()).chain(
+                // A failed turn's requeued entry names its directly persisted
+                // user row among its submission ids.
+                entry.submission_ids().into_iter().chain(
                     entry
                         .recovery_sources
                         .iter()
@@ -6295,19 +6993,14 @@ impl AgentManager {
         // `contextReferences` (port of the FE reference builder in
         // `agent-backend-handler.service.ts`); an explicit `stdinContext`
         // always wins.
-        let synthesised = match options.stdin_context.as_deref() {
-            Some(ctx) if !ctx.is_empty() => None,
-            _ => build_stdin_context_from_context_references(options.context_references.as_ref()),
-        };
-        let stdin_context = match options.stdin_context.as_deref() {
-            Some(ctx) if !ctx.is_empty() => Some(ctx),
-            _ => synthesised.as_deref().filter(|ctx| !ctx.is_empty()),
-        };
-        // App knowledge follows the installed daemon, including for old Assistant chats.
-        let assistant_context = workspace_id
-            .is_chief()
-            .then(|| crate::assistant_context::turn_context(stdin_context));
-        let stdin_context = assistant_context.as_deref().or(stdin_context);
+        let with_guide_index = workspace_id.is_chief()
+            && self
+                .guide_index_sent
+                .lock()
+                .unwrap()
+                .insert(agent_id.clone());
+        let stdin_context = turn_stdin_context(workspace_id, options, with_guide_index);
+        let stdin_context = stdin_context.as_deref();
         // Per-turn agent state snapshot (`current ws.agent.snapshot() =>
         // {...}`): the outermost RECURRING per-turn decoration — before
         // context/naming/reminder, after only the fire-once FirstTurnPrepend.
@@ -6334,6 +7027,9 @@ impl AgentManager {
         // initial send, or any later message) is told the worktree is
         // provisional — and told once when the script failed. Never persisted.
         let setup_notice = self.build_setup_notice(agent_id, workspace_id);
+        // Hidden workspace-lineage note (§5.1): fire-once on the agent's
+        // first turn in a workspace started from another one.
+        let lineage_note = self.build_lineage_note(agent_id, workspace_id).await;
         // FirstTurnPrepend fallback (§18.1): for providers with no (usable)
         // native system-prompt mechanism (codex, cortex, pi, grok, mock), the
         // assembled system prompt is delivered as the OUTERMOST `<system>`
@@ -6355,7 +7051,9 @@ impl AgentManager {
                 setup_notice: setup_notice.as_deref(),
                 stdin_context,
                 naming_nudge: naming.as_deref(),
+                lineage_note: lineage_note.as_deref(),
                 role_reminder: reminder.as_deref(),
+                conversation_goal: goal_block.as_deref(),
                 body: &body,
             });
         let mut blocks = text_prompt(&prompt_text);
@@ -6415,27 +7113,10 @@ impl AgentManager {
         // full of screenshots cannot overflow the provider image budget and
         // fail every turn while it is in context; the agent reads what it
         // needs with `ws.note.read` / `ws.note.readAsset`.
-        if let Some(ids_json) = options.note_ids.as_ref() {
-            let ids: Vec<String> = ids_json
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !ids.is_empty() {
-                for note in self.services.load_note_references(workspace_id, &ids).await {
-                    let notice = note_reference_notice(
-                        &note.title,
-                        &note.id,
-                        &note.image_urls,
-                        note.omitted,
-                    );
-                    blocks.extend(text_prompt(&notice));
-                }
-            }
-        }
+        blocks.extend(
+            self.note_reference_blocks(workspace_id, options.note_ids.as_ref())
+                .await,
+        );
         // Auto-unarchive prompt notice: the claim that started THIS turn
         // actually flipped the workspace from Archived to Active
         // (`try_begin_outcome` armed the one-shot flag on the confirmed
@@ -6735,6 +7416,18 @@ impl AgentManager {
                 .iter()
                 .position(|message| queue_source(message).is_some_and(|id| ids.contains(&id)))
         });
+        // A flushed failed turn's entry names its directly persisted user
+        // row: drop just that row, which may precede unrelated exchanges.
+        let flushed_rows: HashSet<&str> = flushed_ids
+            .into_iter()
+            .flatten()
+            .filter(|id| {
+                messages
+                    .iter()
+                    .any(|message| message.role == "user" && &message.id == *id)
+            })
+            .map(String::as_str)
+            .collect();
         // Quota failover mid-turn (PROTOCOL §5.54): when the failed attempt
         // already persisted assistant/tool rows after the current user row,
         // the backup continues that turn — older history, then the cut-short
@@ -6804,6 +7497,7 @@ impl AgentManager {
             .filter(|message| {
                 message.role != "user"
                     || (!excluded_group_sources.contains(&message.id)
+                        && !flushed_rows.contains(message.id.as_str())
                         && !queue_source(message)
                             .is_some_and(|source| excluded_group_sources.contains(&source)))
             })
@@ -6967,6 +7661,10 @@ impl AgentManager {
         if let Some(child) = child {
             child.kill_tree().await;
         }
+        self.services
+            .pty()
+            .kill_scope(&crate::feature_ports::agent_terminal_scope(agent_id))
+            .await;
         removed
     }
 
@@ -7045,6 +7743,11 @@ impl AgentManager {
         if !children.is_empty() {
             RuntimeTeardown::kill_trees(children).await;
         }
+        let scopes: Vec<String> = agent_ids
+            .iter()
+            .map(crate::feature_ports::agent_terminal_scope)
+            .collect();
+        self.services.pty().kill_scopes(&scopes).await;
         fence
     }
 
@@ -7104,7 +7807,10 @@ impl AgentManager {
         // the flush). No-op when the slot is empty or was already flushed by a
         // caller (e.g. shutdown(), which flushes before delegating here).
         self.services.pin_live_turn(agent_id);
-        if let Some(worker) = self.workers.lock().unwrap().remove(agent_id) {
+        // The turn this stop ends. A turn that claims the slot during the
+        // awaits below keeps it: only this admission is released.
+        let stopped_turn = self.slots.holder(agent_id);
+        if let Some(worker) = self.slots.take_turn_worker(agent_id, stopped_turn) {
             worker.abort();
             self.retain_finishing_worker(worker);
         }
@@ -7140,6 +7846,7 @@ impl AgentManager {
         self.recreated.lock().unwrap().remove(agent_id);
         self.active_delivery_groups.lock().unwrap().remove(agent_id);
         self.prepend_pending.lock().unwrap().remove(agent_id);
+        self.guide_index_sent.lock().unwrap().remove(agent_id);
         // A spawn attempt cancelled by this teardown never reaches the
         // spawn-failure publisher that would consume its provider record.
         self.spawn_attempt_provider.lock().unwrap().remove(agent_id);
@@ -7155,6 +7862,7 @@ impl AgentManager {
         // later unrelated truncation must start a fresh episode rather than
         // inherit the old count and hit the cap early.
         self.services.take_truncation_redrive(agent_id);
+        self.services.take_background_job_reminder(agent_id);
         self.services.clear_truncation_redrives(agent_id);
         // The aborted worker's quota failover chain (PROTOCOL §5.54) belongs
         // to the aborted turn; the next worker re-arms its own.
@@ -7178,7 +7886,13 @@ impl AgentManager {
         if sync_store {
             self.sync_stop_redelivery(agent_id).await;
         }
-        self.end_turn(agent_id).await;
+        #[cfg(test)]
+        self.turn_schedule
+            .reach(turn_schedule::TurnStep::DetachReleasing)
+            .await;
+        if let Some(turn) = stopped_turn {
+            self.end_turn(agent_id, turn).await;
+        }
         let handle = original.as_ref().and_then(|original| {
             repository_origin::take(&self.handles, agent_id, original, Some(&self.registry))
         });
@@ -7260,29 +7974,40 @@ impl AgentManager {
         interrupted_by: Option<InterruptedBy>,
     ) -> InterruptOutcome {
         let suppress_idle_emit = reason == InterruptReason::PreemptedByMessage;
-        // The live connection is the interrupt capability; grab it WITHOUT
-        // removing the handle so the child stays alive for resume.
-        let original = self.handles.lock().unwrap().get(agent_id).map(|h| {
-            (
-                h.execution.runtime.clone(),
-                h.execution.runtime.notifications(),
-                h.repository_origin.clone(),
-            )
-        });
-        let Some((conn, notes, repository_origin)) = original else {
-            // No live session to interrupt → keep-alive is a no-op; fall back to
-            // the hard kill path (itself a no-op when the agent is already gone).
-            return InterruptOutcome::killed(self.stop_with_redelivery_arm(agent_id, reason).await);
+        // The turn this interrupt cuts short (`None`: no turn in flight).
+        // Every teardown below acts on it alone.
+        let mut target = self.slots.holder(agent_id);
+        // The live runtime is the interrupt capability; grab it WITHOUT
+        // removing the handle so the child stays alive for resume. It also
+        // names the session to cancel: the one its turns prompt on.
+        let (conn, notes, repository_origin, acp_session_id) = match self.live_cancel(agent_id) {
+            LiveCancel::Session {
+                runtime,
+                notifications,
+                repository_origin,
+                session_id,
+            } => (runtime, notifications, repository_origin, session_id),
+            // Nothing to keep alive: no runtime, or no turn's session started
+            // on it. Fall back to the hard kill path (itself a no-op when the
+            // agent is already gone).
+            LiveCancel::NoRuntime | LiveCancel::NoSession => {
+                return InterruptOutcome::killed(
+                    self.stop_with_redelivery_arm(agent_id, reason).await,
+                );
+            }
         };
-        // Resolve the persisted session for the workspace (terminal event) + the
-        // `acpSessionId` to cancel. Without an `acpSessionId` there is no
-        // in-flight turn to interrupt, so fall back to the kill path.
+        // The persisted session: the workspace (terminal event) and the
+        // provider quirks below.
         let session = self
             .services
             .store
             .get_agent_session_summary(agent_id)
             .await
             .ok();
+        #[cfg(test)]
+        self.turn_schedule
+            .reach(turn_schedule::TurnStep::InterruptObserved)
+            .await;
         if !repository_origin::is_current(&self.handles, agent_id, &repository_origin) {
             repository_origin.retire();
             return InterruptOutcome {
@@ -7291,10 +8016,21 @@ impl AgentManager {
                 interrupted_row_id: None,
             };
         }
-        let acp_session_id = session.as_ref().and_then(|s| s.acp_session_id.clone());
-        let Some(acp_session_id) = acp_session_id else {
-            return InterruptOutcome::killed(self.stop_with_redelivery_arm(agent_id, reason).await);
-        };
+        let current = self.slots.holder(agent_id);
+        if current != target {
+            // The turn chosen above ended during the read, and the worker
+            // may have started the next queued message. A preempting message
+            // was for that turn alone: it queues instead. A user stop is for
+            // whatever runs now, so it targets the current turn.
+            if reason == InterruptReason::PreemptedByMessage {
+                return InterruptOutcome {
+                    agent_found: true,
+                    preempted: false,
+                    interrupted_row_id: None,
+                };
+            }
+            target = current;
+        }
         // Pin the live-turn slot BEFORE aborting the worker: the abort drops
         // the worker future and with it the LiveTurnGuard, so an UNPINNED slot
         // read after the abort would race that drop and frequently lose the
@@ -7318,11 +8054,11 @@ impl AgentManager {
                 interrupted_row_id: None,
             };
         }
-        let turn_in_flight = self.is_busy(agent_id);
+        let turn_in_flight = target.is_some();
         repository_origin.interrupt_requests();
         // Abort the in-flight worker so it stops draining the turn/queue; the
         // child is kept alive (unlike `stop`, which also kills the child).
-        if let Some(worker) = self.workers.lock().unwrap().remove(agent_id) {
+        if let Some(worker) = self.slots.take_turn_worker(agent_id, target) {
             worker.abort();
             self.retain_finishing_worker(worker);
         }
@@ -7352,6 +8088,7 @@ impl AgentManager {
         // later unrelated truncation must start a fresh episode rather than
         // inherit the old count and hit the cap early.
         self.services.take_truncation_redrive(agent_id);
+        self.services.take_background_job_reminder(agent_id);
         self.services.clear_truncation_redrives(agent_id);
         // Persist the streamed-so-far assistant content as an interrupted
         // assistant row, stamped with the interruption reason (+ sender
@@ -7440,6 +8177,14 @@ impl AgentManager {
         match tokio::time::timeout(SESSION_CANCEL_WRITE_TIMEOUT, conn.cancel(&acp_session_id)).await
         {
             Ok(Ok(())) => self.arm_stale_cancel(agent_id),
+            // The cancel did not reach a runtime that is still running (a
+            // remote agent whose machine link is down): stop the runtime, so
+            // the turn does not keep running (a remote stop is queued for its
+            // machine).
+            Ok(Err(e)) if conn.is_alive() => {
+                tracing::info!(agent = %agent_id, error = %e, "session/cancel undeliverable to a live runtime: stopping it");
+                self.kill_original_child(agent_id, &repository_origin).await;
+            }
             Ok(Err(e)) if is_cancel_transport_closed(&e) => {
                 // Child already dead — expected race when cancelling a dead
                 // turn; the run_turn branch surfaces the real failure.
@@ -7513,7 +8258,14 @@ impl AgentManager {
         // channel lock is released when its task drops, so this cannot deadlock.
         {
             let mut guard = notes.lock().await;
-            Services::drain_replay_notifications(&mut guard, agent_id, workspace_id.as_ref()).await;
+            if let Some(compactable) =
+                Services::drain_replay_notifications(&mut guard, agent_id, workspace_id.as_ref())
+                    .await
+            {
+                self.services
+                    .record_compact_command(agent_id, compactable)
+                    .await;
+            }
         }
         // Mark the process idle (reapable) but keep its handle so it survives
         // for a follow-up resume. Flip BEFORE the slot release so the release
@@ -7521,7 +8273,13 @@ impl AgentManager {
         // an interrupt between turns (slot already released by the worker,
         // whose release already woke) then wakes nobody a second time.
         self.registry.mark_idle_slot_held(agent_id);
-        self.end_turn(agent_id).await;
+        #[cfg(test)]
+        self.turn_schedule
+            .reach(turn_schedule::TurnStep::InterruptReleasing)
+            .await;
+        if let Some(turn) = target {
+            self.end_turn(agent_id, turn).await;
+        }
         // Emit the single terminal `agent:stream:end` on stop (parity #14): the
         // aborted worker's `run_prompt_turn` no longer reaches its own emit.
         // Unlike the normal-completion emit, the interrupt terminal carries
@@ -7862,10 +8620,32 @@ impl AgentManager {
         removed
     }
 
+    /// Registered turn workers whose task has not finished.
+    #[cfg(test)]
+    pub(crate) fn live_worker_count_for_test(&self) -> usize {
+        self.slots.live_worker_count()
+    }
+
+    /// Release whatever turn holds the slot, for tests that staged one.
+    #[cfg(test)]
+    pub(crate) fn release_held_slot_for_test(&self, agent_id: &AgentId) {
+        if let Some(admission) = self.slots.holder(agent_id) {
+            self.release_in_flight_slot(agent_id, admission);
+        }
+    }
+
+    /// [`Self::end_turn`] for whatever turn holds the slot, for tests.
+    #[cfg(test)]
+    pub(crate) async fn end_held_turn_for_test(&self, agent_id: &AgentId) {
+        if let Some(admission) = self.slots.holder(agent_id) {
+            self.end_turn(agent_id, admission).await;
+        }
+    }
+
     /// Whether a turn loop is currently in flight for `agent_id` (consulted by
     /// `agent.sendMessage` to decide queue-vs-stream).
     pub(crate) fn is_busy(&self, agent_id: &AgentId) -> bool {
-        self.busy.lock().unwrap().contains(agent_id)
+        self.slots.is_busy(agent_id)
     }
 
     /// Snapshot every agent with a turn currently in flight together with its
@@ -7885,10 +8665,10 @@ impl AgentManager {
     ///
     /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
     pub fn list_busy(&self) -> Vec<(AgentId, WorkspaceId)> {
-        let busy = self.busy.lock().unwrap();
+        let busy = self.slots.lock();
         let agent_ws = self.agent_ws.lock().unwrap();
         let mut active = busy
-            .iter()
+            .agents()
             .filter_map(|agent_id| {
                 agent_ws
                     .get(agent_id)
@@ -7910,8 +8690,11 @@ impl AgentManager {
     /// §6.5/§6.7) so a hydrated chat reflects the live runtime rather than the
     /// stored `Pending` placeholder.
     #[cfg(test)]
-    async fn try_begin(&self, agent_id: &AgentId, workspace_id: &WorkspaceId) -> bool {
-        self.try_begin_turn(agent_id, workspace_id).await.is_some()
+    async fn try_begin(self: &Arc<Self>, agent_id: &AgentId, workspace_id: &WorkspaceId) -> bool {
+        self.try_begin_turn(agent_id, workspace_id)
+            .await
+            .map(TurnSlotClaim::hand_off)
+            .is_some()
     }
 
     /// [`AgentManager::try_begin_turn`] with the loss reason: callers that behave
@@ -7930,7 +8713,7 @@ impl AgentManager {
     /// while HOLDING the slot and park instead (monorepo#2513, PR #1244
     /// review).
     async fn try_begin_outcome(
-        &self,
+        self: &Arc<Self>,
         agent_id: &AgentId,
         workspace_id: &WorkspaceId,
         auto_unarchive: bool,
@@ -7948,18 +8731,18 @@ impl AgentManager {
         match self.claim_slot_sync(agent_id, workspace_id, || {
             Ok::<(), std::convert::Infallible>(())
         }) {
-            Ok(((), admission)) => {
+            Ok(((), claim)) => {
                 if boxed_await(|| {
                     self.begin_turn_side_effects(agent_id, workspace_id, auto_unarchive, fence)
                 })
                 .await
                 {
-                    TryBeginOutcome::Started(admission)
+                    TryBeginOutcome::Started(claim)
                 } else {
                     // Retired workspace whose revive failed: give the slot
                     // back; the caller treats it as "not started" and keeps
                     // the message queued.
-                    self.release_slot_sync(agent_id);
+                    self.release_slot_sync(agent_id, claim.hand_off());
                     TryBeginOutcome::ReviveFailed
                 }
             }
@@ -7983,10 +8766,10 @@ impl AgentManager {
     /// `stop_reason` (the turn-start side effects run only after a successful
     /// claim). Returns the popped entry with its draining guard.
     async fn try_begin_recovery_redrive(
-        &self,
+        self: &Arc<Self>,
         agent_id: &AgentId,
         workspace_id: &WorkspaceId,
-    ) -> Option<((QueuedMessage, DrainingGuard), TurnAdmission)> {
+    ) -> Option<((QueuedMessage, DrainingGuard), TurnSlotClaim)> {
         let gate = self.turn_start_gates.for_agent(agent_id);
         let _starting = gate.lock().await;
         let fence = boxed_await(|| self.services.turn_start_archive_fence(workspace_id)).await;
@@ -7998,7 +8781,36 @@ impl AgentManager {
             }
         });
         match claimed {
-            Ok(popped) => {
+            Ok((mut popped, claim)) => {
+                // On a store other processes share, the entry is claimed in
+                // the store before any turn-start side effect: one another
+                // process delivered or removed first is not delivered, and a
+                // failed claim write puts it back, marker and all.
+                match boxed_await(|| self.services.claim_drained(agent_id, &mut popped)).await {
+                    Ok(lost) if lost.is_empty() => {}
+                    Ok(_) => {
+                        self.release_slot_sync(agent_id, claim.hand_off());
+                        return None;
+                    }
+                    Err(_) => {
+                        self.release_slot_sync(agent_id, claim.hand_off());
+                        let (message, draining) = popped;
+                        let id = message.id.clone();
+                        // An entry another process is known to have taken
+                        // is not this process's to put back.
+                        if !self
+                            .services
+                            .without_known_lost(agent_id, vec![message.clone()])
+                            .is_empty()
+                        {
+                            self.services.requeue_front(agent_id, message);
+                            self.services.mark_parked_recovery_send(agent_id, id);
+                        }
+                        drop(draining);
+                        return None;
+                    }
+                }
+                let popped = (popped, claim);
                 if boxed_await(|| self.begin_turn_side_effects(agent_id, workspace_id, true, fence))
                     .await
                 {
@@ -8006,8 +8818,8 @@ impl AgentManager {
                 } else {
                     // Retired workspace whose revive failed: release the
                     // slot and put the popped entry back at the queue head.
-                    let ((message, draining), _) = popped;
-                    self.release_slot_sync(agent_id);
+                    let ((message, draining), claim) = popped;
+                    self.release_slot_sync(agent_id, claim.hand_off());
                     self.services.requeue_front(agent_id, message);
                     drop(draining);
                     None
@@ -8037,11 +8849,11 @@ impl AgentManager {
     /// (`draining_queue_entries` → `agent_queues` → `parked_recovery_sends`);
     /// nothing acquires those and then `busy`, so the order is acyclic.
     fn claim_slot_sync<T, E>(
-        &self,
+        self: &Arc<Self>,
         agent_id: &AgentId,
         workspace_id: &WorkspaceId,
         precondition: impl FnOnce() -> std::result::Result<T, E>,
-    ) -> std::result::Result<(T, TurnAdmission), SlotClaimLoss<E>> {
+    ) -> std::result::Result<(T, TurnSlotClaim), SlotClaimLoss<E>> {
         // Insert into `agent_ws` while still holding the `busy` lock
         // (busy → agent_ws order, matching `list_busy`) so a concurrent
         // `list_busy` never observes a busy agent without its workspace.
@@ -8055,7 +8867,7 @@ impl AgentManager {
             // turn. Any delivery that already passed its store check parks.
             return Err(SlotClaimLoss::ReapClaimed);
         }
-        let mut busy = self.busy.lock().unwrap();
+        let mut busy = self.slots.lock();
         // An agent claimed by the idle-reap sweep (monorepo#2118) counts
         // as busy: the sweep is about to (or is mid-way through) killing
         // its child tree, so starting a turn now would hand that turn's
@@ -8100,12 +8912,7 @@ impl AgentManager {
         // A new claim's own end supersedes any earlier release's pending
         // idle write. (`settled_turns` cannot survive a release.)
         self.pending_idle_writes.lock().unwrap().remove(agent_id);
-        busy.insert(agent_id.clone());
-        let admission = TurnAdmission(self.next_admission.fetch_add(1, AtomicOrdering::Relaxed));
-        self.turn_admissions
-            .lock()
-            .unwrap()
-            .insert(agent_id.clone(), admission);
+        let admission = busy.admit(agent_id);
         if busy.len() == 1 {
             *self.idle_since.lock().unwrap() = None;
         }
@@ -8113,7 +8920,15 @@ impl AgentManager {
             .lock()
             .unwrap()
             .insert(agent_id.clone(), workspace_id.clone());
-        Ok((claimed, admission))
+        let claim = TurnSlotClaim {
+            manager: self.clone(),
+            agent_id: agent_id.clone(),
+            workspace_id: workspace_id.clone(),
+            admission,
+            armed: true,
+            persist_idle: true,
+        };
+        Ok((claimed, claim))
     }
 
     /// Start of the current continuous stretch with no turn in flight, or
@@ -8134,7 +8949,7 @@ impl AgentManager {
     ///
     /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
     pub fn idle_since(&self) -> Option<Instant> {
-        let busy = self.busy.lock().unwrap();
+        let busy = self.slots.lock();
         if !busy.is_empty() {
             return None;
         }
@@ -8155,13 +8970,9 @@ impl AgentManager {
         archive_fence: Option<crate::ArchiveFenceGuard>,
     ) -> bool {
         #[cfg(test)]
-        {
-            let pause = self.turn_start_pause.lock().unwrap().take();
-            if let Some(pause) = pause {
-                pause.reached.notify_one();
-                pause.resume.notified().await;
-            }
-        }
+        self.turn_schedule
+            .reach(turn_schedule::TurnStep::TurnStarting)
+            .await;
         {
             // A real turn is starting: if the workspace is Archived, flip it
             // back to Active and emit the stamped §6.5 delta (auto-unarchive
@@ -8247,40 +9058,27 @@ impl AgentManager {
             self.services
                 .materialize_legacy_pending_questions_marker(agent_id)
                 .await;
-            // A real turn is starting: this agent's monitoring-idle waiting
-            // period (if any) is over, so clear its once-per-period advisory
-            // markers — the NEXT hook-/PR-monitor-waiting idle opens a NEW
-            // period and may advise its still-armed watchers again. Without
-            // this, the markers only cleared at genuine settlement, so a
-            // child woken mid-wait (user message, hook dispatch) that
-            // stalled monitoring-idle again parked its watchers in silence
-            // indefinitely. Best-effort: a failed clear only suppresses one
-            // future advisory, never a real wake — settlement still clears.
-            self.services
-                .clear_advisory_wake_periods_in_memory_for_child(agent_id);
-            if let Err(e) = self
-                .services
-                .store
-                .clear_advisory_wake_deliveries_for_child(agent_id)
-                .await
-            {
-                tracing::warn!(
-                    error = %e,
-                    agent = %agent_id.0,
-                    "failed to clear advisory-wake markers at turn start"
-                );
-            }
             self.services.agent_activity_begin(workspace_id).await;
-            // Clear stop_reason when starting a new turn: successful turns leave it cleared.
-            self.persist_status_with_stop_reason(
-                agent_id,
-                workspace_id,
-                AgentStatus::Active,
-                true,
-                Some(None),
-                true,
-            )
-            .await;
+            #[cfg(test)]
+            let faulted = self
+                .turn_schedule
+                .take_fault(turn_schedule::TurnFault::ActiveWrite);
+            #[cfg(not(test))]
+            let faulted = false;
+            // Clear stop_reason when starting a new turn: successful turns
+            // leave it cleared. A failed write leaves an older `Error` saved;
+            // the slot still records that this turn is not the failed one.
+            if !faulted {
+                self.persist_status_with_stop_reason(
+                    agent_id,
+                    workspace_id,
+                    AgentStatus::Active,
+                    true,
+                    Some(None),
+                    true,
+                )
+                .await;
+            }
         }
         true
     }
@@ -8288,8 +9086,8 @@ impl AgentManager {
     /// Release the in-flight slot without persisting agent status (used when
     /// terminal spawn failure already persisted Error status and we only need
     /// to release `busy/agent_ws` so a future message can restart the worker).
-    fn release_in_flight_slot(&self, agent_id: &AgentId) {
-        let Some(workspace_id) = self.release_slot_sync(agent_id) else {
+    fn release_in_flight_slot(&self, agent_id: &AgentId, admission: TurnAdmission) {
+        let Some(workspace_id) = self.release_slot_sync(agent_id, admission) else {
             return;
         };
         if let Some(workspace_id) = workspace_id {
@@ -8298,7 +9096,7 @@ impl AgentManager {
     }
 
     fn owns_admission(&self, agent_id: &AgentId, admission: TurnAdmission) -> bool {
-        self.turn_admissions.lock().unwrap().get(agent_id) == Some(&admission)
+        self.slots.owns(agent_id, admission)
     }
 
     /// Pre-spawn exits belong to the admitted request, not whichever turn
@@ -8316,9 +9114,9 @@ impl AgentManager {
             return;
         }
         if persist_idle {
-            self.end_turn(agent_id).await;
+            self.end_turn(agent_id, admission).await;
         } else {
-            self.release_in_flight_slot(agent_id);
+            self.release_in_flight_slot(agent_id, admission);
         }
     }
 
@@ -8341,7 +9139,7 @@ impl AgentManager {
             .runtime()
             .track_script_monitor_worker(&self.services, agent_id, None);
         self.clear_worker(agent_id);
-        self.end_turn(agent_id).await;
+        self.end_turn(agent_id, admission).await;
         drop(starting);
         self.services.persist_queue_snapshot(agent_id).await;
         self.services
@@ -8386,15 +9184,18 @@ impl AgentManager {
         workspace_id: &WorkspaceId,
         content: &str,
         options: &TurnOptions,
-        admission: TurnAdmission,
+        mut claim: TurnSlotClaim,
     ) {
         let gate = self.turn_start_gates.for_agent(agent_id);
         let _starting = gate.lock().await;
-        if self.is_shutting_down() || !self.owns_admission(agent_id, admission) {
+        if self.is_shutting_down() || !self.owns_admission(agent_id, claim.admission()) {
+            claim.hand_off();
             return;
         }
+        // A cancelled failure path must not overwrite the `Error` it persists.
+        claim.persist_idle = false;
         handle_drain_persist_failure(self, agent_id, workspace_id, content, options).await;
-        self.release_in_flight_slot(agent_id);
+        self.release_in_flight_slot(agent_id, claim.hand_off());
     }
 
     async fn prepare_admitted_flush_turn(
@@ -8403,8 +9204,9 @@ impl AgentManager {
         workspace_id: &WorkspaceId,
         entries: Vec<QueuedMessage>,
         draining: DrainingGuard,
-        admission: TurnAdmission,
+        claim: &mut TurnSlotClaim,
     ) -> FlushPrep {
+        let admission = claim.admission();
         let gate = self.turn_start_gates.for_agent(agent_id);
         let _starting = gate.lock().await;
         if self.is_shutting_down() {
@@ -8420,7 +9222,8 @@ impl AgentManager {
         }
         // Flush preparation can requeue entries and persist Error on append
         // failure. Order all of those effects before retirement detaches.
-        prepare_flush_turn(self, agent_id, workspace_id, entries, draining).await
+        prepare_flush_turn_claimed(self, agent_id, workspace_id, entries, draining, Some(claim))
+            .await
     }
 
     /// Remove `agent_id` from `busy` and `agent_ws` atomically with respect to
@@ -8435,8 +9238,12 @@ impl AgentManager {
     /// re-queue, and only admit on its next timed re-check. Runs AFTER the
     /// `busy` guard is dropped — the registry lock is never nested under it.
     #[expect(clippy::option_option)] // outer = was-busy, inner = the removed entry
-    fn release_slot_sync(&self, agent_id: &AgentId) -> Option<Option<WorkspaceId>> {
-        self.release_slot_sync_inner(agent_id, false)
+    fn release_slot_sync(
+        &self,
+        agent_id: &AgentId,
+        admission: TurnAdmission,
+    ) -> Option<Option<WorkspaceId>> {
+        self.release_slot_sync_inner(agent_id, admission, false)
             .map(|removed| removed.map(|(workspace_id, _)| workspace_id))
     }
 
@@ -8447,15 +9254,15 @@ impl AgentManager {
     fn release_slot_sync_inner(
         &self,
         agent_id: &AgentId,
+        admission: TurnAdmission,
         record_idle_write: bool,
     ) -> Option<Option<(WorkspaceId, Option<u64>)>> {
         let removed = {
-            let mut busy = self.busy.lock().unwrap();
-            if !busy.remove(agent_id) {
+            let mut busy = self.slots.lock();
+            if !busy.release(agent_id, admission) {
                 return None;
             }
             self.settled_turns.lock().unwrap().remove(agent_id);
-            self.turn_admissions.lock().unwrap().remove(agent_id);
             if busy.is_empty() {
                 *self.idle_since.lock().unwrap() = Some(Instant::now());
             }
@@ -8493,7 +9300,7 @@ impl AgentManager {
     /// the slot (insert precedes the release's clear) or the slot is gone
     /// (insert is skipped entirely).
     fn arm_auto_unarchive_flag_if_slot_held(&self, agent_id: &AgentId, notice: String) {
-        let busy = self.busy.lock().unwrap();
+        let busy = self.slots.lock();
         if busy.contains(agent_id) {
             self.auto_unarchived
                 .lock()
@@ -8507,7 +9314,7 @@ impl AgentManager {
     /// busy → `settled_turns`, matching [`Self::claim_slot_sync`]); claims and
     /// releases clear it under the same lock, so it never outlives the slot.
     pub(crate) fn mark_turn_settled_if_slot_held(&self, agent_id: &AgentId) {
-        let busy = self.busy.lock().unwrap();
+        let busy = self.slots.lock();
         if busy.contains(agent_id) {
             self.settled_turns.lock().unwrap().insert(agent_id.clone());
         }
@@ -8541,8 +9348,8 @@ impl AgentManager {
     /// the `AgentRunning → Idle` edge. Also persists the `agent_session.status`
     /// transition to `RuntimeIdle` and emits `agent:status-changed` (PROTOCOL
     /// §6.5/§6.7) so a hydrated chat reflects the post-turn idle state.
-    async fn end_turn(&self, agent_id: &AgentId) {
-        let Some(released) = self.release_slot_sync_inner(agent_id, true) else {
+    async fn end_turn(&self, agent_id: &AgentId, admission: TurnAdmission) {
+        let Some(released) = self.release_slot_sync_inner(agent_id, admission, true) else {
             return;
         };
         if let Some((workspace_id, token)) = released {
@@ -8628,11 +9435,9 @@ impl AgentManager {
     ) {
         let gate = self.services.attention_mutation_gates.for_agent(agent_id);
         let _guard = gate.lock().await;
-        let ts = now_iso();
         match self
             .services
-            .store
-            .clear_attention_request(workspace_id, agent_id, &ts)
+            .clear_attention_request_announced(workspace_id, agent_id)
             .await
         {
             Ok(true) => {
@@ -8640,14 +9445,6 @@ impl AgentManager {
                 // surfacing outright — the turn-end flush must not resurrect
                 // a request the user's own delivery just dismissed.
                 self.services.take_deferred_attention(agent_id);
-                self.services
-                    .publish_agent_mutation_event(
-                        workspace_id,
-                        agent_id,
-                        intent_core::events::AGENT_UPDATED,
-                        json!({ "agentId": agent_id.0, "attentionRequestCleared": true }),
-                    )
-                    .await;
                 // Retiring the request can retire the workspace's
                 // needs_attention displayStatus (§6.5 step 0):
                 // recompute-and-compare.
@@ -8730,6 +9527,22 @@ impl AgentManager {
     /// failures are logged and swallowed: the runtime turn is the source of
     /// truth and a transient store/bus error must not abort the in-flight slot
     /// transition.
+    /// Saved-status bookkeeping for the slot holder. `Error` marks it as the
+    /// failed turn BEFORE the write, so a retry that reads the written
+    /// `Error` finds the mark.
+    fn note_saving_status(&self, agent_id: &AgentId, status: AgentStatus) {
+        if status == AgentStatus::Error {
+            self.slots.mark_failing(agent_id);
+        }
+    }
+
+    /// Any other saved status means the holder is no longer the failed turn.
+    fn note_saved_status(&self, agent_id: &AgentId, status: AgentStatus) {
+        if status != AgentStatus::Error {
+            self.slots.clear_failing(agent_id);
+        }
+    }
+
     async fn persist_status(
         &self,
         agent_id: &AgentId,
@@ -8738,6 +9551,7 @@ impl AgentManager {
         is_active: bool,
     ) {
         let ts = now_iso();
+        self.note_saving_status(agent_id, status);
         if let Err(e) = self
             .services
             .store
@@ -8750,6 +9564,7 @@ impl AgentManager {
             tracing::warn!(agent = %agent_id, error = %e, "failed to persist agent status");
             return;
         }
+        self.note_saved_status(agent_id, status);
         let Ok(Value::String(serialized_status)) = serde_json::to_value(status) else {
             return;
         };
@@ -8803,10 +9618,11 @@ impl AgentManager {
         is_active: bool,
         stop_reason: Option<Option<String>>,
         turn_boundary: bool,
-    ) {
+    ) -> bool {
         let ts = now_iso();
         // Clone stop_reason for event emission (we need it after the store call moves it).
         let stop_reason_for_event = stop_reason.clone();
+        self.note_saving_status(agent_id, status);
         if let Err(e) = self
             .services
             .store
@@ -8814,10 +9630,11 @@ impl AgentManager {
             .await
         {
             tracing::warn!(agent = %agent_id, error = %e, "failed to persist agent status + stop_reason");
-            return;
+            return false;
         }
+        self.note_saved_status(agent_id, status);
         let Ok(Value::String(serialized_status)) = serde_json::to_value(status) else {
-            return;
+            return true;
         };
         // Build the event data. When stop_reason is Some(_) — i.e. the call sets or
         // clears the persisted value — include "stopReason" in the event: the string
@@ -8866,20 +9683,40 @@ impl AgentManager {
             self.services
                 .schedule_last_activity_event(workspace_id.clone());
         }
+        true
     }
 
     /// Release per-agent ownership while retaining the task's persistence tail.
     fn clear_worker(&self, agent_id: &AgentId) {
-        let mut workers = self.workers.lock().unwrap();
         // A finishing worker may already have released its admission, allowing
         // a new send to replace its handle. Only deregister the calling task:
         // removing its replacement would leave that turn unabortable, racing
         // its final append against an interruption flush (intent#6594).
-        if workers
-            .get(agent_id)
-            .is_some_and(|worker| Some(worker.id()) == tokio::task::try_id())
-        {
-            let worker = workers.remove(agent_id).expect("checked worker identity");
+        if let Some(worker) = self.slots.take_own_worker(agent_id) {
+            self.retain_finishing_worker(worker);
+        }
+    }
+
+    /// Register the worker that runs `admission`'s turn. Its caller checked
+    /// the admission under the closure locks; a teardown that released the
+    /// slot since then wins, and the worker is aborted unregistered.
+    fn register_worker(&self, agent_id: AgentId, admission: TurnAdmission, worker: JoinHandle<()>) {
+        match self.slots.register_worker(agent_id, admission, worker) {
+            Ok(Some(previous)) => self.retain_finishing_worker(previous),
+            Ok(None) => {}
+            Err((agent_id, stale)) => {
+                tracing::debug!(agent = %agent_id, "turn released before its worker registered");
+                stale.abort();
+                self.retain_finishing_worker(stale);
+            }
+        }
+    }
+
+    /// Abort the worker of `admission`'s turn; a no-op once that turn has
+    /// released its slot.
+    fn abort_worker(&self, agent_id: &AgentId, admission: TurnAdmission) {
+        if let Some(worker) = self.slots.take_worker(agent_id, admission) {
+            worker.abort();
             self.retain_finishing_worker(worker);
         }
     }
@@ -8942,6 +9779,9 @@ impl AgentManager {
         message_id: Option<String>,
         mut options: TurnOptions,
     ) -> Result<Value> {
+        // Only this send's durable write guards the claim: never a worker,
+        // a requeue or a drain of the entry later.
+        let delivery_claim = options.delivery_claim.take();
         self.services
             .refuse_in_node_mode("sending to a local agent")?;
         crate::agent_ops::validate_submission_id(message_id.as_deref())?;
@@ -8961,11 +9801,7 @@ impl AgentManager {
             }
         }
         if options.queued_submission_order == 0 {
-            options.queued_submission_order = self
-                .services
-                .queue_submission_order
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                + 1;
+            options.queued_submission_order = self.services.next_submission_order();
             options.queued_correlation_order_known = true;
         }
         // A2A sender header (intent-hq/intent#3721, monorepo#1015): the runtime front door — gated
@@ -8994,7 +9830,7 @@ impl AgentManager {
         // `create_agent` workspace-MCP scope) — must key on the workspace
         // the target lives in, not the caller's.
         let workspace_id = Self::session_workspace(&agent_id, &workspace_id, &session);
-        let _mutation = self.services.workspace_mutations.enter(&workspace_id)?;
+        let mutation = self.services.workspace_mutations.enter(&workspace_id)?;
         if let Some(result) = self.services.submission_replay(
             &agent_id,
             &message_id,
@@ -9019,17 +9855,27 @@ impl AgentManager {
                 stop_reason = session.stop_reason.as_deref().unwrap_or(""),
                 "session is quarantined (poisoned); parking message in queue instead of driving a turn"
             );
-            let (queued, position) = self.services.enqueue_submission(
-                &agent_id,
-                Some(message_id.clone()),
-                content,
-                options.image_blocks.clone(),
-                options.file_blocks.clone(),
-                options.message_metadata.clone(),
-                options.queued_prepend(),
-                options.interrupt_priority,
-                options.origin,
-            )?;
+            let (queued, position) = self
+                .services
+                .enqueue_under_claim(
+                    &agent_id,
+                    message_id.as_str(),
+                    delivery_claim.as_ref(),
+                    || {
+                        self.services.enqueue_submission(
+                            &agent_id,
+                            Some(message_id.clone()),
+                            content,
+                            options.image_blocks.clone(),
+                            options.file_blocks.clone(),
+                            options.message_metadata.clone(),
+                            options.queued_prepend(),
+                            options.interrupt_priority,
+                            options.origin,
+                        )
+                    },
+                )
+                .await?;
             let mut result = json!({
                 "success": true,
                 "queued": true,
@@ -9077,17 +9923,27 @@ impl AgentManager {
         if !options.origin.is_user() && !workspace_id.is_chief() {
             match self.services.store.get_workspace(&workspace_id).await {
                 Ok(ws) if ws.archived => {
-                    let (queued, position) = self.services.enqueue_submission(
-                        &agent_id,
-                        Some(message_id.clone()),
-                        content,
-                        options.image_blocks.clone(),
-                        options.file_blocks.clone(),
-                        options.message_metadata.clone(),
-                        options.queued_prepend(),
-                        options.interrupt_priority,
-                        options.origin,
-                    )?;
+                    let (queued, position) = self
+                        .services
+                        .enqueue_under_claim(
+                            &agent_id,
+                            message_id.as_str(),
+                            delivery_claim.as_ref(),
+                            || {
+                                self.services.enqueue_submission(
+                                    &agent_id,
+                                    Some(message_id.clone()),
+                                    content,
+                                    options.image_blocks.clone(),
+                                    options.file_blocks.clone(),
+                                    options.message_metadata.clone(),
+                                    options.queued_prepend(),
+                                    options.interrupt_priority,
+                                    options.origin,
+                                )
+                            },
+                        )
+                        .await?;
                     let mut result = json!({
                         "success": true,
                         "queued": true,
@@ -9151,17 +10007,27 @@ impl AgentManager {
                 Ok(ws) if ws.archived
             )
         {
-            let (queued, position) = self.services.enqueue_submission(
-                &agent_id,
-                Some(message_id.clone()),
-                content,
-                options.image_blocks.clone(),
-                options.file_blocks.clone(),
-                options.message_metadata.clone(),
-                options.queued_prepend(),
-                options.interrupt_priority,
-                options.origin,
-            )?;
+            let (queued, position) = self
+                .services
+                .enqueue_under_claim(
+                    &agent_id,
+                    message_id.as_str(),
+                    delivery_claim.as_ref(),
+                    || {
+                        self.services.enqueue_submission(
+                            &agent_id,
+                            Some(message_id.clone()),
+                            content,
+                            options.image_blocks.clone(),
+                            options.file_blocks.clone(),
+                            options.message_metadata.clone(),
+                            options.queued_prepend(),
+                            options.interrupt_priority,
+                            options.origin,
+                        )
+                    },
+                )
+                .await?;
             let mut result = json!({
                 "success": true,
                 "queued": true,
@@ -9175,14 +10041,107 @@ impl AgentManager {
                 .await;
             return Ok(result);
         }
+        // A fresh send into an `Error` session whose failed turn's message
+        // still waits in the queue: queue this one behind it and lift the
+        // Error park, so the batch flush delivers both in order in one turn.
+        // A direct turn would run this message first, and a provider session
+        // that never saw the failed one would lack it. `Pending` is the same
+        // moment after `agent.retry` lifted the park but before its drain
+        // started; `redrive_failed_turn` then only drains. A stopped or idle
+        // session keeps the direct send. While the failing worker still holds
+        // the slot, the parked recovery send below applies instead.
+        if matches!(session.status, AgentStatus::Error | AgentStatus::Pending)
+            && !self.is_busy(&agent_id)
+            && self.services.has_ready_failed_turn(&agent_id)
+        {
+            let (queued, position) = self
+                .services
+                .enqueue_under_claim(
+                    &agent_id,
+                    message_id.as_str(),
+                    delivery_claim.as_ref(),
+                    || {
+                        self.services.enqueue_submission(
+                            &agent_id,
+                            Some(message_id.clone()),
+                            content,
+                            options.image_blocks.clone(),
+                            options.file_blocks.clone(),
+                            options.message_metadata.clone(),
+                            options.queued_prepend(),
+                            options.interrupt_priority,
+                            options.origin,
+                        )
+                    },
+                )
+                .await?;
+            let mut result = json!({
+                "success": true,
+                "queued": true,
+                "queuedMessage": queued.to_value(position),
+                "turnId": queued.turn_id,
+            });
+            queued.attach_correlation(&mut result);
+            self.services.publish_queue_updated(&agent_id).await;
+            // The message is queued: an error here must not reach the client,
+            // which would send it again. It stays queued behind the failed
+            // one for the next send or Try again to redrive.
+            if let Err(error) = self.redrive_failed_turn(&agent_id, &workspace_id).await {
+                tracing::warn!(
+                    agent = %agent_id,
+                    %error,
+                    "could not lift a failed turn's park after queueing a new message; it stays queued"
+                );
+            }
+            return Ok(result);
+        }
         #[cfg(test)]
         if options.reject_on_shutdown {
             if let Some(park) = &self.services.interrupted_resume_park {
-                park.entered.notify_one();
-                park.release.notified().await;
+                park.pause().await;
             }
         }
-        let Some(admission) = self.try_begin_turn(&agent_id, &workspace_id).await else {
+        let session_status = session.status;
+        let this = Arc::clone(self);
+        crate::workspace_mutations::run_detached(
+            &self.services.turn_start_tasks,
+            Some(mutation),
+            Box::pin(async move {
+                this.send_message_claimed(
+                    agent_id,
+                    workspace_id,
+                    content,
+                    message_id,
+                    options,
+                    session_status,
+                    delivery_claim,
+                )
+                .await
+            }),
+        )
+        .await
+    }
+
+    /// The claim-to-spawn half of [`Self::send_message`]. It runs detached
+    /// because the slot claim, the user-row persist and the worker spawn must
+    /// finish together: a caller dropped between them (a request budget
+    /// expiring, intent-hq/intent#9927) otherwise left the slot claimed with
+    /// no worker, and every later delivery queued behind a turn that never ran.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the delivery claim rides beside the options so no worker keeps it"
+    )]
+    async fn send_message_claimed(
+        self: Arc<Self>,
+        agent_id: AgentId,
+        workspace_id: WorkspaceId,
+        content: String,
+        message_id: String,
+        mut options: TurnOptions,
+        session_status: AgentStatus,
+        delivery_claim: Option<DeliveryClaim>,
+    ) -> Result<Value> {
+        let Some(claim) = self.try_begin_turn(&agent_id, &workspace_id).await else {
             // A resume may have claimed its durable interruption before closure
             // and awaited store work since the entry check. Refuse here too:
             // shutdown is monotonic and the failed claim created no busy slot
@@ -9203,30 +10162,48 @@ impl AgentManager {
             // still-`Active` turn is an ordinary mid-turn queue entry: if
             // that turn later fails it stays behind the STAB-52 gate for
             // `agent.retry`, exactly as before.
-            let (queued, position) = if session.status == AgentStatus::Error {
-                self.services.enqueue_recovery_send(
-                    &agent_id,
-                    message_id.clone(),
-                    content,
-                    options.image_blocks.clone(),
-                    options.file_blocks.clone(),
-                    options.message_metadata.clone(),
-                    options.queued_prepend(),
-                    options.interrupt_priority,
-                    options.origin,
-                )?
+            let (queued, position) = if session_status == AgentStatus::Error {
+                self.services
+                    .enqueue_under_claim(
+                        &agent_id,
+                        message_id.as_str(),
+                        delivery_claim.as_ref(),
+                        || {
+                            self.services.enqueue_recovery_send(
+                                &agent_id,
+                                message_id.clone(),
+                                content,
+                                options.image_blocks.clone(),
+                                options.file_blocks.clone(),
+                                options.message_metadata.clone(),
+                                options.queued_prepend(),
+                                options.interrupt_priority,
+                                options.origin,
+                            )
+                        },
+                    )
+                    .await?
             } else {
-                self.services.enqueue_submission(
-                    &agent_id,
-                    Some(message_id.clone()),
-                    content,
-                    options.image_blocks.clone(),
-                    options.file_blocks.clone(),
-                    options.message_metadata.clone(),
-                    options.queued_prepend(),
-                    options.interrupt_priority,
-                    options.origin,
-                )?
+                self.services
+                    .enqueue_under_claim(
+                        &agent_id,
+                        message_id.as_str(),
+                        delivery_claim.as_ref(),
+                        || {
+                            self.services.enqueue_submission(
+                                &agent_id,
+                                Some(message_id.clone()),
+                                content,
+                                options.image_blocks.clone(),
+                                options.file_blocks.clone(),
+                                options.message_metadata.clone(),
+                                options.queued_prepend(),
+                                options.interrupt_priority,
+                                options.origin,
+                            )
+                        },
+                    )
+                    .await?
             };
             let mut result = json!({
                 "success": true,
@@ -9241,6 +10218,16 @@ impl AgentManager {
             // nobody else will consume the marker — probe now.
             self.redrive_parked_recovery_send(&agent_id, &workspace_id)
                 .await;
+            // A wake queued under a delivery claim was not drainable until
+            // its guarded write committed: a turn that ended meanwhile
+            // skipped it, so drain now (a no-op while a turn holds the slot).
+            if delivery_claim.is_some() {
+                Box::pin(
+                    self.clone()
+                        .try_drain_queue(agent_id.clone(), workspace_id.clone()),
+                )
+                .await;
+            }
             return Ok(result);
         };
         // Delivery-time unblocked hints (monorepo#2044), direct-send arm: an
@@ -9288,23 +10275,44 @@ impl AgentManager {
         // `messageId` and the `agent:message` event both name the actual
         // transcript row (PROTOCOL §5.5 — previously the store minted its own
         // UUIDv7 id and the result id named nothing).
-        let message = match self
-            .services
-            .store
-            .append_agent_message_with_provenance(
+        let origin = usage_message_origin(options.origin, options.message_metadata.as_ref());
+        let appended = if let Some(delivery) = delivery_claim.as_ref() {
+            // Boxed: keeps the send future the size it was without a claim.
+            Box::pin(self.services.store.append_agent_message_guarded(
                 &agent_id,
                 &message_id,
                 "user",
                 &blocks,
                 options.message_metadata.as_ref(),
                 &now_iso(),
-                usage_message_origin(options.origin, options.message_metadata.as_ref()),
-            )
+                origin,
+                &delivery.0,
+            ))
             .await
-        {
+        } else {
+            self.services
+                .store
+                .append_agent_message_with_provenance(
+                    &agent_id,
+                    &message_id,
+                    "user",
+                    &blocks,
+                    options.message_metadata.as_ref(),
+                    &now_iso(),
+                    origin,
+                )
+                .await
+        };
+        let message = match appended {
             Ok(message) => {
                 self.services.invalidate_agent_list_cache(&workspace_id);
                 message
+            }
+            // A lost delivery claim wrote nothing and must not fall back to
+            // the queue: the claim's next holder delivers the wake.
+            Err(lost @ Error::LeaseLost(_)) => {
+                claim.release(true).await;
+                return Err(lost);
             }
             Err(append_err) => {
                 // Store write failed on a validated agent (e.g. duplicate
@@ -9312,7 +10320,7 @@ impl AgentManager {
                 // `agent.sendMessage` fallback (PROTOCOL §5.5). Self-drain:
                 // the slot we just released will be reclaimed below if the
                 // queue is ready and the agent is otherwise free.
-                self.finish_admission(&agent_id, admission, true).await;
+                claim.release(true).await;
                 // Check-then-act race guard (monorepo#564): if the session
                 // vanished between the up-front validation and the append
                 // (concurrent delete), fail closed like the guard rather than
@@ -9330,17 +10338,27 @@ impl AgentManager {
                         agent_id.0
                     )));
                 }
-                let (queued, position) = self.services.enqueue_submission(
-                    &agent_id,
-                    Some(message_id.clone()),
-                    content,
-                    options.image_blocks.clone(),
-                    options.file_blocks.clone(),
-                    options.message_metadata.clone(),
-                    options.queued_prepend(),
-                    options.interrupt_priority,
-                    options.origin,
-                )?;
+                let (queued, position) = self
+                    .services
+                    .enqueue_under_claim(
+                        &agent_id,
+                        message_id.as_str(),
+                        delivery_claim.as_ref(),
+                        || {
+                            self.services.enqueue_submission(
+                                &agent_id,
+                                Some(message_id.clone()),
+                                content,
+                                options.image_blocks.clone(),
+                                options.file_blocks.clone(),
+                                options.message_metadata.clone(),
+                                options.queued_prepend(),
+                                options.interrupt_priority,
+                                options.origin,
+                            )
+                        },
+                    )
+                    .await?;
                 let mut result = json!({
                     "success": true,
                     "queued": true,
@@ -9397,7 +10415,7 @@ impl AgentManager {
         self.services
             .maybe_emit_display_status_changed(&workspace_id)
             .await;
-        self.spawn_worker(agent_id, workspace_id, content, options, true, admission);
+        self.spawn_worker(agent_id, workspace_id, content, options, true, claim);
         Ok(json!({
             "success": true,
             "queued": false,
@@ -9467,6 +10485,11 @@ impl AgentManager {
     /// exactly the marked entry, bypassing the batch flush and the head pop;
     /// every other gate — busy, ready-to-send, archived, quarantine, retired
     /// — still applies.
+    ///
+    /// Runs detached like `send_message`'s claim (intent-hq/intent#9927): a
+    /// kick whose caller is dropped after the slot claim (a JS budget expiry
+    /// around a child report) must not leave the agent busy with no worker
+    /// while every later delivery queues behind it (intent-hq/intent#9985).
     fn try_drain_queue_inner(
         self: Arc<Self>,
         agent_id: AgentId,
@@ -9474,14 +10497,22 @@ impl AgentManager {
         redrive_error_park: bool,
     ) -> intent_core::BoxFuture<'static, ()> {
         Box::pin(async move {
-            let services = self.services.clone();
-            services
-                .instruction_admission(self.try_drain_queue_authorized(
-                    agent_id,
-                    workspace_id,
-                    redrive_error_park,
-                ))
-                .await;
+            let tasks = (*self.services.turn_start_tasks).clone();
+            let drain = Box::pin(async move {
+                let services = self.services.clone();
+                services
+                    .instruction_admission(self.try_drain_queue_authorized(
+                        agent_id,
+                        workspace_id,
+                        redrive_error_park,
+                    ))
+                    .await;
+                Ok(())
+            });
+            if let Err(error) = crate::workspace_mutations::run_detached(&tasks, None, drain).await
+            {
+                tracing::debug!(%error, "queue drain not started");
+            }
         })
     }
 
@@ -9669,7 +10700,7 @@ impl AgentManager {
         // STAB-52 gate holds for `agent.retry`. Under the archived-workspace
         // exemption only a user-origin entry may drain; the normal path
         // claims first, then pops the queue head (or a flush batch).
-        let admission;
+        let mut claim;
         let dequeued = if redrive_error_park {
             let Some((popped, claimed)) = self
                 .try_begin_recovery_redrive(&agent_id, &workspace_id)
@@ -9677,7 +10708,7 @@ impl AgentManager {
             else {
                 return;
             };
-            admission = claimed;
+            claim = claimed;
             // Same `failed → in_progress` displayStatus recompute the direct
             // Error-redrive arm of `send_message` performs: the claim's own
             // recompute still read `status = Error` and was a no-op.
@@ -9689,7 +10720,7 @@ impl AgentManager {
             let Some(claimed) = self.try_begin_turn(&agent_id, &workspace_id).await else {
                 return;
             };
-            admission = claimed;
+            claim = claimed;
             // Batch flush: with MORE THAN ONE eligible entry waiting, drain
             // them all into ONE combined provider turn while persisting each
             // entry as its own transcript row. Under an archived-workspace
@@ -9698,50 +10729,63 @@ impl AgentManager {
             // its combined turn FIFO instead of being bypassed
             // (intent-hq/intent#3883). A single eligible entry falls through
             // to the existing single-entry path unchanged.
-            if let Some((batch, draining)) =
-                self.services
-                    .dequeue_ready_batch_draining(&agent_id, archived_drain, 2)
-            {
+            // On a shared store the pop is also a claim: entries another
+            // process drained or removed first are released, not delivered.
+            let flush = self
+                .services
+                .claim_queue_pop(&agent_id, || {
+                    self.services
+                        .dequeue_ready_batch_draining(&agent_id, archived_drain, 2)
+                })
+                .await
+                .and_then(|((mut batch, mut draining), lost)| {
+                    if !lost.is_empty() {
+                        draining.release(&lost);
+                        batch.retain(|m| !lost.contains(&m.id));
+                    }
+                    (!batch.is_empty()).then_some((batch, draining))
+                });
+            if let Some((batch, draining)) = flush {
                 match self
                     .prepare_admitted_flush_turn(
                         &agent_id,
                         &workspace_id,
                         batch,
                         draining,
-                        admission,
+                        &mut claim,
                     )
                     .await
                 {
                     FlushPrep::Turn { content, options } => {
-                        self.spawn_worker(
-                            agent_id,
-                            workspace_id,
-                            content,
-                            *options,
-                            true,
-                            admission,
-                        );
+                        self.spawn_worker(agent_id, workspace_id, content, *options, true, claim);
                     }
                     FlushPrep::Parked => {
                         // Release the slot without overwriting the Error
                         // status just persisted, so `agent.retry` (or a
                         // future message) can redrive.
-                        self.finish_admission(&agent_id, admission, false).await;
+                        claim.release(false).await;
                     }
                 }
                 return;
             }
-            if archived_drain {
-                self.services
-                    .dequeue_user_origin_message_draining(&agent_id)
-            } else {
-                self.services.dequeue_message_draining(&agent_id)
-            }
+            self.services
+                .claim_queue_pop(&agent_id, || {
+                    if archived_drain {
+                        self.services
+                            .dequeue_user_origin_message_draining(&agent_id)
+                    } else {
+                        self.services.dequeue_message_draining(&agent_id)
+                    }
+                })
+                .await
+                // Lost: another process drained or removed it first.
+                .filter(|(_, lost)| lost.is_empty())
+                .map(|(popped, _)| popped)
         };
         let Some((mut next, draining)) = dequeued else {
             // Raced with another mutation (e.g. remove) that emptied the
             // ready-to-send queue between the check above and the dequeue.
-            self.finish_admission(&agent_id, admission, true).await;
+            claim.release(true).await;
             // monorepo#1280: the racing retraction saw this drain's
             // in-flight slot (`agent_is_busy` true) and skipped its own
             // redelivery, expecting a turn to end with a terminal
@@ -9833,14 +10877,8 @@ impl AgentManager {
             ..TurnOptions::default()
         };
         if !user_persisted {
-            self.fail_admitted_persist(
-                &agent_id,
-                &workspace_id,
-                &next.content,
-                &options,
-                admission,
-            )
-            .await;
+            self.fail_admitted_persist(&agent_id, &workspace_id, &next.content, &options, claim)
+                .await;
             return;
         }
         drop(draining);
@@ -9853,7 +10891,7 @@ impl AgentManager {
             next.content,
             options,
             user_persisted,
-            admission,
+            claim,
         );
     }
 
@@ -9899,7 +10937,29 @@ impl AgentManager {
         // status events, and the spawn below must key on the workspace the
         // target lives in (see the module-header invariant).
         let workspace_id = Self::session_workspace(&agent_id, &workspace_id, &session);
-        let _mutation = self.services.workspace_mutations.enter(&workspace_id)?;
+        let mutation = self.services.workspace_mutations.enter(&workspace_id)?;
+        let this = Arc::clone(self);
+        crate::workspace_mutations::run_detached(
+            &self.services.turn_start_tasks,
+            Some(mutation),
+            Box::pin(async move {
+                this.send_queued_message_now_detached(agent_id, workspace_id, message_id, session)
+                    .await
+            }),
+        )
+        .await
+    }
+
+    /// The pop-to-spawn half of [`Self::send_queued_message_now`]. Detached
+    /// like `send_message`: a cancelled caller must not lose the popped
+    /// entry or interrupt its failure handling halfway.
+    async fn send_queued_message_now_detached(
+        self: Arc<Self>,
+        agent_id: AgentId,
+        workspace_id: WorkspaceId,
+        message_id: String,
+        session: AgentSession,
+    ) -> Result<Value> {
         // Ownership (multiplayer, intentd#2068): resolved before the pop,
         // checked inside the pop's critical section against the entry found
         // there — a guest force-sends only what its `agent.getQueue` shows it.
@@ -9948,15 +11008,13 @@ impl AgentManager {
         // snapshots (§6.5 drain ordering) until `draining` is dropped.
         let (mut entry, draining) = self
             .services
-            .take_queued_message_draining_gated(
+            .take_queued_message_for_send(
                 &agent_id,
                 &message_id,
                 gate.as_ref(),
                 destination_owner.as_ref(),
-            )?
-            .ok_or_else(|| {
-                Error::InvalidParams(format!("queued message not found: {message_id}"))
-            })?;
+            )
+            .await?;
         drop(destination_owner);
         // Stale-redrive parity with the drain paths (#576): a delegated
         // agent's entry that predates the delivered completion report is
@@ -10008,7 +11066,7 @@ impl AgentManager {
         // Preempt a cancellable in-flight turn keep-alive (no-op when idle
         // or during turn startup, where preemption would kill the child).
         self.preempt_busy_turn(&agent_id, &mut options).await;
-        let Some(admission) = self.try_begin_turn(&agent_id, &workspace_id).await else {
+        let Some(claim) = self.try_begin_turn(&agent_id, &workspace_id).await else {
             // The slot is still held (turn startup, or a concurrent send won
             // the race): restore the entry at the FRONT so it is the next
             // message delivered, and report the queued outcome honestly.
@@ -10047,13 +11105,9 @@ impl AgentManager {
         // already names that row.
         if !entry.persisted {
             #[cfg(test)]
-            {
-                let pause = self.user_persist_pause.lock().unwrap().take();
-                if let Some(pause) = pause {
-                    pause.reached.notify_one();
-                    pause.resume.notified().await;
-                }
-            }
+            self.turn_schedule
+                .reach(turn_schedule::TurnStep::UserPersist)
+                .await;
             // STAB-133: persist the entry's attachments alongside the text
             // block, under the entry id so the RPC result's `messageId` and
             // the `agent:message` event both name the actual transcript row.
@@ -10085,7 +11139,7 @@ impl AgentManager {
                     // Transactional guarantee: release the slot and restore
                     // the entry at the FRONT (`persisted: false`, so a retry
                     // re-attempts the append), then surface the failure.
-                    self.finish_admission(&agent_id, admission, true).await;
+                    claim.release(true).await;
                     self.services.requeue_front(&agent_id, entry);
                     drop(draining);
                     self.services.publish_queue_updated(&agent_id).await;
@@ -10132,14 +11186,7 @@ impl AgentManager {
             .await;
         let entry_id = entry.id.clone();
         let turn_id = entry.turn_id.clone();
-        self.spawn_worker(
-            agent_id,
-            workspace_id,
-            entry.content,
-            options,
-            true,
-            admission,
-        );
+        self.spawn_worker(agent_id, workspace_id, entry.content, options, true, claim);
         Ok(json!({
             "success": true,
             "queued": false,
@@ -10160,21 +11207,98 @@ impl AgentManager {
             .await?;
         let session = self.services.require_agent_session(&agent_id).await?;
         let workspace_id = Self::session_workspace(&agent_id, &workspace_id, &session);
-        let _mutation = self.services.workspace_mutations.enter(&workspace_id)?;
+        let mutation = self.services.workspace_mutations.enter(&workspace_id)?;
+        let this = Arc::clone(self);
+        crate::workspace_mutations::run_detached(
+            &self.services.turn_start_tasks,
+            Some(mutation),
+            Box::pin(async move {
+                this.send_queued_messages_now_detached(agent_id, workspace_id, message_ids, session)
+                    .await
+            }),
+        )
+        .await
+    }
+
+    /// The pop-to-spawn half of [`Self::send_queued_messages_now`], detached
+    /// for the same reason as [`Self::send_queued_message_now_detached`].
+    async fn send_queued_messages_now_detached(
+        self: Arc<Self>,
+        agent_id: AgentId,
+        workspace_id: WorkspaceId,
+        message_ids: Vec<String>,
+        session: AgentSession,
+    ) -> Result<Value> {
         let gate = self.services.queue_entry_gate(&agent_id, false).await?;
         self.services.park_queue_mutation_gate(gate.as_ref()).await;
         let quarantined = self.services.session_poisoned(&session);
-        let (mut entries, draining) = self.services.take_queued_messages_draining_gated(
-            &agent_id,
-            &message_ids,
-            gate.as_ref(),
-            !quarantined,
-        )?;
-        let ids: Vec<_> = entries.iter().map(|m| m.id.clone()).collect();
         if quarantined {
+            let (entries, _) = self.services.take_queued_messages_draining_gated(
+                &agent_id,
+                &message_ids,
+                gate.as_ref(),
+                false,
+            )?;
+            let ids: Vec<_> = entries.iter().map(|m| m.id.clone()).collect();
             return Ok(json!({"success":true,"queued":true,"quarantined":true,"messageIds":ids}));
         }
-        let draining = draining.expect("a non-quarantined selection owns its draining guard");
+        // A guarded enqueue holds the persist gate until its write settles:
+        // refuse its pending entry now instead of waiting on the gate.
+        if message_ids.iter().any(|id| {
+            self.services
+                .find_queued_message(&agent_id, id)
+                .is_some_and(|m| m.write_pending)
+        }) {
+            return Err(Error::InvalidParams(
+                "queued message is not ready to send".into(),
+            ));
+        }
+        // On a shared store the selection is a claimed pop: read from the
+        // store first, and never sent by two processes.
+        let mut refused = None;
+        let outcome = self
+            .services
+            .claim_queue_pop_outcome(&agent_id, || {
+                match self.services.take_queued_messages_draining_gated(
+                    &agent_id,
+                    &message_ids,
+                    gate.as_ref(),
+                    true,
+                ) {
+                    Ok((entries, draining)) => draining.map(|draining| (entries, draining)),
+                    Err(e) => {
+                        refused = Some(e);
+                        None
+                    }
+                }
+            })
+            .await;
+        let (mut entries, draining) = match outcome {
+            QueuePop::Claimed(popped, lost) if lost.is_empty() => popped,
+            QueuePop::Claimed((entries, mut draining), lost) => {
+                // Another process sent or removed part of the selection
+                // first: send none of it, and put the rest back.
+                draining.release(&lost);
+                let kept: Vec<_> = entries
+                    .into_iter()
+                    .filter(|m| !lost.contains(&m.id))
+                    .collect();
+                self.services.requeue_front_batch(&agent_id, kept);
+                drop(draining);
+                self.services.publish_queue_updated(&agent_id).await;
+                return Err(Error::InvalidParams("queued message not found".into()));
+            }
+            QueuePop::Empty => {
+                return Err(refused
+                    .unwrap_or_else(|| Error::InvalidParams("queued message not found".into())));
+            }
+            QueuePop::ClaimFailed => {
+                return Err(Error::StoreBusy(
+                    "the queued messages could not be claimed; retry".into(),
+                ));
+            }
+        };
+        let ids: Vec<_> = entries.iter().map(|m| m.id.clone()).collect();
         let mut interrupt = TurnOptions {
             origin: intent_core::MessageOrigin::User,
             interrupt_priority: true,
@@ -10196,7 +11320,7 @@ impl AgentManager {
                 file_blocks: interrupt.prepend_file_blocks,
             },
         );
-        let Some(admission) = self.try_begin_turn(&agent_id, &workspace_id).await else {
+        let Some(mut claim) = self.try_begin_turn(&agent_id, &workspace_id).await else {
             self.services.requeue_front_batch(&agent_id, entries);
             drop(draining);
             self.services.publish_queue_updated(&agent_id).await;
@@ -10207,7 +11331,7 @@ impl AgentManager {
         self.services
             .commit_provisional_queue_delivery(&agent_id, &entries);
         match self
-            .prepare_admitted_flush_turn(&agent_id, &workspace_id, entries, draining, admission)
+            .prepare_admitted_flush_turn(&agent_id, &workspace_id, entries, draining, &mut claim)
             .await
         {
             FlushPrep::Turn {
@@ -10219,11 +11343,11 @@ impl AgentManager {
                 options.origin = intent_core::MessageOrigin::User;
                 options.interrupt_priority = true;
                 let turn_id = options.turn_id.clone();
-                self.spawn_worker(agent_id, workspace_id, content, *options, true, admission);
+                self.spawn_worker(agent_id, workspace_id, content, *options, true, claim);
                 Ok(json!({"success":true,"queued":false,"messageIds":ids,"turnId":turn_id}))
             }
             FlushPrep::Parked => {
-                self.finish_admission(&agent_id, admission, false).await;
+                claim.release(false).await;
                 Ok(json!({"success":true,"queued":true,"messageIds":ids}))
             }
         }
@@ -10502,16 +11626,7 @@ impl AgentManager {
         else {
             return false;
         };
-        let cancellable = self.contains(agent_id)
-            && self
-                .services
-                .store
-                .get_agent_session_summary(agent_id)
-                .await
-                .ok()
-                .and_then(|s| s.acp_session_id.clone())
-                .is_some();
-        if !cancellable {
+        if !matches!(self.live_cancel(agent_id), LiveCancel::Session { .. }) {
             return false;
         }
 
@@ -10627,9 +11742,8 @@ impl AgentManager {
                 return;
             }
             self.services.pin_live_turn(agent);
-            if let Some(worker) = self.workers.lock().unwrap().remove(agent) {
-                worker.abort();
-                self.retain_finishing_worker(worker);
+            if let Some(turn) = self.slots.holder(agent) {
+                self.abort_worker(agent, turn);
             }
             active.remove(agent);
         }
@@ -10651,12 +11765,15 @@ impl AgentManager {
         content: String,
         mut options: TurnOptions,
         user_persisted: bool,
-        admission: TurnAdmission,
+        claim: TurnSlotClaim,
     ) {
         // Hold through spawn + registration: retirement either sees this
         // worker in its abort sweep or prevents it from starting at all.
         let closed = self.admission_closed.lock().unwrap();
         let retired = self.retired.lock().unwrap();
+        // The rest of this function is synchronous, so the worker owns the
+        // slot from here on.
+        let admission = claim.hand_off();
         if *closed || retired.contains(&agent_id) || !self.owns_admission(&agent_id, admission) {
             // Teardown owns the cancelled slot. Never release a newer claim
             // installed by restore while this old send was persisting.
@@ -10758,9 +11875,7 @@ impl AgentManager {
                 .await;
             },
         ));
-        if let Some(previous) = self.workers.lock().unwrap().insert(agent_id, handle) {
-            self.retain_finishing_worker(previous);
-        }
+        self.register_worker(agent_id, admission, handle);
     }
 
     /// Claim the in-flight slot for a delivery-driven turn. Companion to
@@ -10774,10 +11889,10 @@ impl AgentManager {
     /// Returns the admission when the slot was claimed, `None` when a turn was
     /// already in flight (the caller must enqueue instead).
     pub(crate) async fn try_begin_turn(
-        &self,
+        self: &Arc<Self>,
         agent_id: &AgentId,
         workspace_id: &WorkspaceId,
-    ) -> Option<TurnAdmission> {
+    ) -> Option<TurnSlotClaim> {
         match self.try_begin_outcome(agent_id, workspace_id, true).await {
             TryBeginOutcome::Started(admission) => Some(admission),
             TryBeginOutcome::Busy
@@ -10842,7 +11957,7 @@ impl AgentManager {
         if gate.load(AtomicOrdering::SeqCst) > 0 {
             return true;
         }
-        if self.busy.lock().unwrap().contains(agent_id) {
+        if self.slots.is_busy(agent_id) {
             return true;
         }
         // Perf (PR review): a non-consuming peek — in-memory, no store
@@ -10901,6 +12016,14 @@ impl AgentManager {
         // context occupancy is recorded in-memory and any cost is persisted
         // cost-only (§5.23) — no turn, no busy slot, no phantom stream events
         // — instead of being dropped.
+        // The adapter's command list (intent-hq/intent#10787) opens no turn.
+        if let Some(compactable) = intent_acp::session::advertised_compact_command(&first) {
+            drop(guard);
+            self.services
+                .record_compact_command(agent_id, compactable)
+                .await;
+            return true;
+        }
         match intent_acp::session::map_notification(&first) {
             // A thought chunk materializes a `thinking` block just like a
             // message chunk materializes a `text` one, so it opens a turn on
@@ -10922,7 +12045,8 @@ impl AgentManager {
                 // Context occupancy (intent-hq/intent#3797): latest-wins
                 // in-memory record, never a token-tally input.
                 self.services
-                    .record_context_usage(agent_id, usage.used, usage.size);
+                    .record_context_usage(agent_id, usage.used, usage.size)
+                    .await;
                 if let Some(cost) = usage.cost {
                     self.services
                         .persist_cost_only_ordered(
@@ -10950,7 +12074,7 @@ impl AgentManager {
         // the process eviction-eligible (and pop a spawn waiter)
         // mid-prompt-turn.
         let admission = match self.try_begin_outcome(agent_id, workspace_id, true).await {
-            TryBeginOutcome::Started(admission) => admission,
+            TryBeginOutcome::Started(claim) => claim,
             TryBeginOutcome::Busy => {
                 // Outcome deliberately ignored: the prompt turn that won the
                 // slot is itself the recovery — an empty zero-settle drive
@@ -10991,6 +12115,8 @@ impl AgentManager {
         let (id, ws) = (agent_id.clone(), workspace_id.clone());
         let closed = self.admission_closed.lock().unwrap();
         let retired = self.retired.lock().unwrap();
+        // Synchronous through the drive's registration below.
+        let admission = admission.hand_off();
         if *closed || retired.contains(agent_id) || !self.owns_admission(agent_id, admission) {
             return true;
         }
@@ -11016,16 +12142,12 @@ impl AgentManager {
                 // and the durable queue intact, dispose of the hung provider,
                 // and never publish a successful idle to completion watchers.
                 #[cfg(test)]
-                {
-                    let pause = mgr.failed_wake_disposal_pause.lock().unwrap().take();
-                    if let Some(pause) = pause {
-                        pause.reached.notify_one();
-                        pause.resume.notified().await;
-                    }
-                }
+                mgr.turn_schedule
+                    .reach(turn_schedule::TurnStep::FailedWakeDisposal)
+                    .await;
                 mgr.kill_child_only(&id).await;
                 mgr.clear_worker(&id);
-                mgr.release_in_flight_slot(&id);
+                mgr.release_in_flight_slot(&id, admission);
                 // A fresh Send can park after Error is published while
                 // disposal still holds the slot. Complete that handoff only
                 // after deregistering this worker and releasing ownership.
@@ -11053,7 +12175,7 @@ impl AgentManager {
             // no concurrent send can spawn (and register) a prompt worker,
             // so this provably removes only this task's own entry.
             mgr.clear_worker(&id);
-            mgr.end_turn(&id).await;
+            mgr.end_turn(&id, admission).await;
             mgr.services
                 .publish_harness_wake_idle(&id, &ws, &outcome.lifecycle, outcome.empty_response)
                 .await;
@@ -11065,7 +12187,7 @@ impl AgentManager {
                 mgr.clone().try_drain_queue(id, ws).await;
             }
         });
-        self.workers.lock().unwrap().insert(agent_id.clone(), drive);
+        self.register_worker(agent_id.clone(), admission, drive);
         true
     }
 
@@ -11102,27 +12224,108 @@ impl AgentManager {
             .store
             .get_agent_session_summary(&agent_id)
             .await?;
+        Self::check_retry_not_retired(&agent_id, &session)?;
 
-        // Soft-retire inertness: a retired session must not be redriven —
-        // `agent.restore` is the deliberate return-to-service path.
+        // Only allow retry when the session status is `error`
+        if session.status != AgentStatus::Error {
+            return Ok(json!({ "ok": false }));
+        }
+        #[cfg(test)]
+        self.turn_schedule
+            .reach(turn_schedule::TurnStep::RetryChecked)
+            .await;
+
+        // Use the session's persisted workspace_id for safety (cross-workspace guard)
+        let workspace_id = session.workspace_id.clone();
+
+        // The check above ran unlocked: a send's redrive or another retry
+        // may have lifted the park and started a turn since. Under the
+        // turn-start gate no new turn can claim the slot, and the slot says
+        // whether its holder is the failed turn (a turn whose `Active`
+        // write failed is not). Only then does this retry own the restart,
+        // and it tears down that admission alone.
+        let owned = {
+            let gate = self.turn_start_gates.for_agent(&agent_id);
+            let _starting = gate.lock().await;
+            let session = self
+                .services
+                .store
+                .get_agent_session_summary(&agent_id)
+                .await?;
+            Self::check_retry_not_retired(&agent_id, &session)?;
+            match self.slots.retry_ownership(&agent_id, session.status) {
+                RetryOwnership::Owned { failed_turn } => Some(
+                    self.lift_failed_park(&agent_id, &session, failed_turn)
+                        .await?,
+                ),
+                RetryOwnership::NotFailed | RetryOwnership::StartedSince => None,
+            }
+        };
+        let Some((redriven, stale)) = owned else {
+            self.clone()
+                .try_drain_queue(agent_id.clone(), workspace_id)
+                .await;
+            let redriven = self.is_busy(&agent_id) || self.services.has_ready_to_send(&agent_id);
+            return Ok(json!({ "ok": true, "redriven": redriven }));
+        };
+
+        // Kill the stale child outside the gate: its handle is already
+        // detached, so no new turn can reach it.
+        if let Some(child) = stale {
+            child.kill_tree().await;
+        }
+        #[cfg(test)]
+        self.turn_schedule
+            .reach(turn_schedule::TurnStep::RetryLifted)
+            .await;
+
+        // Start the drain loop to redrive the requeued message. Peek the
+        // head entry's turn correlation id BEFORE the drain pops it so the
+        // response names the turn being redriven (monorepo#1022).
+        let mut turn_id = None;
+        if redriven {
+            turn_id = self.services.peek_ready_turn_id(&agent_id);
+            self.clone().try_drain_queue(agent_id, workspace_id).await;
+        }
+
+        let mut result = json!({ "ok": true, "redriven": redriven });
+        if let Some(tid) = turn_id {
+            result["turnId"] = json!(tid);
+        }
+        Ok(result)
+    }
+
+    /// Soft-retire inertness: a retired session must not be redriven —
+    /// `agent.restore` is the deliberate return-to-service path.
+    fn check_retry_not_retired(
+        agent_id: &AgentId,
+        session: &intent_store::AgentSessionSummary,
+    ) -> Result<()> {
         if session.retired_at.is_some() {
             return Err(Error::InvalidParams(format!(
                 "agent {} is retired; restore it with agent.restore before retrying",
                 agent_id.0
             )));
         }
+        Ok(())
+    }
 
-        // Only allow retry when the session status is `error`
-        if session.status != AgentStatus::Error {
-            return Ok(json!({ "ok": false }));
-        }
-        let original = repository_origin::capture(&self.handles, &agent_id);
+    /// The owned half of [`AgentManager::agent_retry`], run under the
+    /// turn-start gate with the session still `Error`: clear the failure
+    /// state, flip the status, abort `failed_turn`'s worker, release its
+    /// slot and detach its child. Returns whether a queued message waits to
+    /// be redriven and the detached child for the caller to kill once the
+    /// gate is released.
+    async fn lift_failed_park(
+        self: &Arc<Self>,
+        agent_id: &AgentId,
+        session: &intent_store::AgentSessionSummary,
+        failed_turn: Option<TurnAdmission>,
+    ) -> Result<(bool, Option<RuntimeTeardown>)> {
+        let original = repository_origin::capture(&self.handles, agent_id);
         if let Some(original) = &original {
             original.retire();
         }
-
-        // Use the session's persisted workspace_id for safety (cross-workspace guard)
-        let workspace_id = &session.workspace_id;
 
         // monorepo#940: consult poisoning BEFORE `clear_failure_streak` below —
         // the identical-failure streak feeds `session_poisoned`, so checking
@@ -11133,7 +12336,7 @@ impl AgentManager {
         // the redrive's `start_session` skips the resume and opens a fresh
         // `session/new` (recreated-flag history prepend + token-usage
         // baseline fold).
-        if self.services.session_poisoned(&session) {
+        if self.services.session_poisoned(session) {
             tracing::warn!(
                 agent = %agent_id,
                 stop_reason = session.stop_reason.as_deref().unwrap_or(""),
@@ -11147,13 +12350,13 @@ impl AgentManager {
         // so the redrive starts from a clean slate — and the failure-wake
         // dedup records too, so a post-retry failure with the SAME error text
         // (new information the retrying party is waiting on) still delivers.
-        self.services.clear_failure_streak(&agent_id);
-        self.services.clear_failure_wake_dedup(&agent_id);
+        self.services.clear_failure_streak(agent_id);
+        self.services.clear_failure_wake_dedup(agent_id);
 
         // Empty queue → nothing will drive a `pending` status forward, so
         // clear the error to `idle` instead (idle is permitted iff no
         // ready-to-send work remains, PROTOCOL §5.5/§6.5 invariant).
-        let mut redriven = self.services.has_ready_to_send(&agent_id);
+        let mut redriven = self.services.has_ready_to_send(agent_id);
         let next_status = if redriven {
             AgentStatus::Pending
         } else {
@@ -11161,57 +12364,91 @@ impl AgentManager {
         };
 
         // Clear the error status and emit agent:status-changed
-        self.persist_retry_status(&agent_id, workspace_id, next_status)
+        self.persist_retry_status(agent_id, &session.workspace_id, next_status)
             .await?;
 
-        // Abort any in-flight worker task and release the in-flight slot.
+        // Abort the failed worker task and release the in-flight slot.
         // Any terminal-error context the aborted worker's streaming path
         // stashed (monorepo#2050) is stale on the same terms as the streak
         // cleared above — retry is the clean-slate escape hatch.
-        if let Some(worker) = self.workers.lock().unwrap().remove(&agent_id) {
-            worker.abort();
-            self.retain_finishing_worker(worker);
+        if let Some(turn) = failed_turn {
+            self.abort_worker(agent_id, turn);
         }
-        self.services.discard_pending_terminal_error(&agent_id);
+        self.services.discard_pending_terminal_error(agent_id);
         // Retry is the clean-slate escape hatch for the truncation-redrive
         // episode too (monorepo#2863): drop the streak and any stale arm.
-        self.services.clear_truncation_redrives(&agent_id);
-        self.services.take_truncation_redrive(&agent_id);
-        self.release_in_flight_slot(&agent_id);
-
-        // Tear down any stale child handle (use kill_child_only to avoid
-        // overwriting the status we just set)
-        if let Some(original) = original {
-            self.kill_original_child(&agent_id, &original).await;
+        self.services.clear_truncation_redrives(agent_id);
+        self.services.take_truncation_redrive(agent_id);
+        self.services.take_background_job_reminder(agent_id);
+        if let Some(turn) = failed_turn {
+            self.release_in_flight_slot(agent_id, turn);
         }
 
         // Close the check-then-flip race: a message enqueued between the queue
         // check above and the status flip had its own drain attempt suppressed
         // by the Error gate in `try_drain_queue` (STAB-52), and this path was
         // about to skip the drain too — stranding a ready-to-send message.
-        // Re-poll under the post-Error status; anything there is a redrive.
-        if !redriven && self.services.has_ready_to_send(&agent_id) {
+        // Re-poll under the post-Error status, still under the gate so no
+        // turn started since can be overwritten; anything there is a redrive.
+        if !redriven && self.services.has_ready_to_send(agent_id) {
             redriven = true;
-            self.persist_retry_status(&agent_id, workspace_id, AgentStatus::Pending)
+            self.persist_retry_status(agent_id, &session.workspace_id, AgentStatus::Pending)
                 .await?;
         }
 
-        // Start the drain loop to redrive the requeued message. Peek the
-        // head entry's turn correlation id BEFORE the drain pops it so the
-        // response names the turn being redriven (monorepo#1022).
-        let mut turn_id = None;
-        if redriven {
-            turn_id = self.services.peek_ready_turn_id(&agent_id);
-            self.clone()
-                .try_drain_queue(agent_id, workspace_id.clone())
-                .await;
-        }
+        // Detach any stale child handle (taking only this exact origin so the
+        // status just set is not overwritten).
+        let stale = original.and_then(|original| {
+            repository_origin::take(&self.handles, agent_id, &original, Some(&self.registry))
+                .and_then(|mut handle| RuntimeTeardown::take(&mut handle))
+        });
+        Ok((redriven, stale))
+    }
 
-        let mut result = json!({ "ok": true, "redriven": redriven });
-        if let Some(tid) = turn_id {
-            result["turnId"] = json!(tid);
+    /// Lift a failed turn's `Error` park for a fresh send queued behind its
+    /// message, then drain. Unlike [`AgentManager::agent_retry`] it tears
+    /// nothing down: the flip happens once, under the turn-start gate, and
+    /// a concurrent send that finds the park already lifted only kicks the
+    /// drain, so it can never cancel the turn the first one started.
+    async fn redrive_failed_turn(
+        self: &Arc<Self>,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+    ) -> Result<()> {
+        #[cfg(test)]
+        self.turn_schedule
+            .reach(turn_schedule::TurnStep::RedriveChecked)
+            .await;
+        {
+            let gate = self.turn_start_gates.for_agent(agent_id);
+            let _starting = gate.lock().await;
+            #[cfg(test)]
+            if self
+                .turn_schedule
+                .take_fault(turn_schedule::TurnFault::RedriveStore)
+            {
+                return Err(Error::Internal("injected redrive store fault".into()));
+            }
+            let saved = self
+                .services
+                .store
+                .get_agent_session_status(agent_id)
+                .await?;
+            // Only a free slot: a failed turn still holding it is the
+            // parked recovery send's, and Try again tears it down.
+            if self.slots.retry_ownership(agent_id, saved)
+                == (RetryOwnership::Owned { failed_turn: None })
+            {
+                self.services.clear_failure_streak(agent_id);
+                self.services.clear_failure_wake_dedup(agent_id);
+                self.persist_retry_status(agent_id, workspace_id, AgentStatus::Pending)
+                    .await?;
+            }
         }
-        Ok(result)
+        self.clone()
+            .try_drain_queue(agent_id.clone(), workspace_id.clone())
+            .await;
+        Ok(())
     }
 
     /// Persist an `agent.retry` status transition (clearing any persisted
@@ -11259,9 +12496,9 @@ impl AgentManager {
         workspace_id: WorkspaceId,
         content: String,
         options: TurnOptions,
-        admission: TurnAdmission,
+        claim: TurnSlotClaim,
     ) {
-        self.spawn_worker(agent_id, workspace_id, content, options, true, admission);
+        self.spawn_worker(agent_id, workspace_id, content, options, true, claim);
     }
 
     /// Release an in-flight slot claimed via [`AgentManager::try_begin_turn`]
@@ -11269,8 +12506,8 @@ impl AgentManager {
     /// [`AgentManager::finish_prepersisted_turn_spawn`]). Public-in-crate seam
     /// so `Services::deliver_wake_message` can hand control back to the drain
     /// loop after a store error, mirroring the `send_message` self-drain path.
-    pub(crate) async fn release_slot(&self, agent_id: &AgentId, admission: TurnAdmission) {
-        self.finish_admission(agent_id, admission, true).await;
+    pub(crate) async fn release_slot(&self, claim: TurnSlotClaim) {
+        claim.release(true).await;
     }
 
     /// Whether the cached handle's child process + transport still look live
@@ -11948,11 +13185,14 @@ impl AgentManager {
         // Default account (PROTOCOL §5.54). Bare selections keep the re-home.
         if crate::provider_profiles::is_qualified_ref(&raw) {
             self.services
-                .ensure_provider_ref_selectable_in(&raw, &settings.providers)?;
+                .ensure_provider_ref_selectable_in(&raw, settings)?;
             return Ok((session, false));
         }
         let current = intent_providers::provider_config(&raw).id;
-        if !crate::agent_ops::provider_is_disabled(current, settings.providers.enabled.as_ref()) {
+        if !crate::agent_ops::provider_is_disabled(
+            current,
+            crate::provider_enablement::ProviderEnablement::of(settings),
+        ) {
             return Ok((session, false));
         }
         let Some(target) =
@@ -11966,7 +13206,7 @@ impl AgentManager {
             return crate::agent_ops::ensure_provider_enabled(
                 METHOD,
                 current,
-                settings.providers.enabled.as_ref(),
+                crate::provider_enablement::ProviderEnablement::of(settings),
             )
             .map(|()| (session, false));
         };
@@ -12119,7 +13359,61 @@ impl AgentManager {
             .map(|started| started.session_id)
     }
 
+    /// Every turn's session comes from here: the session is bound on the
+    /// runtime handle it was started on, so a cancel finds it there.
     async fn ensure_started_owned(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+    ) -> Result<StartedSession> {
+        let started = boxed_await(|| self.ensure_started_unbound(agent_id, workspace_id)).await?;
+        self.bind_started(agent_id, &started);
+        Ok(started)
+    }
+
+    /// Bind `started`'s session on the handle whose runtime started it.
+    fn bind_started(&self, agent_id: &AgentId, started: &StartedSession) {
+        if let Some(handle) = self.handles.lock().unwrap().get(agent_id) {
+            if std::ptr::addr_eq(
+                Arc::as_ptr(&handle.execution.runtime),
+                Arc::as_ptr(&started.turn.runtime),
+            ) {
+                handle.execution.bind_session(&started.session_id);
+            }
+        }
+    }
+
+    /// Test seam: bind `session_id` on the installed handle, as a started
+    /// turn's session is bound by [`Self::ensure_started_owned`].
+    #[cfg(test)]
+    fn bind_live_session_for_test(&self, agent_id: &AgentId, session_id: &str) {
+        self.handles
+            .lock()
+            .unwrap()
+            .get(agent_id)
+            .expect("a live handle to bind the session on")
+            .execution
+            .bind_session(session_id);
+    }
+
+    /// The live cancel target of `agent_id`; see [`LiveCancel`].
+    fn live_cancel(&self, agent_id: &AgentId) -> LiveCancel {
+        let handles = self.handles.lock().unwrap();
+        let Some(handle) = handles.get(agent_id) else {
+            return LiveCancel::NoRuntime;
+        };
+        let Some(session_id) = handle.execution.session_id() else {
+            return LiveCancel::NoSession;
+        };
+        LiveCancel::Session {
+            runtime: handle.execution.runtime.clone(),
+            notifications: handle.execution.runtime.notifications(),
+            repository_origin: handle.repository_origin.clone(),
+            session_id,
+        }
+    }
+
+    async fn ensure_started_unbound(
         &self,
         agent_id: &AgentId,
         workspace_id: &WorkspaceId,
@@ -12337,8 +13631,21 @@ impl AgentManager {
                 crate::auggie_cli::select_auggie_for_spawn(explicit.as_deref())
             })
             .await
-            .map_err(|e| Error::Internal(format!("auggie version probe task failed: {e}")))??;
-            resolved.provider_binary = Some(selected);
+            .map_err(|e| Error::Internal(format!("auggie version probe task failed: {e}")))?;
+            match (
+                selected,
+                crate::provider_cli_launch::ProviderCli::npx("auggie"),
+            ) {
+                (Ok(selected), _) => resolved.provider_binary = Some(selected),
+                // Every installed auggie is too old: run the pinned package.
+                (Err(error), Some(crate::provider_cli_launch::ProviderCli::Npx { npx, .. })) => {
+                    tracing::warn!(%error, "installed auggie is too old; launching the pinned npm package");
+                    resolved.provider_binary = None;
+                    resolved.npx_fallback_binary = Some(npx);
+                    resolved.npx_fallback_package = resolved.provider.fallback_npx_package;
+                }
+                (Err(error), _) => return Err(error),
+            }
         }
         // `agy acp` needs agy `MIN_VERSION`+; a fresh spawn updates an older
         // agy first, as the Codex/Claude minimum does at launch.
@@ -12359,6 +13666,27 @@ impl AgentManager {
         if let Some(npx) = resolved.npx_fallback_binary.clone() {
             if !self.contains(agent_id) {
                 boxed_await(|| crate::npx_cli::check_npx_version(&npx)).await?;
+                // A provider CLI run from its npm package (OpenCode, Grok, ...)
+                // is a stub until its install script runs: drop a cached
+                // install left unfinished so this launch installs it again.
+                if let Some(package) = resolved
+                    .npx_fallback_package
+                    .filter(|p| resolved.provider.fallback_npx_package == Some(*p))
+                {
+                    let cli = crate::provider_cli_launch::ProviderCli::Npx {
+                        npx,
+                        package: package.to_owned(),
+                    };
+                    let command = resolved.provider.command;
+                    boxed_await(|| async move {
+                        cli.remove_unfinished_install(
+                            command,
+                            crate::provider_cli_launch::UNFINISHED_INSTALL_GRACE,
+                        )
+                        .await
+                    })
+                    .await;
+                }
             }
         }
         // unsloth spawn gate (spec "Proposed design" §4): before the child
@@ -12393,11 +13721,10 @@ impl AgentManager {
             let status_cb = move |level: crate::unsloth_server::StatusLevel, message: String| {
                 let _ = status_tx.send((level, message));
             };
-            // Live-session snapshot for the restart-on-switch warning:
-            // agents spawned with the unsloth provider are attached to the
-            // managed server and lose the loaded model if a different-model
-            // spawn restarts it.
-            let attached_agents = self.count_agents_with_provider("unsloth");
+            // Live agents per model, for the warning before a server they
+            // use stops to make room for this one.
+            // The sender is left out, as in the send-time confirmation check.
+            let attached = self.unsloth_agents_by_model(Some(agent_id));
             // `providers.paths["unsloth"]` targets the unsloth CLI the
             // managed-server lifecycle shells out to (NOT the opencode ACP
             // primary, which `resolve_spawn` keys on "opencode").
@@ -12406,7 +13733,7 @@ impl AgentManager {
                 self.unsloth.ensure_endpoint(
                     &repo_id,
                     unsloth_cli_override.as_deref(),
-                    attached_agents,
+                    &attached,
                     &status_cb,
                 )
             })
@@ -12450,12 +13777,12 @@ impl AgentManager {
         } else {
             None
         };
-        // A Codex API key profile signs in in its own home. Derived before
-        // the command is built, so a login-shell `CODEX_HOME` never fills in
+        // An API key profile runs in its own home. Derived before the
+        // command is built, so a login-shell home variable never fills in
         // over it.
         let profile_env = profile_env.map(|profile| {
-            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-            local_launch_profile(resolved.provider.id, profile, home.as_deref())
+            let home = crate::provider_profiles::daemon_home();
+            local_launch_profile(&profile, home.as_deref())
         });
         let mut opts = SpawnOptions::new(&resolved.provider);
         opts.profile_env = profile_env.as_deref();
@@ -12631,7 +13958,7 @@ impl AgentManager {
         workspace_id: &WorkspaceId,
         session: &AgentSession,
     ) -> Result<StartedSession> {
-        let session_id = format!("remote:{agent_id}");
+        let session_id = remote_session_id(agent_id);
         // Backup failover (PROTOCOL §5.54): the identity this attempt starts
         // with — a quota failure only fails over while the session still
         // carries it.
@@ -12660,13 +13987,14 @@ impl AgentManager {
         // after a failed start or for a switch made while the agent had no
         // run, opens with the history.
         let switched = self.services.remote_model_switch_pending(agent_id, session);
+        let failover = self.services.remote_failover_pending(agent_id, session);
         let identity_changed = self.handles.lock().unwrap().get(agent_id).is_some_and(|h| {
             Some(h.spawned_provider.as_str()) != session.provider.as_deref()
                 || h.spawned_model != session.model
         });
         if identity_changed {
             boxed_await(|| self.kill_child_only(agent_id)).await;
-            if !switched && !self.services.remote_failover_pending(agent_id, session) {
+            if !switched && !failover {
                 return Err(Error::InvalidParams(
                     "remote-model-change-unsupported: the remote agent's provider or model changed after launch; create a new agent to use another".into(),
                 ));
@@ -12691,11 +14019,11 @@ impl AgentManager {
         if self.contains(agent_id) {
             boxed_await(|| self.kill_child_only(agent_id)).await;
         }
-        // The node opens the provider session with no prompt injection, so
-        // the agent's instructions (base prompt, specialist body or explicit
+        // The agent's instructions (base prompt, specialist body or explicit
         // `behaviorPrompt`, rules) ride its first prompt as the
         // `FirstTurnPrepend` `<system>` block, as for local providers without
-        // native injection. Prepared before the node starts anything: a
+        // native injection, unless the machine puts them in the provider
+        // session (nodeProtocol 21, see below). Prepared before the node starts anything: a
         // failure fails this turn, and the next one prepares again.
         let started = async {
             boxed_await(|| self.prepare_remote_system_prompt(agent_id, workspace_id, session))
@@ -12722,6 +14050,12 @@ impl AgentManager {
                 .unwrap_or(e));
             }
         };
+        // The machine put the instructions in the provider session as its
+        // system prompt (nodeProtocol 21), as a local session gets them: no
+        // first-prompt copy.
+        if runtime.session_has_system_prompt() {
+            self.prepend_pending.lock().unwrap().remove(agent_id);
+        }
         let origin = RepositoryOrigin::unavailable();
         let provider = session.provider.clone().unwrap_or_default();
         let handle = AgentHandle {
@@ -12739,6 +14073,7 @@ impl AgentManager {
             confirmed_effort: None,
             wake_gate: Arc::new(AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         };
         // Same teardown fence as a local install: a stop or workspace
         // teardown that armed first wins, and the runtime is stopped.
@@ -12754,7 +14089,7 @@ impl AgentManager {
                     slots.entry(agent_id.clone())
                 {
                     entry.insert(handle);
-                    self.registry.register(
+                    self.registry.register_remote(
                         agent_id.clone(),
                         self.make_original_kill(agent_id.clone(), Arc::downgrade(&origin)),
                     );
@@ -12801,7 +14136,7 @@ impl AgentManager {
             Some(h) => h.wake_listener = Some(listener),
             None => listener.abort(),
         }
-        if switched {
+        if switched || failover {
             self.recreated.lock().unwrap().insert(agent_id.clone());
         }
         Ok(StartedSession {
@@ -12898,6 +14233,16 @@ impl AgentManager {
                 },
             );
         }
+        if !workspace_id.is_chief() && !self.works_in_workspace_home(workspace_id, session).await {
+            assembled.append(
+                &crate::prompt_sections::LayerTag::intent("remote-files", "Remote files notice"),
+                |mut prompt| {
+                    prompt.push_str("\n\n");
+                    prompt.push_str(REMOTE_FILES_NOTICE);
+                    prompt
+                },
+            );
+        }
         // No breakdown for a remote agent: its machine serves the
         // `workspace_api` description from its own build, so the backend
         // cannot size what the agent actually receives. Storing `None`
@@ -12918,6 +14263,32 @@ impl AgentManager {
             .unwrap()
             .insert(agent_id.clone());
         Ok(())
+    }
+
+    /// Whether remote agent `session` works in the checkout of the
+    /// workspace's current machine home, whose files the backend reads
+    /// through home calls: the launch's own test (same home on the agent's
+    /// machine). A home that is moving or not yet on a machine does not
+    /// count, since a missing notice is the costly mistake.
+    async fn works_in_workspace_home(
+        &self,
+        workspace_id: &WorkspaceId,
+        session: &AgentSession,
+    ) -> bool {
+        let Some(view) = intent_core::remote_launch::RemotePlacementView::from_metadata(
+            session.metadata.as_ref(),
+        ) else {
+            return false;
+        };
+        let Some(checkout) = view.home_checkout.as_ref() else {
+            return false;
+        };
+        matches!(
+            self.services.machine_home(workspace_id).await,
+            Ok(Some(home)) if &home.home_id == checkout
+                && home.node_id.as_deref() == Some(view.node_id.as_str())
+                && home.state != intent_core::HomeState::Moving
+        )
     }
 
     /// Close admission before the composition root performs any teardown await.
@@ -12949,7 +14320,7 @@ impl AgentManager {
                 .map(|handle| handle.repository_origin.clone())
                 .collect::<Vec<_>>()
         };
-        stopping.extend(self.workers.lock().unwrap().keys().cloned());
+        stopping.extend(self.slots.worker_agents());
         drop(stopping);
         drop(closed);
         self.services
@@ -12961,9 +14332,7 @@ impl AgentManager {
         for original in originals {
             original.retire();
         }
-        for worker in self.workers.lock().unwrap().values() {
-            worker.abort();
-        }
+        self.slots.abort_all_workers();
         self.services.delivery_tasks.close();
     }
 
@@ -12982,6 +14351,10 @@ impl AgentManager {
     /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
     pub async fn checkpoint_shutdown(&self) {
         self.begin_shutdown();
+        // Detached claim-to-spawn deliveries outlive their requests. Join them
+        // before snapshotting: each finishes its append or enqueue now that
+        // admission is closed, so busy slots and queues below are final.
+        self.services.turn_start_tasks.drain_finite().await;
         // A recovered turn can be admitted while its provider is still waiting
         // to spawn. Include those workers, not only installed handles, or their
         // resolved interruption row would be lost at this shutdown.
@@ -13005,7 +14378,7 @@ impl AgentManager {
         }
         // begin_shutdown closed registration and armed every cancellation.
         // Await actual drops before flushing pinned content or closing the store.
-        let workers = std::mem::take(&mut *self.workers.lock().unwrap());
+        let workers = self.slots.take_all_workers();
         for (_, worker) in workers {
             let _ = worker.await;
         }
@@ -13053,13 +14426,9 @@ impl AgentManager {
             let gate = self.turn_start_gates.for_agent(id);
             let _starting = gate.lock().await;
             #[cfg(test)]
-            {
-                let pause = self.shutdown_persist_pause.lock().unwrap().take();
-                if let Some(pause) = pause {
-                    pause.reached.notify_one();
-                    pause.resume.notified().await;
-                }
-            }
+            self.turn_schedule
+                .reach(turn_schedule::TurnStep::ShutdownPersist)
+                .await;
             // Best-effort: persist any partial in-flight assistant content from
             // the pinned slot so the transcript keeps the streamed-so-far
             // output across the restart. Runs before the status guards below so
@@ -13212,7 +14581,7 @@ impl AgentManager {
         self.begin_shutdown();
         let mut ids: HashSet<AgentId> = self.handles.lock().unwrap().keys().cloned().collect();
         ids.extend(self.list_busy().into_iter().map(|(id, _)| id));
-        ids.extend(self.workers.lock().unwrap().keys().cloned());
+        ids.extend(self.slots.worker_agents());
         self.checkpoint_shutdown().await;
         self.services.shutdown_agent_deliveries().await;
         self.services
@@ -13243,6 +14612,11 @@ impl AgentManager {
             }
         }
         RuntimeTeardown::kill_trees(children).await;
+        let scopes: Vec<String> = ids
+            .iter()
+            .map(crate::feature_ports::agent_terminal_scope)
+            .collect();
+        self.services.pty().kill_scopes(&scopes).await;
         // The daemon-managed Unsloth server is not an agent child — tear it
         // down explicitly so a clean shutdown never orphans it.
         self.unsloth.shutdown().await;
@@ -13417,7 +14791,7 @@ impl AgentManager {
     /// The `try_claim` half of the claim-before-kill wiring, shared by
     /// [`Self::reap_claim_fns`] and [`Self::admission_claim_fns`].
     fn try_claim_fn(&self) -> impl Fn(&AgentId) -> bool {
-        let busy = self.busy.clone();
+        let slots = self.slots.clone();
         let claims = self.reap_claims.clone();
         move |id: &AgentId| {
             // Lock order busy → reap_claims, matching `try_begin`, so
@@ -13426,7 +14800,7 @@ impl AgentManager {
             // means an overlapping sweep holds this id — treating that as
             // a win would let its release drop the shared claim while
             // this sweep's kill is still in flight, reopening the window.
-            let busy = busy.lock().unwrap();
+            let busy = slots.lock();
             if busy.contains(id) {
                 return false;
             }
@@ -13461,7 +14835,7 @@ impl AgentManager {
                 let id = id.clone();
                 // The released claim can discover revoked queue entries before
                 // delivery admission. Own that durable cleanup through final drain.
-                let tasks = services.store_tasks.clone();
+                let tasks = (*services.store_tasks).clone();
                 let _ = tasks.spawn_draining(async move {
                     let Some(mgr) = services.agent_manager() else {
                         return;
@@ -13581,7 +14955,7 @@ impl AgentManager {
             .map_or_else(Weak::new, |origin| Arc::downgrade(&origin));
         let handles = Arc::downgrade(&self.handles);
         let registry = Arc::downgrade(&self.registry);
-        let busy = Arc::downgrade(&self.busy);
+        let busy = self.slots.downgrade();
         let stderr_dir = self.agent_stderr_log_dir(&agent_id);
         intent_core::spawn_daemon(async move {
             loop {
@@ -13598,7 +14972,7 @@ impl AgentManager {
                 // locking). Losing the race to a just-starting turn is safe:
                 // the removal below only happens when the child is confirmed
                 // dead, and `ensure_started` spawns fresh over a dead child.
-                let is_busy = busy.lock().unwrap().contains(&agent_id);
+                let is_busy = busy.is_busy(&agent_id);
                 let exited = {
                     let mut map = handles.lock().unwrap();
                     // Handle gone: a deliberate teardown (stop / kill /
@@ -13702,8 +15076,21 @@ const PROCESS_GROUP_TERM_GRACE: Duration = Duration::from_secs(2);
 /// Short bounded window after the SIGKILL sweep in [`kill_child_trees`] during
 /// which the reap tasks are awaited so killed children are actually `wait()`ed
 /// before returning (`SIGKILLed` children reap almost instantly).
-#[cfg(unix)]
 const KILL_SWEEP_REAP_GRACE: Duration = Duration::from_millis(500);
+
+#[cfg(not(test))]
+const fn kill_sweep_reap_grace() -> Duration {
+    KILL_SWEEP_REAP_GRACE
+}
+
+#[cfg(test)]
+fn kill_sweep_reap_grace() -> Duration {
+    // Under coverage or stress load, init reaping a SIGKILLed orphan or a
+    // stalled test process can exceed the 500ms production bound. Scale with
+    // `INTENTD_TEST_TIMEOUT_MULTIPLIER` so tests do not retain launch dirs on a
+    // slow runner while normal runs still return on the first poll.
+    intentd_test_support::test_timeout(KILL_SWEEP_REAP_GRACE * 4)
+}
 
 /// Spawn `cleanup` on `runtime` as a task no caller owns: it runs with
 /// [`intent_core::Caller::Daemon`] bound (like [`intent_core::spawn_daemon`])
@@ -13713,10 +15100,11 @@ fn spawn_owned_cleanup<F>(runtime: &tokio::runtime::Handle, cleanup: F) -> JoinH
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    runtime.spawn(intent_core::with_caller(
-        intent_core::Caller::Daemon,
-        cleanup,
-    ))
+    // caller-binding: allow — binds Caller::Daemon itself (with_caller)
+    intent_core::caller::spawn_detached_on(
+        runtime,
+        intent_core::with_caller(intent_core::Caller::Daemon, cleanup),
+    )
 }
 
 /// A launch dir travelling through the owned cleanup: [`Self::remove`]
@@ -13767,19 +15155,22 @@ async fn kill_child_tree(mut child: Child, spawn_pid: Option<u32>) -> bool {
     let Some(pid) = child.id().or(spawn_pid) else {
         let _ = child.start_kill();
         return matches!(
-            tokio::time::timeout(KILL_SWEEP_REAP_GRACE, child.wait()).await,
+            tokio::time::timeout(kill_sweep_reap_grace(), child.wait()).await,
             Ok(Ok(_))
-        );
+        ) || matches!(child.try_wait(), Ok(Some(_)));
     };
     let descendants = descendant_pids(pid).await;
     let pgid = Pid::from_raw(pid.cast_signed());
     let _ = killpg(pgid, Signal::SIGTERM);
     // Wait briefly for the group to drain, then SIGKILL the whole group so any
     // grandchild that ignored SIGTERM is still removed.
-    let _ = tokio::time::timeout(PROCESS_GROUP_TERM_GRACE, child.wait()).await;
+    tokio::select! {
+        _ = child.wait() => {}
+        () = shared_grace_window(tokio::time::Instant::now() + PROCESS_GROUP_TERM_GRACE) => {}
+    }
     let _ = killpg(pgid, Signal::SIGKILL);
     sweep_escaped_descendants(&descendants).await;
-    confirm_tree_exit(&mut child, pgid, &descendants, KILL_SWEEP_REAP_GRACE).await
+    confirm_tree_exit(&mut child, pgid, &descendants, kill_sweep_reap_grace()).await
 }
 
 /// Observe the existing sweep's completion under one fixed deadline. These
@@ -13800,7 +15191,8 @@ async fn confirm_tree_exit(
     if !matches!(
         tokio::time::timeout_at(deadline, child.wait()).await,
         Ok(Ok(_))
-    ) {
+    ) && !matches!(child.try_wait(), Ok(Some(_)))
+    {
         return false;
     }
     loop {
@@ -13827,9 +15219,9 @@ async fn confirm_tree_exit(
 async fn kill_child_tree(mut child: Child, _spawn_pid: Option<u32>) -> bool {
     let _ = child.start_kill();
     matches!(
-        tokio::time::timeout(Duration::from_millis(500), child.wait()).await,
+        tokio::time::timeout(kill_sweep_reap_grace(), child.wait()).await,
         Ok(Ok(_))
-    )
+    ) || matches!(child.try_wait(), Ok(Some(_)))
 }
 
 #[expect(clippy::similar_names)] // pid/pgid are the POSIX terms
@@ -13910,7 +15302,7 @@ async fn kill_child_trees(children: Vec<(Child, Option<u32>)>) {
     // SIGKILLed children are actually `wait()`ed before returning. Any
     // straggler past this window is still reaped by its background task; the
     // bound just keeps total shutdown within budget.
-    let reap_deadline = tokio::time::Instant::now() + KILL_SWEEP_REAP_GRACE;
+    let reap_deadline = tokio::time::Instant::now() + kill_sweep_reap_grace();
     for mut w in pending {
         let _ = tokio::time::timeout_at(reap_deadline, &mut w).await;
     }
@@ -13942,43 +15334,39 @@ async fn shared_grace_window(deadline: tokio::time::Instant) {
 #[cfg(all(test, unix))]
 pub(crate) mod term_grace_gate {
     use std::future::Future;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use tokio::sync::watch;
+    use intentd_test_support::PausePoint;
 
     tokio::task_local! { static GATE: TermGraceGate; }
 
     /// The gate; clones share it and its window count.
     #[derive(Clone)]
     pub(crate) struct TermGraceGate {
-        open: watch::Sender<bool>,
-        windows: Arc<AtomicUsize>,
+        pause: Arc<PausePoint>,
     }
 
     impl TermGraceGate {
         pub(crate) fn new() -> Self {
             Self {
-                open: watch::Sender::new(false),
-                windows: Arc::new(AtomicUsize::new(0)),
+                pause: PausePoint::new("kill sweep grace window"),
             }
         }
 
         /// End every grace window held by this gate.
         pub(crate) fn open(&self) {
-            self.open.send_replace(true);
+            self.pause.open();
         }
 
         /// How many grace windows sweeps under this gate have started. Once
         /// the gate is open every later window ends at once, so a sweep that
         /// waits one window per child would still finish: count them.
-        pub(crate) fn windows(&self) -> usize {
-            self.windows.load(Ordering::SeqCst)
+        pub(crate) fn windows(&self) -> u64 {
+            self.pause.arrivals()
         }
 
         pub(super) async fn opened(&self) {
-            self.windows.fetch_add(1, Ordering::SeqCst);
-            let _ = self.open.subscribe().wait_for(|open| *open).await;
+            self.pause.pause().await;
         }
     }
 
@@ -14070,6 +15458,40 @@ mod kill_sweep_tests {
         assert!(killpg(Pid::from_raw(other_pid), None).is_ok());
         other.kill().await.unwrap();
         assert!(confirm_tree_exit(&mut leader, pgid, &[other_pid], grace).await);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn confirm_tree_exit_observes_already_exited_child_past_deadline() {
+        use nix::errno::Errno;
+        use nix::sys::wait::{waitid, Id, WaitPidFlag};
+        use nix::unistd::Pid;
+
+        let mut child = tokio::process::Command::new("true")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = Pid::from_raw(child.id().unwrap().cast_signed());
+        // Wait for `true` to exit without reaping it and without yielding to
+        // Tokio's I/O driver, so `child.wait()`'s pidfd readiness has not been
+        // polled yet when `timeout_at` hits `Duration::ZERO` (simulating a
+        // scheduler/SIGSTOP stall across the deadline before epoll runs).
+        loop {
+            match waitid(Id::Pid(pgid), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT) {
+                Ok(_) => break,
+                Err(Errno::EINTR) => {}
+                Err(e) => panic!("waitid failed: {e}"),
+            }
+        }
+        assert!(
+            child.id().is_some(),
+            "child must remain unreaped before confirm_tree_exit"
+        );
+        assert!(confirm_tree_exit(&mut child, pgid, &[], Duration::ZERO).await);
+        assert!(
+            child.id().is_none(),
+            "confirm_tree_exit's try_wait fallback must reap the exited child"
+        );
     }
 
     /// Children that survive SIGTERM, each its own process-group leader:
@@ -14215,7 +15637,7 @@ mod shutdown_writer_tests {
                 .await
                 .unwrap();
         });
-        manager.workers.lock().unwrap().insert(agent, worker);
+        manager.slots.insert_worker_for_test(agent, worker);
         start.send(()).unwrap();
         ready.await.unwrap();
         let shutdown = manager.shutdown();
@@ -14243,6 +15665,30 @@ mod shutdown_writer_tests {
 }
 
 /// One `text` ACP prompt content block for a user message.
+/// The turn's `Context:` text: an explicit non-empty `stdinContext` wins,
+/// else one synthesised from `contextReferences` (port of the FE reference
+/// builder in `agent-backend-handler.service.ts`). An Assistant workspace
+/// adds its app guide, which follows the installed daemon: its rules and
+/// section list when `with_guide_index`, else a one-line pointer.
+fn turn_stdin_context(
+    workspace_id: &WorkspaceId,
+    options: &TurnOptions,
+    with_guide_index: bool,
+) -> Option<String> {
+    let stdin_context = match options.stdin_context.as_deref() {
+        Some(ctx) if !ctx.is_empty() => Some(ctx.to_string()),
+        _ => build_stdin_context_from_context_references(options.context_references.as_ref())
+            .filter(|ctx| !ctx.is_empty()),
+    };
+    if workspace_id.is_chief() {
+        return Some(crate::assistant_context::turn_context(
+            stdin_context.as_deref(),
+            with_guide_index,
+        ));
+    }
+    stdin_context
+}
+
 fn text_prompt(content: &str) -> Vec<ContentBlock> {
     serde_json::from_value(json!([{ "type": "text", "text": content }])).unwrap_or_default()
 }
@@ -15272,7 +16718,10 @@ pub fn resolve_provider_launch(
     }
     let provider = *intent_providers::find_provider(provider_id)
         .filter(|p| {
-            !crate::agent_ops::provider_is_disabled(p.id, settings.providers.enabled.as_ref())
+            !crate::agent_ops::provider_is_disabled(
+                p.id,
+                crate::provider_enablement::ProviderEnablement::of(settings),
+            )
         })
         .ok_or_else(|| Error::NotFound(format!("provider {provider_id:?}")))?;
     let (provider_binary, npx_fallback_binary, npx_fallback_package) =
@@ -15487,7 +16936,7 @@ fn auggie_explicit_path_setting(
         .or_else(|| read_provider_path_setting(settings, "auggie"))
 }
 
-fn dequeue_worker_raced_tail(
+async fn dequeue_worker_raced_tail(
     services: &Services,
     agent_id: &AgentId,
     next: &QueuedMessage,
@@ -15500,7 +16949,24 @@ fn dequeue_worker_raced_tail(
     {
         return None;
     }
-    services.dequeue_ready_batch_draining(agent_id, false, 1)
+    // On a shared store the tail is a claimed pop like every drain's: an
+    // entry another process took first is not folded in, and a failed claim
+    // leaves the tail queued (a drain retry is scheduled).
+    match services
+        .claim_queue_pop_outcome(agent_id, || {
+            services.dequeue_ready_batch_draining(agent_id, false, 1)
+        })
+        .await
+    {
+        QueuePop::Claimed((mut batch, mut draining), lost) => {
+            if !lost.is_empty() {
+                draining.release(&lost);
+                batch.retain(|m| !lost.contains(&m.id));
+            }
+            (!batch.is_empty()).then_some((batch, draining))
+        }
+        QueuePop::Empty | QueuePop::ClaimFailed => None,
+    }
 }
 
 /// Background turn worker: drive the current message to completion, then drain
@@ -15554,7 +17020,20 @@ async fn run_message_worker(
     // than starting a new one (an idle-timeout warning turn, a truncation
     // nudge, a stale or requeued redelivery): no timed return home there.
     let mut continuation_turn = false;
+    // A compaction turn (intent-hq/intent#10787) is only ever the worker's
+    // first turn. The guard settles it as cancelled if the worker is aborted
+    // before the turn ends; every other exit settles it explicitly.
+    let mut compaction_guard = options.compaction.as_ref().map(|turn| {
+        tracing::debug!(agent = %agent_id, compaction = %turn.id, "compaction turn starting");
+        compaction::CompactionGuard::new(&mgr.services, &agent_id)
+    });
+    // Whether the worker's latest turn was a compaction: a compaction-only
+    // worker (`agent.compact` with no `thenMessage`, every auto-compaction)
+    // gives the user nothing new to read, so it raises no Unread mark at the
+    // end (PROTOCOL §5.5). A later real turn from the drain clears it.
+    let mut last_turn_was_compaction: bool;
     'outer: loop {
+        last_turn_was_compaction = options.compaction.is_some();
         mgr.track_discussion_turn(&agent_id, &options);
         if crate::discussion_activity::is_discussion(options.message_metadata.as_ref()) {
             let turn = options.turn_id.as_deref().expect("discussion turn id");
@@ -15735,20 +17214,30 @@ async fn run_message_worker(
                 // automatic/system message must never dismiss a request the
                 // user has not seen. Fail closed on a session-load error
                 // (leave the request pending).
-                let clear_attention = options.origin.is_user()
-                    || match boxed_await(|| mgr.services.store.get_agent_session_summary(&agent_id))
+                // A compaction is not a delivery: it retires nothing, and
+                // shutdown does not resume it as an interrupted turn.
+                if options.compaction.is_some() {
+                    mgr.mark_turn_settled_if_slot_held(&agent_id);
+                } else {
+                    mgr.services.apply_then_hints(&agent_id, &mut options);
+                }
+                let clear_attention = options.compaction.is_none()
+                    && (options.origin.is_user()
+                        || match boxed_await(|| {
+                            mgr.services.store.get_agent_session_summary(&agent_id)
+                        })
                         .await
-                    {
-                        Ok(s) => s.parent_agent_id.is_some() || s.is_background,
-                        Err(e) => {
-                            tracing::warn!(
-                                agent = %agent_id,
-                                error = %e,
-                                "attention-clear gate: session lookup failed; leaving request pending"
-                            );
-                            false
-                        }
-                    };
+                        {
+                            Ok(s) => s.parent_agent_id.is_some() || s.is_background,
+                            Err(e) => {
+                                tracing::warn!(
+                                    agent = %agent_id,
+                                    error = %e,
+                                    "attention-clear gate: session lookup failed; leaving request pending"
+                                );
+                                false
+                            }
+                        });
                 if clear_attention {
                     boxed_await(|| {
                         mgr.clear_attention_request_if_present(&agent_id, &workspace_id)
@@ -15760,12 +17249,16 @@ async fn run_message_worker(
                 // The worker's busy slot protects the child throughout prep.
                 let prepend_pending = mgr.prepend_pending.lock().unwrap().contains(&agent_id);
                 let recreated = mgr.recreated.lock().unwrap().contains(&agent_id);
+                let guide_index_unsent = !mgr.guide_index_sent.lock().unwrap().contains(&agent_id);
                 let restore_undelivered_context = || {
                     if prepend_pending {
                         mgr.prepend_pending.lock().unwrap().insert(agent_id.clone());
                     }
                     if recreated {
                         mgr.recreated.lock().unwrap().insert(agent_id.clone());
+                    }
+                    if guide_index_unsent {
+                        mgr.guide_index_sent.lock().unwrap().remove(&agent_id);
                     }
                 };
                 let prepared = boxed_await(|| async {
@@ -15798,7 +17291,7 @@ async fn run_message_worker(
                             )
                         })
                         .await;
-                        mgr.release_in_flight_slot(&agent_id);
+                        mgr.release_in_flight_slot(&agent_id, admission);
                         break 'outer;
                     }
                 };
@@ -15833,8 +17326,8 @@ async fn run_message_worker(
                 // be redriven. Taken before EVERY attempt, so the redrive is
                 // one-shot and an old mark cannot excuse a later
                 // provider-initiated cancel.
-                let stale_cancel = mgr.take_stale_cancel(&agent_id);
-                match boxed_await(|| {
+                let stale_cancel = mgr.take_stale_cancel(&agent_id) && options.compaction.is_none();
+                let turn_result = boxed_await(|| {
                     mgr.run_turn_owned_with(
                         &agent_id,
                         &workspace_id,
@@ -15845,9 +17338,25 @@ async fn run_message_worker(
                         stale_cancel,
                     )
                 })
-                .await
-                {
-                    Ok(stop_reason) => {
+                .await;
+                // A compaction turn settles its notice and falls through to
+                // the end-of-turn drain, which delivers its `thenMessage`
+                // (intent-hq/intent#10787): no completion, retry or requeue.
+                let turn_result = if options.compaction.take().is_some() {
+                    boxed_await(|| {
+                        compaction::finish_compaction_turn(&mgr, &agent_id, &turn_result)
+                    })
+                    .await;
+                    if let Some(mut guard) = compaction_guard.take() {
+                        guard.disarm();
+                    }
+                    None
+                } else {
+                    Some(turn_result)
+                };
+                match turn_result {
+                    None => {}
+                    Some(Ok(stop_reason)) => {
                         // The provider accepted the prompt: an imported
                         // session's one-time handoff block was delivered.
                         boxed_await(|| mgr.clear_import_handoff(&agent_id)).await;
@@ -15916,15 +17425,29 @@ async fn run_message_worker(
                         // queue drain below, so queued messages cannot jump
                         // ahead of the nudge. The nudge is a user-role row
                         // tagged `{"type": "auto_redrive"}` so the transcript
-                        // stays attributable.
-                        if mgr.services.take_truncation_redrive(&agent_id) {
+                        // stays attributable. An unwatched background job
+                        // reminder armed by `run_prompt_turn` takes the same
+                        // path, tagged `{"type": "background_job_reminder"}`.
+                        let redrive = if mgr.services.take_truncation_redrive(&agent_id) {
                             tracing::warn!(
                                 agent = %agent_id,
                                 "suspected-truncated turn — injecting the auto-redrive nudge (monorepo#2863)"
                             );
-                            let nudge = crate::harness::latest().truncation_redrive_nudge();
+                            Some((
+                                crate::harness::latest().truncation_redrive_nudge(),
+                                "auto_redrive",
+                            ))
+                        } else {
+                            mgr.services
+                                .take_background_job_reminder(&agent_id)
+                                .map(|reminder| {
+                                    mgr.services.mark_background_job_reminder_turn(&agent_id);
+                                    (reminder, "background_job_reminder")
+                                })
+                        };
+                        if let Some((nudge, nudge_type)) = redrive {
                             let nudge_turn_id = new_message_id();
-                            let nudge_metadata = json!({ "type": "auto_redrive" });
+                            let nudge_metadata = json!({ "type": nudge_type });
                             user_persisted = boxed_await(|| {
                                 persist_user(
                                     &mgr,
@@ -15962,13 +17485,13 @@ async fn run_message_worker(
                                     )
                                 })
                                 .await;
-                                mgr.release_in_flight_slot(&agent_id);
+                                mgr.release_in_flight_slot(&agent_id, admission);
                                 break 'outer;
                             }
                             continue 'outer;
                         }
                     }
-                    Err(e) => {
+                    Some(Err(e)) => {
                         if spurious_cancel_error(&e) {
                             // Stale daemon cancel (see
                             // `PROMPT_SPURIOUS_CANCEL_PREFIX`): the daemon
@@ -16126,7 +17649,7 @@ async fn run_message_worker(
                                         let mut guard = notes.lock().await;
                                         let (guard_mut, agent, ws) =
                                             (&mut guard, &agent_id, &workspace_id);
-                                        boxed_await(move || {
+                                        let compact = boxed_await(move || {
                                             Services::drain_replay_notifications(
                                                 guard_mut,
                                                 agent,
@@ -16134,6 +17657,11 @@ async fn run_message_worker(
                                             )
                                         })
                                         .await;
+                                        if let Some(compactable) = compact {
+                                            mgr.services
+                                                .record_compact_command(&agent_id, compactable)
+                                                .await;
+                                        }
                                     }
                                 } else {
                                     boxed_await(|| mgr.kill_child_only(&agent_id)).await;
@@ -16195,7 +17723,7 @@ async fn run_message_worker(
                                                 )
                                             })
                                             .await;
-                                            mgr.release_in_flight_slot(&agent_id);
+                                            mgr.release_in_flight_slot(&agent_id, admission);
                                             break 'outer;
                                         }
                                     }
@@ -16224,7 +17752,7 @@ async fn run_message_worker(
                                         )
                                     })
                                     .await;
-                                    mgr.release_in_flight_slot(&agent_id);
+                                    mgr.release_in_flight_slot(&agent_id, admission);
                                     break 'outer;
                                 }
                                 continue 'outer;
@@ -16287,7 +17815,7 @@ async fn run_message_worker(
                                 )
                             })
                             .await;
-                            mgr.release_in_flight_slot(&agent_id);
+                            mgr.release_in_flight_slot(&agent_id, admission);
                             break 'outer;
                         } else if suspend_interrupt_error(&e) {
                             // Sleep-induced interruption (Task C):
@@ -16408,7 +17936,7 @@ async fn run_message_worker(
                             // Release the in-flight slot without overwriting the
                             // Error status just persisted, so `agent.retry` (or a
                             // future message) can restart the worker.
-                            mgr.release_in_flight_slot(&agent_id);
+                            mgr.release_in_flight_slot(&agent_id, admission);
                             break 'outer;
                         }
                     }
@@ -16465,6 +17993,10 @@ async fn run_message_worker(
                         continue 'outer;
                     }
                 };
+                let e = boxed_await(|| {
+                    friendly_startup_error(&mgr, &agent_id, attempted.as_deref(), e)
+                })
+                .await;
                 match boxed_await(|| stderr_capture_hint(&mgr, &agent_id, &e)).await {
                     Some(hint) => tracing::warn!(
                         agent = %agent_id,
@@ -16475,23 +18007,38 @@ async fn run_message_worker(
                         tracing::warn!(agent = %agent_id, error = %e, "agent spawn failed after all retries");
                     }
                 }
-                boxed_await(|| {
-                    handle_terminal_spawn_failure(
-                        &mgr,
-                        &agent_id,
-                        &workspace_id,
-                        &content,
-                        &options,
-                        user_persisted,
-                        &e,
-                    )
-                })
-                .await;
-                // Release the in-flight slot without overwriting the Error status
-                // that handle_terminal_spawn_failure just persisted. This allows
-                // a future message (or agent.retry) to restart the worker.
-                mgr.release_in_flight_slot(&agent_id);
-                break 'outer;
+                // A compaction that cannot start fails its notice and falls
+                // through to the drain: its `thenMessage` then takes the
+                // ordinary spawn-failure path (intent-hq/intent#10787).
+                if options.compaction.take().is_some() {
+                    boxed_await(|| mgr.kill_child_only(&agent_id)).await;
+                    boxed_await(|| {
+                        mgr.services
+                            .finish_compaction(&agent_id, compaction::TurnEnd::Failed)
+                    })
+                    .await;
+                    if let Some(mut guard) = compaction_guard.take() {
+                        guard.disarm();
+                    }
+                } else {
+                    boxed_await(|| {
+                        handle_terminal_spawn_failure(
+                            &mgr,
+                            &agent_id,
+                            &workspace_id,
+                            &content,
+                            &options,
+                            user_persisted,
+                            &e,
+                        )
+                    })
+                    .await;
+                    // Release the in-flight slot without overwriting the Error status
+                    // that handle_terminal_spawn_failure just persisted. This allows
+                    // a future message (or agent.retry) to restart the worker.
+                    mgr.release_in_flight_slot(&agent_id, admission);
+                    break 'outer;
+                }
             }
         }
         // Archived-workspace gate (intent-hq/monorepo#2513): the archive
@@ -16532,7 +18079,7 @@ async fn run_message_worker(
                     // the turn-end attention raise: the queue parked, the
                     // agent did not finish its work.
                     mgr.clear_worker(&agent_id);
-                    boxed_await(|| mgr.end_turn(&agent_id)).await;
+                    boxed_await(|| mgr.end_turn(&agent_id, admission)).await;
                     boxed_await(|| {
                         mgr.services
                             .redeliver_completion_after_queue_mutation(&agent_id)
@@ -16575,7 +18122,7 @@ async fn run_message_worker(
             .await
             .is_err()
         {
-            mgr.release_in_flight_slot(&agent_id);
+            mgr.release_in_flight_slot(&agent_id, admission);
             break 'outer;
         }
         #[cfg(test)]
@@ -16585,10 +18132,31 @@ async fn run_message_worker(
         // combined provider turn; otherwise the single-entry arm below runs
         // unchanged.
         {
-            if let Some((batch, draining)) = mgr
-                .services
-                .dequeue_ready_batch_draining(&agent_id, false, 2)
+            // On a shared store the pop is also a claim: entries another
+            // process drained or removed first are released, not delivered.
+            let flush = match boxed_await(|| {
+                mgr.services.claim_queue_pop_outcome(&agent_id, || {
+                    mgr.services
+                        .dequeue_ready_batch_draining(&agent_id, false, 2)
+                })
+            })
+            .await
             {
+                QueuePop::Claimed((mut batch, mut draining), lost) => {
+                    if !lost.is_empty() {
+                        draining.release(&lost);
+                        batch.retain(|m| !lost.contains(&m.id));
+                    }
+                    (!batch.is_empty()).then_some((batch, draining))
+                }
+                QueuePop::Empty => None,
+                // The entries stay queued; a drain retry is scheduled.
+                QueuePop::ClaimFailed => {
+                    boxed_await(|| mgr.end_turn(&agent_id, admission)).await;
+                    break 'outer;
+                }
+            };
+            if let Some((batch, draining)) = flush {
                 mgr.clear_turn_settled(&agent_id);
                 match boxed_await(|| {
                     prepare_flush_turn(&mgr, &agent_id, &workspace_id, batch, draining)
@@ -16608,13 +18176,28 @@ async fn run_message_worker(
                         continue 'outer;
                     }
                     FlushPrep::Parked => {
-                        mgr.release_in_flight_slot(&agent_id);
+                        mgr.release_in_flight_slot(&agent_id, admission);
                         break 'outer;
                     }
                 }
             }
         }
-        if let Some((mut next, draining)) = mgr.services.dequeue_message_draining(&agent_id) {
+        let single = match boxed_await(|| {
+            mgr.services.claim_queue_pop_outcome(&agent_id, || {
+                mgr.services.dequeue_message_draining(&agent_id)
+            })
+        })
+        .await
+        {
+            QueuePop::Claimed(popped, lost) if lost.is_empty() => Some(popped),
+            // Lost: another process drained or removed it first.
+            QueuePop::Claimed(..) | QueuePop::Empty => None,
+            QueuePop::ClaimFailed => {
+                boxed_await(|| mgr.end_turn(&agent_id, admission)).await;
+                break 'outer;
+            }
+        };
+        if let Some((mut next, draining)) = single {
             mgr.clear_turn_settled(&agent_id);
             // Durable shrink now; the shrunk `agent:queue:updated` is
             // published only after the user row below is persisted (§6.5
@@ -16709,7 +18292,7 @@ async fn run_message_worker(
                     handle_drain_persist_failure(&mgr, &agent_id, &workspace_id, &content, &options)
                 })
                 .await;
-                mgr.release_in_flight_slot(&agent_id);
+                mgr.release_in_flight_slot(&agent_id, admission);
                 break 'outer;
             }
             drop(draining);
@@ -16729,7 +18312,7 @@ async fn run_message_worker(
         // hands it back unchanged (`requeue_front_batch`); its draining guard
         // (§6.5 drain ordering) rides in `raced_draining` and retires the
         // entry from queue snapshots at every exit of this arm.
-        boxed_await(|| mgr.end_turn(&agent_id)).await;
+        boxed_await(|| mgr.end_turn(&agent_id, admission)).await;
         // Provisional pop (intent-hq/intent#4962): it precedes the re-claim
         // below and the lost-claim arm hands the entry back undelivered, so
         // a parked recovery-send marker on it is committed only once the
@@ -16760,10 +18343,11 @@ async fn run_message_worker(
             .await;
             break 'outer;
         }
-        if let TryBeginOutcome::Started(next_admission) =
+        if let TryBeginOutcome::Started(next_claim) =
             boxed_await(|| mgr.try_begin_outcome(&agent_id, &workspace_id, false)).await
         {
-            admission = next_admission;
+            // This running worker owns the re-claimed slot.
+            admission = next_claim.hand_off();
             // Archived re-check on the raced pop (intent-hq/monorepo#2513):
             // the popped entry can be a wake parked by the archived gates
             // AFTER the gate at the top of this drain ran — e.g. the
@@ -16800,7 +18384,7 @@ async fn run_message_worker(
                         // same teardown order and rationale as the
                         // pre-release archived arm above.
                         mgr.clear_worker(&agent_id);
-                        boxed_await(|| mgr.end_turn(&agent_id)).await;
+                        boxed_await(|| mgr.end_turn(&agent_id, admission)).await;
                         drop(instruction_authority);
                         boxed_await(|| {
                             mgr.clone()
@@ -16820,13 +18404,36 @@ async fn run_message_worker(
                     }
                 }
             }
+            // The raced pop preceded the slot re-claim; claim it in the
+            // store now that the delivery goes ahead (a shared store).
+            let mut popped = (
+                std::mem::take(&mut raced),
+                raced_draining.take().expect("raced batch guard"),
+            );
+            let claimed = boxed_await(|| mgr.services.claim_drained(&agent_id, &mut popped)).await;
+            let Ok(lost) = claimed else {
+                // Put it back; a drain retry is scheduled.
+                let (entries, draining) = popped;
+                mgr.services.requeue_front_batch(&agent_id, entries);
+                drop(draining);
+                boxed_await(|| mgr.end_turn(&agent_id, admission)).await;
+                break 'outer;
+            };
+            popped.0.retain(|m| !lost.contains(&m.id));
+            let (mut raced, mut draining) = popped;
+            if raced.is_empty() {
+                // Another process delivered or removed it first.
+                drop(draining);
+                boxed_await(|| mgr.end_turn(&agent_id, admission)).await;
+                break 'outer;
+            }
             mgr.services
                 .commit_provisional_queue_delivery(&agent_id, &raced);
             let mut next = raced.pop().expect("raced batch non-empty");
-            let mut draining = raced_draining.take().expect("raced batch guard");
             // The first entry was popped before re-claiming the slot.
             // Fold any further ready entries into the same provider turn.
-            let extra_batch = dequeue_worker_raced_tail(&mgr.services, &agent_id, &next);
+            let extra_batch =
+                boxed_await(|| dequeue_worker_raced_tail(&mgr.services, &agent_id, &next)).await;
             if let Some((mut batch, extra_draining)) = extra_batch {
                 batch.insert(0, next);
                 draining.merge(extra_draining);
@@ -16848,7 +18455,7 @@ async fn run_message_worker(
                         continue 'outer;
                     }
                     FlushPrep::Parked => {
-                        mgr.release_in_flight_slot(&agent_id);
+                        mgr.release_in_flight_slot(&agent_id, admission);
                         break 'outer;
                     }
                 }
@@ -16939,7 +18546,7 @@ async fn run_message_worker(
                     handle_drain_persist_failure(&mgr, &agent_id, &workspace_id, &content, &options)
                 })
                 .await;
-                mgr.release_in_flight_slot(&agent_id);
+                mgr.release_in_flight_slot(&agent_id, admission);
                 break 'outer;
             }
             drop(draining);
@@ -16958,13 +18565,9 @@ async fn run_message_worker(
         break 'outer;
     }
     #[cfg(test)]
-    {
-        let pause = mgr.worker_finish_pause.lock().unwrap().take();
-        if let Some(pause) = pause {
-            pause.reached.notify_one();
-            pause.resume.notified().await;
-        }
-    }
+    mgr.turn_schedule
+        .reach(turn_schedule::TurnStep::WorkerFinish)
+        .await;
     mgr.clear_worker(&agent_id);
     // Parked recovery send (intent-hq/intent#4962): a `send_message` that
     // lost `try_begin` to THIS worker while it was parking the session in
@@ -16980,7 +18583,9 @@ async fn run_message_worker(
     // but only for TOP-LEVEL FOREGROUND agents (monorepo#1781): a delegated
     // child or background agent's completion is surfaced to its
     // parent/coordinator, not the user.
-    if boxed_await(|| should_raise_turn_end_unread(&mgr.services, &agent_id)).await {
+    if !last_turn_was_compaction
+        && boxed_await(|| should_raise_turn_end_unread(&mgr.services, &agent_id)).await
+    {
         if let Err(e) = boxed_await(|| {
             mgr.services
                 .raise_attention(&workspace_id, WorkspaceAttention::Unread)
@@ -17094,8 +18699,22 @@ async fn prepare_flush_turn(
     mgr: &AgentManager,
     agent_id: &AgentId,
     workspace_id: &WorkspaceId,
+    entries: Vec<QueuedMessage>,
+    draining: DrainingGuard,
+) -> FlushPrep {
+    prepare_flush_turn_claimed(mgr, agent_id, workspace_id, entries, draining, None).await
+}
+
+/// [`prepare_flush_turn`] for a caller still holding an unhanded claim: an
+/// append failure persists `Error`, so the claim's drop-release must not
+/// overwrite it with `RuntimeIdle` if the caller is cancelled afterwards.
+async fn prepare_flush_turn_claimed(
+    mgr: &AgentManager,
+    agent_id: &AgentId,
+    workspace_id: &WorkspaceId,
     mut entries: Vec<QueuedMessage>,
     draining: DrainingGuard,
+    claim: Option<&mut TurnSlotClaim>,
 ) -> FlushPrep {
     // Durable shrink now; the ONE shrunk `agent:queue:updated` is published
     // only after every row below is persisted (§6.5 drain ordering).
@@ -17176,6 +18795,9 @@ async fn prepare_flush_turn(
             ..turn_options_for_entry(&failed, stale)
         };
         mgr.services.requeue_front_batch(agent_id, tail);
+        if let Some(claim) = claim {
+            claim.persist_idle = false;
+        }
         let vanished =
             handle_drain_persist_failure(mgr, agent_id, workspace_id, &failed.content, &options)
                 .await;
@@ -17310,13 +18932,9 @@ async fn persist_user(
     user_origin: bool,
 ) -> bool {
     #[cfg(test)]
-    {
-        let pause = mgr.user_persist_pause.lock().unwrap().take();
-        if let Some(pause) = pause {
-            pause.reached.notify_one();
-            pause.resume.notified().await;
-        }
-    }
+    mgr.turn_schedule
+        .reach(turn_schedule::TurnStep::UserPersist)
+        .await;
     if let Some(id) = crate::feature_ports::wake_id(message_metadata) {
         // A suppressed wake is successfully discarded, not a failed user send.
         // The worker independently fences delivery before starting a turn.
@@ -17630,7 +19248,8 @@ fn persist_retry_backoff_ms() -> Vec<u64> {
 
 /// Classify whether an error from `ensure_started` is retryable. Retryable
 /// errors include session/new or session/load timeouts and handshake failures
-/// (e.g., "agent stdout closed" when the child dies immediately). Non-retryable
+/// (e.g., "agent stdout closed" when the child dies immediately), and a remote
+/// machine that is unreachable for now. Non-retryable
 /// errors include `InvalidParams`, `NotFound`, Conflict, provider resolution
 /// failures, mock provider missing env, and unknown Internal errors (fail-fast
 /// by default to avoid retry loops on non-transient errors).
@@ -17640,6 +19259,14 @@ fn is_retryable_spawn_error(err: &Error) -> bool {
     match err {
         Error::InvalidParams(_) | Error::NotFound(_) | Error::Conflict { .. } => {
             return false;
+        }
+        // A remote machine whose link is briefly down: the connector keeps
+        // redialing, and the next attempt dials again (intent#10372).
+        Error::RemoteMachine(failure)
+            if failure.data["code"].as_str()
+                == Some(intent_core::machines::MACHINE_UNREACHABLE) =>
+        {
+            return true;
         }
         _ => {}
     }
@@ -18083,6 +19710,11 @@ pub(crate) async fn persist_terminal_error_status_via_services(
     // the bus, so subscribers see the canonical fields immediately via
     // agent.get/getSession.
     let ts = now_iso();
+    // The failing turn holds the slot: mark it before the write so a retry
+    // reading this `Error` tears down this turn (see `turn_lifecycle`).
+    if let Some(mgr) = services.agent_manager() {
+        mgr.note_saving_status(agent_id, AgentStatus::Error);
+    }
     let status_persisted = match services
         .store
         .set_agent_session_status(
@@ -18118,6 +19750,7 @@ async fn persist_terminal_error_status(
     workspace_id: &WorkspaceId,
     error_text: &str,
 ) -> PersistedTerminalError {
+    mgr.note_saving_status(agent_id, AgentStatus::Error);
     persist_terminal_error_status_via_services(&mgr.services, agent_id, workspace_id, error_text)
         .await
 }
@@ -18365,6 +19998,7 @@ async fn publish_error_status_and_requeue(
             edit_prepended: String::new(),
             editing_message_id: None,
             provisional: false,
+            write_pending: false,
             submission_order: options.queued_submission_order,
             correlation_order_known: options.queued_correlation_order_known,
             latest_human_submission_at: options.latest_human_submission_at.clone(),
@@ -18508,7 +20142,80 @@ async fn discard_failure_for_vanished_session(
     mgr.services.clear_context_usage(agent_id);
     mgr.services.clear_truncation_redrives(agent_id);
     mgr.services.take_truncation_redrive(agent_id);
+    mgr.services.take_background_job_reminder(agent_id);
     true
+}
+
+/// A startup stall (a timeout, or a child that died before answering) as
+/// plain advice: what happened on the first line, which the failure card
+/// shows, then the next step, then the original text for diagnosis. When
+/// the daemon host is low on memory, it says so and points at the memory
+/// monitor, since another app hogging memory is a common cause. Other
+/// errors pass through unchanged.
+async fn friendly_startup_error(
+    mgr: &AgentManager,
+    agent_id: &AgentId,
+    provider: Option<&str>,
+    error: Error,
+) -> Error {
+    let Error::Internal(msg) = &error else {
+        return error;
+    };
+    let what = if msg.contains("timed out") {
+        "took too long to start"
+    } else if msg.contains("agent stdout closed") {
+        "stopped while starting"
+    } else {
+        return error;
+    };
+    let name = provider
+        .and_then(intent_providers::find_provider_or_legacy_alias)
+        .map_or("The agent", |config| config.display_name);
+    let remote = mgr.services.is_remote_agent(agent_id).await;
+    let low_memory = if remote {
+        None
+    } else {
+        crate::host_resources::LowMemory::sample()
+    };
+    let (headline, advice) = match low_memory {
+        Some(memory) => (
+            format!(
+                "{name} {what}. This computer is low on memory ({}).",
+                memory.summary()
+            ),
+            format!(
+                "Check {} for apps using the most memory, close what you do not need, then \
+                 try again.",
+                crate::host_resources::memory_monitor_name()
+            ),
+        ),
+        None if remote => (
+            format!("{name} {what}."),
+            "Try again. If it keeps happening, check that the machine running this agent is \
+             online and not overloaded."
+                .to_string(),
+        ),
+        None => (
+            format!("{name} {what}."),
+            "Try again. If it keeps happening, restart Intent.".to_string(),
+        ),
+    };
+    Error::Internal(format!(
+        "{headline}\n\n{advice}{STARTUP_TECHNICAL_DETAILS}{msg}"
+    ))
+}
+
+/// Separates [`friendly_startup_error`]'s advice from the original error.
+/// Its presence also marks the text as written for users, so it is shown
+/// without the generic "internal error:" label.
+const STARTUP_TECHNICAL_DETAILS: &str = "\n\nTechnical details: ";
+
+/// The text a terminal spawn failure persists and publishes.
+fn terminal_spawn_failure_text(error: &Error) -> String {
+    match error {
+        Error::Internal(msg) if msg.contains(STARTUP_TECHNICAL_DETAILS) => msg.clone(),
+        _ => error.to_string(),
+    }
 }
 
 /// Handle terminal spawn failure after all retries are exhausted. Persists
@@ -18528,7 +20235,7 @@ async fn handle_terminal_spawn_failure(
     if mgr.is_shutting_down() {
         return;
     }
-    let error_text = error.to_string();
+    let error_text = terminal_spawn_failure_text(error);
     if discard_failure_for_vanished_session(mgr, agent_id, &error_text).await {
         return;
     }
@@ -19408,6 +21115,7 @@ async fn handle_terminal_turn_failure(
     // turn ends the stall episode, same terms as the stop/interrupt/retry/
     // delete teardown sites.
     mgr.services.take_truncation_redrive(agent_id);
+    mgr.services.take_background_job_reminder(agent_id);
     mgr.services.clear_truncation_redrives(agent_id);
 
     let error_text = error.to_string();
@@ -19473,13 +21181,38 @@ mod npx_launch_dir_lifetime_tests {
     use super::dead_child_respawn_tests::{
         fake_handle_with_launch_dir, install_fake_handle_with_launch_dir,
     };
-    use super::role_reminder_tests::manager_with;
+    use super::role_reminder_tests::{session, workspace};
     use super::*;
+    use crate::events::EventBus;
+    use intent_store::Store;
+
+    /// Build an `AgentManager` over an isolated in-memory `SQLite` store so
+    /// process-tree lifetime tests do not run 200+ on-disk migrations per test
+    /// or stall on disk contention under coverage/load runners.
+    async fn in_memory_manager() -> (AgentManager, AgentId) {
+        let store = Store::open_in_memory().await.expect("open in-memory store");
+        let bus = EventBus::new(store.clone());
+        let services = Services::new_isolated(store.clone())
+            .with_event_bus(bus.clone())
+            .with_specialist_dirs(None, Some(std::env::temp_dir().join("nonexistent-bundled")));
+        let workspace_id = WorkspaceId::from("ws-1");
+        let agent_id = AgentId::from("agent-1");
+        store
+            .insert_workspace(&workspace(&workspace_id))
+            .await
+            .unwrap();
+        store
+            .insert_agent_session(&session(&agent_id, &workspace_id, None))
+            .await
+            .unwrap();
+        let sink = Arc::new(BusEventSink::new(bus));
+        (AgentManager::new(services, sink, 4), agent_id)
+    }
 
     async fn removed_cleanup_shutdown(unexpected: bool) {
         use crate::periodic_shutdown_tests::{entered, hold};
         let tmp = crate::tests::test_tempdir("intentd-6388-cleanup-");
-        let (original, agent_id, _db) = manager_with(None, None).await;
+        let (original, agent_id) = in_memory_manager().await;
         let svc = original.services.clone();
         let mgr = Arc::new(AgentManager::new(
             svc.clone(),
@@ -19506,7 +21239,7 @@ mod npx_launch_dir_lifetime_tests {
         }
         mgr.registry
             .register(agent_id.clone(), mgr.make_kill(agent_id.clone()));
-        let (rx, release) = hold(&svc, "physical-cleanup");
+        let commit = hold(&svc, "physical-cleanup");
         let task = if unexpected {
             nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(leader.cast_signed()),
@@ -19527,7 +21260,7 @@ mod npx_launch_dir_lifetime_tests {
                     .await;
             })
         };
-        entered(rx).await;
+        entered(&commit).await;
         assert!(!mgr.contains(&agent_id));
         assert!(pid_alive(tree.grandchild));
         assert!(tree.launch_path.is_dir());
@@ -19540,16 +21273,16 @@ mod npx_launch_dir_lifetime_tests {
         *svc.secrets.writer_drain_pending.lock().unwrap() = Some(tx);
         let owner = mgr.clone();
         let mut shutdown = intent_core::spawn_daemon(async move { owner.shutdown().await });
-        tokio::time::timeout(intentd_test_support::test_timeout(Duration::from_secs(5)), async {
+        tokio::time::timeout(intentd_test_support::test_timeout(Duration::from_secs(10)), async {
             tokio::select! {
                 result = pending => assert_eq!(result.unwrap(), "process-registry"),
                 result = &mut shutdown => { result.unwrap(); panic!("shutdown omitted removed physical cleanup"); }
             }
         }).await.unwrap();
         assert!(pid_alive(tree.grandchild));
-        release.send(()).unwrap();
+        commit.release();
         tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            intentd_test_support::test_timeout(Duration::from_secs(15)),
             async {
                 shutdown.await.unwrap();
                 // These are synchronous shutdown postconditions: orphan-PID
@@ -19595,18 +21328,20 @@ mod npx_launch_dir_lifetime_tests {
         removed_cleanup_shutdown(true).await;
     }
 
-    /// A child whose cwd is `dir`: on SIGTERM it writes `cwd-present` or
-    /// `cwd-gone` to `marker` (a path outside `dir`) and exits, so the kill's
-    /// `child.wait()` returns only after the verdict is on disk.
-    fn trap_reporting_child(dir: &Path, marker: &Path) -> Child {
+    /// A child whose cwd is `dir`: after installing its SIGTERM trap it creates
+    /// `ready`; on SIGTERM it atomically writes `cwd-present` or `cwd-gone` to
+    /// `marker` (a path outside `dir`) and exits, so the kill's `child.wait()`
+    /// returns only after the verdict is on disk.
+    fn trap_reporting_child(dir: &Path, marker: &Path, ready: &Path) -> Child {
         tokio::process::Command::new("sh")
             .arg("-c")
             .arg(
-                "trap 'if [ -e ./package.json ]; then echo cwd-present > \"$0\"; \
-                 else echo cwd-gone > \"$0\"; fi; exit 0' TERM; \
-                 while :; do sleep 0.05; done",
+                "trap 'if [ -e ./package.json ]; then echo cwd-present > \"$0.tmp\"; \
+                 else echo cwd-gone > \"$0.tmp\"; fi; mv -f \"$0.tmp\" \"$0\"; exit 0' TERM; \
+                 : > \"$1\"; while :; do sleep 0.05; done",
             )
             .arg(marker)
+            .arg(ready)
             .current_dir(dir)
             .process_group(0)
             .kill_on_drop(true)
@@ -19631,11 +21366,13 @@ mod npx_launch_dir_lifetime_tests {
         _ends: (tokio::io::DuplexStream, tokio::io::DuplexStream),
     }
 
-    fn install(mgr: &AgentManager, root: &Path, tag: &str) -> Installed {
+    async fn install(mgr: &AgentManager, root: &Path, tag: &str) -> Installed {
         let launch_dir = NpxLaunchDir::create(Some(root)).expect("create launch dir");
         let launch_path = launch_dir.path().to_path_buf();
         let marker = root.join(format!("{tag}.verdict"));
-        let child = trap_reporting_child(&launch_path, &marker);
+        let ready = root.join(format!("{tag}.ready"));
+        let child = trap_reporting_child(&launch_path, &marker, &ready);
+        wait_for_file(&ready, "trap-reporting child ready").await;
         let agent_id = AgentId::from(format!("agent-npx-lifetime-{tag}"));
         let ends =
             install_fake_handle_with_launch_dir(mgr, &agent_id, Some(child), Some(launch_dir));
@@ -19662,8 +21399,8 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn stop_keeps_launch_dir_until_tree_kill_completes() {
         let tmp = crate::tests::test_tempdir("intentd-npx-lifetime-stop-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
-        let a = install(&mgr, tmp.path(), "stop");
+        let (mgr, _seeded) = in_memory_manager().await;
+        let a = install(&mgr, tmp.path(), "stop").await;
         assert!(a.launch_path.join("package.json").is_file());
 
         assert!(mgr.stop(&a.agent_id).await, "handle existed");
@@ -19673,9 +21410,9 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn stop_many_keeps_launch_dirs_until_sweep_completes() {
         let tmp = crate::tests::test_tempdir("intentd-npx-lifetime-many-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
-        let a = install(&mgr, tmp.path(), "many-a");
-        let b = install(&mgr, tmp.path(), "many-b");
+        let (mgr, _seeded) = in_memory_manager().await;
+        let a = install(&mgr, tmp.path(), "many-a").await;
+        let b = install(&mgr, tmp.path(), "many-b").await;
 
         let fence = mgr
             .stop_many(&[a.agent_id.clone(), b.agent_id.clone()])
@@ -19688,8 +21425,8 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn shutdown_keeps_launch_dirs_until_sweep_completes() {
         let tmp = crate::tests::test_tempdir("intentd-npx-lifetime-shutdown-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
-        let a = install(&mgr, tmp.path(), "shutdown");
+        let (mgr, _seeded) = in_memory_manager().await;
+        let a = install(&mgr, tmp.path(), "shutdown").await;
 
         mgr.shutdown().await;
         assert_torn_down(&a, "shutdown");
@@ -19710,10 +21447,23 @@ mod npx_launch_dir_lifetime_tests {
     /// leave an empty marker (reproduced 3/40 under parallel load). The
     /// watcher is armed only once the first verdict is on disk, so the sweep
     /// provably reaches a running descendant.
+    /// SIGKILLs a process group on drop so a failed test never leaves an
+    /// orphaned background subshell behind.
+    struct KillGroupOnDrop(i32);
+
+    impl Drop for KillGroupOnDrop {
+        fn drop(&mut self) {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(self.0),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+
     #[tokio::test]
     async fn idle_exit_sweep_keeps_launch_dir_until_descendants_are_swept() {
         let tmp = crate::tests::test_tempdir("intentd-npx-lifetime-idle-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let launch_dir = NpxLaunchDir::create(Some(tmp.path())).expect("create launch dir");
         let launch_path = launch_dir.path().to_path_buf();
         let marker = tmp.path().join("idle.verdict");
@@ -19734,6 +21484,7 @@ mod npx_launch_dir_lifetime_tests {
             .spawn()
             .expect("spawn exiting leader with lingering descendant");
         let child_pid = child.id();
+        let _group_cleanup = child_pid.map(|pid| KillGroupOnDrop(pid.cast_signed()));
         let agent_id = AgentId::from("agent-npx-lifetime-idle");
         let _ends =
             install_fake_handle_with_launch_dir(&mgr, &agent_id, Some(child), Some(launch_dir));
@@ -19863,8 +21614,9 @@ mod npx_launch_dir_lifetime_tests {
         tokio::process::Command::new("sh")
             .arg("-c")
             .arg(
-                "trap ': > \"$1\"' TERM; sh -c 'trap \"\" TERM; exec sleep 300' & \
-                 echo $! > \"$0\"; while :; do sleep 0.05; done",
+                "trap ': > \"$1\"' TERM; \
+                 sh -c 'trap \"\" TERM; echo $$ > \"$0.tmp\" && mv -f \"$0.tmp\" \"$0\"; exec sleep 300' \"$0\" & \
+                 while :; do sleep 0.05; done",
             )
             .arg(pidfile)
             .arg(term_marker)
@@ -19965,12 +21717,19 @@ mod npx_launch_dir_lifetime_tests {
         let deadline = tokio::time::Instant::now()
             + intentd_test_support::test_timeout(Duration::from_secs(10));
         while pid_alive(tree.grandchild) {
-            assert!(
-                tree.launch_path.is_dir(),
-                "{what}: launch dir {} removed while grandchild {} is still alive",
-                tree.launch_path.display(),
-                tree.grandchild
-            );
+            if !tree.launch_path.is_dir() {
+                // Re-check liveness after observing dir removal: process exit
+                // is monotonic, so a preemption or stall between `pid_alive`
+                // and `is_dir` after valid kill-then-remove sees a dead pid
+                // here, whereas premature removal sees it still alive.
+                assert!(
+                    !pid_alive(tree.grandchild),
+                    "{what}: launch dir {} removed while grandchild {} is still alive",
+                    tree.launch_path.display(),
+                    tree.grandchild
+                );
+                break;
+            }
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "{what}: grandchild {} still alive after the bounded kill window",
@@ -20005,22 +21764,25 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn cancelled_stop_keeps_launch_dir_until_tree_is_swept() {
         let tmp = crate::tests::test_tempdir("intentd-npx-cancel-stop-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let mgr = Arc::new(mgr);
         let mut tree = spawn_tree(tmp.path(), "stop").await;
         let agent_id = AgentId::from("agent-npx-cancel-stop");
         let _ends = install_tree(&mgr, &mut tree, &agent_id);
 
+        let gate = term_grace_gate::TermGraceGate::new();
         let stopping = {
             let mgr = Arc::clone(&mgr);
             let agent_id = agent_id.clone();
-            intent_core::spawn_daemon(async move {
+            let gate = gate.clone();
+            intent_core::spawn_daemon(term_grace_gate::scope(gate, async move {
                 mgr.stop(&agent_id).await;
-            })
+            }))
         };
         wait_for_file(&tree.term_marker, "leader SIGTERM").await;
         assert!(tree.launch_path.is_dir());
         abort_and_settle(stopping, "stop").await;
+        gate.open();
 
         assert_dir_outlives_tree(&tree, "stop cancelled mid-kill").await;
     }
@@ -20030,7 +21792,7 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn cancelled_stop_many_keeps_launch_dirs_until_sweep_completes() {
         let tmp = crate::tests::test_tempdir("intentd-npx-cancel-many-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let mgr = Arc::new(mgr);
         let mut a = spawn_tree(tmp.path(), "many-a").await;
         let mut b = spawn_tree(tmp.path(), "many-b").await;
@@ -20039,16 +21801,19 @@ mod npx_launch_dir_lifetime_tests {
         let _ends_a = install_tree(&mgr, &mut a, &id_a);
         let _ends_b = install_tree(&mgr, &mut b, &id_b);
 
+        let gate = term_grace_gate::TermGraceGate::new();
         let sweeping = {
             let mgr = Arc::clone(&mgr);
             let ids = [id_a.clone(), id_b.clone()];
-            intent_core::spawn_daemon(async move {
+            let gate = gate.clone();
+            intent_core::spawn_daemon(term_grace_gate::scope(gate, async move {
                 let _fence = mgr.stop_many(&ids).await;
-            })
+            }))
         };
         wait_for_file(&a.term_marker, "leader a SIGTERM").await;
         wait_for_file(&b.term_marker, "leader b SIGTERM").await;
         abort_and_settle(sweeping, "stop_many").await;
+        gate.open();
 
         assert_dir_outlives_tree(&a, "stop_many cancelled mid-sweep (a)").await;
         assert_dir_outlives_tree(&b, "stop_many cancelled mid-sweep (b)").await;
@@ -20062,18 +21827,20 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn cancelled_kill_child_only_keeps_launch_dir_until_tree_is_swept() {
         let tmp = crate::tests::test_tempdir("intentd-npx-cancel-worker-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let mgr = Arc::new(mgr);
         let mut tree = spawn_tree(tmp.path(), "worker").await;
         let agent_id = AgentId::from("agent-npx-cancel-worker");
         let _ends = install_tree(&mgr, &mut tree, &agent_id);
 
+        let gate = term_grace_gate::TermGraceGate::new();
         let worker = {
             let mgr = Arc::clone(&mgr);
             let agent_id = agent_id.clone();
-            intent_core::spawn_daemon(async move {
+            let gate = gate.clone();
+            intent_core::spawn_daemon(term_grace_gate::scope(gate, async move {
                 mgr.kill_child_only(&agent_id).await;
-            })
+            }))
         };
         wait_for_file(&tree.term_marker, "leader SIGTERM").await;
         assert!(
@@ -20085,6 +21852,7 @@ mod npx_launch_dir_lifetime_tests {
             !mgr.stop(&agent_id).await,
             "an external stop after the abort finds no handle to recover"
         );
+        gate.open();
 
         assert_dir_outlives_tree(&tree, "kill_child_only cancelled mid-kill").await;
     }
@@ -20093,15 +21861,17 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn cancelled_registry_kill_keeps_launch_dir_until_tree_is_swept() {
         let tmp = crate::tests::test_tempdir("intentd-npx-cancel-registry-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let mut tree = spawn_tree(tmp.path(), "registry").await;
         let agent_id = AgentId::from("agent-npx-cancel-registry");
         let _ends = install_tree(&mgr, &mut tree, &agent_id);
 
+        let gate = term_grace_gate::TermGraceGate::new();
         let kill = mgr.make_kill(agent_id.clone());
-        let killing = intent_core::spawn_daemon(kill());
+        let killing = intent_core::spawn_daemon(term_grace_gate::scope(gate.clone(), kill()));
         wait_for_file(&tree.term_marker, "leader SIGTERM").await;
         abort_and_settle(killing, "registry kill").await;
+        gate.open();
 
         assert_dir_outlives_tree(&tree, "registry kill cancelled mid-kill").await;
     }
@@ -20112,7 +21882,7 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn dropped_detached_child_still_sweeps_tree_before_removing_launch_dir() {
         let tmp = crate::tests::test_tempdir("intentd-npx-drop-detached-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let mut tree = spawn_tree(tmp.path(), "dropped").await;
         let agent_id = AgentId::from("agent-npx-drop-detached");
         let _ends = install_tree(&mgr, &mut tree, &agent_id);
@@ -20139,12 +21909,14 @@ mod npx_launch_dir_lifetime_tests {
             fake_handle_with_launch_dir(fresh.child.take(), fresh.launch_dir.take());
         let stale_detached = detach_tree(&mut stale);
 
-        let respawning = intent_core::spawn_daemon(async move {
-            let _fresh_handle = fresh_handle;
-            let _fresh_ends = fresh_ends;
-            stale_detached.kill_tree().await;
-            unreachable!("the stale reap is cancelled before it completes");
-        });
+        let gate = term_grace_gate::TermGraceGate::new();
+        let respawning =
+            intent_core::spawn_daemon(term_grace_gate::scope(gate.clone(), async move {
+                let _fresh_handle = fresh_handle;
+                let _fresh_ends = fresh_ends;
+                stale_detached.kill_tree().await;
+                unreachable!("the stale reap is cancelled before it completes");
+            }));
         wait_for_file(&stale.term_marker, "stale leader SIGTERM").await;
         assert!(
             fresh.launch_path.is_dir(),
@@ -20155,6 +21927,7 @@ mod npx_launch_dir_lifetime_tests {
             "precondition: fresh descendant alive"
         );
         abort_and_settle(respawning, "create_agent stale reap").await;
+        gate.open();
 
         assert_dir_outlives_tree(&stale, "stale tree, reap cancelled mid-kill").await;
         assert_dir_outlives_tree(&fresh, "fresh handle dropped during the stale reap").await;
@@ -20180,13 +21953,14 @@ mod npx_launch_dir_lifetime_tests {
             .enable_all()
             .build()
             .unwrap();
-        let (tree, _killing) = rt.block_on(async {
+        let gate = term_grace_gate::TermGraceGate::new();
+        let (tree, _killing) = rt.block_on(term_grace_gate::scope(gate, async {
             let mut tree = spawn_tree(tmp.path(), "rt-shutdown").await;
             let detached = detach_tree(&mut tree);
-            let killing = intent_core::spawn_daemon(detached.kill_tree());
+            let killing = intent_core::spawn_daemon(term_grace_gate::inherit(detached.kill_tree()));
             wait_for_file(&tree.term_marker, "leader SIGTERM").await;
             (tree, killing)
-        });
+        }));
         assert!(pid_alive(tree.grandchild));
 
         drop(rt);
@@ -20212,13 +21986,14 @@ mod npx_launch_dir_lifetime_tests {
             .enable_all()
             .build()
             .unwrap();
-        let (tree, _killing) = rt.block_on(async {
+        let gate = term_grace_gate::TermGraceGate::new();
+        let (tree, _killing) = rt.block_on(term_grace_gate::scope(gate, async {
             let mut tree = spawn_tree(&root, "startup-sweep").await;
             let detached = detach_tree(&mut tree);
-            let killing = intent_core::spawn_daemon(detached.kill_tree());
+            let killing = intent_core::spawn_daemon(term_grace_gate::inherit(detached.kill_tree()));
             wait_for_file(&tree.term_marker, "leader SIGTERM").await;
             (tree, killing)
-        });
+        }));
         drop(rt);
         assert!(tree.launch_path.is_dir(), "precondition: dir retained");
         assert!(pid_alive(tree.grandchild), "precondition: descendant alive");
@@ -20392,6 +22167,99 @@ mod role_reminder_tests {
             .update_workspace(&workspace)
             .await
             .expect("update workspace");
+    }
+
+    #[tokio::test]
+    async fn first_turn_carries_a_hidden_lineage_note() {
+        let (mgr, agent_id, _db) = manager_with(None, None).await;
+        let store = mgr.services.store.clone();
+        let parent_id = WorkspaceId::from("ws-1");
+        let child_id = WorkspaceId::from("ws-kid");
+        let mut child = workspace(&child_id);
+        child.title = "Kid work".to_string();
+        child.parent_workspace_id = Some(parent_id.clone());
+        store.insert_workspace(&child).await.unwrap();
+        let kid_agent = AgentId::from("agent-kid");
+        store
+            .insert_agent_session(&session(&kid_agent, &child_id, None))
+            .await
+            .unwrap();
+        let built = |agent: AgentId, ws: WorkspaceId| {
+            let mgr = &mgr;
+            async move {
+                prompt_text(
+                    &mgr.build_turn_prompt(&agent, &ws, "start", &TurnOptions::default())
+                        .await
+                        .unwrap(),
+                )
+            }
+        };
+
+        // The child's agent is told about its parent. Children change over a
+        // workspace's life, so the parent's agent gets no note.
+        let kid_text = built(kid_agent.clone(), child_id.clone()).await;
+        assert!(kid_text.contains("workspace lineage"), "{kid_text}");
+        assert!(kid_text.contains("ws-1 \"WS\""), "{kid_text}");
+        let parent_text = built(agent_id.clone(), parent_id.clone()).await;
+        assert!(!parent_text.contains("workspace lineage"), "{parent_text}");
+
+        // Fire-once: no note after the agent's first turn.
+        store
+            .append_agent_message(
+                &kid_agent,
+                "assistant",
+                &serde_json::json!("done"),
+                &now_iso(),
+            )
+            .await
+            .unwrap();
+        let later = built(kid_agent.clone(), child_id.clone()).await;
+        assert!(!later.contains("workspace lineage"), "{later}");
+
+        // No note while the workspace is shared with guests (lineage access is off).
+        let guest = intent_core::Principal {
+            id: intent_core::PrincipalId::new(),
+            github_user_id: None,
+            login: Some("guest".to_string()),
+            display_name: None,
+            avatar_url: None,
+            is_primary: false,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            identity: None,
+        };
+        store.upsert_principal(&guest).await.unwrap();
+        store
+            .add_workspace_member(
+                &child_id,
+                &guest.id,
+                intent_core::WorkspaceRole::Collaborator,
+            )
+            .await
+            .unwrap();
+        let second_kid = AgentId::from("agent-kid-2");
+        store
+            .insert_agent_session(&session(&second_kid, &child_id, None))
+            .await
+            .unwrap();
+        let shared = built(second_kid, child_id.clone()).await;
+        assert!(!shared.contains("workspace lineage"), "{shared}");
+    }
+
+    #[tokio::test]
+    async fn no_lineage_note_without_a_parent() {
+        let (mgr, agent_id, _db) = manager_with(None, None).await;
+        let text = prompt_text(
+            &mgr.build_turn_prompt(
+                &agent_id,
+                &WorkspaceId::from("ws-1"),
+                "start",
+                &TurnOptions::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(!text.contains("workspace lineage"), "{text}");
     }
 
     #[tokio::test]
@@ -22114,6 +23982,7 @@ mod dead_child_respawn_tests {
             session_open_filled_model: None,
             wake_gate: Arc::new(AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         }
     }
 
@@ -22849,7 +24718,11 @@ mod disabled_provider_rehome_tests {
         let script = mock_agent_script();
         let _env = mock_env(&script);
         let (mgr, bus, _db, _cfg) = registry_manager().await;
-        set(&mgr, "providers.enabled", json!({ "codex": false }));
+        set(
+            &mgr,
+            "providers.enabled",
+            json!({ "codex": false, "mock": true }),
+        );
         set(&mgr, "model.defaultProvider", json!("codex"));
         let agent_id = AgentId::from("agent-5737-enabled");
         seed_session(&mgr, &agent_id, "mock", Some("m-1"), Some("low")).await;
@@ -22965,7 +24838,7 @@ mod startup_preempt_tests {
             mgr.contains(&agent_id),
             "the relaunching child's handle is left alone"
         );
-        mgr.end_turn(&agent_id).await;
+        mgr.end_held_turn_for_test(&agent_id).await;
     }
 
     /// Teardown boundary: `preempt_busy_turn` snapshots the live slot and
@@ -22988,6 +24861,7 @@ mod startup_preempt_tests {
             "worker still owns the busy slot until its end_turn"
         );
         let _ends = install_fake_handle(&mgr, &agent_id, None);
+        mgr.bind_live_session_for_test(&agent_id, "acp-live");
         // The turn was live when the eligibility check ran, then completed:
         // the worker's normal turn end cleared the unpinned slot.
         mgr.services.set_live_turn(&agent_id, "msg-done", vec![]);
@@ -23030,7 +24904,7 @@ mod startup_preempt_tests {
             messages.is_empty(),
             "no interrupted marker row persisted: {messages:?}"
         );
-        mgr.end_turn(&agent_id).await;
+        mgr.end_held_turn_for_test(&agent_id).await;
     }
 
     /// The same no-slot state on the plain `agent.stop` path keeps its bare
@@ -23046,6 +24920,7 @@ mod startup_preempt_tests {
         seed_mock_session(&mgr, &agent_id, "acp-live").await;
         assert!(mgr.try_begin(&agent_id, &ws).await);
         let _ends = install_fake_handle(&mgr, &agent_id, None);
+        mgr.bind_live_session_for_test(&agent_id, "acp-live");
         assert!(mgr.services.live_turn(&agent_id).is_none());
 
         let outcome = mgr
@@ -24036,17 +25911,14 @@ mod rebuild_spawn_opts_tests {
         assert_eq!(rebuilt.npx_fallback_package, provider.npx_only_package);
 
         // Through build_command/build_args: the rebuilt opts must spawn npx
-        // with `--workspaces=false -y <package>`, not the bare `codex-acp`
+        // with the pinned package's `npx_run_args`, not the bare `codex-acp`
         // command.
         let cmd = intent_acp::spawn::build_command(&rebuilt);
         assert_eq!(cmd.as_std().get_program(), npx_path.as_os_str());
         let args = intent_acp::spawn::build_args(&rebuilt);
-        assert_eq!(args[0], intent_acp::spawn::NPX_NO_WORKSPACES_ARG);
-        assert_eq!(args[1], "-y");
-        assert_eq!(
-            args[2],
-            provider.npx_only_package.expect("codex is npx-only")
-        );
+        let prefix =
+            intent_acp::spawn::npx_run_args(provider.npx_only_package.expect("codex is npx-only"));
+        assert_eq!(args[..prefix.len()], prefix);
     }
 
     #[test]
@@ -24562,6 +26434,33 @@ mod retry_tests {
         assert!(is_retryable_spawn_error(&err));
     }
 
+    /// intent-hq/intent#10372: a remote agent's respawn failed on one dial
+    /// during a 50 s link outage; the connector bound again 9 s after that
+    /// failure. The next attempt dials again, so it is retried.
+    #[test]
+    fn unreachable_remote_machine_is_retryable() {
+        let err = Error::remote_machine(
+            true,
+            "Could not reach Mac Studio on any of its routes.",
+            serde_json::json!({ "code": intent_core::machines::MACHINE_UNREACHABLE, "attempts": [] }),
+        );
+        assert!(is_retryable_spawn_error(&err));
+    }
+
+    /// Revocation and other remote machine refusals do not clear by
+    /// dialing again.
+    #[test]
+    fn other_remote_machine_refusals_are_not_retryable() {
+        for code in [
+            "machine-revoked",
+            "machine-orchestrator",
+            "relay-unreachable",
+        ] {
+            let err = Error::remote_machine(true, "refused", serde_json::json!({ "code": code }));
+            assert!(!is_retryable_spawn_error(&err), "{code}");
+        }
+    }
+
     #[test]
     fn not_found_is_not_retryable() {
         let err = Error::NotFound("agent session not found".to_string());
@@ -24901,10 +26800,10 @@ mod turn_failure_tests {
         let err = crate::agent_ops::ensure_provider_enabled(
             "session/prompt",
             "codex",
-            Some(&std::collections::BTreeMap::from([(
-                "codex".to_string(),
-                false,
-            )])),
+            crate::provider_enablement::ProviderEnablement::saved_for_test(
+                &std::collections::BTreeMap::from([("codex".to_string(), false)]),
+                None,
+            ),
         )
         .expect_err("codex disabled");
         assert!(!turn_failure_events_already_emitted(&err));
@@ -25337,7 +27236,9 @@ mod agent_retry_tests {
                     intent_core::MessageOrigin::Automatic,
                 );
                 assert!(
-                    dequeue_worker_raced_tail(&mgr.services, &agent, &next).is_none(),
+                    dequeue_worker_raced_tail(&mgr.services, &agent, &next)
+                        .await
+                        .is_none(),
                     "popped monitor must not absorb ordinary entries"
                 );
                 assert!(mgr.services.is_message_queued(&agent, &tail.id));
@@ -25356,7 +27257,7 @@ mod agent_retry_tests {
                         ..TurnOptions::default()
                     },
                     true,
-                    admission,
+                    admission.hand_off(),
                 )
                 .await;
                 assert!(
@@ -25381,9 +27282,9 @@ mod agent_retry_tests {
         let agent = AgentId::from("monitor-stale-worker");
         let ws = WorkspaceId::from("monitor-stale-workspace");
         let (mgr, _db) = manager_with_session(&agent, &ws, AgentStatus::RuntimeIdle).await;
-        let old = mgr.try_begin_turn(&agent, &ws).await.unwrap();
-        mgr.end_turn(&agent).await;
-        let new = mgr.try_begin_turn(&agent, &ws).await.unwrap();
+        let old = mgr.try_begin_turn(&agent, &ws).await.unwrap().hand_off();
+        mgr.end_held_turn_for_test(&agent).await;
+        let new = mgr.try_begin_turn(&agent, &ws).await.unwrap().hand_off();
         mgr.finish_monitor_worker(&agent, &ws, old).await;
         assert!(mgr.owns_admission(&agent, new));
         assert!(mgr.is_busy(&agent));
@@ -25396,7 +27297,7 @@ mod agent_retry_tests {
                 .status,
             AgentStatus::Active
         );
-        mgr.end_turn(&agent).await;
+        mgr.end_held_turn_for_test(&agent).await;
     }
 
     fn park_monitor_export(mgr: &AgentManager, ws: &WorkspaceId) {
@@ -25425,14 +27326,14 @@ mod agent_retry_tests {
                 ..TurnOptions::default()
             },
             true,
-            admission,
+            admission.hand_off(),
         )
         .await;
         assert!(
             !mgr.is_busy(&agent),
             "a discarded/deferred wake must release its slot"
         );
-        assert!(!mgr.turn_admissions.lock().unwrap().contains_key(&agent));
+        assert!(mgr.slots.holder(&agent).is_none());
         assert_eq!(
             mgr.services
                 .store
@@ -25578,7 +27479,7 @@ mod agent_retry_tests {
     /// Simulate a worker holding the in-flight slot WITHOUT `try_begin`
     /// (which would persist `Active` and hide the `Error` park under test).
     fn hold_slot(mgr: &AgentManager, agent_id: &AgentId, ws: &WorkspaceId) {
-        mgr.busy.lock().unwrap().insert(agent_id.clone());
+        mgr.slots.lock().admit(agent_id);
         mgr.agent_ws
             .lock()
             .unwrap()
@@ -25628,7 +27529,7 @@ mod agent_retry_tests {
 
         // The worker's terminal-failure exit: release the slot, then the
         // post-`clear_worker` re-check.
-        mgr.release_in_flight_slot(&agent_id);
+        mgr.release_held_slot_for_test(&agent_id);
         mgr.redrive_parked_recovery_send(&agent_id, &ws).await;
 
         assert!(
@@ -25695,7 +27596,7 @@ mod agent_retry_tests {
         let recovery_id = result["queuedMessage"]["id"].as_str().unwrap();
         assert_eq!(result["queuedMessage"]["position"], 1, "parked behind A");
 
-        mgr.release_in_flight_slot(&agent_id);
+        mgr.release_held_slot_for_test(&agent_id);
         mgr.redrive_parked_recovery_send(&agent_id, &ws).await;
 
         assert!(mgr.is_busy(&agent_id), "recovery send redriven");
@@ -25795,7 +27696,7 @@ mod agent_retry_tests {
         // worker-exit re-check.
         mgr.persist_status(&agent_id, &ws, AgentStatus::Error, false)
             .await;
-        mgr.release_in_flight_slot(&agent_id);
+        mgr.release_held_slot_for_test(&agent_id);
         mgr.redrive_parked_recovery_send(&agent_id, &ws).await;
 
         assert!(
@@ -25861,7 +27762,7 @@ mod agent_retry_tests {
             .await
             .expect("send");
         let id = sent["queuedMessage"]["id"].as_str().unwrap().to_string();
-        mgr.release_in_flight_slot(&agent_id);
+        mgr.release_held_slot_for_test(&agent_id);
 
         let mut redrive = Box::pin(mgr.redrive_parked_recovery_send(&agent_id, &ws));
         poll_once_pending(&mut redrive).await;
@@ -25884,7 +27785,7 @@ mod agent_retry_tests {
         // re-check — which honours the marker.
         mgr.persist_status(&agent_id, &ws, AgentStatus::Error, false)
             .await;
-        mgr.release_in_flight_slot(&agent_id);
+        mgr.release_held_slot_for_test(&agent_id);
         mgr.redrive_parked_recovery_send(&agent_id, &ws).await;
         assert!(
             !mgr.services.is_message_queued(&agent_id, &id),
@@ -25921,7 +27822,7 @@ mod agent_retry_tests {
             .await
             .expect("send");
         let id = sent["queuedMessage"]["id"].as_str().unwrap().to_string();
-        mgr.release_in_flight_slot(&agent_id);
+        mgr.release_held_slot_for_test(&agent_id);
 
         let mut redrive = Box::pin(mgr.redrive_parked_recovery_send(&agent_id, &ws));
         poll_once_pending(&mut redrive).await;
@@ -25954,7 +27855,7 @@ mod agent_retry_tests {
         // marker and the gate holds for `agent.retry`.
         mgr.persist_status(&agent_id, &ws, AgentStatus::Error, false)
             .await;
-        mgr.release_in_flight_slot(&agent_id);
+        mgr.release_held_slot_for_test(&agent_id);
         mgr.redrive_parked_recovery_send(&agent_id, &ws).await;
         assert!(
             !mgr.is_busy(&agent_id),
@@ -25987,7 +27888,7 @@ mod agent_retry_tests {
             .await
             .expect("send");
         let id = sent["queuedMessage"]["id"].as_str().unwrap().to_string();
-        mgr.release_in_flight_slot(&agent_id);
+        mgr.release_held_slot_for_test(&agent_id);
 
         let mut redrive = Box::pin(mgr.redrive_parked_recovery_send(&agent_id, &ws));
         poll_once_pending(&mut redrive).await;
@@ -26019,7 +27920,7 @@ mod agent_retry_tests {
             true,
         )
         .await;
-        mgr.release_in_flight_slot(&agent_id);
+        mgr.release_held_slot_for_test(&agent_id);
         mgr.redrive_parked_recovery_send(&agent_id, &ws).await;
         assert!(!mgr.is_busy(&agent_id));
         assert!(mgr.services.is_message_queued(&agent_id, &id));
@@ -26077,7 +27978,7 @@ mod agent_retry_tests {
             .await
             .expect("send");
         let first_id = first["queuedMessage"]["id"].as_str().unwrap().to_string();
-        mgr.release_in_flight_slot(&agent_id);
+        mgr.release_held_slot_for_test(&agent_id);
 
         let mut redrive = Box::pin(mgr.redrive_parked_recovery_send(&agent_id, &ws));
         poll_once_pending(&mut redrive).await;
@@ -26104,7 +28005,7 @@ mod agent_retry_tests {
 
         mgr.persist_status(&agent_id, &ws, AgentStatus::Error, false)
             .await;
-        mgr.release_in_flight_slot(&agent_id);
+        mgr.release_held_slot_for_test(&agent_id);
         mgr.redrive_parked_recovery_send(&agent_id, &ws).await;
         assert!(mgr.is_busy(&agent_id));
         assert!(
@@ -26158,7 +28059,7 @@ mod agent_retry_tests {
         // The slot holder fails terminally; its exit redrives the entry.
         mgr.persist_status(&agent_id, &ws, AgentStatus::Error, false)
             .await;
-        mgr.release_in_flight_slot(&agent_id);
+        mgr.release_held_slot_for_test(&agent_id);
         mgr.redrive_parked_recovery_send(&agent_id, &ws).await;
         assert!(
             mgr.is_busy(&agent_id),
@@ -26166,19 +28067,6 @@ mod agent_retry_tests {
         );
         assert!(!mgr.services.is_message_queued(&agent_id, &id));
         assert!(mgr.services.parked_recovery_send(&agent_id).is_none());
-    }
-
-    /// Poll a future once with the current task's waker; `None` while it is
-    /// pending. Lets a test drive `sendQueuedMessageNow` up to an armed
-    /// [`HandbackGate`] and act while it is parked there.
-    async fn poll_step<T, F: std::future::Future<Output = T>>(
-        fut: &mut std::pin::Pin<Box<F>>,
-    ) -> Option<T> {
-        std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
-            std::task::Poll::Ready(value) => std::task::Poll::Ready(Some(value)),
-            std::task::Poll::Pending => std::task::Poll::Ready(None),
-        })
-        .await
     }
 
     /// The slot holder's terminal exit can run its redrive while the "send
@@ -26213,13 +28101,8 @@ mod agent_retry_tests {
         let gate = mgr.arm_send_now_handback_gate();
         let mut send_now =
             Box::pin(mgr.send_queued_message_now(agent_id.clone(), ws.clone(), id.clone()));
-        while !gate.reached() {
-            assert!(
-                poll_step(&mut send_now).await.is_none(),
-                "send now must lose the claim and reach the hand-back seam"
-            );
-            tokio::task::yield_now().await;
-        }
+        // send now must lose the claim and reach the hand-back seam.
+        gate.reached(&mut send_now).await;
         assert!(
             mgr.services.is_message_queued(&agent_id, &id),
             "the hand-back requeued the entry"
@@ -26235,9 +28118,9 @@ mod agent_retry_tests {
         // before the hand-back is visible.
         mgr.persist_status(&agent_id, &ws, AgentStatus::Error, false)
             .await;
-        mgr.release_in_flight_slot(&agent_id);
+        mgr.release_held_slot_for_test(&agent_id);
 
-        gate.resume();
+        gate.release();
         let now = send_now.await.expect("send now");
         assert_eq!(now["queued"], true, "the lost claim is reported honestly");
         assert!(
@@ -26270,7 +28153,7 @@ mod agent_retry_tests {
             .await
             .expect("send");
         let id = sent["queuedMessage"]["id"].as_str().unwrap().to_string();
-        mgr.release_in_flight_slot(&agent_id);
+        mgr.release_held_slot_for_test(&agent_id);
 
         let (entry, draining) = mgr
             .services
@@ -26336,7 +28219,7 @@ mod agent_retry_tests {
         // probe defers, and nothing else is left to probe.
         mgr.persist_status(&agent_id, &ws, AgentStatus::Error, false)
             .await;
-        mgr.release_in_flight_slot(&agent_id);
+        mgr.release_held_slot_for_test(&agent_id);
         mgr.redrive_parked_recovery_send(&agent_id, &ws).await;
         assert!(!mgr.is_busy(&agent_id), "a draft is not dispatched");
         assert_eq!(
@@ -26426,7 +28309,7 @@ mod agent_retry_tests {
             while !mgr.services.has_ready_to_send(agent_id) {
                 tokio::task::yield_now().await;
             }
-            mgr.release_in_flight_slot(agent_id);
+            mgr.release_held_slot_for_test(agent_id);
             if worker_redrives {
                 mgr.redrive_parked_recovery_send(agent_id, ws).await;
             }
@@ -26587,6 +28470,10 @@ mod quota_failover_tests;
 #[cfg(test)]
 #[path = "agent_manager/future_size_tests.rs"]
 mod future_size_tests;
+
+#[cfg(all(test, unix))]
+#[path = "agent_manager/unsloth_switch_tests.rs"]
+mod unsloth_switch_tests;
 
 /// Persistent launches under a named profile (PROTOCOL §5.54): the frozen
 /// command carries the profile over inherited and captured values, never over

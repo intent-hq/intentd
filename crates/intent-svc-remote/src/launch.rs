@@ -23,7 +23,8 @@ use intent_core::node_link::MachineCapabilities;
 use intent_core::node_link::{
     FinalPush, ForgeFetchLaunch, ForgeFetchModule, ForgeLaunch, GitIdentity, LaunchCommand,
     LaunchLabels, LaunchProfileEnv, MachineName, PreparedCheckout, SetupCommand, SubmodulePin,
-    MCP_PROXY_PROTOCOL, PREPARED_CHECKOUT_PROTOCOL, SHARED_CHECKOUT_PROTOCOL,
+    MCP_PROXY_PROTOCOL, PREPARED_CHECKOUT_PROTOCOL, SESSION_META_PROTOCOL,
+    SHARED_CHECKOUT_PROTOCOL,
 };
 use intent_core::placement::{
     AgentPlacement, MachineRef, PlacementCheckout, PlacementTarget, PlacementUnavailable,
@@ -34,15 +35,16 @@ use intent_core::remote_launch::{
     RemoteAgentRecord, RemoteCheckoutBase, RemoteLaunchNeeds, RemoteLaunchRequest,
     RemotePlacementView, RemoteSetupStatus,
 };
-use intent_core::{AgentId, BoxFuture, Error, Result, Workspace, WorkspaceId};
+use intent_core::{AgentId, BoxFuture, Error, Result, WorkspaceId};
 use intent_git::hub::AgentRef;
 use intent_git::node_git::{self, AgentRemote};
+use intent_git::ref_storage::GitStorage;
 use intent_services::feature_api::feature_ports::{RemoteLaunchPort, RemoteRuntime};
 use intent_services::feature_api::{harness, Services};
 
 use intent_core::machines::{MachineUpdateRequired, RemoteMachineState};
 
-use crate::connector::RemoteNode;
+use crate::link::checkout::{checkout_path, checkout_pins};
 use crate::RemoteServicesExt as _;
 
 /// The remote-launch port of the feature. With no exposed machine it
@@ -50,20 +52,10 @@ use crate::RemoteServicesExt as _;
 #[derive(Default)]
 pub struct RemoteLaunch;
 
-/// The checkout a workspace's agents work in: its worktree, or the
-/// repository it was opened on.
-pub(crate) fn checkout_path(workspace: &Workspace) -> Option<PathBuf> {
-    workspace
-        .worktree_path
-        .as_ref()
-        .or(workspace.repository_path.as_ref())
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-}
-
 /// Point the agent's `base` ref in submodule `pin`'s repository at its
 /// pinned commit, after checking it is still that submodule of `checkout`.
 pub(crate) fn write_module_base_ref(
+    git: &dyn GitStorage,
     checkout: &Path,
     remote: &AgentRemote,
     pin: &SubmodulePin,
@@ -81,7 +73,7 @@ pub(crate) fn write_module_base_ref(
             pin.path
         ))
     })?;
-    node_git::write_base_ref(&module.worktree, remote, commit)
+    node_git::write_base_ref(git, &module.worktree, remote, commit)
 }
 
 fn unavailable(placement: &AgentPlacement, availability: PlatformAvailability) -> Error {
@@ -110,39 +102,28 @@ pub(crate) async fn workspace_checkout(
 /// (nodeProtocol 15): the workspace branch and its checkout's `origin`,
 /// normalized to HTTPS GitHub; `None` when that `origin` is not on GitHub.
 /// The connector drops it unless the machine holds a token.
-async fn forge_launch(svc: &Services, workspace_id: &WorkspaceId) -> Option<Box<ForgeLaunch>> {
+async fn forge_launch(svc: &Services, workspace_id: &WorkspaceId) -> Option<ForgeLaunch> {
     let workspace = svc.store().get_workspace(workspace_id).await.ok()?;
     let checkout = checkout_path(&workspace)?;
     let origin = blocking(move || intent_git::remote::origin_url(&checkout))
         .await
         .ok()??;
-    ForgeLaunch::for_github(&origin, &workspace.branch).map(Box::new)
+    if let Some(forge) = ForgeLaunch::for_github(&origin, &workspace.branch) {
+        return Some(forge);
+    }
+    // A project on the backend's bound GitLab instance (nodeProtocol 24);
+    // the connector drops it on an older link or without a GitLab token.
+    ForgeLaunch::for_gitlab(&origin, &gitlab_root(svc), &workspace.branch)
 }
 
-/// The pins of the checkout `agent_id` works in on its machine: its own,
-/// or its checkout owner's when it shares one. Empty for an agent without
-/// pins or in a home checkout.
-pub(crate) async fn checkout_pins(
-    store: &intent_store::Store,
-    agent_id: &AgentId,
-) -> Result<Vec<SubmodulePin>> {
-    let view_of = |summary: &intent_store::AgentSessionSummary| {
-        RemotePlacementView::from_metadata(summary.metadata.as_ref())
-    };
-    let Some(view) = view_of(&store.get_agent_session_summary(agent_id).await?) else {
-        return Ok(Vec::new());
-    };
-    if view.home_checkout.is_some() {
-        return Ok(Vec::new());
-    }
-    let view = match &view.shared_checkout_of {
-        Some(owner) => match view_of(&store.get_agent_session_summary(owner).await?) {
-            Some(owner) => owner,
-            None => return Ok(Vec::new()),
-        },
-        None => view,
-    };
-    Ok(view.pins().to_vec())
+/// The backend's bound GitLab instance root, as `forgeToken.host` carries
+/// it, without resolving a token.
+fn gitlab_root(svc: &Services) -> String {
+    svc.settings_registry()
+        .and_then(|r| {
+            intent_services::gitlab_machine_root(&r.snapshot().effective.source_control.gitlab)
+        })
+        .unwrap_or_else(|| intent_core::settings_file::DEFAULT_GITLAB_HOST.to_owned())
 }
 
 /// The `forgeFetch` member a sub-agent of `workspace_id` would carry
@@ -153,7 +134,7 @@ async fn forge_fetch_launch(
     svc: &Services,
     workspace_id: &WorkspaceId,
     pins: Vec<SubmodulePin>,
-) -> Option<(Box<ForgeFetchLaunch>, Vec<ForgeFetchModule>)> {
+) -> Option<(ForgeFetchLaunch, Vec<ForgeFetchModule>)> {
     let workspace = svc.store().get_workspace(workspace_id).await.ok()?;
     let checkout = checkout_path(&workspace)?;
     blocking(move || {
@@ -162,20 +143,50 @@ async fn forge_fetch_launch(
             .and_then(ForgeFetchLaunch::for_github);
         Ok(launch.map(|launch| {
             let modules = node_git::forge::modules(&checkout, &launch.remote_url, &pins);
-            (Box::new(launch), modules)
+            (launch, modules)
         }))
     })
     .await
     .ok()?
 }
 
+/// The `forgeModules` of a launch whose `forge` names `remote_url`: those
+/// of `pins` whose submodule is on GitHub (or, with `gitlab`, on that GitLab
+/// instance). Empty when none is, or when the workspace checkout cannot be
+/// read.
+async fn forge_modules(
+    svc: &Services,
+    workspace_id: &WorkspaceId,
+    (remote_url, gitlab): (&str, Option<&str>),
+    pins: Vec<SubmodulePin>,
+) -> Vec<ForgeFetchModule> {
+    let Ok(workspace) = svc.store().get_workspace(workspace_id).await else {
+        return Vec::new();
+    };
+    let Some(checkout) = checkout_path(&workspace) else {
+        return Vec::new();
+    };
+    let remote_url = remote_url.to_owned();
+    let gitlab = gitlab.map(str::to_owned);
+    blocking(move || {
+        Ok(node_git::forge::modules_on(
+            &checkout,
+            &remote_url,
+            gitlab.as_deref(),
+            &pins,
+        ))
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// The `launch.gitIdentity` for a workspace whose checkout is `checkout`:
 /// the identity a local agent's spawn there would get, or `None`.
-async fn git_identity(checkout: PathBuf) -> Option<Box<GitIdentity>> {
+async fn git_identity(checkout: PathBuf) -> Option<GitIdentity> {
     let (name, email) = blocking(move || Ok(intent_git::identity::commit_identity(&checkout)))
         .await
         .ok()??;
-    Some(Box::new(GitIdentity { name, email }))
+    Some(GitIdentity { name, email })
 }
 
 /// Whether an agent with `submodules` and `setup` starts from a checkout a
@@ -185,11 +196,11 @@ fn needs_prepared_checkout(submodules: &[SubmodulePin], setup: Option<&SetupComm
 }
 
 /// The protocol of `node`'s link, connecting first when none is up.
-async fn link_protocol(node: &RemoteNode) -> Result<u32> {
-    if node.shared_ref().current_link().is_none() {
+async fn link_protocol(node: &crate::Node) -> Result<u32> {
+    if node.current_link().is_none() {
         node.connect().await?;
     }
-    Ok(node.shared_ref().protocol())
+    Ok(node.protocol())
 }
 
 /// How long the backend waits for the machine's answer to one piece of a
@@ -232,7 +243,7 @@ async fn read_machine_checkout(
             node.status().node_name
         ))
     };
-    let recorded = node.shared_ref().protocol();
+    let recorded = node.protocol();
     if recorded != 0 && recorded < CHECKOUT_FILES_PROTOCOL {
         return Err(older(recorded));
     }
@@ -273,8 +284,8 @@ pub(crate) fn mcp_servers_notice(machine: &str) -> String {
 /// than [`PREPARED_CHECKOUT_PROTOCOL`]: it would start the agent with empty
 /// submodules and without the setup script.
 /// Nothing is refused while this build does not offer the prepared checkout.
-fn require_prepared_checkout(node: &RemoteNode, protocol: u32) -> Result<()> {
-    if protocol >= PREPARED_CHECKOUT_PROTOCOL || !node.shared_ref().offers_prepared_checkout() {
+fn require_prepared_checkout(node: &crate::Node, protocol: u32) -> Result<()> {
+    if protocol >= PREPARED_CHECKOUT_PROTOCOL || !node.offers_prepared_checkout() {
         return Ok(());
     }
     let status = node.status();
@@ -302,7 +313,7 @@ async fn check_machine_prepares(
     }
     let feature = svc.remote_feature().ok_or_else(no_node)?;
     let node = feature.node(svc, &view.node_id).await?;
-    if !node.shared_ref().offers_prepared_checkout() {
+    if !node.offers_prepared_checkout() {
         return Ok(());
     }
     let setup = svc.remote_setup_command(workspace_id, view).await?;
@@ -358,24 +369,50 @@ async fn push_parent_now(svc: &Services, owner: &AgentId) -> bool {
     }
 }
 
+/// Ask the workspace's home `home_id` to push its work now. `false` when it
+/// is no longer the workspace's home or could not push: the copy is then
+/// its last backup.
+async fn push_home_now(
+    svc: &Services,
+    workspace_id: &WorkspaceId,
+    home_id: &intent_core::HomeId,
+) -> bool {
+    let home = match svc.store().get_workspace_home(workspace_id).await {
+        Ok(Some(home)) if home.home_id == *home_id => home,
+        Ok(_) => return false,
+        Err(error) => {
+            tracing::warn!(workspace = %workspace_id, %error, "remote launch: could not read the workspace's home");
+            return false;
+        }
+    };
+    match crate::home_calls::push_home(svc, &home, workspace_id).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::info!(workspace = %workspace_id, %error, "remote launch: the home did not push its work now");
+            false
+        }
+    }
+}
+
 /// Copy `from`'s saved work to `to` in head's repositories: `from`'s
 /// `wip` (when it is not its `head`) becomes `to`'s, also in each of
 /// `pins`' submodules. Returns `from`'s `head` and the pins moved to its
 /// module heads, or `None` when `from` has no `head`. `to`'s `base` refs are
 /// left to the caller.
 pub(crate) fn copy_work(
+    git: &dyn GitStorage,
     checkout: &Path,
     from: &AgentRemote,
     to: &AgentRemote,
     pins: Vec<SubmodulePin>,
 ) -> Result<Option<(String, Vec<SubmodulePin>)>> {
-    let Some(head) = node_git::read_agent_ref(checkout, from, AgentRef::Head)? else {
+    let Some(head) = node_git::read_agent_ref(git, checkout, from, AgentRef::Head)? else {
         return Ok(None);
     };
     if let Some(wip) =
-        node_git::read_agent_ref(checkout, from, AgentRef::Wip)?.filter(|wip| *wip != head)
+        node_git::read_agent_ref(git, checkout, from, AgentRef::Wip)?.filter(|wip| *wip != head)
     {
-        node_git::write_agent_ref(checkout, to, AgentRef::Wip, wip)?;
+        node_git::write_agent_ref(git, checkout, to, AgentRef::Wip, wip)?;
     }
     let mut copied_pins = Vec::with_capacity(pins.len());
     for mut pin in pins {
@@ -389,15 +426,15 @@ pub(crate) fn copy_work(
         )?;
         let from_module = from.with_module(&pin.module_key)?;
         if let Some(module_head) =
-            node_git::read_agent_ref(&module.worktree, &from_module, AgentRef::Head)?
+            node_git::read_agent_ref(git, &module.worktree, &from_module, AgentRef::Head)?
         {
             pin.commit = module_head.to_string();
             if let Some(wip) =
-                node_git::read_agent_ref(&module.worktree, &from_module, AgentRef::Wip)?
+                node_git::read_agent_ref(git, &module.worktree, &from_module, AgentRef::Wip)?
                     .filter(|wip| *wip != module_head)
             {
                 let to_module = to.with_module(&pin.module_key)?;
-                node_git::write_agent_ref(&module.worktree, &to_module, AgentRef::Wip, wip)?;
+                node_git::write_agent_ref(git, &module.worktree, &to_module, AgentRef::Wip, wip)?;
             }
         }
         copied_pins.push(pin);
@@ -405,8 +442,141 @@ pub(crate) fn copy_work(
     Ok(Some((head.to_string(), copied_pins)))
 }
 
+/// Longest a workspace copy may take, all its repositories together.
+const COPY_GIT_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Start `to` from the workspace checkout as it is now: its `wip` ref is a
+/// commit of every change since `HEAD` (tracked and untracked, ignored files
+/// left out), as a machine's push makes it, and so is each checked-out
+/// submodule's of `pins`. Returns `HEAD`, the base, and the pins moved to
+/// their submodules' `HEAD`. No checkout or index is changed.
+pub(crate) async fn copy_workspace_work(
+    git: Arc<dyn GitStorage>,
+    checkout: &Path,
+    to: &AgentRemote,
+    pins: Vec<SubmodulePin>,
+) -> Result<(String, Vec<SubmodulePin>)> {
+    let deadline = tokio::time::Instant::now() + COPY_GIT_WAIT;
+    let head = snapshot(git.clone(), checkout, to.clone(), deadline).await?;
+    let mut copied = Vec::with_capacity(pins.len());
+    for mut pin in pins {
+        match node_git::module_repository(checkout, &pin.path, &pin.module_key) {
+            Ok(module) => {
+                let to_module = to.with_module(&pin.module_key)?;
+                pin.commit = snapshot(git.clone(), &module.worktree, to_module, deadline).await?;
+            }
+            // A submodule that is not checked out has no work to copy.
+            Err(node_git::ModuleRefusal::Unavailable(_)) => {}
+            Err(refusal) => {
+                return Err(Error::Internal(format!(
+                    "remote launch: submodule {} is not the pinned repository: {refusal:?}",
+                    pin.path
+                )))
+            }
+        }
+        copied.push(pin);
+    }
+    Ok((head, copied))
+}
+
+/// [`copy_workspace_work`] in one repository: its `HEAD`.
+async fn snapshot(
+    git: Arc<dyn GitStorage>,
+    checkout: &Path,
+    to: AgentRemote,
+    deadline: tokio::time::Instant,
+) -> Result<String> {
+    let index = std::env::temp_dir().join(format!("intent-wip-{}.index", uuid::Uuid::new_v4()));
+    let copied = snapshot_into(git, checkout, to, &index, deadline).await;
+    let _ = std::fs::remove_file(&index);
+    copied
+}
+
+async fn snapshot_into(
+    git: Arc<dyn GitStorage>,
+    checkout: &Path,
+    to: AgentRemote,
+    index: &Path,
+    deadline: tokio::time::Instant,
+) -> Result<String> {
+    let run = |args: Vec<&str>, with_index: bool| {
+        let mut command = tokio::process::Command::new("git");
+        command
+            .arg("-C")
+            .arg(checkout)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        if with_index {
+            command.env("GIT_INDEX_FILE", index);
+        }
+        let what = args.first().copied().unwrap_or_default().to_owned();
+        async move {
+            let output = tokio::time::timeout_at(deadline, command.output())
+                .await
+                .map_err(|_| {
+                    Error::Internal(format!(
+                        "remote launch: workspace copy: git {what}: the copy took over {}s",
+                        COPY_GIT_WAIT.as_secs()
+                    ))
+                })?
+                .map_err(|e| Error::Internal(format!("remote launch: workspace copy: {e}")))?;
+            if !output.status.success() {
+                return Err(Error::Internal(format!(
+                    "remote launch: workspace copy: git {what} failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        }
+    };
+    let head = run(vec!["rev-parse", "--verify", "HEAD"], false).await?;
+    let head_tree = run(vec!["rev-parse", "HEAD^{tree}"], false).await?;
+    // A copy of the checkout's index keeps its file stat data, so `add`
+    // reads only changed files; without one the index starts from `HEAD`.
+    let own_index = run(
+        vec!["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        false,
+    )
+    .await
+    .ok()
+    .filter(|path| std::fs::copy(path, index).is_ok());
+    if own_index.is_none() {
+        run(vec!["read-tree", "HEAD"], true).await?;
+    }
+    run(vec!["add", "--all"], true).await?;
+    let tree = run(vec!["write-tree"], true).await?;
+    if tree != head_tree {
+        let wip = run(
+            vec![
+                "-c",
+                "user.name=Intent",
+                "-c",
+                "user.email=noreply@intent.local",
+                "commit-tree",
+                &tree,
+                "-p",
+                &head,
+                "-m",
+                "WIP workspace",
+            ],
+            false,
+        )
+        .await?;
+        let wip = git2::Oid::from_str(&wip)
+            .map_err(|_| Error::Internal("remote launch: workspace copy: bad commit".into()))?;
+        let checkout = checkout.to_path_buf();
+        blocking(move || {
+            node_git::write_agent_ref(git.as_ref(), &checkout, &to, AgentRef::Wip, wip)
+        })
+        .await?;
+    }
+    Ok(head)
+}
+
 /// Point `remote`'s `base` refs at `commit` and at each of `pins`.
 pub(crate) fn write_base_refs(
+    git: &dyn GitStorage,
     checkout: &Path,
     remote: &AgentRemote,
     commit: &str,
@@ -414,9 +584,9 @@ pub(crate) fn write_base_refs(
 ) -> Result<()> {
     let commit = git2::Oid::from_str(commit)
         .map_err(|_| Error::Internal("remote launch: invalid base commit".into()))?;
-    node_git::write_base_ref(checkout, remote, commit)?;
+    node_git::write_base_ref(git, checkout, remote, commit)?;
     for pin in pins {
-        write_module_base_ref(checkout, remote, pin)?;
+        write_module_base_ref(git, checkout, remote, pin)?;
     }
     Ok(())
 }
@@ -424,21 +594,42 @@ pub(crate) fn write_base_refs(
 /// Start sub-agent `agent_id` from its parent `owner`'s pushed work: its
 /// `base` is the parent's `head`, its `wip` the parent's `wip`, in the
 /// superproject and each pinned submodule (nodeProtocol 13). The parent's
-/// machine is asked to push first. Without a parent `head` the view is left
-/// as admitted (the workspace's last commit).
+/// machine is asked to push first; for a parent in the home checkout, the
+/// home is, and its `home/*` refs are copied. Without a parent `head` the
+/// view is left as admitted (the workspace's last commit).
 async fn copy_parent_work(
     svc: &Services,
     workspace_id: &WorkspaceId,
     (checkout, agent_id): (&Path, &AgentId),
-    owner: AgentId,
+    work: ParentWork,
     view: &mut RemotePlacementView,
 ) -> Result<()> {
-    let pushed = push_parent_now(svc, &owner).await;
-    let parent = AgentRemote::new(workspace_id.as_str(), owner.as_str())?;
+    let ParentWork {
+        agent_id: owner,
+        workspace: from_workspace,
+        home,
+        ..
+    } = work;
     let child = AgentRemote::new(workspace_id.as_str(), agent_id.as_str())?;
     let pins = view.pins().to_vec();
     let checkout = checkout.to_path_buf();
-    let copied = blocking(move || copy_work(&checkout, &parent, &child, pins)).await?;
+    let git = crate::git_storage(svc);
+    let (pushed, copied) = if from_workspace {
+        let copied = copy_workspace_work(git, &checkout, &child, pins).await?;
+        (true, Some(copied))
+    } else if let Some(home_id) = &home {
+        let pushed = push_home_now(svc, workspace_id, home_id).await;
+        let from = AgentRemote::home(workspace_id.as_str(), home_id.as_str())?;
+        let copied =
+            blocking(move || copy_work(git.as_ref(), &checkout, &from, &child, pins)).await?;
+        (pushed, copied)
+    } else {
+        let pushed = push_parent_now(svc, &owner).await;
+        let parent = AgentRemote::new(workspace_id.as_str(), owner.as_str())?;
+        let copied =
+            blocking(move || copy_work(git.as_ref(), &checkout, &parent, &child, pins)).await?;
+        (pushed, copied)
+    };
     let Some((head, pins)) = copied else {
         return Ok(());
     };
@@ -453,6 +644,8 @@ async fn copy_parent_work(
         } else {
             ParentWorkCopy::LastPush
         }),
+        workspace: from_workspace,
+        home,
     });
     let stored = view.clone();
     crate::view::update(svc.store(), workspace_id, agent_id, move |current| {
@@ -541,7 +734,7 @@ async fn machines_availability(svc: &Services) -> Result<PlatformAvailability> {
         ) && row
             .capabilities
             .as_ref()
-            .is_none_or(|caps| caps.capacity.running_agents < caps.capacity.agent_cap);
+            .is_none_or(|caps| caps.capacity.refusal().is_none());
         if usable && !available.contains(&platform) {
             available.push(platform);
         }
@@ -614,15 +807,15 @@ impl PlacementMachines for ExposedMachines<'_> {
     }
 }
 
-/// The exposed machines in the user's order (the ordered machine list);
-/// a machine the list does not name yet keeps its `addedAt` place at the
-/// end.
+/// The exposed machines in the walk's order (the ordered machine list,
+/// ranked by load under `leastBusy`); a machine the list does not name yet
+/// keeps its `addedAt` place at the end.
 pub(crate) async fn ranked_machines(svc: &Services) -> Result<Vec<ExposedMachine>> {
     let mut rows = svc.store().list_exposed_machines().await?;
-    let order = crate::order::current(svc).await?;
+    let order = crate::order::walk_order(svc).await?;
     let rank = |id: &str| {
-        order.iter().position(|row| {
-            matches!(&row.key, intent_core::machine_order::MachineOrderKey::Machine { node_id } if node_id == id)
+        order.iter().position(|key| {
+            matches!(key, intent_core::machine_order::MachineOrderKey::Machine { node_id } if node_id == id)
         })
     };
     rows.sort_by_key(|row| rank(&row.id).unwrap_or(usize::MAX));
@@ -752,18 +945,19 @@ pub(crate) async fn launch_linked(svc: &Services, request: RemoteLaunchRequest) 
     } = request;
     check_machine_prepares(svc, &workspace_id, &view).await?;
     let checkout = workspace_checkout(svc, &workspace_id).await?;
-    if let Some(owner) = view
+    if let Some(from) = view
         .parent_work
-        .as_ref()
+        .clone()
         .filter(|work| work.copied.is_none())
-        .map(|work| work.agent_id.clone())
     {
-        copy_parent_work(svc, &workspace_id, (&checkout, &agent_id), owner, &mut view).await?;
+        copy_parent_work(svc, &workspace_id, (&checkout, &agent_id), from, &mut view).await?;
     }
     let remote = AgentRemote::new(workspace_id.as_str(), agent_id.as_str())?;
     let commit = view.base_commit.clone();
     let submodules = view.pins().to_vec();
-    blocking(move || write_base_refs(&checkout, &remote, &commit, &submodules)).await?;
+    let git = crate::git_storage(svc);
+    blocking(move || write_base_refs(git.as_ref(), &checkout, &remote, &commit, &submodules))
+        .await?;
     svc.store()
         .record_remote_agent(&RemoteAgentRecord {
             agent_id,
@@ -1061,13 +1255,7 @@ impl RemoteLaunchPort for RemoteLaunch {
         &'a self,
         svc: &'a Services,
     ) -> BoxFuture<'a, Result<Vec<intent_core::machine_order::MachineOrderKey>>> {
-        Box::pin(async move {
-            Ok(crate::order::current(svc)
-                .await?
-                .into_iter()
-                .map(|row| row.key)
-                .collect())
-        })
+        Box::pin(crate::order::walk_order(svc))
     }
 
     fn place_sub_agent<'a>(
@@ -1075,14 +1263,28 @@ impl RemoteLaunchPort for RemoteLaunch {
         svc: &'a Services,
         (parent, parent_view): (&'a AgentId, &'a RemotePlacementView),
         child: &'a mut RemotePlacementView,
+        isolated: bool,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             // A parent in the home checkout has no checkout of its own: a
             // child on the home's machine works in the home checkout too
-            // (when it was placed there), one elsewhere starts from the
-            // workspace's base, the home's last backup.
-            if parent_view.home_checkout.is_some() && !parent_view.is_unlinked() {
-                if child.node_id != parent_view.node_id {
+            // (when it was placed there and is not isolated), one elsewhere
+            // starts from the workspace's base, the home's last backup. An
+            // isolated child starts from the home's work, pushed at launch.
+            if let Some(home) = parent_view
+                .home_checkout
+                .clone()
+                .filter(|_| !parent_view.is_unlinked())
+            {
+                if isolated {
+                    child.home_checkout = None;
+                    child.parent_work = Some(ParentWork {
+                        agent_id: parent.clone(),
+                        copied: None,
+                        workspace: false,
+                        home: Some(home),
+                    });
+                } else if child.node_id != parent_view.node_id {
                     child.home_checkout = None;
                 }
                 return Ok(());
@@ -1095,11 +1297,15 @@ impl RemoteLaunchPort for RemoteLaunch {
             // A child waiting for a new sandbox never shares, even while
             // its parent's own sandbox is still starting (both unlinked).
             // It continues the parent's work, so it leaves the home.
-            if child.is_unlinked() || child.node_id != parent_view.node_id {
+            // An isolated child gets a new checkout from the same copy, also
+            // on the parent's own machine (nodes.md "Isolated sub-agents").
+            if isolated || child.is_unlinked() || child.node_id != parent_view.node_id {
                 child.home_checkout = None;
                 child.parent_work = Some(ParentWork {
                     agent_id: owner,
                     copied: None,
+                    workspace: false,
+                    home: None,
                 });
                 return Ok(());
             }
@@ -1110,6 +1316,15 @@ impl RemoteLaunchPort for RemoteLaunch {
                 child.home_checkout = None;
             }
             Ok(())
+        })
+    }
+
+    fn local_runner<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            match svc.remote_feature() {
+                Some(feature) => crate::local_runner::ensure(feature, svc).await,
+                None => Ok(None),
+            }
         })
     }
 
@@ -1133,9 +1348,11 @@ impl RemoteLaunchPort for RemoteLaunch {
             let checkout = workspace_checkout(svc, workspace_id).await?;
             let remote = AgentRemote::new(workspace_id.as_str(), owner.as_str())?;
             let pins = parent_view.pins().to_vec();
+            let git = crate::git_storage(svc);
             let (head, wip, submodules) = blocking(move || {
-                let head = node_git::read_agent_ref(&checkout, &remote, AgentRef::Head)?;
-                let wip = node_git::read_agent_ref(&checkout, &remote, AgentRef::Wip)?
+                let git = git.as_ref();
+                let head = node_git::read_agent_ref(git, &checkout, &remote, AgentRef::Head)?;
+                let wip = node_git::read_agent_ref(git, &checkout, &remote, AgentRef::Wip)?
                     .filter(|wip| Some(*wip) != head);
                 let mut submodules = Vec::new();
                 for pin in pins {
@@ -1145,14 +1362,22 @@ impl RemoteLaunchPort for RemoteLaunch {
                         continue;
                     };
                     let module_remote = remote.with_module(&pin.module_key)?;
-                    let Some(module_head) =
-                        node_git::read_agent_ref(&module.worktree, &module_remote, AgentRef::Head)?
+                    let Some(module_head) = node_git::read_agent_ref(
+                        git,
+                        &module.worktree,
+                        &module_remote,
+                        AgentRef::Head,
+                    )?
                     else {
                         continue;
                     };
-                    let module_wip =
-                        node_git::read_agent_ref(&module.worktree, &module_remote, AgentRef::Wip)?
-                            .filter(|wip| *wip != module_head);
+                    let module_wip = node_git::read_agent_ref(
+                        git,
+                        &module.worktree,
+                        &module_remote,
+                        AgentRef::Wip,
+                    )?
+                    .filter(|wip| *wip != module_head);
                     submodules.push(BackendParentModule {
                         path: pin.path,
                         head: module_head.to_string(),
@@ -1188,7 +1413,6 @@ impl RemoteLaunchPort for RemoteLaunch {
     ) -> Option<(String, bool)> {
         svc.remote_feature()?
             .running_node(node_id)?
-            .shared_ref()
             .setup_output_tail(agent_id)
     }
 
@@ -1275,6 +1499,35 @@ impl RemoteLaunchPort for RemoteLaunch {
         })
     }
 
+    fn drain_for_purge<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+        agent_ids: &'a [AgentId],
+    ) -> BoxFuture<'a, Result<intent_core::remote_launch::RemoteDrain>> {
+        Box::pin(async move {
+            match svc.remote_feature() {
+                Some(feature) => {
+                    crate::purge_drain::drain(feature, svc, workspace_id, agent_ids).await
+                }
+                None => {
+                    intent_services::feature_api::feature_ports::UnavailableRemoteLaunch
+                        .drain_for_purge(svc, workspace_id, agent_ids)
+                        .await
+                }
+            }
+        })
+    }
+
+    fn retry_setup<'a>(
+        &'a self,
+        svc: &'a Services,
+        agent_id: &'a AgentId,
+        view: &'a RemotePlacementView,
+    ) -> BoxFuture<'a, Result<RemoteSetupStatus>> {
+        Box::pin(crate::setup_retry::retry(svc, agent_id, view))
+    }
+
     fn machine_script_link<'a>(
         &'a self,
         svc: &'a Services,
@@ -1293,7 +1546,7 @@ impl RemoteLaunchPort for RemoteLaunch {
             let feature = svc.remote_feature().ok_or_else(no_node)?;
             let node = feature.node(svc, &record.node_id).await?;
             node.connect().await?;
-            let link = node.shared().current_link().ok_or_else(|| {
+            let link = node.current_link().ok_or_else(|| {
                 Error::Internal("machine-unreachable: the machine's link closed".into())
             })?;
             let status = node.status();
@@ -1318,8 +1571,8 @@ impl RemoteLaunchPort for RemoteLaunch {
         svc: &'a Services,
         agent_id: &'a AgentId,
         query: bool,
-    ) -> BoxFuture<'a, intent_services::feature_api::feature_ports::MachineSkills> {
-        use intent_services::feature_api::feature_ports::MachineSkills;
+    ) -> BoxFuture<'a, intent_core::machine_calls::MachineSkills> {
+        use intent_core::machine_calls::MachineSkills;
         Box::pin(async move {
             let Ok(Some(record)) = svc.store().get_remote_agent(agent_id).await else {
                 return MachineSkills::Offline;
@@ -1338,9 +1591,9 @@ impl RemoteLaunchPort for RemoteLaunch {
         &'a self,
         svc: &'a Services,
         agent_id: &'a AgentId,
-        op: intent_services::feature_api::feature_ports::MachineSecretOp,
-    ) -> BoxFuture<'a, intent_services::feature_api::feature_ports::MachineSecretAnswer> {
-        use intent_services::feature_api::feature_ports::{MachineSecretAnswer, MachineSecretOp};
+        op: intent_core::machine_calls::MachineSecretOp,
+    ) -> BoxFuture<'a, intent_core::machine_calls::MachineSecretAnswer> {
+        use intent_core::machine_calls::{MachineSecretAnswer, MachineSecretOp};
         Box::pin(async move {
             let forget = match &op {
                 MachineSecretOp::Forget { name } => Some(name.clone()),
@@ -1447,7 +1700,7 @@ impl RemoteLaunchPort for RemoteLaunch {
             }
             let checkout = if checkout_of.is_some() || home.is_some() {
                 None
-            } else if view.submodules.is_some() && node.shared_ref().offers_prepared_checkout() {
+            } else if view.submodules.is_some() && node.offers_prepared_checkout() {
                 let protocol = link_protocol(&node).await?;
                 let setup = svc
                     .remote_setup_command(&record.workspace_id, &view)
@@ -1458,11 +1711,9 @@ impl RemoteLaunchPort for RemoteLaunch {
                         return Err(error);
                     }
                 }
-                (protocol >= PREPARED_CHECKOUT_PROTOCOL).then(|| {
-                    Box::new(PreparedCheckout {
-                        submodules: view.pins().to_vec(),
-                        setup,
-                    })
+                (protocol >= PREPARED_CHECKOUT_PROTOCOL).then(|| PreparedCheckout {
+                    submodules: view.pins().to_vec(),
+                    setup,
                 })
             } else {
                 None
@@ -1470,6 +1721,13 @@ impl RemoteLaunchPort for RemoteLaunch {
             if checkout.is_some() && view.setup.is_none() {
                 record_setup_pending(svc, &record.workspace_id, agent_id).await;
             }
+            // Only with a checkout of the agent's own: a home or a shared
+            // checkout is never new.
+            let warm = if checkout.is_some() {
+                svc.remote_warm_command(&record.workspace_id).await
+            } else {
+                None
+            };
             // The user's MCP servers, proxied to this daemon's hub, only on a
             // link that has them; an older machine would start without them
             // anyway (its instructions say so).
@@ -1489,18 +1747,51 @@ impl RemoteLaunchPort for RemoteLaunch {
             // from the workspace checkout's config at each start.
             let git_identity = git_identity(checkout_dir.clone()).await;
             let repo_key = blocking(move || node_git::repo_key(&checkout_dir)).await?;
-            // Only a top-level agent gets the workspace branch and `origin`.
-            let forge = if is_sub_agent || checkout_of.is_some() || home.is_some() {
+            // Only a top-level agent gets the workspace branch and `origin`:
+            // in its own checkout, or in the workspace's home (dropped by the
+            // connector on a link before nodeProtocol 23). With them, its
+            // checkout's GitHub submodules get their `origin`.
+            let forge = if is_sub_agent || checkout_of.is_some() {
                 None
             } else {
                 forge_launch(svc, &record.workspace_id).await
+            };
+            let forge_modules = match &forge {
+                Some(forge) => {
+                    let pins = if home.is_some() {
+                        checkout_base(svc, &record.workspace_id)
+                            .await
+                            .map(|base| base.submodules)
+                    } else {
+                        Ok(view.pins().to_vec())
+                    };
+                    match pins {
+                        Ok(pins) => {
+                            forge_modules(
+                                svc,
+                                &record.workspace_id,
+                                (&forge.remote_url, forge.gitlab.as_deref()),
+                                pins,
+                            )
+                            .await
+                        }
+                        Err(error) => {
+                            tracing::warn!(agent = %agent_id, %error, "no submodule origins: the checkout's pins are unreadable");
+                            Vec::new()
+                        }
+                    }
+                }
+                None => Vec::new(),
             };
             // A first launch, or one on the machine of the last, says nothing.
             let new_machine = view
                 .launched_on
                 .as_deref()
                 .is_some_and(|last| last != record.node_id)
-                .then(|| Box::new(MachineName(status.node_name.clone())));
+                .then(|| MachineName(status.node_name.clone()));
+            // Read before the disk-resume mark is taken: a dial that fails
+            // here leaves the mark for the spawn's retry.
+            let protocol = link_protocol(&node).await?;
             // A machine that keeps only its disk started again since this
             // agent last ran there (a Northflank resume or restart).
             // Taken on every launch, so a mark never outlives the machine.
@@ -1508,7 +1799,7 @@ impl RemoteLaunchPort for RemoteLaunch {
             let resumed_from_disk = new_machine.is_none() && disk_resumed;
             // A launch of a new process: a later not-running stop answer
             // owes its exit record again.
-            node.shared_ref().launching(agent_id);
+            node.launching(agent_id);
             // A sub-agent reaches GitHub through this backend (nodeProtocol
             // 17); the connector drops it on an older link.
             let (forge_fetch, forge_fetch_modules) = if is_sub_agent
@@ -1529,6 +1820,22 @@ impl RemoteLaunchPort for RemoteLaunch {
             } else {
                 (None, Vec::new())
             };
+            // The provider session `_meta` a local session gets (for Claude
+            // Code its instructions as the system prompt and the native-tool
+            // denylist), on a link that has it; below, the instructions ride
+            // the first prompt. The machine loads a recorded session only
+            // after a disk resume, so `load` rides only then: the frame
+            // carries one copy of the prompt otherwise.
+            let session_meta = if protocol >= SESSION_META_PROTOCOL {
+                svc.remote_session_meta(agent_id).await.map(|mut meta| {
+                    if !resumed_from_disk {
+                        meta.load = None;
+                    }
+                    meta
+                })
+            } else {
+                None
+            };
             let workspace_title = svc
                 .store()
                 .get_workspace(&record.workspace_id)
@@ -1537,14 +1844,31 @@ impl RemoteLaunchPort for RemoteLaunch {
                 .map(|workspace| workspace.title);
             // A run the machine kept across a restart keeps the account it
             // launched with: only a fresh launch records this one's.
-            let reattach = node.shared_ref().reattaches(agent_id);
+            let reattach = node.reattaches(agent_id);
             let workspace_id = record.workspace_id.clone();
+            if !reattach && view.placement_error.is_some() {
+                match crate::view::update(svc.store(), &workspace_id, agent_id, |current| {
+                    current.placement_error = None;
+                })
+                .await
+                {
+                    Ok(true) => {
+                        svc.publish_agent_placement_changed(&workspace_id, agent_id)
+                            .await;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(agent = %agent_id, %error, "remote launch: could not clear the prior placement error");
+                    }
+                }
+            }
             let runtime = node
                 .launch(LaunchCommand {
                     agent_id: agent_id.clone(),
                     workspace_id: record.workspace_id,
                     provider: intent_providers::base_provider_id(&provider).to_owned(),
                     model: session.model.clone(),
+                    reasoning_effort: session.reasoning_effort.as_deref().map(Into::into),
                     base_commit: view.base_commit,
                     repo_key,
                     profile_env,
@@ -1557,6 +1881,7 @@ impl RemoteLaunchPort for RemoteLaunch {
                         .map(intent_core::node_link::CheckoutOf::Home)
                         .or_else(|| checkout_of.map(Into::into)),
                     forge,
+                    forge_modules,
                     forge_fetch,
                     forge_fetch_modules,
                     git_identity,
@@ -1568,15 +1893,21 @@ impl RemoteLaunchPort for RemoteLaunch {
                     harness_version: Some(
                         harness::launch_harness_version(session.harness_version.as_str()).into(),
                     ),
+                    session_meta,
+                    warm,
                     // Every launch, so a rename shows on the machine after
                     // the next one.
-                    labels: Box::new(LaunchLabels::new(
-                        Some(&session.name),
-                        workspace_title.as_deref(),
-                    )),
+                    labels: LaunchLabels::new(Some(&session.name), workspace_title.as_deref()),
                 })
                 .await?;
-            if !reattach {
+            if reattach {
+                // A run kept across a backend restart holds the session its
+                // launch opened: no first-prompt copy when that one had the
+                // instructions.
+                if session_prompt_recorded(&session) {
+                    runtime.set_session_prompt();
+                }
+            } else {
                 if let Err(error) =
                     crate::view::update(svc.store(), &workspace_id, agent_id, |view| {
                         view.launched_machine_sign_in = Some(machine_sign_in);
@@ -1584,6 +1915,23 @@ impl RemoteLaunchPort for RemoteLaunch {
                     .await
                 {
                     tracing::warn!(agent = %agent_id, %error, "remote launch: could not record its sign-in");
+                }
+                let delivered = intent_core::agent_runtime::AgentRuntime::session_has_system_prompt(
+                    runtime.as_ref(),
+                );
+                if let Err(error) = svc
+                    .store()
+                    .set_agent_session_metadata_key(
+                        &workspace_id,
+                        agent_id,
+                        SESSION_PROMPT_KEY,
+                        if delivered { "true" } else { "false" },
+                        None,
+                        None,
+                    )
+                    .await
+                {
+                    tracing::warn!(agent = %agent_id, %error, "remote launch: could not record where its instructions went");
                 }
             }
             Ok(runtime as Arc<RemoteRuntime>)
@@ -1612,6 +1960,20 @@ impl RemoteLaunchPort for RemoteLaunch {
     }
 }
 
+/// Session metadata key: whether the agent's current run on its machine got
+/// its instructions as the provider session's system prompt (nodeProtocol
+/// 21), so a run reattached after a backend restart gets no second copy.
+const SESSION_PROMPT_KEY: &str = "remoteSessionPrompt";
+
+fn session_prompt_recorded(session: &intent_core::AgentSession) -> bool {
+    session
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(SESSION_PROMPT_KEY))
+        .and_then(serde_json::Value::as_str)
+        == Some("true")
+}
+
 /// Longest an agent that retired itself during a turn keeps running for
 /// that turn before its machine stops it.
 const SELF_RETIRE_TURN_BOUND: std::time::Duration = std::time::Duration::from_secs(30 * 60);
@@ -1619,9 +1981,9 @@ const SELF_RETIRE_TURN_BOUND: std::time::Duration = std::time::Duration::from_se
 /// Send placed agent `agent_id` its final stop on `node`; the agent a cloud
 /// sandbox was started for also takes the sandbox with it, unless the
 /// sandbox holds a workspace's home.
-async fn final_stop_placed(
+pub(crate) async fn final_stop_placed(
     svc: &Services,
-    node: &RemoteNode,
+    node: &crate::Node,
     agent_id: &AgentId,
     node_id: &str,
     reason: intent_core::remote_launch::FinalStopReason,

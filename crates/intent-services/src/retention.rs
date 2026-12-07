@@ -4,6 +4,10 @@
 //! ([`run_incremental_vacuum_drain`]) live here so a single tick can be
 //! driven directly in tests with a fixed `now` and a live [`SettingsFile`]
 //! snapshot.
+//!
+//! An orchestrator tenant has no `intentd` main: its runtime runs the same
+//! sweeps on the tenant's store as jobs instead ([`EventRetentionJob`] and
+//! [`IdempotencyReapJob`] on the tenant's job runner, `crate::jobs`).
 
 use intent_core::settings_file::SettingsFile;
 use intent_core::Result;
@@ -21,6 +25,12 @@ use time::{Duration, OffsetDateTime};
 /// windows) while capping steady-state storage at a quarter of the old 24h.
 pub const TOOL_CALL_RETENTION_HOURS: u32 = 6;
 
+/// Fixed TTL for finished (`completed` / `cancelled`) PR monitor rows belonging
+/// to non-retired workspaces. Active rows and each non-retired workspace's
+/// newest completed row (consumed by `displayStatus`) are kept; finished rows
+/// of retired workspaces are deleted regardless of age.
+pub const PR_MONITOR_RETENTION_DAYS: u32 = 30;
+
 /// What one [`run_retention_tick`] did. Each sweep is independent: a failed
 /// sweep is logged and counted as `0`, never aborts the tick.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -31,6 +41,9 @@ pub struct RetentionTickOutcome {
     pub tool_call_events_removed: u64,
     /// Full tool bodies compacted into `*_replay` previews.
     pub tool_payloads_compacted: u64,
+    /// Stale or retired-workspace finished PR monitors removed by
+    /// `Store::sweep_finished_pr_monitors`.
+    pub pr_monitors_removed: u64,
 }
 
 fn iso_before(now: OffsetDateTime, ago: Duration) -> String {
@@ -139,7 +152,244 @@ pub async fn run_retention_tick_at(
         Ok(compacted) => outcome.tool_payloads_compacted = compacted,
         Err(e) => tracing::warn!(error = %e, "tool-payload retention sweep failed"),
     }
+    let pr_monitor_cutoff = iso_before(now, Duration::days(i64::from(PR_MONITOR_RETENTION_DAYS)));
+    match store.sweep_finished_pr_monitors(&pr_monitor_cutoff).await {
+        Ok(removed) => {
+            if removed > 0 {
+                tracing::info!(
+                    removed,
+                    cutoff = pr_monitor_cutoff,
+                    retention_days = PR_MONITOR_RETENTION_DAYS,
+                    "pr-monitor retention sweep removed stale finished monitors"
+                );
+            }
+            outcome.pr_monitors_removed = removed;
+        }
+        Err(e) => tracing::warn!(error = %e, "pr-monitor retention sweep failed"),
+    }
     outcome
+}
+
+/// How long idempotency keys and per-minute token-rate buckets are kept
+/// before the reaper deletes them (design note TB-0 §5.4, §5.39).
+pub const IDEMPOTENCY_RETENTION_HOURS: u32 = 24;
+
+/// Longest interval between two retention ticks, and the interval while the
+/// event sweep is disabled (the tool-payload sweep still runs).
+pub const RETENTION_MAX_INTERVAL: StdDuration = StdDuration::from_secs(3600);
+
+/// Shortest interval between two retention ticks.
+pub const RETENTION_MIN_INTERVAL: StdDuration = StdDuration::from_secs(300);
+
+/// The retention tick interval for an event TTL of `stream_retention_hours`:
+/// about four ticks per TTL, clamped to
+/// [`RETENTION_MIN_INTERVAL`]..=[`RETENTION_MAX_INTERVAL`]; the maximum when
+/// the event sweep is disabled (`0`).
+#[must_use]
+pub fn retention_tick_interval(stream_retention_hours: u32) -> StdDuration {
+    if stream_retention_hours == 0 {
+        return RETENTION_MAX_INTERVAL;
+    }
+    let ttl = StdDuration::from_secs(u64::from(stream_retention_hours) * 3600);
+    (ttl / 4).clamp(RETENTION_MIN_INTERVAL, RETENTION_MAX_INTERVAL)
+}
+
+/// What one [`run_reap_tick_at`] removed. A failed sweep is logged and
+/// counted as `0`, never aborts the tick.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReapTickOutcome {
+    /// Rows removed by `Store::reap_idempotent`.
+    pub idempotency_keys_removed: u64,
+    /// Rows removed by `Store::delete_usage_rate_before`.
+    pub usage_rate_rows_removed: u64,
+}
+
+/// One idempotency-reaper tick at a fixed `now`: deletes idempotency keys
+/// and per-minute token-rate buckets older than
+/// [`IDEMPOTENCY_RETENTION_HOURS`]. Each sweep failure is logged and the
+/// tick continues with the next sweep.
+pub async fn run_reap_tick_at(store: &Store, now: OffsetDateTime) -> ReapTickOutcome {
+    let cutoff = iso_before(now, Duration::hours(i64::from(IDEMPOTENCY_RETENTION_HOURS)));
+    let mut outcome = ReapTickOutcome::default();
+    match store.reap_idempotent(&cutoff).await {
+        Ok(removed) => {
+            if removed > 0 {
+                tracing::info!(removed, cutoff, "idempotency reaper trimmed dedupe keys");
+            }
+            outcome.idempotency_keys_removed = removed;
+        }
+        Err(e) => tracing::warn!(error = %e, "idempotency reaper sweep failed"),
+    }
+    match store.delete_usage_rate_before(&cutoff).await {
+        Ok(removed) => {
+            if removed > 0 {
+                tracing::info!(removed, cutoff, "usage-rate reaper trimmed minute buckets");
+            }
+            outcome.usage_rate_rows_removed = removed;
+        }
+        Err(e) => tracing::warn!(error = %e, "usage-rate reaper sweep failed"),
+    }
+    outcome
+}
+
+/// The job kind of a tenant's event retention ([`EventRetentionJob`]).
+pub const EVENT_RETENTION_JOB: &str = "store.event-retention";
+
+/// The job kind of a tenant's idempotency reaper ([`IdempotencyReapJob`]).
+pub const IDEMPOTENCY_REAP_JOB: &str = "store.idempotency-reap";
+
+/// When a job runner's jobs run, and the runner's limits: a tenant
+/// runtime's store sweeps, and the jobs both daemons run, the attachment
+/// idempotency sweep (`crate::attachment_idempotency_sweep`) and the
+/// token-usage scan (`crate::token_usage_scan`; the desktop daemon's runner
+/// reads only their timings and the limits). The default matches the desktop daemon's
+/// loops; tests shorten it. The start delays only apply to a job's first
+/// run: a job row that exists keeps its due time across restarts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TenantSweepTiming {
+    /// Delay before a new tenant's first retention run, clear of the
+    /// startup burst. A restart keeps the job's due time instead, so an
+    /// overdue retention runs on the runner's first pass.
+    pub retention_start_delay: StdDuration,
+    /// The wait between two retention runs; `None` derives it from the
+    /// tenant's `events.streamRetentionHours`, read live each run
+    /// ([`retention_tick_interval`]).
+    pub retention_interval: Option<StdDuration>,
+    /// The reaper's period. Its first run is immediate.
+    pub reap_interval: StdDuration,
+    /// The token-usage scan's period, and the delay before its first run
+    /// once its row is first seeded
+    /// ([`crate::token_usage_scan::DEFAULT_SCAN_INTERVAL`] by default).
+    pub token_usage_scan_interval: StdDuration,
+    /// The attachment idempotency sweep's period
+    /// ([`crate::attachment_idempotency_sweep::DEFAULT_SWEEP_INTERVAL`],
+    /// daily, by default).
+    pub attachment_sweep_interval: StdDuration,
+    /// The delay before the attachment idempotency sweep's first run once
+    /// its row is first seeded
+    /// ([`crate::attachment_idempotency_sweep::DEFAULT_SWEEP_START_DELAY`]
+    /// by default).
+    pub attachment_sweep_start_delay: StdDuration,
+    /// The auto-archive sweep's period
+    /// ([`crate::auto_archive::DEFAULT_AUTO_ARCHIVE_INTERVAL`], hourly, by
+    /// default).
+    pub auto_archive_interval: StdDuration,
+    /// The delay before the auto-archive sweep's first run once its row is
+    /// first seeded
+    /// ([`crate::auto_archive::DEFAULT_AUTO_ARCHIVE_START_DELAY`] by
+    /// default).
+    pub auto_archive_start_delay: StdDuration,
+    /// The auto-retire sweep's period
+    /// ([`crate::auto_retire::DEFAULT_AUTO_RETIRE_INTERVAL`], hourly, by
+    /// default).
+    pub auto_retire_interval: StdDuration,
+    /// The delay before the auto-retire sweep's first run once its row is
+    /// first seeded ([`crate::auto_retire::DEFAULT_AUTO_RETIRE_START_DELAY`]
+    /// by default).
+    pub auto_retire_start_delay: StdDuration,
+    /// The tenant's job runner limits. A handler's next delay is at least
+    /// [`crate::jobs::JobLimits::poll_min`].
+    pub limits: crate::jobs::JobLimits,
+}
+
+impl Default for TenantSweepTiming {
+    fn default() -> Self {
+        Self {
+            retention_start_delay: StdDuration::from_secs(30),
+            retention_interval: None,
+            reap_interval: StdDuration::from_secs(3600),
+            token_usage_scan_interval: crate::token_usage_scan::DEFAULT_SCAN_INTERVAL,
+            attachment_sweep_interval: crate::attachment_idempotency_sweep::DEFAULT_SWEEP_INTERVAL,
+            attachment_sweep_start_delay:
+                crate::attachment_idempotency_sweep::DEFAULT_SWEEP_START_DELAY,
+            auto_archive_interval: crate::auto_archive::DEFAULT_AUTO_ARCHIVE_INTERVAL,
+            auto_archive_start_delay: crate::auto_archive::DEFAULT_AUTO_ARCHIVE_START_DELAY,
+            auto_retire_interval: crate::auto_retire::DEFAULT_AUTO_RETIRE_INTERVAL,
+            auto_retire_start_delay: crate::auto_retire::DEFAULT_AUTO_RETIRE_START_DELAY,
+            limits: crate::jobs::JobLimits::default(),
+        }
+    }
+}
+
+/// A tenant's event retention, as the job [`EVENT_RETENTION_JOB`]: each run
+/// is one [`run_retention_tick`] with `events.streamRetentionHours` and the
+/// tool-payload knobs read live from the tenant's settings (defaults
+/// without a registry). The next run comes after the interval derived from
+/// the hours read on that run ([`retention_tick_interval`], unless
+/// [`TenantSweepTiming::retention_interval`] fixes it), so lowering the
+/// event TTL also shortens the cadence. Unlike the desktop daemon's loop it
+/// runs no `SQLite` pool maintenance (vacuum, optimize). Every delete is a
+/// bounded batch by cutoff in its own writer transaction, so a repeated run
+/// deletes nothing extra, and a run whose job lease or tenant was lost
+/// deletes nothing more. A failed sweep is logged and the run still
+/// succeeds, as the loop's tick did.
+#[derive(Debug, Clone, Copy)]
+pub struct EventRetentionJob {
+    timing: TenantSweepTiming,
+}
+
+impl EventRetentionJob {
+    #[must_use]
+    pub fn new(timing: TenantSweepTiming) -> Self {
+        Self { timing }
+    }
+}
+
+impl crate::jobs::JobHandler for EventRetentionJob {
+    fn spec(&self) -> crate::jobs::JobSpec {
+        // The period is the retry cap; a run returns its own next delay.
+        let period = self
+            .timing
+            .retention_interval
+            .unwrap_or(RETENTION_MAX_INTERVAL);
+        crate::jobs::JobSpec::periodic(EVENT_RETENTION_JOB, period)
+            .with_first_delay(self.timing.retention_start_delay)
+    }
+
+    fn run(&self, ctx: crate::jobs::JobContext) -> crate::jobs::JobFuture {
+        let fixed = self.timing.retention_interval;
+        Box::pin(async move {
+            let services = ctx.services();
+            let settings = services
+                .settings_registry()
+                .map_or_else(SettingsFile::default, |s| s.snapshot().effective.clone());
+            let hours = settings.events.stream_retention_hours;
+            run_retention_tick(services.store(), hours, &settings).await;
+            Ok(crate::jobs::JobNext::After(
+                fixed.unwrap_or_else(|| retention_tick_interval(hours)),
+            ))
+        })
+    }
+}
+
+/// A tenant's idempotency reaper, as the job [`IDEMPOTENCY_REAP_JOB`]: each
+/// run is one [`run_reap_tick_at`] now, every
+/// [`TenantSweepTiming::reap_interval`], the first at once, as the desktop
+/// daemon's reaper (without its agent-log file sweep: a tenant runs no
+/// local agents). Deletes by cutoff, so a repeated run is harmless.
+#[derive(Debug, Clone, Copy)]
+pub struct IdempotencyReapJob {
+    timing: TenantSweepTiming,
+}
+
+impl IdempotencyReapJob {
+    #[must_use]
+    pub fn new(timing: TenantSweepTiming) -> Self {
+        Self { timing }
+    }
+}
+
+impl crate::jobs::JobHandler for IdempotencyReapJob {
+    fn spec(&self) -> crate::jobs::JobSpec {
+        crate::jobs::JobSpec::periodic(IDEMPOTENCY_REAP_JOB, self.timing.reap_interval)
+    }
+
+    fn run(&self, ctx: crate::jobs::JobContext) -> crate::jobs::JobFuture {
+        Box::pin(async move {
+            run_reap_tick_at(ctx.services().store(), OffsetDateTime::now_utc()).await;
+            Ok(crate::jobs::JobNext::Period)
+        })
+    }
 }
 
 /// Longest one `PRAGMA incremental_vacuum` chunk should hold the
@@ -750,5 +1000,312 @@ mod tests {
             write_done - write_started,
             outcome.max_chunk
         );
+    }
+
+    #[test]
+    fn retention_tick_interval_is_four_per_ttl_within_bounds() {
+        assert_eq!(retention_tick_interval(0), RETENTION_MAX_INTERVAL);
+        assert_eq!(retention_tick_interval(1), StdDuration::from_secs(900));
+        assert_eq!(retention_tick_interval(24), RETENTION_MAX_INTERVAL);
+        // A TTL under 20 min is not representable in hours; the floor
+        // still holds for the shortest one.
+        assert!(retention_tick_interval(1) >= RETENTION_MIN_INTERVAL);
+    }
+
+    #[tokio::test]
+    async fn reap_tick_removes_only_rows_older_than_the_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("reap.db")).await.unwrap();
+        assert!(store.put_idempotent("", "k", "m", "1").await.unwrap());
+
+        let now = OffsetDateTime::now_utc();
+        let kept = run_reap_tick_at(&store, now).await;
+        assert_eq!(kept.idempotency_keys_removed, 0, "a fresh key stays");
+        assert_eq!(
+            store.get_idempotent("", "k").await.unwrap().as_deref(),
+            Some("1")
+        );
+
+        let later = now + Duration::hours(i64::from(IDEMPOTENCY_RETENTION_HOURS) + 1);
+        let reaped = run_reap_tick_at(&store, later).await;
+        assert_eq!(reaped.idempotency_keys_removed, 1);
+        assert_eq!(store.get_idempotent("", "k").await.unwrap(), None);
+    }
+
+    /// Runs `handler` on a job runner over `services` until its job
+    /// recorded a finished run; returns the job's status then.
+    async fn run_once(
+        services: &crate::Services,
+        handler: std::sync::Arc<dyn crate::jobs::JobHandler>,
+    ) -> intent_store::JobStatus {
+        let kind = handler.spec().kind;
+        let limits = crate::jobs::JobLimits {
+            poll_min: StdDuration::from_millis(10),
+            poll_max: StdDuration::from_millis(50),
+            ..crate::jobs::JobLimits::default()
+        };
+        let runner = services
+            .spawn_job_runner(vec![handler], limits)
+            .expect("an owner runs jobs");
+        let wait = intentd_test_support::test_timeout(StdDuration::from_secs(10));
+        let status = tokio::time::timeout(wait, async {
+            loop {
+                let status = services.store().job_status(&kind, "").await.unwrap();
+                if let Some(status) = status.filter(|s| s.finished) {
+                    return status;
+                }
+                // timing-guard: poll until the runner recorded the first run
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the job's first run finishes");
+        runner.abort();
+        status
+    }
+
+    #[tokio::test]
+    async fn the_tenant_reap_job_reaps_on_its_first_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("reap-job.db")).await.unwrap();
+        let old = iso_before(
+            OffsetDateTime::now_utc(),
+            Duration::hours(i64::from(IDEMPOTENCY_RETENTION_HOURS) + 1),
+        );
+        sqlx::query(
+            "INSERT INTO idempotency_key (workspace_id, idempotency_key, method, result_json, created_at) \
+             VALUES ('', 'old', 'm', '1', ?1)",
+        )
+        .bind(&old)
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+        assert!(store.put_idempotent("", "new", "m", "1").await.unwrap());
+        let services = crate::Services::new_isolated(store.clone());
+
+        let job = IdempotencyReapJob::new(TenantSweepTiming::default());
+        let status = run_once(&services, std::sync::Arc::new(job)).await;
+        assert_eq!(store.get_idempotent("", "old").await.unwrap(), None);
+        assert!(store.get_idempotent("", "new").await.unwrap().is_some());
+        assert_eq!(status.period, Some(StdDuration::from_secs(3600)));
+        assert!(
+            status.due_in > StdDuration::from_secs(3500),
+            "the next run is a period away: {:?}",
+            status.due_in
+        );
+    }
+
+    #[tokio::test]
+    async fn the_tenant_retention_job_runs_next_after_the_interval_of_its_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("retention-job.db"))
+            .await
+            .unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[events]\nstreamRetentionHours = 1\n").unwrap();
+        let registry = crate::SettingsRegistry::load(config).expect("load settings");
+        assert_eq!(
+            registry.snapshot().effective.events.stream_retention_hours,
+            1
+        );
+        let services = crate::Services::new_isolated(store)
+            .with_settings_registry(std::sync::Arc::new(registry));
+        let job = EventRetentionJob::new(TenantSweepTiming {
+            retention_start_delay: StdDuration::ZERO,
+            ..TenantSweepTiming::default()
+        });
+        assert_eq!(
+            crate::jobs::JobHandler::spec(&job).first_delay,
+            StdDuration::ZERO
+        );
+
+        let status = run_once(&services, std::sync::Arc::new(job)).await;
+        // One hour of retention: a run every 15 minutes, not every hour.
+        let interval = retention_tick_interval(1);
+        assert_eq!(interval, StdDuration::from_secs(900));
+        assert!(
+            status.due_in <= interval && status.due_in + StdDuration::from_secs(60) > interval,
+            "next run after the live interval: {:?}",
+            status.due_in
+        );
+        assert_eq!(status.period, Some(RETENTION_MAX_INTERVAL));
+    }
+
+    #[test]
+    fn the_default_sweep_specs_match_the_desktop_loops() {
+        let timing = TenantSweepTiming::default();
+        let retention = crate::jobs::JobHandler::spec(&EventRetentionJob::new(timing));
+        assert_eq!(retention.kind, EVENT_RETENTION_JOB);
+        assert_eq!(retention.first_delay, StdDuration::from_secs(30));
+        assert_eq!(retention.period, Some(RETENTION_MAX_INTERVAL));
+        let reap = crate::jobs::JobHandler::spec(&IdempotencyReapJob::new(timing));
+        assert_eq!(reap.kind, IDEMPOTENCY_REAP_JOB);
+        assert_eq!(reap.first_delay, StdDuration::ZERO);
+        assert_eq!(reap.period, Some(StdDuration::from_secs(3600)));
+    }
+
+    #[tokio::test]
+    async fn retention_tick_sweeps_stale_and_retired_pr_monitors_even_with_event_sweep_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("pr-monitor-retention.db"))
+            .await
+            .unwrap();
+        let now = OffsetDateTime::parse("2026-06-01T00:00:00Z", &Rfc3339).unwrap();
+        let old1 = "2026-04-01T00:00:00Z";
+        let old2 = "2026-04-10T00:00:00Z";
+        let recent = "2026-05-20T00:00:00Z";
+
+        let active_ws = WorkspaceId("ws-active".to_string());
+        let retired_ws = WorkspaceId("ws-retired".to_string());
+        store
+            .insert_workspace(&intent_core::Workspace {
+                id: active_ws.clone(),
+                title: "Active".into(),
+                branch: "main".into(),
+                created_at: old1.into(),
+                updated_at: old1.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .insert_workspace(&intent_core::Workspace {
+                id: retired_ws.clone(),
+                title: "Retired".into(),
+                branch: "main".into(),
+                archived: true,
+                status: intent_core::WorkspaceStatus::Archived,
+                created_at: old1.into(),
+                updated_at: old1.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(store
+            .retire_workspace_if_archived(&retired_ws, recent)
+            .await
+            .unwrap());
+
+        for (agent_id, ws_id) in [("ag-active", &active_ws), ("ag-retired", &retired_ws)] {
+            store
+                .insert_agent_session(&intent_core::AgentSession {
+                    id: intent_core::AgentId(agent_id.into()),
+                    workspace_id: ws_id.clone(),
+                    name: agent_id.into(),
+                    created_at: old1.into(),
+                    updated_at: old1.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+
+        let seed = |id: &str,
+                    ws: &WorkspaceId,
+                    agent: &str,
+                    pr: i64,
+                    state: intent_core::PrMonitorState,
+                    updated: &str| intent_core::PrMonitor {
+            monitor_id: intent_core::PrMonitorId(id.into()),
+            workspace_id: ws.clone(),
+            agent_id: intent_core::AgentId(agent.into()),
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            pr_number: pr,
+            state,
+            last_snapshot: None,
+            baseline_snapshot: None,
+            pending_changes: Vec::new(),
+            pending_since: None,
+            last_change_at: None,
+            last_polled_at: None,
+            last_error: None,
+            created_at: updated.into(),
+            updated_at: updated.into(),
+        };
+
+        for m in [
+            seed(
+                "act",
+                &active_ws,
+                "ag-active",
+                1,
+                intent_core::PrMonitorState::Active,
+                old1,
+            ),
+            seed(
+                "done-old",
+                &active_ws,
+                "ag-active",
+                2,
+                intent_core::PrMonitorState::Completed,
+                old1,
+            ),
+            seed(
+                "done-latest",
+                &active_ws,
+                "ag-active",
+                3,
+                intent_core::PrMonitorState::Completed,
+                old2,
+            ),
+            seed(
+                "canc-old",
+                &active_ws,
+                "ag-active",
+                4,
+                intent_core::PrMonitorState::Cancelled,
+                old1,
+            ),
+            seed(
+                "canc-recent",
+                &active_ws,
+                "ag-active",
+                5,
+                intent_core::PrMonitorState::Cancelled,
+                recent,
+            ),
+            seed(
+                "ret-done",
+                &retired_ws,
+                "ag-retired",
+                6,
+                intent_core::PrMonitorState::Completed,
+                recent,
+            ),
+            seed(
+                "ret-canc",
+                &retired_ws,
+                "ag-retired",
+                7,
+                intent_core::PrMonitorState::Cancelled,
+                recent,
+            ),
+        ] {
+            assert!(store.insert_pr_monitor(&m).await.unwrap());
+        }
+
+        let outcome = run_retention_tick_at(&store, 0, &SettingsFile::default(), now).await;
+        assert_eq!(
+            outcome,
+            RetentionTickOutcome {
+                pr_monitors_removed: 4,
+                ..RetentionTickOutcome::default()
+            }
+        );
+
+        let kept: Vec<String> = store
+            .list_pr_monitors_by_workspace(&active_ws)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.monitor_id.0)
+            .collect();
+        assert_eq!(kept, vec!["act", "done-latest", "canc-recent"]);
+        assert!(store
+            .list_pr_monitors_by_workspace(&retired_ws)
+            .await
+            .unwrap()
+            .is_empty());
     }
 }

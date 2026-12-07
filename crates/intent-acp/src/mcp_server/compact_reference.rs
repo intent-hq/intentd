@@ -189,10 +189,22 @@ pub(crate) const ROUTES: &[(&str, &[&str])] = &[
         &["script.listPage", "script.create", "script.start"],
     ),
     (
+        "Build an app, tool, widget or utility to run in Intent → read the intent-app skill, then `ws.appLibrary.scaffold` a template and `ws.appLibrary.install` it (Labs; the user approves it).",
+        &["appLibrary.scaffold", "appLibrary.install"],
+    ),
+    (
         "Wait for a script → command mode: end your turn only when start's `autoMonitor.ok` is true. Service: `ws.script.monitor(scriptId, { ttlMs, runId, outputPattern })`, end your turn only on `ok: true`. On a refusal or `autoMonitorError` follow `ws.help(\"script\")`; `run-finished` means read `ws.script.output` now. Stop with `ws.script.stop`.",
         &["script.monitor", "script.output", "script.stop"],
     ),
 ];
+
+/// Map summaries longer than the `Namespaces` index entry, which must stay
+/// short: the compact tool description ends after the index and has a
+/// 2000-byte budget (`compact_description_fits_within_truncation_budget`).
+const MAP_SUMMARIES: &[(&str, &str)] = &[(
+    "appLibrary",
+    "Labs: install Intent App bundles (static web apps with intent-app.json) into the app library",
+)];
 
 /// A namespace from the `Namespaces` index: `ws.note.*` (key `note`) or a
 /// callable like `ws.help(namespace?)` (key `help`).
@@ -336,6 +348,7 @@ impl CompactReference {
             .iter()
             .flat_map(|desc| namespaces_of(desc))
             .filter(|ns| !CHIEF_OMITTED_NAMESPACES.contains(&ns.key))
+            .filter(|ns| inputs.is_sub_agent || ns.key != "crossWorkspace")
         {
             match namespaces.iter_mut().find(|ns| ns.key == extra.key) {
                 Some(ns) => {
@@ -371,12 +384,16 @@ impl CompactReference {
             if ns.callable {
                 let _ = writeln!(map, "  {} — {}", ns.label, ns.summary);
             } else {
+                let summary = MAP_SUMMARIES
+                    .iter()
+                    .find(|(key, _)| *key == ns.key)
+                    .map_or(ns.summary, |(_, summary)| *summary);
                 let _ = writeln!(
                     map,
                     "  ws.{}.{{{}}} — {}",
                     ns.key,
                     ns.methods.join(", "),
-                    ns.summary
+                    summary
                 );
             }
         }

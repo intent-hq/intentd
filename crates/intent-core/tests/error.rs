@@ -32,6 +32,99 @@ fn store_busy_code_and_display() {
 }
 
 #[test]
+fn not_owner_code_and_display() {
+    let e = Error::NotOwner("tenant t is owned by instance b (epoch 2)".into());
+    assert_eq!(e.code(), -32603);
+    assert_eq!(
+        e.to_string(),
+        "not the tenant owner: tenant t is owned by instance b (epoch 2)"
+    );
+}
+
+#[test]
+fn schema_mismatch_code_and_display() {
+    use intent_core::error::SchemaMismatch;
+    let mismatch = |applied: Vec<i64>, changed: Vec<i64>, part_way: Vec<i64>| {
+        Error::SchemaMismatch(Box::new(SchemaMismatch {
+            applied,
+            expected: vec![1, 2],
+            changed,
+            part_way,
+            legacy_sqlx: false,
+            folded_history: false,
+        }))
+    };
+    let missing = mismatch(vec![1], vec![], vec![]);
+    assert_eq!(missing.code(), -32603);
+    assert_eq!(
+        missing.to_string(),
+        "postgres schema does not match this build: applied migrations [1], this build \
+         expects [1, 2]; run the migrate job with this build, then start the daemon"
+    );
+    let known_part_way = mismatch(vec![1], vec![], vec![2]).to_string();
+    assert!(
+        known_part_way.contains("; part-way: [2]"),
+        "{known_part_way}"
+    );
+    assert!(
+        known_part_way.ends_with("run the migrate job with this build, then start the daemon"),
+        "{known_part_way}"
+    );
+    let changed = mismatch(vec![1, 2], vec![2], vec![]).to_string();
+    assert!(
+        changed.contains("changed since they were applied: [2]"),
+        "{changed}"
+    );
+    assert!(
+        changed.contains("restore it, or recreate the schema"),
+        "{changed}"
+    );
+    // Not "run the migrate job" alone: migrate refuses a changed file.
+    assert!(
+        !changed.contains("run the migrate job with this build"),
+        "{changed}"
+    );
+    assert!(changed.contains("recreate the schema and run"), "{changed}");
+    let newer = mismatch(vec![1, 2, 3], vec![2], vec![]).to_string();
+    assert!(
+        newer.contains("newer than this build (unknown [3])"),
+        "{newer}"
+    );
+    let legacy = Error::SchemaMismatch(Box::new(SchemaMismatch {
+        applied: vec![],
+        expected: vec![1, 2],
+        changed: vec![],
+        part_way: vec![],
+        legacy_sqlx: true,
+        folded_history: false,
+    }))
+    .to_string();
+    assert!(legacy.contains("earlier sqlx migrator"), "{legacy}");
+    assert!(legacy.contains("recreate the schema"), "{legacy}");
+    // A schema left at the numbered migrations before they were folded into
+    // one file: its versions 2-16 are unknown, but the repair is recreating
+    // it, not a newer build.
+    let folded = Error::SchemaMismatch(Box::new(SchemaMismatch {
+        applied: (1..=16).collect(),
+        expected: vec![1],
+        changed: vec![1],
+        part_way: vec![],
+        legacy_sqlx: false,
+        folded_history: true,
+    }))
+    .to_string();
+    assert!(folded.contains("numbered Postgres migrations"), "{folded}");
+    assert!(folded.contains("recreate the schema"), "{folded}");
+    assert!(!folded.contains("newer than this build"), "{folded}");
+    // An unknown version a newer build left part-way is a newer schema too.
+    let newer_part_way = mismatch(vec![1, 2], vec![], vec![3]).to_string();
+    assert!(
+        newer_part_way.contains("newer than this build (unknown [3])"),
+        "{newer_part_way}"
+    );
+}
+
+#[test]
 fn conflict_code_and_display_and_payload() {
     let current = json!({ "rev": 7 });
     let e = Error::Conflict {

@@ -52,6 +52,9 @@ pub struct State {
     pub compare_status: u16,
     pub compare: Value,
     pub ancestry_page_change: Option<(&'static str, Value)>,
+    /// The `repository.pullRequests` connection the open-PR files listing
+    /// answers with; `null` answers with a GraphQL error.
+    pub open_prs: Value,
 }
 
 impl State {
@@ -90,6 +93,7 @@ impl State {
             compare_status: 200,
             compare: json!({"behind_by": 1, "commits": []}),
             ancestry_page_change: None,
+            open_prs: Value::Null,
         }
     }
 
@@ -194,6 +198,18 @@ impl State {
                 return (
                     200,
                     json!({"errors": [{"message": "fixture check probe unavailable"}]}),
+                );
+            }
+            if query.contains("ListOpenPrFiles") {
+                if self.open_prs.is_null() {
+                    return (
+                        200,
+                        json!({"errors": [{"message": "fixture open PR listing unavailable"}]}),
+                    );
+                }
+                return (
+                    200,
+                    json!({"data": {"repository": {"pullRequests": self.open_prs}}}),
                 );
             }
             let compact: String = query.chars().filter(|c| !c.is_whitespace()).collect();
@@ -327,8 +343,21 @@ fn bound_check_cursor(query: &str, vars: &Value) -> usize {
 
 pub struct ResponseGate {
     path: String,
-    pub entered: tokio::sync::Notify,
-    pub release: tokio::sync::Semaphore,
+    pause: intentd_test_support::PausePoint,
+}
+
+impl ResponseGate {
+    /// Wait for the next gated request to arrive (bounded by `test_timeout`).
+    pub async fn reached(&self) {
+        self.pause.wait_reached().await;
+    }
+
+    /// Let `permits` gated requests (held or still to come) through.
+    pub fn release(&self, permits: usize) {
+        for _ in 0..permits {
+            self.pause.release();
+        }
+    }
 }
 
 pub struct MockQwen {
@@ -377,8 +406,7 @@ impl MockQwen {
     pub fn gate(&self, path: &str) -> Arc<ResponseGate> {
         let gate = Arc::new(ResponseGate {
             path: path.into(),
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Semaphore::new(0),
+            pause: intentd_test_support::PausePoint::unshared(format!("response {path}")),
         });
         *self.gate.lock().unwrap() = Some(gate.clone());
         gate
@@ -485,8 +513,7 @@ async fn serve(
         .clone()
         .filter(|g| target.contains(&g.path));
     if let Some(gate) = gate {
-        gate.entered.notify_one();
-        gate.release.acquire().await.unwrap().forget();
+        gate.pause.pause().await;
     }
     let body = body.to_string();
     let resource = if target == "/graphql" {

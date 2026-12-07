@@ -166,7 +166,7 @@ impl PgStore {
 
     pub async fn enroll_node(&self, record: &NodeRecord, initial: &NodeLease) -> Result<()> {
         validate_enrollment(record, initial)?;
-        let mut tx = self.begin_write().await?;
+        let mut tx: WriteTx = self.begin_owner_write().await?;
         self.insert_node(&mut tx, record).await?;
         self.insert_lease(&mut tx, &record.id, initial).await?;
         tx.commit().await.map_err(db)
@@ -179,7 +179,7 @@ impl PgStore {
         generation: NodeCounter,
     ) -> Result<()> {
         validate_enrollment(record, initial)?;
-        let mut tx = self.begin_write().await?;
+        let mut tx: WriteTx = self.begin_owner_write().await?;
         let head: Option<String> = sqlx::query_scalar(
             "SELECT head_id FROM execution_node WHERE tenant_id = $1 AND id = $2",
         )
@@ -213,7 +213,7 @@ impl PgStore {
     }
 
     pub async fn end_machine_leases(&self, node_id: &str, head_id: &str) -> Result<usize> {
-        let mut tx = self.begin_write().await?;
+        let mut tx: WriteTx = self.begin_owner_write().await?;
         let owned: Option<String> = sqlx::query_scalar(
             "SELECT id FROM execution_node WHERE tenant_id = $1 AND id = $2 AND head_id = $3",
         )
@@ -281,7 +281,7 @@ impl PgStore {
         owner: &LeaseOwner,
         next: LeaseState,
     ) -> Result<NodeLease> {
-        let mut tx = self.begin_write().await?;
+        let mut tx: WriteTx = self.begin_owner_write().await?;
         let mut record = self.lease(&mut tx, owner).await?;
         if next.is_terminal() || record.release_requested || !record.state.can_transition_to(next) {
             return Err(invalid("invalid lease transition"));
@@ -292,8 +292,15 @@ impl PgStore {
         Ok(record)
     }
 
-    pub async fn next_node_link_generation(&self, owner: &LeaseOwner) -> Result<NodeCounter> {
-        let mut tx = self.begin_write().await?;
+    pub async fn next_node_link_generation(
+        &self,
+        owner: &LeaseOwner,
+        guard: Option<&crate::Lease>,
+    ) -> Result<NodeCounter> {
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        if let Some(lease) = guard {
+            self.guard_lease(&mut tx, lease).await?;
+        }
         let mut record = self.lease(&mut tx, owner).await?;
         if record.state.is_terminal() {
             return Err(invalid("terminal lease"));
@@ -305,7 +312,7 @@ impl PgStore {
     }
 
     pub async fn request_node_lease_release(&self, owner: &LeaseOwner) -> Result<NodeLease> {
-        let mut tx = self.begin_write().await?;
+        let mut tx: WriteTx = self.begin_owner_write().await?;
         let mut record = self.lease(&mut tx, owner).await?;
         let mut host = self.node(&mut tx, &owner.node_id, &owner.head_id).await?;
         static_only(&host)?;
@@ -353,8 +360,12 @@ impl PgStore {
         arch: NodeArch,
         max_agents: u32,
         version: &str,
+        guard: Option<&crate::Lease>,
     ) -> Result<NodeLease> {
-        let mut tx = self.begin_write().await?;
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        if let Some(lease) = guard {
+            self.guard_lease(&mut tx, lease).await?;
+        }
         let mut record = self.lease(&mut tx, owner).await?;
         if record.state.is_terminal() {
             return Err(invalid("terminal lease"));
@@ -381,8 +392,12 @@ impl PgStore {
         &self,
         owner: &LeaseOwner,
         seq: NodeCounter,
+        guard: Option<&crate::Lease>,
     ) -> Result<NodeCounter> {
-        let mut tx = self.begin_write().await?;
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        if let Some(lease) = guard {
+            self.guard_lease(&mut tx, lease).await?;
+        }
         let record = self.lease(&mut tx, owner).await?;
         if record.state.is_terminal() {
             return Err(invalid("terminal lease"));
@@ -994,7 +1009,7 @@ impl PgStore {
         .bind(machine.platform.as_ref().map(encode).transpose()?)
         .bind(machine.capabilities.as_ref().map(encode).transpose()?)
         .bind(&machine.observed_at)
-        .bind(machine.state.as_str())
+        .bind(machine.state.db_str())
         .bind(&machine.added_at)
         .bind(&machine.last_connected_at)
         .bind(machine.node_protocol.map(i64::from))
@@ -1060,6 +1075,36 @@ impl PgStore {
         Ok(credential.map(ExecutorCredentialId::from))
     }
 
+    pub async fn detach_orchestrator_homes(&self, id: &str, now: &str) -> Result<()> {
+        let tenant = self.tenant();
+        let mut tx = self.begin_write().await?;
+        detach_machine_homes(&mut tx, tenant, id, now).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(())
+    }
+
+    pub async fn remove_orchestrator_machine(
+        &self,
+        id: &str,
+        now: &str,
+    ) -> Result<Option<ExecutorCredentialId>> {
+        let tenant = self.tenant();
+        let mut tx = self.begin_write().await?;
+        let credential: Option<String> = sqlx::query_scalar(
+            "DELETE FROM exposed_machine WHERE tenant_id = $1 AND id = $2 RETURNING credential_id",
+        )
+        .bind(tenant)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        if credential.is_some() {
+            detach_machine_homes(&mut tx, tenant, id, now).await?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(credential.map(ExecutorCredentialId::from))
+    }
+
     pub async fn update_cloud_machine(&self, id: &str, cloud: &CloudMachine) -> Result<bool> {
         let mut tx = self.begin_write().await?;
         let done = sqlx::query(
@@ -1107,7 +1152,7 @@ impl PgStore {
         let done =
             sqlx::query("UPDATE exposed_machine SET state = $2 WHERE tenant_id = $1 AND id = $3")
                 .bind(self.tenant())
-                .bind(state.as_str())
+                .bind(state.db_str())
                 .bind(id)
                 .execute(&mut *tx)
                 .await
@@ -1314,7 +1359,7 @@ impl PgStore {
         if !terminal.is_terminal() || fence.recorded_at.is_empty() {
             return Err(invalid("terminal lease requires fence evidence"));
         }
-        let mut tx = self.begin_write().await?;
+        let mut tx: WriteTx = self.begin_owner_write().await?;
         let mut record = self.lease(&mut tx, owner).await?;
         let mut host = self.node(&mut tx, &owner.node_id, &owner.head_id).await?;
         static_only(&host)?;
@@ -1479,9 +1524,11 @@ impl PgStore {
         expected: &NodeAssignment,
         repo_key: &str,
     ) -> Result<()> {
-        let mut tx = self.begin().await?;
+        // The lease and the assignment come from one snapshot.
+        let mut tx = self.begin_read_snapshot().await?;
         let current_lease = self.lease(&mut tx, &expected.owner).await?;
         dispatchable(&current_lease)?;
+        super::read_seam::probe::between(self.tenant(), "authorize_node_repo").await;
         let current = self
             .assignment(&mut tx, &expected.agent_id)
             .await?
@@ -1654,7 +1701,8 @@ impl PgStore {
         agent_id: &AgentId,
         workspace_id: &WorkspaceId,
     ) -> Result<Option<NodeCheckpoint>> {
-        let mut tx = self.begin().await?;
+        // The assignment and its checkpoint come from one snapshot.
+        let mut tx = self.begin_read_snapshot().await?;
         let record = self
             .assignment(&mut tx, agent_id)
             .await?
@@ -1662,6 +1710,7 @@ impl PgStore {
         if record.workspace_id != *workspace_id {
             return Err(Error::NotFound("assignment workspace".into()));
         }
+        super::read_seam::probe::between(self.tenant(), "current_node_checkpoint").await;
         let current = self.current_checkpoint(&mut tx, agent_id).await?;
         tx.commit().await.map_err(db)?;
         Ok(current)
@@ -1780,22 +1829,23 @@ impl PgStore {
         Ok(done > 0)
     }
 
-    pub async fn workspace_has_remote_agent_work(
+    pub async fn list_workspace_final_stops(
         &self,
         workspace_id: &WorkspaceId,
-    ) -> Result<bool> {
+    ) -> Result<Vec<RemoteFinalStopRecord>> {
         let mut tx = self.begin().await?;
-        let pending: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM remote_agent WHERE tenant_id = $1 AND workspace_id = $2) \
-             OR EXISTS (SELECT 1 FROM remote_final_stop WHERE tenant_id = $1 AND workspace_id = $2)",
-        )
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {FINAL_STOP_COLUMNS} FROM remote_final_stop \
+             WHERE tenant_id = $1 AND workspace_id = $2 \
+             ORDER BY requested_at COLLATE \"C\", agent_id COLLATE \"C\""
+        )))
         .bind(self.tenant())
         .bind(workspace_id.as_str())
-        .fetch_one(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(db)?;
         tx.commit().await.map_err(db)?;
-        Ok(pending)
+        rows.iter().map(final_stop_row).collect()
     }
 
     pub async fn finish_final_stop(&self, agent_id: &AgentId, stop_id: &str) -> Result<bool> {
@@ -1844,4 +1894,38 @@ impl PgStore {
             .map(|(workspace, agent)| (WorkspaceId::from(workspace), AgentId::from(agent)))
             .collect())
     }
+}
+
+/// As `executor_repo::detach_machine_homes`.
+async fn detach_machine_homes(
+    conn: &mut PgConnection,
+    tenant: &str,
+    id: &str,
+    now: &str,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE workspace_home SET state = 'detached', since = $3 \
+         WHERE tenant_id = $1 AND node_id = $2 AND cloud_machine_id IS NULL \
+         AND state = 'attached'",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(now)
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    sqlx::query(
+        "UPDATE home_move m SET from_state = 'detached', from_since = $3 \
+         WHERE m.tenant_id = $1 AND m.from_state = 'attached' \
+         AND EXISTS (SELECT 1 FROM workspace_home h WHERE h.tenant_id = $1 \
+         AND h.workspace_id = m.workspace_id AND h.home_id = m.from_home_id \
+         AND h.node_id = $2 AND h.cloud_machine_id IS NULL)",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(now)
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    Ok(())
 }

@@ -848,24 +848,24 @@ async fn assemble_system_prompt_layers(
     // workspace path is available, discover and inject the skills catalog. Empty
     // catalog ⇒ no layer appended. Discovery failures degrade gracefully (log
     // warn, omit layer) — never fail prompt assembly.
+    // A workspace without a checkout (the Assistant) lists the user-level
+    // skills only, as `skill.list` does.
     if let (Some(ws), Some(environment)) = (workspace, skills) {
-        if let Some(repo_path) = crate::git_ops::worktree_path(ws) {
-            let skills =
-                crate::skills::discover_skills_for_prompt(&repo_path.to_string_lossy()).await;
-            match (entry.context.skills_block)(&crate::harness::SkillsBlockInputs {
-                skills: &skills,
-                environment,
-            }) {
-                catalog if !catalog.trim().is_empty() => {
-                    parts.push((LayerTag::user("skills", "Skills"), catalog));
-                }
-                _ => {}
+        let repo_path = crate::git_ops::worktree_path(ws).unwrap_or_default();
+        let skills = crate::skills::discover_skills_for_prompt(&repo_path.to_string_lossy()).await;
+        match (entry.context.skills_block)(&crate::harness::SkillsBlockInputs {
+            skills: &skills,
+            environment,
+        }) {
+            catalog if !catalog.trim().is_empty() => {
+                parts.push((LayerTag::user("skills", "Skills"), catalog));
             }
-            hidden_skills = (entry.context.hidden_skills)(&crate::harness::SkillsBlockInputs {
-                skills: &skills,
-                environment,
-            });
+            _ => {}
         }
+        hidden_skills = (entry.context.hidden_skills)(&crate::harness::SkillsBlockInputs {
+            skills: &skills,
+            environment,
+        });
     }
     // Workspace API reference layer (truncating providers only): the
     // condensed `workspace_api` reference under the heading the compact tool
@@ -1120,7 +1120,7 @@ impl<'a> RulesService<'a> {
                 "ruleType must not be empty".to_string(),
             ));
         }
-        if content.len() > MAX_RULE_CONTENT_LEN {
+        if content.encode_utf16().count() > MAX_RULE_CONTENT_LEN {
             return Err(Error::InvalidParams(format!(
                 "rule content exceeds {MAX_RULE_CONTENT_LEN} characters"
             )));

@@ -94,7 +94,7 @@ async fn start_sandbox(fake: &FakeE2b) -> (String, u32, u32) {
 /// The pid that `pid_file` names (its first word) once that process runs;
 /// `log` is quoted if it never does.
 async fn running_pid(pid_file: &Path, log: &Path) -> u32 {
-    let deadline = tokio::time::Instant::now() + common::test_timeout(Duration::from_secs(60));
+    let deadline = tokio::time::Instant::now() + step(Duration::from_secs(60));
     loop {
         let pid = std::fs::read_to_string(pid_file)
             .ok()
@@ -137,7 +137,7 @@ async fn fake_e2b_child() {
     let report = dir.join(format!("{PIDS_FILE}.tmp"));
     std::fs::write(&report, format!("{pids:?}").replace(['[', ']', ','], "")).unwrap();
     std::fs::rename(&report, dir.join(PIDS_FILE)).unwrap();
-    let deadline = tokio::time::Instant::now() + common::test_timeout(Duration::from_secs(60));
+    let deadline = tokio::time::Instant::now() + step(Duration::from_secs(60));
     while !dir.join(GO_FILE).exists() {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -157,7 +157,7 @@ async fn fake_e2b_child() {
         "panic" => panic!("the fake E2B child fails on purpose"),
         "hang" => {
             // timing-guard: parked until the scenario SIGKILLs this process
-            tokio::time::sleep(common::test_timeout(Duration::from_secs(300))).await;
+            tokio::time::sleep(step(Duration::from_secs(300))).await;
             panic!("the scenario never killed this process");
         }
         other => panic!("unknown mode {other}"),
@@ -177,7 +177,7 @@ fn spawn_child(mode: &str, dir: &Path) -> (common::DaemonChild, std::path::PathB
         .stdout(log.try_clone().unwrap())
         .stderr(log);
     let mut child = common::spawn_guarded(&mut cmd).unwrap();
-    let deadline = Instant::now() + common::test_timeout(Duration::from_secs(120));
+    let deadline = Instant::now() + step(Duration::from_secs(120));
     loop {
         if let Ok(text) = std::fs::read_to_string(dir.join(PIDS_FILE)) {
             let pids = text
@@ -212,14 +212,14 @@ fn no_daemon_outlives(mode: &str, kill: bool) {
         child.signal(Signal::SIGKILL).unwrap();
     }
     let status = child
-        .wait_with_timeout(common::test_timeout(Duration::from_secs(60)))
+        .wait_with_timeout(step(Duration::from_secs(60)))
         .unwrap()
         .expect("the child exits");
     let log = std::fs::read_to_string(&log).unwrap_or_default();
     if !kill {
         assert_eq!(status.success(), mode == "pass", "{status:?}: {log}");
     }
-    let deadline = Instant::now() + common::test_timeout(Duration::from_secs(5));
+    let deadline = Instant::now() + step(Duration::from_secs(5));
     while pids.iter().any(|pid| is_running(*pid)) {
         assert!(
             Instant::now() < deadline,

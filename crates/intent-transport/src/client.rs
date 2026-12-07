@@ -115,14 +115,53 @@ pub(crate) fn server_json(
     build_commit: Option<&str>,
     is_local: bool,
 ) -> Value {
-    let capabilities = json!({ "desktopControl": 1, "discussionConversations": 1, "discussionMessageActions": 1, "discussionReactions": 1, "discussionAgentMessaging": 1, "discussionAgentActivity": 1, "discussionPrincipalMentions": 1, "discussionManagement": 1, "liveState": true, "eventStreamRecovery": 1, "collaborationIdentity": 1, "hostMembership": 1, "workspaceMembershipEvents": 1, "workspaceGuestRoles": 1, "invitationAccountSearch": 1, "personalPairing": 1, "authenticatedDevices": 1, "agentRetire": 1, "scriptLifecycle": 1, "scriptMonitors": 2, "scriptActiveLists": 1, "repositoryContext": 1, "repositorySelection": 1, "nativeReview": 1, "nativeReviewCompanion": 1, "repositoryResourceRead": 1, "repositoryResourcePages": 1, "gitlabChildGitPolicy": 1, "gitlabCheckout": 1, "gitlabCheckoutRepoConfig": 1, "gitlabCheckoutOwnerAvatar": 1, "submissionCorrelation": 1, "prWorkspaceLookup": 1, "agentWorkers": 1, "noteTruncatedRead": 1, "workspaceLabels": 1, "secretRequests": 1, "workspaceAutoArchiveOptOut": 1, "messageBlockPages": 1, "boundedReads": 1 });
+    let capabilities = json!({ "desktopControl": 1, "discussionConversations": 1, "discussionMessageActions": 1, "discussionReactions": 1, "discussionAgentMessaging": 1, "discussionAgentActivity": 1, "discussionPrincipalMentions": 1, "discussionManagement": 1, "liveState": true, "eventStreamRecovery": 1, "collaborationIdentity": 1, "hostMembership": 1, "workspaceMembershipEvents": 1, "workspaceGuestRoles": 1, "invitationAccountSearch": 1, "personalPairing": 1, "authenticatedDevices": 1, "agentRetire": 1, "scriptLifecycle": 1, "scriptMonitors": 2, "scriptActiveLists": 1, "scriptAutoStartInPlace": 1, "repositoryContext": 1, "repositorySelection": 1, "nativeReview": 1, "nativeReviewCompanion": 1, "repositoryResourceRead": 1, "repositoryResourcePages": 1, "gitlabChildGitPolicy": 1, "gitlabCheckout": 1, "gitlabCheckoutRepoConfig": 1, "gitlabCheckoutOwnerAvatar": 1, "submissionCorrelation": 1, "prWorkspaceLookup": 1, "agentWorkers": 1, "noteTruncatedRead": 1, "workspaceLabels": 1, "secretRequests": 1, "workspaceAutoArchiveOptOut": 1, "messageBlockPages": 1, "boundedReads": 1 });
     let mut capabilities = capabilities;
     capabilities["remoteAgentSkills"] = json!(1);
     capabilities["agentPlugins"] = json!(1);
+    // Intent apps (§5.60, Labs): the app library, approval per bundle hash
+    // and app principals. Grants nothing; clients hide the library without it.
+    capabilities["intentApps"] = json!(1);
+    // Intent app packages (§5.60 "App packages"): the `app-package` upload
+    // purpose and the `uploadId` arm of `app.install`.
+    capabilities["intentAppPackages"] = json!(1);
+    // Intent apps workspace read (§5.60 M2): `workspaceRead` feature,
+    // `app.workspaces.list` and `app.workspaces.get`.
+    capabilities["intentAppsWorkspaceRead"] = json!(1);
+    // Intent apps privileged capabilities (§5.60 M3): level 3 install and
+    // approval, permission scopes, the M3 features, methods and events.
+    if intent_core::apps::APPS_PRIVILEGED {
+        capabilities["intentAppsPrivileged"] = json!(1);
+    }
     // agent.importableSessions.list / agent.importSession (§5.5).
     capabilities["sessionImport"] = json!(1);
+    // Conversation goal (§5.5): the `goal` session field, `agent.setGoal`,
+    // `interpretCommands` on sends and `goal_command` notice rows.
+    capabilities["conversationGoal"] = json!(1);
+    // Agent steer (§5.5 "Steering a running turn"): `steerable`,
+    // `priority: "steer"` and `agent.sendQueuedMessageNow { mode: "steer" }`.
+    capabilities["agentSteer"] = json!(1);
+    // Resume cost (§5.5): persisted `contextUsage` with its cache expiry,
+    // `compactable` and `agent.compact`.
+    capabilities["agentCompact"] = json!(1);
+    // `agent.handOff` and read-only retired transcript reads on the agent
+    // surface (§5.5).
+    capabilities["agentHandOff"] = json!(1);
+    // `script.output` `cursor: true` and positioned `script:output` (§5.8).
+    capabilities["scriptOutputCursor"] = json!(1);
     // Per-agent CoW sandboxes are retired (protocol 16).
     capabilities["agentIsolation"] = json!(2);
+    // Repository creation (§5.27 "Creating repositories", §5.53 "Creating a
+    // project"): `github.repos.owners` / `create` and, with
+    // `gitlabCheckout`, `sourceControl.checkout.namespaces` / `createProject`.
+    capabilities["repoCreate"] = json!(1);
+    // Workspace lineage (§5.1 "Workspace lineage"): `Workspace.parentWorkspaceId`,
+    // `workspace.create { parentWorkspaceId }` and lineage access for
+    // `ws.crossWorkspace.*`.
+    capabilities["workspaceLineage"] = json!(1);
+    // Only daemon-composed sends carry a cross-workspace sender
+    // (`lineage_message` / `chief_message`, `fromWorkspaceId`; §5.17).
+    capabilities["lineageSenderVerified"] = json!(1);
     let mut server = json!({
         "locality": if is_local { "local" } else { "remote" },
         "hasDisplay": has_display,
@@ -187,6 +226,25 @@ pub(crate) fn with_runtime_capabilities(
                 // `remoteMachines.order` / `setOrder`: the user-ordered
                 // list that placements without a machine walk.
                 capabilities["machineOrder"] = json!(1);
+                // `remoteMachines.setStrategy`: the walk may rank the
+                // list by load (`leastBusy`).
+                capabilities["machineStrategy"] = json!(1);
+                // `isolated: true` on create routes: never a shared
+                // checkout (nodes.md "Isolated sub-agents").
+                capabilities["isolatedPlacement"] = json!(1);
+                // A regular daemon gives "This computer" isolated
+                // checkouts through its local runner.
+                if daemon_mode == intent_core::settings_file::DaemonMode::Regular {
+                    capabilities["localRunners"] = json!(1);
+                }
+                // `agent.retrySetup`: a remote agent's failed setup runs
+                // again in its kept checkout (nodeProtocol 22).
+                capabilities["remoteSetupRetry"] = json!(1);
+            }
+            // Guided provider auth flow (§5.62): served by regular daemons
+            // (never orchestrators or node-mode hosts).
+            if daemon_mode == intent_core::settings_file::DaemonMode::Regular {
+                capabilities["providerAuthFlow"] = json!(1);
             }
             // Workspace homes are part of orchestrator mode
             // (`Services::workspace_homes`).
@@ -194,6 +252,23 @@ pub(crate) fn with_runtime_capabilities(
                 capabilities["workspaceHomes"] = json!(1);
             }
         }
+        value.to_string()
+    })
+}
+
+/// Add `localWhisper: 1` to a successful hello `frame` when the daemon runs
+/// Whisper in-process (`WorkspaceApi::local_whisper_capability`): it gates
+/// the `whisper` voice provider and `voice.whisperModels.*` (§5.41).
+pub(crate) fn with_local_whisper(frame: Option<String>, local_whisper: bool) -> Option<String> {
+    if !local_whisper {
+        return frame;
+    }
+    frame.map(|frame| {
+        let mut value: Value = serde_json::from_str(&frame).expect("encoded hello");
+        if value.get("result").is_none() {
+            return frame;
+        }
+        value["result"]["server"]["capabilities"]["localWhisper"] = json!(1);
         value.to_string()
     })
 }
@@ -430,5 +505,7 @@ fn frame(
     })
 }
 
+#[cfg(test)]
+mod hello_capabilities_fixture;
 #[cfg(test)]
 mod tests;

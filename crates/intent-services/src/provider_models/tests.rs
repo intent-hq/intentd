@@ -19,6 +19,39 @@ use super::probe::ProbeError;
 const GIB: u64 = 1024 * 1024 * 1024;
 
 #[test]
+fn dsh_catalog_flattens_grouped_model_options() {
+    let payload = serde_json::from_str(include_str!("dsh-session-new.json")).unwrap();
+    let rows = parse_acp_config_option_models(&payload, "dsh");
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row["id"].as_str().unwrap(), row["name"].as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+                "deepseek-v4-flash"
+            ),
+            (
+                "[\"deepseek-official\",\"deepseek-v4-pro\"]",
+                "deepseek-v4-pro"
+            ),
+            ("[\"anthropic\",\"claude-sonnet-4-5\"]", "claude-sonnet-4-5"),
+        ]
+    );
+    for row in &rows {
+        assert_eq!(row["provider"], "dsh");
+        assert_eq!(row["effortLevels"], json!(["off", "low", "high", "max"]));
+    }
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["isDefault"] == true)
+            .map(|row| row["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["deepseek-v4-flash"]
+    );
+}
+
+#[test]
 fn antigravity_catalog_lists_base_models_with_thought_levels() {
     let payload = serde_json::from_str(include_str!("antigravity-session-new.json")).unwrap();
     let rows = parse_acp_config_option_models(&payload, "antigravity");
@@ -88,7 +121,7 @@ fn antigravity_mock_adapter(dir: &std::path::Path, session_result: &str) -> std:
     let requests = dir.join("requests.jsonl");
     let script = format!(
         r#"#!/bin/sh
-if [ "$1" = --version ]; then echo 1.5.5; exit 0; fi
+if [ "$1" = --version ]; then echo 1.5.6; exit 0; fi
 printf '%s\n' "$*" > '{}'
 IFS= read -r init
 printf '%s\n' "$init" >> '{}'
@@ -110,19 +143,26 @@ if IFS= read -r unexpected; then exit 44; fi
 
 #[cfg(unix)]
 #[tokio::test]
-async fn antigravity_probe_runs_agy_acp_in_a_separate_app_data_dir() {
+async fn antigravity_probe_runs_agy_acp_in_a_separate_gemini_dir() {
     let dir = tempfile::tempdir().unwrap();
     let payload: serde_json::Value =
         serde_json::from_str(include_str!("antigravity-session-new.json")).unwrap();
     let response = json!({"jsonrpc": "2.0", "id": 2, "result": payload}).to_string();
     let bin = antigravity_mock_adapter(dir.path(), &response);
-    let fetched = super::fetch_antigravity_models_at(Some(bin)).await;
+    let fetched = super::fetch_antigravity_models_in(Some(bin), None, None).await;
     assert_eq!(fetched.models.unwrap().len(), 6, "{:?}", fetched.warning);
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("argv.txt"))
-            .unwrap()
-            .trim(),
-        "acp --app-data-dir antigravity-intent-probe"
+    let argv = std::fs::read_to_string(dir.path().join("argv.txt")).unwrap();
+    let parts: Vec<&str> = argv.split_whitespace().collect();
+    assert_eq!(parts.len(), 3, "unexpected argv: {argv}");
+    assert_eq!(parts[0], "acp");
+    assert_eq!(parts[1], "--gemini-dir");
+    assert!(
+        parts[2].contains("intentd-antigravity-probe-"),
+        "expected isolated temp gemini dir: {argv}"
+    );
+    assert!(
+        !std::path::Path::new(parts[2]).exists(),
+        "ephemeral probe dir must be removed after probe completes"
     );
     let requests: Vec<serde_json::Value> =
         std::fs::read_to_string(dir.path().join("requests.jsonl"))
@@ -141,6 +181,158 @@ async fn antigravity_probe_runs_agy_acp_in_a_separate_app_data_dir() {
 }
 
 #[cfg(unix)]
+#[test]
+fn isolated_antigravity_gemini_dir_seeds_only_private_auth_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let user = tempfile::tempdir().unwrap();
+    std::fs::write(user.path().join("antigravity-oauth-token"), "oauth-secret").unwrap();
+    std::fs::create_dir_all(user.path().join("cache")).unwrap();
+    std::fs::write(
+        user.path().join("cache/acp-auth-state.json"),
+        r#"{"methodId":"oauth-personal"}"#,
+    )
+    .unwrap();
+    // Unrelated user files must not be copied into the probe dir.
+    std::fs::create_dir_all(user.path().join("conversations")).unwrap();
+    std::fs::write(user.path().join("conversations/chat.pb"), "history").unwrap();
+    std::fs::write(user.path().join("settings.json"), "{}").unwrap();
+    std::fs::write(user.path().join("mcp_config.json"), "{}").unwrap();
+    std::fs::write(user.path().join("hooks.json"), "{}").unwrap();
+
+    let probe = super::isolated_antigravity_gemini_dir(Some(user.path())).unwrap();
+    let app_data = probe.path().join("antigravity-cli");
+    let token = app_data.join("antigravity-oauth-token");
+    let state = app_data.join("cache/acp-auth-state.json");
+
+    assert_eq!(std::fs::read_to_string(&token).unwrap(), "oauth-secret");
+    assert_eq!(
+        std::fs::read_to_string(&state).unwrap(),
+        r#"{"methodId":"oauth-personal"}"#
+    );
+    assert_eq!(
+        std::fs::metadata(probe.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&app_data).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(app_data.join("cache"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&token).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!app_data.join("conversations").exists());
+    assert!(!app_data.join("settings.json").exists());
+    assert!(!app_data.join("mcp_config.json").exists());
+    assert!(!app_data.join("hooks.json").exists());
+}
+
+/// Regression for headless Linux file-backed tokens: standard login writes
+/// `~/.gemini/antigravity-cli/antigravity-oauth-token` (and
+/// `cache/acp-auth-state.json`). The probe must recognize that login, keep
+/// probe conversation writes out of the user's app-data dir, and immediately
+/// report signed-out once the token is absent.
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_probe_recognizes_file_backed_login_and_isolates_history() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let user_app_data = dir.path().join("user-home/.gemini/antigravity-cli");
+    std::fs::create_dir_all(user_app_data.join("cache")).unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_str(include_str!("antigravity-session-new.json")).unwrap();
+    let session_ok = json!({"jsonrpc": "2.0", "id": 2, "result": payload}).to_string();
+    let session_unauth =
+        json!({"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}})
+            .to_string();
+
+    // Fake agy that checks `<--gemini-dir>/antigravity-cli/antigravity-oauth-token`
+    // and writes a probe conversation file under that gemini dir.
+    let bin = dir.path().join("agy");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 1.5.14; exit 0; fi
+gemini_dir=""
+shift
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --gemini-dir ]; then gemini_dir="$2"; shift 2; continue; fi
+  shift
+done
+app_dir="$gemini_dir/antigravity-cli"
+mkdir -p "$app_dir/conversations"
+printf 'probe-session\n' > "$app_dir/conversations/probe.pb"
+IFS= read -r _init
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}'
+IFS= read -r _session
+if [ -f "$app_dir/antigravity-oauth-token" ] && [ -f "$app_dir/cache/acp-auth-state.json" ]; then
+  printf '%s\n' '{}'
+else
+  printf '%s\n' '{}'
+fi
+"#,
+        session_ok.replace('\'', "'\"'\"'"),
+        session_unauth.replace('\'', "'\"'\"'"),
+    );
+    std::fs::write(&bin, script).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Signed out before login.
+    assert_eq!(
+        super::probe_antigravity_auth_in(bin.clone(), Some(&user_app_data), None).await,
+        Some(false)
+    );
+
+    // Standard `agy acp --login` writes token + auth state in default app-data dir.
+    std::fs::write(user_app_data.join("antigravity-oauth-token"), "token-bytes").unwrap();
+    std::fs::write(
+        user_app_data.join("cache/acp-auth-state.json"),
+        r#"{"methodId":"oauth-personal"}"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        super::probe_antigravity_auth_in(bin.clone(), Some(&user_app_data), None).await,
+        Some(true)
+    );
+    let fetched =
+        super::fetch_antigravity_models_in(Some(bin.clone()), Some(&user_app_data), None).await;
+    assert_eq!(fetched.models.unwrap().len(), 6, "{:?}", fetched.warning);
+    assert!(
+        !user_app_data.join("conversations").exists(),
+        "probe must not write conversations into the user's app-data dir"
+    );
+
+    // Signing out removes the token; the next probe must immediately report signed-out.
+    std::fs::remove_file(user_app_data.join("antigravity-oauth-token")).unwrap();
+    assert_eq!(
+        super::probe_antigravity_auth_in(bin.clone(), Some(&user_app_data), None).await,
+        Some(false)
+    );
+    let fetched = super::fetch_antigravity_models_in(Some(bin), Some(&user_app_data), None).await;
+    assert!(fetched.models.is_none());
+    assert_eq!(
+        fetched.warning.as_deref(),
+        Some("antigravity: authentication required")
+    );
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn antigravity_auth_accepts_valid_empty_catalog_and_detects_sign_out() {
     let dir = tempfile::tempdir().unwrap();
@@ -148,7 +340,10 @@ async fn antigravity_auth_accepts_valid_empty_catalog_and_detects_sign_out() {
         dir.path(),
         r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"authenticated","models":{"availableModels":[]}}}"#,
     );
-    assert_eq!(super::probe_antigravity_auth(bin).await, Some(true));
+    assert_eq!(
+        super::probe_antigravity_auth_in(bin, None, None).await,
+        Some(true)
+    );
     let notification_then_error = format!(
         "{}\n{}",
         json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"not-yet-ready","update":{}}}),
@@ -156,14 +351,119 @@ async fn antigravity_auth_accepts_valid_empty_catalog_and_detects_sign_out() {
     );
     let bin = antigravity_mock_adapter(dir.path(), &notification_then_error);
     assert_eq!(
-        super::probe_antigravity_auth(bin.clone()).await,
+        super::probe_antigravity_auth_in(bin.clone(), None, None).await,
         Some(false)
     );
-    let fetched = super::fetch_antigravity_models_at(Some(bin)).await;
+    let fetched = super::fetch_antigravity_models_in(Some(bin), None, None).await;
     assert!(fetched.models.is_none());
     assert_eq!(
         fetched.warning.as_deref(),
         Some("antigravity: authentication required")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_api_key_profile_probe_seeds_gemini_settings_and_excludes_oauth() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let user_app_data = dir.path().join("user-home/.gemini/antigravity-cli");
+    std::fs::create_dir_all(&user_app_data).unwrap();
+    std::fs::write(user_app_data.join("antigravity-oauth-token"), "user-oauth").unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_str(include_str!("antigravity-session-new.json")).unwrap();
+    let session_ok = json!({"jsonrpc": "2.0", "id": 2, "result": payload}).to_string();
+    let session_unauth =
+        json!({"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}})
+            .to_string();
+
+    let bin = dir.path().join("agy");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 1.5.25; exit 0; fi
+gemini_dir=""
+shift
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --gemini-dir ]; then gemini_dir="$2"; shift 2; continue; fi
+  shift
+done
+app_dir="$gemini_dir/antigravity-cli"
+IFS= read -r _init
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}'
+IFS= read -r _session
+if [ ! -f "$app_dir/antigravity-oauth-token" ] \
+  && grep -q '"modelProvider":"gemini"' "$app_dir/settings.json" 2>/dev/null \
+  && [ "$GEMINI_API_KEY" = "AIzaProbeKey123" ] \
+  && [ "$GOOGLE_GEMINI_BASE_URL" = "https://gemini.probe.invalid" ] \
+  && [ -z "${{INTENTD_ANTIGRAVITY_GEMINI_DIR:-}}" ]; then
+  printf '%s\n' '{}'
+else
+  printf '%s\n' '{}'
+fi
+"#,
+        session_ok.replace('\'', "'\"'\"'"),
+        session_unauth.replace('\'', "'\"'\"'"),
+    );
+    std::fs::write(&bin, script).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let home = dir.path().join("profile-home");
+    let profile = intent_acp::ProfileEnv::new(
+        "antigravity@p1",
+        "f1",
+        vec![
+            ("GEMINI_API_KEY".into(), Some("AIzaProbeKey123".into())),
+            (
+                "GOOGLE_GEMINI_BASE_URL".into(),
+                Some("https://gemini.probe.invalid".into()),
+            ),
+        ],
+    )
+    .with_api_key_home(Some(&home));
+
+    assert_eq!(
+        super::probe_antigravity_auth_in(bin.clone(), Some(&user_app_data), Some(profile.clone()))
+            .await,
+        Some(true)
+    );
+    let fetched =
+        super::fetch_antigravity_models_in(Some(bin.clone()), Some(&user_app_data), Some(profile))
+            .await;
+    assert_eq!(fetched.models.unwrap().len(), 6, "{:?}", fetched.warning);
+
+    // Regression: even when `with_api_key_home(None)` left `antigravity_gemini_dir()`
+    // unset (e.g. HOME unset), probes must still detect API-key mode directly from
+    // GEMINI_API_KEY and exclude the user's OAuth files.
+    let raw_profile = intent_acp::ProfileEnv::new(
+        "antigravity@p1",
+        "f1",
+        vec![
+            ("GEMINI_API_KEY".into(), Some("AIzaProbeKey123".into())),
+            (
+                "GOOGLE_GEMINI_BASE_URL".into(),
+                Some("https://gemini.probe.invalid".into()),
+            ),
+        ],
+    )
+    .with_api_key_home(None);
+    assert_eq!(raw_profile.antigravity_gemini_dir(), None);
+    assert_eq!(
+        super::probe_antigravity_auth_in(
+            bin.clone(),
+            Some(&user_app_data),
+            Some(raw_profile.clone())
+        )
+        .await,
+        Some(true)
+    );
+    let raw_fetched =
+        super::fetch_antigravity_models_in(Some(bin), Some(&user_app_data), Some(raw_profile))
+            .await;
+    assert_eq!(
+        raw_fetched.models.unwrap().len(),
+        6,
+        "{:?}",
+        raw_fetched.warning
     );
 }
 
@@ -192,6 +492,21 @@ const UNSLOTH_HF_FIXTURE: &str = r#"[
   {"id":"unsloth/grok-2-GGUF","downloads":17569,"trendingScore":2,"private":false},
   {"id":"unsloth/secret-model-GGUF","downloads":1,"trendingScore":0,"private":true},
   {"id":"","downloads":1,"trendingScore":0,"private":false}
+]"#;
+
+/// Recorded (trimmed) rows from the expanded catalog request
+/// (`expand[]=gguf,downloads,trendingScore,private,pipeline_tag`, captured
+/// 2026-11-22). Covers names with no size token whose `gguf.total` is known
+/// (`Inkling-2-Mini`, `gemma-4-E4B-it-qat`, `Qwen3-Coder-Next`) and models
+/// that do not output text (`MiniMax-H3` video, `FLUX.2-klein-4B` image).
+const UNSLOTH_HF_EXPANDED_FIXTURE: &str = r#"[
+  {"id":"unsloth/Inkling-2-Mini-GGUF","downloads":238152,"trendingScore":585,"private":false,"pipeline_tag":"image-text-to-text","gguf":{"total":26070390272}},
+  {"id":"unsloth/Qwen3.6-35B-A3B-GGUF","downloads":1774171,"trendingScore":24,"private":false,"pipeline_tag":"image-text-to-text","gguf":{"total":34660610688}},
+  {"id":"unsloth/MiniMax-H3-GGUF","downloads":3482113,"trendingScore":16,"private":false,"pipeline_tag":"image-text-to-video","gguf":{"total":20111438744}},
+  {"id":"unsloth/gpt-oss-20b-GGUF","downloads":601166,"trendingScore":6,"private":false,"pipeline_tag":"text-generation","gguf":{"total":20914757184}},
+  {"id":"unsloth/gemma-4-E4B-it-qat-GGUF","downloads":96385,"trendingScore":2,"private":false,"pipeline_tag":"any-to-any","gguf":{"total":7463013674}},
+  {"id":"unsloth/FLUX.2-klein-4B-GGUF","downloads":517982,"trendingScore":1,"private":false,"pipeline_tag":"image-to-image","gguf":{"total":3875544576}},
+  {"id":"unsloth/Qwen3-Coder-Next-GGUF","downloads":212640,"trendingScore":1,"private":false,"pipeline_tag":"text-generation","gguf":{"total":79674391296}}
 ]"#;
 
 #[test]
@@ -1142,6 +1457,58 @@ fn parse_opencode_models_nested_model_ids_keep_full_value() {
     assert_eq!(rows[0]["name"], "Bedrock Anthropic/claude 3");
 }
 
+fn opencode_default(stdout: &str) -> Option<String> {
+    let rows = parse_opencode_models(stdout);
+    let defaults: Vec<_> = rows
+        .iter()
+        .filter(|row| row.get("isDefault") == Some(&json!(true)))
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(defaults.len() <= 1, "at most one default: {defaults:?}");
+    defaults.into_iter().next()
+}
+
+#[test]
+fn opencode_free_catalog_defaults_to_a_no_retention_model() {
+    // The anonymous Zen roster (opencode 1.19.6, no account): the default is a
+    // free model whose provider keeps no prompts, not the first row.
+    let anonymous = "\
+opencode/beam-free
+opencode/big-pickle
+opencode/deepseek-v4.1-flash-free
+opencode/hy4-flash-free
+opencode/mimo-v2.6-flash-free
+opencode/nemotron-3.5-lightning-free
+";
+    assert_eq!(
+        opencode_default(anonymous).as_deref(),
+        Some("opencode/deepseek-v4.1-flash-free")
+    );
+    // The free roster changes: the next no-retention model takes over.
+    assert_eq!(
+        opencode_default("opencode/big-pickle\nopencode/hy4-flash-free\n").as_deref(),
+        Some("opencode/hy4-flash-free")
+    );
+    // No known no-retention model: no default, so the first row applies.
+    assert_eq!(
+        opencode_default("opencode/big-pickle\nopencode/beam-free\n"),
+        None
+    );
+}
+
+#[test]
+fn opencode_catalog_with_other_models_keeps_no_default() {
+    // A user with their own provider or paid models keeps the CLI's order.
+    assert_eq!(
+        opencode_default("anthropic/claude-sonnet-4\nopencode/deepseek-v4.1-flash-free\n"),
+        None
+    );
+    assert_eq!(
+        opencode_default("opencode/claude-sonnet-4-6\nopencode/deepseek-v4.1-flash-free\n"),
+        None
+    );
+}
+
 #[test]
 fn parse_opencode_models_empty_output() {
     assert!(parse_opencode_models("").is_empty());
@@ -1283,9 +1650,12 @@ async fn opencode_models_cli_child_path_includes_binary_dir() {
     );
     std::fs::write(&bin, script).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let stdout = super::run_opencode_models_cli(bin, std::time::Duration::from_secs(60))
-        .await
-        .expect("exit 0 when the child PATH carries the binary dir");
+    let stdout = super::run_opencode_models_cli(
+        crate::provider_cli_launch::ProviderCli::Installed(bin).command(&["models"]),
+        std::time::Duration::from_secs(60),
+    )
+    .await
+    .expect("exit 0 when the child PATH carries the binary dir");
     assert!(stdout.contains("anthropic/claude-3"));
 }
 
@@ -1308,9 +1678,12 @@ async fn grok_models_cli_child_path_includes_binary_dir() {
     );
     std::fs::write(&bin, script).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let output = super::run_grok_models_cli(bin, std::time::Duration::from_secs(60))
-        .await
-        .expect("spawn succeeds");
+    let output = super::run_grok_models_cli(
+        crate::provider_cli_launch::ProviderCli::Installed(bin).command(&["models"]),
+        std::time::Duration::from_secs(60),
+    )
+    .await
+    .expect("spawn succeeds");
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("grok-build"));
 }
@@ -1334,9 +1707,12 @@ async fn grok_cli_timeout_flows_into_attributed_warning() {
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let fetch = super::ProviderModelsFetch::unavailable(
         "grok",
-        super::run_grok_models_cli(bin, std::time::Duration::from_secs(5))
-            .await
-            .unwrap_err(),
+        super::run_grok_models_cli(
+            crate::provider_cli_launch::ProviderCli::Installed(bin).command(&["models"]),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err(),
     );
     assert!(fetch.models.is_none());
     assert_eq!(
@@ -1614,6 +1990,29 @@ fn probe_ok_but_zero_models_degrades_with_warning() {
 }
 
 #[test]
+fn only_a_probe_timeout_carries_the_timeout_kind() {
+    use crate::model_catalog::ModelWarningKind;
+    for error in [
+        ProbeError::Timeout,
+        ProbeError::QueueTimeout {
+            waited_ms: 30_000,
+            limit: 4,
+        },
+    ] {
+        let fetch = finish("claude-code", Err(error));
+        assert!(fetch.models.is_none());
+        assert_eq!(fetch.warning_kind, Some(ModelWarningKind::Timeout));
+    }
+    for error in [
+        ProbeError::Empty,
+        ProbeError::Exited("exit status: 1".into()),
+        ProbeError::Spawn("missing executable".into()),
+    ] {
+        assert_eq!(finish("claude-code", Err(error)).warning_kind, None);
+    }
+}
+
+#[test]
 fn early_adapter_exit_is_surfaced_in_warning() {
     // A dead adapter (e.g. corrupt npx cache → ENOENT) must be attributed in
     // the warning text instead of a generic "no models reported".
@@ -1774,9 +2173,12 @@ async fn opencode_cli_timeout_kills_child_and_reports_timeout() {
 
     // Left alone, the CLI would exit 0 with no output after its sleep, so
     // the timeout error alone says the timeout cut it short.
-    let err = super::run_opencode_models_cli(bin, std::time::Duration::from_secs(5))
-        .await
-        .unwrap_err();
+    let err = super::run_opencode_models_cli(
+        crate::provider_cli_launch::ProviderCli::Installed(bin).command(&["models"]),
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err, "opencode models timed out");
 
     // kill_on_drop reaps the child when the timed-out output future drops:
@@ -1816,9 +2218,12 @@ async fn opencode_timeout_flows_into_attributed_warning() {
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let fetch = super::ProviderModelsFetch::unavailable(
         "opencode",
-        super::run_opencode_models_cli(bin, std::time::Duration::from_secs(5))
-            .await
-            .unwrap_err(),
+        super::run_opencode_models_cli(
+            crate::provider_cli_launch::ProviderCli::Installed(bin).command(&["models"]),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err(),
     );
     assert!(fetch.models.is_none());
     assert_eq!(
@@ -1940,6 +2345,85 @@ fn build_unsloth_rows_filters_by_ram_fit_and_counts_hidden() {
     assert_eq!(hidden, 4);
 }
 
+fn row_ids(rows: &[serde_json::Value]) -> Vec<&str> {
+    rows.iter().map(|r| r["id"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn build_unsloth_rows_uses_gguf_total_when_the_name_has_no_size() {
+    let repos = parse_hf_unsloth_response(UNSLOTH_HF_EXPANDED_FIXTURE);
+    // 32 GiB budget ≈ 24.05 GB. Inkling-2-Mini (26.07B ≈ 16.7 GB) and
+    // gemma-4-E4B (7.46B ≈ 5.5 GB) fit by their real size; Qwen3-Coder-Next
+    // (79.7B ≈ 48.9 GB) is too large.
+    let (rows, hidden) = build_unsloth_rows(&repos, Some(32 * GIB));
+    assert_eq!(
+        row_ids(&rows),
+        [
+            "unsloth/Qwen3.6-35B-A3B-GGUF",
+            "unsloth/gpt-oss-20b-GGUF",
+            "unsloth/Inkling-2-Mini-GGUF",
+            "unsloth/gemma-4-E4B-it-qat-GGUF",
+        ]
+    );
+    assert_eq!(rows[2]["name"], "Inkling-2-Mini");
+    assert_eq!(hidden, 1);
+
+    // 16 GiB budget ≈ 12.03 GB: only gemma-4-E4B fits.
+    let (rows, hidden) = build_unsloth_rows(&repos, Some(16 * GIB));
+    assert_eq!(row_ids(&rows), ["unsloth/gemma-4-E4B-it-qat-GGUF"]);
+    assert_eq!(hidden, 4);
+}
+
+#[test]
+fn build_unsloth_rows_drops_models_that_do_not_output_text() {
+    let repos = parse_hf_unsloth_response(UNSLOTH_HF_EXPANDED_FIXTURE);
+    for ram in [None, Some(512 * GIB)] {
+        let (rows, _hidden) = build_unsloth_rows(&repos, ram);
+        let ids = row_ids(&rows);
+        assert!(
+            !ids.contains(&"unsloth/MiniMax-H3-GGUF"),
+            "{ram:?}: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"unsloth/FLUX.2-klein-4B-GGUF"),
+            "{ram:?}: {ids:?}"
+        );
+    }
+    let legacy = parse_hf_unsloth_response(
+        r#"[{"id":"unsloth/flan-t5-1B-GGUF","pipeline_tag":"text2text-generation"}]"#,
+    );
+    assert_eq!(build_unsloth_rows(&legacy, None).0.len(), 1);
+}
+
+#[test]
+fn build_unsloth_rows_uses_the_larger_of_gguf_total_and_the_name() {
+    // Live row (2026-11-22): HF sampled the repo's 1.63B `dflash` draft
+    // file, but the name's 120B is the real model: hidden.
+    // The name claims 1B but the weights hold 400B parameters: hidden.
+    // A zero or missing total falls back to the name's 20B: shown.
+    let repos = parse_hf_unsloth_response(
+        r#"[
+          {"id":"unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF","downloads":54847,"pipeline_tag":"image-text-to-text","gguf":{"total":1632922404}},
+          {"id":"unsloth/Tiny-1B-GGUF","downloads":3,"gguf":{"total":400000000000}},
+          {"id":"unsloth/Zero-20B-GGUF","downloads":2,"gguf":{"total":0}},
+          {"id":"unsloth/Bare-20B-GGUF","downloads":1,"gguf":null}
+        ]"#,
+    );
+    let (rows, hidden) = build_unsloth_rows(&repos, Some(32 * GIB));
+    assert_eq!(
+        row_ids(&rows),
+        ["unsloth/Zero-20B-GGUF", "unsloth/Bare-20B-GGUF"]
+    );
+    assert_eq!(hidden, 2);
+}
+
+#[test]
+fn unsloth_fetch_outcome_does_not_count_non_text_models_as_hidden() {
+    let fetch = super::unsloth_fetch_outcome(UNSLOTH_HF_EXPANDED_FIXTURE, Some(512 * GIB));
+    assert_eq!(fetch.models.expect("models present").len(), 5);
+    assert!(fetch.warning.is_none(), "{:?}", fetch.warning);
+}
+
 #[test]
 fn build_unsloth_rows_empty_input_yields_no_rows() {
     let (rows, hidden) = build_unsloth_rows(&[], Some(32 * GIB));
@@ -2000,6 +2484,94 @@ fn unsloth_fetch_outcome_all_hidden_degrades_to_unavailable() {
         warning.starts_with("unsloth: no models reported"),
         "{warning}"
     );
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn decode_hf_body_inflates_gzip_in_any_case() {
+    let compressed = gzip(UNSLOTH_HF_EXPANDED_FIXTURE.as_bytes());
+    for encoding in ["gzip", "GZIP", " gzip ", "x-gzip"] {
+        assert_eq!(
+            super::decode_hf_body(Some(encoding), &compressed, 1 << 20).as_deref(),
+            Ok(UNSLOTH_HF_EXPANDED_FIXTURE),
+            "{encoding:?}"
+        );
+    }
+}
+
+#[test]
+fn decode_hf_body_inflates_every_gzip_member() {
+    let (head, tail) = UNSLOTH_HF_EXPANDED_FIXTURE.split_at(UNSLOTH_HF_EXPANDED_FIXTURE.len() / 2);
+    let mut compressed = gzip(head.as_bytes());
+    compressed.extend(gzip(tail.as_bytes()));
+    assert_eq!(
+        super::decode_hf_body(Some("gzip"), &compressed, 1 << 20).as_deref(),
+        Ok(UNSLOTH_HF_EXPANDED_FIXTURE)
+    );
+}
+
+#[test]
+fn decode_hf_body_passes_uncompressed_bodies_through() {
+    let body = UNSLOTH_HF_EXPANDED_FIXTURE.as_bytes();
+    for encoding in [None, Some(""), Some("identity")] {
+        assert_eq!(
+            super::decode_hf_body(encoding, body, 1 << 20).as_deref(),
+            Ok(UNSLOTH_HF_EXPANDED_FIXTURE),
+            "{encoding:?}"
+        );
+    }
+}
+
+#[test]
+fn decode_hf_body_rejects_corrupt_gzip() {
+    let mut compressed = gzip(UNSLOTH_HF_EXPANDED_FIXTURE.as_bytes());
+    compressed.truncate(compressed.len() / 2);
+    let err = super::decode_hf_body(Some("gzip"), &compressed, 1 << 20).unwrap_err();
+    assert!(err.contains("decompress"), "{err}");
+    let err = super::decode_hf_body(Some("gzip"), b"not gzip", 1 << 20).unwrap_err();
+    assert!(err.contains("decompress"), "{err}");
+}
+
+#[test]
+fn decode_hf_body_caps_the_decoded_size() {
+    // 1 MiB of zeros compresses to about 1 KiB: the cap applies to the
+    // inflated size, not the download.
+    let bomb = gzip(&vec![0u8; 1 << 20]);
+    assert!(bomb.len() < 4096);
+    let err = super::decode_hf_body(Some("gzip"), &bomb, 64 * 1024).unwrap_err();
+    assert!(err.contains("exceeds"), "{err}");
+    let err = super::decode_hf_body(None, &[b' '; 2048], 1024).unwrap_err();
+    assert!(err.contains("exceeds"), "{err}");
+    assert!(super::decode_hf_body(None, &[b' '; 1024], 1024).is_ok());
+}
+
+#[test]
+fn decode_hf_body_rejects_unrequested_encodings() {
+    let err = super::decode_hf_body(Some("br"), b"x", 1 << 20).unwrap_err();
+    assert!(err.contains("br"), "{err}");
+}
+
+/// Live end-to-end check of the real request against huggingface.co: the
+/// download (gzip or plain), bounded decoding and catalog parsing. The
+/// Inkling assertion tracks a repo HF hosts today. Run with
+/// `cargo test -p intent-services --lib unsloth_live_catalog -- --ignored`.
+#[tokio::test]
+#[ignore = "requires network access to huggingface.co"]
+async fn unsloth_live_catalog_downloads_and_lists_inkling() {
+    let body = super::fetch_unsloth_hf_catalog(super::UNSLOTH_HF_TIMEOUT)
+        .await
+        .expect("catalog fetched");
+    let fetch = super::unsloth_fetch_outcome(&body, Some(64 * GIB));
+    let rows = fetch.models.expect("models present");
+    let ids = row_ids(&rows);
+    assert!(rows.len() > 100, "{} rows", rows.len());
+    assert!(ids.contains(&"unsloth/Inkling-2-Mini-GGUF"), "{ids:?}");
 }
 
 #[test]

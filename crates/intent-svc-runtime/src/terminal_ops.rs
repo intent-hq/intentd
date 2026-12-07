@@ -24,13 +24,14 @@ use intent_core::ansi::strip_ansi;
 use intent_core::events::{TERMINAL_DATA, TERMINAL_EXIT, TERMINAL_PROCESS};
 use intent_core::{now_iso, BoxFuture, Error, Result, WorkspaceId};
 use intent_pty::{
-    LineSnapshot, OutputChunk, PtyExit, PtyHost, PtyId, PtyProcess, PtySize, SpawnSpec,
+    ExitWait, LineSnapshot, OutputChunk, PtyExit, PtyHost, PtyId, PtyProcess, PtySize, SpawnSpec,
+    TailOutput,
 };
 use intent_store::{NewEvent, Store};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+use tokio::sync::broadcast::error::RecvError;
 
 use intent_services::feature_api::events::EventBus;
 use intent_services::feature_api::execution_call::expose_git_credential;
@@ -139,6 +140,10 @@ pub(crate) async fn create_owned(
     );
     spec.size = PtySize { rows, cols };
     spec.cwd = spawn_cwd;
+    spec.workload = Some(intent_core::workload::Workload::new(
+        intent_core::workload::WorkloadKind::Terminal,
+        format!("terminal in {workspace_id}"),
+    ));
     let pty_id = pty.spawn(spec)?;
     let terminal_id = pty_id.to_string();
     spawn_output_stream(tasks, pty, bus, workspace_id, pty_id, terminal_id.clone());
@@ -683,35 +688,21 @@ pub(crate) fn spawn_output_stream(
                 }
                 () = tokio::time::sleep(EXIT_POLL) => {
                     if matches!(pty.try_exit(pty_id), Ok(Some(_))) {
-                        // Reaped: drain any output the reader flushed just before
-                        // EOF, then stop tailing.
-                        drain_pending(&mut live, bus.as_ref(), &workspace_id, &terminal_id, pty.daemon_boot_id());
                         break;
                     }
                 }
             }
         }
-        let exit = pty.try_exit(pty_id).ok().flatten();
-        emit_exit(bus.as_ref(), &workspace_id, &terminal_id, exit).await;
-    });
-}
-
-/// Flush any output buffered on the live channel without blocking (used once the
-/// child has exited so trailing output still streams before `terminal:exit`).
-fn drain_pending(
-    live: &mut tokio::sync::broadcast::Receiver<Arc<OutputChunk>>,
-    bus: Option<&EventBus>,
-    workspace_id: &WorkspaceId,
-    terminal_id: &str,
-    daemon_boot_id: &str,
-) {
-    loop {
-        match live.try_recv() {
-            Ok(chunk) => emit_data(bus, workspace_id, terminal_id, daemon_boot_id, &chunk),
-            Err(TryRecvError::Lagged(_)) => {}
-            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+        // Reaped, but the reader can still hold the child's last output:
+        // stream it before `terminal:exit`.
+        let tail = pty.wait_exit(pty_id, ExitWait::TERMINAL, Some(&mut live)).await;
+        for item in &tail.output {
+            if let TailOutput::Chunk(chunk) = item {
+                emit_data(bus.as_ref(), &workspace_id, &terminal_id, pty.daemon_boot_id(), chunk);
+            }
         }
-    }
+        emit_exit(bus.as_ref(), &workspace_id, &terminal_id, tail.exit).await;
+    });
 }
 
 /// Broadcast a `terminal:data` event carrying a base64 output `chunk`.
@@ -771,15 +762,12 @@ async fn emit_exit(
     exit: Option<PtyExit>,
 ) {
     let exit_code = exit.as_ref().and_then(observed_exit_code);
-    publish_event(
-        bus,
-        terminal_event(
-            ws,
-            TERMINAL_EXIT,
-            json!({ "terminalId": terminal_id, "exitCode": exit_code, "signal": Value::Null }),
-        ),
-    )
-    .await;
+    let mut data =
+        json!({ "terminalId": terminal_id, "exitCode": exit_code, "signal": Value::Null });
+    if exit.as_ref().is_some_and(|e| e.memory_limit) {
+        data["exitReason"] = json!(intent_core::ExitReason::MemoryLimit);
+    }
+    publish_event(bus, terminal_event(ws, TERMINAL_EXIT, data)).await;
 }
 
 /// Build a terminal change event with the daemon system actor.
@@ -815,6 +803,9 @@ pub(crate) struct PtyTerminalHost {
     /// in — and resolves the commit identity from — the session's repository
     /// (intent-hq/intent#4142) instead of the daemon's own cwd.
     session_cwd: Option<PathBuf>,
+    /// Deterministic PTY host scope for this agent (e.g. `agent:<agentId>`) so
+    /// agent stop/retire/delete can reap every terminal the agent spawned.
+    scope: Option<String>,
 }
 
 impl PtyTerminalHost {
@@ -822,22 +813,25 @@ impl PtyTerminalHost {
     /// Only the unix-gated test module below calls it.
     #[cfg(all(test, unix))]
     pub fn new(pty: Arc<PtyHost>, settings: Option<Arc<SettingsRegistry>>) -> Self {
-        Self::with_shell_mode(pty, settings, false, None)
+        Self::with_shell_mode(pty, settings, false, None, None)
     }
 
-    /// Like [`Self::new`], with an explicit shell-wrap mode for the provider
-    /// and the session cwd fallback for requests that omit `cwd`.
+    /// Like [`Self::new`], with an explicit shell-wrap mode for the provider,
+    /// the session cwd fallback for requests that omit `cwd`, and an optional
+    /// deterministic agent PTY scope.
     pub(crate) fn with_shell_mode(
         pty: Arc<PtyHost>,
         settings: Option<Arc<SettingsRegistry>>,
         terminal_requires_shell: bool,
         session_cwd: Option<PathBuf>,
+        scope: Option<String>,
     ) -> Self {
         Self {
             pty,
             settings,
             terminal_requires_shell,
             session_cwd,
+            scope,
         }
     }
 }
@@ -848,6 +842,7 @@ impl TerminalHost for PtyTerminalHost {
         let settings = self.settings.clone();
         let terminal_requires_shell = self.terminal_requires_shell;
         let session_cwd = self.session_cwd.clone();
+        let fixed_scope = self.scope.clone();
         Box::pin(async move {
             let spawn_cwd = params.cwd.or(session_cwd);
             let credential = injected_git_env(settings.as_deref(), spawn_cwd.as_deref());
@@ -856,7 +851,12 @@ impl TerminalHost for PtyTerminalHost {
             } else {
                 (params.command, params.args)
             };
-            let mut spec = SpawnSpec::new(params.session_id, command);
+            let scope = fixed_scope.unwrap_or(params.session_id);
+            let mut spec = SpawnSpec::new(scope, command);
+            spec.workload = Some(intent_core::workload::Workload::new(
+                intent_core::workload::WorkloadKind::Terminal,
+                format!("agent terminal in session {}", spec.scope),
+            ));
             spec.args = args;
             spec.env = overlay_credential_env(credential, params.env);
             let inherited_term = std::env::var("TERM").ok();
@@ -900,10 +900,12 @@ impl TerminalHost for PtyTerminalHost {
         let pty = self.pty.clone();
         Box::pin(async move {
             let id = acp_resolve(&terminal_id)?;
+            // The agent reads the output next: return only once it is all in.
             let exit = pty
-                .wait(id)
+                .wait_exit(id, ExitWait::TERMINAL, None)
                 .await
-                .map_err(|e: intent_core::Error| acp_err(&e))?;
+                .exit
+                .ok_or_else(|| acp_err(&intent_core::Error::NotFound(terminal_id.clone())))?;
             Ok(to_exit_info(&exit))
         })
     }
@@ -1349,7 +1351,7 @@ mod tests {
             let spec = terminal_spawn_spec_for("ws-1", shell, true, false, Vec::new());
             assert_eq!(spec.command, shell);
             assert_eq!(spec.args, ["-l"]);
-            assert_eq!(spec.env_remove, ["npm_config_prefix"]);
+            assert_eq!(spec.env_remove, ["npm_config_prefix", "XPC_FLAGS"]);
         }
 
         let sh = terminal_spawn_spec_for("ws-1", "/bin/sh", true, false, Vec::new());
@@ -1358,11 +1360,11 @@ mod tests {
         let explicit = terminal_spawn_spec_for("ws-1", "/usr/bin/env", false, false, Vec::new());
         assert_eq!(explicit.command, "/usr/bin/env");
         assert!(explicit.args.is_empty());
-        assert_eq!(explicit.env_remove, ["npm_config_prefix"]);
+        assert_eq!(explicit.env_remove, ["npm_config_prefix", "XPC_FLAGS"]);
 
         let overlay = vec![("npm_config_prefix".to_string(), "/custom".to_string())];
         let user_value = terminal_spawn_spec_for("ws-1", "/bin/zsh", true, false, overlay);
-        assert!(user_value.env_remove.is_empty());
+        assert_eq!(user_value.env_remove, ["XPC_FLAGS"]);
         assert_eq!(
             user_value.env,
             [("npm_config_prefix".to_string(), "/custom".to_string())]
@@ -2165,6 +2167,120 @@ mod tests {
         kill_guard.disarm();
     }
 
+    /// Collect `terminal:data` until `terminal:exit`, failing on data that
+    /// trails the exit in the same batch.
+    async fn collect_data_until_exit(sub: &mut Subscription, timeout: Duration) -> Vec<u8> {
+        let mut acc = Vec::new();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .expect("terminal:exit before the deadline");
+            let batch = tokio::time::timeout(remaining, sub.recv())
+                .await
+                .expect("terminal:exit before the deadline")
+                .expect("bus open");
+            let mut exited = false;
+            for ev in batch {
+                if ev.event_type == TERMINAL_EXIT {
+                    exited = true;
+                } else if ev.event_type == TERMINAL_DATA {
+                    assert!(!exited, "terminal:data after terminal:exit");
+                    if let Some(chunk) = ev.data.get("chunk").and_then(Value::as_str) {
+                        acc.extend_from_slice(&decode(chunk));
+                    }
+                }
+            }
+            if exited {
+                return acc;
+            }
+        }
+    }
+
+    /// Spawn an executable `sh` script as the terminal command.
+    #[cfg(unix)]
+    async fn create_script_terminal(
+        pty: &Arc<PtyHost>,
+        bus: EventBus,
+        dir: &tempfile::TempDir,
+        body: &str,
+    ) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = dir.path().join("run.sh");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let res = create(
+            pty.clone(),
+            Some(bus),
+            None,
+            None,
+            ws("ws-1"),
+            80,
+            24,
+            None,
+            Some(script.display().to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+        term_id(&res)
+    }
+
+    /// The child is reaped before the reader publishes its last chunks; the
+    /// stream must still emit them, and before `terminal:exit`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trailing_output_streams_before_exit() {
+        let pty = host();
+        let (_tmp, bus) = bus().await;
+        let mut sub = bus.subscribe(SubscriptionFilter::default());
+        let dir = tempfile::tempdir().unwrap();
+        let id = create_script_terminal(
+            &pty,
+            bus,
+            &dir,
+            "i=0; while [ $i -lt 2000 ]; do printf 'line %d\\n' $i; i=$((i+1)); done; printf TRAILING_DONE",
+        )
+        .await;
+
+        let acc = collect_data_until_exit(&mut sub, LONG_TIMEOUT).await;
+        assert!(
+            contains_sub(&acc, b"TRAILING_DONE"),
+            "final output missing from terminal:data: {:?}",
+            String::from_utf8_lossy(&acc[acc.len().saturating_sub(200)..])
+        );
+
+        kill(pty.as_ref(), &id).await.unwrap();
+    }
+
+    /// A background grandchild keeps the PTY open after the shell exits, so
+    /// the reader never reaches EOF: `terminal:exit` must still follow within
+    /// the bounded wait instead of waiting for the grandchild.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_is_not_held_by_a_grandchild_holding_the_pty() {
+        let pty = host();
+        let (_tmp, bus) = bus().await;
+        let mut sub = bus.subscribe(SubscriptionFilter::default());
+        let dir = tempfile::tempdir().unwrap();
+        let id = create_script_terminal(
+            &pty,
+            bus,
+            &dir,
+            // Ignore SIGHUP before forking so the grandchild inherits it: a
+            // trap set inside the subshell races the shell's exit.
+            "trap '' HUP\nsleep 120 &\nprintf PARENT_DONE",
+        )
+        .await;
+
+        // LONG_TIMEOUT (60 s) is well below the grandchild's 120 s, so an
+        // unbounded wait fails here instead of passing late.
+        let acc = collect_data_until_exit(&mut sub, LONG_TIMEOUT).await;
+        assert!(contains_sub(&acc, b"PARENT_DONE"));
+
+        kill(pty.as_ref(), &id).await.unwrap();
+    }
+
     #[tokio::test]
     async fn natural_exit_emits_exit_event_with_code() {
         let pty = host();
@@ -2537,7 +2653,10 @@ mod tests {
             "printf '\x1b[31mone\x1b[0m\\ntwo\\nthree'".to_string(),
         ];
         let id = pty.spawn(spec).unwrap();
-        pty.wait(id).await.unwrap();
+        pty.wait_exit(id, ExitWait::TERMINAL, None)
+            .await
+            .exit
+            .unwrap();
 
         let text = poll_until(
             || {
@@ -2724,7 +2843,8 @@ mod tests {
         let dir = dir.canonicalize().unwrap();
 
         let pty = host();
-        let adapter = PtyTerminalHost::with_shell_mode(pty.clone(), None, false, Some(dir.clone()));
+        let adapter =
+            PtyTerminalHost::with_shell_mode(pty.clone(), None, false, Some(dir.clone()), None);
         let params = TerminalCreateParams {
             session_id: "sess-cwd".to_string(),
             command: "sh".to_string(),
@@ -2798,7 +2918,7 @@ mod tests {
     #[tokio::test]
     async fn acp_shell_mode_accepts_packed_shell_command() {
         let pty = host();
-        let adapter = PtyTerminalHost::with_shell_mode(pty.clone(), None, true, None);
+        let adapter = PtyTerminalHost::with_shell_mode(pty.clone(), None, true, None, None);
         let params = TerminalCreateParams {
             session_id: "sess-shell".to_string(),
             // Grok-style packed shell line (would ENOENT under argv-only
@@ -2849,6 +2969,7 @@ mod tests {
             exit_code: 3,
             success: false,
             observed: true,
+            memory_limit: false,
         });
         assert_eq!(observed.exit_code, Some(3));
     }
@@ -2883,6 +3004,7 @@ mod tests {
                 exit_code: 2,
                 success: false,
                 observed: true,
+                memory_limit: false,
             }),
         )
         .await;

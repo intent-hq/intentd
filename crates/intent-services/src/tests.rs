@@ -17,22 +17,26 @@ use crate::{repository_backfill_probe_count, BackfillCandidate, Services};
 
 mod auto_archive_workspace;
 mod cross_workspace_search;
+mod egress_guard;
 mod home_isolation;
 mod line_attribution_retry;
 mod note_write_lock;
 mod orphan_flag_race;
 mod place_attachment_source_path;
+mod replica_settings;
 pub(crate) mod retire_workspace;
 mod skill_list;
 mod task_list_latency;
 mod task_push;
 mod workspace_auto_archive_disabled;
+mod workspace_work_done;
 // Budgets are debug-profile future sizes measured on x86_64 Linux (CI).
 #[cfg(all(debug_assertions, target_os = "linux", target_arch = "x86_64"))]
 mod workspace_create_future_size;
 mod workspace_create_stack;
 pub(crate) mod workspace_delete;
 mod workspace_label;
+mod workspace_list_latency;
 mod workspace_plain_folder;
 mod workspace_plain_folder_events;
 mod workspace_plain_folder_safety;
@@ -45,6 +49,13 @@ mod workspace_plain_folder_safety;
 #[ctor::ctor(unsafe)]
 fn disable_node_compile_cache() {
     std::env::set_var("NODE_DISABLE_COMPILE_CACHE", "1");
+}
+
+/// Dead local proxy for every lib test: see
+/// [`intentd_test_support::block_test_egress`].
+#[ctor::ctor(unsafe)]
+fn block_test_egress() {
+    intentd_test_support::block_test_egress();
 }
 
 /// Guard for tests that mutate debounce env vars to prevent parallel test
@@ -716,6 +727,7 @@ async fn worst_case_workspace_list_row() -> Workspace {
     row.label = Some("Customer escalations for later".to_string());
     row.auto_archive_disabled = true;
     row.plain_folder = true;
+    row.work_done = true;
     row.last_activity = Some(now_iso());
     row.tags = vec!["frontend".to_string(), "regression".to_string()];
     row.path = Some(format!(
@@ -2113,14 +2125,16 @@ async fn list_paths_merge_git_root_and_monitor_prs_into_pull_requests() {
         "workspace.get merges the archived workspace's git-root PR"
     );
 
-    // Archived-excluding bulk reads filter archived-workspace rows in SQL.
+    // The bulk read is scoped to the requested workspaces.
     let roots = store
-        .list_workspace_git_roots_with_prs(false)
+        .list_workspace_git_roots_with_prs(&[ws1.clone(), ws2.clone()])
         .await
         .expect("roots");
     assert!(
-        roots.iter().all(|r| r.workspace_id != ws5),
-        "archived workspace's roots excluded from the non-archived read"
+        roots
+            .iter()
+            .all(|r| r.workspace_id == ws1 || r.workspace_id == ws2),
+        "only the requested workspaces' roots"
     );
 
     // Emit-path only: nothing was persisted back to workspace.pull_requests.
@@ -5328,10 +5342,10 @@ async fn update_note_metadata_returns_committed_rev() {
     }
 }
 
-/// The `skipped` arm of `note.updateMetadata` (spec title only) writes
-/// nothing, so it carries no `rev`.
+/// A spec rename is a real write, so it carries the committed `rev`
+/// and no `skipped` flag.
 #[intent_test_macros::daemon_test]
-async fn update_note_metadata_skipped_carries_no_rev() {
+async fn update_note_metadata_spec_title_carries_rev() {
     let tmp = TempDb::new();
     let store = Store::open(&tmp.path).await.expect("open store");
     let ws = WorkspaceId::new();
@@ -5341,7 +5355,7 @@ async fn update_note_metadata_skipped_carries_no_rev() {
         .await
         .expect("note");
     let svc = Services::new_isolated(store);
-    let skipped = svc
+    let renamed = svc
         .update_note_metadata(
             ws,
             NoteId::from("spec"),
@@ -5351,13 +5365,15 @@ async fn update_note_metadata_skipped_carries_no_rev() {
             None,
         )
         .await
-        .expect("skip");
-    assert_eq!(skipped.skipped, Some(true));
-    assert_eq!(skipped.rev, None);
+        .expect("rename spec");
+    assert_eq!(renamed.skipped, None);
+    assert_eq!(renamed.reason, None);
+    assert_eq!(renamed.title.as_deref(), Some("Renamed"));
+    assert_eq!(renamed.rev, Some(1));
 }
 
 #[intent_test_macros::daemon_test]
-async fn update_metadata_skips_spec_title_but_applies_tags() {
+async fn update_metadata_renames_spec_title_and_applies_tags() {
     let tmp = TempDb::new();
     let store = Store::open(&tmp.path).await.expect("open store");
     let ws = WorkspaceId::new();
@@ -5369,8 +5385,7 @@ async fn update_metadata_skips_spec_title_but_applies_tags() {
     let svc = Services::new_isolated(store);
     let spec = NoteId::from("spec");
 
-    // Title-only on spec → skipped, title unchanged.
-    let skipped = svc
+    let renamed = svc
         .update_note_metadata(
             ws.clone(),
             spec.clone(),
@@ -5381,26 +5396,28 @@ async fn update_metadata_skips_spec_title_but_applies_tags() {
         )
         .await
         .expect("meta");
-    assert_eq!(skipped.skipped, Some(true));
+    assert_eq!(renamed.skipped, None);
     assert_eq!(
         svc.get_note(ws.clone(), spec.clone()).await.unwrap().title,
-        "Title"
+        "New"
     );
 
-    // Tags still apply on spec.
     let applied = svc
         .update_note_metadata(
             ws.clone(),
             spec.clone(),
-            Some("New".into()),
+            Some("Plan".into()),
             Some(vec!["a".into()]),
-            None,
+            renamed.rev,
             None,
         )
         .await
         .expect("meta2");
     assert_eq!(applied.tags, Some(vec!["a".to_string()]));
-    assert_eq!(svc.get_note(ws, spec).await.unwrap().title, "Title");
+    assert_eq!(applied.title.as_deref(), Some("Plan"));
+    let stored = svc.get_note(ws, spec).await.unwrap();
+    assert_eq!(stored.title, "Plan");
+    assert_eq!(stored.tags, vec!["a".to_string()]);
 }
 
 /// Agent-flipped completion recording (verifier-flip wake triggers): a status
@@ -10321,6 +10338,81 @@ mod change_event_parity {
         );
     }
 
+    /// Renaming the spec keeps its identity: id, tags, pin, default flag,
+    /// child tasks and task stats stay, `note:updated` carries the new
+    /// title, and the `note.list` self-heal neither reseeds nor adopts a
+    /// stray note titled "Spec".
+    #[intent_test_macros::daemon_test]
+    async fn spec_rename_keeps_root_identity() {
+        let h = harness().await;
+        let spec_id = intent_core::NoteId::from("spec");
+        let mut spec = note(&h.ws, "spec", "- [A](intent://local/task/task-a)");
+        spec.title = "Spec".to_string();
+        spec.tags = vec!["spec".to_string()];
+        spec.is_pinned = true;
+        spec.is_default = true;
+        h.store.insert_note(&spec).await.expect("spec");
+        let mut task = note(&h.ws, "task-a", "body");
+        task.parent_id = Some(spec_id.clone());
+        task.metadata.task = Some(TaskMetadata {
+            status: TaskStatus::InProgress,
+            ..Default::default()
+        });
+        h.store.insert_note(&task).await.expect("task");
+
+        let mut sub = subscribe(&h);
+        let renamed = h
+            .services
+            .update_note_metadata(
+                h.ws.clone(),
+                spec_id.clone(),
+                Some("Plan".to_string()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("rename spec");
+        assert_eq!(renamed.note_id, spec_id);
+        assert_eq!(renamed.title.as_deref(), Some("Plan"));
+        assert_eq!(renamed.skipped, None);
+        assert_eq!(renamed.rev, Some(1));
+        let ev = recv_one(&mut sub).await;
+        assert_envelope(&ev, &h.ws.0, "note:updated");
+        assert_eq!(ev["data"]["noteId"], json!("spec"));
+        assert_eq!(ev["data"]["title"], json!("Plan"));
+
+        let stored = h.store.get_note(&h.ws, &spec_id).await.expect("spec");
+        assert_eq!(stored.title, "Plan");
+        assert_eq!(stored.tags, vec!["spec".to_string()]);
+        assert!(stored.is_pinned);
+        assert!(stored.is_default);
+        let child = h
+            .store
+            .get_note(&h.ws, &intent_core::NoteId::from("task-a"))
+            .await
+            .expect("task");
+        assert_eq!(child.parent_id, Some(spec_id.clone()));
+        let stats = h
+            .services
+            .get_workspace(h.ws.clone())
+            .await
+            .expect("get")
+            .task_stats
+            .expect("task_stats present");
+        assert_eq!(stats.total, 1);
+        assert_eq!(stats.in_progress, 1);
+
+        let mut stray = note(&h.ws, "stray-spec", "stray");
+        stray.title = "Spec".to_string();
+        h.store.insert_note(&stray).await.expect("stray");
+        let listed = h.services.list_notes(&h.ws).await.expect("list");
+        assert_eq!(listed.len(), 3, "no reseed: {listed:?}");
+        let root = listed.iter().find(|n| n.id == spec_id).expect("spec");
+        assert_eq!(root.title, "Plan");
+        assert!(listed.iter().any(|n| n.id.as_str() == "stray-spec"));
+    }
+
     #[intent_test_macros::daemon_test]
     async fn note_created_payload() {
         let h = harness().await;
@@ -12565,8 +12657,7 @@ mod change_event_parity {
     #[intent_test_macros::daemon_test]
     async fn archive_tail_fence_orders_unarchive_and_readd_behind_the_guest_drop() {
         use intent_core::{InviteErrorKind, MessageOrigin, WorkspaceApi, WorkspaceRole};
-        use std::sync::Arc;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("archive tail");
         let mut h = harness().await;
         h.services = h.services.clone().with_archive_tail_park(park.clone());
         let guest = seat_collaborator(&h, "guest").await;
@@ -12597,7 +12688,7 @@ mod change_event_parity {
             let ws = h.ws.clone();
             async move { svc.archive_workspace(ws, None).await }
         });
-        park.entered.notified().await;
+        park.wait_reached().await;
 
         // Inside the window: the sweep committed and the guest's stale
         // message is gone, but the fence is still held.
@@ -12636,7 +12727,7 @@ mod change_event_parity {
             "{refused:?}"
         );
 
-        park.release.notify_one();
+        park.release();
         unarchive
             .await
             .expect("unarchive task")
@@ -12746,8 +12837,7 @@ mod change_event_parity {
             InviteErrorKind, MessageOrigin, WorkspaceApi, WorkspaceRole, WorkspaceStatus,
             WorkspaceUpdate,
         };
-        use std::sync::Arc;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("archive predrop");
         let mut h = harness().await;
         h.services = h.services.clone().with_archive_predrop_park(park.clone());
         let guest = seat_collaborator(&h, "guest").await;
@@ -12778,7 +12868,7 @@ mod change_event_parity {
             let ws = h.ws.clone();
             async move { svc.archive_workspace(ws, None).await }
         });
-        park.entered.notified().await;
+        park.wait_reached().await;
 
         // Inside the window: committed, but the stale message is NOT dropped
         // yet and nothing has been announced.
@@ -12836,7 +12926,7 @@ mod change_event_parity {
             "{refused:?}"
         );
 
-        park.release.notify_one();
+        park.release();
         let updated = update
             .await
             .expect("update task")
@@ -12944,8 +13034,7 @@ mod change_event_parity {
         use intent_core::{
             InviteErrorKind, MessageOrigin, WorkspaceApi, WorkspaceStatus, WorkspaceUpdate,
         };
-        use std::sync::Arc;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("archive predrop");
         let mut h = harness().await;
         h.services = h.services.clone().with_archive_predrop_park(park.clone());
         let guest = seat_collaborator(&h, "guest").await;
@@ -12975,7 +13064,7 @@ mod change_event_parity {
             let ws = h.ws.clone();
             async move { svc.archive_workspace(ws, None).await }
         });
-        park.entered.notified().await;
+        park.wait_reached().await;
 
         // Inside the window: the stale full-row write and a card-only
         // update both complete without the fence and leave the row archived.
@@ -13020,7 +13109,7 @@ mod change_event_parity {
         );
         assert_eq!(h.services.queue_snapshot(&agent_id).len(), 1);
 
-        park.release.notify_one();
+        park.release();
         let archived = archive
             .await
             .expect("archive task")
@@ -13935,8 +14024,7 @@ mod change_event_parity {
     #[intent_test_macros::daemon_test]
     async fn mark_seen_race_preserves_concurrent_row_mutation() {
         use intent_core::{WorkspaceApi, WorkspaceAttention};
-        use std::sync::Arc;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("attention");
         let h = harness_with_attention_park(Some(park.clone())).await;
         // Seed attention via the store (the armed park would hold the
         // service-path raise too).
@@ -13948,12 +14036,7 @@ mod change_event_parity {
         let services = h.services.clone();
         let ws_id = h.ws.clone();
         let task = intent_core::spawn_daemon(async move { services.mark_seen(ws_id).await });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(2)),
-            park.entered.notified(),
-        )
-        .await
-        .expect("mark_seen reaches the attention write window");
+        park.wait_reached().await;
 
         // Concurrent mutation while mark_seen sits parked before its write.
         let mut concurrent = h.store.get_workspace(&h.ws).await.expect("load");
@@ -13963,7 +14046,7 @@ mod change_event_parity {
             .update_workspace(&concurrent)
             .await
             .expect("concurrent write");
-        park.release.notify_one();
+        park.release();
 
         let seen = task.await.expect("join").expect("mark_seen");
         assert_eq!(seen.attention, WorkspaceAttention::None);
@@ -13984,8 +14067,7 @@ mod change_event_parity {
     #[intent_test_macros::daemon_test]
     async fn dismiss_attention_race_preserves_concurrent_row_mutation() {
         use intent_core::{WorkspaceApi, WorkspaceAttention};
-        use std::sync::Arc;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("attention");
         let h = harness_with_attention_park(Some(park.clone())).await;
         let mut seeded = h.store.get_workspace(&h.ws).await.expect("load");
         seeded.attention = WorkspaceAttention::ReviewRequired;
@@ -13996,12 +14078,7 @@ mod change_event_parity {
         let ws_id = h.ws.clone();
         let task =
             intent_core::spawn_daemon(async move { services.dismiss_attention(ws_id).await });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(2)),
-            park.entered.notified(),
-        )
-        .await
-        .expect("dismiss_attention reaches the attention write window");
+        park.wait_reached().await;
 
         let mut concurrent = h.store.get_workspace(&h.ws).await.expect("load");
         concurrent.title = "renamed while parked".to_string();
@@ -14010,7 +14087,7 @@ mod change_event_parity {
             .update_workspace(&concurrent)
             .await
             .expect("concurrent write");
-        park.release.notify_one();
+        park.release();
 
         let dismissed = task.await.expect("join").expect("dismiss");
         assert_eq!(dismissed.attention, WorkspaceAttention::None);
@@ -14033,8 +14110,7 @@ mod change_event_parity {
     #[tokio::test]
     async fn raise_attention_race_preserves_concurrent_title_change() {
         use intent_core::WorkspaceAttention;
-        use std::sync::Arc;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("attention");
         let h = harness_with_attention_park(Some(park.clone())).await;
 
         let services = h.services.clone();
@@ -14044,12 +14120,7 @@ mod change_event_parity {
                 .raise_attention(&ws_id, WorkspaceAttention::Unread)
                 .await
         });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(2)),
-            park.entered.notified(),
-        )
-        .await
-        .expect("raise_attention reaches the attention write window");
+        park.wait_reached().await;
 
         let mut concurrent = h.store.get_workspace(&h.ws).await.expect("load");
         concurrent.title = "renamed while parked".to_string();
@@ -14058,7 +14129,7 @@ mod change_event_parity {
             .update_workspace(&concurrent)
             .await
             .expect("concurrent write");
-        park.release.notify_one();
+        park.release();
 
         task.await.expect("join").expect("raise");
         let reloaded = h.store.get_workspace(&h.ws).await.expect("reload");
@@ -16598,7 +16669,7 @@ mod change_event_parity {
     /// (the writer's own `todo` redirect is refused by the terminal guard).
     #[intent_test_macros::daemon_test]
     async fn linked_line_write_serializes_with_concurrent_completion() {
-        let park = std::sync::Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("task update");
         let h = harness_with_task_update_park(park.clone()).await;
         insert_task_note(&h, T1, TaskStatus::InProgress).await;
         // Versioned write so a snapshot exists at the writer's read rev: the
@@ -16652,12 +16723,7 @@ mod change_event_parity {
                     .await
             })
         };
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(2)),
-            park.entered.notified(),
-        )
-        .await
-        .expect("task.update parks before its parent write");
+        park.wait_reached().await;
 
         // Another caller completes the task inside the window. The task note
         // write lands, but its materialization waits on the parent's lane.
@@ -16692,7 +16758,7 @@ mod change_event_parity {
             "the completion's line rewrite queues behind the parked writer's lane"
         );
 
-        park.release.notify_one();
+        park.release();
         let r = tokio::time::timeout(
             intentd_test_support::test_timeout(Duration::from_secs(2)),
             writer,
@@ -17178,7 +17244,7 @@ mod mcp_callback {
 
         let code = format!(
             r#"
-            const r = await ws.app.workspaces.bulkDelete(["{}", "{}"]);
+            const r = await host({{ method: "app.workspaces.bulkDelete", args: {{ ids: ["{}", "{}"] }} }});
             return {{ ok: r.ok }};
         "#,
             ws1.0, ws2.0
@@ -17724,6 +17790,103 @@ pub(crate) mod pr {
     }
 
     #[intent_test_macros::daemon_test]
+    async fn github_repos_owners_lists_user_then_orgs() {
+        let (_t, svc) = github_svc().await;
+        let v = svc.github_repos_owners().await.expect("owners");
+        assert_eq!(
+            v,
+            serde_json::json!({"owners":[
+                {"login":"octocat","kind":"user","avatarUrl":"https://avatars.example/octocat"},
+                {"login":"acme","kind":"organization"}
+            ]})
+        );
+    }
+
+    #[intent_test_macros::daemon_test]
+    async fn github_repo_creation_is_host_owner_only() {
+        let (_t, svc) = github_svc().await;
+        let member = intent_core::Caller::Wire {
+            principal_id: intent_core::PrincipalId::new(),
+            host_role: intent_core::HostRole::Member,
+        };
+        let owners = intent_core::with_caller(member.clone(), svc.github_repos_owners())
+            .await
+            .unwrap_err();
+        let created = intent_core::with_caller(
+            member,
+            svc.github_repos_create(intent_core::GithubRepoCreate {
+                owner: "acme".into(),
+                name: "tool".into(),
+                private: true,
+                description: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        // Agents are refused too: creating a repository is a user action.
+        let agent = intent_core::Caller::Agent {
+            agent_id: intent_core::AgentId::from("agent-1"),
+        };
+        let agent_owners = intent_core::with_caller(agent.clone(), svc.github_repos_owners())
+            .await
+            .unwrap_err();
+        let agent_created = intent_core::with_caller(
+            agent,
+            svc.github_repos_create(intent_core::GithubRepoCreate {
+                owner: "acme".into(),
+                name: "tool".into(),
+                private: true,
+                description: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        for err in [owners, created, agent_owners, agent_created] {
+            assert!(
+                matches!(err, Error::Forbidden(ref d) if d == "repo-create-owner-only"),
+                "{err:?}"
+            );
+            assert_eq!(err.code(), -32003);
+        }
+    }
+
+    #[intent_test_macros::daemon_test]
+    async fn github_repos_create_returns_repo_and_types_a_taken_name() {
+        let (_t, svc) = github_svc().await;
+        let create = |name: &str| intent_core::GithubRepoCreate {
+            owner: "acme".into(),
+            name: name.into(),
+            private: true,
+            description: None,
+        };
+        let v = svc
+            .github_repos_create(create("tool"))
+            .await
+            .expect("create");
+        assert_eq!(v["repo"]["htmlUrl"], "https://github.com/acme/tool");
+        assert_eq!(v["repo"]["defaultBranch"], "main");
+
+        let taken = svc.github_repos_create(create("taken")).await.unwrap_err();
+        assert!(
+            matches!(taken, Error::RepoNameTaken(ref s) if s == "acme/taken"),
+            "{taken:?}"
+        );
+        assert_eq!(taken.code(), -32602);
+
+        // Any other conflict is not "taken".
+        let unconfirmed = svc
+            .github_repos_create(create("conflict"))
+            .await
+            .unwrap_err();
+        assert_eq!(unconfirmed.code(), -32603, "{unconfirmed:?}");
+        assert!(!matches!(unconfirmed, Error::RepoNameTaken(_)));
+
+        let denied = svc.github_repos_create(create("denied")).await.unwrap_err();
+        assert_eq!(denied.code(), -32603, "{denied:?}");
+        assert!(denied.to_string().contains("admin access"), "{denied}");
+    }
+
+    #[intent_test_macros::daemon_test]
     async fn github_branches_list_returns_names_and_null_next_token() {
         let (_t, svc) = github_svc().await;
         let v = svc
@@ -18082,8 +18245,9 @@ pub(crate) mod pr {
             user_code: "WXYZ-9876".into(),
             verification_uri: "https://github.com/login/device".into(),
             interval: 5,
+            // uncapped-budget: allow — a device-flow expiry that must not lapse mid-test, not a wait
             deadline: tokio::time::Instant::now()
-                + intentd_test_support::test_timeout(std::time::Duration::from_secs(600)),
+                + intentd_test_support::uncapped_test_timeout(std::time::Duration::from_secs(600)),
             phase: crate::github_auth_ops::FlowPhase::Pending,
         };
         let id = seeded.wire_id();
@@ -18180,8 +18344,11 @@ pub(crate) mod pr {
                 user_code: "WXYZ-9876".into(),
                 verification_uri: "https://github.com/login/device".into(),
                 interval: 5,
+                // uncapped-budget: allow — a device-flow expiry that must not lapse mid-test, not a wait
                 deadline: tokio::time::Instant::now()
-                    + intentd_test_support::test_timeout(std::time::Duration::from_secs(600)),
+                    + intentd_test_support::uncapped_test_timeout(std::time::Duration::from_secs(
+                        600,
+                    )),
                 phase: crate::github_auth_ops::FlowPhase::Denied,
             });
         }
@@ -18225,8 +18392,11 @@ pub(crate) mod pr {
                 user_code: "WXYZ-9876".into(),
                 verification_uri: "https://github.com/login/device".into(),
                 interval: 5,
+                // uncapped-budget: allow — a device-flow expiry that must not lapse mid-test, not a wait
                 deadline: tokio::time::Instant::now()
-                    + intentd_test_support::test_timeout(std::time::Duration::from_secs(600)),
+                    + intentd_test_support::uncapped_test_timeout(std::time::Duration::from_secs(
+                        600,
+                    )),
                 phase: crate::github_auth_ops::FlowPhase::Pending,
             });
         }
@@ -18498,6 +18668,180 @@ pub(crate) mod pr {
         assert_eq!(err.code(), -32603);
     }
 
+    /// `sourceControl.getUser` for GitHub builds its forge client through the
+    /// shared default-registry resolver, so the API-base seam applies: a test
+    /// daemon's fake token reaches its mock, never api.github.com (before the
+    /// fix this read built `SourceControlSettings::default()` directly and
+    /// got "Bad credentials" from the real API).
+    #[intent_test_macros::daemon_test]
+    async fn source_control_get_user_github_honors_the_api_base_override() {
+        let tmp = TempDb::new();
+        let store = Store::open(&tmp.path).await.expect("open store");
+        let mem = Arc::new(crate::settings::InMemorySecretStore::default());
+        crate::settings::SecretStore::store(&*mem, "sourceControl.github.token", "gho_fake")
+            .expect("seed token");
+        let base = spawn_gist_api(Some("repo"), "g1").await;
+        let svc = Services::new_isolated(store)
+            .with_secret_store(mem)
+            .with_github_api_base_uri(base);
+        let v = svc
+            .source_control_get_user("github".into(), None)
+            .await
+            .expect("getUser reads the mock");
+        assert_eq!(v["user"]["login"], "octocat", "{v}");
+    }
+
+    fn is_loopback_origin(base: &str) -> bool {
+        let host = base
+            .strip_prefix("http://")
+            .and_then(|rest| rest.split(['/', ':']).next())
+            .unwrap_or_default();
+        matches!(host, "127.0.0.1" | "localhost")
+    }
+
+    /// Test services that forget the API-base override must fail locally,
+    /// never send a fake token to api.github.com (intentd#3725 found one such
+    /// leak only because GitHub answered "Bad credentials"). Every test
+    /// constructor must resolve the GitHub API and login hosts and the GitLab
+    /// API to loopback.
+    #[intent_test_macros::daemon_test]
+    async fn isolated_services_without_a_mock_never_reach_a_non_loopback_github() {
+        let tmp = TempDb::new();
+        let store = Store::open(&tmp.path).await.expect("open store");
+        let scratch = test_tempdir("intentd-github-base-");
+        let file = || intent_core::FileSecretStore::with_path(scratch.path().join(".secrets.json"));
+        let constructors = [
+            ("new_isolated", Services::new_isolated(store.clone())),
+            (
+                "new_with_file_secrets",
+                Services::new_with_file_secrets(store.clone(), file()),
+            ),
+            (
+                "new_repository_fixture",
+                Services::new_repository_fixture(store.clone(), file(), None),
+            ),
+        ];
+        for (name, svc) in &constructors {
+            let base = crate::invite_ops::resolve_api_base_uri(svc.github_api_base_uri.as_deref())
+                .unwrap_or_else(|| panic!("{name}: no GitHub API base, so api.github.com"));
+            let host = base
+                .strip_prefix("http://")
+                .and_then(|rest| rest.split(['/', ':']).next())
+                .unwrap_or_default();
+            assert!(
+                matches!(host, "127.0.0.1" | "localhost"),
+                "{name}: GitHub API base must be loopback, got {base}"
+            );
+            let login = crate::github_auth_ops::resolve_login_base_uri(
+                svc.github_login_base_uri.as_deref(),
+            );
+            assert!(
+                is_loopback_origin(&login),
+                "{name}: GitHub login base must be loopback, got {login}"
+            );
+            let override_base = svc
+                .gitlab_api_base_override()
+                .unwrap_or_else(|| panic!("{name}: no GitLab API base, so gitlab.com"));
+            assert!(
+                is_loopback_origin(&override_base),
+                "{name}: GitLab API base must be loopback, got {override_base}"
+            );
+            for (path, target) in [
+                (
+                    "sourceControl",
+                    svc.resolve_source_control_target("gitlab", None),
+                ),
+                (
+                    "collaboration",
+                    svc.collaboration_connect_target("gitlab", None),
+                ),
+            ] {
+                let Ok(crate::source_control_auth_ops::Target::Gitlab { host }) = target else {
+                    panic!("{name}: {path} GitLab target did not resolve: {target:?}");
+                };
+                assert!(
+                    is_loopback_origin(host.base_url()),
+                    "{name}: {path} GitLab target must be loopback, got {}",
+                    host.base_url()
+                );
+            }
+        }
+
+        // A gitlab.com invite pin or collaboration connect while another
+        // instance is bound: the env seam never applied there, so the isolated
+        // base must still catch it, and so must the ls-remote fallback.
+        let registry = Arc::new(
+            crate::SettingsRegistry::load(scratch.path().join("config.toml")).expect("registry"),
+        );
+        registry
+            .apply(&[(
+                "sourceControl.gitlab.host".into(),
+                serde_json::json!("gitlab.probe.test"),
+            )])
+            .expect("bind another GitLab instance");
+        let svc = Services::new_isolated(store.clone()).with_settings_registry(registry);
+        for (path, target) in [
+            (
+                "invite pin",
+                svc.resolve_forge_target(
+                    crate::source_control_auth_ops::Provider::Gitlab,
+                    Some("gitlab.com"),
+                ),
+            ),
+            (
+                "collaboration",
+                svc.collaboration_connect_target("gitlab", Some("gitlab.com")),
+            ),
+        ] {
+            let Ok(crate::source_control_auth_ops::Target::Gitlab { host }) = target else {
+                panic!("{path}: GitLab target did not resolve: {target:?}");
+            };
+            assert!(
+                is_loopback_origin(host.base_url()),
+                "{path}: gitlab.com must resolve to loopback, got {}",
+                host.base_url()
+            );
+        }
+        let ls_remote = svc.branches_ls_remote_base.as_deref().unwrap_or_default();
+        assert!(
+            is_loopback_origin(ls_remote),
+            "branches ls-remote base must be loopback, got {ls_remote:?}"
+        );
+
+        let mem = Arc::new(crate::settings::InMemorySecretStore::default());
+        crate::settings::SecretStore::store(&*mem, "sourceControl.github.token", "gho_fake")
+            .expect("seed token");
+        let svc = Services::new_isolated(store).with_secret_store(mem);
+        let err = svc
+            .source_control_get_user("github".into(), None)
+            .await
+            .expect_err("no mock is listening");
+        assert!(
+            !matches!(err, intent_core::Error::SourceControlUnauthorized { .. }),
+            "a GitHub reply leaked through: {err:?}"
+        );
+    }
+
+    /// The PR-read resolver applies the services' own override, not only
+    /// `$INTENTD_GITHUB_API_BASE_URI`: authStatus reads its user from the mock.
+    #[intent_test_macros::daemon_test]
+    async fn source_control_auth_status_github_reads_the_user_through_the_api_base_override() {
+        let tmp = TempDb::new();
+        let store = Store::open(&tmp.path).await.expect("open store");
+        let mem = Arc::new(crate::settings::InMemorySecretStore::default());
+        crate::settings::SecretStore::store(&*mem, "sourceControl.github.token", "gho_fake")
+            .expect("seed token");
+        let base = spawn_gist_api(Some("repo"), "g1").await;
+        let svc = Services::new_isolated(store)
+            .with_secret_store(mem)
+            .with_github_api_base_uri(base);
+        let v = svc
+            .source_control_auth_status("github".into(), None)
+            .await
+            .expect("authStatus");
+        assert_eq!(v["user"]["login"], "octocat", "{v}");
+    }
+
     #[intent_test_macros::daemon_test]
     async fn github_identity_proof_create_against_a_dead_host_is_unreachable() {
         let (_t, svc) = github_svc().await;
@@ -18623,6 +18967,58 @@ pub(crate) mod pr {
         // Pin the unified merge-requirements field name on the snapshot shape.
         assert!(v["requirements"].is_object());
         assert_eq!(v["requirements"]["threads"]["unresolved"], 1);
+    }
+
+    /// The PR head branch history the local-branch tests replay: `feature`
+    /// at the pushed PR head plus one local fix. Fixed signatures give the
+    /// same SHAs in every repository; returns the pushed head.
+    fn replay_pr_branch(path: &std::path::Path) -> git2::Oid {
+        let repo = git2::Repository::init(path).unwrap();
+        let sig =
+            git2::Signature::new("t", "t@example.com", &git2::Time::new(1_700_000_000, 0)).unwrap();
+        let tree_id = repo.index().unwrap().write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let pushed = repo
+            .commit(None, &sig, &sig, "feature", &tree, &[])
+            .unwrap();
+        let parent = repo.find_commit(pushed).unwrap();
+        let fix = repo
+            .commit(None, &sig, &sig, "fix", &tree, &[&parent])
+            .unwrap();
+        repo.reference("refs/heads/feature", fix, true, "fix")
+            .unwrap();
+        pushed
+    }
+
+    /// The PR head branch checked out in the workspace with a commit the PR
+    /// head lacks reports `localAhead`; once the branch equals the head,
+    /// neither `localAhead` nor `localDiverged` appears.
+    #[intent_test_macros::daemon_test]
+    async fn state_snapshot_reports_unpushed_local_commits() {
+        let scratch = test_tempdir("snapshot-pr-branch-");
+        let pushed = replay_pr_branch(scratch.path());
+        let (_t, svc, ws) = setup_with(
+            StubForge {
+                head_sha: Some(pushed.to_string()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await;
+        let git = snapshot_git_root(&svc, &ws).await;
+        assert_eq!(replay_pr_branch(git.path()), pushed);
+
+        let v = svc.pr_state(ws.clone(), 42, None).await.expect("snapshot");
+        assert_eq!(v["localAhead"], 1, "{v}");
+        assert!(v.get("localDiverged").is_none(), "{v}");
+
+        git2::Repository::open(git.path())
+            .unwrap()
+            .reference("refs/heads/feature", pushed, true, "pushed")
+            .unwrap();
+        let v = svc.pr_state(ws, 42, None).await.expect("snapshot");
+        assert!(v.get("localAhead").is_none(), "{v}");
+        assert!(v.get("localDiverged").is_none(), "{v}");
     }
 
     #[intent_test_macros::daemon_test]
@@ -18800,7 +19196,7 @@ pub(crate) mod pr {
         let (_t, svc, ws) = setup_with_shared(forge.clone(), true).await;
 
         // Gate open at the start, paused by the last forge read.
-        let gate = svc.sweep_rate_limit.clone();
+        let gate = (*svc.sweep_rate_limit).clone();
         *forge.on_list_comments.lock().unwrap() = Some(Box::new(move || {
             assert!(gate.pause_for(std::time::Duration::from_secs(3600), true));
         }));
@@ -18823,7 +19219,7 @@ pub(crate) mod pr {
         // Gate paused at the start, lifted by the last forge read — which
         // only runs if the second snapshot MISSES the shared PR cache the
         // first one seeded.
-        let gate = svc.sweep_rate_limit.clone();
+        let gate = (*svc.sweep_rate_limit).clone();
         *forge.on_list_comments.lock().unwrap() = Some(Box::new(move || {
             assert!(gate.lift());
         }));
@@ -18956,7 +19352,7 @@ pub(crate) mod pr {
         let (_t, svc, ws_id, park) = parked_refresh_setup(None).await;
         let refresh = svc.refresh_workspace_pr(&ws_id);
         let fold = async {
-            park.entered.notified().await;
+            park.pause.wait_reached().await;
             svc.fold_served_pr(&RepoRef::new("o", "r"), &sample_pr(), Some(true), true)
                 .await
                 .expect("fold");
@@ -18966,7 +19362,7 @@ pub(crate) mod pr {
                 Some(true),
                 "the fold landed while the REST read was held"
             );
-            park.release.notify_one();
+            park.pause.release();
         };
         let (outcome, ()) = tokio::join!(refresh, fold);
         assert_eq!(outcome.expect("refresh"), crate::PrRefreshOutcome::Updated);
@@ -18993,7 +19389,7 @@ pub(crate) mod pr {
         let (_t, svc, ws_id, park) = parked_refresh_setup(Some(true)).await;
         let refresh = svc.refresh_workspace_pr(&ws_id);
         let fold = async {
-            park.entered.notified().await;
+            park.pause.wait_reached().await;
             svc.fold_served_pr(&RepoRef::new("o", "r"), &sample_pr(), Some(false), true)
                 .await
                 .expect("fold");
@@ -19003,7 +19399,7 @@ pub(crate) mod pr {
                 None,
                 "the fold cleared the signal while the REST read was held"
             );
-            park.release.notify_one();
+            park.pause.release();
         };
         let (outcome, ()) = tokio::join!(refresh, fold);
         assert_eq!(outcome.expect("refresh"), crate::PrRefreshOutcome::Updated);
@@ -20792,6 +21188,85 @@ pub(crate) mod pr {
         assert_eq!(updated.len(), 1);
     }
 
+    /// A PR an agent opens while the forge quota is paused is kept, not
+    /// dropped: a detached root has no branch to rediscover it by, so the
+    /// created PR is retried once the pause ends, and a second report of the
+    /// same PR joins that retry instead of starting another.
+    #[tokio::test]
+    async fn created_pr_deferred_by_a_quota_pause_is_listed_after_it() {
+        let primary = SweepRepo::init("main", None);
+        let secondary = SweepRepo::init("main", Some("https://github.com/o/r.git"));
+        let (_t, svc, ws) = sweep_setup(&primary.dir).await;
+        let root = sweep_root(&ws.id, &secondary.dir, Some(("o", "r")));
+        svc.store().upsert_workspace_git_root(&root).await.unwrap();
+        let forge = Arc::new(StubForge::default());
+        let svc = svc.with_source_control(forge.clone());
+        assert!(svc
+            .sweep_rate_limit
+            .pause_for(std::time::Duration::from_millis(300), false));
+
+        let created = vec![(intent_sourcecontrol::RepoRef::new("o", "r"), 42)];
+        svc.spawn_link_created_prs(&ws.id, created.clone());
+        svc.spawn_link_created_prs(&ws.id, created);
+        let pool = |svc: Services, ws_id: WorkspaceId| async move {
+            svc.store().list_workspace_git_roots(&ws_id).await.unwrap()[0]
+                .pull_requests
+                .clone()
+                .unwrap_or_default()
+        };
+        assert!(pool(svc.clone(), ws.id.clone()).await.is_empty());
+
+        let deadline = tokio::time::Instant::now()
+            + intentd_test_support::test_timeout(std::time::Duration::from_secs(10));
+        while pool(svc.clone(), ws.id.clone()).await.is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the deferred PR was never listed"
+            );
+            // timing-guard: poll interval while the retry waits out the pause
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let listed = pool(svc.clone(), ws.id.clone()).await;
+        assert_eq!(listed.iter().map(|p| p.number).collect::<Vec<_>>(), [42]);
+        // The pause answered locally; after it, one fetch listed the PR.
+        assert_eq!(forge.seen_get_pr.lock().unwrap().as_slice(), [42]);
+    }
+
+    /// A created-PR retry waiting out a quota pause never holds daemon
+    /// shutdown: only each finite fetch and write is a drained store task.
+    #[tokio::test]
+    async fn store_writer_shutdown_does_not_wait_for_a_pending_created_pr_retry() {
+        let primary = SweepRepo::init("main", None);
+        let secondary = SweepRepo::init("main", Some("https://github.com/o/r.git"));
+        let (_t, svc, ws) = sweep_setup(&primary.dir).await;
+        let root = sweep_root(&ws.id, &secondary.dir, Some(("o", "r")));
+        svc.store().upsert_workspace_git_root(&root).await.unwrap();
+        let forge = Arc::new(StubForge::default());
+        let svc = svc.with_source_control(forge.clone());
+        assert!(svc
+            .sweep_rate_limit
+            .pause_for(std::time::Duration::from_secs(600), false));
+        svc.spawn_link_created_prs(
+            &ws.id,
+            vec![(intent_sourcecontrol::RepoRef::new("o", "r"), 42)],
+        );
+        // The first attempt runs and defers; the retry then waits.
+        let deadline = tokio::time::Instant::now()
+            + intentd_test_support::test_timeout(std::time::Duration::from_secs(5));
+        while svc.created_pr_retries.lock().unwrap().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "no retry pending");
+            // timing-guard: poll interval until the claim is recorded
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+            svc.shutdown_store_writers(),
+        )
+        .await
+        .expect("shutdown waited for the created-PR retry");
+        assert!(forge.seen_get_pr.lock().unwrap().is_empty());
+    }
+
     /// A root without a detected GitHub repo is skipped before any forge call.
     #[tokio::test]
     async fn root_refresh_skips_without_detected_repo() {
@@ -20916,11 +21391,11 @@ pub(crate) mod pr {
         });
         let refresh = svc.refresh_git_root_pr(root, &sc);
         let fold = async {
-            park.entered.notified().await;
+            park.pause.wait_reached().await;
             svc.fold_served_pr(&RepoRef::new("o", "r"), &sample_pr(), Some(true), true)
                 .await
                 .expect("fold");
-            park.release.notify_one();
+            park.pause.release();
         };
         let (outcome, ()) = tokio::join!(refresh, fold);
         assert_eq!(outcome.unwrap(), crate::PrRefreshOutcome::Updated);
@@ -20943,11 +21418,11 @@ pub(crate) mod pr {
         });
         let refresh = svc.refresh_git_root_pr(root, &sc);
         let fold = async {
-            park.entered.notified().await;
+            park.pause.wait_reached().await;
             svc.fold_served_pr(&RepoRef::new("o", "r"), &sample_pr(), Some(false), true)
                 .await
                 .expect("fold");
-            park.release.notify_one();
+            park.pause.release();
         };
         let (outcome, ()) = tokio::join!(refresh, fold);
         assert_eq!(outcome.unwrap(), crate::PrRefreshOutcome::Updated);
@@ -21902,7 +22377,7 @@ pub(crate) mod pr {
     /// `max_age` — folds the record whole.
     #[intent_test_macros::daemon_test]
     async fn pulls_get_hit_on_a_concurrent_fill_projects_nothing_but_the_queue_signal() {
-        let park = Arc::new(crate::CompletionClassifyPark::default());
+        let park = crate::CompletionClassifyPark::new("park");
         let forge = Arc::new(StubForge {
             merged_linked: true,
             ..Default::default()
@@ -21928,12 +22403,7 @@ pub(crate) mod pr {
             let svc = svc.clone();
             async move { svc.github_pulls_get("o".into(), "r".into(), 42).await }
         });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(std::time::Duration::from_secs(2)),
-            park.entered.notified(),
-        )
-        .await
-        .expect("pulls.get reaches the miss→fetch window");
+        park.wait_reached().await;
         assert!(forge.seen_get_pr.lock().unwrap().is_empty());
 
         // The concurrent fill (another on-demand reader or a sweep) stores
@@ -21949,7 +22419,7 @@ pub(crate) mod pr {
         .await
         .expect("concurrent fill");
         assert_eq!(*forge.seen_get_pr.lock().unwrap(), vec![42]);
-        park.release.notify_one();
+        park.release();
 
         let v = parked.await.expect("join").expect("pulls.get");
         assert_eq!(v["pull"]["number"], 42);
@@ -21981,7 +22451,7 @@ pub(crate) mod pr {
         // Aged past max_age, the next read fetches — and that one folds the
         // record whole. (The still-armed park is released ahead of the read.)
         svc.backdate_pr_cache(std::time::Duration::from_secs(61));
-        park.release.notify_one();
+        park.release();
         svc.github_pulls_get("o".into(), "r".into(), 42)
             .await
             .expect("pulls.get after expiry");
@@ -22346,7 +22816,7 @@ pub(crate) mod pr {
     #[intent_test_macros::daemon_test]
     async fn hit_projection_lands_on_a_same_head_refresh_committed_mid_window() {
         let (_t, _root, svc, ws_id) = cached_hover_setup(queue_signal_forge(true), None).await;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("fold hit");
         let svc = svc.with_fold_hit_park(park.clone());
         assert_eq!(
             seed_display_status(&svc, &ws_id).await,
@@ -22356,7 +22826,7 @@ pub(crate) mod pr {
         let (repo, pr) = (RepoRef::new("o", "r"), sample_pr());
         let fold = svc.fold_served_pr(&repo, &pr, Some(true), false);
         let refresh = async {
-            park.entered.notified().await;
+            park.wait_reached().await;
             let mut ws = svc.store().get_workspace(&ws_id).await.unwrap();
             let mut fresher = ws.pull_requests.as_ref().unwrap()[0].clone();
             fresher.title = "renamed by the sweep".into();
@@ -22366,7 +22836,7 @@ pub(crate) mod pr {
             ws.pull_requests = Some(vec![fresher.clone(), other.clone()]);
             ws.active_pull_request = Some(fresher.clone());
             svc.store().update_workspace_pr_linkage(&ws).await.unwrap();
-            park.release.notify_one();
+            park.release();
             (fresher, other)
         };
         let (outcome, (fresher, other)) = tokio::join!(fold, refresh);
@@ -22407,7 +22877,7 @@ pub(crate) mod pr {
     #[intent_test_macros::daemon_test]
     async fn hit_projection_writes_nothing_when_the_head_moved_mid_window() {
         let (_t, _root, svc, ws_id) = cached_hover_setup(queue_signal_forge(true), None).await;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("fold hit");
         let svc = svc.with_fold_hit_park(park.clone());
         assert_eq!(
             seed_display_status(&svc, &ws_id).await,
@@ -22417,7 +22887,7 @@ pub(crate) mod pr {
         let (repo, pr) = (RepoRef::new("o", "r"), sample_pr());
         let fold = svc.fold_served_pr(&repo, &pr, Some(true), false);
         let refresh = async {
-            park.entered.notified().await;
+            park.wait_reached().await;
             let mut ws = svc.store().get_workspace(&ws_id).await.unwrap();
             let mut moved = ws.pull_requests.as_ref().unwrap()[0].clone();
             moved.head_sha = Some("moved-past-the-cached-head".into());
@@ -22426,7 +22896,7 @@ pub(crate) mod pr {
             ws.active_pull_request = Some(moved);
             ws.updated_at = "2099-01-01T00:00:00Z".into();
             svc.store().update_workspace_pr_linkage(&ws).await.unwrap();
-            park.release.notify_one();
+            park.release();
             ws
         };
         let (outcome, refreshed) = tokio::join!(fold, refresh);
@@ -22468,7 +22938,7 @@ pub(crate) mod pr {
             "",
         )]);
         svc.store().upsert_workspace_git_root(&root).await.unwrap();
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("fold hit");
         let svc = svc.with_fold_hit_park(park.clone());
         assert_eq!(
             seed_display_status(&svc, &ws_id).await,
@@ -22488,7 +22958,7 @@ pub(crate) mod pr {
         let (repo, pr) = (RepoRef::new("o", "r"), sample_pr());
         let fold = svc.fold_served_pr(&repo, &pr, Some(true), false);
         let refresh = async {
-            park.entered.notified().await;
+            park.wait_reached().await;
             let mut root = svc
                 .store()
                 .list_workspace_git_roots(&ws_id)
@@ -22505,7 +22975,7 @@ pub(crate) mod pr {
                 .update_workspace_git_root_pr(&root)
                 .await
                 .unwrap();
-            park.release.notify_one();
+            park.release();
             (fresher, other)
         };
         let (outcome, (fresher, other)) = tokio::join!(fold, refresh);
@@ -22541,7 +23011,7 @@ pub(crate) mod pr {
         let (repo, pr) = (RepoRef::new("o", "r"), sample_pr());
         let fold = svc.fold_served_pr(&repo, &pr, Some(true), false);
         let refresh = async {
-            park.entered.notified().await;
+            park.wait_reached().await;
             let mut root = svc
                 .store()
                 .list_workspace_git_roots(&ws_id)
@@ -22557,7 +23027,7 @@ pub(crate) mod pr {
                 .update_workspace_git_root_pr(&root)
                 .await
                 .unwrap();
-            park.release.notify_one();
+            park.release();
             root
         };
         let (outcome, refreshed) = tokio::join!(fold, refresh);
@@ -23301,7 +23771,12 @@ mod file_tracking {
             .submodule(&url, std::path::Path::new(sub_rel), true)
             .unwrap();
         let _ = std::fs::remove_dir_all(&sub_path);
-        Repository::clone(&url, &sub_path).unwrap();
+        let sub_repo = Repository::clone(&url, &sub_path).unwrap();
+        {
+            let mut cfg = sub_repo.config().unwrap();
+            cfg.set_str("user.name", "Test").unwrap();
+            cfg.set_str("user.email", "test@example.com").unwrap();
+        }
         sm.add_to_index(true).unwrap();
         sm.add_finalize().unwrap();
 
@@ -23913,7 +24388,7 @@ mod file_tracking {
         let index_before = std::fs::read(git.path().join("index")).unwrap();
         std::fs::write(git.path().join("index.lock"), "held by test\n").unwrap();
 
-        let (entered, release) = crate::periodic_shutdown_tests::hold(&svc, "git");
+        let commit = crate::periodic_shutdown_tests::hold(&svc, "git");
         let committing = svc.clone();
         let workspace_id = ws.clone();
         let operation = tokio::spawn(intent_core::with_caller(
@@ -23932,7 +24407,7 @@ mod file_tracking {
                     .await
             },
         ));
-        crate::periodic_shutdown_tests::entered(entered).await;
+        crate::periodic_shutdown_tests::entered(&commit).await;
         let committed = git.head().unwrap().peel_to_commit().unwrap();
         assert_ne!(committed.id(), parent);
         assert_eq!(committed.parent_id(0).unwrap(), parent);
@@ -23958,7 +24433,7 @@ mod file_tracking {
                 &[&committed],
             )
             .unwrap();
-        release.send(()).unwrap();
+        commit.release();
         let outcome = operation.await.unwrap().unwrap();
         assert_eq!(outcome.hash, committed.id().to_string());
         assert_ne!(outcome.hash, later.to_string());
@@ -24205,6 +24680,567 @@ mod file_tracking {
         );
         let commits = intent_git::history::history(&repo.dir, 5).unwrap();
         assert_eq!(commits.len(), 2, "no new commit must have landed");
+    }
+
+    /// Explicit `files` naming a registered submodule root (under relative,
+    /// trailing-slash, `./`, absolute, or mixed-list spellings) must fail
+    /// before touching the index or advancing HEAD, naming `gitRootId` so the
+    /// caller can commit inside that root instead; committing with `gitRootId`
+    /// and paths relative to that root must still succeed.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_rejects_registered_submodule_root_and_allows_git_root_id()
+    {
+        let repo = init_git_repo();
+        let child = init_git_repo();
+        add_submodule(&repo.dir, &child.dir, "packages/sub");
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let sub_dir = repo.dir.join("packages").join("sub");
+        let reg = svc
+            .git_root_register(
+                ws.clone(),
+                "packages/sub".to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let root_id = WorkspaceGitRootId(reg["id"].as_str().unwrap().to_string());
+
+        // Move the submodule HEAD off the parent's pinned commit AND leave
+        // uncommitted edits inside the submodule — the exact failure mode
+        // where a parent commit on `packages/sub` would silently advance the
+        // gitlink pin while leaving the real edits uncommitted.
+        commit_file(&sub_dir, "upstream.txt", "upstream\n", "advance sub");
+        std::fs::write(sub_dir.join("edit.txt"), "uncommitted edit\n").unwrap();
+        std::fs::write(repo.dir.join("top.txt"), "top-level edit\n").unwrap();
+        let parent_head_before = intent_git::history::history(&repo.dir, 1).unwrap()[0]
+            .hash
+            .clone();
+
+        for spelling in [
+            "packages/sub".to_string(),
+            "packages/sub/".to_string(),
+            "./packages/sub".to_string(),
+            sub_dir.to_string_lossy().to_string(),
+        ] {
+            let err = svc
+                .git_agent_commit(
+                    ws.clone(),
+                    "sub edits".to_string(),
+                    Some(AgentId::from("agent-a")),
+                    None,
+                    Some(vec![spelling.clone()]),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            let msg = format!("{err}");
+            assert!(msg.contains(&spelling), "{spelling}: names path: {msg}");
+            assert!(
+                msg.contains(root_id.as_str()),
+                "{spelling}: names gitRootId: {msg}"
+            );
+            assert!(
+                msg.contains("gitRootId"),
+                "{spelling}: instructs passing gitRootId: {msg}"
+            );
+        }
+
+        // Mixed list with a regular parent file is rejected atomically.
+        let err = svc
+            .git_agent_commit(
+                ws.clone(),
+                "mixed".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["top.txt".to_string(), "packages/sub".to_string()]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains(root_id.as_str()), "got: {err}");
+
+        let parent_head_after = intent_git::history::history(&repo.dir, 1).unwrap()[0]
+            .hash
+            .clone();
+        assert_eq!(parent_head_before, parent_head_after, "parent HEAD moved");
+        let parent_st = intent_git::status::status(&repo.dir).unwrap();
+        assert!(
+            parent_st
+                .files
+                .iter()
+                .any(|f| f.path == "top.txt" && !f.staged),
+            "top.txt must remain unstaged: {parent_st:?}"
+        );
+        let sub_st = intent_git::status::status(&sub_dir).unwrap();
+        assert!(
+            sub_st.files.iter().any(|f| f.path == "edit.txt"),
+            "submodule dirty file must survive: {sub_st:?}"
+        );
+
+        // Committing with `gitRootId` and paths relative to that root works.
+        let ok = svc
+            .git_agent_commit(
+                ws,
+                "feat: edit inside sub".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["edit.txt".to_string()]),
+                false,
+                Some(root_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.files, vec!["edit.txt".to_string()]);
+        assert_eq!(ok.file_count, 1);
+        assert_eq!(
+            intent_git::history::history(&repo.dir, 1).unwrap()[0].hash,
+            parent_head_before,
+            "parent HEAD stays untouched when committing to gitRootId"
+        );
+    }
+
+    /// Explicit `files` naming an unregistered submodule gitlink is refused
+    /// with instructions to register it and use `gitRootId`; an intentional
+    /// staged-index `userRequested: true` checkpoint (no `files`) still works.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_rejects_unregistered_submodule_gitlink() {
+        let repo = init_git_repo();
+        let child = init_git_repo();
+        add_submodule(&repo.dir, &child.dir, "sub");
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let sub_dir = repo.dir.join("sub");
+        commit_file(&sub_dir, "next.txt", "next\n", "advance sub");
+        std::fs::write(sub_dir.join("dirty.txt"), "dirty\n").unwrap();
+        let head_before = intent_git::history::history(&repo.dir, 1).unwrap()[0]
+            .hash
+            .clone();
+
+        let err = svc
+            .git_agent_commit(
+                ws.clone(),
+                "try commit sub".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["sub".to_string()]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("sub"), "names submodule: {msg}");
+        assert!(msg.contains("registerRoot"), "advises registerRoot: {msg}");
+        assert!(msg.contains("gitRootId"), "advises gitRootId: {msg}");
+        assert_eq!(
+            intent_git::history::history(&repo.dir, 1).unwrap()[0].hash,
+            head_before,
+            "no commit must have landed"
+        );
+
+        // Explicitly staging the gitlink and running a staged-only
+        // `userRequested: true` commit (no `files`) still allows a deliberate
+        // pointer update.
+        intent_git::stage::stage(&repo.dir, &["sub".to_string()]).unwrap();
+        let ok = svc
+            .git_agent_commit(
+                ws,
+                "bump sub pointer".to_string(),
+                None,
+                None,
+                None,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.files, vec!["sub".to_string()]);
+    }
+
+    /// Explicit `files` naming a non-submodule nested git repo registered as a
+    /// git root (either the root directory itself or a file inside it) is
+    /// refused with its `gitRootId`; committing with `gitRootId` succeeds.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_rejects_nested_non_submodule_registered_root() {
+        let repo = init_git_repo();
+        let nested = repo.dir.join("vendor").join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        {
+            let nested_git = Repository::init(&nested).unwrap();
+            let mut cfg = nested_git.config().unwrap();
+            cfg.set_str("user.name", "Test").unwrap();
+            cfg.set_str("user.email", "test@example.com").unwrap();
+        }
+        commit_file(&nested, "seed.txt", "seed\n", "seed nested");
+
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let reg = svc
+            .git_root_register(
+                ws.clone(),
+                "vendor/nested".to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let root_id = WorkspaceGitRootId(reg["id"].as_str().unwrap().to_string());
+        std::fs::write(nested.join("inner.txt"), "hello\n").unwrap();
+        let parent_head_before = intent_git::history::history(&repo.dir, 1).unwrap()[0]
+            .hash
+            .clone();
+
+        for path in ["vendor/nested", "vendor/nested/inner.txt"] {
+            let err = svc
+                .git_agent_commit(
+                    ws.clone(),
+                    "nested edit".to_string(),
+                    Some(AgentId::from("agent-a")),
+                    None,
+                    Some(vec![path.to_string()]),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            let msg = format!("{err}");
+            assert!(msg.contains(root_id.as_str()), "{path}: {msg}");
+            assert!(msg.contains("gitRootId"), "{path}: {msg}");
+        }
+        assert_eq!(
+            intent_git::history::history(&repo.dir, 1).unwrap()[0].hash,
+            parent_head_before
+        );
+
+        let ok = svc
+            .git_agent_commit(
+                ws,
+                "nested commit".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["inner.txt".to_string()]),
+                false,
+                Some(root_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.files, vec!["inner.txt".to_string()]);
+    }
+
+    /// When a submodule is registered as a git root, naming a file strictly
+    /// inside it keeps the submodule-internal error and includes its `gitRootId`.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_submodule_internal_path_includes_git_root_id() {
+        let repo = init_git_repo();
+        let child = init_git_repo();
+        add_submodule(&repo.dir, &child.dir, "sub");
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let reg = svc
+            .git_root_register(ws.clone(), "sub".to_string(), AgentId::from("agent-a"))
+            .await
+            .unwrap();
+        let root_id = WorkspaceGitRootId(reg["id"].as_str().unwrap().to_string());
+        std::fs::write(repo.dir.join("sub").join("inner.txt"), "changed\n").unwrap();
+
+        let err = svc
+            .git_agent_commit(
+                ws,
+                "explicit sub internal".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["sub/inner.txt".to_string()]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("sub/inner.txt"), "{msg}");
+        assert!(msg.contains("submodule 'sub'"), "{msg}");
+        assert!(
+            msg.contains("Commit these changes from within the submodule repo"),
+            "{msg}"
+        );
+        assert!(msg.contains(root_id.as_str()), "names gitRootId: {msg}");
+        assert!(msg.contains("gitRootId"), "{msg}");
+    }
+
+    /// Targeting an outer registered root with `files` naming a nested
+    /// registered root inside it fails naming the inner root's `gitRootId`.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_rejects_nested_root_inside_target_root() {
+        let primary = init_git_repo();
+        let outer = init_git_repo();
+        let inner_src = init_git_repo();
+        add_submodule(&outer.dir, &inner_src.dir, "inner");
+        let inner_dir = outer.dir.join("inner");
+        commit_file(&inner_dir, "bump.txt", "bump\n", "bump inner");
+        std::fs::write(inner_dir.join("edit.txt"), "dirty\n").unwrap();
+
+        let (_t, svc, ws) = svc_with_repo(&primary).await;
+        let outer_reg = svc
+            .git_root_register(
+                ws.clone(),
+                outer.dir.to_string_lossy().to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let outer_id = WorkspaceGitRootId(outer_reg["id"].as_str().unwrap().to_string());
+        let inner_reg = svc
+            .git_root_register(
+                ws.clone(),
+                inner_dir.to_string_lossy().to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let inner_id = WorkspaceGitRootId(inner_reg["id"].as_str().unwrap().to_string());
+
+        let err = svc
+            .git_agent_commit(
+                ws,
+                "outer commit naming inner".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["inner".to_string()]),
+                false,
+                Some(outer_id),
+            )
+            .await
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains(inner_id.as_str()), "names inner root: {msg}");
+        assert!(msg.contains("gitRootId"), "{msg}");
+    }
+
+    /// Regression: a symlink owned by the parent repository that points to a
+    /// registered git root or into a submodule must remain committable in the
+    /// parent repo (Git records the `120000` symlink blob itself), while a
+    /// symlink inside a nested registered git root pointing back to a parent
+    /// file must still be refused with that nested root's `gitRootId`.
+    #[cfg(unix)]
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_preserves_terminal_symlink_boundaries() {
+        let repo = init_git_repo();
+        let child = init_git_repo();
+        add_submodule(&repo.dir, &child.dir, "packages/sub");
+        let nested = repo.dir.join("vendor").join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        {
+            let nested_git = Repository::init(&nested).unwrap();
+            let mut cfg = nested_git.config().unwrap();
+            cfg.set_str("user.name", "Test").unwrap();
+            cfg.set_str("user.email", "test@example.com").unwrap();
+        }
+        commit_file(&nested, "seed.txt", "seed\n", "seed nested");
+
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let sub_reg = svc
+            .git_root_register(
+                ws.clone(),
+                "packages/sub".to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let sub_root_id = WorkspaceGitRootId(sub_reg["id"].as_str().unwrap().to_string());
+        let nested_reg = svc
+            .git_root_register(
+                ws.clone(),
+                "vendor/nested".to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let nested_root_id = WorkspaceGitRootId(nested_reg["id"].as_str().unwrap().to_string());
+
+        // Parent-owned symlinks pointing to the registered submodule root, a
+        // file inside the submodule, and the non-submodule registered root.
+        std::os::unix::fs::symlink("packages/sub", repo.dir.join("sub_link")).unwrap();
+        std::os::unix::fs::symlink("packages/sub/seed.txt", repo.dir.join("file_link")).unwrap();
+        std::os::unix::fs::symlink("vendor/nested", repo.dir.join("nested_link")).unwrap();
+
+        let ok = svc
+            .git_agent_commit(
+                ws.clone(),
+                "add parent symlinks".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec![
+                    "sub_link".to_string(),
+                    "file_link".to_string(),
+                    "nested_link".to_string(),
+                ]),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.file_count, 3);
+        for name in ["sub_link", "file_link", "nested_link"] {
+            assert!(
+                ok.files.iter().any(|f| f == name),
+                "expected {name} in committed files: {:?}",
+                ok.files
+            );
+        }
+
+        // Naming the actual destination root still fails.
+        let err = svc
+            .git_agent_commit(
+                ws.clone(),
+                "commit actual sub".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["packages/sub".to_string()]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains(sub_root_id.as_str()), "{err}");
+
+        // A symlink inside a nested registered root pointing back to a parent
+        // file still belongs to the nested root and must be refused with its id.
+        std::os::unix::fs::symlink("../../seed.txt", nested.join("escape_link")).unwrap();
+        let err = svc
+            .git_agent_commit(
+                ws,
+                "commit nested escape symlink".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["vendor/nested/escape_link".to_string()]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains(nested_root_id.as_str()), "{msg}");
+        assert!(msg.contains("gitRootId"), "{msg}");
+    }
+
+    /// Regression: when targeting a nested registered root `inner` whose parent
+    /// `outer` is also registered, a path inside an unregistered submodule
+    /// `deep` of `inner` must NOT suggest the ancestor `outer`'s `gitRootId`.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_submodule_internal_ignores_ancestor_registered_root() {
+        let primary = init_git_repo();
+        let outer = init_git_repo();
+        let inner = outer.dir.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        {
+            let inner_git = Repository::init(&inner).unwrap();
+            let mut cfg = inner_git.config().unwrap();
+            cfg.set_str("user.name", "Test").unwrap();
+            cfg.set_str("user.email", "test@example.com").unwrap();
+        }
+        commit_file(&inner, "seed.txt", "seed\n", "seed inner");
+        let deep_src = init_git_repo();
+        add_submodule(&inner, &deep_src.dir, "deep");
+        std::fs::write(inner.join("deep").join("file.txt"), "dirty\n").unwrap();
+
+        let (_t, svc, ws) = svc_with_repo(&primary).await;
+        let outer_reg = svc
+            .git_root_register(
+                ws.clone(),
+                outer.dir.to_string_lossy().to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let outer_id = WorkspaceGitRootId(outer_reg["id"].as_str().unwrap().to_string());
+        let inner_reg = svc
+            .git_root_register(
+                ws.clone(),
+                inner.to_string_lossy().to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let inner_id = WorkspaceGitRootId(inner_reg["id"].as_str().unwrap().to_string());
+
+        let err = svc
+            .git_agent_commit(
+                ws,
+                "commit inside unregistered deep sub".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["deep/file.txt".to_string()]),
+                false,
+                Some(inner_id),
+            )
+            .await
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("submodule 'deep'"), "{msg}");
+        assert!(
+            !msg.contains(outer_id.as_str()),
+            "must not suggest ancestor root id: {msg}"
+        );
+    }
+
+    /// Regression: a mixed `files` list spanning an unregistered outer
+    /// submodule and a registered nested root inside it must not conflate
+    /// their `gitRootId` attributions in the error message.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_keeps_distinct_roots_under_same_submodule_separate() {
+        let repo = init_git_repo();
+        let outer_src = init_git_repo();
+        add_submodule(&repo.dir, &outer_src.dir, "outer");
+        let outer_dir = repo.dir.join("outer");
+        let inner_dir = outer_dir.join("inner");
+        std::fs::create_dir_all(&inner_dir).unwrap();
+        {
+            let inner_git = Repository::init(&inner_dir).unwrap();
+            let mut cfg = inner_git.config().unwrap();
+            cfg.set_str("user.name", "Test").unwrap();
+            cfg.set_str("user.email", "test@example.com").unwrap();
+        }
+        commit_file(&inner_dir, "seed.txt", "seed\n", "seed inner");
+        std::fs::write(inner_dir.join("a.txt"), "a\n").unwrap();
+        std::fs::write(outer_dir.join("b.txt"), "b\n").unwrap();
+
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let inner_reg = svc
+            .git_root_register(
+                ws.clone(),
+                "outer/inner".to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let inner_id = WorkspaceGitRootId(inner_reg["id"].as_str().unwrap().to_string());
+
+        for files in [
+            vec!["outer/inner/a.txt".to_string(), "outer/b.txt".to_string()],
+            vec!["outer/b.txt".to_string(), "outer/inner/a.txt".to_string()],
+        ] {
+            let err = svc
+                .git_agent_commit(
+                    ws.clone(),
+                    "mixed outer and inner".to_string(),
+                    Some(AgentId::from("agent-a")),
+                    None,
+                    Some(files),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            let msg = format!("{err}");
+            assert!(
+                msg.contains(&format!(
+                    "outer/inner/a.txt (submodule 'outer', gitRootId: '{}')",
+                    inner_id.as_str()
+                )),
+                "inner file attributed to inner_id: {msg}"
+            );
+            assert!(
+                msg.contains("outer/b.txt (submodule 'outer')"),
+                "outer file not conflated with inner_id: {msg}"
+            );
+        }
     }
 
     /// A `userRequested` no-files checkpoint still commits only the
@@ -28101,7 +29137,8 @@ mod usage_stats_recording {
         for (agent, (added, deleted)) in
             [("agent-a", first), ("agent-b", replay), ("agent-c", grown)]
         {
-            crate::usage_stats::record_lines_changed(store, &ws, Some(agent), added, deleted).await;
+            crate::usage_stats::record_lines_changed(store, &ws, Some(agent), None, added, deleted)
+                .await;
         }
         assert_eq!(lines_for(&svc, "unknown").await, (14, 5));
     }
@@ -28187,7 +29224,7 @@ mod usage_stats_recording {
             (Some("agent-a"), solo_first),
             (Some("agent-a"), solo_growth),
         ] {
-            crate::usage_stats::record_lines_changed(store, &ws, agent, added, deleted).await;
+            crate::usage_stats::record_lines_changed(store, &ws, agent, None, added, deleted).await;
         }
         assert_eq!(lines_for(&svc, "unknown").await, (21, 5));
     }
@@ -28206,12 +29243,14 @@ mod usage_stats_recording {
             crate::file_tracking::track_change(store, change(&ws, "a.ts", Some(&agent), 10, 2))
                 .await
                 .expect("track");
-        crate::usage_stats::record_lines_changed(store, &ws, Some(&agent), delta.0, delta.1).await;
+        crate::usage_stats::record_lines_changed(store, &ws, Some(&agent), None, delta.0, delta.1)
+            .await;
         let delta =
             crate::file_tracking::track_change(store, change(&ws, "a.ts", Some(&agent), 15, 3))
                 .await
                 .expect("track grown");
-        crate::usage_stats::record_lines_changed(store, &ws, Some(&agent), delta.0, delta.1).await;
+        crate::usage_stats::record_lines_changed(store, &ws, Some(&agent), None, delta.0, delta.1)
+            .await;
         assert_eq!(lines_for(&svc, "Opus 4.8").await, (15, 3));
         assert_eq!(providers_for(&svc, "Opus 4.8").await, vec!["auggie"]);
 
@@ -28239,9 +29278,9 @@ mod usage_stats_recording {
         let (_t, svc, ws) = setup().await;
         let store = svc.store();
         // No acting agent → not agentic activity → skipped.
-        crate::usage_stats::record_lines_changed(store, &ws, None, 5, 1).await;
+        crate::usage_stats::record_lines_changed(store, &ws, None, None, 5, 1).await;
         // Attributed but zero delta → skipped.
-        crate::usage_stats::record_lines_changed(store, &ws, Some("agent-x"), 0, 0).await;
+        crate::usage_stats::record_lines_changed(store, &ws, Some("agent-x"), None, 0, 0).await;
         assert!(store
             .list_usage_stats_hourly()
             .await
@@ -28249,9 +29288,231 @@ mod usage_stats_recording {
             .is_empty());
         // Attributed to an agent whose session (and thus model) is unknown →
         // recorded under the "unknown" model AND the "unknown" provider.
-        crate::usage_stats::record_lines_changed(store, &ws, Some("agent-ghost"), 3, 1).await;
+        crate::usage_stats::record_lines_changed(store, &ws, Some("agent-ghost"), None, 3, 1).await;
         assert_eq!(lines_for(&svc, "unknown").await, (3, 1));
         assert_eq!(providers_for(&svc, "unknown").await, vec!["unknown"]);
+    }
+
+    /// Create an agent with an optional parent, pinned to auggie like
+    /// [`create_agent`].
+    async fn create_child(svc: &Services, ws: &WorkspaceId, parent: Option<&str>) -> String {
+        let created = svc
+            .agent_create_op(
+                ws.clone(),
+                Some("Stats child".into()),
+                None,
+                None,
+                parent.map(|p| AgentId(p.to_string())),
+                None,
+                false,
+                intent_core::AgentCreateExtra {
+                    provider: Some("auggie".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create agent");
+        created["agent"]["id"].as_str().unwrap().to_string()
+    }
+
+    /// Sum one counter across every `usage_stats_hourly` row.
+    async fn sum_rows(svc: &Services, f: fn(&intent_store::UsageStatsRow) -> u64) -> u64 {
+        svc.store()
+            .list_usage_stats_hourly()
+            .await
+            .expect("list usage stats")
+            .iter()
+            .map(f)
+            .sum()
+    }
+
+    /// §5.36 `subAgentSessions`: an agent created with a parent counts
+    /// toward `sessions` and `subAgentSessions`; one without a parent (a
+    /// top-level agent, even when another agent asked for it) counts toward
+    /// `sessions` only.
+    #[tokio::test]
+    async fn sub_agent_sessions_count_only_agents_with_a_parent() {
+        let (_t, svc, ws) = setup().await;
+        let parent = create_child(&svc, &ws, None).await;
+        create_child(&svc, &ws, Some(&parent)).await;
+        create_child(&svc, &ws, None).await;
+        assert_eq!(sum_rows(&svc, |r| r.sessions_started).await, 3);
+        assert_eq!(sum_rows(&svc, |r| r.sub_agent_sessions_started).await, 1);
+    }
+
+    /// §5.36 activity counters at turn end: `totalRunMs` only grows for
+    /// completed turns, and a failed or cancelled turn without a usage
+    /// report still records its terminal tool calls.
+    #[tokio::test]
+    async fn turn_end_records_tool_calls_and_completed_run_time() {
+        let (_t, svc, ws) = setup().await;
+        let agent = AgentId(create_agent(&svc, &ws, Some("claude-opus-4-8")).await);
+        let now = time::OffsetDateTime::now_utc();
+        let tally = |total, failed| crate::agent_session::ToolCallTally {
+            total,
+            failed,
+            ..Default::default()
+        };
+        // Completed turn: run, run time and tools.
+        svc.record_turn_usage_stats_with_tools(
+            &agent,
+            &ws,
+            None,
+            std::time::Duration::from_secs(3),
+            now,
+            true,
+            tally(2, 1),
+        )
+        .await;
+        // Failed turn without a usage report: tools only.
+        svc.record_turn_usage_stats_with_tools(
+            &agent,
+            &ws,
+            None,
+            std::time::Duration::from_secs(5),
+            now,
+            false,
+            tally(1, 0),
+        )
+        .await;
+        // Failed turn with nothing to record: no write at all.
+        svc.record_turn_usage_stats_with_tools(
+            &agent,
+            &ws,
+            None,
+            std::time::Duration::from_secs(7),
+            now,
+            false,
+            tally(0, 0),
+        )
+        .await;
+        assert_eq!(sum_rows(&svc, |r| r.runs).await, 1);
+        assert_eq!(sum_rows(&svc, |r| r.total_run_ms).await, 3_000);
+        assert_eq!(sum_rows(&svc, |r| r.tool_calls).await, 3);
+        assert_eq!(sum_rows(&svc, |r| r.tool_calls_failed).await, 1);
+        // The tool calls land under the agent's model key, like its tokens.
+        let rows = svc.store().list_usage_stats_hourly().await.expect("list");
+        assert!(rows
+            .iter()
+            .filter(|r| r.tool_calls > 0)
+            .all(|r| r.model == "Opus 4.8" && r.provider == "auggie"));
+    }
+
+    /// Turn exits that skip the turn-end bookkeeping (wake turns,
+    /// suspend-interrupted turns, append failures) still record their
+    /// terminal tool calls through the detached flush; a zero tally writes
+    /// nothing.
+    #[tokio::test]
+    async fn detached_tool_tally_flush_records_tools_only() {
+        let (_t, svc, ws) = setup().await;
+        let agent = AgentId(create_agent(&svc, &ws, Some("claude-opus-4-8")).await);
+        let before = svc.store().list_usage_stats_hourly().await.expect("list");
+        svc.flush_tool_tally_detached(&agent, &ws, crate::agent_session::ToolCallTally::default());
+        svc.flush_tool_tally_detached(
+            &agent,
+            &ws,
+            crate::agent_session::ToolCallTally {
+                total: 4,
+                failed: 2,
+                lines_added: 30,
+                lines_deleted: 7,
+            },
+        );
+        svc.store_tasks.drain_finite().await;
+        assert_eq!(sum_rows(&svc, |r| r.tool_calls).await, 4);
+        assert_eq!(sum_rows(&svc, |r| r.tool_calls_failed).await, 2);
+        assert_eq!(sum_rows(&svc, |r| r.lines_added).await, 30);
+        assert_eq!(sum_rows(&svc, |r| r.lines_deleted).await, 7);
+        assert_eq!(sum_rows(&svc, |r| r.runs).await, 0);
+        assert_eq!(sum_rows(&svc, |r| r.total_run_ms).await, 0);
+        let after = svc.store().list_usage_stats_hourly().await.expect("list");
+        let sessions = |rows: &[intent_store::UsageStatsRow]| -> u64 {
+            rows.iter().map(|r| r.sessions_started).sum()
+        };
+        assert_eq!(sessions(&after), sessions(&before));
+    }
+
+    /// A usage-stats store failure is logged and never fails `agent.create`
+    /// or the turn-end recorder.
+    #[tokio::test]
+    async fn activity_recorders_survive_a_stats_store_error() {
+        let (_t, svc, ws) = setup().await;
+        sqlx::query("DROP TABLE usage_stats_hourly")
+            .execute(svc.store().write_pool())
+            .await
+            .expect("drop usage_stats_hourly");
+        let parent = create_child(&svc, &ws, None).await;
+        let child = create_child(&svc, &ws, Some(&parent)).await;
+        svc.record_turn_usage_stats_with_tools(
+            &AgentId(child),
+            &ws,
+            None,
+            std::time::Duration::from_secs(1),
+            time::OffsetDateTime::now_utc(),
+            false,
+            crate::agent_session::ToolCallTally {
+                total: 1,
+                failed: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    /// §5.36 `activityTrackedSince`: the first stamp wins, later recorders
+    /// never move it, and the read renders it as a local date under
+    /// `tzOffsetMinutes`. A store without a stamp reads `null`.
+    #[tokio::test]
+    async fn activity_tracked_since_keeps_first_stamp_and_reads_as_local_date() {
+        let (_t, svc, ws) = setup().await;
+        let usage = svc
+            .stats_get_usage("24h".into(), None, 0)
+            .await
+            .expect("get usage");
+        assert_eq!(usage["activityTrackedSince"], serde_json::Value::Null);
+        assert_eq!(usage["toolCalls"], 0);
+        assert_eq!(usage["byDay"], serde_json::json!([]));
+
+        svc.store()
+            .set_setting(
+                crate::usage_stats::ACTIVITY_TRACKED_SINCE_KEY,
+                "\"2026-01-01T23:30:00Z\"",
+            )
+            .await
+            .expect("seed stamp");
+        create_child(&svc, &ws, None).await;
+        svc.ensure_usage_activity_tracked_since().await;
+        let read = |tz: i64| {
+            let svc = svc.clone();
+            async move {
+                svc.stats_get_usage("year".into(), Some("2026".into()), tz)
+                    .await
+                    .expect("get usage")["activityTrackedSince"]
+                    .clone()
+            }
+        };
+        assert_eq!(read(0).await, "2026-01-01");
+        assert_eq!(read(60).await, "2026-01-02", "east of UTC rolls forward");
+
+        // A fresh store gets its stamp from the first recorder.
+        let (_t2, fresh, ws2) = setup().await;
+        create_child(&fresh, &ws2, None).await;
+        let stored = fresh
+            .store()
+            .get_setting(crate::usage_stats::ACTIVITY_TRACKED_SINCE_KEY)
+            .await
+            .expect("read stamp")
+            .expect("stamp written");
+        let stored: String = serde_json::from_str(&stored).expect("JSON string");
+        let stamped =
+            time::OffsetDateTime::parse(&stored, &time::format_description::well_known::Rfc3339)
+                .expect("RFC 3339 stamp");
+        let age = time::OffsetDateTime::now_utc() - stamped;
+        assert!(
+            age >= time::Duration::ZERO && age < time::Duration::minutes(5),
+            "stamp is the recording instant in UTC: {stored}"
+        );
+        assert_eq!(stamped.offset(), time::UtcOffset::UTC);
     }
 }
 
@@ -28430,6 +29691,99 @@ mod search_adapters {
         assert_eq!(matches[0]["agentId"], "agent-1");
         assert!(matches[0]["messageId"].is_string());
         assert!(matches[0]["preview"].as_str().unwrap().contains("needle"));
+    }
+
+    #[intent_test_macros::daemon_test]
+    async fn messages_search_projects_owned_capture_before_preview_without_changing_storage() {
+        let (_tmp, store, ws) = store_with_ws().await;
+        let agent = insert_session(&store, &ws, "capture-agent", &[]).await;
+        let prefix = format!(
+            "{}\n```json\n{}\n```",
+            crate::search_ops::capture_preview::SCREEN_HEADER,
+            json!({"type":"dock_screen_evidence","version":1,"images":[{"image":1,"size":[32,32],"scale":1,"marks":[]}],"padding":"x".repeat(300)})
+        );
+        let text = format!("{prefix}\n\nDeploy this visible request");
+        let metadata = json!({"type":"dock_screen_evidence"});
+        let row = store
+            .append_agent_message_with_metadata(
+                &agent,
+                "user",
+                &json!(text),
+                Some(&metadata),
+                &intent_core::now_iso(),
+            )
+            .await
+            .unwrap();
+        let ordinary = "Deploy ordinary literal [Edited capture outputs]";
+        store
+            .append_agent_message(&agent, "user", &json!(ordinary), &intent_core::now_iso())
+            .await
+            .unwrap();
+        let svc = Services::new_isolated(store.clone());
+        let result = svc
+            .search_messages(Some(ws), "Deploy".into(), None, None, Some(10), None, None)
+            .await
+            .unwrap();
+        let matches = result["matches"].as_array().unwrap();
+        let own = matches.iter().find(|m| m["messageId"] == row.id).unwrap();
+        assert_eq!(own["preview"], "Deploy this visible request");
+        assert!(matches.iter().any(|m| m["preview"] == ordinary));
+        let stored = store.get_agent_messages(&agent, None).await.unwrap();
+        assert!(stored
+            .iter()
+            .any(|m| m.id == row.id && m.content == json!(text)));
+    }
+
+    #[intent_test_macros::daemon_test]
+    async fn messages_search_capture_preview_metadata_budget_covers_both_envelopes() {
+        let (_tmp, store, ws) = store_with_ws().await;
+        let agent = insert_session(&store, &ws, "large-capture-agent", &[]).await;
+        let body = json!({"type":"dock_screen_evidence","version":1,
+            "images":[],"producerExtension":"x".repeat(150_000)});
+        let edited = json!([{"id":"recording","kind":"recording","video":"full",
+            "voice":"transcript","transcript":"界".repeat(100_000),"marks":[],
+            "video_attachment_id":"video","frames":[],"kept_ms":[{"startMs":0,"endMs":1000}]}]);
+        let metadata = json!({"type":"dock_screen_evidence","context":"z".repeat(150_000),
+            "edited_captures":edited});
+        assert!(metadata.to_string().len() > 262_144);
+        assert!(edited.to_string().len() > 262_144);
+        assert!(
+            body.to_string().encode_utf16().count() < 262_144
+                && edited.to_string().encode_utf16().count() < 262_144
+        );
+        let content = json!([{ "type":"text","text":format!(
+            "{}\n```json\n{body}\n```\n\n[Edited capture outputs]\n{edited}\n\nDeploy the visible request",
+            crate::search_ops::capture_preview::SCREEN_HEADER)},
+            {"type":"text","text":"and preserve this second text block"}]);
+        let row = store
+            .append_agent_message_with_metadata(
+                &agent,
+                "user",
+                &content,
+                Some(&metadata),
+                &intent_core::now_iso(),
+            )
+            .await
+            .unwrap();
+        let svc = Services::new_isolated(store.clone());
+        let result = svc
+            .search_messages(Some(ws), "Deploy".into(), None, None, Some(10), None, None)
+            .await
+            .unwrap();
+        let found = result["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["messageId"] == row.id)
+            .unwrap();
+        assert_eq!(
+            found["preview"],
+            "Deploy the visible request and preserve this second text block"
+        );
+        let stored = store.get_agent_messages(&agent, None).await.unwrap();
+        assert!(stored
+            .iter()
+            .any(|message| message.id == row.id && message.content == content));
     }
 
     #[intent_test_macros::daemon_test]
@@ -30976,6 +32330,63 @@ mod known_repo {
         }
     }
 
+    /// A tenant served again in the same process backfills its repository:
+    /// the first `Services` saw the workspace but stopped before its backfill
+    /// ran, so the restarted one must not treat it as already probed.
+    #[tokio::test]
+    async fn a_restarted_services_backfills_what_its_stopped_predecessor_saw() {
+        use git2::Repository;
+
+        let repo = tempfile::tempdir().expect("repo tempdir");
+        Repository::init(repo.path())
+            .expect("init repo")
+            .remote("origin", "https://github.com/acme/restarted.git")
+            .expect("origin");
+        let tmp = TempDb::new();
+        let store = Store::open(&tmp.path).await.expect("open store");
+        let id = WorkspaceId::from_string("backfill-restart-test".to_string());
+        let mut ws = workspace(&id);
+        ws.repository_path = Some(repo.path().to_string_lossy().into_owned());
+        ws.repository_owner = None;
+        ws.repository_name = None;
+        store.insert_workspace(&ws).await.expect("insert workspace");
+
+        let stopped = Services::new_isolated(store.clone());
+        stopped.store_tasks.close();
+        stopped.prewarm_repository_metadata().await;
+
+        let bus = crate::events::bus::EventBus::new(store.clone());
+        let mut updates = bus.subscribe(crate::events::filter::SubscriptionFilter {
+            event_types: vec!["workspace:updated".to_string()],
+            workspace_id: Some(id.0.clone()),
+            ..Default::default()
+        });
+        let restarted = Services::new_isolated(store.clone()).with_event_bus(bus);
+        restarted.prewarm_repository_metadata().await;
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
+            async {
+                while let Some(batch) = updates.recv().await {
+                    if batch.iter().any(|event| {
+                        event
+                            .data
+                            .get("changes")
+                            .and_then(|changes| changes.get("repositoryOwner"))
+                            .is_some()
+                    }) {
+                        return;
+                    }
+                }
+                panic!("the event bus closed");
+            },
+        )
+        .await
+        .expect("the restarted services backfills the repository");
+        let ws = store.get_workspace(&id).await.expect("get workspace");
+        assert_eq!(ws.repository_owner.as_deref(), Some("acme"));
+        assert_eq!(ws.repository_name.as_deref(), Some("restarted"));
+    }
+
     /// A stale probe for repository A must not populate repository B after the
     /// workspace path changes; B's own candidate remains able to fill the row.
     #[tokio::test]
@@ -31652,7 +33063,12 @@ mod worktree_provisioning {
         let store = Store::open(&tmp.path).await.expect("open store");
         let svc = Services::new_isolated(store);
 
-        let result = svc.unsloth_stop().await.expect("stop");
+        let result = svc.unsloth_stop(None).await.expect("stop");
+        assert_eq!(result, serde_json::json!({ "stopped": false }));
+        let result = svc
+            .unsloth_stop(Some("unsloth/Qwen3-4B-GGUF".to_string()))
+            .await
+            .expect("stop one model");
         assert_eq!(result, serde_json::json!({ "stopped": false }));
     }
 
@@ -37208,7 +38624,7 @@ async fn scan_all_token_usage_sweeps_multiple_workspaces() {
         .await
         .expect("msg");
 
-    svc.scan_all_token_usage().await;
+    svc.scan_all_token_usage(None).await;
 
     let w1 = svc.get_workspace(ws1).await.expect("get ws1");
     assert!(w1.token_usage.is_some());
@@ -37245,7 +38661,7 @@ async fn scan_all_token_usage_pauses_between_workspaces() {
     let svc = Services::new_isolated(store).with_workspaces_root(root.path().to_path_buf());
 
     let start = std::time::Instant::now();
-    svc.scan_all_token_usage().await;
+    svc.scan_all_token_usage(None).await;
     assert!(
         start.elapsed() >= crate::SWEEP_INTER_WORKSPACE_PAUSE * 3,
         "sweep should pause between each of the 3 workspaces"
@@ -43888,8 +45304,8 @@ mod context_usage_projection {
         let lite = svc.project_lite_with_flags(session);
         assert_eq!(lite.context_usage, None, "no report → omitted");
 
-        svc.record_context_usage(&id, 53_000, 200_000);
-        svc.record_context_usage(&id, 61_500, 200_000);
+        svc.record_context_usage(&id, 53_000, 200_000).await;
+        svc.record_context_usage(&id, 61_500, 200_000).await;
         let session = svc
             .store()
             .get_agent_session_with_transcript(&id)
@@ -43917,8 +45333,8 @@ mod context_usage_projection {
         let (_tmp, svc, ws) = setup().await;
         let id = create_agent(&svc, &ws).await;
         let other = create_agent(&svc, &ws).await;
-        svc.record_context_usage(&id, 10_000, 200_000);
-        svc.record_context_usage(&other, 20_000, 200_000);
+        svc.record_context_usage(&id, 10_000, 200_000).await;
+        svc.record_context_usage(&other, 20_000, 200_000).await;
 
         svc.agent_delete_op(id.clone(), None).await.expect("delete");
         assert_eq!(
@@ -43948,7 +45364,7 @@ mod context_usage_projection {
         let root = tempfile::tempdir().expect("workspaces root");
         let svc = svc.with_workspaces_root(root.path().to_path_buf());
         let id = create_agent(&svc, &ws).await;
-        svc.record_context_usage(&id, 10_000, 200_000);
+        svc.record_context_usage(&id, 10_000, 200_000).await;
 
         intent_core::with_caller(
             intent_core::Caller::Daemon,
@@ -43961,6 +45377,132 @@ mod context_usage_projection {
             None,
             "deleted workspace's agent entry dropped"
         );
+    }
+
+    /// intent-hq/intent#10787: usage and the advertised compact command are
+    /// persisted, so a restarted daemon (a fresh `Services` over the same
+    /// store) serves them after hydration, with the cache expiry computed
+    /// from the provider's lifetime.
+    #[tokio::test]
+    async fn persisted_usage_survives_restart_with_cache_expiry() {
+        let (_tmp, svc, ws) = setup().await;
+        let created = svc
+            .agent_create_op(
+                ws.clone(),
+                Some("Occupancy".into()),
+                None,
+                None,
+                None,
+                None,
+                false,
+                intent_core::AgentCreateExtra {
+                    provider: Some("claude-code".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create agent");
+        let id = AgentId::from(created["agent"]["id"].as_str().unwrap());
+        svc.record_compact_command(&id, true).await;
+        svc.record_context_usage(&id, 352_000, 1_000_000).await;
+
+        let restarted = Services::new_isolated(svc.store().clone());
+        assert_eq!(
+            restarted.context_usage_for(&id),
+            None,
+            "nothing before hydration"
+        );
+        assert_eq!(
+            restarted.hydrate_context_usages().await.expect("hydrate"),
+            1
+        );
+        let session = restarted
+            .store()
+            .get_agent_session_with_transcript(&id)
+            .await
+            .expect("get");
+        let lite = restarted.project_lite_with_flags(session);
+        assert!(lite.compactable, "compact command survives restart");
+        let usage = lite.context_usage.clone().expect("usage survives restart");
+        assert_eq!((usage.used, usage.size), (352_000, 1_000_000));
+        let lifetime = intent_providers::cache_lifetime(
+            lite.provider.as_deref().unwrap_or_default(),
+            lite.model.as_deref(),
+        )
+        .expect("default test provider has a known cache lifetime");
+        let lifetime_ms = u64::try_from(lifetime.as_millis()).unwrap();
+        assert_eq!(usage.cache_lifetime_ms, Some(lifetime_ms));
+        assert_eq!(
+            usage.cache_expires_at,
+            intent_core::iso_plus_ms(&usage.updated_at, lifetime_ms)
+        );
+        let wire = serde_json::to_value(&lite).expect("serialize");
+        assert!(wire["contextUsage"]["cacheExpiresAt"].is_string());
+        assert_eq!(wire["compactable"], true);
+    }
+
+    #[tokio::test]
+    async fn unknown_ttl_provider_omits_cache_expiry() {
+        let (_tmp, svc, ws) = setup().await;
+        let created = svc
+            .agent_create_op(
+                ws.clone(),
+                Some("Gemini".into()),
+                Some("gemini-4-neon".into()),
+                None,
+                None,
+                None,
+                false,
+                intent_core::AgentCreateExtra {
+                    provider: Some("antigravity".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create agent");
+        let id = AgentId::from(created["agent"]["id"].as_str().unwrap());
+        svc.record_context_usage(&id, 383_200, 1_000_000).await;
+
+        let session = svc
+            .store()
+            .get_agent_session_with_transcript(&id)
+            .await
+            .expect("get");
+        let lite = svc.project_lite_with_flags(session);
+        let usage = lite.context_usage.clone().expect("usage present");
+        assert_eq!(usage.cache_expires_at, None);
+        assert_eq!(usage.cache_lifetime_ms, None);
+        let wire = serde_json::to_value(&lite).expect("serialize");
+        assert!(wire["contextUsage"].get("cacheExpiresAt").is_none());
+        assert!(wire["contextUsage"].get("cacheLifetimeMs").is_none());
+    }
+
+    /// A fresh-context session recreate clears the persisted usage (and the
+    /// compact flag, which the new session re-advertises); a later report
+    /// overwrites nothing stale. An agent that never advertised `compact`
+    /// omits `compactable` on the wire.
+    #[tokio::test]
+    async fn fresh_context_reset_clears_persisted_usage() {
+        let (_tmp, svc, ws) = setup().await;
+        let id = create_agent(&svc, &ws).await;
+        svc.record_compact_command(&id, true).await;
+        svc.record_context_usage(&id, 352_000, 1_000_000).await;
+
+        svc.reset_context_usage(&id).await;
+        assert_eq!(svc.context_usage_for(&id), None);
+        let restarted = Services::new_isolated(svc.store().clone());
+        assert_eq!(
+            restarted.hydrate_context_usages().await.expect("hydrate"),
+            0
+        );
+        let session = restarted
+            .store()
+            .get_agent_session_with_transcript(&id)
+            .await
+            .expect("get");
+        let wire = serde_json::to_value(restarted.project_lite_with_flags(session)).unwrap();
+        assert!(wire.get("contextUsage").is_none());
+        assert!(wire.get("compactable").is_none());
     }
 }
 
@@ -44610,8 +46152,7 @@ mod derived_workspace_unread {
     /// believe the workspace is caught up while the derivation reads unread.
     #[intent_test_macros::daemon_test]
     async fn settle_race_new_message_in_gap_never_clears() {
-        use std::sync::Arc;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("park");
         let h = harness_with_park(Some(park.clone())).await;
         let last_a = seed_session(&h, "agent-a", &["user", "assistant"]).await;
         // Stored flag raised as the turn-end gate would have left it (seeded
@@ -44628,17 +46169,12 @@ mod derived_workspace_unread {
                 .agent_mark_seen_op(ws_id, AgentId::from("agent-a"), last_a)
                 .await
         });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(2)),
-            park.entered.notified(),
-        )
-        .await
-        .expect("settle reaches the attention write window");
+        park.wait_reached().await;
 
         // New unread session lands while the settle sits parked between its
         // probe (which saw "all seen") and its write.
         seed_session(&h, "agent-b", &["user", "assistant"]).await;
-        park.release.notify_one();
+        park.release();
 
         task.await.expect("join").expect("mark seen");
         // The atomic clear re-checked the derivation inside the write and
@@ -44842,9 +46378,8 @@ mod derived_workspace_unread {
     /// released into the attention-write park.
     #[intent_test_macros::daemon_test]
     async fn agent_retire_concurrent_unread_sessions_settle_exactly_once() {
-        use std::sync::Arc;
-        let entry = Arc::new(crate::runtime_config::SupervisePark::default());
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let entry = crate::runtime_config::SupervisePark::new("entry");
+        let park = crate::runtime_config::SupervisePark::new("park");
         let h = harness_with_parks(Some(park.clone()), Some(entry.clone())).await;
         seed_session(&h, "agent-a", &["user", "assistant"]).await;
         seed_session(&h, "agent-b", &["user", "assistant"]).await;
@@ -44869,27 +46404,17 @@ mod derived_workspace_unread {
         // entry: neither has probed yet, so neither can early-return on the
         // other's still-pending write.
         for _ in 0..2 {
-            tokio::time::timeout(
-                intentd_test_support::test_timeout(Duration::from_secs(10)),
-                entry.entered.notified(),
-            )
-            .await
-            .expect("retire reaches the settle entry");
+            entry.wait_reached().await;
         }
-        entry.release.notify_one();
-        entry.release.notify_one();
+        entry.release();
+        entry.release();
         // Both probes now see every session retired, so both settles reach
         // the attention-write window: neither has cleared yet.
         for _ in 0..2 {
-            tokio::time::timeout(
-                intentd_test_support::test_timeout(Duration::from_secs(10)),
-                park.entered.notified(),
-            )
-            .await
-            .expect("settle reaches the attention write window");
+            park.wait_reached().await;
         }
-        park.release.notify_one();
-        park.release.notify_one();
+        park.release();
+        park.release();
         for task in tasks {
             let res = task.await.expect("join").expect("retire");
             assert_eq!(res["success"], true);
@@ -45355,50 +46880,39 @@ mod idempotency_serialization {
 
     use super::TempDb;
     use crate::{with_idempotency, IdempotencyInflight};
+    use intentd_test_support::PausePoint;
 
-    /// A racing caller's observable checkpoints: `entered` fires
-    /// synchronously right before `with_idempotency` is called, `started`
-    /// fires from inside `op`, and `op` then parks until `release` opens.
+    /// A racing caller's observable checkpoints: it arrives at `entered`
+    /// (always open, so it only counts) right before `with_idempotency` is
+    /// called, and at `op` from inside `op`, which holds until the test
+    /// opens it.
     struct Race {
         store: Store,
         inflight: Arc<IdempotencyInflight>,
         calls: Arc<AtomicUsize>,
-        entered: tokio::sync::mpsc::UnboundedSender<()>,
-        started: tokio::sync::mpsc::UnboundedSender<()>,
-        release: tokio::sync::watch::Receiver<bool>,
+        entered: Arc<PausePoint>,
+        op: Arc<PausePoint>,
     }
 
     struct Checkpoints {
-        entered: tokio::sync::mpsc::UnboundedReceiver<()>,
-        started: tokio::sync::mpsc::UnboundedReceiver<()>,
-        release: tokio::sync::watch::Sender<bool>,
+        entered: Arc<PausePoint>,
+        op: Arc<PausePoint>,
     }
 
     fn race(store: Store) -> (Arc<Race>, Checkpoints) {
-        let (entered_tx, entered_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (started_tx, started_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let entered = PausePoint::new("idempotency caller entered");
+        entered.open();
+        let op = PausePoint::new("idempotent op");
         (
             Arc::new(Race {
                 store,
                 inflight: Arc::new(IdempotencyInflight::default()),
                 calls: Arc::new(AtomicUsize::new(0)),
-                entered: entered_tx,
-                started: started_tx,
-                release: release_rx,
+                entered: entered.clone(),
+                op: op.clone(),
             }),
-            Checkpoints {
-                entered: entered_rx,
-                started: started_rx,
-                release: release_tx,
-            },
+            Checkpoints { entered, op },
         )
-    }
-
-    async fn wait_open(mut release: tokio::sync::watch::Receiver<bool>) {
-        while !*release.borrow_and_update() {
-            release.changed().await.expect("release gate dropped");
-        }
     }
 
     impl Race {
@@ -45413,7 +46927,7 @@ mod idempotency_serialization {
             let key = key.to_string();
             tokio::spawn(async move {
                 let op_race = race.clone();
-                race.entered.send(()).expect("entered checkpoint");
+                race.entered.pause().await;
                 with_idempotency(
                     &race.inflight,
                     &race.store,
@@ -45422,8 +46936,7 @@ mod idempotency_serialization {
                     "test.op",
                     move || async move {
                         let n = op_race.calls.fetch_add(1, Ordering::SeqCst) + 1;
-                        op_race.started.send(()).expect("started checkpoint");
-                        wait_open(op_race.release.clone()).await;
+                        op_race.op.pause().await;
                         outcome(n)
                     },
                 )
@@ -45459,18 +46972,15 @@ mod idempotency_serialization {
     async fn concurrent_same_key_first_use_runs_op_once() {
         let tmp = TempDb::new();
         let store = Store::open(&tmp.path).await.expect("open store");
-        let (race, mut cp) = race(store.clone());
+        let (race, cp) = race(store.clone());
 
         let first = race.spawn("race-key", winner);
-        cp.entered.recv().await.expect("first entered");
-        cp.started.recv().await.expect("first op in flight");
+        cp.entered.wait_reached().await;
+        cp.op.wait_reached().await;
         let second = race.spawn("race-key", winner);
-        cp.entered
-            .recv()
-            .await
-            .expect("second caller entered while the first op is parked");
+        cp.entered.wait_reached().await;
         race.wait_holders("race-key", 2).await;
-        cp.release.send(true).expect("open gate");
+        cp.op.open();
 
         let first = first.await.expect("join").expect("first result");
         let second = second.await.expect("join").expect("second result");
@@ -45506,15 +47016,15 @@ mod idempotency_serialization {
 
         let tmp = TempDb::new();
         let store = Store::open(&tmp.path).await.expect("open store");
-        let (race, mut cp) = race(store.clone());
+        let (race, cp) = race(store.clone());
 
         let first = race.spawn("fail-key", fail_first);
-        cp.entered.recv().await.expect("first entered");
-        cp.started.recv().await.expect("first op in flight");
+        cp.entered.wait_reached().await;
+        cp.op.wait_reached().await;
         let second = race.spawn("fail-key", fail_first);
-        cp.entered.recv().await.expect("second entered");
+        cp.entered.wait_reached().await;
         race.wait_holders("fail-key", 2).await;
-        cp.release.send(true).expect("open gate");
+        cp.op.open();
 
         let first = first.await.expect("join");
         let second = second.await.expect("join");
@@ -45539,11 +47049,11 @@ mod idempotency_serialization {
     async fn unrelated_keys_do_not_serialize() {
         let tmp = TempDb::new();
         let store = Store::open(&tmp.path).await.expect("open store");
-        let (race, mut cp) = race(store.clone());
+        let (race, cp) = race(store.clone());
 
         let held = race.spawn("held-key", winner);
-        cp.entered.recv().await.expect("held entered");
-        cp.started.recv().await.expect("held op in flight");
+        cp.entered.wait_reached().await;
+        cp.op.wait_reached().await;
 
         let other = tokio::time::timeout(
             intentd_test_support::test_timeout(Duration::from_secs(30)),
@@ -45567,7 +47077,7 @@ mod idempotency_serialization {
             "the unrelated call never touched the held key"
         );
 
-        cp.release.send(true).expect("open gate");
+        cp.op.open();
         let held = held.await.expect("join").expect("held result");
         assert_eq!(held["call"], 1);
         assert!(race.inflight.is_empty());
@@ -45580,14 +47090,14 @@ mod idempotency_serialization {
     async fn cancelled_waiter_releases_hold_and_entry_is_pruned() {
         let tmp = TempDb::new();
         let store = Store::open(&tmp.path).await.expect("open store");
-        let (race, mut cp) = race(store);
+        let (race, cp) = race(store);
 
         let holder = race.spawn("k", winner);
-        cp.entered.recv().await.expect("holder entered");
-        cp.started.recv().await.expect("holder op in flight");
+        cp.entered.wait_reached().await;
+        cp.op.wait_reached().await;
 
         let waiter = race.spawn("k", winner);
-        cp.entered.recv().await.expect("waiter entered");
+        cp.entered.wait_reached().await;
         race.wait_holders("k", 2).await;
 
         waiter.abort();
@@ -45601,7 +47111,7 @@ mod idempotency_serialization {
             "the cancelled waiter no longer holds the key"
         );
 
-        cp.release.send(true).expect("open gate");
+        cp.op.open();
         let held = holder.await.expect("join").expect("holder result");
         assert_eq!(held["call"], 1);
         assert_eq!(race.calls.load(Ordering::SeqCst), 1, "op ran once");

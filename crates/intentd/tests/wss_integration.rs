@@ -3253,6 +3253,10 @@ fn assert_agent_list_projected_row(label: &str, row: &Value) {
 #[tokio::test]
 async fn wss_agent_subscribe_delta_rows_use_the_list_projection() {
     const BUDGET: usize = intent_core::AGENT_LIST_PREVIEW_BUDGET_BYTES;
+    // The completion report (uncapped on `agent.get`) is sized from the row
+    // budget so the detail row stays over it whatever the budget is; the
+    // list projection caps it to `BUDGET`.
+    const BIG: usize = intent_core::AGENT_LIST_ROW_BUDGET_BYTES;
     let srv = start(WsOptions::default()).await;
     srv.set_setting("model.defaultProvider", serde_json::json!("auggie"));
     let created_ws = wss_call(
@@ -3278,7 +3282,7 @@ async fn wss_agent_subscribe_delta_rows_use_the_list_projection() {
     let long_user = format!("user ask starts {}", "u".repeat(BUDGET * 4));
     let long_line = format!("final answer {}", "a".repeat(BUDGET * 4));
     let long_digest = format!("digest {}", "d".repeat(BUDGET * 4));
-    let long_report = format!("report {}", "r".repeat(BUDGET * 4));
+    let long_report = format!("report {}", "r".repeat(BIG));
     let user_frame = serde_json::json!({
         "jsonrpc": "2.0", "id": 3, "method": "agent.appendMessage",
         "params": {
@@ -6506,6 +6510,11 @@ impl SystemControl for BusyDaemonControl {
             device_kind: Some("macStudio".to_string()),
             hardware_model: Some("Mac Studio".to_string()),
             cpu_percent: 42.0,
+            load_average: Some(intent_transport::LoadAverage {
+                one: 1.42,
+                five: 1.18,
+                fifteen: 0.95,
+            }),
             memory_bytes: 104_857_600,
             child_processes: Some(9),
             child_memory_bytes: Some(2_684_354_560),
@@ -6528,6 +6537,7 @@ impl SystemControl for BusyDaemonControl {
             busy_agents: 2,
             idle_update_check: intent_transport::IdleUpdateCheckStatus::default(),
             remote_links: None,
+            workload_containment: None,
         }
     }
     fn host_environment(&self) -> intent_transport::HostEnvironment {
@@ -9441,7 +9451,7 @@ async fn wss_agent_set_model_provider_id_param() {
             .contains("agent.setModel: provider \"grok\" (Grok Build) is not enabled"),
         "availability rejection must name the target provider: {rejected}"
     );
-    srv.set_setting("providers.enabled", serde_json::json!({}));
+    srv.set_setting("providers.enabled", serde_json::Value::Null);
 
     // All rejections left the session untouched.
     let get_frame = format!(
@@ -10838,6 +10848,7 @@ async fn wss_providers_catalog_round_trip() {
             "grok",
             "antigravity",
             "cursor",
+            "dsh",
             "mock"
         ],
         "one row per registry entry, registry order: {resp}"
@@ -11007,6 +11018,27 @@ async fn wss_unsloth_status_and_stop_round_trip() {
         serde_json::json!({ "stopped": false }),
         "no AgentManager attached: unsloth.stop is a no-op: {resp}"
     );
+
+    let resp = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        r#"{"jsonrpc":"2.0","id":3,"method":"unsloth.stop","params":{"repoId":"unsloth/Qwen3-4B-GGUF"}}"#,
+    )
+    .await;
+    assert_eq!(
+        resp["result"],
+        serde_json::json!({ "stopped": false }),
+        "stopping one model with nothing running is a no-op: {resp}"
+    );
+
+    // A malformed repoId must not fall back to stopping every server.
+    let resp = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        r#"{"jsonrpc":"2.0","id":4,"method":"unsloth.stop","params":{"repoId":7}}"#,
+    )
+    .await;
+    assert_eq!(resp["error"]["code"], -32602, "non-string repoId: {resp}");
 
     srv.ws.stop().await;
 }
@@ -11857,7 +11889,18 @@ async fn wss_stats_get_usage_round_trip_with_seeded_store() {
         longest_run_ms: 5_000,
         lines_added: 12,
         lines_deleted: 3,
+        tool_calls: 9,
+        tool_calls_failed: 2,
+        total_run_ms: 8_000,
+        sub_agent_sessions_started: 1,
     };
+    srv.store
+        .set_setting(
+            "usageStats.activityTrackedSince",
+            "\"2026-01-01T00:00:00Z\"",
+        )
+        .await
+        .expect("seed tracked-since stamp");
     srv.store
         .add_usage_stats(
             &bucket_now,
@@ -11901,6 +11944,13 @@ async fn wss_stats_get_usage_round_trip_with_seeded_store() {
     assert_eq!(r["longestRunMs"], 5_000);
     assert_eq!(r["linesAdded"], 12);
     assert_eq!(r["linesDeleted"], 3);
+    // §5.36 activity counters ride the same wire result.
+    assert_eq!(r["toolCalls"], 9);
+    assert_eq!(r["toolCallsFailed"], 2);
+    assert_eq!(r["totalRunMs"], 8_000);
+    assert_eq!(r["subAgentSessions"], 1);
+    assert_eq!(r["byDay"], serde_json::json!([]), "24h has no byDay");
+    assert_eq!(r["activityTrackedSince"], "2026-01-01");
     let by_model = r["byModel"].as_array().expect("byModel");
     assert_eq!(by_model.len(), 1, "{resp}");
     assert_eq!(by_model[0]["model"], "Opus 4.8");
@@ -11970,6 +12020,15 @@ async fn wss_stats_get_usage_round_trip_with_seeded_store() {
         100,
         "{resp}"
     );
+    // byDay lists the current bucket's recorded local date.
+    let today = stamp(now, divergent_hour).date;
+    let by_day = resp["result"]["byDay"].as_array().expect("byDay");
+    let day = by_day
+        .iter()
+        .find(|d| d["date"] == today.as_str())
+        .expect("current day in byDay");
+    assert_eq!(day["inputTokens"], 100, "{resp}");
+    assert_eq!(day["runs"], 2);
 
     // Malformed params surface as -32602 over the wire.
     let frame =
@@ -15344,6 +15403,154 @@ async fn wss_git_agent_commit_in_registered_root_round_trip() {
     );
     assert_eq!(rev_parse_head(&nested), nested_head_after);
     assert_eq!(rev_parse_head(&repo), primary_head_before);
+
+    srv.ws.stop().await;
+}
+
+/// Over WSS, `git.agentCommit` refuses explicit `files` naming a registered
+/// git root inside the primary repo (even when the submodule's HEAD moved off
+/// the parent pin and dirty edits sit inside it), naming `gitRootId` in the
+/// error, while committing with that `gitRootId` and relative `files` succeeds.
+#[intent_test_macros::daemon_test]
+async fn wss_git_agent_commit_rejects_registered_root_in_files_and_accepts_git_root_id() {
+    let srv = start(WsOptions::default()).await;
+
+    let repo_dir = test_tempdir("intentd-wssrootguard-");
+    let repo = repo_dir.path().join("super");
+    let child_origin = repo_dir.path().join("child");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&child_origin).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .expect("run git")
+            .success();
+        assert!(ok, "git {args:?} failed");
+    };
+    let rev_parse_head = |dir: &std::path::Path| -> String {
+        String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .expect("rev-parse")
+                .stdout,
+        )
+        .expect("utf8")
+        .trim()
+        .to_string()
+    };
+    for dir in [&repo, &child_origin] {
+        git(dir, &["init", "-q"]);
+        git(dir, &["config", "user.name", "Test"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("seed.txt"), "seed\n").unwrap();
+        git(dir, &["add", "seed.txt"]);
+        git(dir, &["commit", "-q", "-m", "seed"]);
+    }
+    git(
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            child_origin.to_str().unwrap(),
+            "packages/sub",
+        ],
+    );
+    git(&repo, &["commit", "-q", "-m", "add submodule"]);
+
+    let sub = repo.join("packages/sub");
+    git(&sub, &["config", "user.name", "Test"]);
+    git(&sub, &["config", "user.email", "test@example.com"]);
+    git(&sub, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(sub.join("upstream.txt"), "upstream\n").unwrap();
+    git(&sub, &["add", "upstream.txt"]);
+    git(&sub, &["commit", "-q", "-m", "advance sub"]);
+    std::fs::write(sub.join("dirty.txt"), "edit inside sub\n").unwrap();
+
+    let create_frame = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"workspace.create","params":{{"title":"WSS rootGuard WS","worktreePath":"{}","path":"{}"}}}}"#,
+        repo.display(),
+        repo.display(),
+    );
+    let created = wss_call(srv.port, srv.cfg.clone(), &create_frame).await;
+    let ws_id = created["result"]["workspace"]["id"]
+        .as_str()
+        .expect("ws id")
+        .to_string();
+
+    let ts = now_iso();
+    let root = intent_core::WorkspaceGitRoot {
+        id: intent_core::WorkspaceGitRootId::new(),
+        workspace_id: WorkspaceId::from(ws_id.as_str()),
+        path: std::fs::canonicalize(&sub)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        source: intent_core::WorkspaceGitRootSource::Agent,
+        repo_owner: None,
+        repo_name: None,
+        registered_by_agent_ids: vec![intent_core::AgentId::from("agent-1")],
+        registered_commit_sha: None,
+        pr_number: None,
+        pr_url: None,
+        pr_status: None,
+        pull_requests: None,
+        created_at: ts.clone(),
+        updated_at: ts,
+    };
+    srv.store
+        .upsert_workspace_git_root(&root)
+        .await
+        .expect("register root");
+
+    let parent_head_before = rev_parse_head(&repo);
+    let sub_head_before = rev_parse_head(&sub);
+
+    let rejected = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"git.agentCommit","params":{{"workspaceId":"{ws_id}","message":"commit sub","files":["packages/sub"]}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(rejected["error"]["code"], -32603, "{rejected}");
+    let msg = rejected["error"]["data"]
+        .as_str()
+        .or_else(|| rejected["error"]["message"].as_str())
+        .unwrap_or_default();
+    assert!(msg.contains("packages/sub"), "names path: {rejected}");
+    assert!(
+        msg.contains(root.id.as_str()),
+        "names gitRootId: {rejected}"
+    );
+    assert!(msg.contains("gitRootId"), "advises gitRootId: {rejected}");
+    assert_eq!(rev_parse_head(&repo), parent_head_before);
+    assert_eq!(rev_parse_head(&sub), sub_head_before);
+
+    let committed = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"git.agentCommit","params":{{"workspaceId":"{ws_id}","message":"commit inside sub","files":["dirty.txt"],"gitRootId":"{}"}}}}"#,
+            root.id.as_str()
+        ),
+    )
+    .await;
+    assert_eq!(committed["result"]["ok"], true, "{committed}");
+    assert_eq!(
+        committed["result"]["files"],
+        serde_json::json!(["dirty.txt"])
+    );
+    assert_eq!(rev_parse_head(&repo), parent_head_before);
+    assert_ne!(rev_parse_head(&sub), sub_head_before);
 
     srv.ws.stop().await;
 }
@@ -21240,26 +21447,23 @@ async fn wss_workspace_import_lifecycle() {
         let mut child = intentd_test_support::GuardedChild::spawn(&mut cmd).unwrap();
         #[cfg(unix)]
         let status = child
-            .wait_with_timeout(common::test_timeout(std::time::Duration::from_secs(180)))
+            .wait_with_timeout(intentd_test_support::TEST_BUDGET)
             .unwrap()
-            .expect("isolated import test timed out");
+            .unwrap_or_else(|| common::nested_run_timed_out(TEST, &log_path));
         #[cfg(not(unix))]
         let mut child = common::DaemonGuard::process_only(cmd.spawn().unwrap());
         #[cfg(not(unix))]
-        let status = tokio::time::timeout(
-            common::test_timeout(std::time::Duration::from_secs(180)),
-            async {
-                loop {
-                    if let Some(status) = child.child_mut().try_wait().unwrap() {
-                        break status;
-                    }
-                    // timing-guard: poll the owned test child's exit within the bounded wait.
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let status = tokio::time::timeout(intentd_test_support::TEST_BUDGET, async {
+            loop {
+                if let Some(status) = child.child_mut().try_wait().unwrap() {
+                    break status;
                 }
-            },
-        )
+                // timing-guard: poll the owned test child's exit within the bounded wait.
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
         .await
-        .expect("isolated import test timed out");
+        .unwrap_or_else(|_| common::nested_run_timed_out(TEST, &log_path));
         assert!(
             status.success(),
             "{TEST}: {}",
@@ -23223,6 +23427,7 @@ impl SystemControl for WatchHealthControl {
             device_kind: None,
             hardware_model: None,
             cpu_percent: 0.0,
+            load_average: None,
             memory_bytes: 0,
             child_processes: None,
             child_memory_bytes: None,
@@ -23245,6 +23450,7 @@ impl SystemControl for WatchHealthControl {
             busy_agents: 0,
             idle_update_check: intent_transport::IdleUpdateCheckStatus::default(),
             remote_links: None,
+            workload_containment: None,
         }
     }
     fn host_environment(&self) -> intent_transport::HostEnvironment {

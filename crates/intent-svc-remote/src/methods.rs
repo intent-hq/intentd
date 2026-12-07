@@ -9,6 +9,7 @@
 
 use serde_json::{json, Map, Value};
 
+use intent_core::machine_load::RowLoad;
 use intent_core::machine_order::MachineOrderKey;
 use intent_core::machines::{ExposedMachine, RemoteMachineState};
 use intent_core::nodes::NodeCounter;
@@ -16,10 +17,10 @@ use intent_core::{now_iso, AgentId, Error, ExecutorCredentialId, Result};
 use intent_services::feature_api::Services;
 
 use crate::connect::{connect, ConnectFailure, Connected};
-use crate::connector::Shared;
 use crate::lease::{new_owner, probe_hello, record_new_lease, HeadLease};
 use crate::machine::MachineTarget;
-use crate::{RemoteFeature, RemoteNode};
+use crate::{Node, RemoteFeature};
+use intent_node_connections::LinkView;
 
 /// Longest id, name, credential id or route, in UTF-8 bytes.
 const MAX_TEXT_BYTES: usize = 256;
@@ -28,8 +29,8 @@ const MAX_HOSTS: usize = 32;
 
 /// `RemoteMachine` on the wire. `live` is the machine's connector, when one
 /// runs: it overlays `connected` and counts this backend's live agents.
-pub(crate) fn machine_json(row: &ExposedMachine, live: Option<&Shared>) -> Value {
-    let connected = live.is_some_and(Shared::is_connected);
+pub(crate) fn machine_json(row: &ExposedMachine, live: Option<&dyn LinkView>) -> Value {
+    let connected = live.is_some_and(LinkView::is_connected);
     let state = if connected {
         RemoteMachineState::Connected
     } else {
@@ -47,10 +48,13 @@ pub(crate) fn machine_json(row: &ExposedMachine, live: Option<&Shared>) -> Value
         machine.insert("tcAddress".into(), json!(tc_address));
     }
     machine.insert("fingerprint".into(), json!(row.fingerprint));
-    machine.insert("state".into(), json!(state));
+    // Keep legacy `"disconnected"` on desktop-facing `RemoteMachine` payloads
+    // so older desktop builds do not drop standby rows; `remoteMachines.models`
+    // emits `"standby"` directly.
+    machine.insert("state".into(), json!(state.legacy_wire_str()));
     machine.insert(
         "runningAgents".into(),
-        json!(live.map_or(0, |shared| shared.agents.live_count())),
+        json!(live.map_or(0, LinkView::live_agents)),
     );
     if let Some(capabilities) = &row.capabilities {
         machine.insert("capabilities".into(), json!(capabilities));
@@ -78,7 +82,11 @@ pub(crate) fn machine_json(row: &ExposedMachine, live: Option<&Shared>) -> Value
 
 /// Publish a machine row change: `cloudMachine:changed` for a cloud machine
 /// (never `remoteMachine:changed`), else `remoteMachine:changed`.
-pub(crate) async fn publish_machine(svc: &Services, row: &ExposedMachine, live: Option<&Shared>) {
+pub(crate) async fn publish_machine(
+    svc: &Services,
+    row: &ExposedMachine,
+    live: Option<&dyn LinkView>,
+) {
     let machine = machine_json(row, live);
     if row.is_cloud() {
         svc.publish_cloud_machine_changed(
@@ -139,6 +147,7 @@ pub(crate) async fn call(
         "models" => models(feature, svc, &params).await,
         "order" => crate::order::order(svc).await,
         "setOrder" => crate::order::set_order(svc, &params).await,
+        "setStrategy" => crate::order::set_strategy(svc, &params).await,
         "add" => add(feature, svc, &params).await,
         "claim" => crate::claim::claim(feature, svc, &params).await,
         "remove" => remove(feature, svc, &params).await,
@@ -197,7 +206,7 @@ async fn list(feature: &RemoteFeature, svc: &Services) -> Result<Value> {
         .iter()
         .map(|row| {
             let live = feature.running_node(&row.id);
-            machine_json(row, live.as_ref().map(RemoteNode::shared_ref))
+            machine_json(row, live.as_ref().map(|node| node.view()))
         })
         .collect();
     Ok(json!({ "machines": machines }))
@@ -252,12 +261,9 @@ async fn models(feature: &RemoteFeature, svc: &Services, params: &Value) -> Resu
                     continue;
                 };
                 let live = feature.running_node(&row.id);
-                if let Some(mut machine) = machine_models_json(
-                    row,
-                    live.as_ref().map(RemoteNode::shared_ref),
-                    provider,
-                    model,
-                ) {
+                if let Some(mut machine) =
+                    machine_models_json(row, live.as_ref().map(|node| node.view()), provider, model)
+                {
                     machine["kind"] = json!("machine");
                     machine["rank"] = json!(rank);
                     machines.push(machine);
@@ -286,7 +292,7 @@ async fn models(feature: &RemoteFeature, svc: &Services, params: &Value) -> Resu
                             .is_some_and(|cloud| &cloud.cloud_machine_id == cloud_machine_id)
                     })
                     .filter_map(|row| feature.running_node(&row.id))
-                    .map(|node| node.shared_ref().agents.live_count())
+                    .map(|node| node.live_agents())
                     .sum();
                 let state = if entry.state == crate::cloud::config::ProviderState::Ready {
                     RemoteMachineState::Connected
@@ -305,19 +311,92 @@ async fn models(feature: &RemoteFeature, svc: &Services, params: &Value) -> Resu
             }
         }
     }
-    Ok(json!({ "machines": machines }))
+    let mut result = json!({ "machines": machines });
+    if let Some(local) = local_load(svc) {
+        result["local"] = local;
+    }
+    Ok(result)
+}
+
+/// `MachineLoad`: running agents against the agent cap, and the host's CPU
+/// and memory when known.
+fn load_json(
+    running_agents: u32,
+    agent_cap: u32,
+    resources: Option<intent_core::node_link::HostResources>,
+) -> Value {
+    let mut load = json!({ "runningAgents": running_agents, "agentCap": agent_cap });
+    if let Some(resources) = resources {
+        if let Some(cpu) = resources.cpu_percent {
+            load["cpuPercent"] = json!(cpu);
+        }
+        load["memoryUsedBytes"] = json!(resources.memory_used_bytes);
+        load["memoryTotalBytes"] = json!(resources.memory_total_bytes);
+        if let Some(average) = resources.load_average_percent {
+            load["loadAveragePercent"] = json!(average);
+        }
+    }
+    load
+}
+
+/// This backend's own load from its process registry, while it runs agents
+/// itself: `None` in orchestrator mode or without an agent manager.
+fn local_load(svc: &Services) -> Option<Value> {
+    let load = local_row_load(svc)?;
+    Some(load_json(
+        load.running_agents,
+        load.agent_cap,
+        load.resources,
+    ))
+}
+
+/// "This computer"'s load: its process registry and host sample. `None` in
+/// orchestrator mode or without an agent manager.
+pub(crate) fn local_row_load(svc: &Services) -> Option<RowLoad> {
+    if svc.orchestrator_mode() {
+        return None;
+    }
+    let manager = svc.agent_manager()?;
+    let registry = manager.registry();
+    Some(RowLoad {
+        running_agents: u32::try_from(registry.size()).unwrap_or(u32::MAX),
+        reclaimable_agents: 0,
+        agent_cap: u32::try_from(registry.cap()).unwrap_or(u32::MAX),
+        resources: intent_services::host_resources::sample_host(),
+    })
+}
+
+/// An exposed machine's load from its report, while it is connected and
+/// pushes its load (the report has `resources`), as `MachineModels.load`;
+/// the running count raised to this backend's agents attached there since.
+/// `None` otherwise: its load is unknown.
+pub(crate) fn machine_row_load(row: &ExposedMachine, live: Option<&Node>) -> Option<RowLoad> {
+    let node = live.filter(|node| node.view().is_connected())?;
+    let caps = row
+        .capabilities
+        .as_ref()
+        .filter(|caps| caps.resources.is_some())?;
+    let attached = u32::try_from(node.running()).unwrap_or(u32::MAX);
+    Some(RowLoad {
+        running_agents: caps.capacity.running_agents.max(attached),
+        reclaimable_agents: caps.capacity.reclaimable_agents,
+        agent_cap: caps.capacity.agent_cap,
+        resources: caps.resources,
+    })
 }
 
 /// One `MachineModels` row, or `None` when a `provider` or `model` filter
-/// leaves it no provider. Never carries routes, the pin, the capacity or
-/// the link protocol.
+/// leaves it no provider. Never carries routes, the pin, the memory figures
+/// or the link protocol; `load` only while the machine is connected and
+/// pushes its load.
 fn machine_models_json(
     row: &ExposedMachine,
-    live: Option<&Shared>,
+    live: Option<&dyn LinkView>,
     provider: Option<&str>,
     model: Option<&str>,
 ) -> Option<Value> {
-    let state = if live.is_some_and(Shared::is_connected) {
+    let connected = live.is_some_and(LinkView::is_connected);
+    let state = if connected {
         RemoteMachineState::Connected
     } else {
         row.state
@@ -329,12 +408,16 @@ fn machine_models_json(
         .filter(|entry| provider.is_none_or(|id| entry.id == id))
         .filter(|entry| model.is_none_or(|model| entry.models.iter().any(|m| m == model)))
         .map(|entry| {
-            json!({
+            let mut value = json!({
                 "id": entry.id,
                 "status": entry.status,
                 "models": entry.models,
                 "modelsStale": entry.models_stale,
-            })
+            });
+            if !entry.model_labels.is_empty() {
+                value["modelLabels"] = json!(entry.model_labels);
+            }
+            value
         })
         .collect();
     if providers.is_empty() && (provider.is_some() || model.is_some()) {
@@ -355,8 +438,25 @@ fn machine_models_json(
     }
     machine.insert(
         "runningAgents".into(),
-        json!(live.map_or(0, |shared| shared.agents.live_count())),
+        json!(live.map_or(0, LinkView::live_agents)),
     );
+    // Only a machine that pushes its load keeps `capacity` current; it is
+    // the one that sends `resources`. An older one's count can be an hour
+    // old, so it gets no `load`.
+    if let Some(caps) = row
+        .capabilities
+        .as_ref()
+        .filter(|caps| connected && caps.resources.is_some())
+    {
+        machine.insert(
+            "load".into(),
+            load_json(
+                caps.capacity.running_agents,
+                caps.capacity.agent_cap,
+                caps.resources,
+            ),
+        );
+    }
     machine.insert("providers".into(), Value::Array(providers));
     if let Some(disabled) = row
         .capabilities
@@ -523,9 +623,13 @@ pub(crate) async fn add_machine(
     // routes: keep its live lease and offer that lease's next generation, as
     // the connector would, since the machine refuses one it already saw.
     let kept = if previous.is_some() && !replacing_credential {
-        HeadLease::open(store.clone(), &params.machine_id)
-            .await
-            .ok()
+        HeadLease::open(
+            store.clone(),
+            &params.machine_id,
+            crate::lease::ownership(store, &feature.tuning()),
+        )
+        .await
+        .ok()
     } else {
         None
     };
@@ -543,7 +647,7 @@ pub(crate) async fn add_machine(
     let probed = connect(&target, &feature.tuning().connect, None, || {
         let kept = kept.clone();
         let next = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        let fresh = probe_hello(&owner, NodeCounter(next));
+        let fresh = probe_hello(&owner, NodeCounter(next), feature.head_session());
         async move {
             match kept {
                 Some(lease) => lease.next_hello(acked).await,
@@ -558,7 +662,7 @@ pub(crate) async fn add_machine(
         // A saved machine that is now an orchestrator is removed.
         ConnectFailure::Orchestrator => {
             if let Some(token) = &stored_token {
-                forget_orchestrator(Some(svc.clone()), params.machine_id.clone(), token.clone());
+                forget_orchestrator(svc.clone(), params.machine_id.clone(), token.clone());
             }
             ConnectFailure::Orchestrator
         }
@@ -599,7 +703,7 @@ pub(crate) async fn add_machine(
         platform: Some(welcome.capabilities.platform),
         capabilities: Some(welcome.capabilities.clone()),
         observed_at: Some(welcome.capabilities.observed_at.clone()),
-        state: RemoteMachineState::Disconnected,
+        state: RemoteMachineState::Standby,
         added_at: previous
             .as_ref()
             .map_or_else(|| now.clone(), |row| row.added_at.clone()),
@@ -639,9 +743,9 @@ pub(crate) async fn add_machine(
     let mut accepted = target;
     accepted.hosts.clone_from(&row.hosts);
     accepted.tc_address.clone_from(&row.tc_address);
-    node.shared_ref().set_target(accepted);
-    let machine = machine_json(&row, Some(node.shared_ref()));
-    publish_machine(svc, &row, Some(node.shared_ref())).await;
+    node.set_target(accepted);
+    let machine = machine_json(&row, Some(node.view()));
+    publish_machine(svc, &row, Some(node.view())).await;
     if !row.is_cloud() {
         crate::order::publish(svc).await;
     }
@@ -709,7 +813,7 @@ async fn remove(feature: &RemoteFeature, svc: &Services, params: &Value) -> Resu
         node.shutdown();
     }
     let mut result = json!({ "ok": true });
-    if let Some(credential) = forget(svc, &machine_id).await? {
+    if let Some(credential) = forget(svc, &machine_id, None).await? {
         result["credentialId"] = json!(credential);
     }
     Ok(result)
@@ -717,10 +821,29 @@ async fn remove(feature: &RemoteFeature, svc: &Services, params: &Value) -> Resu
 
 /// Forget exposed machine `machine_id`: its final stop and home stop
 /// records, token and leases, then its row (last, so a failure leaves a row
-/// to remove again), then announce the removal and drop its order entry. The
-/// removed credential's id, if any.
-async fn forget(svc: &Services, machine_id: &str) -> Result<Option<ExecutorCredentialId>> {
+/// to remove again), then announce the removal (with `reason`, when the
+/// backend removed it on its own) and drop its order entry. The removed
+/// credential's id, if any.
+pub(crate) async fn forget(
+    svc: &Services,
+    machine_id: &str,
+    reason: Option<&str>,
+) -> Result<Option<ExecutorCredentialId>> {
     let store = svc.store();
+    let orchestrator = reason == Some(ORCHESTRATOR_REASON);
+    if orchestrator {
+        // Its homes are detached first, durably, not after the link-loss
+        // grace: the connector that would time that grace stops, and a home
+        // left attached to a forgotten machine could not move (a move first
+        // asks an attached home for a last push). A move away from it rolls
+        // back to detached. A restart during the cleanup below leaves no
+        // home attached. Nothing is deleted; the orchestrator runs no home
+        // stop, so the checkout stays on its disk.
+        store
+            .detach_orchestrator_homes(machine_id, &intent_core::now_iso())
+            .await?;
+        crate::home_state::publish_homes_of(svc, machine_id).await;
+    }
     // The machine is forgotten: no connector will resend a final stop it
     // did not acknowledge (it was revoked), so their records go too.
     let head_id = store.daemon_id().await?;
@@ -739,9 +862,19 @@ async fn forget(svc: &Services, machine_id: &str) -> Result<Option<ExecutorCrede
     store.delete_home_stops_on_machine(machine_id).await?;
     svc.delete_remote_machine_token(machine_id).await?;
     store.end_machine_leases(machine_id, &head_id).await?;
-    let credential = store.remove_exposed_machine(machine_id).await?;
-    svc.publish_remote_machine_changed(json!({ "machineId": machine_id, "removed": true }))
-        .await;
+    let credential = if orchestrator {
+        // Its homes are detached again in the row's deletion.
+        store
+            .remove_orchestrator_machine(machine_id, &intent_core::now_iso())
+            .await?
+    } else {
+        store.remove_exposed_machine(machine_id).await?
+    };
+    let mut removed = json!({ "machineId": machine_id, "removed": true });
+    if let Some(reason) = reason {
+        removed["reason"] = json!(reason);
+    }
+    svc.publish_remote_machine_changed(removed).await;
     crate::order::forget(
         svc,
         &MachineOrderKey::Machine {
@@ -752,6 +885,10 @@ async fn forget(svc: &Services, machine_id: &str) -> Result<Option<ExecutorCrede
     Ok(credential)
 }
 
+/// The `remoteMachine:changed` removal `reason` for a machine that is now an
+/// orchestrator.
+const ORCHESTRATOR_REASON: &str = "orchestrator";
+
 /// Remove exposed machine `machine_id` in the background after it refused a
 /// bind because it now runs as an orchestrator (nodes.md "Orchestrator
 /// mode"). Only while the stored token is still `refused` (or already
@@ -759,10 +896,7 @@ async fn forget(svc: &Services, machine_id: &str) -> Result<Option<ExecutorCrede
 /// is kept. Its agents end; an orchestrator runs none. A store failure is
 /// retried with backoff until the removal succeeds or no longer applies;
 /// the connector stops only then.
-pub(crate) fn forget_orchestrator(svc: Option<Services>, machine_id: String, refused: String) {
-    let Some(svc) = svc else {
-        return;
-    };
+pub(crate) fn forget_orchestrator(svc: Services, machine_id: String, refused: String) {
     tokio::spawn(async move {
         use crate::RemoteServicesExt as _;
         let Some(feature) = svc.remote_feature() else {
@@ -806,14 +940,14 @@ async fn forget_orchestrator_once(
         return Ok(());
     }
     if let Some(node) = feature.running_node(machine_id) {
-        node.shared_ref().drop_stops();
-        node.shared_ref().agents.end_all(&format!(
+        node.drop_stops();
+        node.end_all_agents(&format!(
             "{}: {} is now an orchestrator and no longer runs agents for other backends",
             crate::connect::MACHINE_ORCHESTRATOR,
             row.name
         ));
     }
-    forget(svc, machine_id).await?;
+    forget(svc, machine_id, Some(ORCHESTRATOR_REASON)).await?;
     if let Some(node) = feature.take_node(machine_id) {
         node.shutdown();
     }
@@ -836,8 +970,8 @@ pub(crate) async fn recover_survivors(
     feature: &RemoteFeature,
     svc: &Services,
     row: &ExposedMachine,
-    unbound: Option<RemoteNode>,
-) -> Result<Option<RemoteNode>> {
+    unbound: Option<Node>,
+) -> Result<Option<Node>> {
     let store = svc.store();
     let head_id = store.daemon_id().await?;
     let mut recorded = 0;
@@ -902,7 +1036,7 @@ fn survivors_unknown(name: &str, recorded: usize, attempts: &Value) -> Error {
 /// stops still queued and resent. A revoked credential needs no stops.
 pub(crate) async fn deliver_stops(
     feature: &RemoteFeature,
-    node: &RemoteNode,
+    node: &Node,
     agents: &[AgentId],
     name: &str,
 ) -> Result<()> {
@@ -925,15 +1059,14 @@ pub(crate) async fn deliver_stops(
     let wait_until = if unreachable {
         tokio::time::Instant::now()
     } else {
-        started + node.shared_ref().remove_budget()
+        started + node.remove_budget()
     };
     // The agents' stops and their script runs' stops are awaited together,
     // within the same budget: every script stop is sent before any wait, and
     // an unacknowledged script stop leaves its agent unconfirmed.
-    let shared = node.shared();
     let (mut unconfirmed, scripts_unacked) = tokio::join!(
         node.wait_stops(agents, wait_until),
-        shared.end_agents_machine_runs(
+        node.end_agents_machine_runs(
             agents,
             wait_until,
             "remote-script-lost: the machine was removed",
@@ -990,5 +1123,5 @@ async fn refresh(feature: &RemoteFeature, svc: &Services, params: &Value) -> Res
         .get_exposed_machine(&machine_id)
         .await?
         .ok_or_else(|| not_found(&machine_id))?;
-    Ok(json!({ "machine": machine_json(&row, Some(node.shared_ref())) }))
+    Ok(json!({ "machine": machine_json(&row, Some(node.view())) }))
 }

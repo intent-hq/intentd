@@ -45,6 +45,10 @@ mod avatars;
 mod creation;
 mod discussions;
 mod observation;
+mod project_create;
+pub use project_create::{
+    GitlabNamespace, GitlabNamespaceKind, GitlabProjectVisibility, PROJECT_PATH_TAKEN,
+};
 mod search;
 
 const MAX_PAGES: u32 = 100;
@@ -126,10 +130,24 @@ impl GitlabCredentialRequest<'_> {
     /// Refuses other endpoints, malformed project paths and all writes.
     pub fn checkout_project(self) -> Result<Option<String>> {
         if self.writing {
-            return Err(Error::AdmissionRetired);
+            // The one admitted write: the provider-built project create.
+            return if self.path == "projects" && self.provenance.is_project_create() {
+                Ok(None)
+            } else {
+                Err(Error::AdmissionRetired)
+            };
         }
-        if self.path == "projects" {
+        // `user` is the personal namespace of `checkout.namespaces`.
+        if self.path == "projects" || self.path == "namespaces" || self.path == "user" {
             return Ok(None);
+        }
+        if let Some(namespace) = self.path.strip_prefix("namespaces/") {
+            // One encoded namespace path (`team%2Fsub`), never a sub-resource.
+            return if !namespace.is_empty() && !namespace.contains('/') {
+                Ok(None)
+            } else {
+                Err(Error::AdmissionRetired)
+            };
         }
         let rest = self
             .path
@@ -182,6 +200,11 @@ impl GitlabCredentialRequest<'_> {
     }
 }
 
+/// Wall-clock source for quota deadlines. `Retry-After` is relative, so it is
+/// resolved against this clock; a caller that drives its own explicit time
+/// injects the same time here so both sides agree on one clock.
+pub type WallClock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
 /// One injected connection scope. HTTP pools contain no persistent auth header.
 pub struct GitLabSourceControl {
     client: reqwest::Client,
@@ -190,6 +213,7 @@ pub struct GitLabSourceControl {
     credentials: Arc<dyn GitlabRequestCredentials>,
     rate_limit: RwLock<RateLimitStatus>,
     pagination_scope: String,
+    clock: WallClock,
 }
 
 impl GitLabSourceControl {
@@ -216,6 +240,7 @@ impl GitLabSourceControl {
             credentials,
             rate_limit: RwLock::default(),
             pagination_scope: String::new(),
+            clock: Arc::new(SystemTime::now),
         })
     }
 
@@ -224,6 +249,14 @@ impl GitLabSourceControl {
     #[must_use]
     pub fn with_pagination_scope(mut self, scope: String) -> Self {
         self.pagination_scope = scope;
+        self
+    }
+
+    /// Resolve quota deadlines (`Retry-After`, active-window checks) against
+    /// `clock` instead of the system wall clock.
+    #[must_use]
+    pub fn with_clock(mut self, clock: WallClock) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -326,7 +359,7 @@ impl GitLabSourceControl {
 
     fn observe_rate_limit(&self, headers: &HeaderMap, throttled: bool) {
         let header_number = |name: &str| headers.get(name)?.to_str().ok()?.parse::<u64>().ok();
-        let now = SystemTime::now()
+        let now = (self.clock)()
             .duration_since(UNIX_EPOCH)
             .ok()
             .map(|t| t.as_secs());
@@ -366,6 +399,36 @@ impl GitLabSourceControl {
         }
     }
 
+    /// The binding a page cursor carries: instance, pagination scope, path,
+    /// query and page size.
+    fn page_cursor_scope(
+        &self,
+        path: &str,
+        query: &[(String, String)],
+        limit: u8,
+    ) -> Result<String> {
+        Ok(serde_json::to_string(&(
+            self.descriptor.instance().as_str(),
+            &self.pagination_scope,
+            path,
+            query,
+            limit,
+        ))?)
+    }
+
+    /// An opaque cursor for page `number` of `path`, bound like the cursors
+    /// [`Self::page_scoped`] returns.
+    fn page_cursor(
+        &self,
+        path: &str,
+        query: &[(String, String)],
+        limit: u8,
+        number: u32,
+    ) -> Result<String> {
+        let scope = self.page_cursor_scope(path, query, limit.clamp(1, 100))?;
+        Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&scope, number))?))
+    }
+
     async fn page_for(
         &self,
         path: &str,
@@ -384,13 +447,7 @@ impl GitLabSourceControl {
         request_scope: RequestScope<'_>,
     ) -> Result<Page<Value>> {
         let limit = page.limit.clamp(1, 100);
-        let scope = serde_json::to_string(&(
-            self.descriptor.instance().as_str(),
-            &self.pagination_scope,
-            path,
-            &query,
-            limit,
-        ))?;
+        let scope = self.page_cursor_scope(path, &query, limit)?;
         let current = match page.cursor {
             None => 1,
             Some(cursor) => {
@@ -1481,5 +1538,23 @@ mod tests {
         assert_eq!(job_state(&job).unwrap(), CheckState::Skipped);
         let optional = json!({"name": "lint", "status": "failed", "allow_failure": true});
         assert_eq!(job_state(&optional).unwrap(), CheckState::Neutral);
+    }
+
+    #[test]
+    fn credential_backoff_resolves_quota_reset_against_the_given_clock() {
+        // Far from the real clock: a wall-clock read would give no backoff
+        // (reset long past) or a decades-long one, never exactly 30 s.
+        let fixed = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let mut headers = HeaderMap::new();
+        headers.insert("ratelimit-remaining", "0".parse().unwrap());
+        headers.insert("ratelimit-reset", "2000000030".parse().unwrap());
+        let before = std::time::Instant::now();
+        let observation = GitlabResponseObservation::from_headers(200, &headers, fixed);
+        let after = std::time::Instant::now();
+        let until = observation
+            .backoff_until
+            .expect("exhausted quota backs off");
+        let window = Duration::from_secs(30);
+        assert!(before + window <= until && until <= after + window);
     }
 }

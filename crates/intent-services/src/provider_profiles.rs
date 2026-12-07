@@ -58,7 +58,7 @@ pub(crate) const PROFILES_FILE: &str = "provider-profiles.json";
 /// The only metadata file version this daemon reads or writes.
 const FILE_VERSION: u32 = 1;
 /// Canonical base provider ids that advertise `supportsProfiles: true`.
-pub(crate) const PROFILE_BASE_PROVIDERS: &[&str] = intent_providers::PROFILE_BASE_PROVIDERS;
+pub(crate) use intent_providers::PROFILE_BASE_PROVIDERS;
 /// Separator between a base provider id and a profile id in a reference.
 pub(crate) const REF_SEPARATOR: char = intent_providers::PROFILE_REF_SEPARATOR;
 /// `agent_session.metadata` key holding the profile `settingsFingerprint`
@@ -257,7 +257,8 @@ pub(crate) const DEFAULT_NAME: &str = "Default";
 #[serde(rename_all = "camelCase")]
 struct ProfilesFile {
     version: u32,
-    profiles: Vec<ProfileMeta>,
+    /// Raw rows: a base this daemon does not know is kept as written.
+    profiles: Vec<Value>,
     /// Default configuration overrides; omitted when none is saved, so the
     /// steady-state file keeps its original shape. An older daemon ignores
     /// it and drops it on its next write.
@@ -266,6 +267,23 @@ struct ProfilesFile {
     /// Ids whose secret may exist without metadata (see module docs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_env_cleanup: Vec<String>,
+}
+
+/// A profile whose base this daemon does not know (a newer daemon's). It is
+/// never loaded, but every write keeps it unchanged and its id stays taken,
+/// so it is back after an upgrade.
+#[derive(Debug, Clone)]
+struct SkippedProfile {
+    id: String,
+    raw: Value,
+}
+
+/// [`ProfilesFile`] split into loaded and skipped profiles.
+struct ParsedFile {
+    profiles: Vec<ProfileMeta>,
+    skipped: Vec<SkippedProfile>,
+    defaults: Defaults,
+    pending: Vec<String>,
 }
 
 /// One saved environment entry. Deliberately not `Debug`: it carries values.
@@ -460,26 +478,34 @@ pub(crate) fn parse_env_writes(env: &Value) -> Result<Vec<EnvWrite>> {
         .collect()
 }
 
-/// Keys Intent writes into provider launches as session wiring, built from the
-/// same constants the launch code injects with: git commit identity and the
-/// credential-helper `GIT_CONFIG_PARAMETERS` (every provider), and the Codex
-/// permission mode. A profile cannot set or unset them.
-fn launch_wired_keys(base_provider: &str) -> impl Iterator<Item = &'static str> {
+/// Keys Intent writes into every provider launch as session wiring, built from
+/// the same constants the launch code injects with: git commit identity and
+/// the credential-helper `GIT_CONFIG_PARAMETERS`. A profile cannot set or unset
+/// them. A key one base alone writes belongs in its `ProfileSpec::reserved_keys`.
+fn launch_wired_keys() -> impl Iterator<Item = &'static str> {
     intent_git::identity::GIT_IDENTITY_ENV_VARS
         .into_iter()
         .chain([intent_git::auth::GIT_CONFIG_PARAMETERS_ENV])
-        .chain((base_provider == "codex").then_some(intent_providers::CODEX_INITIAL_AGENT_MODE_ENV))
 }
 
 /// Why a key is reserved, or `None` when the key may be saved.
 pub(crate) fn reserved_key_reason(key: &str, base_provider: &str) -> Option<String> {
     let upper = key.to_ascii_uppercase();
     let lower = key.to_ascii_lowercase();
-    let account_var = if base_provider == "claude-code" {
-        "CLAUDE_CONFIG_DIR"
-    } else {
-        "CODEX_HOME"
-    };
+    let spec = intent_providers::profile_spec(base_provider);
+    let account_hint = spec
+        .and_then(|spec| spec.account_dir_keys.first())
+        .map_or_else(
+            || "a profile does not select an account through it".to_owned(),
+            |var| format!("use {var} to select an account"),
+        );
+    if let Some((_, why)) = spec
+        .into_iter()
+        .flat_map(|spec| spec.reserved_keys.iter())
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+    {
+        return Some(format!("{key} is reserved: {why}"));
+    }
     let reason = match upper.as_str() {
         "PATH" => "Intent rewrites PATH at launch with the enhanced executable path".to_string(),
         "CODEX_PATH" | "CLAUDE_CODE_EXECUTABLE" => {
@@ -487,10 +513,10 @@ pub(crate) fn reserved_key_reason(key: &str, base_provider: &str) -> Option<Stri
         }
         "CODEX_CONFIG" => "Intent sets the enforced Codex policy after every env merge".to_string(),
         "NODE_OPTIONS" => "Intent composes the adapter memory cap in NODE_OPTIONS".to_string(),
-        "HOME" | "USERPROFILE" => format!(
-            "Intent reads {upper} to find the shared installation; use {account_var} to select an account"
-        ),
-        _ if launch_wired_keys(base_provider).any(|k| k.eq_ignore_ascii_case(key)) => {
+        "HOME" | "USERPROFILE" => {
+            format!("Intent reads {upper} to find the shared installation; {account_hint}")
+        }
+        _ if launch_wired_keys().any(|k| k.eq_ignore_ascii_case(key)) => {
             "Intent sets this at launch (session wiring and commit identity)".to_string()
         }
         _ if upper.starts_with("INTENT_") || upper.starts_with("INTENTD_") => {
@@ -517,8 +543,8 @@ fn is_valid_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
-/// Whether `key` names an account folder (`CLAUDE_CONFIG_DIR` or
-/// `CODEX_HOME`, ignoring ASCII case). Reads return these values unmasked:
+/// Whether `key` names an account folder of any profile base (its
+/// `ProfileSpec::account_dir_keys`, ignoring ASCII case). Reads return these values unmasked:
 /// a folder path is not a credential. Launch-log redaction still covers
 /// them through `ProfileEnv::secret_values`.
 fn is_folder_path_key(key: &str) -> bool {
@@ -587,11 +613,15 @@ pub(crate) fn expand_account_dir(key: &str, value: &str, home: Option<&Path>) ->
 }
 
 /// The daemon user's home directory, as the installed-CLI context resolves
-/// it for the Default configuration (`HOME`, else `USERPROFILE`).
-fn daemon_home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|h| !h.is_empty())
+/// it for the Default configuration (`HOME`, else `USERPROFILE`, ignoring empty values).
+pub(crate) fn daemon_home() -> Option<PathBuf> {
+    daemon_home_from(|key| std::env::var_os(key))
+}
+
+fn daemon_home_from(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .find_map(|key| lookup(key).filter(|h| !h.is_empty()))
         .map(PathBuf::from)
 }
 
@@ -811,6 +841,8 @@ struct Loaded {
     /// Default configuration overrides (meaningful only while readable).
     defaults: Arc<Defaults>,
     pending: Vec<String>,
+    /// Profiles of unknown bases, written back as read.
+    skipped: Arc<Vec<SkippedProfile>>,
 }
 
 /// Metadata store + mutation lock + process-local revision watermark.
@@ -840,6 +872,7 @@ impl ProviderProfileStore {
                 profiles: Some(Arc::new(Vec::new())),
                 defaults: Arc::default(),
                 pending: Vec::new(),
+                skipped: Arc::default(),
             }),
             choices: RwLock::new(Some(RemoteChoices::default())),
             choices_path: None,
@@ -856,10 +889,14 @@ impl ProviderProfileStore {
         let loaded = match std::fs::read(&path) {
             Ok(bytes) => {
                 if let Some(file) = parse_file(&bytes) {
+                    if !file.skipped.is_empty() {
+                        tracing::info!(path = %path.display(), skipped = file.skipped.len(), "provider profiles of unknown base providers are kept but not loaded");
+                    }
                     Loaded {
                         profiles: Some(Arc::new(file.profiles)),
                         defaults: Arc::new(file.defaults),
-                        pending: file.pending_env_cleanup,
+                        pending: file.pending,
+                        skipped: Arc::new(file.skipped),
                     }
                 } else {
                     tracing::warn!(path = %path.display(), "provider profiles file is malformed or has an unknown version; profiles are unavailable until it is fixed");
@@ -867,6 +904,7 @@ impl ProviderProfileStore {
                         profiles: None,
                         defaults: Arc::default(),
                         pending: Vec::new(),
+                        skipped: Arc::default(),
                     }
                 }
             }
@@ -874,6 +912,7 @@ impl ProviderProfileStore {
                 profiles: Some(Arc::new(Vec::new())),
                 defaults: Arc::default(),
                 pending: Vec::new(),
+                skipped: Arc::default(),
             },
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "provider profiles file is unreadable");
@@ -881,6 +920,7 @@ impl ProviderProfileStore {
                     profiles: None,
                     defaults: Arc::default(),
                     pending: Vec::new(),
+                    skipped: Arc::default(),
                 }
             }
         };
@@ -949,6 +989,16 @@ impl ProviderProfileStore {
         self.loaded.read().unwrap().pending.clone()
     }
 
+    /// Whether `id` belongs to a skipped profile of an unknown base.
+    fn is_skipped_id(&self, id: &str) -> bool {
+        self.loaded
+            .read()
+            .unwrap()
+            .skipped
+            .iter()
+            .any(|s| s.id == id)
+    }
+
     /// Atomically persist `profiles` + `pending`, then publish the snapshot.
     /// Callers hold the mutation lock.
     fn persist(&self, profiles: Vec<ProfileMeta>, pending: Vec<String>) -> Result<()> {
@@ -965,27 +1015,36 @@ impl ProviderProfileStore {
         pending: Vec<String>,
     ) -> Result<()> {
         defaults.retain(|_, d| !d.is_empty());
+        let skipped = self.loaded.read().unwrap().skipped.clone();
         if let Some(path) = &self.path {
+            let encode = |e: serde_json::Error| {
+                Error::Internal(format!("encode provider profiles failed: {e}"))
+            };
+            let rows = profiles
+                .iter()
+                .map(|p| serde_json::to_value(p).map_err(encode))
+                .chain(skipped.iter().map(|s| Ok(s.raw.clone())))
+                .collect::<Result<Vec<_>>>()?;
             let file = ProfilesFile {
                 version: FILE_VERSION,
-                profiles: profiles.clone(),
+                profiles: rows,
                 defaults: defaults.clone(),
                 pending_env_cleanup: pending.clone(),
             };
-            let bytes = serde_json::to_vec_pretty(&file)
-                .map_err(|e| Error::Internal(format!("encode provider profiles failed: {e}")))?;
+            let bytes = serde_json::to_vec_pretty(&file).map_err(encode)?;
             write_atomic(path, &bytes)?;
         }
         *self.loaded.write().unwrap() = Loaded {
             profiles: Some(Arc::new(profiles)),
             defaults: Arc::new(defaults),
             pending,
+            skipped,
         };
         Ok(())
     }
 }
 
-fn parse_file(bytes: &[u8]) -> Option<ProfilesFile> {
+fn parse_file(bytes: &[u8]) -> Option<ParsedFile> {
     let mut file: ProfilesFile = serde_json::from_slice(bytes).ok()?;
     // A blank or `Default` name is not a rename (hand edits included).
     for default in file.defaults.values_mut() {
@@ -1002,21 +1061,40 @@ fn parse_file(bytes: &[u8]) -> Option<ProfilesFile> {
     if file.version != FILE_VERSION {
         return None;
     }
+    let mut profiles = Vec::new();
+    let mut skipped = Vec::new();
+    for raw in file.profiles {
+        let known = PROFILE_BASE_PROVIDERS.contains(&raw.get("baseProvider")?.as_str()?);
+        if known {
+            profiles.push(serde_json::from_value::<ProfileMeta>(raw).ok()?);
+        } else {
+            // Like an unknown Default entry, a profile of a newer daemon's
+            // base must not make every other profile unreadable.
+            let id = raw.get("id")?.as_str()?.to_owned();
+            skipped.push(SkippedProfile { id, raw });
+        }
+    }
     let mut ids = std::collections::HashSet::new();
-    let well_formed = file.profiles.iter().all(|p| {
-        is_valid_profile_id(&p.id)
-            && PROFILE_BASE_PROVIDERS.contains(&p.base_provider.as_str())
-            && ids.insert(p.id.clone())
-    }) && file
-        .pending_env_cleanup
+    let well_formed = profiles
         .iter()
-        .all(|id| is_valid_profile_id(id))
+        .map(|p| &p.id)
+        .chain(skipped.iter().map(|s| &s.id))
+        .all(|id| is_valid_profile_id(id) && ids.insert(id.clone()))
+        && file
+            .pending_env_cleanup
+            .iter()
+            .all(|id| is_valid_profile_id(id))
         && file.defaults.values().all(|d| {
             d.env_id
                 .as_ref()
                 .is_none_or(|id| is_valid_profile_id(id) && ids.insert(id.clone()))
         });
-    well_formed.then_some(file)
+    well_formed.then_some(ParsedFile {
+        profiles,
+        skipped,
+        defaults: file.defaults,
+        pending: file.pending_env_cleanup,
+    })
 }
 
 /// Temp file in the same directory (mode `0600`, fsynced), then rename.
@@ -1480,6 +1558,7 @@ impl Services {
         let mut remaining = Vec::new();
         for id in pending {
             if profiles.iter().any(|p| p.id == id)
+                || store.is_skipped_id(&id)
                 || defaults
                     .values()
                     .any(|d| d.env_id.as_deref() == Some(id.as_str()))
@@ -1599,7 +1678,7 @@ impl Services {
     /// `provider-profile-replacement-required` and never falls back to the
     /// base's Default configuration or the app default.
     pub(crate) fn ensure_provider_ref_selectable(&self, reference: &str) -> Result<()> {
-        self.ensure_provider_ref_selectable_in(reference, &self.effective_settings().providers)
+        self.ensure_provider_ref_selectable_in(reference, &self.effective_settings())
     }
 
     /// [`Self::ensure_provider_ref_selectable`] against an already-read
@@ -1607,9 +1686,9 @@ impl Services {
     pub(crate) fn ensure_provider_ref_selectable_in(
         &self,
         reference: &str,
-        providers: &intent_core::settings_file::ProvidersSettings,
+        settings: &intent_core::settings_file::SettingsFile,
     ) -> Result<()> {
-        match self.provider_replacement_reason_in(reference, providers) {
+        match self.provider_replacement_reason_in(reference, settings) {
             Some(reason) => Err(replacement_required(reference, reason)),
             None => Ok(()),
         }
@@ -1621,7 +1700,7 @@ impl Services {
     fn provider_replacement_reason_in(
         &self,
         reference: &str,
-        providers: &intent_core::settings_file::ProvidersSettings,
+        settings: &intent_core::settings_file::SettingsFile,
     ) -> Option<&'static str> {
         if !is_qualified_ref(reference) {
             return None;
@@ -1632,7 +1711,10 @@ impl Services {
         if !self.provider_profiles.has_reference(reference) {
             return Some("profile-missing");
         }
-        if crate::agent_ops::provider_is_disabled(base, providers.enabled.as_ref()) {
+        if crate::agent_ops::provider_is_disabled(
+            base,
+            crate::provider_enablement::ProviderEnablement::of(settings),
+        ) {
             return Some("provider-disabled");
         }
         None
@@ -1643,8 +1725,7 @@ impl Services {
     /// refused. Bare (legacy) selections never carry it.
     pub(crate) fn provider_replacement_required(&self, provider: Option<&str>) -> Option<Value> {
         let reference = provider.filter(|p| is_qualified_ref(p))?;
-        let reason =
-            self.provider_replacement_reason_in(reference, &self.effective_settings().providers)?;
+        let reason = self.provider_replacement_reason_in(reference, &self.effective_settings())?;
         Some(json!({ "providerRef": reference, "reason": reason }))
     }
 
@@ -1858,7 +1939,7 @@ impl Services {
         ) else {
             return Ok(());
         };
-        self.ensure_provider_ref_selectable_in(&selection, &settings.providers)
+        self.ensure_provider_ref_selectable_in(&selection, &settings)
     }
 
     /// [`Self::ensure_provider_ref_selectable`] then
@@ -1944,7 +2025,7 @@ impl Services {
                 self.store.get_host_role(&principal_id).await,
                 Ok(intent_core::HostRole::Owner | intent_core::HostRole::Member)
             ),
-            Some(intent_core::Caller::Executor { .. }) => true,
+            Some(intent_core::Caller::Executor { .. } | intent_core::Caller::App(_)) => true,
             Some(intent_core::Caller::Agent { .. } | intent_core::Caller::Daemon) | None => false,
         };
         let shared = self
@@ -1972,7 +2053,7 @@ impl Services {
             }
         }
         let saved_defaults = store.defaults().unwrap_or_default();
-        for base in PROFILE_BASE_PROVIDERS {
+        for base in PROFILE_BASE_PROVIDERS.iter() {
             let saved = saved_defaults.get(*base).cloned().unwrap_or_default();
             let env = match &saved.env_id {
                 None => Some(EnvDoc::default()),
@@ -1997,7 +2078,7 @@ impl Services {
             .filter(|provider| {
                 crate::agent_ops::provider_is_disabled(
                     provider.id,
-                    settings.providers.enabled.as_ref(),
+                    crate::provider_enablement::ProviderEnablement::of(&settings),
                 )
             })
             .map(|provider| provider.id.to_owned())
@@ -2042,6 +2123,7 @@ impl Services {
             .collect();
         // Probes run in parallel and abort with this future (JoinSet), like
         // the base sweep; response order follows the saved profile order.
+        // request-scope: allow — joined in place; provider sign-in probes, no store access
         let mut probes = tokio::task::JoinSet::new();
         for (index, reference) in refs.into_iter().enumerate() {
             let profile = match self.resolve_profile_env(&reference).await {
@@ -2100,12 +2182,12 @@ impl Services {
         &self,
         method: &str,
         provider_id: &str,
-        providers: &intent_core::settings_file::ProvidersSettings,
+        settings: &intent_core::settings_file::SettingsFile,
     ) -> Result<()> {
         crate::agent_ops::ensure_provider_available_checked(
             method,
             provider_id,
-            providers,
+            settings,
             !self.default_has_overrides(provider_id),
         )
     }
@@ -2181,6 +2263,7 @@ impl Services {
             .map(|base| json!({ "id": base, "authenticated": null }))
             .collect();
         // Probes run in parallel, like the base and profile sweeps.
+        // request-scope: allow — joined in place; provider sign-in probes, no store access
         let mut probes = tokio::task::JoinSet::new();
         for (index, base) in bases.into_iter().enumerate() {
             match self.resolve_profile_env(base).await {
@@ -2452,6 +2535,7 @@ impl Services {
                     let candidate = format!("d{}", random_token(12));
                     if !profiles.iter().any(|p| p.id == candidate)
                         && !pending.contains(&candidate)
+                        && !store.is_skipped_id(&candidate)
                         && !defaults
                             .values()
                             .any(|d| d.env_id.as_deref() == Some(candidate.as_str()))
@@ -2575,9 +2659,12 @@ impl Services {
             .ok_or_else(|| Error::Internal("provider profile caller missing".into()))?;
         let credential = intent_core::caller::current_wire_credential();
         let mut operation = self.clone();
-        operation.secrets = Arc::new(
-            self.secrets
-                .settled_operation(Arc::new(tokio::sync::Notify::new())),
+        operation.secrets = intent_core::request_scope::ProcessLocal::renew(
+            &operation.secrets,
+            Arc::new(
+                self.secrets
+                    .settled_operation(Arc::new(tokio::sync::Notify::new())),
+            ),
         );
         intent_core::spawn_daemon(intent_core::with_caller(
             caller,
@@ -2593,6 +2680,161 @@ impl Services {
                 "provider profile operation failed: {e}; state may be unknown"
             ))
         })?
+    }
+
+    /// Look up the expanded `CLAUDE_CONFIG_DIR` for an existing `claude-code`
+    /// profile (PROTOCOL §5.62 `authLogin`). Rejects unknown profiles, profiles
+    /// of other bases, and profiles without a non-empty `CLAUDE_CONFIG_DIR`.
+    pub(crate) async fn claude_profile_config_dir(
+        &self,
+        profile_id: &str,
+    ) -> Result<(String, PathBuf)> {
+        let meta = {
+            let profiles = self.provider_profiles.profiles()?;
+            profiles
+                .iter()
+                .find(|p| p.id == profile_id)
+                .cloned()
+                .ok_or_else(|| profile_not_found(profile_id))?
+        };
+        if meta.base_provider != "claude-code" {
+            return Err(Error::InvalidParams(format!(
+                "invalid params: profile {profile_id} belongs to {}, not claude-code",
+                meta.base_provider
+            )));
+        }
+        let provider_ref = meta.provider_ref();
+        let env = self
+            .resolve_profile_env(&provider_ref)
+            .await?
+            .ok_or_else(|| profile_not_found(profile_id))?;
+        let raw_dir = env
+            .entries()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"))
+            .last()
+            .and_then(|(_, v)| v.map(str::trim))
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                Error::InvalidParams(format!(
+                    "invalid params: profile {profile_id} does not configure CLAUDE_CONFIG_DIR"
+                ))
+            })?;
+        let expanded = expand_profile_tilde(raw_dir);
+        Ok((provider_ref, expanded))
+    }
+
+    /// Validate that `profile_id` names an existing `claude-code` profile
+    /// before launching `claude setup-token` to update it.
+    pub(crate) fn validate_claude_profile_exists(&self, profile_id: &str) -> Result<String> {
+        let profiles = self.provider_profiles.profiles()?;
+        let meta = profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| profile_not_found(profile_id))?;
+        if meta.base_provider != "claude-code" {
+            return Err(Error::InvalidParams(format!(
+                "invalid params: profile {profile_id} belongs to {}, not claude-code",
+                meta.base_provider
+            )));
+        }
+        Ok(meta.provider_ref())
+    }
+
+    /// Persist a `CLAUDE_CODE_OAUTH_TOKEN` captured internally by
+    /// `providers.authFlow.start { mode: "setupToken" }` (§5.62). Runs on the
+    /// daemon's owned profile mutation path (no caller context required on the
+    /// background task) and never returns or logs the token.
+    pub(crate) async fn persist_claude_setup_token_profile(
+        &self,
+        profile_id: Option<String>,
+        requested_name: Option<String>,
+        backup: bool,
+        remote_compatible: Option<bool>,
+        token: zeroize::Zeroizing<String>,
+    ) -> Result<(String, String)> {
+        let env_writes = json!([
+            { "key": "CLAUDE_CODE_OAUTH_TOKEN", "kind": "set", "value": token.as_str() },
+            { "key": "ANTHROPIC_API_KEY", "kind": "unset" },
+            { "key": "ANTHROPIC_AUTH_TOKEN", "kind": "unset" },
+        ]);
+        if let Some(id) = profile_id {
+            let mut params = serde_json::Map::new();
+            params.insert("env".into(), env_writes);
+            if let Some(rc) = remote_compatible {
+                params.insert("remoteCompatible".into(), json!(rc));
+            }
+            let result = self
+                .owned_profile_mutation(move |svc| async move {
+                    svc.provider_profiles_update_owned(id, Value::Object(params))
+                        .await
+                })
+                .await?;
+            let saved_id = result["profile"]["id"]
+                .as_str()
+                .ok_or_else(|| Error::Internal("missing saved profile id".into()))?
+                .to_owned();
+            let provider_ref = result["profile"]["providerRef"]
+                .as_str()
+                .ok_or_else(|| Error::Internal("missing saved providerRef".into()))?
+                .to_owned();
+            return Ok((saved_id, provider_ref));
+        }
+
+        let base_name = requested_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Claude subscription")
+            .to_owned();
+        let result = self
+            .owned_profile_mutation(move |svc| async move {
+                let unique_name = svc.pick_unique_claude_profile_name(&base_name)?;
+                let mut params = serde_json::Map::new();
+                params.insert("baseProviderId".into(), json!("claude-code"));
+                params.insert("name".into(), json!(unique_name));
+                params.insert("backup".into(), json!(backup));
+                params.insert("env".into(), env_writes);
+                if let Some(rc) = remote_compatible {
+                    params.insert("remoteCompatible".into(), json!(rc));
+                }
+                svc.provider_profiles_create_owned(Value::Object(params))
+                    .await
+            })
+            .await?;
+        let saved_id = result["profile"]["id"]
+            .as_str()
+            .ok_or_else(|| Error::Internal("missing created profile id".into()))?
+            .to_owned();
+        let provider_ref = result["profile"]["providerRef"]
+            .as_str()
+            .ok_or_else(|| Error::Internal("missing created providerRef".into()))?
+            .to_owned();
+        Ok((saved_id, provider_ref))
+    }
+
+    fn pick_unique_claude_profile_name(&self, preferred: &str) -> Result<String> {
+        let profiles = self.provider_profiles.profiles()?;
+        let default_name = self.provider_profiles.default_name("claude-code");
+        let is_taken = |candidate: &str| {
+            profiles
+                .iter()
+                .any(|p| p.base_provider == "claude-code" && p.name.eq_ignore_ascii_case(candidate))
+                || default_name
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(candidate))
+        };
+        if !is_taken(preferred) {
+            return Ok(preferred.to_owned());
+        }
+        for n in 2..=128 {
+            let candidate = format!("{preferred} {n}");
+            if !is_taken(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err(Error::Internal(
+            "could not allocate a unique provider profile name".into(),
+        ))
     }
 
     pub(crate) async fn provider_profiles_create_impl(&self, params: Value) -> Result<Value> {
@@ -2707,7 +2949,10 @@ impl Services {
         let pending = store.pending();
         let id = loop {
             let candidate = format!("p{}", random_token(12));
-            if !profiles.iter().any(|p| p.id == candidate) && !pending.contains(&candidate) {
+            if !profiles.iter().any(|p| p.id == candidate)
+                && !pending.contains(&candidate)
+                && !store.is_skipped_id(&candidate)
+            {
                 break candidate;
             }
         };
@@ -3041,6 +3286,19 @@ impl Services {
         )?;
         self.owned_settings_mutation(changes, None).await
     }
+}
+
+fn expand_profile_tilde(raw: &str) -> PathBuf {
+    if raw == "~" {
+        if let Some(dirs) = directories::BaseDirs::new() {
+            return dirs.home_dir().to_path_buf();
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(dirs) = directories::BaseDirs::new() {
+            return dirs.home_dir().join(rest);
+        }
+    }
+    PathBuf::from(raw)
 }
 
 #[cfg(test)]

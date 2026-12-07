@@ -9,7 +9,7 @@
 //! 1. inherited daemon environment and captured login-shell credentials;
 //! 2. **the profile**: `set` replaces, `unset` removes (values are literal,
 //!    never shell-expanded — except that the daemon expands a leading `~` /
-//!    `~/` of `CLAUDE_CONFIG_DIR` and `CODEX_HOME` to its home directory
+//!    `~/` of an account folder ([`ACCOUNT_DIR_KEYS`]) to its home directory
 //!    before building this overlay);
 //! 3. Intent's own launch wiring (provider env, session/bootstrap variables,
 //!    the selected executable, enforced configuration and `PATH`), which a
@@ -20,19 +20,34 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
+use std::sync::LazyLock;
 
 use serde_json::{json, Map, Value};
 
 /// Account-directory variables whose leading `~` is expanded where the
 /// provider runs: by the daemon for local launches, by the node for remote
-/// ones (keys compared ignoring ASCII case).
-pub const ACCOUNT_DIR_KEYS: [&str; 2] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME"];
+/// ones (keys compared ignoring ASCII case). Every profile base's
+/// [`intent_providers::ProfileSpec::account_dir_keys`].
+pub static ACCOUNT_DIR_KEYS: LazyLock<Vec<&'static str>> =
+    LazyLock::new(|| intent_providers::profile_account_dir_keys().collect());
 
-/// What the Codex ACP adapter runs when its Codex home has no login: its
-/// `api-key` method, which reads `CODEX_API_KEY` from the launch environment.
-/// Codex itself ignores a key that is only in the environment.
-pub const CODEX_API_KEY_AUTH_REQUEST: &str = r#"{"methodId":"api-key"}"#;
+pub use intent_providers::CODEX_API_KEY_AUTH_REQUEST;
 const DEFAULT_AUTH_REQUEST: &str = "DEFAULT_AUTH_REQUEST";
+
+/// Launch-only wiring an API key home adds next to the home folder
+/// (`DEFAULT_AUTH_REQUEST`, Cursor's credential store): not a secret.
+fn is_api_key_home_wiring(key: &str) -> bool {
+    intent_providers::ACP_PROVIDERS
+        .iter()
+        .filter_map(|p| p.profile.as_ref())
+        .flat_map(|spec| {
+            spec.api_key_home
+                .iter()
+                .flat_map(|home| home.launch_env.iter())
+                .chain(spec.credential_launch_env.iter())
+        })
+        .any(|(k, _)| *k == key)
+}
 
 fn is_account_dir_key(key: &str) -> bool {
     ACCOUNT_DIR_KEYS.iter().any(|k| k.eq_ignore_ascii_case(key))
@@ -146,28 +161,76 @@ impl ProfileEnv {
     pub fn secret_values(&self) -> Vec<String> {
         self.entries
             .iter()
-            .filter(|(k, _)| k != DEFAULT_AUTH_REQUEST)
+            .filter(|(k, _)| !is_api_key_home_wiring(k))
             .filter_map(|(_, v)| v.clone())
             .filter(|v| !v.is_empty())
             .collect()
     }
 
-    /// A Codex profile that sets a non-empty `CODEX_API_KEY` and no
-    /// `CODEX_HOME`, resolved where the provider runs (`home` is that host's
-    /// home): the overlay gains `CODEX_HOME=<home>/.intent/codex-api-key/
-    /// <profile id>-<key digest>` (created) and `DEFAULT_AUTH_REQUEST`, so
-    /// the adapter signs that home in with the key and never touches the
-    /// user's `~/.codex` login. A changed key gets a new home, so a stale
-    /// login never wins. Launch-only: never saved. Any other profile, or no
-    /// home, is returned unchanged.
+    /// A profile whose base has an API key home
+    /// ([`intent_providers::ApiKeyHome`]: Codex, Grok, Cursor) and that sets
+    /// a non-empty key and not the home variable, resolved where the provider
+    /// runs (`home` is that host's home): the overlay gains `<home_key>=<home>
+    /// /.intent/<dir>/<profile id>-<key digest>` (created) plus the base's
+    /// launch variables, so the CLI never uses the user's own saved login.
+    /// A changed key gets a new home, so a stale login never wins.
+    /// Launch-only: never saved. A Default configuration, any other profile,
+    /// or no home is returned unchanged.
+    ///
+    /// Before that, a profile that sets one of its base's credentials gets
+    /// the base's `credential_launch_env` (Cursor's memory credential store),
+    /// whatever else it sets.
     #[must_use]
-    pub fn with_codex_api_key_home(mut self, home: Option<&Path>) -> Self {
-        use sha2::{Digest, Sha256};
-        use std::fmt::Write as _;
-        let (Some(home), Some(key)) = (home, self.codex_api_key()) else {
+    pub fn with_api_key_home(mut self, home: Option<&Path>) -> Self {
+        let (base, id) = match self.provider_ref.split_once('@') {
+            Some((base, id)) => (base.to_owned(), id.to_owned()),
+            // `agy acp` ignores a bare `GEMINI_API_KEY` without `modelProvider: "gemini"`,
+            // so Antigravity's Default configuration also gets a launch-only `--gemini-dir`
+            // whenever it sets `GEMINI_API_KEY` ("Set API key" on Default).
+            None if self.provider_ref == intent_providers::antigravity::PROVIDER_ID => (
+                intent_providers::antigravity::PROVIDER_ID.to_owned(),
+                "default".to_owned(),
+            ),
+            None => return self,
+        };
+        let Some(spec) = intent_providers::profile_spec(&base) else {
             return self;
         };
-        if self.controls_ignoring_case("CODEX_HOME") || self.signs_in_with_codex_api_key() {
+        let sets_credential = spec
+            .credential_keys
+            .iter()
+            .any(|key| self.set_value_ignoring_case(key).is_some());
+        if sets_credential {
+            for (key, value) in spec.credential_launch_env {
+                if !self
+                    .entries
+                    .iter()
+                    .any(|(k, v)| k == key && v.as_deref() == Some(value))
+                {
+                    self.entries
+                        .push(((*key).to_owned(), Some((*value).to_owned())));
+                }
+            }
+        }
+        self.with_own_home(&base, &id, home, spec.api_key_home)
+    }
+
+    fn with_own_home(
+        mut self,
+        base: &str,
+        id: &str,
+        home: Option<&Path>,
+        spec: Option<intent_providers::ApiKeyHome>,
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let Some(spec) = spec else {
+            return self;
+        };
+        let (Some(home), Some(key)) = (home, self.set_value_ignoring_case(spec.key)) else {
+            return self;
+        };
+        if self.controls_ignoring_case(spec.home_key) {
             return self;
         }
         let digest = Sha256::digest(key.as_bytes()).iter().take(8).fold(
@@ -177,10 +240,7 @@ impl ProfileEnv {
                 hex
             },
         );
-        let id = self
-            .provider_ref
-            .split_once('@')
-            .map_or(self.provider_ref.as_str(), |(_, id)| id)
+        let id = id
             .chars()
             .map(|c| {
                 if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -190,25 +250,51 @@ impl ProfileEnv {
                 }
             })
             .collect::<String>();
-        let codex_home = home
+        let api_key_home = home
             .join(".intent")
-            .join("codex-api-key")
+            .join(spec.dir_name)
             .join(format!("{id}-{digest}"));
-        if let Err(e) = create_private_dir(&codex_home) {
-            tracing::warn!("could not create the Codex home of an API key profile: {e}");
+        if let Err(e) = create_private_dir(&api_key_home) {
+            tracing::warn!(
+                home_key = spec.home_key,
+                "could not create the home of an API key profile: {e}"
+            );
+        } else if base == intent_providers::antigravity::PROVIDER_ID {
+            if let Err(e) = seed_antigravity_api_key_settings(&api_key_home) {
+                tracing::warn!(
+                    home_key = spec.home_key,
+                    "could not seed settings.json in Antigravity API key home: {e}"
+                );
+            }
         }
         self.entries.push((
-            "CODEX_HOME".to_owned(),
-            Some(codex_home.to_string_lossy().into_owned()),
+            spec.home_key.to_owned(),
+            Some(api_key_home.to_string_lossy().into_owned()),
         ));
-        self.entries.push((
-            DEFAULT_AUTH_REQUEST.to_owned(),
-            Some(CODEX_API_KEY_AUTH_REQUEST.to_owned()),
-        ));
+        for (key, value) in spec.launch_env {
+            self.entries
+                .push(((*key).to_owned(), Some((*value).to_owned())));
+        }
         self
     }
 
-    /// Whether [`Self::with_codex_api_key_home`] applied: the adapter signs
+    /// Launch-only `--gemini-dir` path derived for an Antigravity Gemini API key
+    /// configuration (`antigravity@<id>` or Default `antigravity`). Passed on
+    /// `agy acp` argv and stripped from the child process environment.
+    #[must_use]
+    pub fn antigravity_gemini_dir(&self) -> Option<&str> {
+        self.set_value_ignoring_case(intent_providers::antigravity::GEMINI_DIR_LAUNCH_ENV)
+    }
+
+    /// Whether this overlay supplies a non-empty `GEMINI_API_KEY` (case-insensitive)
+    /// for Antigravity, independent of whether a persistent `--gemini-dir` was derived.
+    #[must_use]
+    pub fn uses_antigravity_api_key(&self) -> bool {
+        self.set_value_ignoring_case(intent_providers::antigravity::API_KEY_ENV)
+            .is_some()
+    }
+
+    /// Whether [`Self::with_api_key_home`] applied to a Codex profile: the adapter signs
     /// this profile in with its key at launch.
     #[must_use]
     pub fn signs_in_with_codex_api_key(&self) -> bool {
@@ -217,13 +303,10 @@ impl ProfileEnv {
         })
     }
 
-    fn codex_api_key(&self) -> Option<&str> {
-        if !self.provider_ref.starts_with("codex@") {
-            return None;
-        }
+    fn set_value_ignoring_case(&self, key: &str) -> Option<&str> {
         self.entries
             .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case("CODEX_API_KEY"))
+            .filter(|(k, _)| k.eq_ignore_ascii_case(key))
             .find_map(|(_, v)| v.as_deref())
             .filter(|v| !v.is_empty())
     }
@@ -237,6 +320,9 @@ impl ProfileEnv {
     /// Apply the overlay to a resolved environment map.
     pub fn apply_to_map(&self, env: &mut BTreeMap<OsString, OsString>) {
         for (key, value) in &self.entries {
+            if is_argv_only_launch_key(key) {
+                continue;
+            }
             match value {
                 Some(value) => {
                     env.insert(OsString::from(key), OsString::from(value));
@@ -333,6 +419,9 @@ impl ProfileEnv {
     /// Apply the overlay to a command as explicit overrides.
     pub fn apply_to_command(&self, command: &mut tokio::process::Command) {
         for (key, value) in &self.entries {
+            if is_argv_only_launch_key(key) {
+                continue;
+            }
             match value {
                 Some(value) => command.env(key, value),
                 None => command.env_remove(key),
@@ -341,12 +430,66 @@ impl ProfileEnv {
     }
 }
 
+fn is_argv_only_launch_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case(intent_providers::antigravity::GEMINI_DIR_LAUNCH_ENV)
+}
+
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn settings_already_use_gemini_provider(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("modelProvider")?.as_str().map(|s| s == "gemini"))
+        .unwrap_or(false)
+}
+
+fn seed_antigravity_api_key_settings(gemini_dir: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let app_data = gemini_dir.join(intent_providers::antigravity::DEFAULT_APP_DATA_DIR);
+    create_private_dir(&app_data)?;
+    let settings_path = app_data.join(intent_providers::antigravity::SETTINGS_FILE);
+    if settings_already_use_gemini_provider(&settings_path) {
+        return Ok(());
+    }
+    let tmp_path = app_data.join(format!(
+        ".{}.{}.tmp",
+        intent_providers::antigravity::SETTINGS_FILE,
+        uuid::Uuid::new_v4()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(intent_providers::antigravity::GEMINI_API_SETTINGS_JSON.as_bytes())?;
+        file.flush()
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &settings_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        if settings_already_use_gemini_provider(&settings_path) {
+            return Ok(());
+        }
+        return Err(err);
     }
     Ok(())
 }
@@ -389,7 +532,7 @@ mod tests {
     fn codex_api_key_profile_gets_a_home_per_key_and_the_api_key_sign_in() {
         let home = tempfile::tempdir().unwrap();
         let one = codex(&[("CODEX_API_KEY", Some("sk-one")), ("OPENAI_API_KEY", None)])
-            .with_codex_api_key_home(Some(home.path()));
+            .with_api_key_home(Some(home.path()));
         let path = std::path::PathBuf::from(value(&one, "CODEX_HOME").unwrap());
         assert!(path.starts_with(home.path().join(".intent/codex-api-key")));
         assert!(path
@@ -408,14 +551,201 @@ mod tests {
             .secret_values()
             .contains(&CODEX_API_KEY_AUTH_REQUEST.to_owned()));
         let again =
-            codex(&[("CODEX_API_KEY", Some("sk-one"))]).with_codex_api_key_home(Some(home.path()));
+            codex(&[("CODEX_API_KEY", Some("sk-one"))]).with_api_key_home(Some(home.path()));
         assert_eq!(value(&again, "CODEX_HOME"), value(&one, "CODEX_HOME"));
-        let two =
-            codex(&[("CODEX_API_KEY", Some("sk-two"))]).with_codex_api_key_home(Some(home.path()));
+        let two = codex(&[("CODEX_API_KEY", Some("sk-two"))]).with_api_key_home(Some(home.path()));
         assert_ne!(value(&two, "CODEX_HOME"), value(&one, "CODEX_HOME"));
         // Applying it twice changes nothing.
-        let twice = one.clone().with_codex_api_key_home(Some(home.path()));
+        let twice = one.clone().with_api_key_home(Some(home.path()));
         assert_eq!(twice.entries().count(), one.entries().count());
+    }
+
+    fn profile(reference: &str, entries: &[(&str, Option<&str>)]) -> ProfileEnv {
+        ProfileEnv::new(
+            reference,
+            "f1",
+            entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned)))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn grok_api_key_profile_gets_its_own_grok_home_per_key() {
+        let home = tempfile::tempdir().unwrap();
+        let one = profile("grok@p1", &[("XAI_API_KEY", Some("xai-one"))])
+            .with_api_key_home(Some(home.path()));
+        let path = std::path::PathBuf::from(value(&one, "GROK_HOME").unwrap());
+        assert!(path.starts_with(home.path().join(".intent/grok-api-key")));
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("p1-"));
+        assert!(path.is_dir());
+        assert!(!one.signs_in_with_codex_api_key());
+        let two = profile("grok@p1", &[("XAI_API_KEY", Some("xai-two"))])
+            .with_api_key_home(Some(home.path()));
+        assert_ne!(value(&two, "GROK_HOME"), value(&one, "GROK_HOME"));
+        let twice = one.clone().with_api_key_home(Some(home.path()));
+        assert_eq!(twice.entries().count(), one.entries().count());
+    }
+
+    #[test]
+    fn cursor_api_key_profile_ignores_a_stored_login_and_keeps_its_own_config() {
+        let home = tempfile::tempdir().unwrap();
+        let one = profile(
+            "cursor@p2",
+            &[
+                ("CURSOR_API_KEY", Some("key_one")),
+                ("CURSOR_AUTH_TOKEN", None),
+            ],
+        )
+        .with_api_key_home(Some(home.path()));
+        assert_eq!(value(&one, "AGENT_CLI_CREDENTIAL_STORE"), Some("memory"));
+        let path = std::path::PathBuf::from(value(&one, "CURSOR_CONFIG_DIR").unwrap());
+        assert!(path.starts_with(home.path().join(".intent/cursor-api-key")));
+        assert!(path.is_dir());
+        // The store switch is wiring, not a secret to redact from output.
+        assert!(!one.secret_values().contains(&"memory".to_owned()));
+        let twice = one.clone().with_api_key_home(Some(home.path()));
+        assert_eq!(twice.entries().count(), one.entries().count());
+        // Its own config dir, or a token instead of a key: still no stored
+        // login (the login is not in the config dir), but no Intent dir.
+        for own in [
+            profile(
+                "cursor@p",
+                &[
+                    ("CURSOR_API_KEY", Some("k")),
+                    ("CURSOR_CONFIG_DIR", Some("/c")),
+                ],
+            ),
+            profile("cursor@p", &[("CURSOR_AUTH_TOKEN", Some("t"))]),
+        ] {
+            let after = own.clone().with_api_key_home(Some(home.path()));
+            assert_eq!(value(&after, "AGENT_CLI_CREDENTIAL_STORE"), Some("memory"));
+            assert_eq!(after.entries().count(), own.entries().count() + 1);
+            assert!(!value(&after, "CURSOR_CONFIG_DIR").is_some_and(|v| v.contains(".intent")));
+        }
+    }
+
+    #[test]
+    fn dsh_api_key_profile_runs_in_its_own_dsh_home() {
+        let home = tempfile::tempdir().unwrap();
+        let one = profile("dsh@p1", &[("DEEPSEEK_API_KEY", Some("sk-one"))])
+            .with_api_key_home(Some(home.path()));
+        let path = std::path::PathBuf::from(value(&one, "DSH_HOME").unwrap());
+        assert!(path.starts_with(home.path().join(".intent/dsh-api-key")));
+        assert!(path.is_dir());
+        let two = profile("dsh@p1", &[("DEEPSEEK_API_KEY", Some("sk-two"))])
+            .with_api_key_home(Some(home.path()));
+        assert_ne!(value(&two, "DSH_HOME"), value(&one, "DSH_HOME"));
+        let own = profile(
+            "dsh@p",
+            &[("DEEPSEEK_API_KEY", Some("sk")), ("DSH_HOME", Some("/d"))],
+        );
+        let after = own.clone().with_api_key_home(Some(home.path()));
+        assert_eq!(value(&after, "DSH_HOME"), Some("/d"));
+    }
+
+    #[test]
+    fn antigravity_api_key_profile_and_default_seed_isolated_gemini_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let one = profile("antigravity@p1", &[("GEMINI_API_KEY", Some("AIzaOne"))])
+            .with_api_key_home(Some(home.path()));
+        let path = std::path::PathBuf::from(one.antigravity_gemini_dir().unwrap());
+        assert!(path.starts_with(home.path().join(".intent/antigravity-api-key")));
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("p1-"));
+        assert_eq!(
+            std::fs::read_to_string(path.join("antigravity-cli/settings.json")).unwrap(),
+            intent_providers::antigravity::GEMINI_API_SETTINGS_JSON
+        );
+        // Changing the key gets a new directory; applying twice is idempotent.
+        let two = profile("antigravity@p1", &[("GEMINI_API_KEY", Some("AIzaTwo"))])
+            .with_api_key_home(Some(home.path()));
+        assert_ne!(two.antigravity_gemini_dir(), one.antigravity_gemini_dir());
+        let twice = one.clone().with_api_key_home(Some(home.path()));
+        assert_eq!(twice.entries().count(), one.entries().count());
+
+        // Antigravity Default with GEMINI_API_KEY also gets a default-<digest> home.
+        let default_key = profile("antigravity", &[("GEMINI_API_KEY", Some("AIzaDef"))])
+            .with_api_key_home(Some(home.path()));
+        let default_path = std::path::PathBuf::from(default_key.antigravity_gemini_dir().unwrap());
+        assert!(default_path.starts_with(home.path().join(".intent/antigravity-api-key")));
+        assert!(default_path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("default-"));
+        assert_eq!(
+            std::fs::read_to_string(default_path.join("antigravity-cli/settings.json")).unwrap(),
+            intent_providers::antigravity::GEMINI_API_SETTINGS_JSON
+        );
+
+        // Antigravity without GEMINI_API_KEY stays untouched.
+        let no_key = profile("antigravity", &[("HTTPS_PROXY", Some("http://p"))])
+            .with_api_key_home(Some(home.path()));
+        assert!(no_key.antigravity_gemini_dir().is_none());
+
+        // Argv-only wiring never leaks into the child environment map.
+        let mut env = BTreeMap::new();
+        one.apply_to_map(&mut env);
+        assert_eq!(env[OsStr::new("GEMINI_API_KEY")], "AIzaOne");
+        assert!(!env.contains_key(OsStr::new(
+            intent_providers::antigravity::GEMINI_DIR_LAUNCH_ENV
+        )));
+    }
+
+    #[test]
+    fn providers_whose_key_wins_and_default_configs_are_left_as_saved() {
+        let home = tempfile::tempdir().unwrap();
+        for profile in [
+            profile("droid@p", &[("FACTORY_API_KEY", Some("fk-1"))]),
+            profile("auggie@p", &[("AUGMENT_SESSION_AUTH", Some("{}"))]),
+            profile("grok", &[("XAI_API_KEY", Some("xai-1"))]),
+            profile("cursor", &[("CURSOR_API_KEY", Some("k"))]),
+            profile(
+                "grok@p",
+                &[("XAI_API_KEY", Some("x")), ("GROK_HOME", Some("/g"))],
+            ),
+            profile(
+                "cursor@p",
+                &[("CURSOR_API_KEY", Some("")), ("HTTPS_PROXY", None)],
+            ),
+        ] {
+            let before = profile.entries().count();
+            let after = profile.clone().with_api_key_home(Some(home.path()));
+            assert_eq!(
+                after.entries().count(),
+                before,
+                "{}",
+                profile.provider_ref()
+            );
+        }
+        assert!(!home.path().join(".intent").exists());
+    }
+
+    #[test]
+    fn account_dir_keys_come_from_every_profile_base() {
+        for key in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME"] {
+            assert!(ACCOUNT_DIR_KEYS.contains(&key), "{key}");
+        }
+        assert_eq!(
+            expand_account_dir("grok_home", "~/.grok-work", Some(Path::new("/h"))),
+            "/h/.grok-work"
+        );
+        assert_eq!(
+            expand_account_dir("CURSOR_CONFIG_DIR", "~/.c", Some(Path::new("/h"))),
+            "~/.c"
+        );
     }
 
     #[test]
@@ -433,7 +763,7 @@ mod tests {
             codex(&[("CODEX_API_KEY", Some("sk")), ("CODEX_HOME", Some("/x"))]),
         ] {
             let before = profile.entries().count();
-            let after = profile.clone().with_codex_api_key_home(Some(home.path()));
+            let after = profile.clone().with_api_key_home(Some(home.path()));
             assert_eq!(after.entries().count(), before);
             assert!(!after.signs_in_with_codex_api_key());
         }
@@ -631,5 +961,60 @@ mod tests {
         assert_eq!(profile.secret_values(), vec!["sk-work-secret".to_string()]);
         assert!(profile.controls("OPENAI_BASE_URL"));
         assert!(!profile.controls("UNRELATED"));
+    }
+
+    #[test]
+    fn antigravity_settings_seeding_preserves_gemini_json_and_replaces_atomically() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = ProfileEnv::new(
+            "antigravity@work",
+            "f1",
+            vec![(
+                "gemini_api_key".into(),
+                Some("AIzaAtomicKey1234567890".into()),
+            )],
+        );
+        assert!(profile.uses_antigravity_api_key());
+        assert_eq!(profile.antigravity_gemini_dir(), None);
+
+        let prepared = profile.clone().with_api_key_home(Some(home.path()));
+        let gemini_dir = std::path::PathBuf::from(prepared.antigravity_gemini_dir().unwrap());
+        let app_data = gemini_dir.join(intent_providers::antigravity::DEFAULT_APP_DATA_DIR);
+        let settings_path = app_data.join(intent_providers::antigravity::SETTINGS_FILE);
+
+        let custom_json = "{\n  \"modelProvider\": \"gemini\",\n  \"theme\": \"dark\"\n}\n";
+        std::fs::write(&settings_path, custom_json).unwrap();
+        let _ = profile.clone().with_api_key_home(Some(home.path()));
+        assert_eq!(
+            std::fs::read_to_string(&settings_path).unwrap(),
+            custom_json,
+            "existing settings.json with modelProvider=gemini should not be rewritten"
+        );
+
+        std::fs::write(&settings_path, "{\"modelProvider\":\"antigravity\"}\n").unwrap();
+        let _ = profile.with_api_key_home(Some(home.path()));
+        assert_eq!(
+            std::fs::read_to_string(&settings_path).unwrap(),
+            intent_providers::antigravity::GEMINI_API_SETTINGS_JSON
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&settings_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let leftover_temps: Vec<_> = std::fs::read_dir(&app_data)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "leftover tmp files: {leftover_temps:?}"
+        );
     }
 }

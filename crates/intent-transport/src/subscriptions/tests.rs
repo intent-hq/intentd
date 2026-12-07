@@ -908,10 +908,14 @@ fn channel_event_types_full_matrix() {
         assert!(ws.iter().any(|s| s == t), "workspace missing {t}");
     }
     assert_eq!(ws.len(), 23);
-    // Comment channel — creation and deletion refresh the affected thread.
+    // Comment channel — creation, deletion, and resolution refresh the affected thread.
     assert_eq!(
         channel_event_types(Channel::Comment),
-        vec!["comment:added".to_string(), "comment:deleted".to_string()]
+        vec![
+            "comment:added".to_string(),
+            "comment:deleted".to_string(),
+            "comment:resolved".to_string(),
+        ]
     );
 }
 
@@ -3396,7 +3400,11 @@ mod agent_delta_list_projection {
         "fileBlocks",
         "stats",
     ];
-    const DETAIL_ONLY_METADATA_KEYS: &[&str] = &["pendingProposals", "proposalResolutions"];
+    const DETAIL_ONLY_METADATA_KEYS: &[&str] = &[
+        "pendingProposals",
+        "proposalResolutions",
+        "secretRequestResolutions",
+    ];
 
     /// `agent_get` serves the FULL `agent.get` detail row: every detail-only
     /// field populated and every render-preview string far over
@@ -3405,7 +3413,10 @@ mod agent_delta_list_projection {
     struct DetailAgentApi;
 
     fn detail_row() -> AgentLite {
-        let big = "x".repeat(AGENT_LIST_PREVIEW_BUDGET_BYTES * 3);
+        // Sized from the row budget so the unprojected row stays over it
+        // whatever the budget is; the projection caps these to the preview
+        // budget.
+        let big = "x".repeat(AGENT_LIST_PREVIEW_BUDGET_BYTES.max(AGENT_LIST_ROW_BUDGET_BYTES / 2));
         let metadata = json!({
             "isBackground": true,
             "specialist": "implementor",
@@ -3424,6 +3435,7 @@ mod agent_delta_list_projection {
             "pendingQuestionsMessageId": "msg-p",
             "pendingProposals": [{ "proposalId": "prop-1", "messageId": "msg-1" }],
             "proposalResolutions": { "prop-0": "applied" },
+            "secretRequestResolutions": { "sec-0": "declined" },
             "lastSeenMessageId": "msg-seen",
             "isInitialAgent": true,
             "sponsorAgentId": "agent-sponsor",
@@ -4604,6 +4616,99 @@ mod chat_message_delta {
         );
         assert_eq!(terminal["updated"][0]["block"]["text"], "Hello, world");
         assert_eq!(terminal["updated"][0]["role"], "assistant");
+    }
+
+    /// A steer splits the running turn (PROTOCOL §5.5): the output so far is
+    /// persisted as its own row right before the steered user row. The user
+    /// row's echo closes the in-flight row in the same frame, so it settles
+    /// above the steered row, and the next chunk opens the new row.
+    #[tokio::test]
+    async fn steered_user_row_closes_the_in_flight_assistant_row() {
+        let api = ConvApi::new(json!({
+            "agentId": "agent-1",
+            "messages": [
+                { "id": "user-1", "role": "user", "seq": 1,
+                  "contentBlocks": [{ "id": "user-1:0", "type": "text", "text": "please HOLD" }] },
+                { "id": "asst-a", "role": "assistant", "seq": 2, "timestamp": "2026-12-02T00:00:01Z",
+                  "contentBlocks": [{ "id": "asst-a:0", "type": "text", "text": "before" }] },
+                { "id": "steer-1", "role": "user", "seq": 3, "metadata": { "delivery": "steer" },
+                  "contentBlocks": [{ "id": "steer-1:0", "type": "text", "text": "steer" }] }
+            ],
+            "truncated": false,
+            "totalMessages": 3,
+            "nextToken": Value::Null,
+        }));
+        let mut s = ChatDeltaState::new(&agent(), DeltaEncoding::Full, None);
+        s.delta(
+            &api,
+            &chunk_event("asst-a", "asst-a:0", "text", &json!("before")),
+        )
+        .await
+        .expect("live chunk");
+        let d = s
+            .delta(&api, &message_event("agent-1", "steer-1", "user"))
+            .await
+            .expect("steered row delta");
+        let updated = d["updated"].as_array().unwrap();
+        assert_eq!(updated.len(), 1, "{d}");
+        assert_eq!(updated[0]["messageId"], "asst-a");
+        assert_eq!(updated[0]["messageSeq"], 2);
+        assert_eq!(updated[0]["streamingComplete"], true);
+        let added = d["added"].as_array().unwrap();
+        assert_eq!(added.len(), 1, "{d}");
+        assert_eq!(added[0]["messageId"], "steer-1");
+        assert_eq!(added[0]["metadata"]["delivery"], "steer");
+        // The new row's first chunk is a fresh `added` block of its own row.
+        let next = s
+            .delta(
+                &api,
+                &chunk_event("asst-b", "asst-b:0", "text", &json!("after")),
+            )
+            .await
+            .expect("next row chunk");
+        assert_eq!(next["added"][0]["messageId"], "asst-b", "{next}");
+        assert!(next["removedIds"].as_array().unwrap().is_empty(), "{next}");
+    }
+
+    /// When the steered row's echo is not seen first, the new row's first
+    /// chunk closes the previous row; a block the persisted row lacks is
+    /// removed.
+    #[tokio::test]
+    async fn chunk_of_a_new_row_closes_the_previous_row() {
+        let api = ConvApi::new(json!({
+            "agentId": "agent-1",
+            "messages": [
+                { "id": "asst-a", "role": "assistant", "seq": 2,
+                  "contentBlocks": [{ "id": "asst-a:0", "type": "text", "text": "before" }] }
+            ],
+            "truncated": false,
+            "totalMessages": 1,
+            "nextToken": Value::Null,
+        }));
+        let mut s = ChatDeltaState::new(&agent(), DeltaEncoding::Full, None);
+        s.delta(
+            &api,
+            &chunk_event("asst-a", "asst-a:0", "text", &json!("before")),
+        )
+        .await
+        .expect("live chunk");
+        s.delta(
+            &api,
+            &chunk_event("asst-a", "asst-a:1", "image", &json!({ "url": "moved" })),
+        )
+        .await
+        .expect("live block that moved to the next row");
+        let d = s
+            .delta(
+                &api,
+                &chunk_event("asst-b", "asst-b:0", "text", &json!("after")),
+            )
+            .await
+            .expect("closing frame plus the new chunk");
+        assert_eq!(d["updated"][0]["messageId"], "asst-a", "{d}");
+        assert_eq!(d["updated"][0]["streamingComplete"], true);
+        assert_eq!(d["removedIds"], json!(["asst-a:1"]), "{d}");
+        assert_eq!(d["added"][0]["messageId"], "asst-b", "{d}");
     }
 }
 

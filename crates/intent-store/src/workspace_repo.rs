@@ -13,13 +13,15 @@ use crate::agent_repo::{
     delete_in_bounded_batches, fetch_agent_usage_rows, DELETE_CASCADE_BATCH,
     UNREAD_TOP_LEVEL_SESSION_INDEX, UNREAD_TOP_LEVEL_SESSION_PREDICATE,
 };
+use crate::event_repo::{CommittedEvents, EventSeq, NewEvent, SqliteEventTx};
 use crate::{enum_from_db, enum_to_db, tags_from_db, tags_to_db, AgentUsageRow, Store};
+use intent_core::Event;
 
 #[cfg(test)]
 tokio::task_local! {
     /// Test-only seam: entered just before the workspace desktop cleanup
     /// transaction, so a test can saturate the writer at exactly that step.
-    pub(crate) static DESKTOP_CLEANUP_ENTRY: std::sync::Arc<crate::desktop_repo::DeleteBarrier>;
+    pub(crate) static DESKTOP_CLEANUP_ENTRY: std::sync::Arc<intentd_test_support::PausePoint>;
 }
 
 pub(crate) const WORKSPACE_COLUMNS: &str = "id, title, branch, base_ref, base_commit_sha, status, \
@@ -27,7 +29,8 @@ pub(crate) const WORKSPACE_COLUMNS: &str = "id, title, branch, base_ref, base_co
     repository_name, worktree_path, scope, skip_worktree, is_remote, default_model, pr_number, \
     pr_url, pr_status, active_pull_request, pull_requests, context_links, archived, archived_at, \
     tags, created_at, updated_at, last_activity, token_usage, setup_script, checkout_mode, \
-    browser_client_id, last_content_activity, retired_at, label, auto_archive_disabled, plain_folder";
+    browser_client_id, last_content_activity, retired_at, label, auto_archive_disabled, plain_folder, \
+    work_done, parent_workspace_id";
 
 // Shared with deletion query-cost regressions so they exercise the exact
 // production statements, including their candidate-selection work.
@@ -55,6 +58,16 @@ pub enum RepositoryWorkspaceDeleteDisposition {
     Committed,
     /// The original attempt has not established either of those facts.
     Unknown,
+}
+
+/// A delete that started and did not finish; see [`Store::pending_deletes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingDelete {
+    Workspace(WorkspaceId),
+    Agent {
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    },
 }
 
 /// Original result and independent Store-phase facts from the same operation.
@@ -175,6 +188,17 @@ impl Store {
         dispatch!(self, backend => backend.get_workspace(id).await)
     }
 
+    /// Every workspace whose `parent_workspace_id` names `parent` (§5.1
+    /// "Workspace lineage"), oldest first, in any status. Home records and
+    /// the Assistant workspace are never children.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_workspace_children(&self, parent: &WorkspaceId) -> Result<Vec<Workspace>> {
+        dispatch!(self, backend => backend.list_workspace_children(parent).await)
+    }
+
     /// Update an existing workspace, preserving `branch`, `id`, the
     /// guarded `last_activity` and archive lifecycle columns, or return
     /// `NotFound`. Returns the stored branch.
@@ -204,7 +228,8 @@ impl Store {
     /// Likewise `auto_archive_disabled` moves only through
     /// [`Self::set_workspace_auto_archive_disabled`].
     /// `plain_folder` is insert-only: no update path ever writes it (§5.1
-    /// "Plain-folder workspaces").
+    /// "Plain-folder workspaces"). So is `parent_workspace_id` (§5.1
+    /// "Workspace lineage").
     ///
     /// # Errors
     ///
@@ -484,6 +509,29 @@ impl Store {
         dispatch!(self, backend => backend.delete_workspace(id).await)
     }
 
+    /// Workspace and agent deletes that started and did not finish: on
+    /// Postgres, a bounded delete stopped part-way (a crash, a failed batch)
+    /// leaves its workspace or agent half-purged until it is deleted again,
+    /// as `SQLite` does; re-issuing the full delete (service teardown
+    /// included) finishes it. Always empty on `SQLite`, which keeps no record.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Internal` if the database read fails.
+    pub async fn pending_deletes(&self) -> Result<Vec<PendingDelete>> {
+        dispatch!(self, backend => backend.pending_deletes().await)
+    }
+
+    /// Test seam for the services startup sweep: `SQLite` records no delete,
+    /// so a test adds the record a stopped Postgres delete would have left.
+    /// [`Self::pending_deletes`] lists it while its workspace or agent row
+    /// exists, as the Postgres record lives until its delete finishes.
+    /// `SQLite` only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn inject_pending_delete(&self, record: PendingDelete) {
+        sqlite_only!(panic "inject_pending_delete", self, backend => backend.inject_pending_delete(record));
+    }
+
     /// Run the same deletion once, retaining facts before projecting its result.
     ///
     /// `NoEffect` is only the original initial absent observation. A later
@@ -617,6 +665,30 @@ impl Store {
         client_id: Option<&ClientId>,
     ) -> Result<()> {
         dispatch!(self, backend => backend.set_workspace_browser_client(id, client_id).await)
+    }
+
+    /// [`Store::set_workspace_browser_client`], appending `event` (the
+    /// pin's `workspace:updated` delta) in the same transaction: the delta
+    /// commits with the pin or not at all, so the event log's seq order is
+    /// the pin's commit order across every writer of the tenant. Once
+    /// committed, the event goes to `after_commit` ([`CommittedEvents`]).
+    /// Returns the appended event and its seq.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the workspace does not exist (nothing
+    /// is written or handed off); `Error::Internal` if the database
+    /// operation fails.
+    pub async fn set_workspace_browser_client_with_event(
+        &self,
+        id: &WorkspaceId,
+        client_id: Option<&ClientId>,
+        event: &NewEvent,
+        after_commit: std::sync::Arc<dyn CommittedEvents>,
+    ) -> Result<(Event, EventSeq)> {
+        dispatch!(self, backend => backend
+            .set_workspace_browser_client_with_event(id, client_id, event, after_commit)
+            .await)
     }
 
     /// The persisted per-workspace browser-client pin; `Ok(None)` when
@@ -830,6 +902,43 @@ impl Store {
 }
 
 impl crate::SqliteStore {
+    /// `SQLite` records no delete, so none is pending (see
+    /// [`Store::pending_deletes`]).
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[expect(clippy::unused_async, reason = "same signature as the Postgres store")]
+    pub(crate) async fn pending_deletes(&self) -> Result<Vec<PendingDelete>> {
+        Ok(Vec::new())
+    }
+
+    /// Test builds: the records [`Store::inject_pending_delete`] added for
+    /// this database whose workspace or agent row still exists (a finished
+    /// delete drops its Postgres record in its final transaction).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn pending_deletes(&self) -> Result<Vec<PendingDelete>> {
+        let injected = injected_pending_deletes::for_store(self)?;
+        let mut pending = Vec::with_capacity(injected.len());
+        for record in injected {
+            let exists = match &record {
+                PendingDelete::Workspace(id) => self.get_workspace(id).await.map(|_| ()),
+                PendingDelete::Agent { agent_id, .. } => self
+                    .get_agent_session_with_transcript(agent_id)
+                    .await
+                    .map(|_| ()),
+            };
+            match exists {
+                Ok(()) => pending.push(record),
+                Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(pending)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn inject_pending_delete(&self, record: PendingDelete) {
+        injected_pending_deletes::push(self, record);
+    }
+
     pub async fn workspace_content_clocks(
         &self,
         workspace_ids: &[WorkspaceId],
@@ -974,7 +1083,7 @@ impl crate::SqliteStore {
         }
         let sql = format!(
             "INSERT INTO workspace ({WORKSPACE_COLUMNS}, auto_commit_enabled) VALUES \
-             (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+             (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
         );
         let query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&ws.id.0)
@@ -1016,6 +1125,8 @@ impl crate::SqliteStore {
             .bind(&ws.label)
             .bind(i64::from(ws.auto_archive_disabled))
             .bind(i64::from(ws.plain_folder))
+            .bind(i64::from(ws.work_done))
+            .bind(ws.parent_workspace_id.as_ref().map(WorkspaceId::as_str))
             .bind(auto_commit.map(i64::from));
         lifecycle.begin(&[crate::RepositoryLifecycleKey::Workspace(ws.id.clone())])?;
         if let Some(admission) = admission {
@@ -1036,6 +1147,20 @@ impl crate::SqliteStore {
         }
         lifecycle.settle_after_retirement().await?;
         Ok(())
+    }
+
+    pub async fn list_workspace_children(&self, parent: &WorkspaceId) -> Result<Vec<Workspace>> {
+        let sql = format!(
+            "SELECT {WORKSPACE_COLUMNS} FROM workspace WHERE parent_workspace_id = ? \
+             AND id <> ? AND {NOT_HOME_RECORD} ORDER BY created_at, rowid"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(&parent.0)
+            .bind(CHIEF_WORKSPACE_ID)
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("list workspace children failed: {e}")))?;
+        rows.iter().map(map_workspace_row).collect()
     }
 
     pub async fn get_workspace(&self, id: &WorkspaceId) -> Result<Workspace> {
@@ -1084,7 +1209,7 @@ impl crate::SqliteStore {
              last_activity=CASE WHEN julianday(?) IS NOT NULL \
                AND (last_activity IS NULL OR julianday(last_activity) IS NULL \
                OR julianday(last_activity) < julianday(?)) THEN ? ELSE last_activity END, \
-             token_usage=?, setup_script=?, checkout_mode=? WHERE id=? RETURNING branch",
+             token_usage=?, setup_script=?, checkout_mode=?, work_done=? WHERE id=? RETURNING branch",
         )
         .bind(&ws.title)
         .bind(branch)
@@ -1120,6 +1245,7 @@ impl crate::SqliteStore {
         .bind(token_usage_to_db(ws)?)
         .bind(setup_script_to_db(ws)?)
         .bind(checkout_mode_to_db(ws)?)
+        .bind(i64::from(ws.work_done))
         .bind(&ws.id.0)
         .fetch_optional(self.write_pool())
         .await
@@ -1578,8 +1704,7 @@ impl crate::SqliteStore {
         // early but cannot leave authority attached to a deleted agent.
         #[cfg(test)]
         if let Ok(barrier) = DESKTOP_CLEANUP_ENTRY.try_with(std::sync::Arc::clone) {
-            barrier.entered.notify_one();
-            barrier.release.notified().await;
+            barrier.pause().await;
         }
         // A busy or saturated writer retries the whole idempotent cleanup
         // transaction, so it cannot fail the delete half-way (intent-hq/intent#7705).
@@ -1604,8 +1729,7 @@ impl crate::SqliteStore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             if let Some(barrier) = barrier {
-                barrier.entered.notify_one();
-                barrier.release.notified().await;
+                barrier.pause().await;
             }
         }
 
@@ -1696,7 +1820,7 @@ impl crate::SqliteStore {
         loop {
             let store = self.clone();
             let id = id.clone();
-            let deleted = tokio::spawn(async move {
+            let deleted = intent_core::spawn_detached(async move {
                 // Keep the writer until eviction so a subsequent writer also
                 // observes the completed batch's overlay cleanup. Only the
                 // acquire is retried (nothing has run yet), so a saturated
@@ -1732,7 +1856,7 @@ impl crate::SqliteStore {
         // must survive cancellation at the commit boundary for the same reason.
         let store = self.clone();
         let id = id.clone();
-        tokio::spawn(async move {
+        intent_core::spawn_detached(async move {
             let result = store.finish_workspace_delete(&id).await;
             if result.is_ok() {
                 // Receipt only: the original commit and overlay eviction have
@@ -1953,6 +2077,34 @@ impl crate::SqliteStore {
             return Err(Error::NotFound(format!("workspace {id}")));
         }
         Ok(())
+    }
+
+    pub async fn set_workspace_browser_client_with_event(
+        &self,
+        id: &WorkspaceId,
+        client_id: Option<&ClientId>,
+        event: &NewEvent,
+        after_commit: std::sync::Arc<dyn CommittedEvents>,
+    ) -> Result<(Event, EventSeq)> {
+        let mut tx = SqliteEventTx::begin(self).await?;
+        let body = async {
+            let res = sqlx::query("UPDATE workspace SET browser_client_id = ? WHERE id = ?")
+                .bind(client_id.map(|c| c.0.as_str()))
+                .bind(&id.0)
+                .execute(tx.conn())
+                .await
+                .map_err(|e| Error::Internal(format!("set browser_client_id failed: {e}")))?;
+            if res.rows_affected() == 0 {
+                return Err(Error::NotFound(format!("workspace {id}")));
+            }
+            tx.append_event(event).await
+        }
+        .await;
+        let (_, appended) = tx.finish(body, after_commit).await?;
+        appended
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Internal("browser pin: no appended event".into()))
     }
 
     pub async fn workspace_browser_client(&self, id: &WorkspaceId) -> Result<Option<ClientId>> {
@@ -2491,6 +2643,9 @@ fn map_workspace_row(row: &SqliteRow) -> Result<Workspace> {
         label: col(row, "label")?,
         auto_archive_disabled: col::<i64>(row, "auto_archive_disabled")? != 0,
         plain_folder: col::<i64>(row, "plain_folder")? != 0,
+        work_done: col::<i64>(row, "work_done")? != 0,
+        parent_workspace_id: col::<Option<String>>(row, "parent_workspace_id")?
+            .map(WorkspaceId::from_string),
         // The remaining fields are never persisted: `activity` is derived
         // (§9.9), the emit-only fields (card aggregates, `displayStatus`, the
         // wait/script/background flags, `diskUsage`,
@@ -2529,5 +2684,47 @@ mod row_mapper_tests {
             missing.is_empty(),
             "WORKSPACE_COLUMNS lists columns map_workspace_row never reads: {missing:?}"
         );
+    }
+}
+
+/// Records [`Store::inject_pending_delete`] added, per database. Kept off
+/// `SqliteStore` so test-support builds keep its size (service futures that
+/// hold a `Store` have stack budgets). Keyed by the database's lifecycle
+/// domain, which every store handle of one database file shares; held
+/// weakly, so a dropped database's records go with it.
+#[cfg(any(test, feature = "test-support"))]
+mod injected_pending_deletes {
+    use std::sync::{Arc, Mutex, Weak};
+
+    use intent_core::{Error, Result};
+
+    use crate::repository_lifecycle::LifecycleDomain;
+    use crate::PendingDelete;
+
+    type Records = Vec<(Weak<LifecycleDomain>, PendingDelete)>;
+
+    static RECORDS: Mutex<Records> = Mutex::new(Vec::new());
+
+    fn domain(store: &crate::SqliteStore) -> &Arc<LifecycleDomain> {
+        &store.repository_lifecycle
+    }
+
+    pub(super) fn push(store: &crate::SqliteStore, record: PendingDelete) {
+        if let Ok(mut records) = RECORDS.lock() {
+            records.retain(|(owner, _)| owner.strong_count() > 0);
+            records.push((Arc::downgrade(domain(store)), record));
+        }
+    }
+
+    pub(super) fn for_store(store: &crate::SqliteStore) -> Result<Vec<PendingDelete>> {
+        let domain = domain(store);
+        let records = RECORDS
+            .lock()
+            .map_err(|_| Error::Internal("injected pending deletes poisoned".into()))?;
+        Ok(records
+            .iter()
+            .filter(|(owner, _)| std::ptr::eq(owner.as_ptr(), Arc::as_ptr(domain)))
+            .map(|(_, record)| record.clone())
+            .collect())
     }
 }

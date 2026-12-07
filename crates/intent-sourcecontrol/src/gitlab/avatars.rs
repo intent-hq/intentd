@@ -15,7 +15,12 @@ pub(super) fn owner_avatar(
     if namespace.get("full_path")?.as_str()? != owner {
         return None;
     }
-    let raw = namespace.get("avatar_url")?.as_str()?;
+    validated(instance, namespace.get("avatar_url")?.as_str()?)
+}
+
+/// A raw GitLab avatar reference resolved against the logical instance, or
+/// `None` unless it is a credential-free HTTPS URL within the size bound.
+pub(super) fn validated(instance: &GitlabInstance, raw: &str) -> Option<String> {
     if raw.is_empty()
         || raw.len() > MAX_AVATAR_URL_BYTES
         || raw

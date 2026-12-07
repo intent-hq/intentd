@@ -458,7 +458,7 @@ impl Services {
                     || crate::agent_ops::ensure_provider_available_checked(
                         "agent.importableSessions.list",
                         id,
-                        &settings.providers,
+                        &settings,
                         false,
                     )
                     .is_ok()
@@ -505,6 +505,7 @@ impl Services {
         let candidates = self.import_candidates(params.provider.as_deref())?;
         let manager = self.require_import_manager()?;
         let cwd = std::env::temp_dir();
+        // request-scope: allow — joined in place; session import is owner-only and these tasks read provider transcripts
         let mut tasks = tokio::task::JoinSet::new();
         for (index, provider) in candidates.iter().cloned().enumerate() {
             let manager = manager.clone();
@@ -514,7 +515,7 @@ impl Services {
                 let settings = services.effective_settings();
                 if crate::agent_ops::provider_is_disabled(
                     &provider,
-                    settings.providers.enabled.as_ref(),
+                    crate::provider_enablement::ProviderEnablement::of(&settings),
                 ) {
                     return (
                         index,
@@ -608,7 +609,7 @@ impl Services {
             crate::agent_ops::ensure_provider_available_checked(
                 "agent.importSession",
                 &provider,
-                &self.effective_settings().providers,
+                &self.effective_settings(),
                 false,
             )?;
         }
@@ -1103,6 +1104,7 @@ async fn attach_repo_roots(page: &mut [Value]) {
         .collect();
     distinct.sort();
     distinct.dedup();
+    // request-scope: allow — joined in place; resolves repository roots on disk, no store access
     let mut tasks = tokio::task::JoinSet::new();
     for cwd in distinct {
         tasks.spawn(async move {

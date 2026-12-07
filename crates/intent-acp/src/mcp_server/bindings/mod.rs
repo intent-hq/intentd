@@ -20,6 +20,7 @@ use serde_json::Value;
 
 pub(crate) mod agent;
 pub(crate) mod app;
+pub(crate) mod app_library;
 pub(crate) mod browser;
 pub(crate) mod comment;
 pub(crate) mod cross_workspace;
@@ -35,6 +36,7 @@ pub(crate) mod mcp;
 pub(crate) mod note;
 pub(crate) mod pr;
 pub(crate) mod primitive;
+pub(crate) mod rpc;
 pub(crate) mod script;
 pub(crate) mod search;
 pub(crate) mod secret;
@@ -56,6 +58,12 @@ pub(crate) mod workspace;
 #[cfg(test)]
 pub fn prelude() -> String {
     prelude_for(&AgentFeaturesSettings::default())
+}
+
+/// The prelude line of `ws.workspace.retrySetup()`, which a bridge adds only
+/// when its API offers the setup retry.
+pub(crate) fn setup_retry_prelude() -> &'static str {
+    workspace::RETRY_SETUP_PRELUDE
 }
 
 /// Feature-aware prelude: namespaces disabled in `[agentFeatures]` are
@@ -136,6 +144,7 @@ fn namespaces_prelude(features: &AgentFeaturesSettings, is_sub_agent: bool) -> S
         fragments.push(mcp::PRELUDE);
     }
     fragments.push(file::PRELUDE);
+    fragments.push(app_library::PRELUDE);
     let app = app::prelude_for(features);
     fragments.push(&app);
     let mut out = fragments.join("\n");
@@ -152,6 +161,30 @@ pub fn prelude_for_workspace(
     is_sub_agent: bool,
     workspace_id: &WorkspaceId,
     machine_models: bool,
+) -> String {
+    assemble_prelude(features, is_sub_agent, workspace_id, machine_models, false)
+}
+
+/// [`prelude_for_workspace`] for an agent's own `workspace_api` bridge: the
+/// top-level Assistant also gets the stubs for bindings `ws.rpc` replaced
+/// (`rpc::REPLACED_BY_RPC`). Hooks keep the plain prelude, so saved hook code
+/// that calls an older binding keeps working.
+#[must_use]
+pub(crate) fn prelude_for_agent_bridge(
+    features: &AgentFeaturesSettings,
+    is_sub_agent: bool,
+    workspace_id: &WorkspaceId,
+    machine_models: bool,
+) -> String {
+    assemble_prelude(features, is_sub_agent, workspace_id, machine_models, true)
+}
+
+fn assemble_prelude(
+    features: &AgentFeaturesSettings,
+    is_sub_agent: bool,
+    workspace_id: &WorkspaceId,
+    machine_models: bool,
+    retire_replaced: bool,
 ) -> String {
     let chief_features;
     let features = if workspace_id.is_chief() && features.secret_requests {
@@ -170,6 +203,12 @@ pub fn prelude_for_workspace(
     if workspace_id.is_chief() {
         prelude.push_str(app::mcp::PRELUDE);
         prelude.push_str(app::chats::PRELUDE);
+        if !is_sub_agent {
+            prelude.push_str(rpc::PRELUDE);
+            if retire_replaced {
+                prelude.push_str(&rpc::replaced_prelude());
+            }
+        }
     }
     prelude.push_str(suggest::guard_prelude());
     prelude
@@ -236,13 +275,17 @@ pub(crate) const RETIRED_ALLOWED_METHODS: &[&str] = &[
     "agent.snapshot",
     "agent.status",
     "agent.summary",
+    "appLibrary.get",
+    "appLibrary.list",
     "browser.clients",
     "browser.docs",
     "browser.listTabs",
     "comment.getThread",
     "comment.list",
+    "crossWorkspace.listAgents",
     "crossWorkspace.listNotes",
     "crossWorkspace.listSiblings",
+    "crossWorkspace.readConversation",
     "crossWorkspace.readNote",
     "crossWorkspace.search",
     "discussion.conversations",
@@ -350,6 +393,14 @@ async fn dispatch_binding(
     args: &Value,
 ) -> Result<Option<Value>, String> {
     if let Some(rest) = method.strip_prefix("help.") {
+        if rest == "get" && workspace_id.is_chief() {
+            if let Some(guide) = opt_str(args, "namespace")
+                .as_deref()
+                .and_then(|topic| api.app_guide_help(topic))
+            {
+                return guide.map(|text| Some(Value::String(text)));
+            }
+        }
         let plain_folder = is_plain_folder(api, workspace_id).await;
         let mut help = help::dispatch(
             workspace_id,
@@ -362,6 +413,14 @@ async fn dispatch_binding(
         // Live remote-placement discovery on the agent namespace, present
         // only when the daemon has a configured execution node. Remote
         // agents start from a git commit, so plain folders never list it.
+        if help::is_workspace_topic(opt_str(args, "namespace").as_deref())
+            && api.offers_setup_retry()
+        {
+            if let Value::String(text) = &mut help {
+                text.push('\n');
+                text.push_str(workspace::RETRY_SETUP_HELP);
+            }
+        }
         if !plain_folder && help::wants_placement_help(opt_str(args, "namespace").as_deref()) {
             if let (Value::String(text), Some(extra)) = (
                 &mut help,
@@ -429,9 +488,16 @@ async fn dispatch_binding(
             .map(Some);
     }
     if let Some(rest) = method.strip_prefix("crossWorkspace.") {
-        return cross_workspace::dispatch(api, workspace_id, rest, args)
-            .await
-            .map(Some);
+        return cross_workspace::dispatch(
+            api,
+            workspace_id,
+            caller_agent_id,
+            eval_budget,
+            rest,
+            args,
+        )
+        .await
+        .map(Some);
     }
     if let Some(rest) = method.strip_prefix("search.") {
         return search::dispatch(api, workspace_id, rest, args)
@@ -493,7 +559,7 @@ async fn dispatch_binding(
         .map(Some);
     }
     if let Some(rest) = method.strip_prefix("hook.") {
-        return hook::dispatch(api, workspace_id, caller_agent_id, rest, args)
+        return hook::dispatch(api, workspace_id, caller_agent_id, eval_budget, rest, args)
             .await
             .map(Some);
     }
@@ -521,6 +587,24 @@ async fn dispatch_binding(
         return file::dispatch(api, workspace_id, caller_agent_id, rest, args)
             .await
             .map(Some);
+    }
+    if let Some(rest) = method.strip_prefix("appLibrary.") {
+        return app_library::dispatch(api, workspace_id, caller_agent_id, rest, args)
+            .await
+            .map(Some);
+    }
+    if let Some(rest) = method.strip_prefix("rpc.") {
+        return rpc::dispatch(
+            api,
+            workspace_id,
+            caller_agent_id,
+            is_sub_agent,
+            eval_budget,
+            rest,
+            args,
+        )
+        .await
+        .map(Some);
     }
     if let Some(rest) = method.strip_prefix("app.") {
         return app::try_dispatch(
@@ -636,10 +720,13 @@ pub(crate) async fn is_plain_folder(
 
 /// Convert a [`intent_core::Error`] into the JS-visible error text used
 /// throughout these bindings (the trait's `Display` impl already renders the
-/// message content the reference builders threw).
+/// message content the reference builders threw). A shutdown error is also
+/// noted for the enclosing run ([`intent_core::shutdown`]), since its type
+/// does not survive the text.
 // By-value so it slots point-free into `map_err(map_err)` in every binding.
 #[expect(clippy::needless_pass_by_value)]
 pub(crate) fn map_err(e: intent_core::Error) -> String {
+    intent_core::shutdown::note(&e);
     e.to_string()
 }
 
@@ -692,6 +779,116 @@ pub(crate) fn insert_workspace_links(row: &mut Value) {
     obj.insert("markdownLink".to_string(), Value::String(markdown_link));
 }
 
+/// Canonical workspace-qualified agent link plus a Markdown link labelled with
+/// the agent's name (`Agent` when blank): `(intent://local/{ws}/agent/{id},
+/// [Name](intent://local/{ws}/agent/{id}))`.
+pub(crate) fn agent_links(workspace_id: &str, agent_id: &str, name: &str) -> (String, String) {
+    let link = format!("intent://local/{workspace_id}/agent/{agent_id}");
+    let label = if name.trim().is_empty() {
+        "Agent"
+    } else {
+        name
+    };
+    let markdown_link = markdown_link(label, &link);
+    (link, markdown_link)
+}
+
+/// Add `link` and `markdownLink` (see [`agent_links`]) to a JSON object that
+/// carries a non-blank `agentId` or `id` field; label prefers `agentName` then
+/// `name` (falling back to `"Agent"`). Non-objects and objects without an
+/// agent ID are left untouched.
+pub(crate) fn insert_agent_links(workspace_id: &str, row: &mut Value) {
+    let Some(obj) = row.as_object_mut() else {
+        return;
+    };
+    let nested_agent = obj.get("agent").and_then(Value::as_object);
+    let Some(agent_id) = obj
+        .get("agentId")
+        .or_else(|| obj.get("id"))
+        .or_else(|| nested_agent.and_then(|a| a.get("id")))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return;
+    };
+    let name = obj
+        .get("agentName")
+        .or_else(|| obj.get("name"))
+        .or_else(|| nested_agent.and_then(|a| a.get("name")))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let (link, markdown_link) = agent_links(workspace_id, agent_id, name);
+    obj.insert("link".to_string(), Value::String(link));
+    obj.insert("markdownLink".to_string(), Value::String(markdown_link));
+}
+
+/// Canonical workspace-qualified message link plus a Markdown link labelled
+/// with the agent's name (`Agent` when blank):
+/// `(intent://local/{ws}/agent/{agent_id}/message/{message_id}, ...)`.
+pub(crate) fn message_links(
+    workspace_id: &str,
+    agent_id: &str,
+    message_id: &str,
+    agent_name: &str,
+) -> (String, String) {
+    let link = format!("intent://local/{workspace_id}/agent/{agent_id}/message/{message_id}");
+    let label = if agent_name.trim().is_empty() {
+        "Agent"
+    } else {
+        agent_name
+    };
+    let markdown_link = markdown_link(label, &link);
+    (link, markdown_link)
+}
+
+/// Canonical workspace-qualified note link plus a Markdown link labelled with
+/// the note's title (`Untitled` when blank): `(intent://local/{ws}/note/{id},
+/// [Title](intent://local/{ws}/note/{id}))`.
+pub(crate) fn note_links(workspace_id: &str, note_id: &str, title: &str) -> (String, String) {
+    let link = format!("intent://local/{workspace_id}/note/{note_id}");
+    let label = if title.trim().is_empty() {
+        "Untitled"
+    } else {
+        title
+    };
+    let markdown_link = markdown_link(label, &link);
+    (link, markdown_link)
+}
+
+/// Add `link` and `markdownLink` (see [`note_links`]) to a JSON object with a
+/// non-blank string `id` field; label uses `title` (falling back to
+/// `"Untitled"`).
+pub(crate) fn insert_note_links(workspace_id: &str, row: &mut Value) {
+    let Some(obj) = row.as_object_mut() else {
+        return;
+    };
+    let Some(note_id) = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return;
+    };
+    let title = obj.get("title").and_then(Value::as_str).unwrap_or("");
+    let (link, markdown_link) = note_links(workspace_id, note_id, title);
+    obj.insert("link".to_string(), Value::String(link));
+    obj.insert("markdownLink".to_string(), Value::String(markdown_link));
+}
+
+/// Canonical workspace-qualified task link plus a Markdown link labelled with
+/// the task's title (`Untitled` when blank): `(intent://local/{ws}/task/{id},
+/// [Title](intent://local/{ws}/task/{id}))`.
+pub(crate) fn task_links(workspace_id: &str, task_note_id: &str, title: &str) -> (String, String) {
+    let link = format!("intent://local/{workspace_id}/task/{task_note_id}");
+    let label = if title.trim().is_empty() {
+        "Untitled"
+    } else {
+        title
+    };
+    let markdown_link = markdown_link(label, &link);
+    (link, markdown_link)
+}
+
 /// Per-session fields the agent must never learn about
 /// (`intent_core::model::AGENT_HIDDEN_FIELDS`): stripped from every
 /// `ws.agent.*` and `ws.event.*` result (however deeply nested) before it
@@ -736,6 +933,106 @@ mod workspace_link_tests {
             insert_workspace_links(&mut other);
             assert_eq!(other, before);
         }
+    }
+
+    #[test]
+    fn agent_message_note_and_task_links_format_escape_and_fallback() {
+        assert_eq!(
+            agent_links("amber-forest", "agent-1", "Backend [v2] \\ Lead"),
+            (
+                "intent://local/amber-forest/agent/agent-1".to_string(),
+                r"[Backend \[v2\] \\ Lead](intent://local/amber-forest/agent/agent-1)".to_string(),
+            )
+        );
+        assert_eq!(
+            agent_links("__chief__", "chat-1", "  "),
+            (
+                "intent://local/__chief__/agent/chat-1".to_string(),
+                "[Agent](intent://local/__chief__/agent/chat-1)".to_string(),
+            )
+        );
+        assert_eq!(
+            message_links("amber-forest", "agent-1", "msg-9", "Code [Reviewer]"),
+            (
+                "intent://local/amber-forest/agent/agent-1/message/msg-9".to_string(),
+                r"[Code \[Reviewer\]](intent://local/amber-forest/agent/agent-1/message/msg-9)"
+                    .to_string(),
+            )
+        );
+        assert_eq!(
+            message_links("amber-forest", "agent-1", "msg-9", ""),
+            (
+                "intent://local/amber-forest/agent/agent-1/message/msg-9".to_string(),
+                "[Agent](intent://local/amber-forest/agent/agent-1/message/msg-9)".to_string(),
+            )
+        );
+        assert_eq!(
+            note_links("amber-forest", "spec", "Spec [Draft]"),
+            (
+                "intent://local/amber-forest/note/spec".to_string(),
+                r"[Spec \[Draft\]](intent://local/amber-forest/note/spec)".to_string(),
+            )
+        );
+        assert_eq!(
+            note_links("amber-forest", "n-1", "   ").1,
+            "[Untitled](intent://local/amber-forest/note/n-1)"
+        );
+        assert_eq!(
+            task_links("amber-forest", "t-1", "Ship [PR]"),
+            (
+                "intent://local/amber-forest/task/t-1".to_string(),
+                r"[Ship \[PR\]](intent://local/amber-forest/task/t-1)".to_string(),
+            )
+        );
+        assert_eq!(
+            task_links("amber-forest", "t-1", "").1,
+            "[Untitled](intent://local/amber-forest/task/t-1)"
+        );
+    }
+
+    #[test]
+    fn insert_agent_and_note_links_handle_shapes_and_skip_missing_ids() {
+        let mut by_id = json!({ "id": "agent-1", "name": "Planner" });
+        insert_agent_links("ws-1", &mut by_id);
+        assert_eq!(by_id["link"], "intent://local/ws-1/agent/agent-1");
+        assert_eq!(
+            by_id["markdownLink"],
+            "[Planner](intent://local/ws-1/agent/agent-1)"
+        );
+
+        let mut by_agent_id = json!({ "agentId": "agent-2", "agentName": "  " });
+        insert_agent_links("ws-1", &mut by_agent_id);
+        assert_eq!(by_agent_id["link"], "intent://local/ws-1/agent/agent-2");
+        assert_eq!(
+            by_agent_id["markdownLink"],
+            "[Agent](intent://local/ws-1/agent/agent-2)"
+        );
+
+        for mut skipped in [
+            json!({ "taskNoteId": "t-1", "disposition": "held:blocked-on-deps" }),
+            json!({ "agentId": "   ", "agentName": "Blank" }),
+            json!({ "id": "" }),
+            json!("not-an-object"),
+        ] {
+            let before = skipped.clone();
+            insert_agent_links("ws-1", &mut skipped);
+            assert_eq!(skipped, before);
+        }
+
+        let mut note = json!({ "id": "n-1", "title": "Design" });
+        insert_note_links("ws-2", &mut note);
+        assert_eq!(note["link"], "intent://local/ws-2/note/n-1");
+        assert_eq!(
+            note["markdownLink"],
+            "[Design](intent://local/ws-2/note/n-1)"
+        );
+
+        let mut untitled = json!({ "id": "n-2" });
+        insert_note_links("ws-2", &mut untitled);
+        assert_eq!(
+            untitled["markdownLink"],
+            "[Untitled](intent://local/ws-2/note/n-2)"
+        );
     }
 }
 

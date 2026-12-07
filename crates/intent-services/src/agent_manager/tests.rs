@@ -23,11 +23,12 @@ use tokio::time::{timeout, Duration};
 
 use super::{
     budget_admits, charged_bytes, compute_process_cap, derive_agent_type, derive_is_orchestrator,
-    is_cancel_transport_closed, pop_and_wake_waiter, recommended_memory_budget_bytes,
-    resolve_npx_only, resolve_spawn, settle_stale_waiter, text_prompt, usage_message_origin,
-    AgentHandle, AgentManager, BusEventSink, KillFn, LocalResources, ProcessRegistry,
-    RegistryInner, ResolvedSpawn, RuntimeHandle, TreeMemoryProbe, TreeSample, DEFAULT_AGENT_TYPE,
-    HOST_MEMORY_RESERVE_BYTES, PROVISIONAL_AGENT_BYTES, REASON_MEMORY_BUDGET, REASON_SLOTS,
+    host_memory_reserve_bytes, is_cancel_transport_closed, pop_and_wake_waiter,
+    recommended_memory_budget_bytes, resolve_npx_only, resolve_spawn, settle_stale_waiter,
+    small_host_reserve_bytes, text_prompt, usage_message_origin, AgentHandle, AgentManager,
+    BusEventSink, KillFn, LocalResources, ProcessRegistry, RegistryInner, ResolvedSpawn,
+    RuntimeHandle, TreeMemoryProbe, TreeSample, DEFAULT_AGENT_TYPE, HOST_MEMORY_RESERVE_BYTES,
+    PROVISIONAL_AGENT_BYTES, REASON_MEMORY_BUDGET, REASON_SLOTS,
 };
 use crate::agent_ops::user_message_blocks;
 use crate::events::{EventBus, SubscriptionFilter};
@@ -190,9 +191,10 @@ fn compute_process_cap_reserves_8gb_and_budgets_1gb_per_agent() {
 
 #[test]
 fn compute_process_cap_lower_clamp_floors_at_4() {
-    // Below the 8 GB reserve the subtraction saturates to 0 → clamp to 4.
+    // An unknown (0) total keeps today's floor; a known small host follows
+    // the small-host rule (intent-hq/intent#9809).
     assert_eq!(compute_process_cap(0), 4);
-    assert_eq!(compute_process_cap(4 * super::GB), 4);
+    assert_eq!(compute_process_cap(4 * super::GB), 2);
     // Just past the reserve, the raw budget (1..=4 GB) is still at or below the floor.
     assert_eq!(compute_process_cap(12 * super::GB), 4);
     // First value above the floor.
@@ -208,12 +210,99 @@ fn compute_process_cap_upper_clamp_caps_at_100() {
     assert_eq!(compute_process_cap(u64::MAX), 100);
 }
 
+/// Today's (pre-#9809) formulas, kept here so the small-host rule can be
+/// proven to only ever lower them.
+fn legacy_cap(total: u64) -> usize {
+    (total.saturating_sub(8 * super::GB) / super::GB).clamp(4, 100) as usize
+}
+fn legacy_budget(total: u64) -> u64 {
+    (total.saturating_sub(8 * super::GB) / 2).max(4 * super::GB)
+}
+
+/// intent-hq/intent#9809: below 12 GiB the auto slot cap, budget and host
+/// reserve follow the small-host formulas; at or above it they are exactly
+/// today's, including a 15.5 GiB "nominal 16 GB" box.
+#[test]
+fn small_host_defaults_match_the_worked_values() {
+    let gib = super::GB;
+    let mib = 1024 * 1024;
+    let at = |tenths: u64| tenths * gib / 10;
+    // 3.8 GiB: reserve 1.9 GiB, budget ~0.95 GiB, 2 slots.
+    assert_eq!(small_host_reserve_bytes(at(38)), Some(at(38) / 2));
+    assert_eq!(compute_process_cap(at(38)), 2);
+    assert_eq!(
+        recommended_memory_budget_bytes(at(38)),
+        (at(38) - at(38) / 2) / 2
+    );
+    assert_eq!(
+        host_memory_reserve_bytes(Some(at(38))),
+        at(38) / 2 + PROVISIONAL_AGENT_BYTES
+    );
+    // 8 GiB: reserve 4 GiB, budget 2 GiB, 4 slots.
+    assert_eq!(compute_process_cap(8 * gib), 4);
+    assert_eq!(recommended_memory_budget_bytes(8 * gib), 2 * gib);
+    assert_eq!(
+        host_memory_reserve_bytes(Some(8 * gib)),
+        4 * gib + PROVISIONAL_AGENT_BYTES
+    );
+    // 11.9 GiB: budget ~2.97 GiB, 4 slots.
+    assert_eq!(compute_process_cap(at(119)), 4);
+    let budget = recommended_memory_budget_bytes(at(119));
+    assert!(
+        budget > gib / 1000 * 2970 && budget < gib / 1000 * 2980,
+        "{budget}"
+    );
+    // A tiny host keeps the 512 MiB budget floor and the 2-slot floor.
+    assert_eq!(recommended_memory_budget_bytes(gib), 512 * mib);
+    assert_eq!(compute_process_cap(gib), 2);
+    // At and above 12 GiB, and for an unknown (0) total: exactly today's.
+    for total in [0, 12 * gib, at(155), 16 * gib, 48 * gib, 128 * gib] {
+        assert_eq!(
+            compute_process_cap(total),
+            legacy_cap(total),
+            "cap at {total}"
+        );
+        assert_eq!(
+            recommended_memory_budget_bytes(total),
+            legacy_budget(total),
+            "budget at {total}"
+        );
+        assert_eq!(
+            host_memory_reserve_bytes(Some(total)),
+            HOST_MEMORY_RESERVE_BYTES,
+            "reserve at {total}"
+        );
+    }
+    assert_eq!(host_memory_reserve_bytes(None), HOST_MEMORY_RESERVE_BYTES);
+}
+
+#[test]
+fn small_host_defaults_never_exceed_todays_values() {
+    let step = 64 * 1024 * 1024;
+    let mut total = 0;
+    while total <= 20 * super::GB {
+        assert!(
+            compute_process_cap(total) <= legacy_cap(total),
+            "cap at {total}"
+        );
+        assert!(
+            recommended_memory_budget_bytes(total) <= legacy_budget(total),
+            "budget at {total}"
+        );
+        assert!(
+            host_memory_reserve_bytes(Some(total)) <= HOST_MEMORY_RESERVE_BYTES,
+            "reserve at {total}"
+        );
+        total += step;
+    }
+}
+
 #[test]
 fn compute_process_cap_is_monotonic_with_no_cliffs() {
     // The old step table jumped 30 → 100 between 64 and 65 GB; the smooth
     // formula must grow by at most 1 per GB.
-    let mut prev = compute_process_cap(0);
-    for gb in 1..=160 {
+    let mut prev = compute_process_cap(super::GB);
+    for gb in 2..=160 {
         let cap = compute_process_cap(gb * super::GB);
         assert!(cap >= prev, "cap must be monotonic at {gb} GB");
         assert!(cap - prev <= 1, "cap must not cliff at {gb} GB");
@@ -477,9 +566,10 @@ fn recommended_budget_halves_ram_left_after_the_8gb_reserve() {
     // The reporter's 48 GB seat: 20 GB, which the measured 21.5 GB tree crosses.
     assert_eq!(recommended_memory_budget_bytes(48 * gb), 20 * gb);
     assert_eq!(recommended_memory_budget_bytes(32 * gb), 12 * gb);
-    // Floor: never below 4 GB, however small (or undetectable) the host.
+    // Floor: 4 GB from 12 GB up.
     assert_eq!(recommended_memory_budget_bytes(16 * gb), 4 * gb);
-    assert_eq!(recommended_memory_budget_bytes(8 * gb), 4 * gb);
+    // Small hosts follow the small-host rule; an unknown (0) total keeps the floor.
+    assert_eq!(recommended_memory_budget_bytes(8 * gb), 2 * gb);
     assert_eq!(recommended_memory_budget_bytes(0), 4 * gb);
     // Always strictly under the slot cap's implied budget, which spends all of
     // the same post-reserve RAM at 1 GB per agent.
@@ -506,9 +596,24 @@ fn budget_admits_an_empty_registry_however_fat_the_tree() {
     // Over budget with nothing registered: the tree is one-shot adapters or
     // simply another process the daemon does not own, and refusing forever
     // would wedge the daemon.
-    assert!(budget_admits(u64::MAX, 1_000, 0, None));
-    assert!(!budget_admits(1_000, 1_000, 1, None), "at budget denies");
-    assert!(budget_admits(999, 1_000, 1, None));
+    assert!(budget_admits(
+        u64::MAX,
+        1_000,
+        0,
+        None,
+        HOST_MEMORY_RESERVE_BYTES
+    ));
+    assert!(
+        !budget_admits(1_000, 1_000, 1, None, HOST_MEMORY_RESERVE_BYTES),
+        "at budget denies"
+    );
+    assert!(budget_admits(
+        999,
+        1_000,
+        1,
+        None,
+        HOST_MEMORY_RESERVE_BYTES
+    ));
 }
 
 /// The host-headroom criterion (spec root cause A): the tree sums RSS of
@@ -520,19 +625,61 @@ fn budget_denies_an_over_budget_tree_only_when_the_host_is_short() {
     let gb = super::GB;
     let reserve = HOST_MEMORY_RESERVE_BYTES;
     // Over budget, ample headroom → admits.
-    assert!(budget_admits(67 * gb, 63 * gb, 13, Some(63 * gb)));
+    assert!(budget_admits(
+        67 * gb,
+        63 * gb,
+        13,
+        Some(63 * gb),
+        HOST_MEMORY_RESERVE_BYTES
+    ));
     assert!(
-        budget_admits(67 * gb, 63 * gb, 13, Some(reserve)),
+        budget_admits(
+            67 * gb,
+            63 * gb,
+            13,
+            Some(reserve),
+            HOST_MEMORY_RESERVE_BYTES
+        ),
         "exactly the reserve is enough"
     );
     // Over budget, host short → denies.
-    assert!(!budget_admits(67 * gb, 63 * gb, 13, Some(reserve - 1)));
-    assert!(!budget_admits(67 * gb, 63 * gb, 13, Some(0)));
+    assert!(!budget_admits(
+        67 * gb,
+        63 * gb,
+        13,
+        Some(reserve - 1),
+        HOST_MEMORY_RESERVE_BYTES
+    ));
+    assert!(!budget_admits(
+        67 * gb,
+        63 * gb,
+        13,
+        Some(0),
+        HOST_MEMORY_RESERVE_BYTES
+    ));
     // No headroom reading keeps the tree-only criterion.
-    assert!(!budget_admits(67 * gb, 63 * gb, 13, None));
+    assert!(!budget_admits(
+        67 * gb,
+        63 * gb,
+        13,
+        None,
+        HOST_MEMORY_RESERVE_BYTES
+    ));
     // Under budget admits regardless of headroom; `live == 0` always admits.
-    assert!(budget_admits(gb, 63 * gb, 13, Some(0)));
-    assert!(budget_admits(u64::MAX, 1_000, 0, Some(0)));
+    assert!(budget_admits(
+        gb,
+        63 * gb,
+        13,
+        Some(0),
+        HOST_MEMORY_RESERVE_BYTES
+    ));
+    assert!(budget_admits(
+        u64::MAX,
+        1_000,
+        0,
+        Some(0),
+        HOST_MEMORY_RESERVE_BYTES
+    ));
     assert_eq!(reserve, 8 * gb + PROVISIONAL_AGENT_BYTES);
 }
 
@@ -2243,21 +2390,17 @@ async fn stale_worker_cleanup_preserves_replacement_for_interrupt() {
         old_mgr.clear_worker(&old_id);
         old_done.send(()).unwrap();
     });
-    mgr.workers.lock().unwrap().insert(id.clone(), old);
+    mgr.slots.insert_worker_for_test(id.clone(), old);
 
     let replacement = tokio::spawn(std::future::pending::<()>());
     let replacement_id = replacement.id();
     let cancellation = replacement.abort_handle();
-    let previous = mgr
-        .workers
-        .lock()
-        .unwrap()
-        .insert(id.clone(), replacement)
-        .unwrap();
+    let previous = mgr.slots.remove_worker_for_test(&id).unwrap();
+    mgr.slots.insert_worker_for_test(id.clone(), replacement);
     mgr.retain_finishing_worker(previous);
     finish_old.send(()).unwrap();
     old_completed.await.unwrap();
-    let registered = mgr.workers.lock().unwrap().get(&id).map(JoinHandle::id);
+    let registered = mgr.slots.worker_id_for_test(&id);
     // Ensure failure also cleans up the synthetic pending worker.
     cancellation.abort();
     assert_eq!(
@@ -2288,8 +2431,11 @@ async fn stale_worker_tail_cannot_requeue_interrupted_prompt_ahead_of_newer_mess
         .get_mut(&id)
         .unwrap()
         .align_with_mock_for_test();
-    let pause = Arc::new(super::TurnStartPause::default());
-    *mgr.worker_finish_pause.lock().unwrap() = Some(pause.clone());
+    let pause = intentd_test_support::PausePoint::new("turn step");
+    mgr.turn_schedule.arm(
+        crate::agent_manager::turn_schedule::TurnStep::WorkerFinish,
+        pause.clone(),
+    );
     mgr.send_message(
         id.clone(),
         ws.clone(),
@@ -2301,7 +2447,7 @@ async fn stale_worker_tail_cannot_requeue_interrupted_prompt_ahead_of_newer_mess
     .unwrap();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(10)),
-        pause.reached.notified(),
+        pause.wait_reached(),
     )
     .await
     .unwrap();
@@ -2317,7 +2463,7 @@ async fn stale_worker_tail_cannot_requeue_interrupted_prompt_ahead_of_newer_mess
         "the first turn must finish successfully before the replacement starts"
     );
     assert!(mgr.services.queue_snapshot(&id).is_empty());
-    let old = mgr.workers.lock().unwrap().get(&id).unwrap().abort_handle();
+    let old = mgr.slots.worker_abort_handle_for_test(&id).unwrap();
 
     let (second_provider, gate) = track_mock_agent_prompt_rpc_error_gated(
         &mgr,
@@ -2363,8 +2509,8 @@ async fn stale_worker_tail_cannot_requeue_interrupted_prompt_ahead_of_newer_mess
         user_rows[1].1,
         user_message_blocks("older instruction", None, None)
     );
-    let replacement = mgr.workers.lock().unwrap().get(&id).unwrap().abort_handle();
-    pause.resume.notify_one();
+    let replacement = mgr.slots.worker_abort_handle_for_test(&id).unwrap();
+    pause.release();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(10)),
         async {
@@ -2569,6 +2715,7 @@ fn mock_handle() -> AgentHandle {
         confirmed_effort: None,
         wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         wake_listener: None,
+        steer_lease: None,
     }
 }
 
@@ -2612,6 +2759,7 @@ async fn manager_tracks_lookup_stop_and_shuts_down() {
 #[tokio::test]
 async fn shutdown_flushes_partial_live_turn_as_interrupted_assistant_row() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-shutdown-flush");
     let with_partial = AgentId::from("a-partial");
     let without_partial = AgentId::from("a-no-partial");
@@ -3070,6 +3218,7 @@ async fn send_after_ttl_reap_restores_instead_of_silently_dropping() {
 #[tokio::test]
 async fn try_begin_drops_a_live_turn_slot_that_outlived_its_turn() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-stale-slot");
     let id = AgentId::from("a-stale-slot");
     seed_agent(&mgr, &ws, &id).await;
@@ -3108,6 +3257,7 @@ async fn try_begin_drops_a_live_turn_slot_that_outlived_its_turn() {
 #[tokio::test]
 async fn try_begin_leaves_a_slot_whose_teardown_flush_is_in_flight() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-pinned-slot");
     let id = AgentId::from("a-pinned-slot");
     seed_agent(&mgr, &ws, &id).await;
@@ -3144,6 +3294,7 @@ async fn try_begin_leaves_a_slot_whose_teardown_flush_is_in_flight() {
 #[tokio::test]
 async fn try_begin_drops_a_slot_whose_flush_already_gave_up() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-flush-gave-up");
     // Deliberately NOT seeded: no agent_session row, so the flush's INSERT
     // violates agent_message's foreign key.
@@ -3198,6 +3349,7 @@ async fn try_begin_drops_a_slot_whose_flush_already_gave_up() {
 #[tokio::test]
 async fn re_pinning_an_abandoned_slot_makes_it_in_flight_again() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-repin");
     let id = AgentId::from("a-repin");
     track(&mgr, &id);
@@ -3238,6 +3390,7 @@ async fn re_pinning_an_abandoned_slot_makes_it_in_flight_again() {
 #[tokio::test]
 async fn losing_try_begin_leaves_the_running_turns_slot_intact() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-losing-claim");
     let id = AgentId::from("a-losing-claim");
     seed_agent(&mgr, &ws, &id).await;
@@ -3267,6 +3420,7 @@ async fn losing_try_begin_leaves_the_running_turns_slot_intact() {
 #[tokio::test]
 async fn winning_try_begin_auto_unarchives_the_workspace() {
     let (_tmp, mgr, bus) = manager_with_bus().await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-auto-unarchive");
     let id = AgentId::from("a-auto-unarchive");
     seed_agent(&mgr, &ws, &id).await;
@@ -3348,7 +3502,7 @@ async fn winning_try_begin_auto_unarchives_the_workspace() {
         .unwrap();
     let last = serde_json::to_value(prompt.last().expect("non-empty prompt")).unwrap();
     assert_eq!(last["text"], json!(super::AUTO_UNARCHIVE_PROMPT_NOTICE));
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
 
     // …and the NEXT turn's does not (the flag was consumed).
     assert!(mgr.try_begin(&id, &ws).await, "second claim wins");
@@ -3362,7 +3516,7 @@ async fn winning_try_begin_auto_unarchives_the_workspace() {
             .contains("automatically unarchived"),
         "the notice must not replay on later turns"
     );
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
 }
 
 /// A git repo with one commit on `main` plus the kept branch `feat-old`, and
@@ -3397,6 +3551,7 @@ fn init_revive_repo(dir: &std::path::Path) {
 async fn failed_revive_of_a_retired_workspace_does_not_start_the_turn() {
     let root = test_tempdir("intentd-revive-fail-root-");
     let (_tmp, mgr, _bus) = manager_with_bus_in(Some(root.path())).await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-revive-fail");
     let id = AgentId::from("a-revive-fail");
     seed_agent(&mgr, &ws, &id).await;
@@ -3434,10 +3589,7 @@ async fn failed_revive_of_a_retired_workspace_does_not_start_the_turn() {
         !mgr.try_begin(&id, &ws).await,
         "no turn starts when the revive fails"
     );
-    assert!(
-        !mgr.busy.lock().unwrap().contains(&id),
-        "the claimed slot was released"
-    );
+    assert!(!mgr.slots.is_busy(&id), "the claimed slot was released");
     let after = mgr.services.store.get_workspace(&ws).await.unwrap();
     assert!(after.is_retired(), "row stays Retired: {:?}", after.status);
     assert!(!wt.exists(), "nothing provisioned");
@@ -3460,6 +3612,7 @@ async fn failed_revive_of_a_retired_workspace_does_not_start_the_turn() {
 async fn winning_try_begin_revives_a_retired_workspace() {
     let root = test_tempdir("intentd-revive-root-");
     let (_tmp, mgr, bus) = manager_with_bus_in(Some(root.path())).await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-revive");
     let id = AgentId::from("a-revive");
     seed_agent(&mgr, &ws, &id).await;
@@ -3562,7 +3715,7 @@ async fn winning_try_begin_revives_a_retired_workspace() {
         !text.contains("automatically unarchived"),
         "a revive is not reported as a plain unarchive: {text}"
     );
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
 
     assert!(mgr.try_begin(&id, &ws).await, "second claim wins");
     let next = mgr
@@ -3575,7 +3728,7 @@ async fn winning_try_begin_revives_a_retired_workspace() {
             .contains("folder was purged"),
         "the notice must not replay on later turns"
     );
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
     assert_eq!(
         mgr.services
             .store
@@ -3640,13 +3793,17 @@ async fn retired_workspace_with_two_agents(
 const PURGE_NOTICE_PREFIX: &str = "[SYSTEM NOTICE] This workspace's folder was purged";
 
 /// How many times the folder-purged notice appears in `id`'s next prompt.
-async fn purge_notices_in_next_prompt(mgr: &AgentManager, id: &AgentId, ws: &WorkspaceId) -> usize {
+async fn purge_notices_in_next_prompt(
+    mgr: &Arc<AgentManager>,
+    id: &AgentId,
+    ws: &WorkspaceId,
+) -> usize {
     assert!(mgr.try_begin(id, ws).await, "claim wins");
     let prompt = mgr
         .build_turn_prompt(id, ws, "hello", &super::TurnOptions::default())
         .await
         .unwrap();
-    mgr.end_turn(id).await;
+    mgr.end_held_turn_for_test(id).await;
     serde_json::to_string(&prompt)
         .unwrap()
         .matches(PURGE_NOTICE_PREFIX)
@@ -3670,6 +3827,7 @@ async fn agent_triggered_revive_leaves_the_purge_notice_pending_for_other_agents
     let root = test_tempdir("intentd-purge-notice-root-");
     let repo = test_tempdir("intentd-purge-notice-repo-");
     let (_tmp, mgr, _bus) = manager_with_bus_in(Some(root.path())).await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-purge-notice");
     let (a, b) = (AgentId::from("a-trigger"), AgentId::from("a-other"));
     let wt = retired_workspace_with_two_agents(&mgr, root.path(), repo.path(), &ws, &a, &b).await;
@@ -3725,6 +3883,7 @@ async fn agent_triggered_revive_leaves_the_purge_notice_pending_for_other_agents
 #[tokio::test]
 async fn archive_script_notice_reaches_each_agents_next_turn_once() {
     let (_tmp, mgr, _bus) = manager_with_bus_in(None).await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-archive-script-notice");
     let agent = AgentId::from("a-archive-script");
     seed_agent(&mgr, &ws, &agent).await;
@@ -3747,7 +3906,7 @@ async fn archive_script_notice_reaches_each_agents_next_turn_once() {
             .build_turn_prompt(&agent, &ws, "hello", &super::TurnOptions::default())
             .await
             .unwrap();
-        mgr.end_turn(&agent).await;
+        mgr.end_held_turn_for_test(&agent).await;
         serde_json::to_value(prompt).unwrap()
     };
     let first = next_prompt().await;
@@ -3770,6 +3929,7 @@ async fn manual_unarchive_of_a_purged_workspace_leaves_the_notice_pending_for_ev
     let root = test_tempdir("intentd-purge-manual-root-");
     let repo = test_tempdir("intentd-purge-manual-repo-");
     let (_tmp, mgr, _bus) = manager_with_bus_in(Some(root.path())).await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-purge-manual");
     let (a, b) = (AgentId::from("a-first"), AgentId::from("a-second"));
     let wt = retired_workspace_with_two_agents(&mgr, root.path(), repo.path(), &ws, &a, &b).await;
@@ -3779,8 +3939,8 @@ async fn manual_unarchive_of_a_purged_workspace_leaves_the_notice_pending_for_ev
         .expect("manual unarchive revives");
     assert_eq!(revived.status, WorkspaceStatus::Active);
     assert!(wt.join("README.md").is_file());
-    assert!(!mgr.busy.lock().unwrap().contains(&a), "no turn started");
-    assert!(!mgr.busy.lock().unwrap().contains(&b), "no turn started");
+    assert!(!mgr.slots.is_busy(&a), "no turn started");
+    assert!(!mgr.slots.is_busy(&b), "no turn started");
 
     for id in [&a, &b] {
         let session = mgr
@@ -3809,7 +3969,7 @@ async fn manual_unarchive_of_a_purged_workspace_leaves_the_notice_pending_for_ev
         .build_turn_prompt(&a, &ws, "hello", &super::TurnOptions::default())
         .await
         .unwrap();
-    mgr.end_turn(&a).await;
+    mgr.end_held_turn_for_test(&a).await;
     let text = serde_json::to_string(&prompt).unwrap();
     assert_eq!(text.matches(PURGE_NOTICE_PREFIX).count(), 1, "{text}");
     assert!(
@@ -3848,6 +4008,7 @@ async fn pending_purge_notice_survives_a_later_ordinary_unarchive() {
     let root = test_tempdir("intentd-purge-rearchive-root-");
     let repo = test_tempdir("intentd-purge-rearchive-repo-");
     let (_tmp, mgr, _bus) = manager_with_bus_in(Some(root.path())).await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-purge-rearchive");
     let (a, b) = (AgentId::from("a-reviver"), AgentId::from("a-idle"));
     retired_workspace_with_two_agents(&mgr, root.path(), repo.path(), &ws, &a, &b).await;
@@ -3864,7 +4025,7 @@ async fn pending_purge_notice_survives_a_later_ordinary_unarchive() {
         .build_turn_prompt(&b, &ws, "hello", &super::TurnOptions::default())
         .await
         .unwrap();
-    mgr.end_turn(&b).await;
+    mgr.end_held_turn_for_test(&b).await;
     let text = serde_json::to_string(&prompt).unwrap();
     assert!(text.contains("automatically unarchived"), "{text}");
     assert_eq!(text.matches(PURGE_NOTICE_PREFIX).count(), 1, "{text}");
@@ -3889,6 +4050,7 @@ async fn pending_purge_notice_survives_a_later_ordinary_unarchive() {
 async fn turn_start_during_retire_teardown_keeps_its_admission_and_notice() {
     let root = test_tempdir("intentd-revive-race-root-");
     let (_tmp, mgr, _bus) = manager_with_bus_in(Some(root.path())).await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-revive-race");
     let id = AgentId::from("a-revive-race");
     seed_agent(&mgr, &ws, &id).await;
@@ -3918,6 +4080,7 @@ async fn turn_start_during_retire_teardown_keeps_its_admission_and_notice() {
         tokio::spawn(async move { fence.acquire(&ws).await })
             .await
             .unwrap()
+            .unwrap()
     };
     assert!(mgr
         .services
@@ -3938,7 +4101,7 @@ async fn turn_start_during_retire_teardown_keeps_its_admission_and_notice() {
                 .unwrap()
                 .get(&ws)
                 .is_some_and(|lock| Arc::strong_count(lock) >= 3);
-            let claimed = mgr.busy.lock().unwrap().contains(&id);
+            let claimed = mgr.slots.is_busy(&id);
             if parked_on_fence || claimed {
                 break;
             }
@@ -3956,7 +4119,7 @@ async fn turn_start_during_retire_teardown_keeps_its_admission_and_notice() {
     let (won, ()) = tokio::join!(mgr.try_begin(&id, &ws), teardown);
     assert!(won, "the claim wins once the teardown releases the fence");
     assert!(
-        mgr.busy.lock().unwrap().contains(&id),
+        mgr.slots.is_busy(&id),
         "the triggering turn still holds its slot — the teardown did not clear it"
     );
 
@@ -3974,7 +4137,7 @@ async fn turn_start_during_retire_teardown_keeps_its_admission_and_notice() {
         text.starts_with("[SYSTEM NOTICE] This workspace's folder was purged"),
         "the triggering turn carries the revive notice: {text}"
     );
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
 
     assert!(mgr.try_begin(&id, &ws).await, "second claim wins");
     let next = mgr
@@ -3989,7 +4152,7 @@ async fn turn_start_during_retire_teardown_keeps_its_admission_and_notice() {
             .contains("[SYSTEM NOTICE] This workspace's folder was purged"),
         "the notice is one-shot"
     );
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
 }
 
 /// A claim in a NON-archived workspace persists no `auto_unarchived` notice
@@ -3997,6 +4160,7 @@ async fn turn_start_during_retire_teardown_keeps_its_admission_and_notice() {
 #[tokio::test]
 async fn winning_try_begin_in_active_workspace_persists_no_notice() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-active-no-notice");
     let id = AgentId::from("a-active-no-notice");
     seed_agent(&mgr, &ws, &id).await;
@@ -4019,7 +4183,7 @@ async fn winning_try_begin_in_active_workspace_persists_no_notice() {
             .contains("automatically unarchived"),
         "no prompt notice on an active workspace"
     );
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
 }
 
 /// The suppressed re-claim (`auto_unarchive = false`, the worker's raced
@@ -4028,6 +4192,7 @@ async fn winning_try_begin_in_active_workspace_persists_no_notice() {
 #[tokio::test]
 async fn suppressed_reclaim_persists_no_notice() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-suppressed-reclaim");
     let id = AgentId::from("a-suppressed-reclaim");
     seed_agent(&mgr, &ws, &id).await;
@@ -4037,10 +4202,11 @@ async fn suppressed_reclaim_persists_no_notice() {
         .await
         .expect("archive row");
 
-    assert!(matches!(
-        mgr.try_begin_outcome(&id, &ws, false).await,
-        super::TryBeginOutcome::Started(_)
-    ));
+    let super::TryBeginOutcome::Started(claim) = mgr.try_begin_outcome(&id, &ws, false).await
+    else {
+        panic!("suppressed re-claim starts");
+    };
+    claim.hand_off();
     let after = mgr.services.store.get_workspace(&ws).await.unwrap();
     assert!(
         after.archived,
@@ -4066,7 +4232,7 @@ async fn suppressed_reclaim_persists_no_notice() {
             .contains("automatically unarchived"),
         "no prompt notice on the suppressed re-claim"
     );
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
 }
 
 /// A stale prompt flag never leaks across a slot release: a claim whose turn
@@ -4075,6 +4241,7 @@ async fn suppressed_reclaim_persists_no_notice() {
 #[tokio::test]
 async fn auto_unarchive_prompt_flag_cleared_on_slot_release() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-flag-hygiene");
     let id = AgentId::from("a-flag-hygiene");
     seed_agent(&mgr, &ws, &id).await;
@@ -4087,7 +4254,7 @@ async fn auto_unarchive_prompt_flag_cleared_on_slot_release() {
     // The claim flips the workspace and arms the flag, but the turn ends
     // without ever building a prompt (e.g. a harness wake turn).
     assert!(mgr.try_begin(&id, &ws).await);
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
 
     assert!(mgr.try_begin(&id, &ws).await, "next claim wins");
     let prompt = mgr
@@ -4100,7 +4267,7 @@ async fn auto_unarchive_prompt_flag_cleared_on_slot_release() {
             .contains("automatically unarchived"),
         "the stale flag must not leak into the next turn's prompt"
     );
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
 }
 
 /// The arm-skipped-after-release interleaving: `try_begin_outcome` arms the
@@ -4114,6 +4281,7 @@ async fn auto_unarchive_prompt_flag_cleared_on_slot_release() {
 #[tokio::test]
 async fn auto_unarchive_flag_arm_skipped_when_slot_released() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-arm-race");
     let id = AgentId::from("a-arm-race");
     seed_agent(&mgr, &ws, &id).await;
@@ -4125,7 +4293,7 @@ async fn auto_unarchive_flag_arm_skipped_when_slot_released() {
         mgr.auto_unarchived.lock().unwrap().contains_key(&id),
         "the arm lands while the claim holds the slot"
     );
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
     assert!(
         !mgr.auto_unarchived.lock().unwrap().contains_key(&id),
         "the release clears the armed flag"
@@ -4151,7 +4319,7 @@ async fn auto_unarchive_flag_arm_skipped_when_slot_released() {
             .contains("automatically unarchived"),
         "no stale notice leaks into the later, non-triggering turn"
     );
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
 }
 
 /// A winning `try_begin` whose workspace row is MISSING (unarchivable) must
@@ -4160,6 +4328,7 @@ async fn auto_unarchive_flag_arm_skipped_when_slot_released() {
 #[tokio::test]
 async fn winning_try_begin_survives_auto_unarchive_failure() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-missing-row");
     let id = AgentId::from("a-orphan-turn");
     // No workspace/session rows seeded: the workspace read inside the
@@ -4169,7 +4338,7 @@ async fn winning_try_begin_survives_auto_unarchive_failure() {
         "a failed auto-unarchive must not block the turn"
     );
     assert!(mgr.is_busy(&id), "the slot is held");
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
 }
 
 #[tokio::test]
@@ -4973,7 +5142,7 @@ async fn reap_over_budget_drains_idle_and_respects_claims() {
 
     // A claim held by another sweep protects its agent too.
     track(&mgr, &idle);
-    mgr.end_turn(&busy).await;
+    mgr.end_held_turn_for_test(&busy).await;
     mgr.registry().mark_idle(&busy);
     mgr.reap_claims.lock().unwrap().insert(busy.clone());
     probe.set(10 * gb);
@@ -5515,6 +5684,16 @@ async fn agent_file_change_records_tracked_change_and_diff() {
         diffs[0].hunks_json.contains("CHANGED"),
         "extracted hunks carry the new line"
     );
+    // The edit's tool-call diff counts its lines (§5.36); the ACP write must
+    // not count them a second time.
+    let lines: u64 = store
+        .list_usage_stats_hourly()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.lines_added + r.lines_deleted)
+        .sum();
+    assert_eq!(lines, 0);
 }
 
 /// Regression (intent-hq/intent#7266): an agent `file:changed` for an
@@ -5759,6 +5938,7 @@ fn track_mock_agent_inner(
             confirmed_effort: None,
             wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         },
     );
     mgr.registry.register(id.clone(), mgr.make_kill(id.clone()));
@@ -5921,6 +6101,7 @@ fn track_mock_agent_prompt_rpc_error_inner(
             confirmed_effort: None,
             wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         },
     );
     mgr.registry.register(id.clone(), mgr.make_kill(id.clone()));
@@ -6225,7 +6406,7 @@ async fn suspend_enrollment_drains_continuation_parked_behind_held_slot() {
         intentd_test_support::test_timeout(Duration::from_secs(30)),
         async {
             loop {
-                if !mgr.is_busy(&id) && mgr.workers.lock().unwrap().is_empty() {
+                if !mgr.is_busy(&id) && !mgr.slots.has_workers() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -7249,7 +7430,7 @@ async fn busy_queue_fallback_preserves_prepend_fields() {
         ]))
     );
 
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
 }
 
 /// Append-failure auto-queue interaction (monorepo#1034 / #1056): when the
@@ -7404,7 +7585,7 @@ async fn append_failure_queue_fallback_preserves_prepend_fields() {
                     .unwrap();
                 if session.status == AgentStatus::RuntimeIdle
                     && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                 {
                     break;
                 }
@@ -7814,7 +7995,7 @@ async fn context_size_requeue_retry_sends_marker_to_provider() {
                     .unwrap();
                 if session.status == AgentStatus::RuntimeIdle
                     && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                 {
                     break;
                 }
@@ -7902,6 +8083,7 @@ fn flush_entry(suffix: &str, content: String) -> crate::agent_ops::QueuedMessage
         editing_message_id: None,
         latest_human_submission_at: None,
         provisional: false,
+        write_pending: false,
         submission_order: 0,
     }
 }
@@ -8272,7 +8454,7 @@ async fn stop_redelivery_flush_413_retry(
                 let status = mgr.services.store.get_agent_session_status(&id).await;
                 if status.ok() == Some(AgentStatus::Error)
                     && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                 {
                     break;
                 }
@@ -8312,7 +8494,7 @@ async fn stop_redelivery_flush_413_retry(
                     .unwrap();
                 if session.status == AgentStatus::RuntimeIdle
                     && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                     && !mgr.services.has_ready_to_send(&id)
                 {
                     break;
@@ -9121,7 +9303,7 @@ async fn drain_emits_queue_processing_with_turn_id() {
         intentd_test_support::test_timeout(Duration::from_secs(10)),
         async {
             loop {
-                if !mgr.is_busy(&id) && mgr.workers.lock().unwrap().is_empty() {
+                if !mgr.is_busy(&id) && !mgr.slots.has_workers() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -9521,16 +9703,18 @@ async fn build_turn_prompt_skips_naming_instruction_after_first_turn() {
 #[tokio::test]
 async fn interrupt_emits_terminal_stream_end_and_idle_when_no_queue() {
     let (_tmp, mgr, bus) = manager_with_bus().await;
+    let mgr = Arc::new(mgr);
     let (ws, id) = (WorkspaceId::from("ws-1"), AgentId::from("a-int"));
     seed_agent(&mgr, &ws, &id).await;
     let _agent = track_mock_agent(&mgr, &id, false);
-    // An `acpSessionId` is required for the keep-alive interrupt (otherwise
-    // `interrupt` falls back to the hard `stop` kill path).
+    // A session bound on the live handle is required for the keep-alive
+    // interrupt (otherwise `interrupt` falls back to the hard `stop` kill path).
     mgr.services
         .store
         .set_acp_session_id(&ws, &id, "acp-int")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-int");
     // Claim the in-flight slot so the interrupt exercises the busy turn path.
     assert!(mgr.try_begin(&id, &ws).await);
 
@@ -9605,6 +9789,7 @@ async fn interrupt_emits_terminal_stream_end_and_idle_when_no_queue() {
 #[tokio::test]
 async fn interrupt_suppresses_idle_when_queue_has_ready_to_send() {
     let (_tmp, mgr, bus) = manager_with_bus().await;
+    let mgr = Arc::new(mgr);
     let (ws, id) = (WorkspaceId::from("ws-1"), AgentId::from("a-int"));
     seed_agent(&mgr, &ws, &id).await;
     let _agent = track_mock_agent(&mgr, &id, false);
@@ -9613,6 +9798,7 @@ async fn interrupt_suppresses_idle_when_queue_has_ready_to_send() {
         .set_acp_session_id(&ws, &id, "acp-int")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-int");
     assert!(mgr.try_begin(&id, &ws).await);
 
     // Queue a ready-to-send message via agent_queue_message_op (mirroring
@@ -9736,6 +9922,7 @@ async fn wedged_connection() -> (
 #[tokio::test]
 async fn interrupt_on_wedged_transport_still_emits_terminal_events() {
     let (_tmp, mgr, bus) = manager_with_bus().await;
+    let mgr = Arc::new(mgr);
     let (ws, id) = (WorkspaceId::from("ws-1"), AgentId::from("a-wedged"));
     seed_agent(&mgr, &ws, &id).await;
     let (conn, _agent_r, _agent_w) = wedged_connection().await;
@@ -9772,6 +9959,7 @@ async fn interrupt_on_wedged_transport_still_emits_terminal_events() {
             confirmed_effort: None,
             wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         },
     );
     mgr.registry.register(id.clone(), mgr.make_kill(id.clone()));
@@ -9782,6 +9970,7 @@ async fn interrupt_on_wedged_transport_still_emits_terminal_events() {
         .set_acp_session_id(&ws, &id, "acp-wedged")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-wedged");
     // Claim the in-flight slot: the incident agent was mid-turn.
     assert!(mgr.try_begin(&id, &ws).await);
 
@@ -9878,6 +10067,7 @@ async fn interrupt_send_message_preempts_busy_turn_without_kill() {
         .set_acp_session_id(&ws, &id, "acp-int-send")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-int-send");
     // Claim the in-flight slot and register the live-turn slot so the send
     // sees a busy (mid-turn) agent past `session/prompt` — without the live
     // slot the busy agent is still in its startup window and the preemption
@@ -9966,6 +10156,7 @@ async fn interrupt_kills_child_for_provider_with_kill_quirk() {
         .set_acp_session_id(&ws, &id, "acp-int-quirk")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-int-quirk");
     assert!(mgr.try_begin(&id, &ws).await);
 
     let mut sub = bus.subscribe(SubscriptionFilter::default());
@@ -10026,6 +10217,7 @@ async fn preemption_by_agent_sender_stamps_agent_attribution() {
         .set_acp_session_id(&ws, &id, "acp-int-attr")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-int-attr");
     assert!(mgr.try_begin(&id, &ws).await);
     // Mid-stream turn: the live-turn slot holds a streamed block, so the
     // preemption flushes a NON-empty interrupted row.
@@ -10127,6 +10319,7 @@ async fn deliver_interrupt_send(
         .set_acp_session_id(&ws, &id, "acp-preempt-note")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-preempt-note");
     if busy {
         assert!(mgr.try_begin(&id, &ws).await);
         let blocks =
@@ -10360,15 +10553,17 @@ async fn agent_send_to_an_idle_agent_carries_no_attribution_note() {
 #[tokio::test]
 async fn interrupt_flushes_partial_live_turn_as_interrupted_assistant_row() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let (ws, id) = (WorkspaceId::from("ws-1"), AgentId::from("a-int-flush"));
     seed_agent(&mgr, &ws, &id).await;
     let _agent = track_mock_agent(&mgr, &id, false);
-    // An `acpSessionId` keeps the interrupt on the keep-alive path.
+    // A session bound on the live handle keeps the interrupt on the keep-alive path.
     mgr.services
         .store
         .set_acp_session_id(&ws, &id, "acp-int-flush")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-int-flush");
     assert!(mgr.try_begin(&id, &ws).await);
     // Simulate a mid-stream turn: the live-turn slot holds coalesced blocks.
     let blocks = vec![json!({ "type": "text", "id": "msg-int-flush:0", "text": "partial…" })];
@@ -10417,6 +10612,7 @@ async fn interrupt_flushes_partial_live_turn_as_interrupted_assistant_row() {
 #[tokio::test]
 async fn interrupt_zero_output_persists_empty_interrupted_row_with_message_id() {
     let (_tmp, mgr, bus) = manager_with_bus().await;
+    let mgr = Arc::new(mgr);
     let (ws, id) = (WorkspaceId::from("ws-1"), AgentId::from("a-int-empty"));
     seed_agent(&mgr, &ws, &id).await;
     let _agent = track_mock_agent(&mgr, &id, false);
@@ -10425,6 +10621,7 @@ async fn interrupt_zero_output_persists_empty_interrupted_row_with_message_id() 
         .set_acp_session_id(&ws, &id, "acp-int-empty")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-int-empty");
     assert!(mgr.try_begin(&id, &ws).await);
     // The turn started (slot open, message id minted) but nothing streamed yet.
     mgr.services.set_live_turn(&id, "msg-int-empty", Vec::new());
@@ -10489,6 +10686,7 @@ async fn interrupt_zero_output_persists_empty_interrupted_row_with_message_id() 
 #[tokio::test]
 async fn interrupt_after_worker_persisted_full_row_emits_normal_completion_end() {
     let (_tmp, mgr, bus) = manager_with_bus().await;
+    let mgr = Arc::new(mgr);
     let (ws, id) = (WorkspaceId::from("ws-1"), AgentId::from("a-int-done"));
     seed_agent(&mgr, &ws, &id).await;
     let _agent = track_mock_agent(&mgr, &id, false);
@@ -10497,6 +10695,7 @@ async fn interrupt_after_worker_persisted_full_row_emits_normal_completion_end()
         .set_acp_session_id(&ws, &id, "acp-int-done")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-int-done");
     assert!(mgr.try_begin(&id, &ws).await);
     let blocks = vec![json!({ "type": "text", "id": "msg-int-done:0", "text": "All done." })];
     mgr.services
@@ -10599,6 +10798,7 @@ async fn interrupt_after_worker_persisted_full_row_emits_normal_completion_end()
 #[tokio::test]
 async fn interrupt_colliding_with_suspend_enrollment_row_keeps_interrupted_end() {
     let (_tmp, mgr, bus) = manager_with_bus().await;
+    let mgr = Arc::new(mgr);
     let (ws, id) = (WorkspaceId::from("ws-1"), AgentId::from("a-int-susp"));
     seed_agent(&mgr, &ws, &id).await;
     let _agent = track_mock_agent(&mgr, &id, false);
@@ -10607,6 +10807,7 @@ async fn interrupt_colliding_with_suspend_enrollment_row_keeps_interrupted_end()
         .set_acp_session_id(&ws, &id, "acp-int-susp")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-int-susp");
     assert!(mgr.try_begin(&id, &ws).await);
     let blocks = vec![json!({ "type": "text", "id": "msg-int-susp:0", "text": "partial…" })];
     mgr.services
@@ -10705,7 +10906,7 @@ async fn user_retire_stops_running_target_and_preserves_partial_turn() {
     let admission = mgr.try_begin_turn(&id, &ws).await.unwrap();
     let worker = tokio::spawn(std::future::pending::<()>());
     let aborted = worker.abort_handle();
-    mgr.workers.lock().unwrap().insert(id.clone(), worker);
+    mgr.slots.insert_worker_for_test(id.clone(), worker);
     let blocks = vec![json!({ "type": "text", "text": "partial retirement turn" })];
     mgr.services
         .set_live_turn(&id, "retire-partial", blocks.clone());
@@ -10734,7 +10935,7 @@ async fn user_retire_stops_running_target_and_preserves_partial_turn() {
     assert!(!mgr.is_busy(&id));
     assert!(!mgr.contains(&id));
     assert!(!mgr.registry().is_registered(&id));
-    assert!(!mgr.workers.lock().unwrap().contains_key(&id));
+    assert!(!mgr.slots.has_worker_for_test(&id));
     let row = mgr
         .services
         .store
@@ -10778,7 +10979,7 @@ async fn user_retire_stops_running_target_and_preserves_partial_turn() {
         false,
         admission,
     );
-    assert!(!mgr.workers.lock().unwrap().contains_key(&id));
+    assert!(!mgr.slots.has_worker_for_test(&id));
     mgr.services
         .agent_restore_op(id.clone(), Some(ws.clone()))
         .await
@@ -10787,7 +10988,499 @@ async fn user_retire_stops_running_target_and_preserves_partial_turn() {
         mgr.try_begin(&id, &ws).await,
         "restore clears runtime fence"
     );
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
+}
+
+/// Front door whose caller is cancelled mid-claim in
+/// [`cancel_caller_after_slot_claim`].
+#[derive(Clone, Copy, Debug)]
+enum CancelledFrontDoor {
+    /// `agent.delegate`'s child start and `ws.agent.send`.
+    SendMessage,
+    /// `ws.agent.wakeOrCreate` and completion wakes.
+    WakeDelivery,
+    /// Every queue kick of an idle agent (`agent.queueMessage`, a child
+    /// report, a hook dispatch) — intent-hq/intent#9985.
+    QueueDrain,
+    /// `agent.sendQueuedMessageNow`.
+    SendQueuedMessageNow,
+    /// `agent.sendQueuedMessagesNow`.
+    SendQueuedMessagesNow,
+    /// Any other holder of a bare [`super::TurnSlotClaim`].
+    BareClaim,
+}
+
+impl CancelledFrontDoor {
+    /// Whether the claim-to-spawn step runs detached from the caller, so the
+    /// claimed message itself still runs after the cancellation.
+    fn detached(self) -> bool {
+        !matches!(self, Self::BareClaim)
+    }
+}
+
+struct CancelledClaim {
+    _tmp: TempDb,
+    _env: EnvGuard,
+    mgr: Arc<AgentManager>,
+    ws: WorkspaceId,
+    id: AgentId,
+    log: MockCallLog,
+}
+
+impl CancelledClaim {
+    fn prompts(&self) -> usize {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method == "session/prompt")
+            .count()
+    }
+
+    /// Wait until `prompts` turns ran and the agent holds no slot or worker.
+    async fn settle(&self, door: CancelledFrontDoor, prompts: usize) {
+        timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(30)),
+            async {
+                while self.prompts() < prompts
+                    || self.mgr.is_busy(&self.id)
+                    || self.mgr.slots.has_workers()
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{door:?}: expected {prompts} turn(s) and a released slot \
+                 (prompts={}, busy={}, workers={})",
+                self.prompts(),
+                self.mgr.is_busy(&self.id),
+                self.mgr.slots.worker_count_for_test()
+            )
+        });
+    }
+}
+
+/// Start `door` against an idle mock agent, pause it right after its slot
+/// claim, abort the caller, then let the paused claim continue.
+async fn cancel_caller_after_slot_claim(door: CancelledFrontDoor) -> CancelledClaim {
+    let script = mock_agent_script();
+    let env = EnvGuard::set_all(&[("MOCK_AGENT_SCRIPT_PATH", script.as_str())]);
+    let (tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
+    mgr.services.attach_agent_manager(&mgr);
+    let ws = WorkspaceId::from("ws-cancelled-claim");
+    let id = AgentId::from(format!("cancelled-claim-{door:?}").as_str());
+    seed_agent(&mgr, &ws, &id).await;
+    set_session_provider(&mgr, &ws, &id, "mock").await;
+    let (_agent, log) = track_mock_agent_with_log(&mgr, &id, false);
+    mgr.handles
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .align_with_mock_for_test();
+    let queued = matches!(
+        door,
+        CancelledFrontDoor::QueueDrain
+            | CancelledFrontDoor::SendQueuedMessageNow
+            | CancelledFrontDoor::SendQueuedMessagesNow
+    )
+    .then(|| {
+        mgr.services
+            .enqueue_message(
+                &id,
+                "child report".into(),
+                None,
+                None,
+                None,
+                None,
+                false,
+                intent_core::MessageOrigin::Automatic,
+            )
+            .0
+            .id
+    });
+    let pause = intentd_test_support::PausePoint::new("turn step");
+    mgr.turn_schedule.arm(
+        crate::agent_manager::turn_schedule::TurnStep::TurnStarting,
+        pause.clone(),
+    );
+    let caller = tokio::spawn({
+        let (mgr, id, ws) = (mgr.clone(), id.clone(), ws.clone());
+        async move {
+            match door {
+                CancelledFrontDoor::QueueDrain => {
+                    mgr.try_drain_queue(id, ws).await;
+                    Ok(json!({}))
+                }
+                CancelledFrontDoor::SendMessage => {
+                    mgr.send_message(
+                        id,
+                        ws,
+                        "delegated task".into(),
+                        None,
+                        super::TurnOptions::default(),
+                    )
+                    .await
+                }
+                CancelledFrontDoor::WakeDelivery => {
+                    mgr.services
+                        .deliver_wake_message(&ws, &id, "recovery wake", None)
+                        .await
+                }
+                CancelledFrontDoor::SendQueuedMessageNow => {
+                    mgr.send_queued_message_now(id, ws, queued.unwrap()).await
+                }
+                CancelledFrontDoor::SendQueuedMessagesNow => {
+                    mgr.send_queued_messages_now(id, ws, vec![queued.unwrap()])
+                        .await
+                }
+                CancelledFrontDoor::BareClaim => {
+                    let _claim = mgr.try_begin_turn(&id, &ws).await;
+                    std::future::pending().await
+                }
+            }
+        }
+    });
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        pause.wait_reached(),
+    )
+    .await
+    .expect("delivery claimed the slot");
+    assert!(mgr.is_busy(&id));
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    pause.release();
+    CancelledClaim {
+        _tmp: tmp,
+        _env: env,
+        mgr,
+        ws,
+        id,
+        log,
+    }
+}
+
+/// intent-hq/intent#9927: a caller dropped after the delivery claimed the
+/// in-flight slot (the workspace JS 30s budget expiring around
+/// `ws.agent.delegate` or `ws.agent.wakeOrCreate`) must not strand the slot.
+/// Before the fix the claim, the user row and the worker spawn all ran on the
+/// caller's future, so the drop left the agent `busy` with no worker:
+/// `isResponding: true`, `turnInFlight: false`, and every later message
+/// queued behind a turn that never existed.
+async fn cancelled_caller_after_slot_claim_still_runs_the_turn(door: CancelledFrontDoor) {
+    let cancelled = cancel_caller_after_slot_claim(door).await;
+    cancelled.settle(door, 1).await;
+    let messages = cancelled
+        .mgr
+        .services
+        .store
+        .get_agent_messages(&cancelled.id, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        messages.iter().filter(|m| m.role == "user").count(),
+        1,
+        "{door:?}: the claimed message is persisted exactly once"
+    );
+    assert!(cancelled
+        .mgr
+        .services
+        .queue_snapshot(&cancelled.id)
+        .is_empty());
+}
+
+#[tokio::test]
+async fn send_message_cancelled_after_slot_claim_still_runs_the_turn() {
+    cancelled_caller_after_slot_claim_still_runs_the_turn(CancelledFrontDoor::SendMessage).await;
+}
+
+#[tokio::test]
+async fn wake_delivery_cancelled_after_slot_claim_still_runs_the_turn() {
+    cancelled_caller_after_slot_claim_still_runs_the_turn(CancelledFrontDoor::WakeDelivery).await;
+}
+
+/// intent-hq/intent#9985: an idle parent's queued child reports, hook wakes
+/// and human messages sat undelivered for 58 minutes. A queue kick whose
+/// caller was dropped after `try_drain_queue` claimed the slot left the
+/// parent busy with no worker, so every later delivery queued behind it.
+#[tokio::test]
+async fn queue_drain_cancelled_after_slot_claim_still_runs_the_turn() {
+    cancelled_caller_after_slot_claim_still_runs_the_turn(CancelledFrontDoor::QueueDrain).await;
+}
+
+/// intentd#3742 review: a batch "send now" whose caller is cancelled while
+/// an append fails must still finish the failure handling: the session parks
+/// in `Error` with the batch requeued, instead of `Active` with no turn, slot
+/// or worker. `before_error` cancels before the handler's first read; the
+/// other case cancels once `Error` is durable.
+async fn send_queued_messages_now_cancelled_after_slot_claim_during_append_failure(
+    before_error: bool,
+) {
+    let _env = EnvGuard::set_all(&[("INTENTD_PERSIST_RETRY_BACKOFF_MS", "1,1")]);
+    let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
+    mgr.services.attach_agent_manager(&mgr);
+    let ws = WorkspaceId::from("ws-send-now-append-failure");
+    let id = AgentId::from("send-now-append-failure");
+    seed_agent(&mgr, &ws, &id).await;
+    let ids = ["send-now-fail-0", "send-now-fail-1"];
+    for entry in ids {
+        mgr.services.enqueue_message_with_id(
+            &id,
+            Some(entry.into()),
+            format!("{entry} content"),
+            None,
+            None,
+            None,
+            None,
+            false,
+            intent_core::MessageOrigin::User,
+        );
+    }
+    sqlx::query("CREATE TRIGGER fail_send_now_append BEFORE INSERT ON agent_message WHEN NEW.role = 'user' BEGIN SELECT RAISE(ABORT, 'test append failure'); END")
+        .execute(mgr.services.store.write_pool())
+        .await
+        .unwrap();
+    let pause = intentd_test_support::PausePoint::new("turn step");
+    mgr.turn_schedule.arm(
+        crate::agent_manager::turn_schedule::TurnStep::UserPersist,
+        pause.clone(),
+    );
+    let caller = tokio::spawn({
+        let (mgr, id, ws) = (mgr.clone(), id.clone(), ws.clone());
+        async move {
+            mgr.send_queued_messages_now(id, ws, ids.iter().map(|m| (*m).to_string()).collect())
+                .await
+        }
+    });
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        pause.wait_reached(),
+    )
+    .await
+    .expect("the batch claimed the slot and reached its first append");
+    assert!(mgr.is_busy(&id));
+    if before_error {
+        caller.abort();
+        pause.release();
+    } else {
+        pause.release();
+        timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            async {
+                while mgr
+                    .services
+                    .store
+                    .get_agent_session_status(&id)
+                    .await
+                    .unwrap()
+                    != AgentStatus::Error
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+        )
+        .await
+        .expect("the append failure persists Error");
+        caller.abort();
+    }
+    let _ = caller.await;
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            while mgr.is_busy(&id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("the failed batch releases its slot");
+    assert_eq!(
+        mgr.services
+            .store
+            .get_agent_session_status(&id)
+            .await
+            .unwrap(),
+        AgentStatus::Error,
+        "before_error={before_error}: the failed batch parks for agent.retry"
+    );
+    assert_eq!(
+        mgr.services
+            .queue_snapshot(&id)
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>(),
+        ids,
+        "before_error={before_error}: the failed batch is requeued in order"
+    );
+}
+
+#[tokio::test]
+async fn send_queued_messages_now_cancelled_after_slot_claim_before_error_parks_error() {
+    send_queued_messages_now_cancelled_after_slot_claim_during_append_failure(true).await;
+}
+
+#[tokio::test]
+async fn send_queued_messages_now_cancelled_after_slot_claim_after_error_keeps_error() {
+    send_queued_messages_now_cancelled_after_slot_claim_during_append_failure(false).await;
+}
+
+/// The slot claim is a drop guard, so no entry point can strand the slot by
+/// being cancelled between the claim and the worker spawn, detached or not:
+/// the next message still starts a turn.
+#[tokio::test]
+async fn every_entry_point_cancelled_after_slot_claim_frees_the_slot_for_the_next_message() {
+    for door in [
+        CancelledFrontDoor::SendMessage,
+        CancelledFrontDoor::WakeDelivery,
+        CancelledFrontDoor::QueueDrain,
+        CancelledFrontDoor::SendQueuedMessageNow,
+        CancelledFrontDoor::SendQueuedMessagesNow,
+        CancelledFrontDoor::BareClaim,
+    ] {
+        let cancelled = cancel_caller_after_slot_claim(door).await;
+        let ran = usize::from(door.detached());
+        cancelled.settle(door, ran).await;
+        let sent = cancelled
+            .mgr
+            .send_message(
+                cancelled.id.clone(),
+                cancelled.ws.clone(),
+                "next message".into(),
+                None,
+                super::TurnOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sent["queued"], false,
+            "{door:?}: the next message starts a turn"
+        );
+        cancelled.settle(door, ran + 1).await;
+    }
+}
+
+/// The detached drain must reuse the caller's instruction admission. A fresh
+/// read inside the detached task would wait behind a queued removal writer,
+/// which in turn waits for the caller's read: neither side could finish.
+#[tokio::test]
+async fn detached_queue_drain_reuses_the_callers_instruction_admission() {
+    let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
+    mgr.services.attach_agent_manager(&mgr);
+    let ws = WorkspaceId::from("ws-drain-admission");
+    let id = AgentId::from("drain-admission");
+    seed_agent(&mgr, &ws, &id).await;
+    let authority = (*mgr.services.human_instruction_authority).clone();
+    let services = mgr.services.clone();
+    let mut writer = None;
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        services.instruction_admission(async {
+            writer = Some(tokio::spawn({
+                let authority = authority.clone();
+                async move {
+                    let _removal = authority.write().await;
+                }
+            }));
+            while authority.try_read().is_ok() {
+                tokio::task::yield_now().await;
+            }
+            mgr.clone().try_drain_queue(id.clone(), ws.clone()).await;
+        }),
+    )
+    .await
+    .expect("the drain must not wait behind a removal queued on the caller's admission");
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        writer.expect("removal writer spawned"),
+    )
+    .await
+    .expect("the removal proceeds once the caller's admission ends")
+    .unwrap();
+}
+
+/// intentd#3694 review: the detached claim-to-spawn task of a cancelled send
+/// must be joined by the shutdown checkpoint. Otherwise the checkpoint can
+/// snapshot busy slots and queues while the task is still persisting, and the
+/// store closes under it.
+#[tokio::test]
+async fn shutdown_checkpoint_joins_detached_send_of_cancelled_caller() {
+    let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
+    mgr.services.attach_agent_manager(&mgr);
+    let ws = WorkspaceId::from("ws-cancelled-shutdown");
+    let id = AgentId::from("cancelled-shutdown");
+    seed_agent(&mgr, &ws, &id).await;
+    let pause = intentd_test_support::PausePoint::new("turn step");
+    mgr.turn_schedule.arm(
+        crate::agent_manager::turn_schedule::TurnStep::TurnStarting,
+        pause.clone(),
+    );
+    let caller = tokio::spawn({
+        let (mgr, id, ws) = (mgr.clone(), id.clone(), ws.clone());
+        async move {
+            mgr.send_message(
+                id,
+                ws,
+                "delegated task".into(),
+                None,
+                super::TurnOptions::default(),
+            )
+            .await
+        }
+    });
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        pause.wait_reached(),
+    )
+    .await
+    .expect("delivery claimed the slot");
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+
+    let mut checkpoint = intent_core::spawn_daemon({
+        let mgr = mgr.clone();
+        async move { mgr.checkpoint_shutdown().await }
+    });
+    let early = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(200)),
+        &mut checkpoint,
+    )
+    .await;
+    assert!(
+        early.is_err(),
+        "checkpoint must wait for the detached claim-to-spawn task"
+    );
+    pause.release();
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        checkpoint,
+    )
+    .await
+    .expect("checkpoint finishes once the detached task settles")
+    .unwrap();
+    let messages = mgr
+        .services
+        .store
+        .get_agent_messages(&id, None)
+        .await
+        .unwrap();
+    assert_eq!(messages.iter().filter(|m| m.role == "user").count(), 1);
+    assert!(
+        mgr.services
+            .store
+            .get_interrupted_agent(&id)
+            .await
+            .unwrap()
+            .is_some(),
+        "the claimed turn is captured as interrupted for the next daemon"
+    );
 }
 
 #[tokio::test]
@@ -10799,15 +11492,18 @@ async fn user_retire_waits_for_claimed_turn_start_before_detaching() {
     let id = AgentId::from("retire-start");
     seed_agent(&mgr, &ws, &id).await;
     seed_top_level_peer(&mgr, &id).await;
-    let pause = Arc::new(super::TurnStartPause::default());
-    *mgr.turn_start_pause.lock().unwrap() = Some(pause.clone());
+    let pause = intentd_test_support::PausePoint::new("turn step");
+    mgr.turn_schedule.arm(
+        crate::agent_manager::turn_schedule::TurnStep::TurnStarting,
+        pause.clone(),
+    );
     let starting = tokio::spawn({
         let (mgr, id, ws) = (mgr.clone(), id.clone(), ws.clone());
         async move { mgr.try_begin_turn(&id, &ws).await }
     });
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(2)),
-        pause.reached.notified(),
+        pause.wait_reached(),
     )
     .await
     .expect("turn claimed before side effects");
@@ -10841,7 +11537,7 @@ async fn user_retire_waits_for_claimed_turn_start_before_detaching() {
         &mut retiring,
     )
     .await;
-    pause.resume.notify_one();
+    pause.release();
     let admission = starting.await.unwrap().unwrap();
     match early_retirement {
         Ok(result) => result.unwrap().unwrap(),
@@ -10856,7 +11552,7 @@ async fn user_retire_waits_for_claimed_turn_start_before_detaching() {
         admission,
     );
     assert!(!mgr.is_busy(&id));
-    assert!(!mgr.workers.lock().unwrap().contains_key(&id));
+    assert!(!mgr.slots.has_worker_for_test(&id));
     assert_eq!(
         mgr.services
             .store
@@ -10895,7 +11591,7 @@ async fn user_retire_waits_for_claimed_turn_start_before_detaching() {
         mgr.try_begin(&id, &ws).await,
         "fresh restored turn can start"
     );
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
 }
 
 #[tokio::test]
@@ -10930,16 +11626,16 @@ async fn user_retire_invalidates_admitted_send_across_restore() {
         "cancelled send".into(),
         super::TurnOptions::default(),
         true,
-        cancelled,
+        cancelled.duplicate_for_test(),
     );
     assert!(
-        !mgr.workers.lock().unwrap().contains_key(&id),
+        !mgr.slots.has_worker_for_test(&id),
         "restoring must not revive a cancelled sender's admission"
     );
     assert!(!mgr.is_busy(&id));
 
-    let fresh = mgr.try_begin_turn(&id, &ws).await.unwrap();
-    assert_ne!(fresh, cancelled);
+    let fresh = mgr.try_begin_turn(&id, &ws).await.unwrap().hand_off();
+    assert_ne!(fresh, cancelled.admission());
     mgr.spawn_worker(
         id.clone(),
         ws.clone(),
@@ -10949,19 +11645,19 @@ async fn user_retire_invalidates_admitted_send_across_restore() {
         cancelled,
     );
     assert!(
-        !mgr.workers.lock().unwrap().contains_key(&id),
+        !mgr.slots.has_worker_for_test(&id),
         "old sender must not register against the fresh restored claim"
     );
     assert!(
         mgr.is_busy(&id),
         "old sender must not release the fresh slot"
     );
-    assert_eq!(mgr.turn_admissions.lock().unwrap().get(&id), Some(&fresh));
+    assert_eq!(mgr.slots.holder(&id), Some(fresh));
     assert_eq!(
         mgr.services.agent_activity.lock().unwrap().get(&ws),
         Some(&1)
     );
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
     assert_eq!(
         mgr.services
             .agent_activity
@@ -11009,7 +11705,7 @@ async fn assert_retired_cleanup_preserves_fresh_turn(cleanup: RetiredCleanup) {
     let id = AgentId::from("retire-cleanup");
     seed_agent(&mgr, &ws, &id).await;
     seed_top_level_peer(&mgr, &id).await;
-    let cancelled = mgr.try_begin_turn(&id, &ws).await.unwrap();
+    let mut cancelled = mgr.try_begin_turn(&id, &ws).await.unwrap();
     let flush = if matches!(cleanup, RetiredCleanup::Flush) {
         mgr.services.enqueue_message(
             &id,
@@ -11040,13 +11736,13 @@ async fn assert_retired_cleanup_preserves_fresh_turn(cleanup: RetiredCleanup) {
         .agent_restore_op(id.clone(), Some(ws.clone()))
         .await
         .unwrap();
-    let fresh = mgr.try_begin_turn(&id, &ws).await.unwrap();
-    assert_ne!(cancelled, fresh);
+    let fresh = mgr.try_begin_turn(&id, &ws).await.unwrap().hand_off();
+    assert_ne!(cancelled.admission(), fresh);
     // Resume exactly the old request's error/empty-drain exit after Restore
     // and a new claim. No scheduler timing or provider process is involved.
     match cleanup {
-        RetiredCleanup::Idle => mgr.release_slot(&id, cancelled).await,
-        RetiredCleanup::Slot => mgr.finish_admission(&id, cancelled, false).await,
+        RetiredCleanup::Idle => mgr.release_slot(cancelled).await,
+        RetiredCleanup::Slot => cancelled.release(false).await,
         RetiredCleanup::PersistFailure => {
             mgr.fail_admitted_persist(
                 &id,
@@ -11060,10 +11756,10 @@ async fn assert_retired_cleanup_preserves_fresh_turn(cleanup: RetiredCleanup) {
         RetiredCleanup::Flush => {
             let (entry, draining) = flush.unwrap();
             let prep = mgr
-                .prepare_admitted_flush_turn(&id, &ws, vec![entry], draining, cancelled)
+                .prepare_admitted_flush_turn(&id, &ws, vec![entry], draining, &mut cancelled)
                 .await;
             assert!(matches!(prep, super::FlushPrep::Parked));
-            mgr.finish_admission(&id, cancelled, false).await;
+            cancelled.release(false).await;
             assert!(
                 mgr.services
                     .store
@@ -11076,7 +11772,7 @@ async fn assert_retired_cleanup_preserves_fresh_turn(cleanup: RetiredCleanup) {
         }
     }
     assert!(mgr.is_busy(&id), "stale cleanup must preserve fresh slot");
-    assert_eq!(mgr.turn_admissions.lock().unwrap().get(&id), Some(&fresh));
+    assert_eq!(mgr.slots.holder(&id), Some(fresh));
     assert_eq!(
         mgr.services.agent_activity.lock().unwrap().get(&ws),
         Some(&1)
@@ -11097,7 +11793,7 @@ async fn assert_retired_cleanup_preserves_fresh_turn(cleanup: RetiredCleanup) {
         !mgr.services.has_ready_to_send(&id),
         "cancelled send is not requeued into new turn"
     );
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
 }
 
 #[tokio::test]
@@ -11130,7 +11826,7 @@ async fn user_retire_active_descendant_rejection_does_not_stop_target() {
     assert!(mgr.try_begin(&id, &ws).await);
     let worker = tokio::spawn(std::future::pending::<()>());
     let aborted = worker.abort_handle();
-    mgr.workers.lock().unwrap().insert(id.clone(), worker);
+    mgr.slots.insert_worker_for_test(id.clone(), worker);
     let result = intent_core::with_caller(
         intent_core::Caller::Wire {
             principal_id: intent_core::PrincipalId::new(),
@@ -11177,7 +11873,7 @@ async fn user_retire_stops_the_last_top_level_agent() {
     assert!(mgr.try_begin(&id, &ws).await);
     let worker = tokio::spawn(std::future::pending::<()>());
     let aborted = worker.abort_handle();
-    mgr.workers.lock().unwrap().insert(id.clone(), worker);
+    mgr.slots.insert_worker_for_test(id.clone(), worker);
     let result = intent_core::with_caller(
         intent_core::Caller::Wire {
             principal_id: intent_core::PrincipalId::new(),
@@ -11225,7 +11921,7 @@ async fn mcp_retire_leaves_calling_worker_alive_to_finish_response() {
     assert!(mgr.try_begin(&id, &ws).await);
     let worker = tokio::spawn(std::future::pending::<()>());
     let aborted = worker.abort_handle();
-    mgr.workers.lock().unwrap().insert(id.clone(), worker);
+    mgr.slots.insert_worker_for_test(id.clone(), worker);
     let result = intent_core::with_caller(
         intent_core::Caller::Agent {
             agent_id: id.clone(),
@@ -11254,6 +11950,7 @@ async fn mcp_retire_leaves_calling_worker_alive_to_finish_response() {
 #[tokio::test]
 async fn stop_flushes_partial_live_turn_as_interrupted_assistant_row() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let (ws, id) = (WorkspaceId::from("ws-1"), AgentId::from("a-stop-flush"));
     seed_agent(&mgr, &ws, &id).await;
     track(&mgr, &id);
@@ -11295,6 +11992,7 @@ async fn stop_flushes_partial_live_turn_as_interrupted_assistant_row() {
 #[tokio::test]
 async fn stop_with_empty_live_turn_persists_empty_interrupted_row() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let (ws, id) = (WorkspaceId::from("ws-1"), AgentId::from("a-stop-empty"));
     seed_agent(&mgr, &ws, &id).await;
     track(&mgr, &id);
@@ -11362,6 +12060,7 @@ async fn stop_zero_output_then_follow_up_redelivers_stopped_message_and_attachme
         .set_acp_session_id(&ws, &id, "acp-stop-redeliver")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-stop-redeliver");
     assert!(mgr.try_begin(&id, &ws).await);
     // The in-flight turn's user message (text + image attachment) is already
     // persisted; the live-turn slot is open with ZERO streamed blocks.
@@ -11494,6 +12193,7 @@ async fn stop_with_streamed_output_does_not_redeliver_on_follow_up() {
         .set_acp_session_id(&ws, &id, "acp-stop-progress")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-stop-progress");
     assert!(mgr.try_begin(&id, &ws).await);
     mgr.services
         .store
@@ -11571,6 +12271,7 @@ async fn stop_with_streamed_output_does_not_redeliver_on_follow_up() {
 #[tokio::test]
 async fn stop_fallback_kill_path_arms_redelivery_for_next_turn() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let (ws, id) = (WorkspaceId::from("ws-1"), AgentId::from("a-stop-fb"));
     seed_agent(&mgr, &ws, &id).await;
     track(&mgr, &id);
@@ -11616,7 +12317,7 @@ fn restarted_manager(mgr: &AgentManager) -> AgentManager {
 /// Drive a zero-output user stop that arms the redelivery payload (the
 /// spawn-window fallback path — no `acpSessionId`), shared by the
 /// persistence regression tests below.
-async fn arm_redelivery_via_fallback_stop(mgr: &AgentManager, ws: &WorkspaceId, id: &AgentId) {
+async fn arm_redelivery_via_fallback_stop(mgr: &Arc<AgentManager>, ws: &WorkspaceId, id: &AgentId) {
     seed_agent(mgr, ws, id).await;
     track(mgr, id);
     assert!(mgr.try_begin(id, ws).await);
@@ -11651,6 +12352,7 @@ async fn arm_redelivery_via_fallback_stop(mgr: &AgentManager, ws: &WorkspaceId, 
 #[tokio::test]
 async fn stop_redelivery_survives_daemon_restart_and_redelivers_once() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let (ws, id) = (WorkspaceId::from("ws-1"), AgentId::from("a-stop-restart"));
     arm_redelivery_via_fallback_stop(&mgr, &ws, &id).await;
 
@@ -11780,6 +12482,7 @@ async fn stop_redelivery_survives_daemon_restart_and_redelivers_once() {
 #[tokio::test]
 async fn hard_stop_clears_persisted_stop_redelivery() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let (ws, id) = (WorkspaceId::from("ws-1"), AgentId::from("a-stop-clear"));
     arm_redelivery_via_fallback_stop(&mgr, &ws, &id).await;
 
@@ -11812,6 +12515,7 @@ async fn hard_stop_clears_persisted_stop_redelivery() {
 #[tokio::test]
 async fn hard_stop_clears_stale_persisted_row_without_map_entry() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let (ws, id) = (WorkspaceId::from("ws-1"), AgentId::from("a-stop-gap"));
     arm_redelivery_via_fallback_stop(&mgr, &ws, &id).await;
 
@@ -11851,6 +12555,7 @@ async fn hard_stop_clears_stale_persisted_row_without_map_entry() {
 #[tokio::test]
 async fn stop_many_clears_persisted_stop_redeliveries_in_batch() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let swept: Vec<AgentId> = (0..3)
         .map(|i| AgentId::from(format!("a-stop-many-{i}")))
         .collect();
@@ -11909,6 +12614,7 @@ async fn stop_many_clears_persisted_stop_redeliveries_in_batch() {
 #[tokio::test]
 async fn shutdown_with_empty_live_turn_persists_empty_interrupted_row() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let (ws, id) = (
         WorkspaceId::from("ws-shutdown-empty"),
         AgentId::from("a-shutdown-empty"),
@@ -12076,6 +12782,7 @@ async fn send_queued_message_now_preempts_busy_turn_without_kill() {
         .set_acp_session_id(&ws, &id, "acp-sqmn-busy")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-sqmn-busy");
     let queued = mgr
         .services
         .agent_queue_message_op(id.clone(), "urgent queued".into(), None, None, None)
@@ -12236,7 +12943,7 @@ async fn transfer_human_runtime_force_and_handback_keep_original_author() {
     let restored = mgr.services.find_queued_message(&id, &entry.id).unwrap();
     crate::human_attribution_tests::assert_preserved_queue_metadata(&entry, &restored);
     assert!(!restored.ready_to_send());
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
     mgr.redrive_parked_recovery_send(&id, &ws).await;
     assert!(
         !mgr.is_busy(&id),
@@ -12450,6 +13157,7 @@ async fn interrupt_send_message_zero_output_delivers_combined_prompt() {
         .set_acp_session_id(&ws, &id, "acp-int-zero")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-int-zero");
     assert!(mgr.try_begin(&id, &ws).await);
     // The in-flight turn's user message is already persisted, and its live-turn
     // slot is open with ZERO streamed assistant blocks.
@@ -12641,6 +13349,7 @@ async fn preemption_by_agent_sender_without_name_omits_name_field() {
         .set_acp_session_id(&ws, &id, "acp-int-noname")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-int-noname");
     assert!(mgr.try_begin(&id, &ws).await);
     let blocks = vec![json!({ "type": "text", "id": "msg-int-noname:0", "text": "partial…" })];
     mgr.services.set_live_turn(&id, "msg-int-noname", blocks);
@@ -12731,6 +13440,7 @@ async fn interrupt_send_message_suppresses_synthetic_idle() {
         .set_acp_session_id(&ws, &id, "acp-int-noidle")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-int-noidle");
     // Claim the in-flight slot and register the live-turn slot so the send
     // preempts a busy (mid-turn) agent past `session/prompt` (intent-hq/intent#5380).
     assert!(mgr.try_begin(&id, &ws).await);
@@ -12887,6 +13597,7 @@ async fn duplicate_interrupt_send_same_message_id_preempts_once() {
         .set_acp_session_id(&ws, &id, "acp-int-dup")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-int-dup");
     // Claim the in-flight slot and register the live-turn slot so the first
     // delivery preempts a busy turn past `session/prompt` (intent-hq/intent#5380).
     assert!(mgr.try_begin(&id, &ws).await);
@@ -13582,7 +14293,7 @@ async fn delete_workspace_stops_live_agents_and_leaves_no_ghost_state() {
         // A never-ending worker; `stop` must abort it.
         std::future::pending::<()>().await;
     });
-    mgr.workers.lock().unwrap().insert(busy.clone(), worker);
+    mgr.slots.insert_worker_for_test(busy.clone(), worker);
     assert!(mgr.is_busy(&busy));
     assert!(mgr.contains(&live) && mgr.contains(&busy));
     assert_eq!(mgr.registry().size(), 2);
@@ -13597,7 +14308,7 @@ async fn delete_workspace_stops_live_agents_and_leaves_no_ghost_state() {
     assert!(!mgr.contains(&busy), "busy handle removed");
     assert_eq!(mgr.registry().size(), 0, "registry emptied");
     assert!(!mgr.is_busy(&busy), "busy flag cleared");
-    assert!(mgr.workers.lock().unwrap().is_empty(), "worker map cleared");
+    assert!(!mgr.slots.has_workers(), "worker map cleared");
     assert!(mgr.agent_ws.lock().unwrap().is_empty(), "agent_ws cleared");
 
     // A same-slug recreate finds zero pre-existing agents.
@@ -13637,12 +14348,12 @@ async fn incremental_workspace_delete_refuses_runtime_sends_and_drain_after_tear
     let agent = AgentId::from("live-agent");
     seed_agent(&mgr, &ws, &agent).await;
     track(&mgr, &agent);
-    let (reached, resume) = services.workspace_delete_test_gate.arm(ws.clone());
+    let reached = services.workspace_delete_test_gate.arm(ws.clone());
     let mut deleting = services.delete_workspace(ws.clone());
     timeout(intentd_test_support::test_timeout(Duration::from_secs(30)), async {
         tokio::select! {
             result = &mut deleting => panic!("delete finished before runtime probe: {result:?}"),
-            () = reached.notified() => {}
+            () = reached.wait_reached() => {}
         }
     })
     .await
@@ -13674,9 +14385,9 @@ async fn incremental_workspace_delete_refuses_runtime_sends_and_drain_after_tear
     mgr.clone().try_drain_queue(agent.clone(), ws.clone()).await;
     assert!(!mgr.is_busy(&agent));
     assert!(!mgr.contains(&agent));
-    assert!(mgr.workers.lock().unwrap().is_empty());
+    assert!(!mgr.slots.has_workers());
     assert_eq!(mgr.registry().size(), 0);
-    resume.notify_one();
+    reached.release();
     deleting.await.unwrap();
 }
 
@@ -13704,20 +14415,21 @@ async fn archive_workspace_interrupts_in_flight_turns_keepalive() {
     // `kills_child_on_interrupt` quirk (auggie now kills — monorepo#2763).
     set_session_provider(&mgr, &ws, &id, "mock").await;
     let _agent = track_mock_agent(&mgr, &id, false);
-    // An `acpSessionId` is required for the keep-alive interrupt (otherwise
-    // `interrupt` falls back to the hard `stop` kill path).
+    // A session bound on the live handle is required for the keep-alive
+    // interrupt (otherwise `interrupt` falls back to the hard `stop` kill path).
     mgr.services
         .store
         .set_acp_session_id(&ws, &id, "acp-archive")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-archive");
     // Simulate a mid-turn worker: claim the in-flight slot AND register a
     // JoinHandle in the workers map (the interrupt must abort it).
     assert!(mgr.try_begin(&id, &ws).await);
     let worker = tokio::spawn(async {
         std::future::pending::<()>().await;
     });
-    mgr.workers.lock().unwrap().insert(id.clone(), worker);
+    mgr.slots.insert_worker_for_test(id.clone(), worker);
 
     let mut sub = bus.subscribe(SubscriptionFilter::default());
     let archived = <Services as WorkspaceApi>::archive_workspace(&services, ws.clone(), None)
@@ -13766,10 +14478,7 @@ async fn archive_workspace_interrupts_in_flight_turns_keepalive() {
         "process stays registered (idle, reapable)"
     );
     assert!(!mgr.is_busy(&id), "in-flight slot released");
-    assert!(
-        mgr.workers.lock().unwrap().is_empty(),
-        "turn worker aborted"
-    );
+    assert!(!mgr.slots.has_workers(), "turn worker aborted");
     mgr.services
         .store
         .get_agent_session_with_transcript(&id)
@@ -13808,10 +14517,13 @@ async fn archive_workspace_skips_the_calling_agents_turn() {
         let worker = tokio::spawn(async {
             std::future::pending::<()>().await;
         });
-        mgr.workers.lock().unwrap().insert(id.clone(), worker);
+        mgr.slots.insert_worker_for_test(id.clone(), worker);
     }
     let _caller_agent = track_mock_agent(&mgr, &caller, false);
     let _other_agent = track_mock_agent(&mgr, &other, false);
+    for id in [&caller, &other] {
+        mgr.bind_live_session_for_test(id, &format!("acp-{}", id.as_str()));
+    }
 
     let mut sub = bus.subscribe(SubscriptionFilter::default());
     let archived =
@@ -13845,18 +14557,18 @@ async fn archive_workspace_skips_the_calling_agents_turn() {
     // ends normally through its own `end_turn`.
     assert!(mgr.is_busy(&caller), "caller keeps its in-flight slot");
     assert!(
-        mgr.workers.lock().unwrap().contains_key(&caller),
+        mgr.slots.has_worker_for_test(&caller),
         "caller's turn worker survives the sweep"
     );
     assert!(!mgr.is_busy(&other), "other agent's slot released");
     assert!(
-        !mgr.workers.lock().unwrap().contains_key(&other),
+        !mgr.slots.has_worker_for_test(&other),
         "other agent's worker aborted"
     );
 
     // The caller settles normally once its turn completes — no phantom
     // running agent left behind (the delete-time symptom in #1565).
-    mgr.end_turn(&caller).await;
+    mgr.end_held_turn_for_test(&caller).await;
     assert!(!mgr.is_busy(&caller), "caller settles after its turn ends");
     assert!(
         mgr.list_busy().is_empty(),
@@ -13994,7 +14706,7 @@ async fn archived_wake_park_self_heals_when_unarchived_during_enqueue() {
     let tmp = TempDb::new();
     let store = Store::open(&tmp.path).await.expect("open store");
     let bus = EventBus::new(store.clone());
-    let park = Arc::new(crate::runtime_config::SupervisePark::default());
+    let park = crate::runtime_config::SupervisePark::new("wake archived");
     let services = Services::new_isolated(store)
         .with_event_bus(bus.clone())
         .with_wake_archived_park(park.clone());
@@ -14022,7 +14734,7 @@ async fn archived_wake_park_self_heals_when_unarchived_during_enqueue() {
                 .await
         })
     };
-    park.entered.notified().await;
+    park.wait_reached().await;
 
     // The unarchive lands inside the window: its drain kick sees no
     // ready-to-send work (the enqueue has not happened yet) and does
@@ -14037,7 +14749,7 @@ async fn archived_wake_park_self_heals_when_unarchived_during_enqueue() {
 
     // Release the enqueue; the post-enqueue re-check observes the workspace
     // no longer archived and kicks the drain itself.
-    park.release.notify_one();
+    park.release();
     let out = deliver
         .await
         .expect("join wake delivery")
@@ -14446,6 +15158,7 @@ async fn stop_clears_pending_recreate_flag() {
 #[tokio::test]
 async fn is_busy_reflects_try_begin_and_end_turn() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let (ws, id) = (WorkspaceId::from("ws-busy"), AgentId::from("a-busy"));
     assert!(!mgr.is_busy(&id), "fresh agent is not busy");
     assert!(mgr.try_begin(&id, &ws).await);
@@ -14455,13 +15168,14 @@ async fn is_busy_reflects_try_begin_and_end_turn() {
         !mgr.try_begin(&id, &ws).await,
         "single-flight rejects 2nd claim"
     );
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
     assert!(!mgr.is_busy(&id), "release flips busy off");
 }
 
 #[tokio::test]
 async fn list_busy_reports_only_claimed_agents_with_their_workspace() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-list-busy");
     let id = AgentId::from("agent-list-busy");
 
@@ -14472,7 +15186,7 @@ async fn list_busy_reports_only_claimed_agents_with_their_workspace() {
     assert!(mgr.try_begin(&id, &ws).await);
     assert_eq!(mgr.list_busy(), vec![(id.clone(), ws)]);
 
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
     assert!(
         mgr.list_busy().is_empty(),
         "released agent is no longer listed"
@@ -14485,6 +15199,7 @@ async fn list_busy_reports_only_claimed_agents_with_their_workspace() {
 #[tokio::test]
 async fn idle_since_advances_across_a_turn_between_two_reads() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-idle-since");
     let (a, b) = (AgentId::from("agent-idle-a"), AgentId::from("agent-idle-b"));
 
@@ -14493,12 +15208,12 @@ async fn idle_since_advances_across_a_turn_between_two_reads() {
     assert!(mgr.try_begin(&a, &ws).await);
     assert!(mgr.idle_since().is_none(), "a claim clears idle_since");
     assert!(mgr.try_begin(&b, &ws).await);
-    mgr.end_turn(&a).await;
+    mgr.end_held_turn_for_test(&a).await;
     assert!(
         mgr.idle_since().is_none(),
         "still busy while another slot is held"
     );
-    mgr.end_turn(&b).await;
+    mgr.end_held_turn_for_test(&b).await;
 
     let after = mgr
         .idle_since()
@@ -14531,8 +15246,8 @@ async fn idle_since_is_none_while_a_claim_is_mid_write() {
 
     // Stage the writer's mid-critical-section state by hand: the slot is
     // visible in `busy`, the timestamp is still the pre-turn `Some`.
-    let mut held = mgr.busy.lock().unwrap();
-    held.insert(id.clone());
+    let mut held = mgr.slots.lock();
+    let admission = held.admit(&id);
     assert!(mgr.idle_since.lock().unwrap().is_some());
 
     let reader = {
@@ -14554,7 +15269,7 @@ async fn idle_since_is_none_while_a_claim_is_mid_write() {
     // The inverse inconsistency (busy empty, timestamp cleared) cannot occur
     // under the busy lock, but with busy drained the reader reports the
     // timestamp as stored.
-    mgr.busy.lock().unwrap().remove(&id);
+    mgr.slots.lock().release(&id, admission);
     assert!(mgr.idle_since().is_some());
 }
 
@@ -14589,7 +15304,7 @@ async fn list_active_projects_busy_agent_with_workspace_and_epoch_timestamp() {
         "updatedAt is converted to epoch milliseconds: {active}"
     );
 
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
     assert_eq!(
         services.agent_list_active_op().await.unwrap(),
         json!({ "streams": [] }),
@@ -14705,6 +15420,7 @@ async fn list_active_statement_count_is_constant_in_busy_agents() {
 async fn try_begin_persists_active_status_and_emits_event() {
     use intent_core::events::AGENT_STATUS_CHANGED;
     let (_tmp, mgr, bus) = manager_with_bus().await;
+    let mgr = Arc::new(mgr);
     let (ws, id) = (WorkspaceId::from("ws-begin"), AgentId::from("a-begin"));
     seed_agent(&mgr, &ws, &id).await;
 
@@ -14744,13 +15460,14 @@ async fn try_begin_persists_active_status_and_emits_event() {
 async fn end_turn_persists_runtime_idle_and_emits_event() {
     use intent_core::events::AGENT_STATUS_CHANGED;
     let (_tmp, mgr, bus) = manager_with_bus().await;
+    let mgr = Arc::new(mgr);
     let (ws, id) = (WorkspaceId::from("ws-end"), AgentId::from("a-end"));
     seed_agent(&mgr, &ws, &id).await;
     assert!(mgr.try_begin(&id, &ws).await);
 
     // Subscribe AFTER `try_begin` so we only capture the `end_turn` emission.
     let mut sub = bus.subscribe(SubscriptionFilter::default());
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
 
     let stored = mgr
         .services
@@ -14778,7 +15495,7 @@ async fn end_turn_persists_runtime_idle_and_emits_event() {
     assert_eq!(status_event.data["isActive"], json!(false));
 
     // Calling `end_turn` again on an already-idle agent is a no-op.
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
     assert!(!mgr.is_busy(&id));
 }
 
@@ -15002,7 +15719,7 @@ async fn shutdown_after_slot_release_before_idle_persist_settles_status() {
     .await
     .expect("end_turn releases the slot before awaiting the writer");
     assert_eq!(
-        mgr.workers.lock().unwrap().len(),
+        mgr.slots.worker_count_for_test(),
         1,
         "worker is still registered while its idle write waits"
     );
@@ -15013,7 +15730,7 @@ async fn shutdown_after_slot_release_before_idle_persist_settles_status() {
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(10)),
         async {
-            while !mgr.workers.lock().unwrap().is_empty() {
+            while mgr.slots.has_workers() {
                 tokio::task::yield_now().await;
             }
         },
@@ -15131,7 +15848,7 @@ async fn shutdown_finishes_aborted_end_turn_idle_write() {
     let ending = {
         let mgr = mgr.clone();
         let id = id.clone();
-        intent_core::spawn_daemon(async move { mgr.end_turn(&id).await })
+        intent_core::spawn_daemon(async move { mgr.end_held_turn_for_test(&id).await })
     };
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(10)),
@@ -15192,7 +15909,7 @@ async fn shutdown_pending_idle_write_preserves_later_status() {
     )
     .await
     .expect("end_turn releases before awaiting the writer");
-    let worker = mgr.workers.lock().unwrap().remove(&id).expect("worker");
+    let worker = mgr.slots.remove_worker_for_test(&id).expect("worker");
     worker.abort();
     assert!(worker.await.unwrap_err().is_cancelled());
     writer.rollback().await.unwrap();
@@ -15311,12 +16028,15 @@ async fn shutdown_after_settled_turn_takes_new_work_records_interruption() {
         .await
         .unwrap();
     assert_eq!(queued["queued"], true, "held slot queues the follow-up");
-    let pause = Arc::new(super::TurnStartPause::default());
-    *mgr.user_persist_pause.lock().unwrap() = Some(pause.clone());
+    let pause = intentd_test_support::PausePoint::new("turn step");
+    mgr.turn_schedule.arm(
+        crate::agent_manager::turn_schedule::TurnStep::UserPersist,
+        pause.clone(),
+    );
     release.send(()).unwrap();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(10)),
-        pause.reached.notified(),
+        pause.wait_reached(),
     )
     .await
     .expect("worker drains the follow-up into a new turn");
@@ -15354,7 +16074,7 @@ async fn settled_mark_lives_only_with_the_held_slot() {
     assert!(mgr.try_begin(&id, &ws).await);
     mgr.mark_turn_settled_if_slot_held(&id);
     assert!(mgr.turn_settled(&id));
-    mgr.release_in_flight_slot(&id);
+    mgr.release_held_slot_for_test(&id);
     assert!(!mgr.turn_settled(&id), "release retires the mark");
     mgr.mark_turn_settled_if_slot_held(&id);
     assert!(!mgr.turn_settled(&id), "only a slot holder can be marked");
@@ -15390,11 +16110,14 @@ async fn pending_idle_write_is_owned_by_its_end_turn_call() {
     let pending = |mgr: &AgentManager| mgr.pending_idle_writes.lock().unwrap().get(&id).cloned();
 
     assert!(mgr.try_begin(&id, &ws).await);
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
     assert_eq!(pending(&mgr), None, "a completed write retires its entry");
 
     assert!(mgr.try_begin(&id, &ws).await);
-    let (_, older) = mgr.release_slot_sync_inner(&id, true).unwrap().unwrap();
+    let (_, older) = mgr
+        .release_slot_sync_inner(&id, mgr.slots.holder(&id).unwrap(), true)
+        .unwrap()
+        .unwrap();
     let older = older.expect("recorded");
     assert!(pending(&mgr).is_some());
     assert!(mgr.try_begin(&id, &ws).await);
@@ -15403,7 +16126,10 @@ async fn pending_idle_write_is_owned_by_its_end_turn_call() {
         None,
         "a new claim supersedes the pending write"
     );
-    let (_, newer) = mgr.release_slot_sync_inner(&id, true).unwrap().unwrap();
+    let (_, newer) = mgr
+        .release_slot_sync_inner(&id, mgr.slots.holder(&id).unwrap(), true)
+        .unwrap()
+        .unwrap();
     let newer = newer.expect("recorded");
     mgr.finish_idle_write(&id, older);
     assert_eq!(
@@ -15515,7 +16241,7 @@ async fn try_drain_queue_skips_agent_parked_in_error() {
 
     assert!(!mgr.is_busy(&id), "no slot claim while parked in error");
     assert!(
-        mgr.workers.lock().unwrap().is_empty(),
+        !mgr.slots.has_workers(),
         "no worker spawned for an errored session"
     );
     assert_eq!(
@@ -15576,7 +16302,7 @@ async fn send_message_parks_message_for_poisoned_session() {
 
     assert!(!mgr.is_busy(&id), "no slot claim for a poisoned session");
     assert!(
-        mgr.workers.lock().unwrap().is_empty(),
+        !mgr.slots.has_workers(),
         "no worker spawned for a poisoned session"
     );
     assert_eq!(
@@ -15671,7 +16397,7 @@ async fn send_message_direct_response_and_user_echo_carry_turn_id() {
         intentd_test_support::test_timeout(Duration::from_secs(10)),
         async {
             loop {
-                if !mgr.is_busy(&id) && mgr.workers.lock().unwrap().is_empty() {
+                if !mgr.is_busy(&id) && !mgr.slots.has_workers() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -15757,7 +16483,7 @@ async fn agent_retry_response_carries_redriven_turn_id() {
         intentd_test_support::test_timeout(Duration::from_secs(10)),
         async {
             loop {
-                if !mgr.is_busy(&id) && mgr.workers.lock().unwrap().is_empty() {
+                if !mgr.is_busy(&id) && !mgr.slots.has_workers() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -15846,7 +16572,7 @@ async fn send_message_still_redrives_ordinary_error_session() {
         intentd_test_support::test_timeout(Duration::from_secs(10)),
         async {
             loop {
-                if !mgr.is_busy(&id) && mgr.workers.lock().unwrap().is_empty() {
+                if !mgr.is_busy(&id) && !mgr.slots.has_workers() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -16388,7 +17114,7 @@ async fn send_message_rejects_unknown_agent() {
         "no phantom queue entry for an unknown agent"
     );
     assert!(
-        mgr.workers.lock().unwrap().is_empty(),
+        !mgr.slots.has_workers(),
         "no worker spawned for an unknown agent"
     );
 }
@@ -16484,7 +17210,7 @@ async fn terminal_spawn_failure_parks_error_without_crash_loop() {
                     .unwrap();
                 if session.status == AgentStatus::Error
                     && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                 {
                     break;
                 }
@@ -16517,10 +17243,7 @@ async fn terminal_spawn_failure_parks_error_without_crash_loop() {
     mgr.clone().try_drain_queue(id.clone(), ws.clone()).await;
 
     assert!(!mgr.is_busy(&id), "no re-claim of the in-flight slot");
-    assert!(
-        mgr.workers.lock().unwrap().is_empty(),
-        "no re-spawned worker"
-    );
+    assert!(!mgr.slots.has_workers(), "no re-spawned worker");
     assert_eq!(mgr.services.queue_snapshot(&id).len(), 1);
     let session = mgr
         .services
@@ -16595,10 +17318,7 @@ async fn failed_drain_persist_is_reattempted_by_retry_drain() {
                     .get_agent_session_status(&id)
                     .await
                     .unwrap();
-                if status == AgentStatus::Error
-                    && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
-                {
+                if status == AgentStatus::Error && !mgr.is_busy(&id) && !mgr.slots.has_workers() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -16637,7 +17357,7 @@ async fn failed_drain_persist_is_reattempted_by_retry_drain() {
                     .unwrap();
                 if session.status == AgentStatus::Error
                     && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                 {
                     break;
                 }
@@ -16716,7 +17436,7 @@ async fn successful_persist_is_not_duplicated_by_retry_drain() {
                     .unwrap();
                 if session.status == AgentStatus::Error
                     && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                 {
                     break;
                 }
@@ -16745,7 +17465,7 @@ async fn successful_persist_is_not_duplicated_by_retry_drain() {
                     .unwrap();
                 if session.status == AgentStatus::Error
                     && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                 {
                     break;
                 }
@@ -17039,10 +17759,10 @@ async fn wake_to_busy_vanished_session_fails_closed() {
         AgentId::from("a-2762-busy"),
     );
     seed_agent(&mgr, &ws, &id).await;
-    assert!(
-        mgr.try_begin_turn(&id, &ws).await.is_some(),
-        "claim the in-flight slot so the wake takes the busy enqueue branch"
-    );
+    mgr.try_begin_turn(&id, &ws)
+        .await
+        .expect("claim the in-flight slot so the wake takes the busy enqueue branch")
+        .hand_off();
     mgr.services
         .store
         .delete_agent_session(&ws, &id)
@@ -17118,6 +17838,7 @@ async fn flush_persist_failure_for_vanished_session_drops_whole_batch() {
         editing_message_id: None,
         latest_human_submission_at: None,
         provisional: false,
+        write_pending: false,
         submission_order: 0,
     };
     let batch = vec![entry("head", true), entry("tail", false)];
@@ -17731,7 +18452,7 @@ async fn cross_workspace_interrupt_archived_gate_keys_on_target_workspace() {
     assert_eq!(queue.len(), 1, "the interrupt parked");
     assert_eq!(queue[0]["content"], json!("automatic interrupt"));
 
-    mgr.end_turn(&target).await;
+    mgr.end_held_turn_for_test(&target).await;
 }
 
 /// #547 regression (fail-closed drain): when the pre-turn `persist_user`
@@ -17799,10 +18520,7 @@ async fn failed_drain_persist_parks_error_without_starting_turn() {
                     .get_agent_session_status(&id)
                     .await
                     .unwrap();
-                if status == AgentStatus::Error
-                    && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
-                {
+                if status == AgentStatus::Error && !mgr.is_busy(&id) && !mgr.slots.has_workers() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -17904,7 +18622,7 @@ async fn failed_drain_persist_parks_error_without_starting_turn() {
                     .unwrap();
                 if session.status == AgentStatus::RuntimeIdle
                     && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                 {
                     break;
                 }
@@ -18009,7 +18727,7 @@ async fn transient_drain_persist_blip_self_heals_via_bounded_retry() {
                     .unwrap();
                 if session.status == AgentStatus::RuntimeIdle
                     && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                 {
                     break;
                 }
@@ -18155,7 +18873,7 @@ async fn pre_output_transport_failure_redrives_silently_once() {
                     .unwrap();
                 if session.status == AgentStatus::RuntimeIdle
                     && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                 {
                     break;
                 }
@@ -18303,7 +19021,7 @@ async fn spurious_cancel_scenario(
                     .unwrap();
                 if session.status == AgentStatus::RuntimeIdle
                     && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                 {
                     break;
                 }
@@ -18554,7 +19272,7 @@ async fn spurious_cancel_keeps_meta_only_usage_bill() {
             loop {
                 let rows = store.list_usage_stats_hourly().await.unwrap_or_default();
                 let input: u64 = rows.iter().map(|r| r.input_tokens).sum();
-                if input >= 1000 && !mgr.is_busy(&id) && mgr.workers.lock().unwrap().is_empty() {
+                if input >= 1000 && !mgr.is_busy(&id) && !mgr.slots.has_workers() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -18631,6 +19349,7 @@ async fn keep_alive_interrupt_arms_stale_cancel_mark() {
         .set_acp_session_id(&ws, &id, "acp-stale-cancel-arm")
         .await
         .unwrap();
+    mgr.bind_live_session_for_test(&id, "acp-stale-cancel-arm");
     assert!(mgr.try_begin(&id, &ws).await);
     mgr.services
         .set_live_turn(&id, "msg-stale-cancel-arm", Vec::new());
@@ -18720,7 +19439,7 @@ async fn assert_auth_prompt_failure_surfaces_login_remedy(rpc_error: serde_json:
                 let status = mgr.services.store.get_agent_session_status(&id).await;
                 if status.ok() == Some(AgentStatus::Error)
                     && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                 {
                     break;
                 }
@@ -18818,7 +19537,7 @@ async fn worker_driven_streaming_failure_records_streak_exactly_once() {
                 let status = mgr.services.store.get_agent_session_status(&id).await;
                 if status.ok() == Some(AgentStatus::Error)
                     && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                 {
                     break;
                 }
@@ -18950,7 +19669,7 @@ async fn second_pre_output_transport_failure_scenario() {
                     .unwrap();
                 if session.status == AgentStatus::Error
                     && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                 {
                     break;
                 }
@@ -19067,7 +19786,7 @@ async fn idle_timeout_injects_warning_and_redrives() {
                     .unwrap();
                 if session.status == AgentStatus::RuntimeIdle
                     && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                 {
                     break;
                 }
@@ -19223,7 +19942,7 @@ async fn idle_timeout_cap_exceeded_takes_terminal_path() {
                     .unwrap();
                 if session.status == AgentStatus::Error
                     && !mgr.is_busy(&id)
-                    && mgr.workers.lock().unwrap().is_empty()
+                    && !mgr.slots.has_workers()
                 {
                     break;
                 }
@@ -19780,7 +20499,7 @@ fn guard_npx_version_reprobes_when_npx_is_repointed_to_an_identical_looking_targ
     guard_npx_version(&npx, None).expect("repointed npx is re-probed and accepted");
 }
 
-/// npm 7+ and an unprobeable npx both pass the guard (permissive on Unknown,
+/// npm 7.7+ and an unprobeable npx both pass the guard (permissive on Unknown,
 /// matching the pi/auggie gates), so a changed `--version` format never
 /// blocks a spawn.
 #[cfg(unix)]
@@ -20740,7 +21459,7 @@ async fn image_reference_assembly_failure_preserves_retry_and_releases_worker() 
         intentd_test_support::test_timeout(Duration::from_secs(10)),
         async {
             loop {
-                if !mgr.is_busy(&id) && !mgr.workers.lock().unwrap().contains_key(&id) {
+                if !mgr.is_busy(&id) && !mgr.slots.has_worker_for_test(&id) {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -20852,7 +21571,7 @@ async fn image_reference_assembly_failure_preserves_retry_and_releases_worker() 
         timeout(
             intentd_test_support::test_timeout(Duration::from_secs(10)),
             async {
-                while mgr.is_busy(&id) || mgr.workers.lock().unwrap().contains_key(&id) {
+                while mgr.is_busy(&id) || mgr.slots.has_worker_for_test(&id) {
                     tokio::task::yield_now().await;
                 }
             },
@@ -20883,6 +21602,109 @@ async fn image_reference_assembly_failure_preserves_retry_and_releases_worker() 
             expects_context,
             "recreated history delivered exactly once after pre-delivery failure"
         );
+    }
+    mgr.stop(&id).await;
+}
+
+/// intentd#4095 review: an Assistant turn that fails before delivery leaves
+/// the app guide's rules and section list unsent, so the next delivered
+/// turn carries them, and only that one.
+#[tokio::test]
+async fn undelivered_assistant_turn_keeps_the_guide_list_for_the_next_turn() {
+    let (tmp, mgr, _bus) = manager_with_bus().await;
+    let mgr = Arc::new(mgr);
+    let (ws, id) = (WorkspaceId::chief(), AgentId::from("a-guide-undelivered"));
+    seed_agent(&mgr, &ws, &id).await;
+    let script = mock_agent_script();
+    let _env = EnvGuard::set_all(&[("MOCK_AGENT_SCRIPT_PATH", script.as_str())]);
+    set_session_provider(&mgr, &ws, &id, "mock").await;
+    let (_agent, log) = track_mock_agent_with_log(&mgr, &id, false);
+    mgr.handles
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .align_with_mock_for_test();
+    mgr.services
+        .store
+        .set_acp_session_id(&ws, &id, "acp-guide-undelivered")
+        .await
+        .unwrap();
+    let settle = || async {
+        timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            async {
+                while mgr.is_busy(&id) || mgr.slots.has_worker_for_test(&id) {
+                    tokio::task::yield_now().await;
+                }
+            },
+        )
+        .await
+        .expect("worker settles");
+    };
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "inspect the image".into(),
+        None,
+        super::TurnOptions {
+            image_blocks: Some(json!([{ "type": "image", "attachmentId": "att-guide-lost" }])),
+            ..super::TurnOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    settle().await;
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(method, _)| method != "session/prompt"));
+    let _ = mgr.services.dequeue_message(&id);
+    // A session/load resume keeps the provider session, which never saw
+    // the failed turn.
+    let (_resumed_agent, log) = track_mock_agent_with_log(&mgr, &id, true);
+    mgr.handles
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .align_with_mock_for_test();
+    mgr.start_session(
+        &id,
+        tmp.path.parent().unwrap().to_path_buf(),
+        intent_providers::find_provider("mock").unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let index = "\nSections (ws.help(\"guide.<section>\")):\n";
+    for (text, expects_index) in [("where is the QR code", true), ("thanks", false)] {
+        mgr.send_message(
+            id.clone(),
+            ws.clone(),
+            text.into(),
+            None,
+            super::TurnOptions::default(),
+        )
+        .await
+        .unwrap();
+        settle().await;
+        let calls = log.lock().unwrap();
+        let prompt = calls
+            .iter()
+            .rev()
+            .find(|(method, _)| method == "session/prompt")
+            .expect("turn reaches provider");
+        let delivered = prompt.1["prompt"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<String>();
+        assert!(delivered.contains(text));
+        assert!(delivered.contains("Intent app guide (sha256:"));
+        assert_eq!(delivered.contains(index), expects_index, "{text}");
     }
     mgr.stop(&id).await;
 }
@@ -22155,6 +22977,7 @@ mod stale_redrive_tests {
             editing_message_id: None,
             latest_human_submission_at: None,
             provisional: false,
+            write_pending: false,
             submission_order: 0,
         }
     }
@@ -22506,7 +23329,7 @@ mod stale_redrive_tests {
                         .unwrap();
                     if session.status == AgentStatus::RuntimeIdle
                         && !mgr.is_busy(&id)
-                        && mgr.workers.lock().unwrap().is_empty()
+                        && !mgr.slots.has_workers()
                     {
                         break;
                     }
@@ -22602,7 +23425,7 @@ mod stale_redrive_tests {
                         .unwrap();
                     if session.status == AgentStatus::RuntimeIdle
                         && !mgr.is_busy(&id)
-                        && mgr.workers.lock().unwrap().is_empty()
+                        && !mgr.slots.has_workers()
                     {
                         break;
                     }
@@ -22700,6 +23523,7 @@ mod dequeue_wait_tests {
             editing_message_id: None,
             latest_human_submission_at: None,
             provisional: false,
+            write_pending: false,
             submission_order: 0,
         }
     }
@@ -23494,7 +24318,7 @@ mod draining_overlay_tests {
             MessageOrigin::Automatic,
         );
 
-        let persist_gate = mgr.services.agent_queue_persist_gate.clone();
+        let persist_gate = (*mgr.services.agent_queue_persist_gate).clone();
         let held = persist_gate.lock().await;
         let publisher = tokio::spawn({
             let (mgr, ws, id) = (mgr.clone(), ws.clone(), id.clone());
@@ -23766,7 +24590,7 @@ mod draining_overlay_tests {
                         .unwrap();
                     if session.status == AgentStatus::RuntimeIdle
                         && !mgr.is_busy(&id)
-                        && mgr.workers.lock().unwrap().is_empty()
+                        && !mgr.slots.has_workers()
                         && mgr.services.queue_snapshot(&id).is_empty()
                     {
                         break;
@@ -23892,9 +24716,7 @@ mod draining_overlay_tests {
                         .get_agent_session_status(&id)
                         .await
                         .unwrap();
-                    if status == AgentStatus::Error
-                        && !mgr.is_busy(&id)
-                        && mgr.workers.lock().unwrap().is_empty()
+                    if status == AgentStatus::Error && !mgr.is_busy(&id) && !mgr.slots.has_workers()
                     {
                         break;
                     }
@@ -24149,6 +24971,7 @@ mod harness_wake_tests {
             confirmed_effort: None,
             wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         };
         (handle, note_tx)
     }
@@ -24557,14 +25380,17 @@ mod harness_wake_tests {
             .unwrap()[0]
             .editing = true;
         mgr.services.persist_queue_snapshot(&id).await;
-        let pause = Arc::new(super::super::TurnStartPause::default());
-        *mgr.failed_wake_disposal_pause.lock().unwrap() = Some(pause.clone());
+        let pause = intentd_test_support::PausePoint::new("turn step");
+        mgr.turn_schedule.arm(
+            crate::agent_manager::turn_schedule::TurnStep::FailedWakeDisposal,
+            pause.clone(),
+        );
         let mut sub = bus.subscribe(SubscriptionFilter::default());
         note_tx.send(compaction_note("in_progress")).unwrap();
         assert!(mgr.wake_listener_tick(&id, &ws).await);
         timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
-            pause.reached.notified(),
+            pause.wait_reached(),
         )
         .await
         .expect("failed wake reaches provider disposal");
@@ -24614,7 +25440,7 @@ mod harness_wake_tests {
             .unwrap()[0]
             .editing = false;
         mgr.services.persist_queue_snapshot(&id).await;
-        pause.resume.notify_one();
+        pause.release();
         let events = collect_until(&mut sub, |seen| {
             seen.iter().any(|e| e.event_type == "agent:idle")
         })
@@ -25217,12 +26043,13 @@ mod harness_wake_tests {
             .set_acp_session_id(&ws, &id, "acp-wake")
             .await
             .unwrap();
+        mgr.bind_live_session_for_test(&id, "acp-wake");
         let mut sub = bus.subscribe(SubscriptionFilter::default());
 
         note_tx.send(chunk_note("partial wake output")).unwrap();
         assert!(mgr.wake_listener_tick(&id, &ws).await);
         assert!(
-            mgr.workers.lock().unwrap().contains_key(&id),
+            mgr.slots.has_worker_for_test(&id),
             "wake-turn drive registered in workers"
         );
 
@@ -25286,7 +26113,7 @@ mod harness_wake_tests {
         assert_eq!(messages[0].content[0]["text"], json!("partial wake output"));
         assert!(!mgr.is_busy(&id), "interrupt released the slot");
         assert!(
-            mgr.workers.lock().unwrap().get(&id).is_none(),
+            !mgr.slots.has_worker_for_test(&id),
             "aborted drive deregistered from workers"
         );
         assert!(
@@ -25371,7 +26198,7 @@ mod harness_wake_tests {
                 "busy tick leaves the notification for the prompt turn"
             );
         }
-        mgr.end_turn(&id).await;
+        mgr.end_held_turn_for_test(&id).await;
 
         assert!(mgr.stop(&id).await, "stop removes the handle");
         assert!(
@@ -26075,7 +26902,7 @@ mod pending_questions_no_gate {
             async {
                 loop {
                     if !mgr.is_busy(id)
-                        && mgr.workers.lock().unwrap().is_empty()
+                        && !mgr.slots.has_workers()
                         && !mgr.services.has_ready_to_send(id)
                     {
                         break;
@@ -26103,6 +26930,40 @@ mod pending_questions_no_gate {
     /// delivers DIRECTLY (claims the slot, no `heldForQuestions`, not
     /// queued), and the pending-questions marker survives the turn — only
     /// the answer-tagged user row clears it.
+    /// A steered `question_answers` row runs the same answer intake as a
+    /// direct send: the pending-questions marker clears (PROTOCOL §5.5).
+    #[tokio::test]
+    async fn steered_answer_clears_the_pending_questions_marker() {
+        let (_tmp, mgr, _bus) = manager_with_bus().await;
+        let mgr = Arc::new(mgr);
+        let (ws, id) = mock_agent(&mgr, "ws-pq-steer", "a-pq-steer").await;
+        let asked = mark_pending(&mgr, &ws, &id).await;
+        let options = TurnOptions {
+            message_metadata: Some(answer_metadata(&asked)),
+            origin: MessageOrigin::User,
+            ..TurnOptions::default()
+        };
+        let r = mgr
+            .persist_steer_row(&id, &ws, "Scope: all", "steer-answer-1", &options, None)
+            .await
+            .expect("steer row");
+        assert_eq!(r["queued"], json!(false));
+        assert!(
+            !mgr.services.questions_pending(&id).await,
+            "the steered answer resolves the pending questions"
+        );
+        let rows = mgr
+            .services
+            .store
+            .get_agent_messages(&id, None)
+            .await
+            .expect("messages");
+        let row = rows.iter().find(|m| m.id == "steer-answer-1").expect("row");
+        let metadata = row.metadata.as_ref().expect("metadata");
+        assert_eq!(metadata["delivery"], "steer");
+        assert_eq!(metadata["type"], "question_answers");
+    }
+
     #[tokio::test]
     async fn automatic_send_delivers_despite_pending_questions() {
         let script = mock_agent_script();
@@ -26483,7 +27344,7 @@ mod archived_flush_gates {
             async {
                 loop {
                     if !mgr.is_busy(id)
-                        && mgr.workers.lock().unwrap().is_empty()
+                        && !mgr.slots.has_workers()
                         && !mgr.services.has_ready_to_send(id)
                     {
                         break;
@@ -26973,7 +27834,7 @@ mod attention_request_clear_gates {
             async {
                 loop {
                     if !mgr.is_busy(id)
-                        && mgr.workers.lock().unwrap().is_empty()
+                        && !mgr.slots.has_workers()
                         && !mgr.services.has_ready_to_send(id)
                     {
                         break;
@@ -27441,6 +28302,7 @@ mod flush_queued_messages_tests {
             editing_message_id: None,
             latest_human_submission_at: None,
             provisional: false,
+            write_pending: false,
             submission_order: 0,
         }
     }
@@ -27533,7 +28395,7 @@ mod flush_queued_messages_tests {
             async {
                 loop {
                     if !mgr.is_busy(&id)
-                        && mgr.workers.lock().unwrap().is_empty()
+                        && !mgr.slots.has_workers()
                         && !mgr.services.has_ready_to_send(&id)
                     {
                         break;
@@ -27650,7 +28512,7 @@ mod flush_queued_messages_tests {
             async {
                 loop {
                     if !mgr.is_busy(&id)
-                        && mgr.workers.lock().unwrap().is_empty()
+                        && !mgr.slots.has_workers()
                         && !mgr.services.has_ready_to_send(&id)
                     {
                         break;
@@ -27738,7 +28600,7 @@ mod flush_queued_messages_tests {
             async {
                 loop {
                     if !mgr.is_busy(&id)
-                        && mgr.workers.lock().unwrap().is_empty()
+                        && !mgr.slots.has_workers()
                         && !mgr.services.has_ready_to_send(&id)
                     {
                         break;
@@ -27812,7 +28674,7 @@ mod flush_queued_messages_tests {
             async {
                 loop {
                     if !mgr.is_busy(&id)
-                        && mgr.workers.lock().unwrap().is_empty()
+                        && !mgr.slots.has_workers()
                         && !mgr.services.has_ready_to_send(&id)
                     {
                         break;
@@ -27887,9 +28749,7 @@ mod flush_queued_messages_tests {
                         .get_agent_session_status(&id)
                         .await
                         .unwrap();
-                    if status == AgentStatus::Error
-                        && !mgr.is_busy(&id)
-                        && mgr.workers.lock().unwrap().is_empty()
+                    if status == AgentStatus::Error && !mgr.is_busy(&id) && !mgr.slots.has_workers()
                     {
                         break;
                     }
@@ -27934,7 +28794,7 @@ mod flush_queued_messages_tests {
                         .unwrap();
                     if session.status == AgentStatus::RuntimeIdle
                         && !mgr.is_busy(&id)
-                        && mgr.workers.lock().unwrap().is_empty()
+                        && !mgr.slots.has_workers()
                         && !mgr.services.has_ready_to_send(&id)
                     {
                         break;
@@ -28734,7 +29594,7 @@ async fn runtime_characterization_idle_reap_resumes_same_session() {
     mgr.registry.set_last_active(&id, 1);
     assert!(mgr.try_begin(&id, &ws).await);
     assert_eq!(mgr.reap_idle_older_than(Duration::from_secs(60)).await, 0);
-    mgr.end_turn(&id).await;
+    mgr.end_held_turn_for_test(&id).await;
     mgr.registry.set_last_active(&id, 1);
     assert_eq!(mgr.reap_idle_older_than(Duration::from_secs(60)).await, 1);
     assert!(!mgr.contains(&id));
@@ -28787,7 +29647,7 @@ async fn shutdown_captures_startup_turn_before_provider_handle_exists() {
                 .unwrap();
         }
     });
-    mgr.workers.lock().unwrap().insert(id.clone(), worker);
+    mgr.slots.insert_worker_for_test(id.clone(), worker);
     arrival.await.unwrap();
     mgr.shutdown().await;
     assert!(
@@ -28800,7 +29660,7 @@ async fn shutdown_captures_startup_turn_before_provider_handle_exists() {
         "an admitted recovery turn must survive shutdown even before its provider starts"
     );
     assert!(!mgr.is_busy(&id));
-    assert!(mgr.workers.lock().unwrap().is_empty());
+    assert!(!mgr.slots.has_workers());
     assert!(
         timeout(
             intentd_test_support::test_timeout(Duration::from_secs(1)),
@@ -28868,6 +29728,7 @@ fn start_running_worker(mgr: &AgentManager, ws: &WorkspaceId, id: &AgentId) {
 #[tokio::test]
 async fn checkpoint_shutdown_enrolls_agents_with_running_workers() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let idle_worker = AgentId::from("idle-with-worker");
     let busy_worker = AgentId::from("busy-with-worker");
     let busy_plain = AgentId::from("busy-plain");
@@ -29035,8 +29896,11 @@ async fn shutdown_snapshots_and_aborts_all_workers_before_persistence() {
         AgentId::from("startup-first"),
         AgentId::from("startup-later"),
     ];
-    let pause = Arc::new(super::TurnStartPause::default());
-    *mgr.shutdown_persist_pause.lock().unwrap() = Some(pause.clone());
+    let pause = intentd_test_support::PausePoint::new("turn step");
+    mgr.turn_schedule.arm(
+        crate::agent_manager::turn_schedule::TurnStep::ShutdownPersist,
+        pause.clone(),
+    );
     let mut senders = Vec::new();
     let mut completions = Vec::new();
     for id in &ids {
@@ -29061,10 +29925,10 @@ async fn shutdown_snapshots_and_aborts_all_workers_before_persistence() {
                 &error,
             )
             .await;
-            pending.release_in_flight_slot(&pending_id);
+            pending.release_held_slot_for_test(&pending_id);
             let _ = done.send(());
         });
-        mgr.workers.lock().unwrap().insert(id.clone(), worker);
+        mgr.slots.insert_worker_for_test(id.clone(), worker);
         senders.push(release);
         completions.push(completion);
     }
@@ -29074,7 +29938,7 @@ async fn shutdown_snapshots_and_aborts_all_workers_before_persistence() {
     };
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
-        pause.reached.notified(),
+        pause.wait_reached(),
     )
     .await
     .unwrap();
@@ -29094,7 +29958,7 @@ async fn shutdown_snapshots_and_aborts_all_workers_before_persistence() {
             terminal_failures += 1;
         }
     }
-    pause.resume.notify_one();
+    pause.release();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         shutdown,
@@ -29132,20 +29996,23 @@ async fn shutdown_admission_rejects_idle_agent_outside_snapshot() {
     let idle_ws = WorkspaceId::from("ws-shutdown-idle");
     seed_agent(&mgr, &idle_ws, &idle).await;
     assert!(mgr.try_begin(&busy, &ws).await);
-    let pause = Arc::new(super::TurnStartPause::default());
-    *mgr.shutdown_persist_pause.lock().unwrap() = Some(pause.clone());
+    let pause = intentd_test_support::PausePoint::new("turn step");
+    mgr.turn_schedule.arm(
+        crate::agent_manager::turn_schedule::TurnStep::ShutdownPersist,
+        pause.clone(),
+    );
     let shutdown = {
         let mgr = mgr.clone();
         intent_core::spawn_daemon(async move { mgr.shutdown().await })
     };
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
-        pause.reached.notified(),
+        pause.wait_reached(),
     )
     .await
     .unwrap();
     let admitted = mgr.try_begin(&idle, &idle_ws).await;
-    pause.resume.notify_one();
+    pause.release();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         shutdown,
@@ -29158,7 +30025,7 @@ async fn shutdown_admission_rejects_idle_agent_outside_snapshot() {
         "shutdown must reject agents absent from its snapshot"
     );
     assert!(!mgr.is_busy(&idle));
-    assert!(mgr.workers.lock().unwrap().is_empty());
+    assert!(!mgr.slots.has_workers());
 }
 
 #[tokio::test]
@@ -29169,15 +30036,18 @@ async fn shutdown_admission_rejects_preclaimed_worker_registration() {
     let id = AgentId::from("shutdown-preclaimed");
     seed_agent(&mgr, &ws, &id).await;
     let admission = mgr.try_begin_turn(&id, &ws).await.unwrap();
-    let pause = Arc::new(super::TurnStartPause::default());
-    *mgr.shutdown_persist_pause.lock().unwrap() = Some(pause.clone());
+    let pause = intentd_test_support::PausePoint::new("turn step");
+    mgr.turn_schedule.arm(
+        crate::agent_manager::turn_schedule::TurnStep::ShutdownPersist,
+        pause.clone(),
+    );
     let shutdown = {
         let mgr = mgr.clone();
         intent_core::spawn_daemon(async move { mgr.shutdown().await })
     };
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
-        pause.reached.notified(),
+        pause.wait_reached(),
     )
     .await
     .unwrap();
@@ -29190,13 +30060,13 @@ async fn shutdown_admission_rejects_preclaimed_worker_registration() {
         admission,
     );
     // No await: observe registration before a worker can run, then clean it up.
-    let late_worker = mgr.workers.lock().unwrap().remove(&id);
+    let late_worker = mgr.slots.remove_worker_for_test(&id);
     let registered = late_worker.is_some();
     if let Some(worker) = late_worker {
         worker.abort();
         let _ = worker.await;
     }
-    pause.resume.notify_one();
+    pause.release();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         shutdown,
@@ -29246,7 +30116,7 @@ async fn shutdown_admission_parks_late_send_durably_without_provider_failure() {
     assert_eq!(result["queued"], true);
     mgr.shutdown().await;
     assert!(!mgr.contains(&id));
-    assert!(mgr.workers.lock().unwrap().is_empty());
+    assert!(!mgr.slots.has_workers());
     assert_ne!(
         mgr.services
             .store
@@ -29269,15 +30139,18 @@ async fn shutdown_admission_orders_claimed_startup_writes_before_persistence() {
     let ws = WorkspaceId::from("ws-shutdown-start-write");
     let id = AgentId::from("shutdown-start-write");
     seed_agent(&mgr, &ws, &id).await;
-    let pause = Arc::new(super::TurnStartPause::default());
-    *mgr.turn_start_pause.lock().unwrap() = Some(pause.clone());
+    let pause = intentd_test_support::PausePoint::new("turn step");
+    mgr.turn_schedule.arm(
+        crate::agent_manager::turn_schedule::TurnStep::TurnStarting,
+        pause.clone(),
+    );
     let start = {
         let (mgr, id, ws) = (mgr.clone(), id.clone(), ws.clone());
         intent_core::spawn_daemon(async move { mgr.try_begin_turn(&id, &ws).await })
     };
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
-        pause.reached.notified(),
+        pause.wait_reached(),
     )
     .await
     .unwrap();
@@ -29286,7 +30159,7 @@ async fn shutdown_admission_orders_claimed_startup_writes_before_persistence() {
         let mgr = mgr.clone();
         intent_core::spawn_daemon(async move { mgr.shutdown().await })
     };
-    pause.resume.notify_one();
+    pause.release();
     let admission = start.await.unwrap().unwrap();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
@@ -29303,7 +30176,7 @@ async fn shutdown_admission_orders_claimed_startup_writes_before_persistence() {
         true,
         admission,
     );
-    assert!(mgr.workers.lock().unwrap().is_empty());
+    assert!(!mgr.slots.has_workers());
     assert!(!mgr.is_busy(&id));
     assert!(mgr
         .services
@@ -29325,10 +30198,11 @@ async fn shutdown_admission_orders_claimed_startup_writes_before_persistence() {
 #[tokio::test]
 async fn shutdown_admission_requeues_flush_popped_before_closure() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-shutdown-flush-popped");
     let id = AgentId::from("shutdown-flush-popped");
     seed_agent(&mgr, &ws, &id).await;
-    let admission = mgr.try_begin_turn(&id, &ws).await.unwrap();
+    let mut claim = mgr.try_begin_turn(&id, &ws).await.unwrap();
     mgr.services.enqueue_message_with_id(
         &id,
         Some("popped-before-shutdown".into()),
@@ -29344,10 +30218,11 @@ async fn shutdown_admission_requeues_flush_popped_before_closure() {
     let (entry, draining) = mgr.services.dequeue_message_draining(&id).unwrap();
     mgr.begin_shutdown();
     assert!(matches!(
-        mgr.prepare_admitted_flush_turn(&id, &ws, vec![entry], draining, admission)
+        mgr.prepare_admitted_flush_turn(&id, &ws, vec![entry], draining, &mut claim)
             .await,
         super::FlushPrep::Parked
     ));
+    claim.hand_off();
     // An unrelated queue mutation must not durably overwrite the popped entry.
     mgr.services.persist_queue_snapshot(&id).await;
     mgr.shutdown().await;
@@ -29361,6 +30236,7 @@ async fn shutdown_admission_requeues_flush_popped_before_closure() {
 #[tokio::test]
 async fn shutdown_durable_failed_persist_handback_keeps_original_entry() {
     let (_tmp, mgr) = manager().await;
+    let mgr = Arc::new(mgr);
     let ws = WorkspaceId::from("ws-shutdown-failed-handback");
     let id = AgentId::from("shutdown-failed-handback");
     seed_agent(&mgr, &ws, &id).await;
@@ -29479,7 +30355,7 @@ async fn shutdown_durable_cancelled_drain(count: usize, persisted_head: bool) {
         entered.send(()).unwrap();
         std::future::pending::<()>().await;
     });
-    mgr.workers.lock().unwrap().insert(id.clone(), worker);
+    mgr.slots.insert_worker_for_test(id.clone(), worker);
     ready.await.unwrap();
     mgr.begin_shutdown();
     mgr.services.enqueue_message_with_id(
@@ -29550,7 +30426,7 @@ async fn shutdown_durable_batch_append_failure_is_not_terminal() {
     let ws = WorkspaceId::from("ws-shutdown-batch-failure");
     let id = AgentId::from("shutdown-batch-failure");
     seed_agent(&mgr, &ws, &id).await;
-    let admission = mgr.try_begin_turn(&id, &ws).await.unwrap();
+    let mut claim = mgr.try_begin_turn(&id, &ws).await.unwrap();
     for n in 0..3 {
         mgr.services.enqueue_message_with_id(
             &id,
@@ -29571,28 +30447,33 @@ async fn shutdown_durable_batch_append_failure_is_not_terminal() {
     // Force the failure after an already-durable head, exercising the real
     // batch handback order as well as the shared terminal-failure handler.
     entries[0].persisted = true;
-    let pause = Arc::new(super::TurnStartPause::default());
-    *mgr.user_persist_pause.lock().unwrap() = Some(pause.clone());
+    let pause = intentd_test_support::PausePoint::new("turn step");
+    mgr.turn_schedule.arm(
+        crate::agent_manager::turn_schedule::TurnStep::UserPersist,
+        pause.clone(),
+    );
     let worker_mgr = mgr.clone();
     let worker_id = id.clone();
     let worker_ws = ws.clone();
     let preparation = tokio::spawn(async move {
-        matches!(
+        let parked = matches!(
             worker_mgr
-                .prepare_admitted_flush_turn(&worker_id, &worker_ws, entries, draining, admission)
+                .prepare_admitted_flush_turn(&worker_id, &worker_ws, entries, draining, &mut claim)
                 .await,
             super::FlushPrep::Parked
-        )
+        );
+        claim.hand_off();
+        parked
     });
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
-        pause.reached.notified(),
+        pause.wait_reached(),
     )
     .await
     .unwrap();
     sqlx::query("CREATE TRIGGER fail_shutdown_append BEFORE INSERT ON agent_message WHEN NEW.role = 'user' BEGIN SELECT RAISE(ABORT, 'test append failure'); END").execute(mgr.services.store.write_pool()).await.unwrap();
     mgr.begin_shutdown();
-    pause.resume.notify_one();
+    pause.release();
     assert!(timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         preparation
@@ -29699,8 +30580,11 @@ async fn queue_merge_failed_transcript_append_keeps_admitted_human_barrier() {
             .unwrap();
         enqueue("b2", "b", "barrier");
         sqlx::query("CREATE TRIGGER fail_pending_append BEFORE INSERT ON agent_message WHEN NEW.role = 'user' BEGIN SELECT RAISE(ABORT, 'test append failure'); END").execute(mgr.services.store.write_pool()).await.unwrap();
-        let pause = Arc::new(super::TurnStartPause::default());
-        *mgr.user_persist_pause.lock().unwrap() = Some(pause.clone());
+        let pause = intentd_test_support::PausePoint::new("turn step");
+        mgr.turn_schedule.arm(
+            crate::agent_manager::turn_schedule::TurnStep::UserPersist,
+            pause.clone(),
+        );
         let worker_mgr = mgr.clone();
         let worker_id = id.clone();
         let worker_ws = ws.clone();
@@ -29711,7 +30595,7 @@ async fn queue_merge_failed_transcript_append_keeps_admitted_human_barrier() {
                     .await
                     .is_err());
             } else {
-                let admission = worker_mgr
+                let mut claim = worker_mgr
                     .try_begin_turn(&worker_id, &worker_ws)
                     .await
                     .unwrap();
@@ -29727,16 +30611,17 @@ async fn queue_merge_failed_transcript_append_keeps_admitted_human_barrier() {
                             &worker_ws,
                             vec![entry],
                             guard,
-                            admission
+                            &mut claim
                         )
                         .await,
                     super::FlushPrep::Parked
                 ));
+                claim.hand_off();
             }
         });
         timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
-            pause.reached.notified(),
+            pause.wait_reached(),
         )
         .await
         .unwrap();
@@ -29745,7 +30630,7 @@ async fn queue_merge_failed_transcript_append_keeps_admitted_human_barrier() {
             "a3",
             "an admitted but unwritten B remains a human barrier"
         );
-        pause.resume.notify_one();
+        pause.release();
         timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
             worker,
@@ -29793,11 +30678,11 @@ async fn reap_shutdown_retains_removed_child_cleanup() {
     let (pid, watcher) = track_with_child(&mgr, &id);
     let mut cleanup = Cleanup(Some(pid));
     mgr.registry.set_last_active(&id, 1);
-    let (rx, release) = hold(&mgr.services, "reap");
+    let commit = hold(&mgr.services, "reap");
     let owner = mgr.clone();
     let task =
         tokio::spawn(async move { owner.reap_idle_older_than(Duration::from_secs(1)).await });
-    entered(rx).await;
+    entered(&commit).await;
     assert!(!mgr.contains(&id));
     assert!(nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid.cast_signed()), None).is_ok());
     task.abort();
@@ -29812,7 +30697,7 @@ async fn reap_shutdown_retains_removed_child_cleanup() {
             result = &mut shutdown => { result.unwrap(); panic!("manager shutdown detached removed child cleanup"); }
         }
     }).await.unwrap();
-    release.send(()).unwrap();
+    commit.release();
     tokio::time::timeout(
         intentd_test_support::test_timeout(Duration::from_secs(10)),
         shutdown,
@@ -29876,17 +30761,17 @@ async fn admission_release_revoked_queue_tail_drains() {
     );
     svc.persist_queue_snapshot(&id).await;
     assert_eq!(svc.store.load_all_agent_queues().await.unwrap().len(), 1);
-    let (rx, resume) = hold(&svc, "revoked-queue");
+    let commit = hold(&svc, "revoked-queue");
     {
         let (claim, release) = mgr.admission_claim_fns();
         assert!(claim(&id));
         svc.begin_settings_shutdown();
         release(&id);
     }
-    entered(rx).await;
+    entered(&commit).await;
     assert!(svc.queue_snapshot(&id).is_empty());
     assert_eq!(svc.store.load_all_agent_queues().await.unwrap().len(), 1);
-    drain_held(&svc, resume).await;
+    drain_held(&svc, &commit).await;
     mgr.shutdown().await;
     bus.shutdown().await.unwrap();
     svc.store.close().await;
@@ -30406,7 +31291,7 @@ async fn submission_correlation_completed_interrupt_replay_is_complete() {
         intentd_test_support::test_timeout(Duration::from_secs(30)),
         async {
             loop {
-                if !mgr.is_busy(&id) && mgr.workers.lock().unwrap().is_empty() {
+                if !mgr.is_busy(&id) && !mgr.slots.has_workers() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -31579,6 +32464,241 @@ fn try_admit_refuses_over_the_shared_memory_budget() {
     );
 }
 
+/// At the slot cap, a remote launch first takes back the LRU idle local
+/// process, as a local spawn would, and then admits.
+#[tokio::test]
+async fn reclaim_for_remote_evicts_the_lru_idle_local_process_at_the_cap() {
+    let reg = ProcessRegistry::new(2);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let older = AgentId::from("older");
+    let newer = AgentId::from("newer");
+    reg.register(older.clone(), recording_kill(older.clone(), log.clone()));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    reg.register(newer.clone(), recording_kill(newer.clone(), log.clone()));
+    reg.reclaim_for_remote(claim_all, release_none).await;
+    assert_eq!(*log.lock().unwrap(), vec![older.clone()]);
+    assert!(!reg.is_registered(&older));
+    assert!(reg.is_registered(&newer), "only one slot was needed");
+    reg.try_admit(&AgentId::from("remote"))
+        .expect("the reclaimed slot admits the remote launch");
+}
+
+/// Over the memory budget with the host short, idle local processes are
+/// taken back, LRU first, until the budget admits.
+#[tokio::test]
+async fn reclaim_for_remote_evicts_idle_local_processes_until_the_budget_admits() {
+    let gb = super::GB;
+    let reg = ProcessRegistry::new(8);
+    let probe = FakeProbe::new(4 * gb + PROVISIONAL_AGENT_BYTES + 1);
+    probe.set_available_memory(Some(HOST_MEMORY_RESERVE_BYTES - 1));
+    assert!(reg.set_memory_budget(4 * gb, probe.clone()));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let ids: Vec<AgentId> = ["a", "b", "c"].into_iter().map(AgentId::from).collect();
+    for id in &ids {
+        reg.register(id.clone(), recording_kill(id.clone(), log.clone()));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    reg.reclaim_for_remote(claim_all, release_none).await;
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![ids[0].clone(), ids[1].clone()],
+        "two provisional credits bring the charge under budget"
+    );
+    assert!(reg.is_registered(&ids[2]));
+    reg.try_admit(&AgentId::from("remote"))
+        .expect("the reclaimed budget admits the remote launch");
+}
+
+/// Busy local agents and admitted remote agents are never reclaimed, and
+/// with nothing idle the pass returns at once: the launch is then refused,
+/// never queued.
+#[tokio::test]
+async fn reclaim_for_remote_spares_busy_and_remote_agents_and_never_waits() {
+    use intent_core::placement::CapacityRefusal;
+    let reg = ProcessRegistry::new(2);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let busy = AgentId::from("busy");
+    reg.register(busy.clone(), recording_kill(busy.clone(), log.clone()));
+    reg.mark_active(&busy);
+    reg.try_admit(&AgentId::from("remote-1")).expect("admits");
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(500)),
+        reg.reclaim_for_remote(claim_all, release_none),
+    )
+    .await
+    .expect("a pass with nothing to reclaim returns at once");
+    assert!(log.lock().unwrap().is_empty());
+    assert_eq!(reg.size(), 2);
+    assert!(reg.inner.lock().unwrap().wait_queue.is_empty());
+    assert_eq!(
+        reg.try_admit(&AgentId::from("remote-2")),
+        Err(CapacityRefusal::Count {
+            running_agents: 2,
+            agent_cap: 2,
+        })
+    );
+}
+
+/// The capabilities report's facts: idle local agents count as
+/// reclaimable (busy and remote ones never do), and the host is short only
+/// when the budget's host-reserve rule would deny.
+#[test]
+fn remote_capacity_reports_idle_local_agents_and_host_shortage() {
+    let gb = super::GB;
+    let reg = ProcessRegistry::new(8);
+    assert_eq!(
+        reg.remote_capacity_facts(),
+        (0, None),
+        "no budget installed"
+    );
+    let probe = FakeProbe::new(gb);
+    assert!(reg.set_memory_budget(4 * gb, probe.clone()));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    for id in ["idle-1", "idle-2", "busy"] {
+        let id = AgentId::from(id);
+        reg.register(id.clone(), recording_kill(id, log.clone()));
+    }
+    reg.mark_active(&AgentId::from("busy"));
+    reg.try_admit(&AgentId::from("remote")).expect("admits");
+    assert_eq!(
+        reg.remote_capacity_facts(),
+        (2, Some(true)),
+        "an unmeasured host keeps the tree-only rule"
+    );
+    probe.set_available_memory(Some(HOST_MEMORY_RESERVE_BYTES));
+    assert_eq!(reg.remote_capacity_facts(), (2, Some(false)));
+    probe.set_available_memory(Some(HOST_MEMORY_RESERVE_BYTES - 1));
+    assert_eq!(reg.remote_capacity_facts(), (2, Some(true)));
+}
+
+/// Over the budget, idle processes that together cannot clear the overshoot
+/// are left alone: killing them would not admit the launch.
+#[tokio::test]
+async fn reclaim_for_remote_evicts_nothing_when_idle_agents_cannot_clear_the_budget() {
+    let gb = super::GB;
+    let reg = ProcessRegistry::new(8);
+    let probe = FakeProbe::new(10 * gb);
+    probe.set_available_memory(Some(HOST_MEMORY_RESERVE_BYTES - 1));
+    assert!(reg.set_memory_budget(4 * gb, probe.clone()));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let ids: Vec<AgentId> = ["a", "b"].into_iter().map(AgentId::from).collect();
+    for id in &ids {
+        reg.register(id.clone(), recording_kill(id.clone(), log.clone()));
+    }
+    probe.set_agents(&[(&ids[0], gb), (&ids[1], gb)]);
+    reg.reclaim_for_remote(claim_all, release_none).await;
+    assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+    assert!(ids.iter().all(|id| reg.is_registered(id)));
+}
+
+/// For the budget, the largest attributed idle process goes first and is
+/// credited at its attributed size, so one kill can be enough.
+#[tokio::test]
+async fn reclaim_for_remote_evicts_the_largest_idle_process_for_the_budget() {
+    let gb = super::GB;
+    let reg = ProcessRegistry::new(8);
+    let probe = FakeProbe::new(6 * gb);
+    probe.set_available_memory(Some(HOST_MEMORY_RESERVE_BYTES - 1));
+    assert!(reg.set_memory_budget(4 * gb, probe.clone()));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let small = AgentId::from("small-older");
+    let large = AgentId::from("large-newer");
+    reg.register(small.clone(), recording_kill(small.clone(), log.clone()));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    reg.register(large.clone(), recording_kill(large.clone(), log.clone()));
+    probe.set_agents(&[(&small, gb / 2), (&large, 3 * gb)]);
+    reg.reclaim_for_remote(claim_all, release_none).await;
+    assert_eq!(*log.lock().unwrap(), vec![large.clone()]);
+    assert!(reg.is_registered(&small));
+    reg.try_admit(&AgentId::from("remote")).expect("admits");
+}
+
+/// Local spawns already queued keep their priority: a remote launch takes
+/// back nothing while one waits, and the report says nothing is reclaimable.
+#[tokio::test]
+async fn reclaim_for_remote_yields_to_queued_local_spawns() {
+    let reg = Arc::new(ProcessRegistry::new(1));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let busy = AgentId::from("busy");
+    reg.register(busy.clone(), recording_kill(busy.clone(), log.clone()));
+    reg.mark_active(&busy);
+    let waiting = {
+        let reg = reg.clone();
+        tokio::spawn(async move {
+            reg.acquire(&AgentId::from("queued"), claim_all, release_none)
+                .await;
+        })
+    };
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while !crate::agent_manager::has_live_waiter(&reg.inner.lock().unwrap()) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        },
+    )
+    .await
+    .expect("the local spawn queued");
+    reg.inner
+        .lock()
+        .unwrap()
+        .entries
+        .get_mut(&busy)
+        .unwrap()
+        .is_active = false;
+    assert_eq!(reg.remote_capacity_facts().0, 0);
+    reg.reclaim_for_remote(claim_all, release_none).await;
+    assert!(log.lock().unwrap().is_empty());
+    assert!(reg.is_registered(&busy));
+    waiting.abort();
+}
+
+/// Under both limits nothing is reclaimed.
+#[tokio::test]
+async fn reclaim_for_remote_evicts_nothing_under_the_limits() {
+    let reg = ProcessRegistry::new(4);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let idle = AgentId::from("idle");
+    reg.register(idle.clone(), recording_kill(idle.clone(), log.clone()));
+    reg.reclaim_for_remote(claim_all, release_none).await;
+    assert!(log.lock().unwrap().is_empty());
+    assert!(reg.is_registered(&idle));
+}
+
+/// A candidate whose claim fails (another sweep holds it) is skipped for
+/// the next LRU one; when no claim succeeds the pass gives up instead of
+/// spinning.
+#[tokio::test]
+async fn reclaim_for_remote_skips_unclaimable_candidates_and_gives_up() {
+    let reg = ProcessRegistry::new(2);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let held = AgentId::from("held");
+    let free = AgentId::from("free");
+    reg.register(held.clone(), recording_kill(held.clone(), log.clone()));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    reg.register(free.clone(), recording_kill(free.clone(), log.clone()));
+    let released = Arc::new(Mutex::new(Vec::new()));
+    let release = {
+        let released = released.clone();
+        move |id: &AgentId| released.lock().unwrap().push(id.clone())
+    };
+    let held_id = held.clone();
+    reg.reclaim_for_remote(move |id: &AgentId| *id != held_id, release.clone())
+        .await;
+    assert_eq!(*log.lock().unwrap(), vec![free.clone()]);
+    assert_eq!(*released.lock().unwrap(), vec![free.clone()]);
+    assert!(reg.is_registered(&held));
+
+    reg.try_admit(&AgentId::from("remote")).expect("admits");
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(500)),
+        reg.reclaim_for_remote(|_: &AgentId| false, release),
+    )
+    .await
+    .expect("no claimable candidate: the pass returns");
+    assert!(reg.is_registered(&held));
+}
+
 /// A remote agent's provider resolves like a local spawn's: the configured
 /// `providers.paths` override wins, a profile resolves to its base, and an
 /// unknown or disabled provider is refused.
@@ -31610,3 +32730,5 @@ fn resolve_provider_launch_matches_the_local_precedence() {
         Err(Error::NotFound(_))
     ));
 }
+
+mod pending_delete_sweep;

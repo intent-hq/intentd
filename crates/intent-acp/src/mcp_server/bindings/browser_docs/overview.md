@@ -1,7 +1,51 @@
 # Browser API Overview
 
-The browser API gives you programmatic access to embedded browser tabs via Chrome DevTools Protocol.
+The browser API supports desktop page automation via Chrome DevTools Protocol and,
+on supporting iOS builds, native tab navigation. Native preview support requires
+the companion iOS implementation; do not infer availability from the tool alone.
 Actions are executed as a sequence of declarative operations.
+
+## Native navigation
+
+A client advertising `browserNavigation: true` can receive `openTab`, `showTab`,
+`focusTab`, `closeTab`, and `navigate`. `browserExec: true` separately enables
+page automation. New, unnamed `openTab` requests prefer the device that sent the
+conversation's latest accepted user message, if connected and capable of the
+whole request. Otherwise the workspace browser assignment applies, then recent
+workspace focus among eligible clients. If no focused client is eligible, new
+opens use the desktop-first, then native default.
+A delegated helper without its own user receipt inherits the nearest parent's
+preference within the same workspace. Its own receipt, even from an unknown or
+currently unavailable device, stops inheritance; unrelated conversations do not
+share preferences. Queued user messages update this preference on acceptance; retries, queue drains,
+and automatic or subagent messages do not change it. The preference survives
+reconnects and daemon restarts. An explicit workspace client pin always wins and
+never falls back. Requests containing page automation still require a desktop.
+An offline desktop tab or desktop session does not block opening a new native
+preview when no client is pinned. `listTabs` is answered by the daemon.
+
+Native tabs carry `navigationOnly: true` in `listTabs` and stay on their physical
+`hostClientId`, even after a desktop connects or the primary client changes.
+Named navigation and desktop automation requests use the tab's registry host;
+they never move a tab merely to follow a new sender or driving client. A batch
+addressing different hosts fails with `browser-mixed-hosts` before executing
+anything. Explicit `claimTab` requests use the driving desktop and can rehome
+claimable desktop tabs. In Chief, that destination must be an administrator's
+connection, just as for automation dispatch. Other named actions in a claim batch must already live
+on that desktop or follow a claim of the same tab. Native tabs cannot be
+claimed, resized, inspected, evaluated, screenshotted, or used for capture/trace;
+these requests fail with `browser-automation-unavailable`, including mixed
+navigation/automation batches. Create a separate desktop tab for automation.
+`ws.browser.clients()` describes automation routes; a null automation route does
+not rule out native navigation. `client.list` distinguishes the two capabilities.
+
+Native `openTab` defaults to visible (desktop tabs remain hidden by default).
+`accepted: true` confirms acceptance, not presentation: check `displayed` in the
+result or the later registry update to confirm the native browser appeared.
+Native previews use the device's viewport, not desktop viewport emulation.
+Native user tabs may be focused/shown without claiming them, but agents cannot
+navigate or close them. Another agent's tabs remain protected by `not-owner`.
+The desktop ownership, sizing and capture rules below apply to desktop tabs.
 
 ## Reuse Tabs by URL
 
@@ -197,6 +241,8 @@ naming the "action execution" stage instead of a per-action `errorCode`.
 - `{ action: "getAccessibilityTree", tabId? }` - Get page structure as YAML
 - `{ action: "screenshot", tabId? }` - Take a screenshot
 - `{ action: "evaluate", expression, tabId? }` - Run JavaScript in the page
+- `{ action: "listTools", tabId? }` - List the WebMCP tools the page registered (`document.modelContext.registerTool`): `result.tools` is `[{ name, title?, description, inputSchema?, annotations?, origin? }]`. Empty with a `warning` when the page has no WebMCP (it needs https or a localhost URL)
+- `{ action: "callTool", name, input?, tabId? }` - Run a page's WebMCP tool with `input` matching its `inputSchema`; `result` is the tool's JSON result. Prefer a page's tools over `evaluate` when it offers them
 - `{ action: "focusTab", tabId? }` - Focus/remount a visible tab (fails on a hidden tab — use showTab)
 - `{ action: "previewHtml", html, width?, appearance? }` - Check a self-contained `ws-block:html` visual before showing it, in an invisible window with the app sandbox, fonts and themes (no tab, server or focus change). `width` is CSS pixels, 320 to 1600 (default 800; about 390 for phones). `appearance` is `"light"` (default) or `"dark"`. As a single action, `r.result` has `assetUrl`, `width`, `height`, `contentHeight`, `truncated` (full-height PNG capped at 8000px), `appearance` and `consoleMessages` (`[{ level, message }]`); view it with `return await ws.note.readAsset(r.result.assetUrl)`. Without `assetUrl`, the result keeps `base64` and `mimeType`. Frontends without this action report it as unsupported.
 
@@ -357,7 +403,7 @@ Use `ws.browser.docs("capture")` or `ws.browser.docs("examples")` for detailed u
 
 ## Inline visuals
 
-Intent desktop v2.253.0 and later renders completed assistant `ws-block:html`
+Intent desktop renders completed assistant `ws-block:html`
 fences as interactive visuals in chat. For a request such as “visualize how
 seasons work,” use this format to explain the mechanism with linked diagrams and
 controls. Image generation is appropriate when the user asks for a bitmap image;

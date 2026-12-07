@@ -67,6 +67,9 @@ pub const UNBOUND_GATE_LOG: &str = "capability gate evaluated without a bound Ca
 /// every daemon it spawns; production binaries never see it.
 pub const ASSERT_BOUND_CALLER_ENV: &str = "INTENTD_ASSERT_BOUND_CALLER";
 
+/// `data.detail` of a Member's repository-creation refusal.
+pub(crate) const REPO_CREATE_OWNER_ONLY: &str = "repo-create-owner-only";
+
 /// The bound collaborator principal, or `None` when the caller is not
 /// constrained by the matrix (administrator, agent, daemon). An unbound
 /// request is refused: `Forbidden`, logged once per `gate` per process so a
@@ -84,7 +87,9 @@ pub fn gated_collaborator_caller(gate: &str) -> Result<Option<PrincipalId>> {
         }) => Ok(Some(principal_id)),
         Some(Caller::Wire { .. } | Caller::Agent { .. } | Caller::Daemon) => Ok(None),
         // Never ungated: an executor credential has no method authority.
-        Some(Caller::Executor { .. }) => Err(crate::principal_ops::executor_forbidden()),
+        Some(Caller::Executor { .. } | Caller::App(_)) => {
+            Err(crate::principal_ops::executor_forbidden())
+        }
         None => {
             static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
             let first = WARNED
@@ -133,7 +138,13 @@ pub(crate) fn search_owner() -> Result<Option<String>> {
 /// owner-only. `changes` is the serialised (camelCase) `WorkspaceUpdate`
 /// delta, so a field is "touched" iff its key is present.
 pub(crate) fn collaborator_editable_update(changes: &Value) -> bool {
-    const EDITABLE: [&str; 4] = ["title", "tags", "statusMessage", "statusImageAssetId"];
+    const EDITABLE: [&str; 5] = [
+        "title",
+        "tags",
+        "statusMessage",
+        "statusImageAssetId",
+        "workDone",
+    ];
     match changes.as_object() {
         Some(fields) => fields.keys().all(|k| EDITABLE.contains(&k.as_str())),
         None => false,
@@ -347,6 +358,22 @@ impl Services {
                 Error::Forbidden(format!("{what} requires the workspace owner")),
             ),
             Some((_, None)) => Err(not_a_member(workspace_id)),
+        }
+    }
+
+    /// Repository creation (§5.27 "Creating repositories", §5.53 "Creating a
+    /// project") acts with the host owner's forge credential: a host Member,
+    /// an agent, or any other per-principal caller is `-32003`
+    /// `{ code: "forbidden", detail: "repo-create-owner-only" }`.
+    pub(crate) fn require_repo_create_owner(what: &str) -> Result<()> {
+        // Agents act for whoever runs them, never as the owner's own hand:
+        // creating a repository is a user action.
+        if matches!(current_caller(), Some(Caller::Agent { .. })) {
+            return Err(Error::Forbidden(REPO_CREATE_OWNER_ONLY.into()));
+        }
+        match gated_collaborator_caller(what)? {
+            None => Ok(()),
+            Some(_) => Err(Error::Forbidden(REPO_CREATE_OWNER_ONLY.into())),
         }
     }
 
@@ -668,10 +695,7 @@ impl Services {
             .await?;
         self.store.get_workspace(workspace_id).await?;
         let removed = self
-            .store
-            .remove_workspace_guest(workspace_id, principal_id)
-            .await?;
-        self.finish_collaborator_removal(workspace_id, principal_id, removed)
+            .remove_collaborator_fenced(workspace_id, principal_id, "workspace.members.remove")
             .await?;
         Ok(json!({ "removed": removed }))
     }
@@ -735,15 +759,28 @@ impl Services {
         workspace_id: &WorkspaceId,
         principal_id: &PrincipalId,
     ) -> Result<bool> {
-        let added = match self
-            .store
-            .add_workspace_collaborator_within_cap(
-                workspace_id,
-                principal_id,
-                self.max_guests_per_workspace(),
-            )
-            .await?
-        {
+        // A tenant whose settings document is in the store (an orchestrator
+        // tenant: its replicas included) reads the cap from it inside the
+        // add's write; a daemon whose settings are its `config.toml` (one
+        // process) reads its own snapshot.
+        let outcome = if self.store.keeps_tenant_settings() {
+            self.store
+                .add_workspace_collaborator_reading_cap(
+                    workspace_id,
+                    principal_id,
+                    &crate::settings_registry::stored_guest_cap,
+                )
+                .await?
+        } else {
+            self.store
+                .add_workspace_collaborator_within_cap(
+                    workspace_id,
+                    principal_id,
+                    self.members_add_guest_cap(),
+                )
+                .await?
+        };
+        let added = match outcome {
             CollaboratorAddOutcome::Added => true,
             CollaboratorAddOutcome::AlreadyMember => false,
             CollaboratorAddOutcome::NoActiveCredential => {
@@ -778,15 +815,52 @@ impl Services {
         Ok(added)
     }
 
+    /// Commit a guest's removal from `workspace_id` and drop its queued
+    /// instructions there, fenced like host removal
+    /// (`host_members_remove_op`): the instruction authority's write side
+    /// waits out every admission that already passed its member check, and
+    /// the commit and the in-memory sweep run under the queue persist gate,
+    /// so no admitted instruction is queued, and no stale snapshot is
+    /// persisted, after the sweep. Returns whether a row was removed.
+    pub(crate) async fn remove_collaborator_fenced(
+        &self,
+        workspace_id: &WorkspaceId,
+        principal_id: &PrincipalId,
+        what: &str,
+    ) -> Result<bool> {
+        let _authority = self.workspace_removal_authority(what).await?;
+        #[cfg(test)]
+        self.member_removal_commit_pause.pause().await;
+        let persist = self.agent_queue_persist_gate.lock().await;
+        let removed = self
+            .store
+            .remove_workspace_guest(workspace_id, principal_id)
+            .await?;
+        let changed = if removed {
+            self.drop_workspace_queues_from(workspace_id, std::slice::from_ref(principal_id))
+                .await
+        } else {
+            Vec::new()
+        };
+        drop(persist);
+        self.finish_collaborator_removal(workspace_id, principal_id, removed, changed)
+            .await
+    }
+
+    /// Announce a committed removal: republish each queue `changed` by its
+    /// sweep, then the `removedPrincipalId` delta.
     pub(crate) async fn finish_collaborator_removal(
         &self,
         workspace_id: &WorkspaceId,
         principal_id: &PrincipalId,
         removed: bool,
+        changed: Vec<AgentId>,
     ) -> Result<bool> {
-        if removed {
-            self.drop_queued_messages_from(workspace_id, principal_id)
+        for agent_id in changed {
+            self.publish_queue_updated_for(&agent_id, workspace_id)
                 .await;
+        }
+        if removed {
             let member_count = self.member_count(workspace_id).await?;
             crate::publish_event(
                 self.event_bus.as_ref(),
@@ -821,9 +895,16 @@ impl Services {
         let mut member_count = sweep
             .member_count
             .saturating_add(u64::try_from(sweep.removed_collaborators.len()).unwrap_or(0));
-        for principal_id in &sweep.removed_collaborators {
-            self.drop_queued_messages_from(workspace_id, principal_id)
+        let persist = self.agent_queue_persist_gate.lock().await;
+        let changed = self
+            .drop_workspace_queues_from(workspace_id, &sweep.removed_collaborators)
+            .await;
+        drop(persist);
+        for agent_id in changed {
+            self.publish_queue_updated_for(&agent_id, workspace_id)
                 .await;
+        }
+        for principal_id in &sweep.removed_collaborators {
             member_count = member_count.saturating_sub(1);
             crate::publish_event(
                 self.event_bus.as_ref(),
@@ -847,51 +928,102 @@ impl Services {
         }
     }
 
-    /// Drop every queued entry stamped with `principal_id` on the agents of
-    /// `workspace_id`, republishing `agent:queue:updated` for each queue that
-    /// changed (which also persists the shrunk snapshot).
-    async fn drop_queued_messages_from(
+    /// The archive guest sweep's admission fence. The archive commit and
+    /// first sweep run under the archive fence, where the instruction
+    /// authority's write side cannot be taken: a queue drain holds a read
+    /// admission while it waits for that fence to start a turn. So once the
+    /// fence is released, wait out every admission that passed its member
+    /// check before the commit and sweep again what those queued, for each
+    /// detached guest who still has no access. A guest re-seated in between
+    /// (unarchive, then `workspace.members.add`) keeps every queued
+    /// instruction, including one admitted before the archive: it is a
+    /// member again, so the drain backstop keeps it too.
+    pub(crate) async fn sweep_archived_guests_after_admissions(
         &self,
         workspace_id: &WorkspaceId,
-        principal_id: &PrincipalId,
+        removed: &[PrincipalId],
     ) {
-        let sessions = match self
-            .store
-            .list_agent_sessions_with_transcripts(workspace_id)
-            .await
-        {
-            Ok(sessions) => sessions,
+        if removed.is_empty() {
+            return;
+        }
+        let _authority = match self.workspace_removal_authority("workspace.archive").await {
+            Ok(authority) => authority,
             Err(e) => {
-                tracing::warn!(error = %e, workspace = %workspace_id, "members.remove: agent list failed; queued messages kept");
+                tracing::warn!(error = %e, workspace = %workspace_id, "workspace.archive: admission fence skipped; the drain backstop discards late instructions");
                 return;
             }
         };
-        let mut changed = Vec::new();
-        {
-            let mut guard = self
-                .agent_queues
-                .lock()
-                .expect("agent queue registry poisoned");
-            for session in &sessions {
-                let Some(queue) = guard.get_mut(&session.id) else {
-                    continue;
-                };
-                let before = queue.len();
-                queue.retain(|m| {
-                    lift_from_principal_id(m.message_metadata.as_ref()).as_ref()
-                        != Some(principal_id)
-                });
-                if queue.len() != before {
-                    changed.push(session.id.clone());
+        let mut gone = Vec::new();
+        for principal_id in removed {
+            match self.lost_workspace_access(workspace_id, principal_id).await {
+                Ok(true) => gone.push(principal_id.clone()),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, workspace = %workspace_id, "workspace.archive: access re-read failed; the drain backstop discards late instructions");
                 }
             }
         }
+        if gone.is_empty() {
+            return;
+        }
+        let persist = self.agent_queue_persist_gate.lock().await;
+        let changed = self.drop_workspace_queues_from(workspace_id, &gone).await;
+        drop(persist);
         for agent_id in changed {
             self.publish_queue_updated_for(&agent_id, workspace_id)
                 .await;
         }
     }
+
+    /// Drop every queued entry stamped with one of `principals` on the
+    /// agents of `workspace_id`; returns the agents whose queue changed.
+    /// The caller holds `agent_queue_persist_gate` and republishes (which
+    /// persists) each changed queue after releasing it. A failed agent
+    /// listing keeps the entries for the drain backstop
+    /// ([`Services::discard_revoked_instructions`]).
+    async fn drop_workspace_queues_from(
+        &self,
+        workspace_id: &WorkspaceId,
+        principals: &[PrincipalId],
+    ) -> Vec<AgentId> {
+        if principals.is_empty() {
+            return Vec::new();
+        }
+        // Message-free: this runs under daemon-wide gates.
+        let sessions = match self.store.list_agent_session_summaries(workspace_id).await {
+            Ok(sessions) => sessions,
+            Err(e) => {
+                tracing::warn!(error = %e, workspace = %workspace_id, "members.remove: agent list failed; queued messages kept");
+                return Vec::new();
+            }
+        };
+        let mut changed = Vec::new();
+        let mut guard = self
+            .agent_queues
+            .lock()
+            .expect("agent queue registry poisoned");
+        for session in &sessions {
+            let Some(queue) = guard.get_mut(&session.id) else {
+                continue;
+            };
+            let before = queue.len();
+            queue.retain(|m| {
+                lift_from_principal_id(m.message_metadata.as_ref())
+                    .is_none_or(|author| !principals.contains(&author))
+            });
+            if queue.len() != before {
+                changed.push(session.id.clone());
+            }
+        }
+        changed
+    }
 }
+
+#[cfg(test)]
+mod removal_fence_tests;
+
+#[cfg(test)]
+mod direct_instruction_fence_tests;
 
 #[cfg(test)]
 mod sharing_tests;

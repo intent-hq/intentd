@@ -72,6 +72,9 @@ pub const MAX_PULL_BYTES: u64 = 200 * 1024 * 1024;
 /// Most entries one `ws.file.pull` of a folder packs.
 pub const MAX_PULL_ENTRIES: u64 = 100_000;
 
+/// Most bytes one `ws.file.publish` copies into the workspace asset store.
+pub const MAX_PUBLISH_ASSET_BYTES: u64 = 100 * 1024 * 1024;
+
 /// The frame method the node forwards (never from agent code: the table
 /// refuses it there) for a provider's `tools/list` on one of the user MCP
 /// servers proxied to head (nodeProtocol 11). Args `{ "serverId" }`; head
@@ -128,6 +131,9 @@ pub const FORWARDED_NAMESPACES: &[&str] = &[
     "browser",
     "desktop",
     "mcp",
+    // The Assistant's generic RPC always runs on the backend that owns the
+    // Assistant workspace, wherever its agent process runs.
+    "rpc",
 ];
 
 /// The forwarded call head answers with the roots the agent's machine has,
@@ -160,6 +166,7 @@ pub const LOCAL_METHODS: &[&str] = &[
 /// older machine refuses them itself, an older backend refuses them by its
 /// own table.
 pub const FORWARDED_METHODS: &[&str] = &[
+    "file.publish",
     "workspace.details",
     "workspace.setTitle",
     "workspace.setStatusMessage",
@@ -169,6 +176,7 @@ pub const FORWARDED_METHODS: &[&str] = &[
     "workspace.applyProposal",
     "workspace.archive",
     "workspace.unarchive",
+    "workspace.retrySetup",
     "workspace.context",
     "workspace.referenceDocs",
     "workspace.timeline",
@@ -178,6 +186,8 @@ pub const FORWARDED_METHODS: &[&str] = &[
     "terminal.readOutput",
     "search.workspace",
     "app.question.ask",
+    "app.question.list",
+    "app.question.dismiss",
     "secret.request",
     "secret.list",
     "secret.forget",
@@ -237,10 +247,16 @@ pub fn forward_min_protocol(method: &str) -> u32 {
         crate::node_link::MCP_PROXY_PROTOCOL
     } else if method.starts_with("secret.") {
         crate::node_link::SECRETS_PROTOCOL
+    } else if method == RETRY_SETUP_METHOD {
+        crate::node_link::SETUP_RETRY_PROTOCOL
     } else {
         crate::node_link::NODE_LINK_PROTOCOLS.min
     }
 }
+
+/// The forwarded call that runs the agent's setup again; the machine then
+/// waits for the run's result (node-link.md § Setup retry).
+pub const RETRY_SETUP_METHOD: &str = "workspace.retrySetup";
 
 /// The error a forwarded `method` fails with on a link older than its
 /// [`forward_min_protocol`].
@@ -249,6 +265,8 @@ pub fn forward_refusal(method: &str) -> String {
     let min = forward_min_protocol(method);
     let feature = if method.starts_with("secret.") {
         "agent secrets on the machine"
+    } else if method == RETRY_SETUP_METHOD {
+        "the setup retry"
     } else if min == crate::node_link::MCP_PROXY_PROTOCOL {
         "MCP server proxies"
     } else if min == crate::node_link::SCRIPT_PROTOCOL {
@@ -274,7 +292,7 @@ pub fn unsupported_message(method: &str) -> String {
         return GIT_ROOTS_MESSAGE.to_owned();
     }
     format!(
-        "{UNSUPPORTED_CODE}: `{method}` is not supported on remote agents yet (ws.{namespace}.* is not available on an execution node). Remote agents can use ws.file, ws.git.commit, ws.host.exec and ws.workspace.info on their own checkout, and ws.{}, ws.app.question.ask, ws.secret (node-link protocol 14), ws.git.listRoots, ws.terminal.list and readOutput, ws.search, and the other ws.workspace calls (details, the setters, proposeSibling, applyProposal, archive, unarchive) through head.",
+        "{UNSUPPORTED_CODE}: `{method}` is not supported on remote agents yet (ws.{namespace}.* is not available on an execution node). Remote agents can use ws.file, ws.git.commit, ws.host.exec and ws.workspace.info on their own checkout, and ws.{}, ws.app.question (ask, list, dismiss), ws.secret (node-link protocol 14), ws.git.listRoots, ws.terminal.list and readOutput, ws.search, and the other ws.workspace calls (details, the setters, proposeSibling, applyProposal, archive, unarchive, retrySetup) through head.",
         FORWARDED_NAMESPACES
             .iter()
             .filter(|namespace| **namespace != "mr")
@@ -313,6 +331,15 @@ mod tests {
     /// routing is per method, so an unknown workspace call stays refused.
     /// They ride `workspace.call` with no protocol gate: an
     /// older machine refuses them itself, an older backend refuses them.
+    /// An Assistant agent running on a machine still calls the backend that
+    /// owns the Assistant workspace: every `ws.rpc` frame goes to head.
+    #[test]
+    fn assistant_rpc_frames_are_forwarded_to_head() {
+        for method in ["rpc.info", "rpc.methods", "rpc.call", "rpc.batch"] {
+            assert_eq!(route(method), Route::Forward, "{method}");
+        }
+    }
+
     #[test]
     fn workspace_details_and_setters_are_forwarded_and_the_rest_refused() {
         assert_eq!(route("workspace.details"), Route::Forward);
@@ -361,6 +388,7 @@ mod tests {
             "workspace.applyProposal",
             "workspace.archive",
             "workspace.unarchive",
+            "file.publish",
         ] {
             assert_eq!(route(method), Route::Forward, "{method}");
             assert_eq!(
@@ -388,6 +416,8 @@ mod tests {
             "hook.cancel",
             "hook.runNow",
             "app.question.ask",
+            "app.question.list",
+            "app.question.dismiss",
             "browser.exec",
             "browser.listTabs",
             "browser.clients",
@@ -408,7 +438,7 @@ mod tests {
                 "{method}"
             );
         }
-        for method in ["app.question.list", "app.question", "app.agents.list"] {
+        for method in ["app.question.answer", "app.question", "app.agents.list"] {
             assert_eq!(route(method), Route::Unsupported, "{method}");
         }
     }
@@ -513,7 +543,7 @@ mod tests {
             "ws.browser",
             "ws.desktop",
             "ws.mcp",
-            "ws.app.question.ask",
+            "ws.app.question (ask, list, dismiss)",
             "ws.git.listRoots",
             "ws.terminal.list",
             "ws.secret",

@@ -14,6 +14,9 @@ use sqlx::{Describe, Either, Execute, Executor, Sqlite, SqlitePool, Transaction}
 pub struct StorePool {
     pool: SqlitePool,
     owned: bool,
+    /// The write pool: each checkout counts as a write opened in a
+    /// request-write scope (`intent_core::request_scope`; log only).
+    writes: bool,
 }
 
 /// Read-only pool settings; cannot be used to create or retarget connections.
@@ -39,7 +42,19 @@ impl StorePoolOptions {
 
 impl StorePool {
     pub(crate) fn new(pool: SqlitePool, owned: bool) -> Self {
-        Self { pool, owned }
+        Self {
+            pool,
+            owned,
+            writes: false,
+        }
+    }
+
+    /// This pool as the write pool (see `writes`).
+    pub(crate) fn for_writes(self) -> Self {
+        Self {
+            writes: true,
+            ..self
+        }
     }
 
     /// Acquire a connection, retaining ownership through cancelled initialization.
@@ -48,6 +63,9 @@ impl StorePool {
     /// Returns the underlying database, pool-closed or acquisition-timeout error.
     #[must_use]
     pub fn acquire(&self) -> BoxFuture<'static, Result<PoolConnection<Sqlite>, sqlx::Error>> {
+        if self.writes {
+            intent_core::request_scope::record_write_opened();
+        }
         if !self.owned {
             return Box::pin(self.pool.acquire());
         }
@@ -57,6 +75,7 @@ impl StorePool {
         // owned pools install their SQLite destructor before blocking PRAGMAs.
         // Keep the wrapper future small in deeply nested service operations.
         Box::pin(async move {
+            // request-scope: allow — awaited in place; acquires a pooled connection and writes nothing
             tokio::spawn(async move { pool.acquire().await })
                 .await
                 .map_err(|error| {

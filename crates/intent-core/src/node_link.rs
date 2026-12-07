@@ -77,15 +77,21 @@ fn is_false(value: &bool) -> bool {
 /// ([`CHECKOUT_FILES_PROTOCOL`]); 17 lets sub-agents fetch GitHub through the
 /// backend ([`FORGE_FETCH_PROTOCOL`]); 18 adds quick actions
 /// ([`ONE_SHOT_PROTOCOL`]); 19 adds workspace homes ([`HOMES_PROTOCOL`]);
+/// 20 adds the exit reason of a script or terminal ([`EXIT_REASON_PROTOCOL`]);
+/// 21 adds the provider session `_meta` of a launch ([`SESSION_META_PROTOCOL`]);
+/// 22 adds the setup retry ([`SETUP_RETRY_PROTOCOL`]); 23 adds `forge` for
+/// a top-level agent in a home checkout ([`HOME_FORGE_PROTOCOL`]); 24
+/// adds the backend's GitLab token and a GitLab `forge`
+/// ([`GITLAB_FORGE_PROTOCOL`]);
 /// each keeps everything the one before has. Neither 6 nor the single-node
 /// 5 ever shipped, and a protocol-6 peer cannot confirm a stop, so this
-/// build speaks 7 to 19: a backend never takes a stop as confirmed by a machine
+/// build speaks 7 to 24: a backend never takes a stop as confirmed by a machine
 /// that cannot acknowledge it. The
 /// prepared enrollment-based versions 2-4 in monorepo
 /// `docs/protocol/node-link.md` are a different protocol. Within a version,
 /// later additions are optional with defaults, so peers on different builds
 /// interoperate inside their common range.
-pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 19 };
+pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 24 };
 
 /// The first protocol with reads of an agent's checkout files for
 /// `ws.file.pull`: the [`LinkFrame::CheckoutRead`] /
@@ -116,6 +122,42 @@ pub const ONE_SHOT_PROTOCOL: u32 = 18;
 /// sends none of them on a link that negotiated less, and a machine there
 /// cannot be a home.
 pub const HOMES_PROTOCOL: u32 = 19;
+
+/// The first protocol where a machine reports why a script or terminal
+/// ended: `exitReason` on [`ScriptExited`] and [`PtyExited`]
+/// (`memoryLimit` when the workload memory limit killed it,
+/// intent-hq/intent#9809). A machine sends the field only on a link that
+/// negotiated this protocol ([`LinkFrame::for_protocol`]).
+pub const EXIT_REASON_PROTOCOL: u32 = 20;
+
+/// The first protocol where a launch carries the provider session `_meta`
+/// ([`LaunchCommand::session_meta`]) the machine sends on `session/new` and
+/// `session/load`, as a local agent's session gets it: for Claude Code, the
+/// agent's instructions as its system prompt and the native-tool denylist.
+/// The backend sends it only on a link that negotiated this protocol;
+/// below, the instructions ride the first prompt and the provider keeps its
+/// own system prompt and tools.
+pub const SESSION_META_PROTOCOL: u32 = 21;
+
+/// The first protocol with the setup retry: the [`LinkFrame::SetupRetry`] /
+/// [`LinkFrame::SetupRetryReply`] frames, which run a running agent's setup
+/// script again in its kept checkout. The backend sends no `setupRetry` on a
+/// link that negotiated less.
+pub const SETUP_RETRY_PROTOCOL: u32 = 22;
+
+/// The first protocol where a top-level agent that works in a workspace
+/// home's checkout ([`CheckoutOf::Home`]) carries [`LaunchCommand::forge`]:
+/// the machine puts the home checkout on [`forge_home_branch`] and gives
+/// the agent the credential helper. The backend sends `forge` with a home
+/// only on a link that negotiated this protocol; below, the agent fetches
+/// through the backend as before ([`LaunchCommand::forge_fetch`]).
+pub const HOME_FORGE_PROTOCOL: u32 = 23;
+
+/// The first protocol where the backend hands the machine its GitLab token:
+/// a [`LinkFrame::ForgeToken`] whose `host` is the bound GitLab instance
+/// root ([`gitlab_root_valid`]) and [`ForgeLaunch::gitlab`]. The backend
+/// sends neither on a link that negotiated less.
+pub const GITLAB_FORGE_PROTOCOL: u32 = 24;
 
 /// A home frame for a `homeId` the machine does not hold, or that is not in
 /// the bound hello's `leaseHomes`.
@@ -574,6 +616,9 @@ pub struct PtyExited {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Why the process ended, when known ([`EXIT_REASON_PROTOCOL`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_reason: Option<crate::ExitReason>,
 }
 
 /// The largest raw chunk one [`PtyOutput`] carries, before base64.
@@ -1252,6 +1297,7 @@ pub const EXECUTOR_LINK_REQUESTS: &[&str] = &[
     "secretForget",
     "secretList",
     "secretPut",
+    "setupRetry",
     "skills",
     "stop",
 ];
@@ -1381,6 +1427,10 @@ pub struct MachineCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub homes: Option<bool>,
     pub capacity: MachineCapacity,
+    /// The whole host's CPU and memory use (node-link.md "Resources").
+    /// Optional: an older machine omits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<HostResources>,
     pub providers: Vec<ProviderCapability>,
     /// The providers left out of `providers` because the machine's own
     /// `providers.enabled` switches them off, so a backend can tell one
@@ -1389,6 +1439,59 @@ pub struct MachineCapabilities {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_providers: Vec<String>,
     pub observed_at: String,
+}
+
+/// The whole host's CPU and memory use: every process, not only agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostResources {
+    /// CPU use across all cores, 0-100, smoothed over the last few
+    /// seconds; absent until a second sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<u8>,
+    /// Physical memory in use.
+    pub memory_used_bytes: u64,
+    /// Physical memory installed.
+    pub memory_total_bytes: u64,
+    /// The 1-minute load average per logical CPU, × 100 (100 = one
+    /// runnable task per CPU; can pass 100). Absent where the platform has
+    /// none (Windows) and from older machines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_average_percent: Option<u16>,
+}
+
+impl HostResources {
+    /// Memory in use as a whole percentage of the total (0 when unknown).
+    #[must_use]
+    pub fn memory_percent(&self) -> u8 {
+        if self.memory_total_bytes == 0 {
+            return 0;
+        }
+        let percent = u128::from(self.memory_used_bytes.min(self.memory_total_bytes)) * 100
+            / u128::from(self.memory_total_bytes);
+        u8::try_from(percent).unwrap_or(100)
+    }
+
+    /// Whether `self` moved far enough from `reported` to push: CPU, load
+    /// average or memory by `threshold` points or more, or CPU or load
+    /// average newly known.
+    #[must_use]
+    pub fn moved_from(&self, reported: Option<&Self>, threshold: u8) -> bool {
+        let Some(reported) = reported else {
+            return true;
+        };
+        let cpu = match (self.cpu_percent, reported.cpu_percent) {
+            (Some(now), Some(then)) => now.abs_diff(then) >= threshold,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let load = match (self.load_average_percent, reported.load_average_percent) {
+            (Some(now), Some(then)) => now.abs_diff(then) >= u16::from(threshold),
+            (Some(_), None) => true,
+            _ => false,
+        };
+        cpu || load || self.memory_percent().abs_diff(reported.memory_percent()) >= threshold
+    }
 }
 
 /// A machine's shared agent limits and their use, counting local and
@@ -1406,6 +1509,52 @@ pub struct MachineCapacity {
     /// unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_budget_bytes: Option<u64>,
+    /// Idle local agents whose processes the machine takes back before it
+    /// refuses a launch. An older machine omits it (0).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reclaimable_agents: u32,
+    /// Whether the host's available memory is below the machine's reserve:
+    /// the memory budget denies only then. An older machine omits it, and
+    /// the budget is then read as binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_memory_short: Option<bool>,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
+impl MachineCapacity {
+    /// The limit this report says would refuse a launch, after the machine
+    /// takes back its idle local agents: none while any is idle, and the
+    /// memory budget only while the host is short and an agent is running
+    /// (the machine's budget always admits with nothing running).
+    #[must_use]
+    pub fn refusal(&self) -> Option<CapacityRefusal> {
+        if self.reclaimable_agents > 0 {
+            return None;
+        }
+        if self.running_agents >= self.agent_cap {
+            return Some(CapacityRefusal::Count {
+                running_agents: self.running_agents,
+                agent_cap: self.agent_cap,
+            });
+        }
+        self.memory_budget_bytes
+            .filter(|budget| {
+                self.running_agents > 0
+                    && self.charged_memory_bytes >= *budget
+                    && self.host_memory_short != Some(false)
+            })
+            .map(|budget| CapacityRefusal::Memory {
+                charged_memory_bytes: self.charged_memory_bytes,
+                memory_budget_bytes: budget,
+            })
+    }
 }
 
 impl MachineCapabilities {
@@ -1427,7 +1576,10 @@ impl MachineCapabilities {
                 agent_cap,
                 charged_memory_bytes: 0,
                 memory_budget_bytes: None,
+                reclaimable_agents: 0,
+                host_memory_short: None,
             },
+            resources: None,
             providers: Vec::new(),
             disabled_providers: Vec::new(),
             observed_at: observed_at.into(),
@@ -1444,6 +1596,10 @@ pub struct ProviderCapability {
     pub visible: bool,
     pub status: ProviderStatus,
     pub models: Vec<String>,
+    /// Display names by model id, for the models the machine named. Absent
+    /// from an older machine and for a model it gave no name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_labels: std::collections::BTreeMap<String, String>,
     /// The model list is a cached one the machine could not refresh.
     pub models_stale: bool,
 }
@@ -1494,6 +1650,11 @@ pub struct LaunchCommand {
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The session's reasoning effort, applied after the model as a local
+    /// session's is. Any protocol: an older machine ignores it and runs the
+    /// provider's default effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// The commit head recorded as the agent's `base` ref; the node fetches
     /// it over the git connection and checks it out for the agent.
     pub base_commit: String,
@@ -1514,7 +1675,7 @@ pub struct LaunchCommand {
     /// What the node prepares in the checkout before the agent starts; sent
     /// only on a link of [`PREPARED_CHECKOUT_PROTOCOL`] or later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkout: Option<Box<PreparedCheckout>>,
+    pub checkout: Option<PreparedCheckout>,
     /// The user MCP servers the provider sees, each proxied to head's MCP
     /// hub; sent only on a link of [`MCP_PROXY_PROTOCOL`] or later.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1531,14 +1692,22 @@ pub struct LaunchCommand {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout_of: Option<CheckoutOf>,
     /// A top-level agent's GitHub branch and remote. Sent only on a link of
-    /// [`FORGE_TOKEN_PROTOCOL`] or later, never for a sub-agent.
+    /// [`FORGE_TOKEN_PROTOCOL`] or later, never for a sub-agent or an agent
+    /// sharing another agent's checkout; with a home checkout only on
+    /// [`HOME_FORGE_PROTOCOL`] or later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forge: Option<Box<ForgeLaunch>>,
+    pub forge: Option<ForgeLaunch>,
+    /// The populated submodules of the agent's checkout whose own `origin`
+    /// is on GitHub: the machine gives each that `origin`. Sent only with
+    /// [`Self::forge`]; needs no protocol of its own: a machine from before
+    /// ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forge_modules: Vec<ForgeFetchModule>,
     /// A sub-agent's route to the workspace's GitHub repository through the
     /// backend. Sent only on a link of [`FORGE_FETCH_PROTOCOL`] or later,
     /// only for a sub-agent, never with [`Self::forge`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forge_fetch: Option<Box<ForgeFetchLaunch>>,
+    pub forge_fetch: Option<ForgeFetchLaunch>,
     /// The workspace checkout's submodules a sub-agent also fetches
     /// through the backend, each on GitHub. Sent only with
     /// [`Self::forge_fetch`]; needs no protocol of its own: a machine from
@@ -1549,13 +1718,13 @@ pub struct LaunchCommand {
     /// checkout at this start, for every agent; absent when none resolves.
     /// Needs no protocol: a machine from before ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_identity: Option<Box<GitIdentity>>,
+    pub git_identity: Option<GitIdentity>,
     /// The name of this machine, sent when the agent's previous launch was
     /// on another machine (today, a new E2B sandbox): its first turn is
     /// told what came with it. Needs no protocol: a machine
     /// from before ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_machine: Option<Box<MachineName>>,
+    pub new_machine: Option<MachineName>,
     /// The machine was stopped and started again from its disk (a
     /// Northflank resume or container restart) since this agent last ran
     /// there: its first turn is told what was kept and lost. Needs no
@@ -1567,12 +1736,48 @@ pub struct LaunchCommand {
     /// older backend): the legacy description. Needs no protocol: a
     /// machine from before ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub harness_version: Option<Box<str>>,
+    pub harness_version: Option<String>,
+    /// The provider session `_meta` the machine passes unchanged on
+    /// `session/new` and `session/load`. Sent only on a link of
+    /// [`SESSION_META_PROTOCOL`] or later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_meta: Option<LaunchSessionMeta>,
+    /// The repository's warm script: a new checkout of the agent gets the
+    /// ignored build output of the machine's warm template for the
+    /// repository, which the machine builds with this script. Sent with
+    /// [`Self::checkout`] when the repository has one. Needs no protocol:
+    /// a machine from before ignores it and runs setup cold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm: Option<WarmCommand>,
     /// Display labels for the hosted agent, top-level `agentName` and
     /// `workspaceTitle` on the wire. Needs no protocol: a machine from
     /// before ignores them.
     #[serde(flatten)]
-    pub labels: Box<LaunchLabels>,
+    pub labels: LaunchLabels,
+}
+
+/// [`LaunchCommand::warm`]: how the machine builds the repository's warm
+/// template. The body is closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WarmCommand {
+    /// The `cacheWarmScript` text of the workspace checkout.
+    pub script: String,
+    /// Hours after which the machine builds its template again
+    /// (`workspace.repoCacheRefreshHours`, at least 1).
+    pub refresh_hours: u32,
+}
+
+/// [`LaunchCommand::session_meta`]: the `_meta` of each way the machine
+/// opens the provider session, each as the backend would send it for a
+/// local session; absent for none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchSessionMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new: Option<serde_json::Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<serde_json::Map<String, Value>>,
 }
 
 /// [`LaunchCommand::labels`]: the agent's name and its workspace's title on
@@ -1634,7 +1839,7 @@ where
 }
 
 /// [`LaunchCommand::new_machine`]: a machine's name, a plain string on the
-/// wire (boxed in the launch, which is at its size limit).
+/// wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct MachineName(pub String);
@@ -1666,9 +1871,14 @@ impl GitIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ForgeLaunch {
-    /// `https://github.com/<owner>/<repo>.git`.
+    /// `https://github.com/<owner>/<repo>.git`, or with [`Self::gitlab`]
+    /// `https://<root>/<project path>.git`.
     pub remote_url: String,
     pub branch: String,
+    /// nodeProtocol 24: the GitLab instance root (as [`ForgeToken::host`])
+    /// `remote_url` is on; `None` for GitHub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitlab: Option<String>,
 }
 
 impl ForgeLaunch {
@@ -1682,17 +1892,173 @@ impl ForgeLaunch {
         let launch = Self {
             remote_url: format!("https://github.com/{}/{}.git", repo.owner, repo.name),
             branch: branch.to_owned(),
+            gitlab: None,
+        };
+        launch.is_valid().then_some(launch)
+    }
+
+    /// The forge member for a workspace whose checkout's `origin` is a
+    /// project under the GitLab instance `root` ([`gitlab_root_valid`]):
+    /// `None` unless it is, normalized to its HTTPS URL, and `branch` is a
+    /// valid branch name.
+    #[must_use]
+    pub fn for_gitlab(origin: &str, root: &str, branch: &str) -> Option<Self> {
+        let launch = Self {
+            remote_url: gitlab_remote_url(origin, root)?,
+            branch: branch.to_owned(),
+            gitlab: Some(root.to_owned()),
         };
         launch.is_valid().then_some(launch)
     }
 
     /// Whether `remote_url` has the form `https://github.com/<owner>/<repo>.git`
-    /// and `branch` is a valid branch name; a launch with any other fails
-    /// with `node-checkout-failed`.
+    /// (or, with [`Self::gitlab`], is a project under that root) and
+    /// `branch` is a valid branch name; a launch with any other fails with
+    /// `node-checkout-failed`.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        github_owner_repo(&self.remote_url).is_some() && valid_branch_name(&self.branch)
+        let url = match &self.gitlab {
+            None => github_owner_repo(&self.remote_url).is_some(),
+            Some(root) => gitlab_project(&self.remote_url, root).is_some(),
+        };
+        url && valid_branch_name(&self.branch)
     }
+
+    /// The `https://<host>` (GitHub) or `https://<root>` (GitLab) prefix
+    /// the agent's credential helper is for.
+    #[must_use]
+    pub fn credential_root(&self) -> String {
+        match &self.gitlab {
+            None => format!("https://{FORGE_HOST_GITHUB}"),
+            Some(root) => format!("https://{root}"),
+        }
+    }
+
+    /// The forge's name for the agent's notices and setup output.
+    #[must_use]
+    pub fn forge_name(&self) -> &'static str {
+        if self.gitlab.is_some() {
+            "GitLab"
+        } else {
+            "GitHub"
+        }
+    }
+}
+
+/// Whether `root` names a GitLab instance root as [`ForgeToken::host`]
+/// carries it (node-link.md § GitLab on the machine, item 1): a lowercase
+/// host, an optional port and an optional installation path, with no
+/// scheme, userinfo, query, fragment, `%`, backslash, whitespace, control
+/// characters or empty, `.` or `..` segments, at most 2048 bytes, and not
+/// `github.com`.
+#[must_use]
+pub fn gitlab_root_valid(root: &str) -> bool {
+    if root.is_empty()
+        || root.len() > 2048
+        || root.eq_ignore_ascii_case(FORGE_HOST_GITHUB)
+        || root
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "@?#%\\".contains(c))
+    {
+        return false;
+    }
+    let mut parts = root.split('/');
+    let authority = parts.next().unwrap_or_default();
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let host_ok = !host.is_empty()
+        && host != FORGE_HOST_GITHUB
+        && !host.starts_with(['.', '-'])
+        && !host.ends_with(['.', '-'])
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'));
+    let port_ok = port.is_none_or(|port| {
+        port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p != 0)
+    });
+    host_ok && port_ok && parts.all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// The `host[:port]` of a GitLab instance `root`.
+#[must_use]
+pub fn gitlab_root_authority(root: &str) -> &str {
+    root.split('/').next().unwrap_or_default()
+}
+
+/// The project path of `url` when it is `https://<root>/<path>.git` with a
+/// path of at least two segments of `[A-Za-z0-9._-]`, none starting with
+/// `.`, under a valid GitLab `root`.
+fn gitlab_project<'a>(url: &'a str, root: &str) -> Option<&'a str> {
+    if !gitlab_root_valid(root) {
+        return None;
+    }
+    let path = url
+        .strip_prefix("https://")?
+        .strip_prefix(root)?
+        .strip_prefix('/')?
+        .strip_suffix(".git")?;
+    let segment = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('.')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    (path.split('/').count() >= 2 && path.split('/').all(segment)).then_some(path)
+}
+
+/// `origin` (an HTTPS, SSH or scp-style git URL) normalized to
+/// `https://<root>/<project path>.git` when it names a project under the
+/// GitLab instance `root`; `None` otherwise. An HTTPS origin must be under
+/// the root (its host compared case-insensitively, any userinfo dropped);
+/// an SSH or scp-style origin matches on the host alone, and its path is
+/// the project path as is (GitLab SSH paths never hold the installation
+/// path).
+#[must_use]
+pub fn gitlab_remote_url(origin: &str, root: &str) -> Option<String> {
+    if !gitlab_root_valid(root) {
+        return None;
+    }
+    let authority = gitlab_root_authority(root);
+    let host = authority.split(':').next().unwrap_or_default();
+    let origin = origin.trim();
+    let path = if let Some(rest) = origin.strip_prefix("https://") {
+        let (origin_authority, rest) = rest.split_once('/')?;
+        let origin_authority = origin_authority
+            .rsplit_once('@')
+            .map_or(origin_authority, |(_, after)| after);
+        if !origin_authority.eq_ignore_ascii_case(authority) {
+            return None;
+        }
+        let install = root.strip_prefix(authority).unwrap_or_default();
+        let install = install.trim_start_matches('/');
+        let rest = if install.is_empty() {
+            rest
+        } else {
+            rest.strip_prefix(install)?.strip_prefix('/')?
+        };
+        rest.to_owned()
+    } else if let Some(rest) = origin.strip_prefix("ssh://") {
+        let rest = rest.split_once('@').map_or(rest, |(_, after)| after);
+        let (ssh_authority, path) = rest.split_once('/')?;
+        let ssh_host = ssh_authority.split(':').next().unwrap_or_default();
+        if !ssh_host.eq_ignore_ascii_case(host) {
+            return None;
+        }
+        path.to_owned()
+    } else {
+        let (user_host, path) = origin.split_once(':')?;
+        let ssh_host = user_host.split_once('@').map_or(user_host, |(_, h)| h);
+        if path.starts_with('/') || !ssh_host.eq_ignore_ascii_case(host) {
+            return None;
+        }
+        path.to_owned()
+    };
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let url = format!("https://{root}/{path}.git");
+    gitlab_project(&url, root).is_some().then_some(url)
 }
 
 /// [`LaunchCommand::forge_fetch`] (nodeProtocol 17): the GitHub repository a
@@ -1752,9 +2118,35 @@ impl ForgeFetchModule {
             remote_url: remote.remote_url,
         })
     }
+
+    /// The entry for the submodule at `path` whose repository is
+    /// `module_key` and whose `origin` is `origin`: `None` unless that names
+    /// a project under the GitLab instance `root`.
+    #[must_use]
+    pub fn for_gitlab(path: &str, module_key: &str, origin: &str, root: &str) -> Option<Self> {
+        Some(Self {
+            path: path.to_owned(),
+            module_key: module_key.to_owned(),
+            remote_url: gitlab_remote_url(origin, root)?,
+        })
+    }
 }
 
 impl LaunchCommand {
+    /// Fit [`Self::session_meta`] to the link `protocol` the launch goes out
+    /// on (dropped below [`SESSION_META_PROTOCOL`]) and say whether the
+    /// provider session then holds the agent's instructions as its system
+    /// prompt, so the first prompt needs no copy of them.
+    pub fn fit_session_meta(&mut self, protocol: u32) -> bool {
+        if protocol < SESSION_META_PROTOCOL {
+            self.session_meta = None;
+        }
+        self.session_meta
+            .as_ref()
+            .and_then(|meta| meta.new.as_ref())
+            .is_some_and(|meta| meta.contains_key("systemPrompt"))
+    }
+
     /// Whether [`Self::forge_fetch_modules`] may be used: empty, or with
     /// [`Self::forge_fetch`], each entry with a safe relative path and a
     /// safe key no other entry has, and a GitHub URL that is neither the root's
@@ -1762,24 +2154,51 @@ impl LaunchCommand {
     /// `node-checkout-failed`.
     #[must_use]
     pub fn forge_fetch_modules_valid(&self) -> bool {
-        if self.forge_fetch_modules.is_empty() {
-            return true;
-        }
-        let Some(root) = &self.forge_fetch else {
-            return false;
-        };
-        let mut paths = std::collections::HashSet::new();
-        let mut keys = std::collections::HashSet::new();
-        let mut urls = std::collections::HashSet::from([root.remote_url.as_str()]);
-        self.forge_fetch_modules.iter().all(|module| {
-            safe_relative_path(&module.path)
-                && safe_ref_component(&module.module_key)
-                && github_owner_repo(&module.remote_url).is_some()
-                && paths.insert(module.path.as_str())
-                && keys.insert(module.module_key.as_str())
-                && urls.insert(module.remote_url.as_str())
-        })
+        modules_valid(
+            self.forge_fetch
+                .as_ref()
+                .map(|root| root.remote_url.as_str()),
+            None,
+            &self.forge_fetch_modules,
+        )
     }
+
+    /// Whether [`Self::forge_modules`] may be used, as
+    /// [`Self::forge_fetch_modules_valid`] with [`Self::forge`] as the root;
+    /// with a GitLab `forge`, each entry's URL is a project under the same
+    /// GitLab root.
+    #[must_use]
+    pub fn forge_modules_valid(&self) -> bool {
+        modules_valid(
+            self.forge.as_ref().map(|root| root.remote_url.as_str()),
+            self.forge.as_ref().and_then(|root| root.gitlab.as_deref()),
+            &self.forge_modules,
+        )
+    }
+}
+
+/// See [`LaunchCommand::forge_fetch_modules_valid`].
+fn modules_valid(root: Option<&str>, gitlab: Option<&str>, modules: &[ForgeFetchModule]) -> bool {
+    if modules.is_empty() {
+        return true;
+    }
+    let Some(root) = root else {
+        return false;
+    };
+    let mut paths = std::collections::HashSet::new();
+    let mut keys = std::collections::HashSet::new();
+    let mut urls = std::collections::HashSet::from([root]);
+    modules.iter().all(|module| {
+        safe_relative_path(&module.path)
+            && safe_ref_component(&module.module_key)
+            && match gitlab {
+                None => github_owner_repo(&module.remote_url).is_some(),
+                Some(gitlab) => gitlab_project(&module.remote_url, gitlab).is_some(),
+            }
+            && paths.insert(module.path.as_str())
+            && keys.insert(module.module_key.as_str())
+            && urls.insert(module.remote_url.as_str())
+    })
 }
 
 /// A `/`-separated relative path with no empty, `.` or `..` component.
@@ -1819,6 +2238,13 @@ fn github_owner_repo(url: &str) -> Option<(&str, &str)> {
 #[must_use]
 pub fn forge_agent_branch(agent_id: &AgentId) -> String {
     format!("intent/{}", agent_id.0)
+}
+
+/// The local branch a workspace home's checkout takes for its top-level
+/// agents' `forge` (nodeProtocol 23).
+#[must_use]
+pub fn forge_home_branch(home_id: &HomeId) -> String {
+    format!("intent/home/{}", home_id.0)
 }
 
 /// Whether `name` is a branch name git accepts (`git check-ref-format
@@ -1866,6 +2292,52 @@ pub struct PushWipResult {
     pub request_id: LinkId,
     pub agent_id: AgentId,
     pub outcome: FinalPush,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Backend to machine (nodeProtocol 22): run `agent_id`'s setup script
+/// `setup` again in its own kept checkout. The machine answers with one
+/// [`SetupRetryReply`] for `request_id`. The body is closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetupRetry {
+    pub request_id: LinkId,
+    pub agent_id: AgentId,
+    pub setup: SetupCommand,
+}
+
+/// How a [`SetupRetry`] was answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SetupRetryOutcome {
+    /// The script runs (a new run, or one already under way).
+    Started,
+    Refused,
+}
+
+/// `setupRetryReply.error` codes.
+pub mod setup_retry_codes {
+    /// The agent does not run on this binding, or its launch has not
+    /// settled its setup yet.
+    pub const NOT_RUNNING: &str = "node-setup-retry-not-running";
+    /// The agent works in another agent's checkout or in a home.
+    pub const SHARED: &str = "node-setup-retry-shared";
+    /// The checkout's setup is not `failed` and no retry runs.
+    pub const NOT_FAILED: &str = "node-setup-retry-not-failed";
+}
+
+/// Machine to backend (nodeProtocol 22): the answer to a [`SetupRetry`]:
+/// `started` with the run's `startedAt`, or `refused` with `error`
+/// (`"<code>: <detail>"`, [`setup_retry_codes`]). The body is closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetupRetryReply {
+    pub request_id: LinkId,
+    pub agent_id: AgentId,
+    pub outcome: SetupRetryOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -2306,6 +2778,9 @@ owned_script_frame! {
         exit_code: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// Why the run ended, when known ([`EXIT_REASON_PROTOCOL`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_reason: Option<crate::ExitReason>,
     }
 }
 
@@ -2408,7 +2883,9 @@ pub enum LinkFrame {
     HeartbeatReply {
         nonce: u64,
     },
-    Launch(LaunchCommand),
+    /// Boxed so `LaunchCommand` can grow without tripping
+    /// `clippy::large_enum_variant`.
+    Launch(Box<LaunchCommand>),
     /// Start a turn: `prompt` is the ACP content blocks.
     #[serde(rename_all = "camelCase")]
     Prompt {
@@ -2547,6 +3024,10 @@ pub enum LinkFrame {
     HomeCallReply(HomeCallReply),
     /// Machine to backend (nodeProtocol 19): a home's file and git events.
     HomeEvents(HomeEvents),
+    /// Backend to machine (nodeProtocol 22): run an agent's setup again.
+    SetupRetry(SetupRetry),
+    /// Machine to backend (nodeProtocol 22): the answer to a `setupRetry`.
+    SetupRetryReply(SetupRetryReply),
 }
 
 /// A chunk of an agent's or (nodeProtocol 19) a home's checkout progress
@@ -2718,6 +3199,8 @@ impl LinkFrame {
             | Self::HomePushReply(_)
             | Self::HomeStop(_)
             | Self::HomeStopAck(_)
+            | Self::SetupRetry(_)
+            | Self::SetupRetryReply(_)
             // Input first: typing works while output floods.
             | Self::PtyOpen(_)
             | Self::PtyInput(_)
@@ -2768,6 +3251,27 @@ impl LinkFrame {
     #[must_use]
     pub fn min_protocol(&self) -> u32 {
         match self {
+            Self::ForgeToken(token) if token.host != FORGE_HOST_GITHUB => GITLAB_FORGE_PROTOCOL,
+            Self::Launch(command)
+                if command
+                    .forge
+                    .as_ref()
+                    .is_some_and(|forge| forge.gitlab.is_some()) =>
+            {
+                GITLAB_FORGE_PROTOCOL
+            }
+            Self::Launch(command)
+                if command.forge.is_some()
+                    && command
+                        .checkout_of
+                        .as_ref()
+                        .is_some_and(|of| of.home().is_some()) =>
+            {
+                HOME_FORGE_PROTOCOL
+            }
+            Self::SetupRetry(_) | Self::SetupRetryReply(_) => SETUP_RETRY_PROTOCOL,
+            Self::PtyExited(exited) if exited.exit_reason.is_some() => EXIT_REASON_PROTOCOL,
+            Self::ScriptExited(exited) if exited.exit_reason.is_some() => EXIT_REASON_PROTOCOL,
             Self::HomeOpen(_)
             | Self::HomeOpenReply(_)
             | Self::HomePush(_)
@@ -2874,7 +3378,8 @@ impl LinkFrame {
             | Self::PtyKill(_)
             | Self::PtyAck(_)
             | Self::HomeCall(_)
-            | Self::HomeCallCancel(_) => true,
+            | Self::HomeCallCancel(_)
+            | Self::SetupRetry(_) => true,
             Self::Welcome(_)
             | Self::Journal(_)
             | Self::ReplayComplete { .. }
@@ -2898,7 +3403,32 @@ impl LinkFrame {
             | Self::PtyOutput(_)
             | Self::PtyExited(_)
             | Self::HomeCallReply(_)
-            | Self::HomeEvents(_) => false,
+            | Self::HomeEvents(_)
+            | Self::SetupRetryReply(_) => false,
+        }
+    }
+
+    /// A copy of this frame without the fields a link on `protocol` does not
+    /// know, or `None` when the frame is fine as it is. Only the optional
+    /// exit reason ([`EXIT_REASON_PROTOCOL`]) is dropped this way.
+    #[must_use]
+    pub fn for_protocol(&self, protocol: u32) -> Option<Self> {
+        if protocol >= EXIT_REASON_PROTOCOL {
+            return None;
+        }
+        match self {
+            Self::PtyExited(exited) if exited.exit_reason.is_some() => {
+                Some(Self::PtyExited(PtyExited {
+                    exit_reason: None,
+                    ..exited.clone()
+                }))
+            }
+            Self::ScriptExited(exited) if exited.exit_reason.is_some() => {
+                let mut exited = exited.clone();
+                exited.exit_reason = None;
+                Some(Self::ScriptExited(exited))
+            }
+            _ => None,
         }
     }
 

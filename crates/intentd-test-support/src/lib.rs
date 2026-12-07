@@ -27,9 +27,27 @@
 //!   instead of racing a fixed `sleep`. A hold gives up on its own (exit
 //!   [`Barrier::ABANDONED_EXIT_CODE`]) once the test's directory is gone or
 //!   its deadline passes, so a fake can never outlive its test.
+//! - [`PausePoint`]: hold an in-process operation at a chosen spot until the
+//!   test releases it. Every wait is bounded by [`test_timeout`] even under
+//!   plain `cargo test` (no nextest slow-timeout), and the test side reports
+//!   the operation's error when it ends before the pause point — a
+//!   hand-rolled `Gate` / `Pause` / `Park` once waited six hours on such an
+//!   operation (`pause_point_lint`).
+//! - [`assert_link_supports`]: a node link's agreed protocol carries a
+//!   feature, as `agreed >= FEATURE_PROTOCOL`; an exact match breaks on the
+//!   next protocol bump (`link_protocol_exact_lint`).
 //! - [`test_timeout`]: the one place test budgets read
 //!   `INTENTD_TEST_TIMEOUT_MULTIPLIER`, so hang guards stretch on slow
-//!   coverage runners instead of flaking (`fixed_deadline_lint`).
+//!   coverage runners instead of flaking (`fixed_deadline_lint`). It caps
+//!   the stretch below nextest's kill ([`NEXTEST_KILL`]), and [`TestBudget`]
+//!   bounds a whole test, so a stalled wait reports its step;
+//!   [`uncapped_test_timeout`] is the marked opt-out (`shared_budget_lint`).
+//! - [`block_test_egress`] / [`apply_test_egress`]: route a test binary and
+//!   the daemons it spawns through a dead local proxy, so a forgotten fake
+//!   forge server fails at once instead of reaching GitHub or GitLab.
+//! - [`record_test_tempdir`]: list a test temp folder for `make test-stress`,
+//!   which prints it with its log tails when nextest kills the test for
+//!   running too long (no in-process hook runs then).
 //!
 //! # The reaped-pid caveat
 //!
@@ -51,19 +69,31 @@
 //! (intent-hq/intent#4284).
 
 mod barrier;
+mod egress;
 #[cfg(unix)]
 mod guarded_child;
+mod link_protocol;
+mod pause_point;
 #[cfg(unix)]
 mod process_group;
 pub mod source_lint;
+mod tempdir_record;
 mod timeout;
 
 pub use barrier::{Barrier, DEFAULT_HOLD_DEADLINE};
+pub use egress::{
+    apply_test_egress, block_test_egress, test_egress_allowed, ALLOW_TEST_EGRESS_ENV,
+    TEST_EGRESS_ENV, TEST_NPM_ENV,
+};
 #[cfg(unix)]
 pub use guarded_child::GuardedChild;
+pub use link_protocol::assert_link_supports;
+pub use pause_point::{PausePoint, DEFAULT_HOLD_TIMEOUT, DEFAULT_REACH_TIMEOUT};
 #[cfg(unix)]
 pub use process_group::{is_running, ProcessGroup};
+pub use tempdir_record::{record_test_tempdir, TEMPDIR_RECORD_ENV};
 pub use timeout::{
-    scale_test_timeout, test_timeout, test_timeout_multiplier, timeout_multiplier,
-    MAX_TIMEOUT_MULTIPLIER, TIMEOUT_MULTIPLIER_ENV,
+    cap_test_timeout, scale_test_timeout, test_timeout, test_timeout_multiplier,
+    timeout_multiplier, uncapped_test_timeout, TestBudget, MAX_TIMEOUT_MULTIPLIER, NEXTEST_KILL,
+    STEP_CEILING, TEARDOWN_MARGIN, TEST_BUDGET, TIMEOUT_MULTIPLIER_ENV,
 };
