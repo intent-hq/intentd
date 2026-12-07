@@ -100,7 +100,8 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo nextest run --workspace --locked --no-fail-fast \
+          # Same test launch policy as ci.yml (bound-caller assertions on).
+          bash scripts/with-test-policy.sh cargo nextest run --workspace --locked --no-fail-fast \
             -E 'not ((package(intent-acp) & test(/^callback_registration::tests::/)) | (package(intent-services) & test(/^agent_manager::repository_origin::callback_delivery::tests::/)))' \
             2>&1 | tee "$RUNNER_TEMP/nextest.log"
       - name: Report failed tests

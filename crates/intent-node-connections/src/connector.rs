@@ -393,7 +393,9 @@ pub struct Shared {
     /// lease: the link is wanted, and redialed with backoff, until a bind
     /// claims them.
     survivors_unclaimed: std::sync::atomic::AtomicBool,
-    /// Callers of [`Shared::link_within`] waiting for a link now.
+    /// Callers waiting for a link now ([`Shared::link_within`] and
+    /// [`RemoteNode::connect`]): the link is wanted while one waits, even
+    /// when its request is still queued for the dial loop.
     link_callers: std::sync::atomic::AtomicUsize,
     /// Waiting for the machine's next capabilities report.
     capability_waiters: Mutex<Vec<oneshot::Sender<MachineCapabilities>>>,
@@ -575,8 +577,8 @@ impl Shared {
         let _ = self.demand.send(None);
     }
 
-    /// The current link, asking for one and waiting up to `grace` for it.
-    pub async fn link_within(&self, grace: Duration) -> Option<NodeLink> {
+    /// Counts a caller in [`Self::link_callers`] until the guard drops.
+    fn waiting_for_link(&self) -> impl Drop + '_ {
         struct Waiting<'a>(&'a std::sync::atomic::AtomicUsize);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
@@ -585,7 +587,12 @@ impl Shared {
         }
         self.link_callers
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let _waiting = Waiting(&self.link_callers);
+        Waiting(&self.link_callers)
+    }
+
+    /// The current link, asking for one and waiting up to `grace` for it.
+    pub async fn link_within(&self, grace: Duration) -> Option<NodeLink> {
+        let _waiting = self.waiting_for_link();
         let mut rx = self.link.subscribe();
         if self.current_link().is_none() {
             self.wake();
@@ -2039,6 +2046,9 @@ impl RemoteNode {
     }
 
     async fn connect_raw(&self) -> std::result::Result<(), ConnectFailure> {
+        // Counted before the request is queued, so a dial already under way
+        // binds for this caller instead of ending unwanted.
+        let _waiting = self.shared.waiting_for_link();
         let (tx, rx) = oneshot::channel();
         if self.shared.demand.send(Some(tx)).is_err() {
             return Err(ConnectFailure::Local("the connector has stopped".into()));

@@ -815,23 +815,35 @@ pub fn hermetic_fixture_identity(cmd: &mut std::process::Command, data_dir: &Pat
 /// macOS, so a later pass can tell its own setting from a caller's.
 const HOST_GH_OFF: &str = "macos-host-gh";
 
-/// Whether the daemon would find the runner's own `gh` rather than a test's
-/// shim placed ahead of it (same search order as intent-sourcecontrol's lookup).
+/// Whether the daemon could reach a `gh` other than a test's own shim. A
+/// shim lives in a test temp folder; any other `gh` on the daemon's search
+/// path (intent-sourcecontrol's PATH and fallback folders), or none there
+/// (its login-shell probe may still find one), is the host's.
 fn host_gh_would_run(cmd: &std::process::Command) -> bool {
-    fn first_gh(path: &std::ffi::OsStr) -> Option<PathBuf> {
-        let fallback = ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"].map(PathBuf::from);
-        std::env::split_paths(path)
-            .chain(fallback)
-            .map(|dir| dir.join("gh"))
-            .find(|gh| gh.is_file())
-    }
     let runner = std::env::var_os("PATH").unwrap_or_default();
     let daemon = cmd
         .get_envs()
         .find(|(key, _)| *key == std::ffi::OsStr::new("PATH"))
         .map_or_else(|| Some(runner.clone()), |(_, value)| value.map(Into::into))
         .unwrap_or_default();
-    first_gh(&daemon).is_some_and(|gh| Some(gh) == first_gh(&runner))
+    let mut fallback = vec![
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/bin"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        fallback.push(PathBuf::from(home).join(".local/bin"));
+    }
+    let first = std::env::split_paths(&daemon)
+        .chain(fallback)
+        .map(|dir| dir.join("gh"))
+        .find(|gh| gh.is_file());
+    let temp_roots = [std::env::temp_dir(), PathBuf::from("/tmp")]
+        .map(|root| std::fs::canonicalize(&root).unwrap_or(root));
+    first.is_none_or(|gh| {
+        let gh = std::fs::canonicalize(&gh).unwrap_or(gh);
+        !temp_roots.iter().any(|root| gh.starts_with(root))
+    })
 }
 
 /// Keep the test runner's command-scope git configuration out of `cmd`:
