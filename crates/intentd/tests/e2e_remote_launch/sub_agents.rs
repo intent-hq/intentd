@@ -809,6 +809,11 @@ async fn a_home_agents_isolated_sub_agent_starts_from_the_homes_work() {
     let child_id = agent_named(&mut rpc_ws, &ws_id, "Child", 300).await;
     let seen = reply_containing(&mut rpc_ws, (&ws_id, &child_id), "home-iso-1", 400).await;
     let seen: Value = serde_json::from_str(&seen).unwrap();
+    let seen = wsapi_value(
+        seen["contentBlocks"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the child's reply has text: {seen}")),
+    );
     assert!(
         seen["p"].to_string().contains("from home parent"),
         "the child starts with the home's uncommitted edit: {seen}"
