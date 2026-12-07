@@ -55,11 +55,26 @@ async fn admitted_loops_run_until_stopped() {
     let mut background =
         tenant::start_background(&services, dir.path(), &Fixed(true), &Fixed(true));
     settled().await;
-    assert_eq!(background.loops_running(), tenant::LOOPS);
+    let names: Vec<&str> = tenant::background_loop_names().collect();
+    let unique: std::collections::BTreeSet<&str> = names.iter().copied().collect();
     assert_eq!(
-        (tenant::LOOPS, tenant::TENANT_LOOPS),
-        (11, 12),
-        "the auto-archive and auto-retire sweeps run as jobs, not loops; idle auto-compaction is a loop"
+        unique.len(),
+        names.len(),
+        "every background loop has a unique name"
+    );
+    assert!(
+        names.iter().all(|name| !name.is_empty()),
+        "every background loop has a non-empty name"
+    );
+    assert_eq!(background.loops_running(), tenant::LOOPS);
+    assert_eq!(tenant::LOOPS, names.len());
+    assert_eq!(
+        tenant::TENANT_LOOPS,
+        tenant::LOOPS + tenant::JOB_RUNNER_LOOPS
+    );
+    assert!(
+        names.contains(&"auto_compact"),
+        "idle auto-compaction runs as a background loop"
     );
     background.stop_loops().await;
     assert_eq!(background.loops_running(), 0);
@@ -73,6 +88,21 @@ async fn node_mode_runs_only_the_backends_own_upkeep() {
         tenant::start_background(&services, dir.path(), &Fixed(true), &Fixed(false));
     settled().await;
     assert_eq!(background.loops_running(), tenant::UPKEEP_LOOPS);
+    background.stop_loops().await;
+    assert_eq!(background.loops_running(), 0);
+}
+
+#[tokio::test]
+async fn orchestration_only_runs_only_orchestration_loops() {
+    let dir = tempfile::tempdir().unwrap();
+    let services = composed(&dir).await;
+    let mut background =
+        tenant::start_background(&services, dir.path(), &Fixed(false), &Fixed(true));
+    settled().await;
+    assert_eq!(
+        background.loops_running(),
+        tenant::LOOPS - tenant::UPKEEP_LOOPS
+    );
     background.stop_loops().await;
     assert_eq!(background.loops_running(), 0);
 }
