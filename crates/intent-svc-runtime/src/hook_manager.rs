@@ -964,6 +964,7 @@ pub(crate) trait HookServicesExt {
     fn hook_run_in_flight(&self, hook_id: &HookId) -> bool;
     fn abort_hook_run(&self, hook_id: &HookId);
     async fn run_hook_job(&self, hook_id: &HookId) -> Result<JobNext>;
+    async fn run_active_hook(&self, hook: Hook) -> Result<JobNext>;
     async fn redeliver_hook_wakes(&self, written_before: OffsetDateTime) -> Result<usize>;
     async fn execute_hook_run(&self, hook: &mut Hook) -> Result<Option<Duration>>;
     async fn hook_store_retry<T, F, Fut>(
@@ -1843,15 +1844,35 @@ impl HookServicesExt for Services {
     /// so the expiry is itself a run. A store error past the retries evicts
     /// the hook; a run cut short by shutdown fails, so the row stays and the
     /// run is retried (the row stays `running`, which the next run claims).
+    ///
+    /// Past the re-read the run is an automatic delivery
+    /// ([`Services::feature_delivery_tasks`], `spawn_draining`): shutdown
+    /// waits for a run in flight to finish queueing its owner wake before
+    /// the agent queues are persisted, and once deliveries close a run
+    /// fails with `ShuttingDown`, leaving the row for the next process.
     async fn run_hook_job(&self, hook_id: &HookId) -> Result<JobNext> {
         let read = self
             .hook_store_retry(hook_id, "get_hook", || self.store().get_hook(hook_id))
             .await;
-        let mut hook = match read {
+        let hook = match read {
             Ok(hook) if matches!(hook.state, HookState::Scheduled | HookState::Running) => hook,
             Ok(_) | Err(Error::NotFound(_)) => return Ok(JobNext::Remove),
             Err(e) => return Err(e),
         };
+        let services = self.clone();
+        let Some(run) = self
+            .feature_delivery_tasks()
+            .spawn_draining(async move { services.run_active_hook(hook).await })
+        else {
+            return Err(Error::ShuttingDown);
+        };
+        run.await
+            .unwrap_or_else(|e| Err(Error::Internal(format!("hook run task ended: {e}"))))
+    }
+
+    /// [`Self::run_hook_job`] past its re-read: `hook` was active.
+    async fn run_active_hook(&self, mut hook: Hook) -> Result<JobNext> {
+        let hook_id = &hook.hook_id.clone();
         let owner_gone = match self.store().get_agent_session_summary(&hook.agent_id).await {
             Ok(session) => session.status == AgentStatus::Deleted || session.retired_at.is_some(),
             Err(Error::NotFound(_)) => true,
@@ -5135,17 +5156,50 @@ mod tests {
         let restarted =
             crate::test_runtime::with_runtime(Services::new_isolated(svc.store().clone()));
         restarted.rehydrate_agent_queues().await.unwrap();
-        let queue = restarted.queue_snapshot_for_test(&owner);
-        assert_eq!(
-            queue.len(),
-            2,
-            "committed hook dispatch must survive scheduler shutdown"
+        // The committed dispatch's wake survives the shutdown exactly once,
+        // wherever the race between its delivery and the shutdown left it:
+        // in the durable queue, in the owner's messages (persisted for the
+        // interrupted turn's recovery) or still in the hook's outbox. One
+        // outbox pass, as the restarted process's runner makes, settles it:
+        // an undelivered wake is delivered (this test's restarted `Services`
+        // has no agent manager, so as the owner's message under its
+        // deterministic id), a delivered one is recognised by that id and
+        // only cleared.
+        let later = OffsetDateTime::now_utc() + Duration::from_secs(1);
+        let delivered = restarted.redeliver_hook_wakes(later).await.unwrap();
+        assert!(delivered <= 1, "{delivered}");
+        assert!(
+            svc.store().hook_pending_wakes().await.unwrap().is_empty(),
+            "the outbox pass settles the wake"
         );
+        let queue = restarted.queue_snapshot_for_test(&owner);
         assert_eq!(queue[0]["id"], "committed-hook-popped");
-        assert!(queue[1]["content"]
-            .as_str()
+        let queued = queue
+            .iter()
+            .filter(|e| {
+                e["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("keep committed wake")
+            })
+            .count();
+        let wake_id = format!("hook-wake:{}:1", hook.hook_id.0);
+        let as_message = svc
+            .store()
+            .get_agent_message_by_id(&owner, &wake_id)
+            .await
             .unwrap()
-            .contains("keep committed wake"));
+            .is_some();
+        assert_eq!(
+            queued + usize::from(as_message),
+            1,
+            "committed hook dispatch must survive scheduler shutdown exactly once: {queue:?}"
+        );
+        assert_eq!(
+            restarted.redeliver_hook_wakes(later).await.unwrap(),
+            0,
+            "a settled wake is not redelivered"
+        );
         assert!(mgr.list_busy().is_empty());
         assert_eq!(
             svc.store().get_hook(&hook.hook_id).await.unwrap().run_count,

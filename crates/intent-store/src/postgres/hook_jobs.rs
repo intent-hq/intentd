@@ -9,7 +9,7 @@ use super::{db, PgStore, WriteTx};
 use crate::hook_job_repo::{hook_job_schedule, HookPendingWakes, HOOK_JOB_KIND};
 use crate::hook_repo::state_to_db;
 
-const COLUMNS: &str = "hook_id, workspace_id, agent_id, name, code, delay_ms, state, \
+const HOOK_INSERT_COLUMNS: &str = "hook_id, workspace_id, agent_id, name, code, delay_ms, state, \
     created_at, last_run_at, next_run_at, run_count, last_error, last_logs, last_state, \
     expires_at, perpetual, dispatch_count, cron, run_at, pending_wake";
 
@@ -29,7 +29,7 @@ fn internal(what: &'static str) -> impl Fn(sqlx::Error) -> Error {
 impl PgStore {
     pub async fn insert_hook_with_wakes(&self, h: &Hook, wakes: Option<&str>) -> Result<()> {
         let sql = format!(
-            "INSERT INTO hook (tenant_id, {COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, \
+            "INSERT INTO hook (tenant_id, {HOOK_INSERT_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, \
              $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)"
         );
         let mut tx: WriteTx = self.begin_write().await?;
