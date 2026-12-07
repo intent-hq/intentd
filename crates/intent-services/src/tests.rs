@@ -45386,7 +45386,23 @@ mod context_usage_projection {
     #[tokio::test]
     async fn persisted_usage_survives_restart_with_cache_expiry() {
         let (_tmp, svc, ws) = setup().await;
-        let id = create_agent(&svc, &ws).await;
+        let created = svc
+            .agent_create_op(
+                ws.clone(),
+                Some("Occupancy".into()),
+                None,
+                None,
+                None,
+                None,
+                false,
+                intent_core::AgentCreateExtra {
+                    provider: Some("claude-code".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create agent");
+        let id = AgentId::from(created["agent"]["id"].as_str().unwrap());
         svc.record_compact_command(&id, true).await;
         svc.record_context_usage(&id, 352_000, 1_000_000).await;
 
@@ -45412,7 +45428,8 @@ mod context_usage_projection {
         let lifetime = intent_providers::cache_lifetime(
             lite.provider.as_deref().unwrap_or_default(),
             lite.model.as_deref(),
-        );
+        )
+        .expect("default test provider has a known cache lifetime");
         let lifetime_ms = u64::try_from(lifetime.as_millis()).unwrap();
         assert_eq!(usage.cache_lifetime_ms, Some(lifetime_ms));
         assert_eq!(
@@ -45422,6 +45439,42 @@ mod context_usage_projection {
         let wire = serde_json::to_value(&lite).expect("serialize");
         assert!(wire["contextUsage"]["cacheExpiresAt"].is_string());
         assert_eq!(wire["compactable"], true);
+    }
+
+    #[tokio::test]
+    async fn unknown_ttl_provider_omits_cache_expiry() {
+        let (_tmp, svc, ws) = setup().await;
+        let created = svc
+            .agent_create_op(
+                ws.clone(),
+                Some("Gemini".into()),
+                Some("gemini-4-neon".into()),
+                None,
+                None,
+                None,
+                false,
+                intent_core::AgentCreateExtra {
+                    provider: Some("antigravity".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create agent");
+        let id = AgentId::from(created["agent"]["id"].as_str().unwrap());
+        svc.record_context_usage(&id, 383_200, 1_000_000).await;
+
+        let session = svc
+            .store()
+            .get_agent_session_with_transcript(&id)
+            .await
+            .expect("get");
+        let lite = svc.project_lite_with_flags(session);
+        let usage = lite.context_usage.clone().expect("usage present");
+        assert_eq!(usage.cache_expires_at, None);
+        assert_eq!(usage.cache_lifetime_ms, None);
+        let wire = serde_json::to_value(&lite).expect("serialize");
+        assert!(wire["contextUsage"].get("cacheExpiresAt").is_none());
+        assert!(wire["contextUsage"].get("cacheLifetimeMs").is_none());
     }
 
     /// A fresh-context session recreate clears the persisted usage (and the

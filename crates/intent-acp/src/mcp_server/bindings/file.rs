@@ -24,6 +24,12 @@ pub(crate) const PRELUDE: &str = r"
             host({ method: 'file.rename', args: { oldPath, newPath } }),
         getAttachment: (attachmentId, destDir) =>
             host({ method: 'file.getAttachment', args: { attachmentId, destDir } }),
+        publish: (pathOrOpts, opts) => {
+            const args = typeof pathOrOpts === 'string'
+                ? Object.assign({}, opts || {}, { path: pathOrOpts })
+                : (pathOrOpts || {});
+            return host({ method: 'file.publish', args });
+        },
         pull: (opts) => host({ method: 'file.pull', args: opts || {} }),
     };
 ";
@@ -90,6 +96,14 @@ pub(crate) async fn dispatch(
                 .map_err(|_| "attachmentId is required".to_string())?;
             let dest_dir = opt_str(args, "destDir");
             api.file_get_attachment(ws.clone(), attachment_id, caller, dest_dir)
+                .await
+                .map_err(map_err)
+        }
+        "publish" => {
+            let path = req_str(args, "path").map_err(|_| "path is required".to_string())?;
+            let original_name = opt_str(args, "originalName");
+            let mime_type = opt_str(args, "mimeType");
+            api.file_publish(ws.clone(), caller, path, original_name, mime_type)
                 .await
                 .map_err(map_err)
         }

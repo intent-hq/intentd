@@ -319,12 +319,24 @@ impl LocalLeases {
     /// starting with `prefix`: counted under the map's lock, so no other
     /// acquire runs between the count and the acquire.
     pub(crate) fn acquire_capped(&self, lease: &Lease, prefix: &str, cap: u32) -> Option<u64> {
+        self.acquire_capped_by(lease, |scope| scope.starts_with(prefix), cap)
+    }
+
+    /// [`Self::acquire`], refused while `cap` live leases have a scope
+    /// `counted` accepts (a job class's scopes); counted under the map's
+    /// lock as in [`Self::acquire_capped`].
+    pub(crate) fn acquire_capped_by(
+        &self,
+        lease: &Lease,
+        counted: impl Fn(&str) -> bool,
+        cap: u32,
+    ) -> Option<u64> {
         let mut leases = self.lock();
         let now = Instant::now();
         let live = leases
             .iter()
             .filter(|((scope, _), slot)| {
-                scope.starts_with(prefix) && slot.lease_id.is_some() && slot.deadline > now
+                counted(scope) && slot.lease_id.is_some() && slot.deadline > now
             })
             .count();
         if live >= usize::try_from(cap).unwrap_or(usize::MAX) {

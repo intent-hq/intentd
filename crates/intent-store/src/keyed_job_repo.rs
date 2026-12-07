@@ -1,0 +1,466 @@
+//! Keyed jobs: a job kind with one `job` row per resource (a workspace, a
+//! monitored PR, a hook), and the parts of the job table that serve many
+//! rows per kind. `job_repo` states the rules every job row follows.
+//!
+//! - **Rows follow their resource.** The resource's own write creates,
+//!   moves and deletes the row in the same transaction
+//!   ([`ensure_keyed_job_tx`], [`delete_keyed_job_tx`]), so the two cannot
+//!   drift. An ensure never moves a row later. A run whose resource is gone
+//!   records [`JobResult::Remove`](crate::JobResult::Remove).
+//! - **Reconcile.** [`Store::reconcile_keyed_jobs`] repairs rows that
+//!   drifted anyway (an upgrade, a crash, a missed path): each
+//!   [`KeyedKind`] inserts the missing rows of its active resources and
+//!   deletes the rows of gone ones, with two statements per backend kept
+//!   next to its resource's repo and listed in [`KEYED_KINDS`].
+//! - **Wakes are writes.** [`Store::wake_job`] makes a row due now,
+//!   [`Store::pull_job_due`] within a bound, and a resource's ensure at its
+//!   due time; each also lowers `wake_due_at`, the latest due time asked
+//!   for since the run started. `start_job` clears it, and every finish
+//!   keeps the row due no later than it: a run in flight never loses a
+//!   wake, a pull or a resource write, a one-shot row stays for it, and a
+//!   `Remove` keeps a row written during the run (the resource may be back
+//!   under the same key) for its next run to re-read.
+//! - **Fair due page.** [`Store::due_jobs_fair`] reads at most `per_kind`
+//!   due rows of each kind, so a kind with a long overdue backlog cannot
+//!   hide the others.
+//! - **Class caps.** [`Store::acquire_class_job_lease`] counts only the
+//!   live leases of a job class's kinds ([`JobCap`]), so one class's runs
+//!   never take another's places.
+
+use std::time::Duration;
+
+use intent_core::{Error, Result};
+use sqlx::Row;
+
+use crate::job_repo::{attempt_of, millis, DueJob, JOB_DELAY_MAX, JOB_LEASE_SCOPE_PREFIX};
+use crate::lease_repo::{ttl_millis, Lease};
+use crate::Store;
+
+/// A job class's cap for [`Store::acquire_class_job_lease`]: at most `cap`
+/// live job leases of `kinds` across every process of the tenant. The
+/// acquired kind must be one of `kinds`.
+#[derive(Debug, Clone, Copy)]
+pub struct JobCap<'a> {
+    pub kinds: &'a [&'a str],
+    pub cap: u32,
+}
+
+/// One backend's reconcile statements of a [`KeyedKind`]. Each runs in the
+/// reconcile's owner write, on `SQLite` with `?1` bound to the store's
+/// clock (Unix milliseconds), on Postgres with `$1` bound to the tenant
+/// (times from `clock_timestamp()`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyedKindSql {
+    /// Inserts the missing row of each active resource, due at a time
+    /// computed from the resource; `ON CONFLICT DO NOTHING`, so an existing
+    /// row keeps its schedule.
+    pub insert_missing: &'static str,
+    /// Deletes each row of the kind whose resource is gone or not active.
+    pub delete_orphans: &'static str,
+}
+
+/// A keyed job kind's reconcile ([`Store::reconcile_keyed_jobs`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyedKind {
+    pub kind: &'static str,
+    pub sqlite: KeyedKindSql,
+    pub postgres: KeyedKindSql,
+}
+
+/// Every keyed kind the `jobs.reconcile-keyed` job reconciles. A kind is
+/// added with its first keyed handler.
+pub const KEYED_KINDS: &[KeyedKind] = &[crate::hook_job_repo::HOOK_KEYED_KIND];
+
+/// What a reconcile changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyedReconcile {
+    pub inserted: u64,
+    pub deleted: u64,
+}
+
+fn job_scope(kind: &str) -> String {
+    format!("{JOB_LEASE_SCOPE_PREFIX}{kind}")
+}
+
+fn validate_key(kind: &str) -> Result<()> {
+    if kind.is_empty() {
+        return Err(Error::InvalidParams("a job needs a non-empty kind".into()));
+    }
+    Ok(())
+}
+
+/// Checks a keyed row's first delay and period, as `ensure_job` does.
+pub(crate) fn validate_keyed(kind: &str, due_in: Duration, period: Option<Duration>) -> Result<()> {
+    validate_key(kind)?;
+    if due_in > JOB_DELAY_MAX {
+        return Err(Error::InvalidParams(format!(
+            "a job due in {due_in:?} is over the {JOB_DELAY_MAX:?} limit"
+        )));
+    }
+    if let Some(period) = period {
+        if period.is_zero() {
+            return Err(Error::InvalidParams(
+                "a periodic job needs a period of at least 1 ms".into(),
+            ));
+        }
+        ttl_millis(period)?;
+        if period > JOB_DELAY_MAX {
+            return Err(Error::InvalidParams(format!(
+                "a job period of {period:?} is over the {JOB_DELAY_MAX:?} limit"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn internal(what: &str) -> impl Fn(sqlx::Error) -> Error + '_ {
+    move |e| Error::Internal(format!("{what} failed: {e}"))
+}
+
+impl Store {
+    /// Acquires the lease of job (`kind`, `key`) for `ttl`, as
+    /// [`Store::acquire_job_lease`], but under its class's cap: `None` while
+    /// another lease holds the key, or while the tenant holds `class.cap`
+    /// live leases of `class.kinds` (any process). Other classes' leases do
+    /// not count.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidParams` for an empty kind, a kind not in
+    /// `class.kinds`, a zero cap or a TTL under 1 ms; as
+    /// [`Store::acquire_lease`] otherwise.
+    pub async fn acquire_class_job_lease(
+        &self,
+        kind: &str,
+        key: &str,
+        ttl: Duration,
+        class: JobCap<'_>,
+    ) -> Result<Option<Lease>> {
+        validate_key(kind)?;
+        if !class.kinds.contains(&kind) {
+            return Err(Error::InvalidParams(format!(
+                "job kind {kind:?} is not one of its class's kinds"
+            )));
+        }
+        if class.cap == 0 {
+            return Err(Error::InvalidParams(
+                "a job class cap must be at least 1".into(),
+            ));
+        }
+        ttl_millis(ttl)?;
+        let lease = Lease::new(&job_scope(kind), key, ttl, tokio::time::Instant::now());
+        let scopes: Vec<String> = class.kinds.iter().map(|kind| job_scope(kind)).collect();
+        let token = dispatch!(self, backend => backend.class_job_lease_acquire(&lease, &scopes, class.cap).await)?;
+        Ok(token.map(|token| lease.acquired(token)))
+    }
+
+    /// "Run this job now": makes the scheduled row (`kind`, `key`) due now
+    /// (never later), and so does the finish of a run in flight. `false` when there is no
+    /// scheduled row. An owner write; the caller also wakes its own runner
+    /// (`Services::wake_job`).
+    ///
+    /// # Errors
+    ///
+    /// `Error::NotOwner` on a request handle or once this process lost the
+    /// tenant; `Error::TenantClosed`; `Error::Internal` if the write fails.
+    pub async fn wake_job(&self, kind: &str, key: &str) -> Result<bool> {
+        validate_key(kind)?;
+        dispatch!(self, backend => backend.wake_job(kind, key).await)
+    }
+
+    /// Makes the scheduled row (`kind`, `key`) due within `within` (never
+    /// later than it was); the finish of a run in flight keeps that bound.
+    /// `false` when there is no scheduled row.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::wake_job`]; `Error::InvalidParams` for `within` over
+    /// [`JOB_DELAY_MAX`].
+    pub async fn pull_job_due(&self, kind: &str, key: &str, within: Duration) -> Result<bool> {
+        validate_keyed(kind, within, None)?;
+        dispatch!(self, backend => backend.pull_job_due(kind, key, within).await)
+    }
+
+    /// The due scheduled jobs of `kinds`, at most `per_kind` of each kind,
+    /// oldest first within a kind, in turns: every kind's oldest due row,
+    /// then every kind's second, and so on (each turn ordered by due time).
+    /// A read.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Internal` if the read fails.
+    pub async fn due_jobs_fair(&self, kinds: &[&str], per_kind: u32) -> Result<Vec<DueJob>> {
+        if kinds.is_empty() || per_kind == 0 {
+            return Ok(Vec::new());
+        }
+        dispatch!(self, backend => backend.due_jobs_fair(kinds, per_kind).await)
+    }
+
+    /// Repairs the rows of keyed kind `kind`: inserts the missing rows of
+    /// its active resources and deletes the rows of gone or inactive ones,
+    /// in one owner write.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::wake_job`].
+    pub async fn reconcile_keyed_jobs(&self, kind: &KeyedKind) -> Result<KeyedReconcile> {
+        dispatch!(self, backend => backend.reconcile_keyed_jobs(kind).await)
+    }
+
+    /// Ensures keyed row (`kind`, `key`) in a write of its own, as a
+    /// resource write does with [`ensure_keyed_job_tx`]: created due in
+    /// `due_in`, or moved earlier to it (never later), taking `period`.
+    /// For tests; a resource writes its row in its own transaction.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidParams` for an empty kind, a zero period or a delay
+    /// over [`JOB_DELAY_MAX`]; as [`Store::wake_job`] otherwise.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn ensure_keyed_job(
+        &self,
+        kind: &str,
+        key: &str,
+        due_in: Duration,
+        period: Option<Duration>,
+    ) -> Result<()> {
+        validate_keyed(kind, due_in, period)?;
+        dispatch!(self, backend => backend.ensure_keyed_job(kind, key, due_in, period).await)
+    }
+
+    /// Deletes keyed row (`kind`, `key`) in a write of its own, as a
+    /// resource write does with [`delete_keyed_job_tx`]. For tests.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::wake_job`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn delete_keyed_job(&self, kind: &str, key: &str) -> Result<bool> {
+        dispatch!(self, backend => backend.delete_keyed_job(kind, key).await)
+    }
+}
+
+/// Ensures keyed row (`kind`, `key`) inside the caller's write `conn`
+/// (`SQLite`): created due `due_in` from now, or moved earlier to it (never
+/// later, also past the finish of a run in flight); the period follows
+/// `period`. The caller validates with
+/// [`validate_keyed`].
+///
+/// # Errors
+///
+/// `Error::Internal` if the write fails.
+pub(crate) async fn ensure_keyed_job_tx(
+    conn: &mut sqlx::SqliteConnection,
+    kind: &str,
+    key: &str,
+    due_in: Duration,
+    period: Option<Duration>,
+) -> Result<()> {
+    let now = crate::job_repo::now_ms();
+    sqlx::query(
+        "INSERT INTO job (kind, job_key, period_ms, due_at, created_at) VALUES (?, ?, ?, ?, ?) \
+         ON CONFLICT (kind, job_key) DO UPDATE SET \
+         due_at = MIN(job.due_at, excluded.due_at), \
+         wake_due_at = MIN(COALESCE(job.wake_due_at, excluded.due_at), excluded.due_at), \
+         period_ms = excluded.period_ms",
+    )
+    .bind(kind)
+    .bind(key)
+    .bind(period.map(millis))
+    .bind(now.saturating_add(millis(due_in)))
+    .bind(now)
+    .execute(&mut *conn)
+    .await
+    .map_err(internal("ensure keyed job"))?;
+    Ok(())
+}
+
+/// Deletes keyed row (`kind`, `key`) inside the caller's write `conn`
+/// (`SQLite`); `true` when it existed.
+///
+/// # Errors
+///
+/// `Error::Internal` if the write fails.
+pub(crate) async fn delete_keyed_job_tx(
+    conn: &mut sqlx::SqliteConnection,
+    kind: &str,
+    key: &str,
+) -> Result<bool> {
+    let deleted = sqlx::query("DELETE FROM job WHERE kind = ? AND job_key = ?")
+        .bind(kind)
+        .bind(key)
+        .execute(&mut *conn)
+        .await
+        .map_err(internal("delete keyed job"))?
+        .rows_affected();
+    Ok(deleted > 0)
+}
+
+impl crate::SqliteStore {
+    #[expect(clippy::unused_async, reason = "mirrors the Postgres lease")]
+    pub async fn class_job_lease_acquire(
+        &self,
+        lease: &Lease,
+        scopes: &[String],
+        cap: u32,
+    ) -> Result<Option<u64>> {
+        Ok(self
+            .leases
+            .acquire_capped_by(lease, |scope| scopes.iter().any(|s| s == scope), cap))
+    }
+
+    pub async fn wake_job(&self, kind: &str, key: &str) -> Result<bool> {
+        let pool = self.write_pool().clone();
+        crate::with_write_txn_retry(|| async {
+            let now = crate::job_repo::now_ms();
+            let woken = sqlx::query(
+                "UPDATE job SET due_at = MIN(due_at, ?), \
+                 wake_due_at = MIN(COALESCE(wake_due_at, ?), ?) \
+                 WHERE kind = ? AND job_key = ? AND state = 'scheduled'",
+            )
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .bind(kind)
+            .bind(key)
+            .execute(&pool)
+            .await
+            .map_err(internal("wake job"))?
+            .rows_affected();
+            Ok(woken > 0)
+        })
+        .await
+    }
+
+    pub async fn pull_job_due(&self, kind: &str, key: &str, within: Duration) -> Result<bool> {
+        let pool = self.write_pool().clone();
+        crate::with_write_txn_retry(|| async {
+            let due = crate::job_repo::now_ms().saturating_add(millis(within));
+            let pulled = sqlx::query(
+                "UPDATE job SET due_at = MIN(due_at, ?), \
+                 wake_due_at = MIN(COALESCE(wake_due_at, ?), ?) \
+                 WHERE kind = ? AND job_key = ? AND state = 'scheduled'",
+            )
+            .bind(due)
+            .bind(due)
+            .bind(due)
+            .bind(kind)
+            .bind(key)
+            .execute(&pool)
+            .await
+            .map_err(internal("pull job due"))?
+            .rows_affected();
+            Ok(pulled > 0)
+        })
+        .await
+    }
+
+    pub async fn due_jobs_fair(&self, kinds: &[&str], per_kind: u32) -> Result<Vec<DueJob>> {
+        let rows = sqlx::query(
+            "SELECT kind, job_key, attempt FROM ( \
+               SELECT kind, job_key, attempt, due_at, \
+               ROW_NUMBER() OVER (PARTITION BY kind ORDER BY due_at, job_key) AS turn \
+               FROM job WHERE state = 'scheduled' AND due_at <= ? \
+               AND kind IN (SELECT value FROM json_each(?))) \
+             WHERE turn <= ? ORDER BY turn, due_at, kind, job_key",
+        )
+        .bind(crate::job_repo::now_ms())
+        .bind(crate::job_repo::kinds_json(kinds))
+        .bind(i64::from(per_kind))
+        .fetch_all(self.read_pool())
+        .await
+        .map_err(internal("list due jobs per kind"))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| DueJob {
+                kind: r.get("kind"),
+                key: r.get("job_key"),
+                attempt: attempt_of(r.get("attempt")),
+            })
+            .collect())
+    }
+
+    pub async fn reconcile_keyed_jobs(&self, kind: &KeyedKind) -> Result<KeyedReconcile> {
+        let pool = self.write_pool().clone();
+        crate::with_write_txn_retry(|| async {
+            let mut tx = pool.begin().await.map_err(internal("reconcile begin"))?;
+            let now = crate::job_repo::now_ms();
+            let inserted = sqlx::query(kind.sqlite.insert_missing)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal("reconcile: insert missing keyed jobs"))?
+                .rows_affected();
+            let deleted = sqlx::query(kind.sqlite.delete_orphans)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal("reconcile: delete orphan keyed jobs"))?
+                .rows_affected();
+            tx.commit().await.map_err(internal("reconcile commit"))?;
+            Ok(KeyedReconcile { inserted, deleted })
+        })
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn ensure_keyed_job(
+        &self,
+        kind: &str,
+        key: &str,
+        due_in: Duration,
+        period: Option<Duration>,
+    ) -> Result<()> {
+        let pool = self.write_pool().clone();
+        crate::with_write_txn_retry(|| async {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(internal("ensure keyed job begin"))?;
+            ensure_keyed_job_tx(&mut tx, kind, key, due_in, period).await?;
+            tx.commit()
+                .await
+                .map_err(internal("ensure keyed job commit"))
+        })
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn delete_keyed_job(&self, kind: &str, key: &str) -> Result<bool> {
+        let pool = self.write_pool().clone();
+        crate::with_write_txn_retry(|| async {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(internal("delete keyed job begin"))?;
+            let deleted = delete_keyed_job_tx(&mut tx, kind, key).await?;
+            tx.commit()
+                .await
+                .map_err(internal("delete keyed job commit"))?;
+            Ok(deleted)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every keyed kind's Postgres statements are scoped to the bound
+    /// tenant (`$1`), as the Postgres tenant lint requires of the statements
+    /// it can read (it cannot follow these through the `KeyedKind` table).
+    #[test]
+    fn every_keyed_kind_is_tenant_scoped() {
+        for kind in KEYED_KINDS {
+            for sql in [kind.postgres.insert_missing, kind.postgres.delete_orphans] {
+                assert!(
+                    sql.contains("tenant_id = $1"),
+                    "{}: {sql} is not scoped to the tenant",
+                    kind.kind
+                );
+            }
+            assert!(kind.postgres.insert_missing.contains("ON CONFLICT"));
+            assert!(kind.sqlite.insert_missing.contains("ON CONFLICT"));
+        }
+    }
+}

@@ -29,7 +29,7 @@ const REPOSITORIES: usize = 128;
 const RECORDS: usize = 512;
 /// Actual HTTP attempts, including retry and redirect hops, per window.
 const ATTEMPTS: usize = 128;
-const LIST_RESERVATION: usize = MAX_PAGES * 4;
+pub(crate) const LIST_RESERVATION: usize = MAX_PAGES * 4;
 const RECORD_RESERVATION: usize = 4;
 /// The local admission denial: this window's background budget is spent.
 /// Not a forge failure, so sweeps summarize it per repository

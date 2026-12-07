@@ -50,6 +50,12 @@ const LIVE_JOB_LEASES_SQL: &str = "SELECT count(*) FROM lease \
      WHERE tenant_id = $1 AND left(scope, 4) = 'job.' \
      AND lease_id IS NOT NULL AND expires_at > clock_timestamp()";
 
+/// Live job leases of tenant $1 whose scope is one of $2 (a job class's
+/// `job.<kind>` scopes).
+const LIVE_CLASS_JOB_LEASES_SQL: &str = "SELECT count(*) FROM lease \
+     WHERE tenant_id = $1 AND scope = ANY($2) \
+     AND lease_id IS NOT NULL AND expires_at > clock_timestamp()";
+
 /// Restarts the TTL ($6 ms) of lease $4 with token $5 on ($1 tenant,
 /// $2 scope, $3 key) while the row still names it.
 const RENEW_SQL: &str = "UPDATE lease \
@@ -113,6 +119,31 @@ impl PgStore {
     /// tenant holds `tenant_cap` live job leases (`job_repo`). The count
     /// and the acquire share one writer transaction.
     pub async fn job_lease_acquire(&self, lease: &Lease, tenant_cap: u32) -> Result<Option<u64>> {
+        self.job_lease_acquire_counting(lease, None, tenant_cap)
+            .await
+    }
+
+    /// [`Self::job_lease_acquire`] under a job class's cap: refused while
+    /// the tenant holds `cap` live leases of `scopes` (the class's
+    /// `job.<kind>` scopes), in the same writer transaction.
+    pub async fn class_job_lease_acquire(
+        &self,
+        lease: &Lease,
+        scopes: &[String],
+        cap: u32,
+    ) -> Result<Option<u64>> {
+        self.job_lease_acquire_counting(lease, Some(scopes), cap)
+            .await
+    }
+
+    /// The job lease acquire, counting every job lease (`scopes` `None`) or
+    /// those of `scopes`.
+    async fn job_lease_acquire_counting(
+        &self,
+        lease: &Lease,
+        scopes: Option<&[String]>,
+        cap: u32,
+    ) -> Result<Option<u64>> {
         debug_assert_eq!(
             crate::JOB_LEASE_SCOPE_PREFIX,
             "job.",
@@ -120,12 +151,17 @@ impl PgStore {
         );
         let ttl = ttl_millis(lease.ttl())?;
         let mut tx: WriteTx = self.begin_write_as(Fence::LeaseOnly).await?;
-        let live = sqlx::query_scalar::<_, i64>(LIVE_JOB_LEASES_SQL)
-            .bind(self.tenant())
+        let count = match scopes {
+            None => sqlx::query_scalar::<_, i64>(LIVE_JOB_LEASES_SQL).bind(self.tenant()),
+            Some(scopes) => sqlx::query_scalar::<_, i64>(LIVE_CLASS_JOB_LEASES_SQL)
+                .bind(self.tenant())
+                .bind(scopes),
+        };
+        let live = count
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| Error::Internal(format!("count job leases failed: {e}")))?;
-        if live >= i64::from(tenant_cap) {
+        if live >= i64::from(cap) {
             let _ = tx.rollback().await;
             return Ok(None);
         }

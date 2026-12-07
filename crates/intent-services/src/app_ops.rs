@@ -44,9 +44,12 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use intent_core::apps::{
     app_invalid_params, app_refusal, forbidden, AppAttachment, AppError, AppPrincipal,
-    AppSessionEnd, APP_FEATURE_MODELS, APP_FEATURE_NOTIFICATIONS,
+    AppSessionEnd, APP_FEATURE_MODELS, APP_FEATURE_NOTIFICATIONS, APP_FEATURE_WORKSPACE_READ,
 };
-use intent_core::{current_caller, now_iso, Caller, Error, Result, WorkspaceId};
+use intent_core::{
+    current_caller, now_iso, Caller, Error, Result, WorkspaceId, WorkspaceListFilter,
+    WorkspaceStatus, CHIEF_WORKSPACE_ID, HOME_RECORD_PREFIX,
+};
 use intent_store::{AppStorageWrite, NewEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -64,6 +67,11 @@ const STORAGE_VALUE_MAX_BYTES: usize = 256 * 1024;
 const STORAGE_KEY_MAX_BYTES: usize = 256;
 const NOTIFY_LIMIT: usize = 10;
 const NOTIFY_WINDOW: Duration = Duration::from_secs(60);
+const WORKSPACES_MAX_IN_FLIGHT: usize = 4;
+const WORKSPACES_PER_MINUTE: usize = 60;
+const WORKSPACES_WINDOW: Duration = Duration::from_secs(60);
+const WORKSPACES_LIST_DEFAULT_LIMIT: u64 = 50;
+const WORKSPACES_LIST_MAX_LIMIT: u64 = 200;
 const COMPLETE_MAX_IN_FLIGHT: usize = 2;
 const COMPLETE_DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// Default `app.complete` timeout when web tools run: searches and fetches
@@ -330,6 +338,8 @@ pub(crate) struct AppsState {
     slots: Mutex<HashMap<(&'static str, String), usize>>,
     /// M3: `app.network.fetch` starts per app in the rolling minute.
     fetch_starts: Mutex<HashMap<String, VecDeque<Instant>>>,
+    /// M2: `app.workspaces.*` starts per app in the rolling minute.
+    workspace_read_starts: Mutex<HashMap<String, VecDeque<Instant>>>,
     audit_seq: std::sync::atomic::AtomicU64,
     prompt_seq: std::sync::atomic::AtomicU64,
     /// Test seam: a shorter prompt timeout.
@@ -351,6 +361,7 @@ impl AppsState {
             prompts: Mutex::new(BTreeMap::new()),
             slots: Mutex::new(HashMap::new()),
             fetch_starts: Mutex::new(HashMap::new()),
+            workspace_read_starts: Mutex::new(HashMap::new()),
             audit_seq: std::sync::atomic::AtomicU64::new(0),
             prompt_seq: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -827,6 +838,9 @@ impl Services {
             "app.notify" => self.app_notify(params),
             "app.models.list" => self.app_models_list(),
             "app.complete" => self.app_complete(params).await,
+            "app.workspaces.list" | "app.workspaces.get" => {
+                self.app_workspaces_call(method, params).await
+            }
             m if privileged::PRIVILEGED_APP_METHODS.contains(&m) => {
                 self.app_privileged_call(m, params).await
             }
@@ -2048,6 +2062,245 @@ impl Services {
         }
         Ok(reply)
     }
+
+    fn admit_workspaces_start(&self, app_id: &str) -> Result<()> {
+        let mut map = self
+            .apps
+            .workspace_read_starts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        let window = map.entry(app_id.to_owned()).or_default();
+        while window
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= WORKSPACES_WINDOW)
+        {
+            window.pop_front();
+        }
+        if window.len() >= WORKSPACES_PER_MINUTE {
+            let oldest = window.front().copied().unwrap_or(now);
+            let wait = WORKSPACES_WINDOW.saturating_sub(now.duration_since(oldest));
+            return Err(rate_limited(
+                u64::try_from(wait.as_millis()).unwrap_or(u64::MAX).max(1),
+            ));
+        }
+        window.push_back(now);
+        Ok(())
+    }
+
+    async fn app_workspaces_call(
+        &self,
+        method: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Value> {
+        let app = self.live_app()?;
+        let started = Instant::now();
+        let result = self.app_workspaces_inner(&app, method, params).await;
+        let (outcome, code) = match &result {
+            Ok(_) => ("ok", None),
+            Err(Error::Forbidden(_)) => ("denied", Some("forbidden".to_owned())),
+            Err(Error::App(a)) => {
+                let c = a.data_code().to_owned();
+                ("error", Some(c))
+            }
+            Err(_) => ("error", Some("internal".to_owned())),
+        };
+        let summary = workspaces_audit_summary(method, params);
+        self.app_audit(
+            &app.app_id,
+            Some(&app.session_id),
+            method,
+            outcome,
+            code.as_deref(),
+            &summary,
+            Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+        )
+        .await;
+        result
+    }
+
+    async fn app_workspaces_inner(
+        &self,
+        app: &AppPrincipal,
+        method: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Value> {
+        require_feature(app, APP_FEATURE_WORKSPACE_READ)?;
+        let _slot = self.acquire_slot("workspaces", &app.app_id, WORKSPACES_MAX_IN_FLIGHT, 100)?;
+        self.admit_workspaces_start(&app.app_id)?;
+        match method {
+            "app.workspaces.list" => self.app_workspaces_list(params).await,
+            "app.workspaces.get" => self.app_workspaces_get(params).await,
+            _ => Err(Error::NotFound(format!("method {method}"))),
+        }
+    }
+
+    async fn app_workspaces_list(&self, params: &Map<String, Value>) -> Result<Value> {
+        let include_archived = opt_bool(params, "includeArchived")?;
+        let include_retired = opt_bool(params, "includeRetired")?;
+        let limit = opt_u64(params, "limit")?.unwrap_or(WORKSPACES_LIST_DEFAULT_LIMIT);
+        if !(1..=WORKSPACES_LIST_MAX_LIMIT).contains(&limit) {
+            return Err(app_invalid_params(format!(
+                "limit must be 1–{WORKSPACES_LIST_MAX_LIMIT}"
+            )));
+        }
+        let limit = usize::try_from(limit).unwrap_or(200);
+        let scope = json!(["app.workspaces.list", include_archived, include_retired]);
+        let after = opt_str(params, "cursor")?
+            .map(|token| {
+                crate::pagination::decode_keyset_token(token, &scope)
+                    .map_err(|e| app_invalid_params(e.to_string()))
+            })
+            .transpose()?;
+        let filter = WorkspaceListFilter {
+            include_archived,
+            include_retired,
+        };
+        let mut rows = Vec::with_capacity(limit + 1);
+        let mut cursor = after;
+        let page_size = limit + 1;
+        while rows.len() < page_size {
+            let batch = self
+                .store
+                .list_workspaces_page(
+                    filter,
+                    cursor.as_ref().map(|(c, i)| (c.as_str(), i.as_str())),
+                    page_size,
+                )
+                .await?;
+            let exhausted = batch.len() < page_size;
+            if let Some(last) = batch.last() {
+                cursor = Some((last.created_at.clone(), last.id.0.clone()));
+            }
+            for ws in batch {
+                if ws.status != WorkspaceStatus::Deleted {
+                    rows.push(ws);
+                    if rows.len() == page_size {
+                        break;
+                    }
+                }
+            }
+            if exhausted {
+                break;
+            }
+        }
+        let has_more = rows.len() > limit;
+        rows.truncate(limit);
+        let next_cursor = if has_more {
+            rows.last()
+                .map(|ws| crate::pagination::encode_keyset_token(&scope, &ws.created_at, &ws.id.0))
+        } else {
+            None
+        };
+        let workspaces: Vec<Value> = rows.iter().map(app_workspace_wire).collect();
+        Ok(json!({
+            "workspaces": workspaces,
+            "nextCursor": next_cursor,
+        }))
+    }
+
+    async fn app_workspaces_get(&self, params: &Map<String, Value>) -> Result<Value> {
+        let workspace_id = req_str(params, "workspaceId")?;
+        if workspace_id.is_empty() {
+            return Err(app_invalid_params("workspaceId must be a non-empty string"));
+        }
+        if workspace_id == CHIEF_WORKSPACE_ID || workspace_id.starts_with(HOME_RECORD_PREFIX) {
+            return Err(app_refusal(
+                "not-found",
+                format!("workspace not found: {workspace_id}"),
+            ));
+        }
+        match self
+            .store
+            .get_workspace(&WorkspaceId::from_string(workspace_id.to_owned()))
+            .await
+        {
+            Ok(ws) if ws.status != WorkspaceStatus::Deleted => {
+                Ok(json!({ "workspace": app_workspace_wire(&ws) }))
+            }
+            Ok(_) | Err(Error::NotFound(_)) => Err(app_refusal(
+                "not-found",
+                format!("workspace not found: {workspace_id}"),
+            )),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn workspaces_audit_summary(method: &str, params: &Map<String, Value>) -> String {
+    match method {
+        "app.workspaces.list" => {
+            let include_archived = params
+                .get("includeArchived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let include_retired = params
+                .get("includeRetired")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(WORKSPACES_LIST_DEFAULT_LIMIT);
+            format!(
+                "includeArchived={include_archived} includeRetired={include_retired} limit={limit}"
+            )
+        }
+        "app.workspaces.get" => params
+            .get("workspaceId")
+            .and_then(Value::as_str)
+            .map(|id| format!("workspaceId={id}"))
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn app_workspace_wire(ws: &intent_core::Workspace) -> Value {
+    let trimmed_title = ws.title.trim();
+    let has_title = !trimmed_title.is_empty() && trimmed_title != ws.id.as_str();
+    let title = if trimmed_title.is_empty() {
+        ws.id.as_str()
+    } else {
+        trimmed_title
+    };
+    let status_message = ws
+        .status_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or(Value::Null, |s| Value::String(s.to_owned()));
+    let worktree_path = if ws.is_remote || ws.status == WorkspaceStatus::Retired {
+        None
+    } else {
+        [
+            ws.worktree_path.as_deref(),
+            ws.path.as_deref(),
+            ws.repository_path.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|p| !p.is_empty())
+    };
+    let archived = ws.archived
+        || matches!(
+            ws.status,
+            WorkspaceStatus::Archived | WorkspaceStatus::Retired
+        );
+    json!({
+        "id": ws.id.as_str(),
+        "title": title,
+        "hasTitle": has_title,
+        "status": ws.status,
+        "archived": archived,
+        "statusMessage": status_message,
+        "branch": ws.branch,
+        "repositoryName": ws.repository_name,
+        "worktreePath": worktree_path,
+        "createdAt": ws.created_at,
+        "updatedAt": ws.updated_at,
+        "lastActivity": ws.last_activity,
+        "tags": ws.tags,
+    })
 }
 
 /// The route `app.complete` runs on (§5.60 "explicit provider routing").

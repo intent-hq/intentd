@@ -24,7 +24,7 @@ fn wait() -> Duration {
 /// Polls fast, so a test waits on the runner, not its sleep.
 fn fast() -> JobLimits {
     JobLimits {
-        tenant_cap: 2,
+        caps: crate::jobs::JobCaps::all(2),
         poll_min: Duration::from_millis(10),
         poll_max: Duration::from_millis(50),
         stop_grace: Duration::from_secs(5),

@@ -272,6 +272,8 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
         ("app.storage.list", json!({})),
         ("app.storage.set", json!({ "key": "k", "value": 1 })),
         ("app.uninstall", json!({ "appId": "a1" })),
+        ("app.workspaces.get", json!({ "workspaceId": ws })),
+        ("app.workspaces.list", json!({})),
         ("debug.sampleStacks", json!({ "durationMs": 1 })),
         (
             "desktop.getState",

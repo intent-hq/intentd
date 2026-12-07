@@ -219,31 +219,13 @@ async fn wss_rpc(ws: &mut TlsWs, method: &str, params: Value) -> Value {
     v["result"].clone()
 }
 
-/// `hook.runNow`, retried while the scheduler task is not registered yet.
-///
-/// `hook_schedule_op` emits `hook:scheduled` BEFORE `spawn_hook_task` registers
-/// the hook's control channel, so a `runNow` sent the instant that event lands
-/// can beat registration and come back `Internal("... has no live scheduler
-/// task")`. The window is a few statements wide server-side against a full WSS
-/// round trip client-side, but a loaded CI runner can hit it — retry that one
-/// error shape instead of failing the run.
+/// `hook.runNow` over WSS. The hook's job row is written in the same
+/// transaction as the hook, before `hook:scheduled` is emitted, so a `runNow`
+/// sent the instant that event lands finds it.
 async fn wss_hook_run_now(ws: &mut TlsWs, params: Value) -> Value {
-    let deadline = tokio::time::Instant::now() + common::test_timeout(Duration::from_secs(30));
-    loop {
-        let v = wss_rpc_envelope(ws, "hook.runNow", params.clone()).await;
-        let racing = v["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("no live scheduler task"));
-        if !racing {
-            assert!(v.get("error").is_none(), "rpc hook.runNow errored: {v}");
-            return v["result"].clone();
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "hook.runNow never saw a live scheduler task: {v}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let v = wss_rpc_envelope(ws, "hook.runNow", params).await;
+    assert!(v.get("error").is_none(), "rpc hook.runNow errored: {v}");
+    v["result"].clone()
 }
 
 /// Read one `events.event` payload from a subscriber connection, bounded by

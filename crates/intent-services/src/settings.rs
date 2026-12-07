@@ -3013,6 +3013,13 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "remoteAgents",
             true,
         ),
+        string(
+            "remoteAgents.workDir",
+            "Runner work directory",
+            "Base directory for remote agent checkouts and workspace homes when this machine runs work for another host (empty uses ~/.intentd/w; INTENTD_EXECUTOR_WORK_DIR overrides; must not overlap the local workspaces directory)",
+            "remoteAgents",
+            Some(""),
+        ),
         enumerated(
             "daemon.mode",
             "Daemon mode",
@@ -3038,6 +3045,19 @@ pub(crate) fn worktrees_location(settings: &SettingsFile) -> String {
         .worktrees_location
         .clone()
         .unwrap_or_default()
+}
+
+/// The effective `remoteAgents.workDir` (empty/unset = `None`) — base directory
+/// for remote agent checkouts and workspace homes when this machine acts as a
+/// runner.
+#[must_use]
+pub(crate) fn remote_agents_work_dir(settings: &SettingsFile) -> Option<&str> {
+    settings
+        .remote_agents
+        .work_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 /// The effective `agents.maxConcurrent` setting: a positive integer sets an
@@ -5124,6 +5144,7 @@ mod tests {
             "linear.token",
             "remoteAgents.permission",
             "remoteAgents.allowHomes",
+            "remoteAgents.workDir",
             "daemon.mode",
             "agents.permissionPolicy",
         ] {
@@ -8722,6 +8743,7 @@ mod tests {
         for (path, category, default) in [
             ("remoteAgents.permission", "remoteAgents", json!("allowAll")),
             ("remoteAgents.allowHomes", "remoteAgents", json!(true)),
+            ("remoteAgents.workDir", "remoteAgents", json!("")),
             ("daemon.mode", "daemon", json!("regular")),
         ] {
             let def = find_definition(path).unwrap_or_else(|| panic!("{path} missing"));
@@ -8799,6 +8821,127 @@ mod tests {
         assert!(matches!(err, Error::InvalidParams(_)), "{err}");
         let reset = svc.reset("remoteAgents.permission").await.expect("reset");
         assert_eq!(reset["value"], json!("allowAll"));
+
+        // `remoteAgents.workDir` validation: absolute paths accepted, relative
+        // paths rejected, and overlap with `workspace.worktreesLocation` is
+        // refused symmetrically in both directions.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_dir = dir.path().join("workspaces");
+        let runner_dir = dir.path().join("runner");
+        let nested_runner = ws_dir.join("runner");
+        let nested_ws = runner_dir.join("ws");
+
+        let rel_err = svc
+            .update(&json!([{ "path": "remoteAgents.workDir", "value": "relative/runner" }]))
+            .await
+            .expect_err("relative workDir must fail");
+        assert!(matches!(rel_err, Error::InvalidParams(_)), "{rel_err:?}");
+
+        svc.update(&json!([
+            { "path": "workspace.worktreesLocation", "value": ws_dir.to_string_lossy() },
+            { "path": "remoteAgents.workDir", "value": runner_dir.to_string_lossy() },
+        ]))
+        .await
+        .expect("disjoint sibling directories succeed");
+        assert_eq!(
+            remote_agents_work_dir(&registry.snapshot().effective),
+            Some(runner_dir.to_string_lossy().as_ref())
+        );
+
+        for overlapping in [&ws_dir, &nested_runner, dir.path()] {
+            let err = svc
+                .update(&json!([{
+                    "path": "remoteAgents.workDir",
+                    "value": overlapping.to_string_lossy(),
+                }]))
+                .await
+                .expect_err("overlapping remoteAgents.workDir must be rejected");
+            assert!(
+                matches!(err, Error::InvalidParams(_)) && err.to_string().contains("overlap"),
+                "{err:?}"
+            );
+        }
+
+        for overlapping in [&runner_dir, &nested_ws, dir.path()] {
+            let err = svc
+                .update(&json!([{
+                    "path": "workspace.worktreesLocation",
+                    "value": overlapping.to_string_lossy(),
+                }]))
+                .await
+                .expect_err("overlapping workspace.worktreesLocation must be rejected");
+            assert!(
+                matches!(err, Error::InvalidParams(_)) && err.to_string().contains("overlap"),
+                "{err:?}"
+            );
+        }
+
+        svc.update(&json!([{ "path": "remoteAgents.workDir", "value": "" }]))
+            .await
+            .expect("clear workDir");
+        assert_eq!(remote_agents_work_dir(&registry.snapshot().effective), None);
+
+        // Live config reload rejects invalid or overlapping `remoteAgents.workDir`
+        // and preserves last-good.
+        let bad_rel_toml = "[remoteAgents]\nworkDir = \"relative/reload\"\n";
+        assert!(
+            registry.reload(bad_rel_toml).is_err(),
+            "reload must reject relative workDir"
+        );
+        let overlap_toml = format!(
+            "[workspace]\nworktreesLocation = \"{}\"\n[remoteAgents]\nworkDir = \"{}\"\n",
+            ws_dir.display(),
+            ws_dir.display()
+        );
+        assert!(
+            registry.reload(&overlap_toml).is_err(),
+            "reload must reject overlapping workDir"
+        );
+
+        // Pinning `workspaces.root` must NOT mask an overlap between
+        // `remoteAgents.workDir` and an explicitly configured `workspace.worktreesLocation`.
+        svc.update(
+            &json!([{ "path": "remoteAgents.workDir", "value": runner_dir.to_string_lossy() }]),
+        )
+        .await
+        .expect("set runner_dir");
+        registry
+            .pin(
+                "workspaces.root",
+                json!(dir.path().join("pinned-ws").to_string_lossy()),
+                "INTENTD_WORKSPACES_DIR",
+            )
+            .expect("pin workspaces.root");
+        let latent_overlap = svc
+            .update(&json!([{
+                "path": "workspace.worktreesLocation",
+                "value": runner_dir.to_string_lossy(),
+            }]))
+            .await
+            .expect_err("latent overlap with pinned workspaces.root must be rejected");
+        assert!(
+            matches!(latent_overlap, Error::InvalidParams(_))
+                && latent_overlap.to_string().contains("overlap"),
+            "{latent_overlap:?}"
+        );
+
+        registry
+            .pin(
+                "remoteAgents.workDir",
+                json!(runner_dir.to_string_lossy()),
+                "INTENTD_EXECUTOR_WORK_DIR",
+            )
+            .expect("pin workDir");
+        let pin_err = svc
+            .update(&json!([{ "path": "remoteAgents.workDir", "value": "" }]))
+            .await
+            .expect_err("pinned workDir must reject updates");
+        assert!(
+            matches!(pin_err, Error::InvalidParams(_))
+                && pin_err.to_string().contains("INTENTD_EXECUTOR_WORK_DIR"),
+            "{pin_err:?}"
+        );
+
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&config_path);
     }

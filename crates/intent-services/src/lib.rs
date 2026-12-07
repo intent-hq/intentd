@@ -70,6 +70,7 @@ mod agent_locks;
 mod agent_rpc;
 mod agent_rpc_backends;
 pub(crate) mod app_ops;
+mod remote_artifacts;
 #[cfg(windows)]
 mod win_thread;
 pub use agent_rpc::RPC_CALL_PROPOSAL_KIND;
@@ -137,6 +138,7 @@ mod clone_ops;
 pub mod codex_diagnostics;
 mod codex_session_title;
 mod complete_ops;
+mod completion_lag;
 #[cfg(test)]
 mod conditional_write_precedence_tests;
 mod config_watcher;
@@ -161,6 +163,7 @@ mod executor_link;
 pub mod feature_api;
 mod feature_ports;
 mod file_ops;
+mod forge_budget;
 mod git_diff_singleflight;
 mod git_ops;
 mod git_status_cache;
@@ -420,8 +423,9 @@ pub use settings::{
     tool_payload_retention_days, workload_memory_ceiling, InMemorySecretStore, SecretStore,
 };
 pub use settings_registry::{
-    SettingOrigin, SettingsDocumentStore, SettingsRegistry, SettingsSnapshot, SettingsWrite,
-    StoredSettings, WsApiPortPolicy,
+    resolve_runner_work_dir, try_runner_work_dir, RunnerWorkDirChangeGuard, SettingOrigin,
+    SettingsDocumentStore, SettingsRegistry, SettingsSnapshot, SettingsWrite, StoredSettings,
+    WsApiPortPolicy,
 };
 pub(crate) use settings_registry::{SettingsChanged, KNOWN_PATHS};
 
@@ -1733,6 +1737,11 @@ pub struct Services {
     /// Wakes the monitor loop for an immediate due-sweep when the feed marks
     /// a PR changed. Shared across clones.
     pr_monitor_kick: ProcessLocal<Arc<tokio::sync::Notify>>,
+    /// Wakes this process's job runner for a pass now, after a write made a
+    /// job due ([`Services::wake_job`], [`Services::pull_job_due`]). Another
+    /// process's runner sees the row within its `poll_max`. Shared across
+    /// clones.
+    job_wake: ProcessLocal<Arc<tokio::sync::Notify>>,
     /// The shared PR cache: every PR read's memory of its last full forge
     /// read (PR record, shared snapshot, change fingerprint), so the
     /// monitor sweep reuses the previous sub-fetches while the fingerprint
@@ -2613,6 +2622,7 @@ impl Services {
                 "pr_monitor_kick",
                 Arc::new(tokio::sync::Notify::new()),
             ),
+            job_wake: ProcessLocal::new("job_wake", Arc::new(tokio::sync::Notify::new())),
             pr_cache: ProcessLocal::new("pr_cache", Arc::new(Mutex::new(HashMap::new()))),
             automatic_pr_refresh: ProcessLocal::new(
                 "automatic_pr_refresh",
@@ -4938,10 +4948,13 @@ impl Services {
 
     /// Load every store-backed list aggregate in a constant number of
     /// statements, each scoped to `workspace_ids` (one page), then pre-fold
-    /// the PR and legacy-question projections.
+    /// the PR and legacy-question projections. `pr_monitor_workspace_ids`
+    /// excludes retired workspaces so `workspace.list` / `workspace.subscribe`
+    /// never read `pr_monitor` rows for retired workspaces.
     async fn workspace_aggregate_snapshot(
         &self,
         workspace_ids: &[WorkspaceId],
+        pr_monitor_workspace_ids: &[WorkspaceId],
     ) -> WorkspaceAggregateSnapshot {
         let (max_note_updated_at, task_stats, sessions, unread) = tokio::join!(
             self.store.max_note_updated_at_by_workspace(workspace_ids),
@@ -4955,7 +4968,7 @@ impl Services {
             self.store
                 .workspaces_with_active_hooks_or_script_monitors(workspace_ids),
             self.store
-                .load_pr_monitor_reads_by_workspaces(workspace_ids),
+                .load_pr_monitor_reads_by_workspaces(pr_monitor_workspace_ids),
             self.store
                 .list_legacy_question_tail_candidates_by_workspace(workspace_ids),
             self.store.list_workspace_git_roots_with_prs(workspace_ids),
@@ -8948,7 +8961,9 @@ impl Services {
     /// a completion watch for that child (the same `agent_send_message_op`
     /// path reportToParent uses), removing the watch after delivery.
     /// `after_all` delegation-group watches (`group_id` = Some) are left in place for
-    /// AS-4. No-op-safe when no event bus is wired. Returns the task handle so the
+    /// AS-4. When the broadcast ring drops events under this loop, the dropped
+    /// completions are replayed from the event log ([`completion_lag`]).
+    /// No-op-safe when no event bus is wired. Returns the task handle so the
     /// composition root can hold it for the process lifetime.
     pub fn spawn_completion_delivery_loop(&self) -> tokio::task::JoinHandle<()> {
         let Some(bus) = self.event_bus.clone() else {
@@ -8961,18 +8976,42 @@ impl Services {
                 // Span every workspace (workspace_id = None) and deliver each matched
                 // event immediately (batch_window = None) so wakes are never coalesced.
                 let filter = SubscriptionFilter {
-                    event_types: vec![
-                        AGENT_IDLE.to_string(),
-                        AGENT_FAILED.to_string(),
-                        AGENT_DELETED.to_string(),
-                        AGENT_RETIRED.to_string(),
-                    ],
+                    event_types: completion_lag::COMPLETION_EVENT_TYPES
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
                     ..Default::default()
                 };
                 let mut sub = bus.subscribe(filter);
-                while let Some(events) = sub.recv().await {
-                    for event in events {
-                        services.handle_completion_event(&event).await;
+                // Stamped after subscribing: a completion published before
+                // this point never reaches the subscription and belongs to
+                // startup recovery, so the replay window must not reach it.
+                let mut lag = completion_lag::CompletionLagState::new(now_iso());
+                while let Some(delivery) = sub.recv_delivery().await {
+                    match delivery {
+                        Delivery::Batch(events) => {
+                            for event in events {
+                                if lag.first_sighting(&event) {
+                                    services.handle_completion_event(&event).await;
+                                }
+                            }
+                        }
+                        // The ring dropped events at this point. Completions
+                        // are logged before broadcast: replay the ones this
+                        // loop has not handled. The lag state also skips the
+                        // live copies of replayed rows still queued behind
+                        // this marker.
+                        Delivery::Lagged(skipped) => {
+                            tracing::warn!(skipped, "completion delivery loop lagged; replaying completions from the event log");
+                            let events = services.completion_events_for_replay(&lag).await;
+                            lag.replay_read_at(now_iso());
+                            for event in events {
+                                if lag.first_replay_sighting(&event) {
+                                    services.handle_completion_event(&event).await;
+                                }
+                            }
+                        }
+                        Delivery::Fence(_) | Delivery::Monitor(_) | Delivery::HistoryChanged => {}
                     }
                 }
             })
@@ -9279,7 +9318,14 @@ impl Services {
         let started = std::time::Instant::now();
         let count = list.len();
         let workspace_ids: Vec<_> = list.iter().map(|ws| ws.id.clone()).collect();
-        let mut snapshot = self.workspace_aggregate_snapshot(&workspace_ids).await;
+        let pr_monitor_workspace_ids: Vec<_> = list
+            .iter()
+            .filter(|ws| !ws.is_retired())
+            .map(|ws| ws.id.clone())
+            .collect();
+        let mut snapshot = self
+            .workspace_aggregate_snapshot(&workspace_ids, &pr_monitor_workspace_ids)
+            .await;
         for ws in list.iter_mut() {
             self.enrich_workspace_from_snapshot(ws, &snapshot, full)
                 .await;
@@ -23301,6 +23347,23 @@ impl WorkspaceApi for Services {
         Box::pin(self.file_pull_here(workspace_id, caller_agent_id, from_agent_id, path, to))
     }
 
+    fn file_publish(
+        &self,
+        workspace_id: WorkspaceId,
+        caller_agent_id: Option<AgentId>,
+        path: String,
+        original_name: Option<String>,
+        mime_type: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.file_publish_here(
+            workspace_id,
+            caller_agent_id,
+            path,
+            original_name,
+            mime_type,
+        ))
+    }
+
     fn primitive_add_reference(
         &self,
         workspace_id: WorkspaceId,
@@ -27765,6 +27828,18 @@ impl WorkspaceApi for Services {
             if let Some(content) = input.content.as_deref() {
                 note_ops::reject_numbered_read_presentation(content)?;
             }
+            let rewritten_content = match input.content {
+                Some(content) => Some(
+                    services
+                        .rewrite_remote_artifact_links_in_text(
+                            &workspace_id,
+                            caller_agent_id.as_ref(),
+                            content,
+                        )
+                        .await,
+                ),
+                None => None,
+            };
             let ws_scope = workspace_id.0.clone();
             let op_store = store.clone();
             let inflight = Arc::clone(&services.idempotency_inflight);
@@ -27781,7 +27856,7 @@ impl WorkspaceApi for Services {
                         id: NoteId::new(),
                         workspace_id,
                         title: input.title,
-                        content: new_note_content(input.content),
+                        content: new_note_content(rewritten_content),
                         content_type: ContentType::Markdown,
                         tags: input.tags.unwrap_or_default(),
                         is_pinned: false,
@@ -28050,16 +28125,68 @@ impl WorkspaceApi for Services {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
             note_ops::reject_numbered_read_presentation(&input.content)?;
+            let remote_agent = services
+                .auto_transfer_remote_agent(&workspace_id, caller_agent_id.as_ref())
+                .await;
+            let mut transfer_session = remote_agent.as_ref().map(|agent_id| {
+                crate::remote_artifacts::TransferSession::new(&services, &workspace_id, agent_id)
+            });
+            let precomputed = if let Some(session) = transfer_session.as_mut() {
+                if let Ok(snapshot) = fetch_note_peer(&store, &workspace_id, &note_id).await {
+                    if let Ok((raw_incoming, position)) = note_ops::apply_add(
+                        &snapshot.content,
+                        &input.content,
+                        input.heading.as_deref(),
+                        input.position.as_deref(),
+                    ) {
+                        let rewritten = session
+                            .rewrite_note_edit(&snapshot.content, &raw_incoming)
+                            .await;
+                        let added_length = crate::remote_artifacts::adjusted_char_len(
+                            input.content.chars().count(),
+                            raw_incoming.chars().count(),
+                            rewritten.chars().count(),
+                        );
+                        Some((snapshot.rev, rewritten, position, added_length))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // Resolved before taking the lane: it does not depend on the note.
             let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let (incoming, position) = note_ops::apply_add(
-                &note.content,
-                &input.content,
-                input.heading.as_deref(),
-                input.position.as_deref(),
-            )?;
+            let (incoming, position, added_length) = match precomputed {
+                Some((rev, rewritten, position, added_length)) if rev == note.rev => {
+                    (rewritten, position, added_length)
+                }
+                _ => {
+                    let (raw_incoming, position) = note_ops::apply_add(
+                        &note.content,
+                        &input.content,
+                        input.heading.as_deref(),
+                        input.position.as_deref(),
+                    )?;
+                    if let Some(session) = transfer_session.as_mut() {
+                        let rewritten = session
+                            .rewrite_note_edit(&note.content, &raw_incoming)
+                            .await;
+                        let added_length = crate::remote_artifacts::adjusted_char_len(
+                            input.content.chars().count(),
+                            raw_incoming.chars().count(),
+                            rewritten.chars().count(),
+                        );
+                        (rewritten, position, added_length)
+                    } else {
+                        (raw_incoming, position, input.content.chars().count())
+                    }
+                }
+            };
             let read_rev = note.rev;
             let MergedContentWrite {
                 note,
@@ -28115,7 +28242,7 @@ impl WorkspaceApi for Services {
             Ok(NoteAddResult {
                 ok: true,
                 note_id: note.id,
-                added_length: input.content.chars().count(),
+                added_length,
                 total_length,
                 position,
                 old_content,
@@ -28147,12 +28274,74 @@ impl WorkspaceApi for Services {
                 ));
             }
             note_ops::reject_numbered_read_presentation(&input.new)?;
+            let remote_agent = services
+                .auto_transfer_remote_agent(&workspace_id, caller_agent_id.as_ref())
+                .await;
+            let mut transfer_session = remote_agent.as_ref().map(|agent_id| {
+                crate::remote_artifacts::TransferSession::new(&services, &workspace_id, agent_id)
+            });
+            let precomputed = if let Some(session) = transfer_session.as_mut() {
+                if let Ok(snapshot) = fetch_note_peer(&store, &workspace_id, &note_id).await {
+                    if let Ok((raw_incoming, match_position, was_empty)) =
+                        note_ops::apply_edit(&snapshot.content, &input.old, &input.new)
+                    {
+                        let rewritten = session
+                            .rewrite_note_edit(&snapshot.content, &raw_incoming)
+                            .await;
+                        let new_text_length = crate::remote_artifacts::adjusted_char_len(
+                            input.new.chars().count(),
+                            raw_incoming.chars().count(),
+                            rewritten.chars().count(),
+                        );
+                        Some((
+                            snapshot.rev,
+                            rewritten,
+                            match_position,
+                            was_empty,
+                            new_text_length,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // Resolved before taking the lane: it does not depend on the note.
             let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let (incoming, match_position, was_empty) =
-                note_ops::apply_edit(&note.content, &input.old, &input.new)?;
+            let (incoming, match_position, was_empty, new_text_length) = match precomputed {
+                Some((rev, rewritten, match_position, was_empty, new_text_length))
+                    if rev == note.rev =>
+                {
+                    (rewritten, match_position, was_empty, new_text_length)
+                }
+                _ => {
+                    let (raw_incoming, match_position, was_empty) =
+                        note_ops::apply_edit(&note.content, &input.old, &input.new)?;
+                    if let Some(session) = transfer_session.as_mut() {
+                        let rewritten = session
+                            .rewrite_note_edit(&note.content, &raw_incoming)
+                            .await;
+                        let new_text_length = crate::remote_artifacts::adjusted_char_len(
+                            input.new.chars().count(),
+                            raw_incoming.chars().count(),
+                            rewritten.chars().count(),
+                        );
+                        (rewritten, match_position, was_empty, new_text_length)
+                    } else {
+                        (
+                            raw_incoming,
+                            match_position,
+                            was_empty,
+                            input.new.chars().count(),
+                        )
+                    }
+                }
+            };
             let read_rev = note.rev;
             let MergedContentWrite {
                 note,
@@ -28212,7 +28401,7 @@ impl WorkspaceApi for Services {
                 } else {
                     input.old.chars().count()
                 },
-                new_text_length: input.new.chars().count(),
+                new_text_length,
                 match_position,
                 old_content,
                 new_content: final_content,
@@ -28238,12 +28427,55 @@ impl WorkspaceApi for Services {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
             note_ops::reject_numbered_read_presentation(&input.content)?;
+            let remote_agent = services
+                .auto_transfer_remote_agent(&workspace_id, caller_agent_id.as_ref())
+                .await;
+            let mut transfer_session = remote_agent.as_ref().map(|agent_id| {
+                crate::remote_artifacts::TransferSession::new(&services, &workspace_id, agent_id)
+            });
+            let precomputed = if let Some(session) = transfer_session.as_mut() {
+                if let Ok(snapshot) = fetch_note_peer(&store, &workspace_id, &note_id).await {
+                    if let Ok(raw_incoming) = note_ops::apply_edit_lines(
+                        &snapshot.content,
+                        input.start,
+                        input.end,
+                        &input.content,
+                    ) {
+                        let rewritten = session
+                            .rewrite_note_edit(&snapshot.content, &raw_incoming)
+                            .await;
+                        Some((snapshot.rev, rewritten))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // Resolved before taking the lane: it does not depend on the note.
             let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let incoming =
-                note_ops::apply_edit_lines(&note.content, input.start, input.end, &input.content)?;
+            let incoming = match precomputed {
+                Some((rev, rewritten)) if rev == note.rev => rewritten,
+                _ => {
+                    let raw_incoming = note_ops::apply_edit_lines(
+                        &note.content,
+                        input.start,
+                        input.end,
+                        &input.content,
+                    )?;
+                    if let Some(session) = transfer_session.as_mut() {
+                        session
+                            .rewrite_note_edit(&note.content, &raw_incoming)
+                            .await
+                    } else {
+                        raw_incoming
+                    }
+                }
+            };
             let read_rev = note.rev;
             let MergedContentWrite {
                 note,
@@ -28579,21 +28811,30 @@ impl WorkspaceApi for Services {
             let asset_id = note_ops::parse_asset_id(&asset)?;
             let root = assets_root
                 .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
-            let path = note_ops::resolve_asset_path(&root, &workspace_id.0, &asset_id)?;
-            let bytes = std::fs::read(&path)
-                .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-            let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            // Asset sizes are far below 2^53 (loss-free in f64); the rounded
-            // KiB count fits i64, and the float→int cast saturates anyway.
-            #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-            let size_kb = ((data.len() as f64) / 1024.0).round() as i64;
-            let mime_type = note_ops::mime_from_extension(&asset_id);
-            Ok(ReadAssetResult {
-                asset_id,
-                mime_type,
-                data,
-                size_kb,
+            let ws_id = workspace_id.0;
+            tokio::task::spawn_blocking(move || -> Result<ReadAssetResult> {
+                let path = note_ops::resolve_asset_path(&root, &ws_id, &asset_id)?;
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                // Asset sizes are far below 2^53 (loss-free in f64); the rounded
+                // KiB count fits i64, and the float→int cast saturates anyway.
+                #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                let size_kb = ((data.len() as f64) / 1024.0).round() as i64;
+                let meta = note_ops::read_asset_metadata(&path, &asset_id);
+                let mime_type = meta
+                    .mime_type
+                    .unwrap_or_else(|| note_ops::mime_from_extension(&asset_id));
+                Ok(ReadAssetResult {
+                    asset_id,
+                    mime_type,
+                    data,
+                    size_kb,
+                    original_name: meta.original_name,
+                })
             })
+            .await
+            .map_err(|e| Error::Internal(format!("note.readAsset task failed: {e}")))?
         })
     }
 
@@ -28611,18 +28852,52 @@ impl WorkspaceApi for Services {
             let asset_id = note_ops::parse_asset_id(&asset)?;
             let root = assets_root
                 .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
-            let path = note_ops::resolve_asset_path(&root, &workspace_id.0, &asset_id)?;
-            let mime_type = note_ops::mime_from_extension(&asset_id);
-            let mut window = tokio::task::spawn_blocking(move || {
-                let bytes = std::fs::read(&path)
+            let ws_id = workspace_id.0;
+            tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
+                use std::io::{Read as _, Seek as _};
+
+                let path = note_ops::resolve_asset_path(&root, &ws_id, &asset_id)?;
+                let meta = note_ops::read_asset_metadata(&path, &asset_id);
+                let mime_type = meta
+                    .mime_type
+                    .unwrap_or_else(|| note_ops::mime_from_extension(&asset_id));
+                let md = std::fs::metadata(&path)
                     .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-                file_ops::window_bytes(&bytes, offset, length)
+                if md.is_dir() {
+                    return Err(Error::InvalidParams(format!(
+                        "asset is a directory: {asset_id}"
+                    )));
+                }
+                let size = md.len();
+                let len = if offset >= size {
+                    0
+                } else {
+                    usize::try_from((size - offset).min(length)).expect("value fits in usize")
+                };
+                let mut buf = vec![0u8; len];
+                if len > 0 {
+                    let mut file = std::fs::File::open(&path)
+                        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                    file.seek(std::io::SeekFrom::Start(offset))
+                        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                    file.read_exact(&mut buf)
+                        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                }
+                let content = base64::engine::general_purpose::STANDARD.encode(&buf);
+                let mut window = serde_json::json!({
+                    "content": content,
+                    "bytesRead": len,
+                    "size": size,
+                    "assetId": asset_id,
+                    "mimeType": mime_type,
+                });
+                if let Some(name) = meta.original_name {
+                    window["originalName"] = serde_json::Value::String(name);
+                }
+                Ok(window)
             })
             .await
-            .map_err(|e| Error::Internal(format!("note.readAssetChunk task failed: {e}")))??;
-            window["assetId"] = serde_json::Value::String(asset_id);
-            window["mimeType"] = serde_json::Value::String(mime_type);
-            Ok(window)
+            .map_err(|e| Error::Internal(format!("note.readAssetChunk task failed: {e}")))?
         })
     }
 

@@ -9928,6 +9928,32 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// MCP `ws.file.publish` backing op: copy a regular file at `path` from
+    /// the calling agent's checkout (pulling via `checkoutRead` when the
+    /// caller is a remote agent) into the workspace's durable asset store,
+    /// returning `{ assetId, url, originalName, mimeType, size, markdownLink }`.
+    fn file_publish(
+        &self,
+        workspace_id: WorkspaceId,
+        caller_agent_id: Option<AgentId>,
+        path: String,
+        original_name: Option<String>,
+        mime_type: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (
+            workspace_id,
+            caller_agent_id,
+            path,
+            original_name,
+            mime_type,
+        );
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::file_publish not implemented".to_string(),
+            ))
+        })
+    }
+
     // ------------------------------------------------------------------------
     // primitive.* — append a fenced ```ws-block:<type>``` JSON primitive to a
     // note. Each returns `{ ok: true, primitiveId, noteId, content }` where

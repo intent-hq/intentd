@@ -576,6 +576,7 @@ REQUIRED_TEST_STEPS = {
     # Post-merge only (push); see the `windows` job.
     ("windows", "Headless workspace setup (Windows runtime)"): 2,
     ("windows", "Codex diagnostic process ownership (Windows runtime)"): 1,
+    ("windows", "SQLite opens on a plain path (Windows runtime)"): 1,
     ("build", "Codex focused diagnostics (macOS runtime)"): 2,
     ("coverage-e2e", "Run e2e coverage"): 1,
     ("coverage-all", "Run combined coverage"): 1,
@@ -1033,6 +1034,7 @@ NAMED_TEST_STEPS = {
     ("build", "Retained capability gate fixture (macOS runtime)"): 3,
     ("windows", "Headless workspace setup (Windows runtime)"): 3,
     ("windows", "Codex diagnostic process ownership (Windows runtime)"): 3,
+    ("windows", "SQLite opens on a plain path (Windows runtime)"): 3,
     ("store-postgres", "Postgres backend tests"): 4,
 }
 

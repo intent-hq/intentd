@@ -832,10 +832,10 @@ impl TransferImportExt for Services {
             });
         let hooks = self
             .feature_runtime()
-            .rehydrate_hooks(self)
+            .reconcile_hook_jobs(self)
             .await
             .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "post-import hook rehydration failed");
+                tracing::warn!(error = %e, "post-import hook job reconcile failed");
                 0
             });
         let pr_monitors = self.rehydrate_pr_monitors().await.unwrap_or_else(|e| {
@@ -1404,6 +1404,18 @@ fn transform_rows(
             "interrupted_agent" => {
                 existing_interrupted = objects;
                 continue;
+            }
+            "hook" => {
+                // The owner-wake outbox is the source daemon's delivery
+                // state: that daemon may still deliver those wakes, so an
+                // imported hook starts with none. Archives exported before
+                // the column existed lack it and keep NULL.
+                for object in &mut objects {
+                    let map = expect_object(&table, object)?;
+                    if map.contains_key("pending_wake") {
+                        map.insert("pending_wake".into(), serde_json::Value::Null);
+                    }
+                }
             }
             "workspace" => {
                 for object in &mut objects {
@@ -2378,7 +2390,8 @@ mod tests {
         );
     }
 
-    /// Untouched tables (notes, hooks, monitors…) pass through verbatim.
+    /// Untouched tables (notes, monitors…) and hook rows without an outbox
+    /// pass through verbatim.
     #[test]
     fn transform_passes_other_tables_through() {
         let row = serde_json::json!({
@@ -2386,6 +2399,20 @@ mod tests {
             "code": "return { dispatch: false }", "state": "scheduled"
         });
         let outcome = transform_one("hook", row.clone());
+        assert_eq!(find(&outcome, "hook")[0], row);
+    }
+
+    /// An imported hook starts with an empty owner-wake outbox: the source
+    /// daemon's undelivered wakes stay its own.
+    #[test]
+    fn transform_clears_the_hook_wake_outbox() {
+        let mut row = serde_json::json!({
+            "hook_id": "h-1", "workspace_id": "ws-import",
+            "code": "return { dispatch: false }", "state": "scheduled",
+            "pending_wake": "[{\"id\":\"hook-wake:h-1:1\"}]"
+        });
+        let outcome = transform_one("hook", row.clone());
+        row["pending_wake"] = serde_json::Value::Null;
         assert_eq!(find(&outcome, "hook")[0], row);
     }
 

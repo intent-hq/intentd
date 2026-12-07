@@ -46,7 +46,7 @@ fn run_id() -> String {
 
 fn fast() -> JobLimits {
     JobLimits {
-        tenant_cap: 2,
+        caps: intent_services::jobs::JobCaps::all(2),
         poll_min: Duration::from_millis(10),
         poll_max: Duration::from_millis(50),
         stop_grace: Duration::from_secs(5),
@@ -672,4 +672,96 @@ async fn an_auto_retire_that_lost_its_job_lease_purges_nothing() {
         "the purge failed with LeaseLost and the sweep stopped there: {lost:?}"
     );
     runner.abort();
+}
+
+/// Logs the kind of each run; a `test.backlog` run holds its place until
+/// `release` fires.
+struct Fair {
+    spec: JobSpec,
+    log: Arc<Mutex<Vec<String>>>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl JobHandler for Fair {
+    fn spec(&self) -> JobSpec {
+        self.spec.clone()
+    }
+
+    fn run(&self, ctx: JobContext) -> JobFuture {
+        let kind = ctx.run().kind.clone();
+        self.log.lock().unwrap().push(kind.clone());
+        let release = Arc::clone(&self.release);
+        Box::pin(async move {
+            if kind == "test.backlog" {
+                release.notified().await;
+            }
+            Result::Ok(JobNext::Period)
+        })
+    }
+}
+
+/// On Postgres, with two runners on two handles: 200 due rows of one forge
+/// kind hide neither a hook (its own class) nor a second forge kind (its own
+/// page); the backlog runs only in the forge class's two places across both
+/// processes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kind_backlog_does_not_hide_other_kinds() {
+    use intent_services::jobs::JobClass;
+    let Some(pool) = pool().await else { return };
+    let tenant = format!("job-runner-{}", run_id());
+    let a = Services::new_isolated(open_as_process(&pool, &tenant, "process-a").await);
+    let b = Services::new_isolated(open_as_process(&pool, &tenant, "process-b").await);
+    for n in 0..200 {
+        a.store()
+            .ensure_keyed_job(
+                "test.backlog",
+                &format!("k{n:03}"),
+                Duration::ZERO,
+                Some(HOUR),
+            )
+            .await
+            .unwrap();
+    }
+    for kind in ["test.forge-other", "test.hook"] {
+        a.store()
+            .ensure_keyed_job(kind, "x", Duration::ZERO, Some(HOUR))
+            .await
+            .unwrap();
+    }
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let handlers = || -> Vec<Arc<dyn JobHandler>> {
+        [
+            ("test.backlog", JobClass::Forge),
+            ("test.forge-other", JobClass::Forge),
+            ("test.hook", JobClass::Hook),
+        ]
+        .into_iter()
+        .map(|(kind, class)| -> Arc<dyn JobHandler> {
+            Arc::new(Fair {
+                spec: JobSpec::keyed(kind, class),
+                log: Arc::clone(&log),
+                release: Arc::clone(&release),
+            })
+        })
+        .collect()
+    };
+    let limits = JobLimits {
+        poll_max: HOUR,
+        ..fast()
+    };
+    let runner_a = a.spawn_job_runner(handlers(), limits).unwrap();
+    let runner_b = b.spawn_job_runner(handlers(), limits).unwrap();
+    let count = |kind: &str| log.lock().unwrap().iter().filter(|k| *k == kind).count();
+    until("the hook and the other forge kind to run", || {
+        count("test.hook") == 1 && count("test.forge-other") == 1
+    })
+    .await;
+    assert!(
+        count("test.backlog") <= 2,
+        "the backlog runs only in the forge class's two places across both processes"
+    );
+    release.notify_waiters();
+    runner_a.abort();
+    runner_b.abort();
 }

@@ -137,14 +137,22 @@ mod draft_repo;
 mod event_repo;
 mod event_subscription_repo;
 mod executor_repo;
+mod forge_budget_repo;
+mod hook_job_repo;
 mod hook_repo;
 mod host_membership_repo;
 mod idempotency_repo;
 mod job_repo;
+mod keyed_job_repo;
+pub use forge_budget_repo::{
+    ForgeBudgetPolicy, ForgeBudgetStatus, ForgeGrant, ForgePauseChange, ForgeProbe,
+    FORGE_BUDGET_MAX_PAUSE, FORGE_BUDGET_MAX_WAIT, FORGE_PROBE_MAX_RESET,
+};
 pub use job_repo::{
     job_retry_delay, DueJob, JobResult, JobRun, JobSeed, JobState, JobStatus, JOB_DELAY_MAX,
     JOB_ERROR_MAX_BYTES, JOB_LEASE_SCOPE_PREFIX,
 };
+pub use keyed_job_repo::{JobCap, KeyedKind, KeyedKindSql, KeyedReconcile, KEYED_KINDS};
 mod identity_transition_repo;
 pub use idempotency_repo::{IdempotencyClaim, IdempotencyReservation, IDEMPOTENCY_CLAIM_TTL};
 mod known_repo_repo;
@@ -257,6 +265,9 @@ pub use discussion_agent_repo::DiscussionDelivery;
 pub use event_repo::{CommittedEvents, EventQuery, EventSeq, NewEvent, NoHandOff, TxEvents};
 pub use event_subscription_repo::PersistedEventSubscription;
 pub use executor_repo::ExecutorRevocation;
+pub use hook_job_repo::{
+    hook_job_schedule, HookPendingWakes, HOOK_JOB_FALLBACK_PERIOD, HOOK_JOB_KIND, HOOK_KEYED_KIND,
+};
 pub use hook_repo::ActiveHookMetadata;
 pub use host_membership_repo::{
     HostInviteJoinOutcome, HostJoinCredential, HostMemberRemoval, HostMembersSnapshot,
@@ -1006,6 +1017,19 @@ impl crate::SqliteStore {
         owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
         startup: Option<intent_core::startup::StartupStatus>,
     ) -> Result<Self> {
+        #[cfg(windows)]
+        if sqlite_file(db_path)
+            .as_os_str()
+            .to_string_lossy()
+            .starts_with(r"\\")
+        {
+            tracing::warn!(
+                path = %db_path.display(),
+                "SQLite opens the database on a path starting with \\\\, so it uses its \
+                 network-share locking, which can leave WAL read locks behind and pin the WAL \
+                 (intent-hq/intent#10613); a shorter plain data directory path avoids this"
+            );
+        }
         let wal_replay = replay_leftover_wal(db_path, owner.clone(), startup.as_ref()).await;
         let write_pool = match &owner {
             Some(_) => connect_write_owned(db_path, WRITE_ACQUIRE_TIMEOUT, owner.clone()).await?,
@@ -1898,6 +1922,16 @@ impl Drop for ShortBusyTimeoutGuard {
     }
 }
 
+/// The path to hand `SQLite` for `db_path`. On Windows, `canonicalize` returns
+/// a `\\?\C:\...` path, and `SQLite` treats any path starting with `\\` as a
+/// network share: all connections then take their `-shm` locks through one
+/// shared handle, where a read lock can leak and pin the WAL for good
+/// (intent-hq/intent#10613). Elsewhere, and for paths with no plain form,
+/// the path is unchanged.
+pub(crate) fn sqlite_file(db_path: &Path) -> &Path {
+    dunce::simplified(db_path)
+}
+
 /// How long a writer waits at `pool.acquire()` / `pool.begin()` for the
 /// single write connection before sqlx reports `PoolTimedOut`.
 const WRITE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1924,7 +1958,7 @@ async fn connect_write_owned(
     // Nor `create_if_missing`: a file missing here was removed after
     // `create_database_file`, and recreating it would skip `auto_vacuum`.
     let opts = SqliteConnectOptions::new()
-        .filename(db_path)
+        .filename(sqlite_file(db_path))
         .create_if_missing(false)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5));
@@ -2103,7 +2137,7 @@ async fn replay_leftover_wal_inner(
     let started = std::time::Instant::now();
     let opts = retain_owner(
         SqliteConnectOptions::new()
-            .filename(db_path)
+            .filename(sqlite_file(db_path))
             .create_if_missing(false)
             .busy_timeout(Duration::from_secs(5)),
         owner,
@@ -2208,7 +2242,7 @@ async fn create_database_file(
     }
     let opts = retain_owner(
         SqliteConnectOptions::new()
-            .filename(db_path)
+            .filename(sqlite_file(db_path))
             .create_if_missing(true)
             .busy_timeout(Duration::from_secs(5)),
         owner,
@@ -2275,7 +2309,7 @@ async fn connect_read_owned_timeout(
     acquire_timeout: Duration,
 ) -> Result<SqlitePool> {
     let opts = SqliteConnectOptions::new()
-        .filename(db_path)
+        .filename(sqlite_file(db_path))
         .create_if_missing(false)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5));

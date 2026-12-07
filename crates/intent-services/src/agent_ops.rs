@@ -882,6 +882,9 @@ mod shutdown_queue_tests;
 mod tests_stab28;
 
 #[cfg(test)]
+mod tests_lagged_completion;
+
+#[cfg(test)]
 mod tests_remote_launch;
 
 #[cfg(test)]
@@ -19336,6 +19339,17 @@ impl Services {
         };
         let workspace_id = &workspace_id;
         let _mutation = self.workspace_mutations.enter(workspace_id)?;
+        // A hook wake carries a deterministic id (its outbox entry,
+        // `hook-wake:<hook>:<n>`): its queue entry and message row take it,
+        // and a wake already queued or in the history is not delivered again
+        // (the outbox redelivers after a crash between the hook's state write
+        // and this delivery).
+        let hook_wake_id = crate::feature_ports::hook_wake_id(message_metadata);
+        if let Some(id) = &hook_wake_id {
+            if self.hook_wake_delivered(agent_id, id).await? {
+                return Ok(json!({ "success": true, "queued": false, "duplicate": true }));
+            }
+        }
         // A2A sender header (intent-hq/intent#3721, monorepo#1015): the wake front door — the
         // `agent.wakeOrCreate` context message carries the daemon-stamped
         // attribution, and this path persists/enqueues directly (it never
@@ -19389,8 +19403,9 @@ impl Services {
                     if let Some(park) = &self.wake_archived_park {
                         park.pause().await;
                     }
-                    let (queued, position) = self.enqueue_message(
+                    let (queued, position) = self.enqueue_message_with_id(
                         agent_id,
+                        hook_wake_id.clone(),
                         content.to_string(),
                         None,
                         None,
@@ -19443,8 +19458,9 @@ impl Services {
         // gate only parks affirmatively-retired sessions.
         match self.store.get_agent_session_retired_at(agent_id).await {
             Ok(Some(_)) => {
-                let (queued, position) = self.enqueue_message(
+                let (queued, position) = self.enqueue_message_with_id(
                     agent_id,
+                    hook_wake_id.clone(),
                     content.to_string(),
                     None,
                     None,
@@ -19499,8 +19515,9 @@ impl Services {
             // Fast enqueue branch: the manager is already draining a turn. The
             // metadata rides along on the queue entry so the drain re-persist
             // keeps the wake tag.
-            let (queued, position) = self.enqueue_message(
+            let (queued, position) = self.enqueue_message_with_id(
                 agent_id,
+                hook_wake_id.clone(),
                 content_owned,
                 None,
                 None,
@@ -19525,7 +19542,7 @@ impl Services {
             .store
             .append_agent_message_with_provenance(
                 agent_id,
-                &new_message_id(),
+                &hook_wake_id.clone().unwrap_or_else(new_message_id),
                 "user",
                 &blocks,
                 message_metadata,
@@ -19571,8 +19588,9 @@ impl Services {
                         agent_id.0
                     )));
                 }
-                let (queued, position) = self.enqueue_message(
+                let (queued, position) = self.enqueue_message_with_id(
                     agent_id,
+                    hook_wake_id.clone(),
                     content_owned,
                     None,
                     None,
@@ -19640,6 +19658,7 @@ impl Services {
     where
         F: Fn() -> Value,
     {
+        let hook_wake_id = crate::feature_ports::hook_wake_id(message_metadata);
         let blocks = json!([build_block()]);
         let created_at = now_iso();
         // Row-level metadata parity with the runtime branch (monorepo#1217).
@@ -19647,7 +19666,7 @@ impl Services {
             .store
             .append_agent_message_with_provenance(
                 agent_id,
-                &new_message_id(),
+                &hook_wake_id.clone().unwrap_or_else(new_message_id),
                 "user",
                 &blocks,
                 message_metadata,
@@ -19699,8 +19718,9 @@ impl Services {
                         agent_id.0
                     )));
                 }
-                let (queued, position) = self.enqueue_message(
+                let (queued, position) = self.enqueue_message_with_id(
                     agent_id,
+                    hook_wake_id.clone(),
                     content.to_string(),
                     None,
                     None,
@@ -19718,6 +19738,29 @@ impl Services {
                 Ok(result)
             }
         }
+    }
+
+    /// Whether hook wake `id` is already in `agent_id`'s live queue, popped
+    /// for a turn (draining), or in its message history.
+    async fn hook_wake_delivered(&self, agent_id: &AgentId, id: &str) -> Result<bool> {
+        if self.find_queued_message(agent_id, id).is_some() {
+            return Ok(true);
+        }
+        // Popped for its turn and not yet in the history (committing).
+        if self
+            .draining_queue_entries
+            .lock()
+            .unwrap()
+            .get(agent_id)
+            .is_some_and(|entries| entries.iter().any(|e| e.matches_submission(id)))
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .store
+            .get_agent_message_by_id_with_pruned(agent_id, id)
+            .await?
+            .is_some())
     }
 
     /// Put `to` in `from`'s place in `assignedAgentIds` on every task note of

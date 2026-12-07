@@ -114,36 +114,7 @@ impl PgStore {
     }
 
     pub async fn insert_hook(&self, h: &Hook) -> Result<()> {
-        let sql = format!(
-            "INSERT INTO hook (tenant_id, {COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, \
-             $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)"
-        );
-        let mut tx = self.begin_write().await?;
-        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(self.tenant())
-            .bind(&h.hook_id.0)
-            .bind(&h.workspace_id.0)
-            .bind(&h.agent_id.0)
-            .bind(&h.name)
-            .bind(&h.code)
-            .bind(h.delay_ms)
-            .bind(state_to_db(h.state))
-            .bind(&h.created_at)
-            .bind(&h.last_run_at)
-            .bind(&h.next_run_at)
-            .bind(h.run_count)
-            .bind(&h.last_error)
-            .bind(&h.last_logs)
-            .bind(&h.last_state)
-            .bind(&h.expires_at)
-            .bind(i64::from(h.perpetual))
-            .bind(h.dispatch_count)
-            .bind(&h.cron)
-            .bind(&h.run_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Error::Internal(format!("insert hook failed: {e}")))?;
-        tx.commit().await.map_err(db)
+        self.insert_hook_with_wakes(h, None).await
     }
 
     pub async fn get_hook(&self, hook_id: &HookId) -> Result<Hook> {

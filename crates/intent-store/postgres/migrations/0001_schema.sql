@@ -712,7 +712,11 @@ CREATE TABLE IF NOT EXISTS lease (
 -- database clock alone. The job's lease is the `lease` row
 -- ('job.<kind>', job_key), so the row has no lease columns; last_token and
 -- last_lease_id name the lease of the run that last started it.
+-- wake_due_at is the latest due time a wake, pull or ensure asked for since
+-- the run started; `start_job` clears it and the finish honours it
+-- (`keyed_job_repo.rs`).
 -- sqlite: 0212_job.sql
+-- sqlite: 0215_job_keyed.sql
 CREATE TABLE IF NOT EXISTS job (
     tenant_id text NOT NULL,
     kind text NOT NULL,
@@ -727,12 +731,36 @@ CREATE TABLE IF NOT EXISTS job (
     last_started_at timestamptz,
     last_finished_at timestamptz,
     payload text,
+    wake_due_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (tenant_id, kind, job_key),
     CHECK (state IN ('scheduled', 'dead')),
     CHECK (attempt >= 0)
 );
 CREATE INDEX IF NOT EXISTS idx_job_due ON job (tenant_id, due_at) WHERE state = 'scheduled';
+CREATE INDEX IF NOT EXISTS idx_job_kind_due ON job (tenant_id, kind, due_at) WHERE state = 'scheduled';
+
+-- The shared forge-call budget (`forge_budget_repo.rs`,
+-- `postgres/forge_budget.rs`): one row per (tenant, forge instance), a
+-- token bucket every background forge job of every process draws from, the
+-- rate-limit pause and the last quota probe. Each write locks the row.
+-- tokens may go negative after an overrun.
+-- sqlite: 0216_forge_budget.sql
+CREATE TABLE IF NOT EXISTS forge_budget (
+    tenant_id text NOT NULL,
+    forge_key text NOT NULL,
+    tokens double precision NOT NULL,
+    refilled_at timestamptz NOT NULL,
+    paused_until timestamptz,
+    pause_early_lift boolean NOT NULL DEFAULT true,
+    probed_at timestamptz,
+    probe_claimed_at timestamptz,
+    probe_remaining bigint,
+    probe_limit bigint,
+    probe_reset_at timestamptz,
+    updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (tenant_id, forge_key)
+);
 
 -- Postgres only (orchestrator mode): quota lock rows. A write that counts
 -- rows and then inserts (a quota) locks its (scope, lock_key) row first, in
@@ -1036,6 +1064,8 @@ CREATE TABLE IF NOT EXISTS home_stop (
     CHECK ((reason = 'moved') = (orphaned_at IS NOT NULL))
 );
 
+-- pending_wake is the owner-wake outbox (`hook_job_repo.rs`).
+-- sqlite: 0217_hook_pending_wake.sql
 CREATE TABLE IF NOT EXISTS hook (
     tenant_id text NOT NULL,
     hook_id text NOT NULL,
@@ -1057,6 +1087,7 @@ CREATE TABLE IF NOT EXISTS hook (
     dispatch_count bigint NOT NULL DEFAULT 0,
     cron text,
     run_at text,
+    pending_wake text,
     row_seq bigint NOT NULL,
     PRIMARY KEY (tenant_id, hook_id),
     CHECK (state IN
@@ -2117,6 +2148,7 @@ CREATE INDEX IF NOT EXISTS idx_hook_active_agent ON hook (tenant_id, agent_id, c
 CREATE INDEX IF NOT EXISTS idx_hook_state ON hook (tenant_id, state);
 CREATE INDEX IF NOT EXISTS idx_hook_agent ON hook (tenant_id, agent_id);
 CREATE INDEX IF NOT EXISTS idx_hook_workspace ON hook (tenant_id, workspace_id);
+CREATE INDEX IF NOT EXISTS idx_hook_pending_wake ON hook (tenant_id, hook_id) WHERE pending_wake IS NOT NULL;
 CREATE INDEX IF NOT EXISTS host_invite_order_idx ON host_invite (tenant_id, created_at, id);
 CREATE INDEX IF NOT EXISTS host_member_order_idx ON host_member (tenant_id, added_at, principal_id);
 CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_key (tenant_id, created_at);

@@ -1239,6 +1239,10 @@ impl PullTransfers {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    pub(crate) fn remove(&self, transfer_id: &str) {
+        self.lock().remove(transfer_id);
+    }
 }
 
 impl crate::Services {

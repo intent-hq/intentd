@@ -18470,7 +18470,9 @@ mod tests {
     }
 
     /// `workspace.retire` on an Active workspace runs the archive teardown
-    /// first, so every ACTIVE PR monitor is cancelled as on archive.
+    /// first (cancelling every ACTIVE PR monitor as on archive), then deletes
+    /// the retired workspace's finished (`completed` / `cancelled`) monitor
+    /// rows so retired workspaces do not accumulate stale monitor history.
     #[intent_test_macros::daemon_test]
     async fn workspace_retire_from_active_cancels_active_pr_monitors() {
         use intent_core::WorkspaceApi;
@@ -18480,6 +18482,25 @@ mod tests {
             .pr_monitor_register(&ws, &owner, "o", "r", 7)
             .await
             .expect("register");
+        let completed = PrMonitor {
+            monitor_id: PrMonitorId::new(),
+            workspace_id: ws.clone(),
+            agent_id: owner.clone(),
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            pr_number: 8,
+            state: PrMonitorState::Completed,
+            last_snapshot: None,
+            baseline_snapshot: None,
+            pending_changes: Vec::new(),
+            pending_since: None,
+            last_change_at: None,
+            last_polled_at: None,
+            last_error: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        assert!(svc.store().insert_pr_monitor(&completed).await.unwrap());
         assert!(svc.workspace_has_active_pr_monitors(&ws).await);
         // Retire only admits a git worktree checkout: give the row one.
         let scratch = crate::test_support::test_tempdir("intentd-retire-wt-");
@@ -18502,12 +18523,20 @@ mod tests {
             .await
             .expect("retire");
         assert_eq!(retired.status, intent_core::WorkspaceStatus::Retired);
-        let row = svc
+        assert!(matches!(
+            svc.store().get_pr_monitor(&active.monitor_id).await,
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            svc.store().get_pr_monitor(&completed.monitor_id).await,
+            Err(Error::NotFound(_))
+        ));
+        assert!(svc
             .store()
-            .get_pr_monitor(&active.monitor_id)
+            .list_pr_monitors_by_workspace(&ws)
             .await
-            .unwrap();
-        assert_eq!(row.state, PrMonitorState::Cancelled);
+            .unwrap()
+            .is_empty());
         assert!(!svc.workspace_has_active_pr_monitors(&ws).await);
     }
 
