@@ -424,3 +424,197 @@ async fn tenants_keep_separate_budgets() {
         "a's pause stays a's"
     );
 }
+
+/// An active legacy-writer GitHub monitor (the rows the pause annotates) in
+/// a fresh workspace.
+async fn seed_monitor(store: &Store, tenant: &str) -> intent_core::PrMonitorId {
+    use intent_core::{
+        AgentId, AgentSession, PrMonitor, PrMonitorId, PrMonitorState, RepositoryProvider,
+        RepositoryResourceKind, RepositoryTarget, ReviewTarget, Workspace, WorkspaceId,
+    };
+    const T0: &str = "2026-01-01T00:00:00.000Z";
+    store
+        .insert_workspace(&Workspace {
+            id: WorkspaceId("ws-budget".into()),
+            title: format!("{tenant} budget"),
+            branch: "main".into(),
+            created_at: T0.into(),
+            updated_at: T0.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store
+        .insert_agent_session(&AgentSession {
+            id: AgentId("agent-budget".into()),
+            workspace_id: WorkspaceId("ws-budget".into()),
+            name: format!("agent of {tenant}"),
+            created_at: T0.into(),
+            updated_at: T0.into(),
+            ..AgentSession::default()
+        })
+        .await
+        .unwrap();
+    let id = PrMonitorId("m-budget".into());
+    let monitor = PrMonitor {
+        monitor_id: id.clone(),
+        workspace_id: WorkspaceId("ws-budget".into()),
+        agent_id: AgentId("agent-budget".into()),
+        repo_owner: "Org".into(),
+        repo_name: "Repo".into(),
+        pr_number: 8,
+        state: PrMonitorState::Active,
+        last_snapshot: None,
+        baseline_snapshot: None,
+        pending_changes: Vec::new(),
+        pending_since: None,
+        last_change_at: None,
+        last_polled_at: None,
+        last_error: None,
+        created_at: T0.into(),
+        updated_at: T0.into(),
+    };
+    let target = ReviewTarget {
+        repository: RepositoryTarget {
+            provider: RepositoryProvider::Github,
+            instance_base_url: "https://github.com".into(),
+            project_path: "Org/Repo".into(),
+        },
+        kind: RepositoryResourceKind::PullRequest,
+        number: 8,
+    };
+    assert!(store
+        .insert_qualified_pr_monitor(
+            &monitor,
+            &target,
+            intent_store::MonitorTargetProvenance::LegacyGithubWriter,
+        )
+        .await
+        .unwrap());
+    id
+}
+
+async fn monitor_error(store: &Store, id: &intent_core::PrMonitorId) -> Option<String> {
+    store.get_pr_monitor(id).await.unwrap().last_error
+}
+
+fn annotation(until_ms: i64) -> String {
+    intent_store::pr_monitor_pause_error(Some(&intent_store::forge_pause_deadline_rfc3339(
+        until_ms,
+    )))
+}
+
+// A pause stamps its deadline on the PR monitors and a lift clears it in
+// the same write, so the rows follow the budget row across processes: a
+// lift that read an older deadline neither lifts nor strips the newer,
+// shorter pause another handle opened since (intent-hq/intentd#1945).
+parity_test!(
+    a_pause_and_its_lift_annotate_the_monitors_in_one_write,
+    |store, tenant, db| {
+        let monitor = seed_monitor(&store, tenant).await;
+        let other = second_handle(&store, tenant, db).await;
+        let long = store
+            .pause_forge_budget(KEY, Duration::from_secs(600), true)
+            .await
+            .unwrap();
+        assert!(long.opened);
+        assert_eq!(
+            monitor_error(&store, &monitor).await,
+            Some(annotation(long.paused_until_ms)),
+            "the pause is stamped with its deadline"
+        );
+        assert!(other
+            .lift_forge_budget_pause(KEY, long.paused_until_ms)
+            .await
+            .unwrap());
+        assert_eq!(
+            monitor_error(&store, &monitor).await,
+            None,
+            "the lift cleared it"
+        );
+        let short = other
+            .pause_forge_budget(KEY, Duration::from_secs(120), true)
+            .await
+            .unwrap();
+        assert!(short.opened && short.paused_until_ms < long.paused_until_ms);
+        assert!(
+            !store
+                .lift_forge_budget_pause(KEY, long.paused_until_ms)
+                .await
+                .unwrap(),
+            "a late lift of the old deadline is refused"
+        );
+        assert_eq!(
+            monitor_error(&store, &monitor).await,
+            Some(annotation(short.paused_until_ms)),
+            "and keeps the newer pause's stamp"
+        );
+        assert_eq!(
+            store
+                .reconcile_pr_monitor_pauses_with_forge(KEY)
+                .await
+                .unwrap(),
+            Some(short.paused_until_ms),
+            "a reconcile keeps a pause in force"
+        );
+        assert_eq!(
+            monitor_error(&store, &monitor).await,
+            Some(annotation(short.paused_until_ms))
+        );
+        // A monitor write that read the lifted, later deadline before the
+        // shorter replacement pause opened.
+        store
+            .annotate_active_pr_monitors_pause(&annotation(long.paused_until_ms))
+            .await
+            .unwrap();
+        assert_eq!(
+            monitor_error(&store, &monitor).await,
+            Some(annotation(long.paused_until_ms))
+        );
+        other
+            .reconcile_pr_monitor_pauses_with_forge(KEY)
+            .await
+            .unwrap();
+        assert_eq!(
+            monitor_error(&store, &monitor).await,
+            Some(annotation(short.paused_until_ms)),
+            "a reconcile replaces a stale later deadline with the one in force"
+        );
+        let extended = store
+            .pause_forge_budget(KEY, Duration::from_secs(300), true)
+            .await
+            .unwrap();
+        assert!(extended.extended);
+        assert_eq!(
+            monitor_error(&store, &monitor).await,
+            Some(annotation(extended.paused_until_ms)),
+            "an extension re-stamps"
+        );
+        assert!(store
+            .lift_forge_budget_pause(KEY, extended.paused_until_ms)
+            .await
+            .unwrap());
+        // A stale stamp from before a restart, with no pause in force.
+        store
+            .annotate_active_pr_monitors_pause(&annotation(extended.paused_until_ms))
+            .await
+            .unwrap();
+        assert_eq!(
+            other
+                .reconcile_pr_monitor_pauses_with_forge(KEY)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(monitor_error(&store, &monitor).await, None);
+        // Another forge's pause does not touch the GitHub monitors.
+        assert!(
+            store
+                .pause_forge_budget("gitlab:https://gitlab.com", Duration::from_secs(60), true)
+                .await
+                .unwrap()
+                .opened
+        );
+        assert_eq!(monitor_error(&store, &monitor).await, None);
+    }
+);

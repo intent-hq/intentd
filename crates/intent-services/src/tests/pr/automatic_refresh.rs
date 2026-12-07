@@ -223,8 +223,8 @@ async fn automatic_concurrent_windows_and_reconnect_share_running_attempt() {
 async fn automatic_calls_honor_global_pause_and_restart_has_no_old_reservations() {
     let forge = Arc::new(StubForge::default());
     let (_db, svc, ws) = setup(forge.clone(), 86400).await;
-    svc.sweep_rate_limit
-        .pause_for(std::time::Duration::from_secs(3600), false);
+    svc.pause_forge_budget_for(std::time::Duration::from_secs(3600), false)
+        .await;
     assert_eq!(
         intent_core::with_caller(
             owner_caller(&svc).await,
@@ -235,7 +235,7 @@ async fn automatic_calls_honor_global_pause_and_restart_has_no_old_reservations(
         "skipped"
     );
     assert!(forge.seen_get_pr.lock().unwrap().is_empty());
-    svc.sweep_rate_limit.lift();
+    svc.expire_forge_pause().await;
     intent_core::with_caller(
         owner_caller(&svc).await,
         svc.pr_refresh_automatic(ws.clone()),

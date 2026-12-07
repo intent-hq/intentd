@@ -1037,65 +1037,13 @@ async fn shared_discovery_old_open_healing_and_missing_link_reads_are_shared() {
 }
 
 #[tokio::test]
-async fn shared_discovery_restart_backlog_is_bounded_and_eventually_fair() {
-    let api = Api::new(vec![]).await;
-    let (_t, svc, _) = refresh_setup(StubForge::default(), "main", None, false).await;
-    let sc = api.sc();
-    let mut admitted = std::collections::HashSet::new();
-    for _ in 0..6 {
-        let traffic = Traffic::default();
-        with_traffic(traffic.clone(), async {
-            for i in 0..170 {
-                let repo = RepoRef::new("o", format!("repository-{i}"));
-                if svc
-                    .discover_shared_pr(sc.as_ref(), &repo, "branch", None, None)
-                    .await
-                    .is_ok()
-                {
-                    admitted.insert(i);
-                }
-            }
-            let before = counts(&traffic);
-            for _ in 0..20 {
-                let _ = svc
-                    .discover_shared_pr(
-                        sc.as_ref(),
-                        &RepoRef::new("o", "repository-169"),
-                        "another-branch",
-                        None,
-                        None,
-                    )
-                    .await;
-            }
-            assert_eq!(
-                counts(&traffic),
-                before,
-                "a deferred repository cannot fan out by branch"
-            );
-        })
-        .await;
-        assert!(
-            counts(&traffic).0 <= 128,
-            "HTTP attempts stay inside the shared window budget"
-        );
-        assert_eq!((counts(&traffic).1, counts(&traffic).2), (0, 0));
-        svc.pr_discovery.expire();
-    }
-    assert_eq!(
-        admitted.len(),
-        170,
-        "later repositories cannot starve behind the first workspace"
-    );
-}
-
-#[tokio::test]
 async fn shared_discovery_quota_pause_blocks_list_and_record_attempts() {
     let api = Api::new(vec![pull(42, "feature")]).await;
     let (_t, svc, _) = refresh_setup(StubForge::default(), "main", None, false).await;
     let sc = api.sc();
     let repo = RepoRef::new("o", "r");
-    svc.sweep_rate_limit
-        .pause_for(std::time::Duration::from_secs(60), true);
+    svc.pause_forge_budget_for(std::time::Duration::from_secs(60), true)
+        .await;
     let traffic = Traffic::default();
     with_traffic(traffic.clone(), async {
         for _ in 0..20 {
@@ -1106,7 +1054,7 @@ async fn shared_discovery_quota_pause_blocks_list_and_record_attempts() {
             assert!(svc.shared_pr_record(sc.as_ref(), &repo, 42).await.is_err());
         }
         assert_eq!(counts(&traffic), (0, 0, 0));
-        svc.sweep_rate_limit.lift();
+        svc.expire_forge_pause().await;
         crate::pr_discovery::explicitly_refresh(async {
             assert_eq!(
                 svc.discover_shared_pr(sc.as_ref(), &repo, "feature", None, None)
@@ -1244,7 +1192,7 @@ async fn shared_discovery_redirected_quota_admission_opens_sweep_pause() {
             "one redirect plus three quota responses"
         );
         assert!(
-            svc.sweeps_rate_limited(),
+            svc.sweeps_rate_limited().await,
             "received quota error must open the shared sweep pause"
         );
         assert_eq!(
@@ -1275,7 +1223,7 @@ async fn shared_discovery_redirected_quota_admission_opens_sweep_pause() {
 async fn exhaust_background_records(svc: &Services, sc: &dyn SourceControl, traffic: &Traffic) {
     // Fix the window at exhausted capacity without depending on the buffered
     // transport's asynchronous release of prior request leases.
-    svc.pr_discovery.exhaust_budget();
+    svc.exhaust_forge_budget().await;
     let repo = RepoRef::new("o", "background");
     let denied = svc.shared_pr_record(sc, &repo, 1125).await.unwrap_err();
     assert!(denied.to_string().contains("request budget"), "{denied:?}");
@@ -1362,8 +1310,8 @@ async fn shared_discovery_explicit_admission_respects_quota_pause() {
     let traffic = Traffic::default();
     with_traffic(traffic.clone(), async {
         exhaust_background_records(&svc, sc.as_ref(), &traffic).await;
-        svc.sweep_rate_limit
-            .pause_for(std::time::Duration::from_secs(60), true);
+        svc.pause_forge_budget_for(std::time::Duration::from_secs(60), true)
+            .await;
         let error = svc.refresh_workspace_pr(&ws.id).await.unwrap_err();
         assert!(error.to_string().contains("quota paused"), "{error:?}");
         let error = crate::pr_discovery::explicitly_refresh(svc.shared_pr_record(
@@ -1419,7 +1367,7 @@ async fn shared_discovery_explicit_admission_rechecks_guards_between_pages() {
         let sc = api.sc();
         let svc = svc.with_source_control(sc);
         let ws = consumer(&svc, "feature", "r").await;
-        svc.pr_discovery.exhaust_budget();
+        svc.exhaust_forge_budget().await;
         api.gate.forget_permits(10000);
         let traffic = Traffic::default();
         with_traffic(traffic.clone(), async {
@@ -1432,7 +1380,7 @@ async fn shared_discovery_explicit_admission_rechecks_guards_between_pages() {
             if invalidate_auth {
                 svc.on_settings_applied(&[json!({"path":"sourceControl.github.token"})]);
             } else {
-                svc.sweep_rate_limit.pause_for(std::time::Duration::from_secs(60), true);
+                svc.pause_forge_budget_for(std::time::Duration::from_secs(60), true).await;
             }
             api.gate.add_permits(10000);
             assert!(refresh.await.is_err());
@@ -1469,7 +1417,7 @@ async fn overlapping_explicit_background_denial(detail: bool) {
                     .await
                     .unwrap();
             }
-            svc.pr_discovery.exhaust_budget();
+            svc.exhaust_forge_budget().await;
             let (background, provider, repository) = (svc.clone(), sc.clone(), repo.clone());
             let denied = tokio::spawn(async move {
                 if detail {
@@ -1603,7 +1551,7 @@ async fn shared_discovery_explicit_overlap_keeps_success_and_forge_error_sharing
                     assert_eq!(result.is_err(), forge_error);
                     // All remaining background capacity is now spent, but the
                     // genuine forge result should still satisfy this demand.
-                    svc.pr_discovery.exhaust_budget();
+                    svc.exhaust_forge_budget().await;
                     let before = counts(&traffic);
                     let refreshed = svc.refresh_workspace_pr_cached(&id).await;
                     assert_eq!(refreshed.is_err(), forge_error, "{refreshed:?}");
@@ -1895,95 +1843,6 @@ async fn automatic_http_admission_and_cache_use_each_workspace_tier() {
     }
 }
 
-#[tokio::test]
-async fn automatic_idle_discovery_progresses_under_active_repository_saturation() {
-    automatic_discovery_saturation(60).await;
-}
-
-#[tokio::test]
-async fn automatic_discovery_progresses_with_thirty_minute_setting() {
-    automatic_discovery_saturation(1800).await;
-}
-
-#[tokio::test]
-async fn automatic_discovery_progresses_with_hourly_setting() {
-    automatic_discovery_saturation(3600).await;
-}
-
-async fn automatic_discovery_saturation(poll_seconds: u64) {
-    // Real sockets and SQLite must not make paused time jump to I/O deadlines.
-    struct Clock(tokio::task::JoinHandle<()>);
-    impl Drop for Clock {
-        fn drop(&mut self) {
-            self.0.abort();
-            tokio::time::resume();
-        }
-    }
-    tokio::time::pause();
-    let _clock = Clock(tokio::spawn(async {
-        loop {
-            tokio::task::yield_now().await;
-        }
-    }));
-    // Ten HTTP pages per successful repository listing, with no matching PR.
-    let api = Api::new((1..=900).map(|n| pull(n, "unrelated")).collect()).await;
-    let (_db, svc, _) = refresh_setup(StubForge::default(), "main", None, false).await;
-    let svc = svc
-        .with_source_control(api.sc())
-        .with_pr_monitor_poll_seconds(poll_seconds);
-    let mut workspaces = Vec::new();
-    for n in 0..12 {
-        workspaces.push(consumer(&svc, "absent", &format!("active-{n}")).await);
-    }
-    let idle = consumer(&svc, "absent", "idle").await;
-    let yesterday = (time::OffsetDateTime::now_utc() - time::Duration::days(2))
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap();
-    sqlx::query("UPDATE workspace SET last_content_activity = ? WHERE id = ?")
-        .bind(yesterday)
-        .bind(&idle.id.0)
-        .execute(svc.store().write_pool())
-        .await
-        .unwrap();
-    workspaces.push(idle);
-    let caller = owner_caller(&svc).await;
-    let mut window_start = 0;
-    let ticks = 2 * poll_seconds.max(900) / poll_seconds;
-    for tick in 0..=ticks {
-        let elapsed = tick * poll_seconds;
-        if elapsed.is_multiple_of(180) {
-            window_start = api.requests.lock().unwrap().len();
-        }
-        // Visit busy repositories first. Admission and failure caching enforce
-        // the configured floor as well as the longer idle interval.
-        for ws in &workspaces {
-            let _ =
-                intent_core::with_caller(caller.clone(), svc.pr_refresh_automatic(ws.id.clone()))
-                    .await;
-        }
-        {
-            let requests = api.requests.lock().unwrap();
-            assert!(
-                requests.len() - window_start <= 128,
-                "window at second {elapsed}, configured {poll_seconds}s"
-            );
-            if elapsed < poll_seconds.max(900) {
-                assert!(requests
-                    .iter()
-                    .all(|path| !path.starts_with("/repos/o/idle/")));
-            }
-        }
-        tokio::time::advance(std::time::Duration::from_secs(poll_seconds)).await;
-    }
-    let requests = api.requests.lock().unwrap();
-    let idle_requests = requests
-        .iter()
-        .filter(|path| path.starts_with("/repos/o/idle/"))
-        .count();
-    assert!(idle_requests >= 10, "idle repository must complete a listing within two retry intervals despite active demand: {idle_requests} HTTP requests, configured {poll_seconds}s");
-    assert_eq!(idle_requests % 10, 0, "every admitted listing completes");
-}
-
 use crate::test_tracing::Warnings;
 
 /// intent-hq/intent#7264: one budget deferral is cached in the repository's
@@ -2006,7 +1865,7 @@ async fn budget_deferral_logs_one_summary_per_repository_not_per_root() {
     let traffic = Traffic::default();
     let warnings = Warnings::default();
     with_traffic(traffic.clone(), async {
-        svc.pr_discovery.exhaust_budget();
+        svc.exhaust_forge_budget().await;
         let guard = warnings.install();
         svc.refresh_all_workspace_prs(0).await;
         drop(guard);
@@ -2101,7 +1960,7 @@ async fn relink_discovery_deferral_is_counted_in_the_summary() {
         svc.shared_pr_record(sc.as_ref(), &RepoRef::new("o", "r"), 42)
             .await
             .unwrap();
-        svc.pr_discovery.exhaust_budget();
+        svc.exhaust_forge_budget().await;
         let guard = warnings.install();
         svc.refresh_all_workspace_prs(0).await;
         drop(guard);

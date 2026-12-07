@@ -3872,7 +3872,7 @@ async fn confirmed_read_actual_file_retirement_and_provider_partial_results_stay
         .await;
     assert!(reply.to_string().contains("actual review"), "{reply}");
     assert!(reply.to_string().contains("rate-limited"), "{reply}");
-    assert!(h.original.sweep_rate_limit_paused_until().is_none());
+    assert!(h.original.sweep_rate_limit_paused_until().await.is_none());
     h.finish().await;
 }
 
@@ -4582,7 +4582,7 @@ mod confirmed_aliases {
             assert_eq!(snapshot["reviews"]["approvals"], Value::Null);
             assert_eq!(snapshot["availability"]["checks"], "available");
             assert!(snapshot.get("pausedUntil").is_none());
-            assert!(h.original.sweep_rate_limit_paused_until().is_none());
+            assert!(h.original.sweep_rate_limit_paused_until().await.is_none());
             let errors = value["errors"].as_array().unwrap();
             assert_eq!(errors.len(), 2);
             assert_eq!(errors[0], errors[1]);

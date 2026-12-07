@@ -1777,8 +1777,9 @@ pub struct Services {
     /// `prMonitor.pollSeconds` live from the settings registry; values below
     /// the floor are clamped at read time.
     pr_monitor_poll_seconds: Option<u64>,
-    /// Explicit override for the PR-monitor loop's hourly forge request
-    /// budget (the cadence cost model, not an enforced ceiling). `None` —
+    /// Explicit override for the hourly forge request budget every
+    /// background forge job shares (the shared forge budget's refill rate,
+    /// and the PR-monitor cadence's cost model). `None` —
     /// the production wiring — reads `prMonitor.hourlyRequestBudget` live
     /// from the settings registry; values outside [floor, ceiling] are
     /// clamped at read time.
@@ -1843,18 +1844,14 @@ pub struct Services {
     /// it via the `#[cfg(test)]`-only `with_pr_refresh_fetch_timeout` so
     /// hung-fetch coverage completes in milliseconds.
     pr_refresh_fetch_timeout: std::time::Duration,
-    /// Global forge rate-limit pause gate for the background sweeps
-    /// (monorepo#2961): after a sweep forge call fails with
-    /// [`Error::RateLimited`], every forge-touching sweep — PR refresh,
-    /// git-root refresh and PR-monitor polling alike, across all
-    /// workspaces — is skipped until the
-    /// quota window resets (honoring the forge-reported reset timestamp,
-    /// else a fixed fallback), and the condition is logged once per pause
-    /// window instead of once per root/workspace per tick. Shared across
-    /// clones so the sweep loop and every other handle observe one pause.
-    /// In-memory only — a daemon restart re-learns the limit on the first
-    /// rate-limited call.
-    sweep_rate_limit: ProcessLocal<Arc<rate_limit::RateLimitGate>>,
+    /// The last rate-limit pause deadline this process saw on the sweep
+    /// forge budget row (Unix milliseconds, 0 = open): a cache of the
+    /// row for the synchronous per-attempt admission check of a running
+    /// background read, so a pause opened mid-run stops its remaining
+    /// attempts. The `forge_budget` row is the pause
+    /// ([`Services::sweeps_rate_limited`]); every take, read, pause and
+    /// lift refreshes this copy.
+    forge_pause_seen: ProcessLocal<Arc<std::sync::atomic::AtomicI64>>,
     /// In-memory pending workspace deletions for the delete grace window
     /// (§5.1): `workspace.delete` with `undoDelayMs > 0` registers the timer
     /// here; `workspace.cancelDelete` removes it. Never persisted — a daemon
@@ -2663,9 +2660,9 @@ impl Services {
             test_review_monitor_write_ready: Arc::new(Mutex::new(None)),
             pr_monitor_fetch_timeout: pr_monitor::PR_MONITOR_FETCH_TIMEOUT,
             pr_refresh_fetch_timeout: PR_REFRESH_FETCH_TIMEOUT,
-            sweep_rate_limit: ProcessLocal::new(
-                "sweep_rate_limit",
-                Arc::new(rate_limit::RateLimitGate::default()),
+            forge_pause_seen: ProcessLocal::new(
+                "forge_pause_seen",
+                Arc::new(std::sync::atomic::AtomicI64::new(0)),
             ),
             pending_workspace_deletes: ProcessLocal::new(
                 "pending_workspace_deletes",
@@ -7014,7 +7011,8 @@ impl Services {
             }
         };
         for root in roots {
-            let admitted = sc.filter(|_| !self.sweeps_rate_limited()).and_then(|sc| {
+            let paused = sc.is_some() && self.sweeps_rate_limited().await;
+            let admitted = sc.filter(|_| !paused).and_then(|sc| {
                 let permit =
                     self.admit_automatic_pr_refresh(&ws.id, Some(root.id.as_str()), interval_secs)?;
                 Some((sc, permit))
@@ -7160,212 +7158,6 @@ impl Services {
         )
         .await;
         deferrals.log(&self.pr_discovery);
-    }
-
-    /// True while the global sweep rate-limit pause window is active
-    /// (monorepo#2961): forge-touching sweep work is skipped, silently —
-    /// the one WARN for the window was logged when the pause opened.
-    fn sweeps_rate_limited(&self) -> bool {
-        self.sweep_rate_limit.paused_remaining().is_some()
-    }
-
-    /// The RFC 3339 (whole-second) deadline of the active global rate-limit
-    /// pause, or `None` while the gate is open — the `pausedUntil` value the
-    /// PR-monitor surfaces carry so a checklist can be labelled stale.
-    pub(crate) fn sweep_rate_limit_paused_until(&self) -> Option<String> {
-        let until = self.sweep_rate_limit.paused_until()?;
-        let until = time::OffsetDateTime::from(until)
-            .replace_nanosecond(0)
-            .ok()?;
-        until
-            .format(&time::format_description::well_known::Rfc3339)
-            .ok()
-    }
-
-    /// The pause annotation carried as `lastError` by PR monitors while the
-    /// global rate-limit pause is active, naming the pause deadline. This is
-    /// the error value a rate-limited fetch resolves to (and the cache
-    /// shares with the sibling monitors of the same PR); it is never the
-    /// annotation a write-back LANDS — the store strips any annotation from
-    /// the caller's `last_error` and keeps the row's own
-    /// (`PrMonitorPollUpdate::last_error`): the rows are stamped and cleared
-    /// only by the serialized gate transitions, so a poll's gate read can
-    /// neither strip, resurrect, nor re-extend the pause the row carries.
-    pub(crate) fn rate_limit_pause_error(&self) -> String {
-        rate_limit::pause_error(self.sweep_rate_limit_paused_until().as_deref())
-    }
-
-    /// A sweep forge call failed with [`Error::RateLimited`]: pause all
-    /// forge-touching sweep work globally until the quota window resets.
-    /// The pause honors the forge-reported reset timestamp (GitHub's enforced
-    /// response headers) plus a margin, clamped, else a fixed fallback —
-    /// see [`rate_limit::pause_duration`]. Exactly one WARN is logged per
-    /// pause window (the opening trigger); repeat triggers while paused
-    /// extend the deadline silently, coalescing what used to be one WARN
-    /// per root/workspace per tick.
-    ///
-    /// Opening the window also annotates `lastError` on EVERY active PR
-    /// monitor across workspaces with the pause deadline: whichever sweep
-    /// tripped the limit, no monitor is polled until the window elapses, and
-    /// a monitor whose checklist is going stale must say so instead of
-    /// sitting on an empty `lastError` with a frozen `lastPolledAt`. A
-    /// genuine fetch error already on a row is kept (the pause is appended),
-    /// and a trigger that EXTENDS the deadline re-annotates so every row
-    /// names the current deadline — independent of the WARN coalescing. The
-    /// annotation leaves the rows' concurrency token alone (see
-    /// [`Store::annotate_active_pr_monitors_pause`]) and an in-flight poll's
-    /// write-back composes with it in SQL, whichever lands first; the first
-    /// successful post-pause poll clears it. The gate transition and the
-    /// stamp run under the gate's reconcile lock
-    /// ([`rate_limit::RateLimitGate::reconcile`]), so a lift's clear cannot
-    /// land between them and erase the fresh stamp; the probe runs before
-    /// the lock, never under it.
-    async fn pause_sweeps_for_rate_limit(
-        &self,
-        sc: &Arc<dyn intent_sourcecontrol::SourceControl>,
-        detail: &str,
-    ) {
-        let status = self.sweep_rate_limit.probe_status(sc.as_ref()).await;
-        // A rejection followed by already-healthy counters is contradictory
-        // evidence, not recovery (secondary limits and unmeasured resources
-        // also look this way). Keep a bounded fallback pause; those same
-        // counters cannot lift it early. This also rejects a healthy cadence
-        // probe cached just before the failing request.
-        let allow_early_lift =
-            !status.is_some_and(|s| rate_limit::quota_recovered(s.remaining, s.limit));
-        let reset_unix = status.filter(|_| allow_early_lift).and_then(|s| s.reset_at);
-        let _reconcile = self.sweep_rate_limit.reconcile().await;
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let pause = rate_limit::pause_duration(reset_unix, now_unix);
-        let before = self.sweep_rate_limit_paused_until();
-        let opened = self.sweep_rate_limit.pause_for(pause, allow_early_lift);
-        if opened {
-            tracing::warn!(
-                pause_secs = pause.as_secs(),
-                reset_unix,
-                detail,
-                "forge rate limit hit: pausing pr refresh, git root + pr monitor sweeps globally"
-            );
-        }
-        let until = self.sweep_rate_limit_paused_until();
-        if !opened && until == before {
-            return;
-        }
-        match self
-            .store
-            .annotate_active_pr_monitors_pause(&rate_limit::pause_error(until.as_deref()))
-            .await
-        {
-            Ok(stamped) => tracing::debug!(
-                stamped,
-                opened,
-                "forge rate limit hit: pause recorded as lastError on active pr monitors"
-            ),
-            Err(e) => tracing::warn!(
-                error = %e,
-                "forge rate limit hit: failed to record the pause on active pr monitors"
-            ),
-        }
-    }
-
-    /// While the gate permits early recovery, consult the forge's shared
-    /// quota probe and lift the pause early once both PR-read resources have
-    /// recovered ([`rate_limit::quota_recovered`]: a reported `remaining`
-    /// at or above `max(500, 10% of limit)`), instead of sitting out the
-    /// full `reset + margin` blackout. GitHub's metered probe is shared
-    /// across all sweep ticks with at least 60 seconds between probes;
-    /// contradictory health at pause time disables early recovery for that
-    /// window. A probe failure, a host without the signal, or a quota still
-    /// below the floor keeps the
-    /// existing deadline — no behavior change from the fixed window.
-    ///
-    /// Returns the probe's status when this call lifted the pause (so the
-    /// caller can plan its cadence on it without a second probe —
-    /// [`Services::pr_monitor_quota_window`]) and `None` otherwise. On a
-    /// lift one INFO is logged and the pause annotation every active PR
-    /// monitor carries ([`Self::pause_sweeps_for_rate_limit`]) is cleared
-    /// ([`Store::clear_active_pr_monitors_pause`]) — the guarded
-    /// write-backs deliberately keep an annotation whose deadline has not
-    /// passed, so without the clear `ws.pr.monitors` / `ws.pr.snapshot`
-    /// would keep reporting a pause no longer in force until the stale
-    /// deadline aged out. The lift and the clear run under the gate's
-    /// reconcile lock ([`rate_limit::RateLimitGate::reconcile`]), after the
-    /// probe: a trigger that re-paused (and re-stamped) meanwhile either
-    /// moved the deadline — the probe's verdict was about the window it
-    /// probed, so the lift is skipped and the next tick re-probes — or
-    /// waits for the clear to finish and stamps the rows afterwards; and
-    /// the clear is scoped to the lifted deadline, so a stamp naming a
-    /// later one is never erased by it. A poll write-back racing the lift
-    /// cannot undo it either: write-backs never land an annotation of their
-    /// own, only keep or drop the row's (`PrMonitorPollUpdate::last_error`)
-    /// — so one that read the row under the lifted pause neither
-    /// resurrects it on a cleared row nor re-extends a shorter pause
-    /// stamped since.
-    async fn maybe_lift_rate_limit_pause(
-        &self,
-        sc: &Arc<dyn intent_sourcecontrol::SourceControl>,
-    ) -> Option<intent_sourcecontrol::RateLimitStatus> {
-        let until = self.sweep_rate_limit_paused_until()?;
-        if !self.sweep_rate_limit.allows_early_lift() {
-            return None;
-        }
-        let status = self.sweep_rate_limit.probe_status(sc.as_ref()).await?;
-        if !rate_limit::quota_recovered(status.remaining, status.limit) {
-            tracing::debug!(
-                remaining = status.remaining,
-                limit = status.limit,
-                until,
-                "forge rate limit pause: quota not recovered; keeping the deadline"
-            );
-            return None;
-        }
-        let _reconcile = self.sweep_rate_limit.reconcile().await;
-        if !self.sweep_rate_limit.allows_early_lift()
-            || self.sweep_rate_limit_paused_until().as_deref() != Some(until.as_str())
-        {
-            tracing::debug!(
-                until,
-                now = ?self.sweep_rate_limit_paused_until(),
-                "forge rate limit pause: the window moved during the probe; not lifting"
-            );
-            return None;
-        }
-        if !self.sweep_rate_limit.lift() {
-            return None;
-        }
-        tracing::info!(
-            remaining = status.remaining,
-            limit = status.limit,
-            until,
-            "forge quota recovered: lifting the sweep rate-limit pause early"
-        );
-        self.clear_pr_monitor_pause_annotations(Some(&rate_limit::pause_error(Some(&until))))
-            .await;
-        Some(status)
-    }
-
-    /// Strip the persisted pause annotation from every active PR monitor
-    /// ([`Store::clear_active_pr_monitors_pause`]) once the in-memory gate
-    /// is open before the deadline those annotations name — an early lift
-    /// ([`Self::maybe_lift_rate_limit_pause`]), which passes the annotation
-    /// it lifted so a newer pause's stamp survives, or a daemon restart
-    /// ([`Services::rehydrate_pr_monitors`]), which passes `None` to strip
-    /// them all. Callers hold the gate's reconcile lock. Fail-soft: a store
-    /// error is logged, the sweep goes on and the first successful poll
-    /// after the stale deadline clears each row on its own.
-    pub(crate) async fn clear_pr_monitor_pause_annotations(&self, lifted: Option<&str>) {
-        match self.store.clear_active_pr_monitors_pause(lifted).await {
-            Ok(cleared) => tracing::debug!(
-                cleared,
-                "forge rate limit pause lifted: cleared the pause from active pr monitors"
-            ),
-            Err(e) => tracing::warn!(
-                error = %e,
-                "forge rate limit pause lifted: failed to clear the pause from active pr monitors"
-            ),
-        }
     }
 
     /// Refresh one tracked git root's PR linkage against the forge
@@ -7734,8 +7526,8 @@ impl Services {
             }
             if attempt < CREATED_PR_RETRY_ATTEMPTS {
                 let wait = self
-                    .sweep_rate_limit
-                    .paused_remaining()
+                    .sweep_rate_limit_remaining()
+                    .await
                     .unwrap_or_default()
                     .max(CREATED_PR_RETRY_DELAY);
                 tokio::select! {
@@ -7795,7 +7587,7 @@ impl Services {
         if targets.is_empty() {
             return Ok(deferred);
         }
-        if self.sweeps_rate_limited() {
+        if self.sweeps_rate_limited().await {
             for (_, repo, numbers) in &targets {
                 for n in numbers {
                     defer(repo, *n);
@@ -8499,13 +8291,11 @@ impl Services {
             // sweep) so a limit hit mid-sweep stops the remaining forge
             // calls immediately instead of burning them into the exhausted
             // quota (monorepo#2961).
-            let admitted = sc
-                .as_ref()
-                .filter(|_| !self.sweeps_rate_limited())
-                .and_then(|sc| {
-                    let permit = self.admit_automatic_pr_refresh(&ws_id, None, interval)?;
-                    Some((sc, permit))
-                });
+            let paused = sc.is_some() && self.sweeps_rate_limited().await;
+            let admitted = sc.as_ref().filter(|_| !paused).and_then(|sc| {
+                let permit = self.admit_automatic_pr_refresh(&ws_id, None, interval)?;
+                Some((sc, permit))
+            });
             let refreshed = match admitted {
                 // `None` from `run`: another process is refreshing it now.
                 Some((sc, permit)) => permit
@@ -35743,7 +35533,7 @@ impl WorkspaceApi for Services {
             // AFTER the awaited forge reads so the snapshot describes the
             // gate as of its completion: a pause opened or lifted while the
             // reads were in flight is neither omitted nor retained stale.
-            if let Some(until) = this.sweep_rate_limit_paused_until() {
+            if let Some(until) = this.sweep_rate_limit_paused_until().await {
                 snapshot["pausedUntil"] = serde_json::json!(until);
             }
             Ok(snapshot)

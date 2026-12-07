@@ -1400,12 +1400,13 @@ pub struct PrMonitorSettings {
     /// loop and the per-PR poll interval floor (config-file key; not exposed
     /// in the Settings UI).
     pub poll_seconds: u64,
-    /// `prMonitor.hourlyRequestBudget` — the forge REST calls per hour the
-    /// loop plans to spend across every monitored PR. A cadence cost model,
-    /// not an enforced ceiling: the per-PR interval stretches above
-    /// `pollSeconds` once the monitored-PR count would exceed it, but no
-    /// request is counted or blocked against it (config-file key; not
-    /// exposed in the Settings UI).
+    /// `prMonitor.hourlyRequestBudget` — the forge calls per hour every
+    /// background forge job (PR monitor polls, PR refresh, git-root
+    /// discovery) of every process shares: the refill rate of the shared
+    /// forge budget, which jobs reserve from and settle against. The PR
+    /// monitor also stretches its per-PR interval above `pollSeconds` once
+    /// the monitored-PR count would exceed it (config-file key; not exposed
+    /// in the Settings UI).
     pub hourly_request_budget: u64,
     /// `prMonitor.quotaSharePercent` — the share of the forge's REMAINING
     /// quota (from a shared probe; GitHub probes at most once per minute)
@@ -2768,12 +2769,12 @@ debounceSeconds = 60
 # back off to 120/300/600/900 seconds at 15m/1h/6h/24h without content work.
 # Running agents restore active cadence; slower configured intervals win.
 pollSeconds = 60
-# PR monitor hourly request budget -- forge REST calls per hour the loop
-# plans to spend across all monitored PRs. A cadence cost model, not a hard
-# ceiling: each PR poll is costed at 3 calls (a single-page estimate), so the
-# per-PR interval stretches above pollSeconds once PRs x 3 x 3600 / budget
-# exceeds it; requests are not counted or blocked against it (minimum 60,
-# maximum 5000).
+# PR monitor hourly request budget -- forge calls per hour shared by every
+# background forge job (PR monitor polls, PR refresh, git-root discovery)
+# across all daemon processes. Jobs reserve their cost (a PR poll 3, a record
+# read 4, a repository list 40) and wait when the budget is empty; the PR
+# monitor also stretches its per-PR interval above pollSeconds once
+# PRs x 3 x 3600 / budget exceeds it (minimum 60, maximum 5000).
 hourlyRequestBudget = 1500
 # PR monitor quota share percent -- the share of the forge's REMAINING PR-read
 # quota (from a shared probe; GitHub probes at most once per minute) the loop

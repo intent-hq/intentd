@@ -6,8 +6,8 @@
 //! A repository whose open PRs exceed the page cap is remembered as
 //! oversized; its workspaces then query their own heads instead
 //! (intent-hq/intent#7187).
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,11 +27,10 @@ const MAX_PAGES: usize = 10;
 const OVERSIZED_RECHECK: Duration = Duration::from_secs(3600);
 const REPOSITORIES: usize = 128;
 const RECORDS: usize = 512;
-/// Actual HTTP attempts, including retry and redirect hops, per window.
-const ATTEMPTS: usize = 128;
+/// The HTTP attempts a capped repository-wide list may make, including
+/// retry and redirect hops: its reservation from the forge budget.
 pub(crate) const LIST_RESERVATION: usize = MAX_PAGES * 4;
-const RECORD_RESERVATION: usize = 4;
-/// The local admission denial: this window's background budget is spent.
+/// The local admission denial: the shared forge budget is spent.
 /// Not a forge failure, so sweeps summarize it per repository
 /// ([`DeferralTally`]) instead of logging it once per consumer.
 const BUDGET_DEFERRED: &str = "background PR refresh deferred by request budget";
@@ -216,120 +215,11 @@ struct Slot {
     entry: tokio::sync::Mutex<Option<Entry>>,
 }
 
-struct Budget {
-    started: Instant,
-    available: usize,
-    pending: VecDeque<(Key, usize, Instant)>,
-    grants: HashMap<Key, (usize, Instant)>,
-}
-
-impl Default for Budget {
-    fn default() -> Self {
-        Self {
-            started: Instant::now(),
-            available: ATTEMPTS,
-            pending: VecDeque::new(),
-            grants: HashMap::new(),
-        }
-    }
-}
-
-/// Unused reservations return only to their original window. The admission
-/// closure retains the lease through Octocrab's buffer and every retry/hop.
-struct Lease {
-    budget: Arc<Mutex<Budget>>,
-    window: Instant,
-    remaining: AtomicUsize,
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        let mut budget = self.budget.lock().unwrap();
-        if budget.started == self.window {
-            budget.available += self.remaining.load(Ordering::SeqCst);
-        }
-    }
-}
-
-impl Budget {
-    fn reserve(
-        shared: &Arc<Mutex<Self>>,
-        key: &Key,
-        retry_interval: Duration,
-    ) -> Result<Arc<Lease>> {
-        let now = Instant::now();
-        // Allow at least one scheduled retry even with a slower user setting.
-        // Default cadence retains the existing thirty-minute abandonment limit.
-        let expires_at = now + (WINDOW * 10).max(retry_interval.saturating_mul(2));
-        let cost = if key.is_listing() {
-            LIST_RESERVATION
-        } else {
-            RECORD_RESERVATION
-        };
-        let mut state = shared.lock().unwrap();
-        // A slow automatic caller may not return for several budget windows.
-        // Keep its reserved turn until real demand expires, just like pending
-        // work. Promotion itself must not renew that demand deadline.
-        let mut released = 0;
-        state.grants.retain(|key, (cost, deadline)| {
-            let live = key.scope.is_current() && now < *deadline;
-            if !live {
-                released += *cost;
-            }
-            live
-        });
-        state.available += released;
-        if now.duration_since(state.started) >= WINDOW {
-            state.started = now;
-            // Carried grants reserve capacity in the NEW window, not credits
-            // in addition to its cap. Claimed leases still expire per window.
-            state.available = ATTEMPTS - state.grants.values().map(|(cost, _)| cost).sum::<usize>();
-        }
-        state
-            .pending
-            .retain(|(key, _, deadline)| key.scope.is_current() && now < *deadline);
-        // Queue position is FIFO age; this deadline follows actual retries.
-        // Retrying active work must not expire behind a sustained backlog.
-        if let Some((_, _, deadline)) = state.pending.iter_mut().find(|(k, _, _)| k == key) {
-            *deadline = expires_at;
-        }
-        // Reserve older denied work first, even when the sweep visits a busy
-        // workspace first again, preserving grants for slower callers.
-        while let Some((_, cost, _)) = state.pending.front() {
-            if *cost > state.available {
-                break;
-            }
-            let (key, cost, deadline) = state.pending.pop_front().unwrap();
-            state.available -= cost;
-            state.grants.insert(key, (cost, deadline));
-        }
-        let admitted = state.grants.remove(key).is_some();
-        if !admitted {
-            if state.pending.is_empty() && state.available >= cost {
-                state.available -= cost;
-            } else {
-                if state.pending.len() < REPOSITORIES + RECORDS
-                    && !state.pending.iter().any(|(k, _, _)| k == key)
-                {
-                    state.pending.push_back((key.clone(), cost, expires_at));
-                }
-                return Err(unknown(BUDGET_DEFERRED));
-            }
-        }
-        Ok(Arc::new(Lease {
-            budget: shared.clone(),
-            window: state.started,
-            remaining: AtomicUsize::new(cost),
-        }))
-    }
-}
-
 type Slots = Arc<Mutex<HashMap<Key, (Instant, Arc<Slot>)>>>;
 
 #[derive(Clone)]
 pub(crate) struct Discovery {
     slots: Slots,
-    budget: Arc<Mutex<Budget>>,
     concurrent: Arc<tokio::sync::Semaphore>,
     // Background reads answered with a budget deferral (fresh or shared from
     // the slot) since the last sweep summary drained them, per repository.
@@ -340,7 +230,6 @@ impl Default for Discovery {
     fn default() -> Self {
         Self {
             slots: Arc::default(),
-            budget: Arc::default(),
             concurrent: Arc::new(tokio::sync::Semaphore::new(4)),
             deferred_reads: Arc::default(),
         }
@@ -419,7 +308,6 @@ impl Discovery {
     #[cfg(test)]
     pub(crate) fn expire(&self) {
         self.age_entries(WINDOW);
-        self.budget.lock().unwrap().started -= WINDOW;
     }
 
     #[cfg(test)]
@@ -431,13 +319,6 @@ impl Discovery {
                 }
             }
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn exhaust_budget(&self) {
-        let mut budget = self.budget.lock().unwrap();
-        budget.available = 0;
-        budget.grants.clear();
     }
 
     fn slot(&self, key: &Key) -> Result<Arc<Slot>> {
@@ -571,44 +452,66 @@ impl Discovery {
         });
         let mut background_deferred = false;
         let result = async {
-            if services.sweeps_rate_limited() {
-                return Err(unknown(QUOTA_PAUSED));
-            }
-            // An explicit user refresh has its own demand; background
-            // saturation must not defer it. Keep shared concurrency and the
-            // per-attempt authorization/quota checks for both kinds of read.
-            let lease = force_after
-                .is_none()
-                .then(|| {
-                    Budget::reserve(&self.budget, &key, max_age)
-                        .inspect_err(|_| background_deferred = true)
-                })
-                .transpose()?;
-            let _permit = self
-                .concurrent
-                .acquire()
-                .await
-                .map_err(|_| unknown("PR refresh stopped"))?;
-            let owner = services.clone();
-            let scope = key.scope.clone();
+            // A background read takes its reads from the shared forge
+            // budget (every process of the tenant draws from one bucket),
+            // which also answers the pause. An explicit user refresh has its
+            // own demand and takes no tokens, but still waits out the pause.
+            // Keep shared concurrency and the per-attempt authorization and
+            // pause checks for both kinds of read.
+            let reservation = if force_after.is_none() {
+                let cost = if key.is_listing() {
+                    crate::forge_budget::REPOSITORY_LIST_COST
+                } else {
+                    crate::forge_budget::RECORD_READ_COST
+                };
+                match services.take_sweep_budget(cost).await {
+                    crate::forge_budget::SweepBudget::Granted(reservation) => Some(reservation),
+                    crate::forge_budget::SweepBudget::Wait(_) => {
+                        background_deferred = true;
+                        return Err(unknown(BUDGET_DEFERRED));
+                    }
+                    crate::forge_budget::SweepBudget::Paused => {
+                        return Err(unknown(QUOTA_PAUSED));
+                    }
+                }
+            } else {
+                if services.sweeps_rate_limited().await {
+                    return Err(unknown(QUOTA_PAUSED));
+                }
+                None
+            };
+            // An unused reservation (the semaphore closed, or the read was
+            // cancelled) is refunded when it drops.
+            let Ok(_permit) = self.concurrent.acquire().await else {
+                return Err(unknown("PR refresh stopped"));
+            };
+            let reserved = reservation
+                .as_ref()
+                .map(crate::forge_budget::SweepReservation::reserved);
+            let attempts = reservation.as_ref().map_or_else(
+                || Arc::new(AtomicU64::new(0)),
+                crate::forge_budget::SweepReservation::attempts,
+            );
             let budget_denied = Arc::new(AtomicBool::new(false));
-            let denied = budget_denied.clone();
-            let admission = Arc::new(move || {
-                if !scope.is_current() || owner.sweeps_rate_limited() {
-                    return false;
-                }
-                let allowed = lease.as_ref().is_none_or(|lease| {
-                    lease.window.elapsed() < WINDOW
-                        && lease
-                            .remaining
-                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                            .is_ok()
-                });
-                if !allowed {
-                    denied.store(true, Ordering::SeqCst);
-                }
-                allowed
-            });
+            let admission = {
+                let owner = services.clone();
+                let scope = key.scope.clone();
+                let attempts = attempts.clone();
+                let denied = budget_denied.clone();
+                Arc::new(move || {
+                    if !scope.is_current() || owner.forge_pause_seen_in_force() {
+                        return false;
+                    }
+                    // A background read stays within its reservation.
+                    let used = attempts.fetch_add(1, Ordering::SeqCst);
+                    if reserved.is_some_and(|reserved| used >= reserved) {
+                        attempts.fetch_sub(1, Ordering::SeqCst);
+                        denied.store(true, Ordering::SeqCst);
+                        return false;
+                    }
+                    true
+                })
+            };
             let (result, terminal_denial) = with_admission_tracking(admission, async {
                 if let Some(number) = key.number {
                     return sc
@@ -662,6 +565,9 @@ impl Discovery {
                 Ok(Value::Oversized)
             })
             .await;
+            if let Some(reservation) = reservation {
+                reservation.settle().await;
+            }
             // A refused retry can still return a real 429/500 response. Only
             // a terminal local denial may be bypassed by an explicit demand.
             background_deferred = terminal_denial && budget_denied.load(Ordering::SeqCst);
@@ -850,11 +756,7 @@ mod tests {
     /// WARN fan-out (intent-hq/intent#7264).
     #[test]
     fn budget_deferral_is_classified_on_both_sides_of_the_error_mapping() {
-        let budget = Arc::new(Mutex::new(Budget::default()));
-        budget.lock().unwrap().available = 0;
-        let denied = Budget::reserve(&budget, &key(&scope(), 0, None), WINDOW)
-            .err()
-            .expect("an exhausted budget defers background work");
+        let denied = unknown(BUDGET_DEFERRED);
         assert!(is_budget_deferral_sc(&denied), "{denied:?}");
         let mapped = pr_ops::map_sc_err(denied);
         assert!(is_budget_deferral(&mapped), "{mapped:?}");
@@ -883,248 +785,5 @@ mod tests {
             REPOSITORIES
         );
         assert_eq!(slots.keys().filter(|k| k.number.is_some()).count(), RECORDS);
-    }
-
-    #[test]
-    fn shared_discovery_budget_refunds_unused_and_prioritizes_deferred_work() {
-        let budget = Arc::new(Mutex::new(Budget::default()));
-        let scope = scope();
-        let first = Budget::reserve(&budget, &key(&scope, 0, None), WINDOW).unwrap();
-        first.remaining.fetch_sub(3, Ordering::SeqCst);
-        drop(first);
-        assert_eq!(budget.lock().unwrap().available, ATTEMPTS - 3);
-        // Exhaust the remaining budget, then register a backlog in visitation
-        // order. Next window must reserve it before the first workspace again.
-        budget.lock().unwrap().available = 0;
-        for i in 1..=4 {
-            assert!(Budget::reserve(&budget, &key(&scope, i, None), WINDOW).is_err());
-        }
-        budget.lock().unwrap().started -= WINDOW;
-        assert!(Budget::reserve(&budget, &key(&scope, 0, None), WINDOW).is_err());
-        for i in 1..=3 {
-            let lease = Budget::reserve(&budget, &key(&scope, i, None), WINDOW).unwrap();
-            lease.remaining.store(0, Ordering::SeqCst);
-        }
-        budget.lock().unwrap().started -= WINDOW;
-        let fourth = Budget::reserve(&budget, &key(&scope, 4, None), WINDOW).unwrap();
-        assert_eq!(fourth.remaining.load(Ordering::SeqCst), LIST_RESERVATION);
-    }
-
-    #[test]
-    fn shared_discovery_old_leases_cannot_refill_a_new_window() {
-        let budget = Arc::new(Mutex::new(Budget::default()));
-        let scope = scope();
-        let lease = Budget::reserve(&budget, &key(&scope, 0, None), WINDOW).unwrap();
-        budget.lock().unwrap().started -= WINDOW;
-        let current = Budget::reserve(&budget, &key(&scope, 1, None), WINDOW).unwrap();
-        let available = budget.lock().unwrap().available;
-        drop(lease);
-        assert_eq!(budget.lock().unwrap().available, available);
-        drop(current);
-        assert_eq!(budget.lock().unwrap().available, ATTEMPTS);
-    }
-    #[tokio::test(start_paused = true)]
-    async fn shared_discovery_carried_grants_share_the_current_window_cap() {
-        let budget = Arc::new(Mutex::new(Budget::default()));
-        let scope = scope();
-        budget.lock().unwrap().available = 0;
-        for repo in 0..3 {
-            assert!(Budget::reserve(&budget, &key(&scope, repo, None), WINDOW).is_err());
-        }
-        tokio::time::advance(WINDOW).await;
-        let old = Budget::reserve(&budget, &key(&scope, 0, None), WINDOW).unwrap();
-        // Two unclaimed grants outlive four windows before their idle callers
-        // return. New work must share capacity with them, never add to it.
-        tokio::time::advance(WINDOW * 4).await;
-        let current = Budget::reserve(&budget, &key(&scope, 3, Some(1)), WINDOW).unwrap();
-        let mut leases = vec![current];
-        for repo in 1..3 {
-            leases.push(Budget::reserve(&budget, &key(&scope, repo, None), WINDOW).unwrap());
-        }
-        leases.push(Budget::reserve(&budget, &key(&scope, 4, None), WINDOW).unwrap());
-        leases.push(Budget::reserve(&budget, &key(&scope, 3, Some(2)), WINDOW).unwrap());
-        assert_eq!(budget.lock().unwrap().available, 0);
-        assert_eq!(
-            leases
-                .iter()
-                .map(|l| l.remaining.load(Ordering::SeqCst))
-                .sum::<usize>(),
-            ATTEMPTS
-        );
-        assert!(leases.iter().all(|l| l.window == Instant::now()));
-        drop(old);
-        assert_eq!(
-            budget.lock().unwrap().available,
-            0,
-            "old leases cannot refund carried grants"
-        );
-        for lease in leases {
-            lease.remaining.store(0, Ordering::SeqCst);
-        }
-        assert!(Budget::reserve(&budget, &key(&scope, 3, Some(3)), WINDOW).is_err());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn shared_discovery_abandoned_grants_expire_at_original_demand_deadline() {
-        // Exercise pruning both during and at the reset of a budget window.
-        for reset_at_expiry in [false, true] {
-            let budget = Arc::new(Mutex::new(Budget::default()));
-            let scope = scope();
-            budget.lock().unwrap().available = 0;
-            for repo in 0..3 {
-                assert!(Budget::reserve(&budget, &key(&scope, repo, None), WINDOW).is_err());
-            }
-            tokio::time::advance(WINDOW).await;
-            let active = key(&scope, 3, None);
-            assert!(Budget::reserve(&budget, &active, WINDOW).is_err());
-            tokio::time::advance((WINDOW * 9).checked_sub(Duration::from_secs(1)).unwrap()).await;
-            assert!(Budget::reserve(&budget, &active, WINDOW).is_err());
-            assert_eq!(
-                budget.lock().unwrap().grants.len(),
-                3,
-                "live until exactly 1800s"
-            );
-            if reset_at_expiry {
-                budget.lock().unwrap().started -= WINDOW;
-            }
-            tokio::time::advance(Duration::from_secs(1)).await;
-            let lease = Budget::reserve(&budget, &active, WINDOW).unwrap();
-            assert!(budget.lock().unwrap().grants.is_empty());
-            assert_eq!(
-                budget.lock().unwrap().available,
-                ATTEMPTS - LIST_RESERVATION
-            );
-            drop(lease);
-            assert_eq!(
-                budget.lock().unwrap().available,
-                ATTEMPTS,
-                "refund exactly once"
-            );
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn shared_discovery_revoked_grants_refund_once_with_or_without_window_reset() {
-        for reset in [false, true] {
-            let budget = Arc::new(Mutex::new(Budget::default()));
-            let revoked = scope();
-            budget.lock().unwrap().available = 0;
-            for repo in 0..3 {
-                assert!(Budget::reserve(&budget, &key(&revoked, repo, None), WINDOW).is_err());
-            }
-            tokio::time::advance(WINDOW).await;
-            assert!(Budget::reserve(&budget, &key(&revoked, 3, None), WINDOW).is_err());
-            assert_eq!(budget.lock().unwrap().grants.len(), 3);
-            intent_sourcecontrol::cache_scope::invalidate_authorization();
-            if reset {
-                tokio::time::advance(WINDOW).await;
-            }
-            let current = scope();
-            for _ in 0..2 {
-                let lease = Budget::reserve(&budget, &key(&current, 4, None), WINDOW).unwrap();
-                assert!(budget.lock().unwrap().grants.is_empty());
-                assert!(budget.lock().unwrap().pending.is_empty());
-                assert_eq!(
-                    budget.lock().unwrap().available,
-                    ATTEMPTS - LIST_RESERVATION
-                );
-                drop(lease);
-                assert_eq!(budget.lock().unwrap().available, ATTEMPTS);
-            }
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn shared_discovery_slow_abandoned_demand_expires_without_promotion_renewal() {
-        for seconds in [1800, 3600] {
-            for promote in [false, true] {
-                let budget = Arc::new(Mutex::new(Budget::default()));
-                let scope = scope();
-                let abandoned = key(&scope, 0, None);
-                let active = key(&scope, 1, None);
-                let interval = Duration::from_secs(seconds);
-                budget.lock().unwrap().available = 0;
-                assert!(Budget::reserve(&budget, &abandoned, interval).is_err());
-                tokio::time::advance(WINDOW).await;
-                if promote {
-                    drop(Budget::reserve(&budget, &active, WINDOW).unwrap());
-                }
-                // Freeze an exhausted window so we can observe the pending
-                // deadline too, without implicitly promoting the waiter.
-                tokio::time::advance(
-                    (interval * 2)
-                        .checked_sub(WINDOW + Duration::from_secs(1))
-                        .unwrap(),
-                )
-                .await;
-                {
-                    let mut state = budget.lock().unwrap();
-                    state.started = Instant::now();
-                    state.available = 0;
-                }
-                assert!(Budget::reserve(&budget, &active, WINDOW).is_err());
-                {
-                    let state = budget.lock().unwrap();
-                    assert!(
-                        state.grants.contains_key(&abandoned)
-                            || state.pending.iter().any(|(k, _, _)| k == &abandoned)
-                    );
-                }
-                tokio::time::advance(Duration::from_secs(1)).await;
-                let _ = Budget::reserve(&budget, &active, WINDOW);
-                let state = budget.lock().unwrap();
-                assert!(!state.grants.contains_key(&abandoned));
-                assert!(state.pending.iter().all(|(k, _, _)| k != &abandoned));
-            }
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn shared_discovery_repair_active_fifo_survives_sixty_windows() {
-        let budget = Arc::new(Mutex::new(Budget::default()));
-        let scope = scope();
-        let keys: Vec<_> = (0..170)
-            .map(|i| key(&scope, i, None))
-            .chain((0..20).map(|i| key(&scope, 170, Some(i))))
-            .collect();
-        let mut admitted = HashSet::new();
-        for _ in 0..60 {
-            let mut attempts = 0;
-            for (i, key) in keys.iter().enumerate() {
-                if let Ok(lease) = Budget::reserve(&budget, key, WINDOW) {
-                    // A complete ten-page list, or one targeted PR read.
-                    let cost = if key.number.is_none() { 10 } else { 1 };
-                    lease.remaining.fetch_sub(cost, Ordering::SeqCst);
-                    attempts += cost;
-                    admitted.insert(i);
-                }
-            }
-            assert!(attempts <= ATTEMPTS);
-            tokio::time::advance(WINDOW).await;
-        }
-        assert_eq!(
-            admitted.len(),
-            keys.len(),
-            "continuously active late repositories and records must not starve"
-        );
-    }
-    #[tokio::test(start_paused = true)]
-    async fn shared_discovery_repair_fifo_expires_only_abandoned_waiters() {
-        let budget = Arc::new(Mutex::new(Budget::default()));
-        let scope = scope();
-        let active = key(&scope, 0, None);
-        let abandoned = key(&scope, 1, None);
-        budget.lock().unwrap().available = 0;
-        assert!(Budget::reserve(&budget, &active, WINDOW).is_err());
-        assert!(Budget::reserve(&budget, &abandoned, WINDOW).is_err());
-        for _ in 0..11 {
-            tokio::time::advance(WINDOW).await;
-            // Keep this window exhausted, so only liveness/retention runs.
-            budget.lock().unwrap().started = Instant::now();
-            assert!(Budget::reserve(&budget, &active, WINDOW).is_err());
-        }
-        let state = budget.lock().unwrap();
-        assert_eq!(state.pending.len(), 1);
-        assert!(state.pending.front().is_some_and(|(k, _, _)| k == &active));
     }
 }
