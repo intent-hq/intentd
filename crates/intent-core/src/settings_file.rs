@@ -1484,17 +1484,24 @@ impl RemoteAgentsSettings {
 }
 
 /// Resolve the base directory for runner checkouts (`remoteAgents.workDir` or
-/// `INTENTD_EXECUTOR_WORK_DIR`), expanding `~` for configured values and
-/// falling back to `<home>/.intentd/w` when unset.
+/// `INTENTD_EXECUTOR_WORK_DIR`), expanding `~` against `home` for configured
+/// values and falling back to `<home>/.intentd/w` when unset.
+///
+/// The returned path is stripped of redundant `.` segments and trailing slashes
+/// and rejects `..` parent-directory segments so pointer readers (`read_home`,
+/// `read_workspace_home`) always round-trip every accepted path.
 ///
 /// # Errors
 ///
 /// Returns `Error::InvalidParams` when a non-empty configured path contains a
-/// NUL byte or does not resolve to an absolute path.
+/// NUL byte, contains `..` segments, or does not resolve to an absolute path.
 pub fn resolve_remote_agents_work_dir(
     configured: Option<&str>,
     home: Option<&std::path::Path>,
 ) -> crate::Result<Option<std::path::PathBuf>> {
+    use std::path::{Component, PathBuf};
+
+    let abs_home = home.filter(|h| h.is_absolute());
     let trimmed = configured.map(str::trim).filter(|s| !s.is_empty());
     if let Some(raw) = trimmed {
         if raw.contains('\0') {
@@ -1502,51 +1509,77 @@ pub fn resolve_remote_agents_work_dir(
                 "remoteAgents.workDir must not contain NUL bytes".into(),
             ));
         }
-        let dir = std::path::PathBuf::from(crate::expand_tilde_string(raw));
-        if !dir.is_absolute() {
+        let expanded = match abs_home {
+            Some(h) => crate::expand_tilde_with(raw, h),
+            None => PathBuf::from(raw),
+        };
+        if !expanded.is_absolute() {
             return Err(crate::Error::InvalidParams(format!(
                 "remoteAgents.workDir must be an absolute path, got `{raw}`"
             )));
         }
-        return Ok(Some(dir));
+        let mut clean = PathBuf::new();
+        for comp in expanded.components() {
+            match comp {
+                Component::ParentDir => {
+                    return Err(crate::Error::InvalidParams(format!(
+                        "remoteAgents.workDir must not contain `..` segments, got `{raw}`"
+                    )));
+                }
+                Component::CurDir => {}
+                other => clean.push(other.as_os_str()),
+            }
+        }
+        return Ok(Some(clean));
     }
-    Ok(home
-        .filter(|h| h.is_absolute())
-        .map(|h| h.join(".intentd").join("w")))
+    Ok(abs_home.map(|h| {
+        let mut clean = PathBuf::new();
+        for comp in h.components() {
+            if !matches!(comp, Component::CurDir) {
+                clean.push(comp.as_os_str());
+            }
+        }
+        clean.join(".intentd").join("w")
+    }))
 }
 
-/// Lexically normalize an absolute path and canonicalize its nearest existing
-/// ancestor so symlinked aliases (e.g. `/var` vs `/private/var`) compare equal.
+/// Normalize an absolute path for overlap comparison, resolving symlinks on
+/// existing prefixes *before* folding `..` segments so `/link/../target`
+/// matches kernel resolution even when `target` does not exist yet.
 fn normalize_for_overlap(path: &std::path::Path) -> std::path::PathBuf {
     use std::path::{Component, PathBuf};
 
-    let mut lexical = PathBuf::new();
+    if path.exists() {
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            return canon;
+        }
+    }
+    let mut resolved = PathBuf::new();
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                lexical.pop();
+                resolved.pop();
             }
-            other => lexical.push(other.as_os_str()),
+            other => {
+                resolved.push(other.as_os_str());
+                if resolved.exists() {
+                    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                        resolved = canon;
+                    }
+                }
+            }
         }
     }
-    let mut existing = lexical.as_path();
-    let mut tail = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            return lexical;
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = existing.parent() else {
-            return lexical;
-        };
-        existing = parent;
-    }
-    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
-    for part in tail.into_iter().rev() {
-        resolved.push(part);
-    }
     resolved
+}
+
+/// Whether `parent` equals or encloses `child` after symlink-aware normalization.
+#[must_use]
+pub fn path_contains(parent: &std::path::Path, child: &std::path::Path) -> bool {
+    let np = normalize_for_overlap(parent);
+    let nc = normalize_for_overlap(child);
+    nc.starts_with(&np)
 }
 
 /// Whether `a` and `b` are the same directory or one lies inside the other.
@@ -4592,16 +4625,28 @@ mod tests {
             Some(std::path::PathBuf::from("/home/tester/.intentd/w"))
         );
         assert_eq!(
-            resolve_remote_agents_work_dir(Some("/mnt/nvme/runner"), Some(home)).unwrap(),
+            resolve_remote_agents_work_dir(Some("/mnt/nvme/./runner/"), Some(home)).unwrap(),
             Some(std::path::PathBuf::from("/mnt/nvme/runner"))
         );
+        // Tilde expansion uses the passed `home`, never leaking process $HOME.
+        assert_eq!(
+            resolve_remote_agents_work_dir(Some("~/runner"), Some(home)).unwrap(),
+            Some(std::path::PathBuf::from("/home/tester/runner"))
+        );
+        assert_eq!(
+            resolve_remote_agents_work_dir(Some("~"), Some(home)).unwrap(),
+            Some(std::path::PathBuf::from("/home/tester"))
+        );
+        assert!(resolve_remote_agents_work_dir(Some("~/runner"), None).is_err());
         assert!(resolve_remote_agents_work_dir(Some("relative/path"), Some(home)).is_err());
+        assert!(resolve_remote_agents_work_dir(Some("/mnt/a/../runner"), Some(home)).is_err());
+        assert!(resolve_remote_agents_work_dir(Some("~/../runner"), Some(home)).is_err());
         assert!(resolve_remote_agents_work_dir(Some("/bad\0path"), Some(home)).is_err());
         assert_eq!(resolve_remote_agents_work_dir(None, None).unwrap(), None);
     }
 
     #[test]
-    fn paths_overlap_catches_equal_nested_and_excludes_siblings() {
+    fn paths_overlap_catches_equal_nested_symlinks_and_excludes_siblings() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("intent");
         let child = a.join("runner");
@@ -4609,8 +4654,25 @@ mod tests {
         assert!(paths_overlap(&a, &a));
         assert!(paths_overlap(&a, &child));
         assert!(paths_overlap(&child, &a));
+        assert!(path_contains(&a, &child));
+        assert!(!path_contains(&child, &a));
         assert!(!paths_overlap(&a, &sibling));
         assert!(!paths_overlap(&sibling, &a));
+
+        #[cfg(unix)]
+        {
+            let real_sub = a.join("sub");
+            std::fs::create_dir_all(&real_sub).unwrap();
+            let link = dir.path().join("link-to-sub");
+            std::os::unix::fs::symlink(&real_sub, &link).unwrap();
+            let via_symlink_parent = link.join("..").join("workspaces");
+            let real_workspaces = a.join("workspaces");
+            assert!(
+                paths_overlap(&via_symlink_parent, &real_workspaces),
+                "symlink + `..` must resolve through the symlink target"
+            );
+            assert!(paths_overlap(&link, &real_sub));
+        }
     }
 
     #[test]

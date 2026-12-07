@@ -1180,6 +1180,13 @@ impl SettingsRegistry {
             candidate.revision = revision;
         }
         let snapshot = Arc::new(build_snapshot(&candidate)?);
+        let runner_changed =
+            expected.effective.remote_agents.work_dir != snapshot.effective.remote_agents.work_dir;
+        let worktrees_changed = expected.effective.workspace.worktrees_location
+            != snapshot.effective.workspace.worktrees_location;
+        if runner_changed || worktrees_changed {
+            validate_runner_work_dir_against_workspaces(&snapshot, runner_changed)?;
+        }
         if expected.effective.source_control.gitlab != snapshot.effective.source_control.gitlab
             && snapshot
                 .effective
@@ -1370,8 +1377,28 @@ fn validate_runner_work_dir_against_workspaces(
     let Some(runner_dir) = runner_dir else {
         return Ok(());
     };
-    let local_root = effective_local_workspaces_root(snapshot);
-    if let Some(local_root) = local_root {
+    let mut local_roots = Vec::new();
+    if let Some(local_root) = effective_local_workspaces_root(snapshot) {
+        local_roots.push(local_root);
+    }
+    // Even when `workspaces.root` is startup-pinned, also check an explicitly
+    // configured absolute `workspace.worktreesLocation` so a latent overlap
+    // cannot be persisted while the env var masks it.
+    if let Some(configured_loc) = snapshot
+        .effective
+        .workspace
+        .worktrees_location
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| std::path::PathBuf::from(intent_core::expand_tilde_string(s)))
+        .filter(|p| p.is_absolute())
+    {
+        if !local_roots.contains(&configured_loc) {
+            local_roots.push(configured_loc);
+        }
+    }
+    for local_root in local_roots {
         if intent_core::settings_file::paths_overlap(&runner_dir, &local_root) {
             return Err(Error::InvalidParams(format!(
                 "remoteAgents.workDir ({}) must not overlap with the local workspaces \

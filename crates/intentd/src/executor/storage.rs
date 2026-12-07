@@ -226,10 +226,89 @@ fn owned_by(dir: &Path, agent_id: &str) -> bool {
         && std::fs::read(dir.join(OWNER)).is_ok_and(|owner| owner == agent_id.as_bytes())
 }
 
+/// Whether `dir` is a real directory (not a symlink) owned by the current user.
+fn owned_real_dir(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir)
+        .is_ok_and(|m| m.is_dir() && m.uid() == nix::unistd::getuid().as_raw())
+}
+
+/// Write `<dir>/.home`, `<record>/workspace` (when known), and atomically
+/// record `<dir>` in `<record>/home` so pointer-based lookup and cleanup keep
+/// working across `remoteAgents.workDir` changes.
+fn write_home_pointer(
+    record: &Path,
+    dir: &Path,
+    home_id: &str,
+    workspace_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let mut private = std::fs::DirBuilder::new();
+    private.recursive(true).mode(0o700);
+    private
+        .create(record)
+        .context("create the home's record directory")?;
+    std::fs::write(dir.join(HOME_OWNER), home_id.as_bytes())
+        .context("claim the home's directory")?;
+    let ws = workspace_id.map(str::to_owned).or_else(|| {
+        std::fs::read_to_string(dir.join(HOME_WORKSPACE))
+            .ok()
+            .filter(|id| valid_id(id))
+    });
+    if let Some(ws) = ws {
+        std::fs::write(record.join(HOME_WORKSPACE), ws.as_bytes())
+            .context("record the home's workspace")?;
+    }
+    let pointer = record.join(HOME);
+    let scratch = record.join("home.tmp");
+    let written = std::fs::write(
+        &scratch,
+        std::os::unix::ffi::OsStrExt::as_bytes(dir.as_os_str()),
+    )
+    .and_then(|()| std::fs::rename(&scratch, &pointer));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&scratch);
+        return Err(e).context("record the home's pointer");
+    }
+    Ok(())
+}
+
+/// Migrate pre-pointer workspace homes under `<base>/<tag>/homes/<homeId>` into
+/// `<root>/homes/<homeId>/home` pointer records (plus `.home` owner markers) so
+/// changing `remoteAgents.workDir` preserves untouched pre-upgrade homes.
+pub(super) fn migrate_legacy_homes_in_base(root: &Path, base: &Path) {
+    let tag = credential_tag(root);
+    let legacy_homes = base.join(&tag).join(HOMES);
+    let Ok(entries) = std::fs::read_dir(&legacy_homes) else {
+        return;
+    };
+    for entry in entries.filter_map(std::result::Result::ok) {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !valid_id(&name) {
+            continue;
+        }
+        let dir = entry.path();
+        if !owned_real_dir(&dir) {
+            continue;
+        }
+        let record = root.join(HOMES).join(&name);
+        if record.join(HOME).exists() {
+            continue;
+        }
+        if let Err(error) = write_home_pointer(&record, &dir, &name, None) {
+            tracing::warn!(
+                home = %name,
+                %error,
+                "executor: could not migrate legacy workspace home pointer"
+            );
+        }
+    }
+}
+
 /// Whether `dir` is a real directory whose workspace-home owner file names
 /// `home_id`.
 fn home_owned_by(dir: &Path, home_id: &str) -> bool {
-    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+    owned_real_dir(dir)
         && std::fs::read(dir.join(HOME_OWNER)).is_ok_and(|owner| owner == home_id.as_bytes())
 }
 
@@ -463,10 +542,22 @@ impl Storage {
     }
 
     /// Resolve the work base dynamically (e.g. live from `SettingsRegistry`)
-    /// whenever a new agent or workspace home is allocated.
+    /// whenever a new agent or workspace home is allocated. Immediately
+    /// migrates any pre-pointer workspace homes in the current work base so
+    /// a later `remoteAgents.workDir` switch keeps them tracked and cleanable.
     pub(super) fn with_work_base_resolver(mut self, resolver: WorkBaseResolver) -> Self {
         self.work_base = Some(resolver);
+        self.migrate_legacy_homes();
         self
+    }
+
+    /// Migrate any untouched pre-pointer workspace homes in the currently
+    /// configured work base into `<root>/homes/<homeId>/home` pointer records.
+    fn migrate_legacy_homes(&self) {
+        let _homes = self.lock_homes();
+        if let Some(base) = self.work_base.as_ref().and_then(|r| r().ok().flatten()) {
+            migrate_legacy_homes_in_base(&self.root, &base);
+        }
     }
 
     fn current_work(&self) -> anyhow::Result<Option<PathBuf>> {
@@ -697,14 +788,15 @@ impl Storage {
         let work = self.current_work_best_effort();
         if let Some(work) = &work {
             let legacy = work.join(HOMES).join(&home_id.0);
-            if !record.join(HOME).exists() && legacy.is_dir() {
+            if !record.join(HOME).exists() && owned_real_dir(&legacy) {
                 return Some(legacy);
             }
         }
         let legacy_in_root = match work {
-            None => record.is_dir(),
+            None => owned_real_dir(&record),
             Some(_) => {
-                !record.join(HOME).exists()
+                owned_real_dir(&record)
+                    && !record.join(HOME).exists()
                     && (record.join(WORK).exists() || record.join(TMP).exists())
             }
         };
@@ -730,7 +822,12 @@ impl Storage {
         if let Some(existing) = self.find_workspace_home(home_id) {
             std::fs::write(existing.join(HOME_WORKSPACE), workspace_id.0.as_bytes())
                 .context("record the home's workspace")?;
-            if record.join(HOME).exists() {
+            if existing != record && !record.join(HOME).exists() {
+                // Backfill pointer and `.home` owner marker for a legacy or
+                // crash-recovered workspace home so a later `workDir` change
+                // never orphans it.
+                write_home_pointer(&record, &existing, &home_id.0, Some(&workspace_id.0))?;
+            } else if record.join(HOME).exists() {
                 let _ = std::fs::write(record.join(HOME_WORKSPACE), workspace_id.0.as_bytes());
             }
             return Ok(existing);
@@ -741,20 +838,22 @@ impl Storage {
             builder.recursive(true).mode(0o700);
             builder
         };
-        private()
-            .create(&record)
-            .context("create the home's record directory")?;
-        std::fs::write(record.join(HOME_WORKSPACE), workspace_id.0.as_bytes())
-            .context("record the home's workspace")?;
         let Some(work) = work else {
+            private()
+                .create(&record)
+                .context("create the home's directory")?;
             let metadata =
                 std::fs::symlink_metadata(&record).context("inspect the home's directory")?;
             ensure!(
                 metadata.is_dir() && metadata.uid() == nix::unistd::getuid().as_raw(),
                 "the home's directory must be a directory owned by the user running intentd"
             );
+            std::fs::write(record.join(HOME_WORKSPACE), workspace_id.0.as_bytes())
+                .context("record the home's workspace")?;
             return Ok(record);
         };
+        // Validate and prepare `work` before minting `<root>/homes/<homeId>`
+        // so a permission/ownership/read-only error leaves no phantom record.
         Self::ensure_private_work_dir(&work)?;
         let dir = work.join(HOMES).join(&home_id.0);
         private()
@@ -765,21 +864,9 @@ impl Storage {
             metadata.is_dir() && metadata.uid() == nix::unistd::getuid().as_raw(),
             "the home's directory must be a directory owned by the user running intentd"
         );
-        std::fs::write(dir.join(HOME_OWNER), home_id.0.as_bytes())
-            .context("claim the home's directory")?;
         std::fs::write(dir.join(HOME_WORKSPACE), workspace_id.0.as_bytes())
             .context("record the home's workspace")?;
-        let pointer = record.join(HOME);
-        let scratch = record.join("home.tmp");
-        let written = std::fs::write(
-            &scratch,
-            std::os::unix::ffi::OsStrExt::as_bytes(dir.as_os_str()),
-        )
-        .and_then(|()| std::fs::rename(&scratch, &pointer));
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&scratch);
-            return Err(e).context("record the home's pointer");
-        }
+        write_home_pointer(&record, &dir, &home_id.0, Some(&workspace_id.0))?;
         Ok(dir)
     }
 
@@ -861,6 +948,12 @@ impl Storage {
         if let Some(work) = self.current_work_best_effort() {
             let legacy = work.join(HOMES).join(&home_id.0);
             remove_dir(&legacy)?;
+            if let Some(homes_dir) = legacy.parent() {
+                let _ = std::fs::remove_dir(homes_dir);
+                if let Some(tag_dir) = homes_dir.parent() {
+                    let _ = std::fs::remove_dir(tag_dir);
+                }
+            }
         }
         remove_dir(&record)
     }
@@ -1376,19 +1469,29 @@ mod tests {
     }
 
     #[test]
-    fn legacy_workspace_home_without_pointer_is_found_reused_and_removed() {
+    fn legacy_workspace_home_is_migrated_and_survives_work_base_switch() {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("node");
-        let work_base = parent.path().join("w");
-        let legacy_home = work_dir(&work_base, "node").join(HOMES).join("h-legacy");
+        let work_a = parent.path().join("w-a");
+        let work_b = parent.path().join("w-b");
+        let legacy_home = work_dir(&work_a, "node").join(HOMES).join("h-legacy");
         private_dirs(&legacy_home.join(WORK));
         std::fs::write(legacy_home.join(HOME_WORKSPACE), "ws-old").unwrap();
 
+        let active = Arc::new(std::sync::Mutex::new(Some(work_a.clone())));
+        let resolver: WorkBaseResolver = {
+            let active = active.clone();
+            Arc::new(move || Ok(active.lock().unwrap().clone()))
+        };
         let storage = Storage::open(&root, None)
             .unwrap()
-            .with_work_base(Some(&work_base));
+            .with_work_base_resolver(resolver);
         let hid = HomeId::from("h-legacy");
         let wid = WorkspaceId::from("ws-old");
+
+        // Switch work_base live BEFORE touching h-legacy: startup/open migration
+        // already persisted its pointer + `.home` marker so it is never stranded.
+        *active.lock().unwrap() = Some(work_b.clone());
 
         assert_eq!(
             storage.existing_home_worktree(&hid),
@@ -1396,10 +1499,102 @@ mod tests {
         );
         assert_eq!(storage.home_ids(), vec![(hid.clone(), Some(wid.clone()))]);
         assert_eq!(storage.home_dir(&wid, &hid).unwrap(), legacy_home);
+        assert!(legacy_home.join(HOME_OWNER).is_file());
+        assert!(root.join(HOMES).join("h-legacy").join(HOME).is_file());
 
         storage.remove_home(&hid).unwrap();
         assert!(!legacy_home.exists());
         assert!(storage.home_ids().is_empty());
+    }
+
+    #[test]
+    fn tampered_workspace_home_pointers_and_symlinks_are_refused() {
+        let parent = tempfile::tempdir().unwrap();
+        let (storage, work) = short_storage(parent.path());
+        let victim = parent.path().join("victim");
+        private_dirs(&victim);
+        std::fs::write(victim.join("keep"), "x").unwrap();
+
+        let sneaky = work.join(HOMES).join("..").join("..").join("victim");
+        for (hid, target) in [("h1", victim.clone()), ("h2", sneaky)] {
+            let rec = parent.path().join("node").join(HOMES).join(hid);
+            private_dirs(&rec);
+            std::fs::write(
+                rec.join(HOME),
+                std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str()),
+            )
+            .unwrap();
+            let id = HomeId::from(hid);
+            assert_eq!(storage.existing_home_worktree(&id), None);
+            storage.remove_home(&id).unwrap();
+            assert!(victim.join("keep").is_file());
+        }
+
+        // A symlink placed at the legacy home path is never followed.
+        let sym_home = work.join(HOMES).join("h-sym");
+        private_dirs(sym_home.parent().unwrap());
+        std::os::unix::fs::symlink(&victim, &sym_home).unwrap();
+        assert_eq!(storage.existing_home_worktree(&HomeId::from("h-sym")), None);
+        assert!(victim.join("keep").is_file());
+
+        // Revocation purge also ignores tampered pointers outside `<tag>/homes/<id>`.
+        let rec3 = parent.path().join("node").join(HOMES).join("h3");
+        private_dirs(&rec3);
+        std::fs::write(
+            rec3.join(HOME),
+            std::os::unix::ffi::OsStrExt::as_bytes(victim.as_os_str()),
+        )
+        .unwrap();
+        drop(storage);
+        remove_agent_homes(&parent.path().join("node"), Some(&parent.path().join("w")));
+        assert!(victim.join("keep").is_file());
+    }
+
+    #[test]
+    fn bad_permissions_work_dir_leaves_no_phantom_home_record() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("node");
+        let base = parent.path().join("w");
+        let tag_dir = work_dir(&base, "node");
+        std::fs::create_dir_all(&tag_dir).unwrap();
+        let mut open = std::fs::metadata(&tag_dir).unwrap().permissions();
+        open.set_mode(0o755);
+        std::fs::set_permissions(&tag_dir, open).unwrap();
+
+        let storage = Storage::open(&root, None)
+            .unwrap()
+            .with_work_base(Some(&base));
+        let err = storage
+            .home_dir(&WorkspaceId::from("ws1"), &HomeId::from("h-bad"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("chmod 700"), "{err}");
+        assert!(
+            !root.join(HOMES).join("h-bad").exists(),
+            "no phantom home record left after failed work dir check"
+        );
+        assert!(storage.home_ids().is_empty());
+    }
+
+    #[test]
+    fn resolved_work_dir_forms_round_trip_through_pointer_readers() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("node");
+        let raw_with_dots = format!("{}/./sub/", parent.path().display());
+        let resolved = intent_core::settings_file::resolve_remote_agents_work_dir(
+            Some(&raw_with_dots),
+            Some(parent.path()),
+        )
+        .unwrap();
+        let storage = Storage::open(&root, None)
+            .unwrap()
+            .with_work_base(resolved.as_deref());
+        let a1 = AgentId::from("agent-dot");
+        let h1 = HomeId::from("home-dot");
+        let wt = storage.agent_worktree(&a1).unwrap();
+        let hd = storage.home_dir(&WorkspaceId::from("ws1"), &h1).unwrap();
+        assert_eq!(storage.existing_worktree(&a1), Some(wt));
+        assert_eq!(storage.existing_home_worktree(&h1), Some(hd.join(WORK)));
     }
 
     #[test]

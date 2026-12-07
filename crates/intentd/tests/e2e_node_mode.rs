@@ -573,4 +573,39 @@ async fn node_mode_remote_agents_work_dir_setting_pin_and_overlap_guard() {
         json!(custom_runner.to_string_lossy().as_ref())
     );
     unpinned.stop(&mut uds).await;
+
+    // 3. Restart without INTENTD_EXECUTOR_WORK_DIR: setting persists from
+    // config.toml and `system.status` reports workspacesDisk* for the volume.
+    let mut cmd2 = common::hermetic_serve_command(dir.path());
+    cmd2.arg("--node")
+        .env("INTENTD_WORKSPACES_DIR", &workspaces_dir)
+        .env("INTENTD_ASSERT_HERMETIC_ROOT", "1")
+        .env("INTENTD_AUTH_TOKEN", TOKEN)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    common::hermetic_fixture_identity(&mut cmd2, dir.path());
+    cmd2.env_remove("INTENTD_EXECUTOR_WORK_DIR");
+    let mut restarted = Daemon {
+        child: GuardedChild::spawn(&mut cmd2).expect("respawn unpinned node daemon"),
+        data_dir: dir.path().to_path_buf(),
+    };
+    let mut uds = restarted.ready().await;
+    let got_after = uds
+        .call("settings.get", json!({ "path": "remoteAgents.workDir" }))
+        .await;
+    assert_ok(&got_after, "get persisted remoteAgents.workDir");
+    assert_eq!(
+        got_after["result"]["value"],
+        json!(custom_runner.to_string_lossy().as_ref())
+    );
+    assert_eq!(got_after["result"]["origin"], json!("file"));
+    let status = uds.call("system.status", json!({})).await;
+    assert_ok(&status, "node mode system.status");
+    assert!(
+        status["result"]["workspacesDiskTotalBytes"]
+            .as_u64()
+            .is_some_and(|n| n > 0),
+        "node mode system.status must report runner volume disk stats: {status}"
+    );
+    restarted.stop(&mut uds).await;
 }

@@ -1806,6 +1806,46 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
         }
     });
     *lock(&service.refresher) = Some(refresher);
+    // Migrate any pre-pointer workspace homes under the default `~/.intentd/w`
+    // and the boot work dir into `<root>/homes/<homeId>/home` pointers before
+    // any live `remoteAgents.workDir` change can strand them.
+    {
+        let executor_dir = parts.data_dir.join(EXECUTOR_DIR);
+        let default_base = machine_home()
+            .filter(|h| h.is_absolute())
+            .map(|h| h.join(".intentd").join("w"));
+        let boot_base = (service.deps.work_base)().ok().flatten();
+        let _ = tokio::task::spawn_blocking(move || {
+            let Ok(entries) = std::fs::read_dir(&executor_dir) else {
+                return;
+            };
+            let mut bases: Vec<PathBuf> = Vec::new();
+            if let Some(base) = default_base {
+                bases.push(base);
+            }
+            if let Some(base) = boot_base {
+                if !bases.contains(&base) {
+                    bases.push(base);
+                }
+            }
+            for entry in entries.filter_map(std::result::Result::ok) {
+                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if !storage::valid_id(&name) {
+                    continue;
+                }
+                let root = entry.path();
+                for base in &bases {
+                    storage::migrate_legacy_homes_in_base(&root, base);
+                }
+            }
+        })
+        .await;
+    }
     parts.slot.install(service.clone());
     parts.services.attach_executor_liveness(parts.slot.clone());
     Some(service)

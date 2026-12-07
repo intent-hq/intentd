@@ -3067,9 +3067,7 @@ async fn cmd_serve_owned(
     // `None` under the hermetic test guard with no workspaces dir; the fields
     // then stay absent.
     let workspaces_disk_root = if node_mode {
-        let home = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .filter(|h| h.is_absolute());
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         intent_services::try_runner_work_dir(&boot_settings, home.as_deref())
     } else {
         let workspaces_root_pinned =
@@ -5620,8 +5618,8 @@ fn apply_startup_pins(
             "INTENTD_SPECIALISTS_DIR",
         )?;
     }
-    if let Some(dir) =
-        std::env::var_os("INTENTD_EXECUTOR_WORK_DIR").filter(|d| !d.as_os_str().is_empty())
+    if let Some(dir) = std::env::var_os("INTENTD_EXECUTOR_WORK_DIR")
+        .filter(|d| !d.to_string_lossy().trim().is_empty())
     {
         pin(
             "remoteAgents.workDir",
@@ -8614,7 +8612,8 @@ fn report_config_status(config: &Config) {
         (
             "INTENTD_EXECUTOR_WORK_DIR",
             "remoteAgents.workDir",
-            std::env::var_os("INTENTD_EXECUTOR_WORK_DIR").is_some_and(|d| !d.is_empty()),
+            std::env::var_os("INTENTD_EXECUTOR_WORK_DIR")
+                .is_some_and(|d| !d.to_string_lossy().trim().is_empty()),
         ),
     ];
     let mut any = false;

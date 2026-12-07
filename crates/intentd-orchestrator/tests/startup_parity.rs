@@ -257,6 +257,10 @@ const STEPS: &[(&str, Step)] = &[
         "intent_services::try_workspaces_provisioning_parent",
         Wired("configured_workspaces_root"),
     ),
+    (
+        "intent_services::try_runner_work_dir",
+        Refused("an orchestrator is never a node/runner: its workspaces disk is the tenant's own root"),
+    ),
     // Process-wide daemon setup.
     (
         "acquire_data_dir_lock",
