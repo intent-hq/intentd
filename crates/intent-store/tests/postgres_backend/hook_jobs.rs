@@ -321,12 +321,23 @@ parity_test!(reconcile_creates_rows_for_pre_upgrade_hooks, |store| {
     let mut garbled = hook("h-garbled", HookState::Scheduled);
     garbled.next_run_at = Some("not a time".into());
     store.insert_hook(&garbled).await.unwrap();
+    // The right shape with an impossible date.
+    let mut feb30 = hook("h-feb30", HookState::Scheduled);
+    feb30.next_run_at = Some("2026-02-30T10:00:00Z".into());
+    store.insert_hook(&feb30).await.unwrap();
     store
         .insert_hook(&hook("h-gone", HookState::Cancelled))
         .await
         .unwrap();
     // As before the upgrade: active hooks without rows, orphan rows.
-    for id in ["h-old", "h-overdue", "h-running", "h-cron", "h-garbled"] {
+    for id in [
+        "h-old",
+        "h-overdue",
+        "h-running",
+        "h-cron",
+        "h-garbled",
+        "h-feb30",
+    ] {
         assert!(store.delete_keyed_job(HOOK_JOB_KIND, id).await.unwrap());
     }
     for id in ["h-gone", "h-deleted"] {
@@ -337,7 +348,7 @@ parity_test!(reconcile_creates_rows_for_pre_upgrade_hooks, |store| {
     }
 
     let changed = store.reconcile_keyed_jobs(&HOOK_KEYED_KIND).await.unwrap();
-    assert_eq!((changed.inserted, changed.deleted), (5, 2));
+    assert_eq!((changed.inserted, changed.deleted), (6, 2));
     assert_about(job_due_in(&store, "h-old").await.unwrap(), HOUR, "next run");
     assert_eq!(job_due_in(&store, "h-overdue").await, Some(Duration::ZERO));
     assert_about(
@@ -354,6 +365,11 @@ parity_test!(reconcile_creates_rows_for_pre_upgrade_hooks, |store| {
         job_due_in(&store, "h-garbled").await.unwrap(),
         Duration::from_secs(60),
         "an unparsable next run counts as absent",
+    );
+    let feb30_due = job_due_in(&store, "h-feb30").await.unwrap();
+    assert!(
+        feb30_due <= Duration::from_secs(61),
+        "{feb30_due:?}: due now or after its delay"
     );
     assert_eq!(job_due_in(&store, "h-gone").await, None);
     assert_eq!(job_due_in(&store, "h-deleted").await, None);

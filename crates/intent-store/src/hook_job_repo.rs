@@ -46,7 +46,9 @@ pub const HOOK_JOB_FALLBACK_PERIOD: Duration = Duration::from_secs(3600);
 /// missing row is due as [`hook_job_schedule`] computes it (now when
 /// overdue, both the due time and the period capped at [`JOB_DELAY_MAX`],
 /// ten years; a timestamp that does not parse counts as absent, on both
-/// backends, so one bad row cannot fail the tenant's reconcile); a `running` delay hook (a run cut short before the upgrade)
+/// backends alike (`julianday`, and Postgres's `sqlite_julianday`, which
+/// returns NULL instead of raising), so one bad row cannot fail the
+/// tenant's reconcile); a `running` delay hook (a run cut short before the upgrade)
 /// waits a fresh delay instead, so the interrupted run is not repeated at
 /// once.
 pub const HOOK_KEYED_KIND: KeyedKind = KeyedKind {
@@ -82,14 +84,12 @@ pub const HOOK_KEYED_KIND: KeyedKind = KeyedKind {
                 AND h.run_at IS NULL \
                 THEN clock_timestamp() + h.delay_ms * interval '1 millisecond' \
                 ELSE COALESCE( \
-                  CASE WHEN h.next_run_at ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}' \
-                    THEN h.next_run_at::timestamptz END, \
-                  CASE WHEN h.run_at ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}' \
-                    THEN h.run_at::timestamptz END, \
+                  to_timestamp((sqlite_julianday(h.next_run_at) - 2440587.5) * 86400), \
+                  to_timestamp((sqlite_julianday(h.run_at) - 2440587.5) * 86400), \
                   clock_timestamp() + h.delay_ms * interval '1 millisecond') \
               END, \
-              COALESCE(CASE WHEN h.expires_at ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}' \
-                THEN h.expires_at::timestamptz END, 'infinity'::timestamptz))), \
+              COALESCE(to_timestamp((sqlite_julianday(h.expires_at) - 2440587.5) * 86400), \
+                'infinity'::timestamptz))), \
             clock_timestamp() \
             FROM hook h WHERE h.tenant_id = $1 AND h.state IN ('scheduled', 'running') \
             ON CONFLICT (tenant_id, kind, job_key) DO NOTHING",

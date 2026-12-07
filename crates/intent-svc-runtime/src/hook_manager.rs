@@ -226,6 +226,24 @@ pub(crate) fn hook_wake_id(hook: &Hook, reason: &str) -> String {
     }
 }
 
+/// A run's result after its terminal write (an expiry or an eviction): the
+/// row goes once the write is done; a transient failure of the write
+/// (`Internal`, `ShuttingDown`, `NotOwner`) keeps it, so the run is retried
+/// and the hook never stays active without a row. Any other error would
+/// fail the same way on every retry (and re-run the script each time), so
+/// it is logged and the row goes; the reconcile restores it while the hook
+/// stays active.
+fn retry_if_transient(hook_id: &HookId, written: Result<()>) -> Result<JobNext> {
+    match written {
+        Ok(()) => Ok(JobNext::Remove),
+        Err(e @ (Error::Internal(_) | Error::ShuttingDown | Error::NotOwner(_))) => Err(e),
+        Err(e) => {
+            tracing::warn!(hook = %hook_id.0, error = %e, "hook terminal write failed; dropping its run");
+            Ok(JobNext::Remove)
+        }
+    }
+}
+
 /// `wakes` as the store's outbox JSON; `None` when empty.
 fn wakes_json(wakes: &[HookWake]) -> Option<String> {
     (!wakes.is_empty()).then(|| serde_json::to_string(wakes).unwrap_or_else(|_| "[]".into()))
@@ -1889,8 +1907,8 @@ impl HookServicesExt for Services {
             return Ok(JobNext::Remove);
         }
         if is_expired(hook.expires_at.as_deref(), self.hook_clock_skew_ms()) {
-            self.expire_hook(&mut hook).await?;
-            return Ok(JobNext::Remove);
+            let expired = self.expire_hook(&mut hook).await;
+            return retry_if_transient(hook_id, expired);
         }
         let stop = Arc::new(tokio::sync::Notify::new());
         self.runtime()
@@ -1918,8 +1936,8 @@ impl HookServicesExt for Services {
             Ok(None) => Ok(JobNext::Remove),
             Err(Error::ShuttingDown) => Err(Error::ShuttingDown),
             Err(e) => {
-                self.evict_hook_after_store_error(&mut hook, &e).await?;
-                Ok(JobNext::Remove)
+                let evicted = self.evict_hook_after_store_error(&mut hook, &e).await;
+                retry_if_transient(hook_id, evicted)
             }
         }
     }
@@ -2674,16 +2692,18 @@ impl HookServicesExt for Services {
     /// in-flight turn, question hold respected), then clear them from the
     /// outbox. A wake already queued or in the owner's history (same id) is
     /// skipped by the delivery. Best-effort: a failed delivery is logged,
-    /// never propagated — the hook's own transition already persisted; one
-    /// refused by shutdown or a store error stays in the outbox for
-    /// [`crate::hook_jobs::HookWakeOutboxJob`]. A delivered wake is cleared
+    /// never propagated — the hook's own transition already persisted. A
+    /// failed wake stays in the outbox for
+    /// [`crate::hook_jobs::HookWakeOutboxJob`] unless the failure is
+    /// permanent (the owner is gone: `InvalidParams` / `NotFound`). A delivered wake is cleared
     /// only once it is durable ([`Services::hook_wake_is_durable`](crate::hook_manager::HookServicesExt::hook_wake_is_durable): in the
     /// owner's saved queue or messages, since a delivery may succeed with an
     /// in-memory enqueue whose save failed) and shutdown has not begun (the
     /// settings group, closed first, or automatic deliveries closed: its
     /// queue entry may land after the queues' last save). A kept wake is
     /// delivered by a later outbox pass, or found there by id and only
-    /// cleared.
+    /// cleared. Delivery is therefore at least once: a kept wake the user
+    /// removed from the queue before that pass is queued again.
     ///
     /// Every wake marks a hook transition the owner may be waiting on, so
     /// the deferral backstop runs after each delivery attempt: a FAILED wake
@@ -2711,17 +2731,27 @@ impl HookServicesExt for Services {
             if let Some(park) = self.feature_hook_wake_park() {
                 park.pause().await;
             }
-            match self
-                .feature_agent_wake()
-                .deliver_wake_message(
-                    self,
-                    &hook.workspace_id,
-                    &hook.agent_id,
-                    &wake.content,
-                    Some(&wake.metadata),
-                )
-                .await
-            {
+            #[cfg(test)]
+            let injected = self
+                .feature_hook_store_fault()
+                .and_then(|fault| (fault.lock().unwrap())("deliver_wake"));
+            #[cfg(not(test))]
+            let injected: Option<Error> = None;
+            let delivered = match injected {
+                Some(e) => Err(e),
+                None => {
+                    self.feature_agent_wake()
+                        .deliver_wake_message(
+                            self,
+                            &hook.workspace_id,
+                            &hook.agent_id,
+                            &wake.content,
+                            Some(&wake.metadata),
+                        )
+                        .await
+                }
+            };
+            match delivered {
                 Ok(_)
                     if self.feature_settings_tasks().is_closed()
                         || self.feature_delivery_tasks().is_closed() =>
@@ -2740,22 +2770,26 @@ impl HookServicesExt for Services {
                         "hook owner wake queued but not yet saved; the outbox keeps it"
                     );
                 }
-                Err(e @ (Error::ShuttingDown | Error::Internal(_) | Error::NotOwner(_))) => {
+                // The recipient is gone (`unknown agent id`, or its session
+                // vanished): no later pass can deliver it.
+                Err(e @ (Error::InvalidParams(_) | Error::NotFound(_))) => {
+                    tracing::warn!(
+                        hook = %hook.hook_id.0,
+                        agent = %hook.agent_id.0,
+                        error = %e,
+                        "hook owner wake undeliverable; dropping it"
+                    );
+                    cleared.push(wake.id.as_str());
+                }
+                // Anything else may be transient (`StoreBusy`, `Internal`,
+                // shutdown, a lost lease): the outbox keeps the wake.
+                Err(e) => {
                     tracing::warn!(
                         hook = %hook.hook_id.0,
                         agent = %hook.agent_id.0,
                         error = %e,
                         "hook owner wake delivery failed; the outbox keeps it"
                     );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        hook = %hook.hook_id.0,
-                        agent = %hook.agent_id.0,
-                        error = %e,
-                        "hook owner wake delivery failed"
-                    );
-                    cleared.push(wake.id.as_str());
                 }
             }
             self.resettle_owner_after_hook_terminal(hook).await;
@@ -7211,6 +7245,100 @@ mod tests {
         assert!(matches!(err, Error::InvalidParams(_)), "{err}");
         let stopped = tokio::time::timeout(Duration::from_millis(100), stop.notified()).await;
         assert!(stopped.is_err(), "the run was not stopped");
+    }
+
+    /// A wake delivered once shutdown has begun stays in the outbox (its
+    /// queue entry may miss the queues' last save); the next process's
+    /// outbox pass finds it delivered and only clears it.
+    #[tokio::test]
+    async fn a_wake_delivered_during_shutdown_stays_in_the_outbox_until_the_next_pass() {
+        let (_tmp, _root, svc, ws, owner) = setup().await;
+        let mut hook = countdown_row(
+            &ws,
+            &owner,
+            "shutdown-wake",
+            None,
+            next_run_at_iso(3_600_000),
+        );
+        hook.state = HookState::Dispatched;
+        hook.dispatch_count = 1;
+        let wake = svc.hook_wake(&hook, "late wake", "dispatched");
+        svc.store()
+            .insert_hook_with_wakes(&hook, wakes_json(std::slice::from_ref(&wake)).as_deref())
+            .await
+            .unwrap();
+        svc.feature_settings_tasks().close();
+        svc.deliver_hook_wakes(&hook, std::slice::from_ref(&wake))
+            .await;
+        assert_eq!(wait_for_wake_count(&svc, &owner, "late wake", 1).await, 1);
+        assert_eq!(
+            svc.store().hook_pending_wakes().await.unwrap().len(),
+            1,
+            "kept for the next process"
+        );
+        let restarted =
+            crate::test_runtime::with_runtime(Services::new_isolated(svc.store().clone()));
+        let later = OffsetDateTime::now_utc() + Duration::from_secs(1);
+        assert_eq!(restarted.redeliver_hook_wakes(later).await.unwrap(), 1);
+        assert!(svc.store().hook_pending_wakes().await.unwrap().is_empty());
+        assert_eq!(
+            wake_count(&svc, &owner, "late wake").await,
+            1,
+            "not doubled"
+        );
+    }
+
+    /// A delivery that fails with a transient store error (`StoreBusy`: a
+    /// pool checkout timed out before anything was queued) keeps the wake
+    /// in the outbox; the next pass delivers it. A permanent failure (the
+    /// owner is gone) drops it.
+    #[tokio::test]
+    async fn a_store_busy_delivery_keeps_the_wake_and_a_gone_owner_drops_it() {
+        let (_tmp, _root, svc, ws, owner) = setup().await;
+        let busy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fault: HookStoreFault = {
+            let busy = Arc::clone(&busy);
+            Arc::new(Mutex::new(Box::new(move |name: &str| {
+                (name == "deliver_wake" && busy.load(std::sync::atomic::Ordering::SeqCst))
+                    .then(|| Error::StoreBusy("pool timed out".to_string()))
+            })))
+        };
+        let svc = svc.with_hook_store_fault(fault);
+        let mut hook = countdown_row(&ws, &owner, "busy-wake", None, next_run_at_iso(3_600_000));
+        hook.state = HookState::Dispatched;
+        hook.dispatch_count = 1;
+        let wake = svc.hook_wake(&hook, "busy wake", "dispatched");
+        svc.store()
+            .insert_hook_with_wakes(&hook, wakes_json(std::slice::from_ref(&wake)).as_deref())
+            .await
+            .unwrap();
+        svc.deliver_hook_wakes(&hook, std::slice::from_ref(&wake))
+            .await;
+        assert_eq!(
+            svc.store().hook_pending_wakes().await.unwrap().len(),
+            1,
+            "a transient failure keeps the wake"
+        );
+        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        let later = OffsetDateTime::now_utc() + Duration::from_secs(1);
+        assert_eq!(svc.redeliver_hook_wakes(later).await.unwrap(), 1);
+        assert_eq!(wait_for_wake_count(&svc, &owner, "busy wake", 1).await, 1);
+        assert!(svc.store().hook_pending_wakes().await.unwrap().is_empty());
+
+        // An owner that is gone cannot take a later delivery either.
+        let mut orphan =
+            countdown_row(&ws, &owner, "orphan-wake", None, next_run_at_iso(3_600_000));
+        orphan.state = HookState::Dispatched;
+        let wake = svc.hook_wake(&orphan, "orphan wake", "dispatched");
+        svc.store()
+            .insert_hook_with_wakes(&orphan, wakes_json(std::slice::from_ref(&wake)).as_deref())
+            .await
+            .unwrap();
+        let mut gone = orphan.clone();
+        gone.agent_id = AgentId("agent-gone".to_string());
+        svc.deliver_hook_wakes(&gone, std::slice::from_ref(&wake))
+            .await;
+        assert!(svc.store().hook_pending_wakes().await.unwrap().is_empty());
     }
 
     /// The outbox pass leaves a wake younger than its bound (it may still be
