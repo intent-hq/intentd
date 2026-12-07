@@ -79,11 +79,10 @@ const BACKGROUND_LOOPS: &[BackgroundLoop] = &[
     // Background PR refresh (§7.6): periodically re-fetch linked PRs (and
     // discover/link PRs for workspaces without one), persist any change, and
     // emit `pr:*` events so clients update without polling.
-    // Tiered by workspace recency to trim forge load (§7.7): recently-active
-    // workspaces refresh every 180s tick, idle ones only on every 10th tick
-    // (~30 min). Safe when source control is unconfigured (a sweep with due
-    // workspaces logs and swallows the missing-provider error). Aborted on
-    // clean shutdown.
+    // Forge work only, admitted per workspace on the shared idle cadence
+    // (§7.7); local git-root maintenance is the `git.root-maintenance` job.
+    // Safe when source control is unconfigured (the sweep logs and returns).
+    // Aborted on clean shutdown.
     BackgroundLoop {
         name: "pr_refresh",
         gate: LoopGate::Orchestration,

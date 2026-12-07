@@ -278,15 +278,18 @@ async fn automatic_root_backoff_keeps_local_maintenance_and_new_roots_available(
         .execute(svc.store().write_pool())
         .await
         .unwrap();
+    // The stored workspace is idle too, so plain maintenance runs skip it.
+    sqlx::query("UPDATE workspace SET updated_at = ?, last_activity = NULL WHERE id = ?")
+        .bind(&ws.updated_at)
+        .bind(&ws.id.0)
+        .execute(svc.store().write_pool())
+        .await
+        .unwrap();
     for _ in 1..15 {
         svc.age_automatic_pr_refresh(&ws.id, 60);
-        svc.sweep_workspace_git_roots(
-            &ws,
-            Some(&sc),
-            900,
-            pr_ops::local_root_maintenance_due(&ws, false, now),
-        )
-        .await;
+        assert_eq!(svc.maintain_git_roots(false, now, None).await.workspaces, 0);
+        svc.sweep_workspace_git_roots(&ws, Some(&sc), 900, false)
+            .await;
         assert!(svc
             .store()
             .get_workspace_git_root(&root.id)

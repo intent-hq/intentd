@@ -6,6 +6,29 @@ use super::*;
 use crate::git_root_maintenance::{GitRootMaintenanceJob, GIT_ROOT_MAINTENANCE_JOB};
 use crate::jobs::{JobClass, JobHandler};
 
+impl Services {
+    /// One workspace's local maintenance (when `maintain`) and
+    /// then its per-root forge refresh (when `sc`), as one call: the test
+    /// entry point the root sweep tests share.
+    pub(crate) async fn sweep_workspace_git_roots(
+        &self,
+        ws: &Workspace,
+        sc: Option<&Arc<dyn intent_sourcecontrol::SourceControl>>,
+        interval_secs: u64,
+        maintain: bool,
+    ) {
+        if maintain {
+            self.maintain_workspace_git_roots(ws).await;
+        }
+        if let Some(sc) = sc {
+            let mut deferrals = crate::pr_discovery::DeferralTally::default();
+            self.sweep_workspace_git_roots_tallied(ws, sc, interval_secs, &mut deferrals)
+                .await;
+            deferrals.log(&self.pr_discovery);
+        }
+    }
+}
+
 fn rfc3339(at: time::OffsetDateTime) -> String {
     at.format(&time::format_description::well_known::Rfc3339)
         .unwrap()
@@ -91,6 +114,30 @@ async fn the_pr_refresh_sweep_does_no_local_root_maintenance() {
     svc.refresh_all_workspace_prs().await;
 
     assert!(!maintained(&svc, &ws.id, &fixture).await);
+}
+
+/// The forge sweep spends no forge call on a linked root whose path is
+/// gone, and leaves its prune to the maintenance job.
+#[tokio::test]
+async fn the_forge_sweep_skips_a_root_whose_path_is_gone() {
+    let parent = SweepRepo::init("main", None);
+    let (_t, svc, ws) = sweep_setup(&parent.dir).await;
+    let gone_guard = test_tempdir("intentd-gone-");
+    let mut gone = sweep_root(&ws.id, gone_guard.path(), Some(("o", "r")));
+    gone.pr_number = Some(42);
+    svc.store().upsert_workspace_git_root(&gone).await.unwrap();
+    drop(gone_guard);
+    let forge = Arc::new(StubForge {
+        discover: true,
+        ..Default::default()
+    });
+    let sc: Arc<dyn SourceControl> = forge.clone();
+
+    svc.sweep_workspace_git_roots(&ws, Some(&sc), 60, false)
+        .await;
+
+    assert!(forge.seen_get_pr.lock().unwrap().is_empty());
+    assert!(svc.store().get_workspace_git_root(&gone.id).await.is_ok());
 }
 
 /// A plain run maintains only the workspaces active in the last 30

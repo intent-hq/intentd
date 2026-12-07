@@ -19,7 +19,10 @@
 //! in the last 30 minutes; the first run after a runner starts and every
 //! tenth run after it maintain all of them (about every 30 minutes). The
 //! run counter is process-local: the work needs the worktrees on disk, so it
-//! runs on the process that holds them, which today is the only runner.
+//! runs on the process that holds them, which today is the only runner (only
+//! the owner runs jobs). A runner in a process without the worktrees would
+//! prune every root as gone, so it needs gating first, and a full-run count
+//! shared by alternating processes would then belong in the job's state.
 //!
 //! The per-root PR refresh (forge work) stays in the PR refresh sweep
 //! (`Services::sweep_workspace_git_roots_tallied`), so disk and forge work
@@ -169,7 +172,24 @@ impl Services {
                 tokio::time::sleep(SWEEP_INTER_WORKSPACE_PAUSE).await;
             }
             first = false;
-            self.maintain_workspace_git_roots(&ws).await;
+            // Each workspace's maintenance runs on a writer task of its own
+            // that inherits the job lease's write guard, so a run the job
+            // runner drops (its lease lost, the drain) cannot cut a root
+            // write short between its commit and its `gitRoot:*` event.
+            let this = self.clone();
+            let Some(task) =
+                self.store_tasks
+                    .spawn_draining(intent_store::inherit_lease_write_guards(async move {
+                        this.maintain_workspace_git_roots(&ws).await;
+                    }))
+            else {
+                // The writer tasks are closed: the daemon is stopping.
+                break;
+            };
+            if let Err(e) = task.await {
+                tracing::warn!(error = %e, "git root maintenance: workspace task failed");
+                continue;
+            }
             report.workspaces += 1;
         }
         report
@@ -342,28 +362,6 @@ impl Services {
                     "git root maintenance: submodule auto-register failed"
                 );
             }
-        }
-    }
-
-    /// One workspace's local maintenance (when `maintain`) and
-    /// then its per-root forge refresh (when `sc`), as one call: the test
-    /// entry point the root sweep tests share.
-    #[cfg(test)]
-    pub(crate) async fn sweep_workspace_git_roots(
-        &self,
-        ws: &Workspace,
-        sc: Option<&Arc<dyn intent_sourcecontrol::SourceControl>>,
-        interval_secs: u64,
-        maintain: bool,
-    ) {
-        if maintain {
-            self.maintain_workspace_git_roots(ws).await;
-        }
-        if let Some(sc) = sc {
-            let mut deferrals = crate::pr_discovery::DeferralTally::default();
-            self.sweep_workspace_git_roots_tallied(ws, sc, interval_secs, &mut deferrals)
-                .await;
-            deferrals.log(&self.pr_discovery);
         }
     }
 }

@@ -132,8 +132,8 @@ fn fast_jobs() -> intent_services::retention::TenantSweepTiming {
 /// Both daemons run the same shared jobs: the attachment idempotency
 /// sweep and the primary identity refresh (backend upkeep, so node mode
 /// runs them too), the token-usage scan, the auto-archive and the
-/// auto-retire sweeps, the git-root maintenance and the keyed-job reconcile (orchestration work,
-/// which node mode does not run).
+/// auto-retire sweeps, the git-root maintenance and the keyed-job
+/// reconcile (orchestration work, which node mode does not run).
 #[test]
 fn the_shared_jobs_are_upkeep_and_orchestration_work() {
     let timing = intent_services::retention::TenantSweepTiming::default();

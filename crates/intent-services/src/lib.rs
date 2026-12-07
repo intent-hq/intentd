@@ -6881,7 +6881,8 @@ impl Services {
     /// run by the background PR-refresh sweep after the workspace's own PR
     /// refresh: each root whose automatic refresh is admitted is refreshed
     /// by its current branch against its detected repo
-    /// ([`Services::refresh_git_root_pr`]). Forge work only: the local
+    /// ([`Services::refresh_git_root_pr`]). A root whose path is gone is
+    /// skipped without a forge call. Forge work only: the local
     /// maintenance (submodule auto-detect, prune, commit-SHA backfill) runs
     /// as the `git.root-maintenance` job ([`git_root_maintenance`]).
     ///
@@ -6918,6 +6919,16 @@ impl Services {
             // roots (monorepo#2961).
             if self.sweeps_rate_limited().await {
                 break;
+            }
+            // A root whose path is gone spends no forge call; the
+            // maintenance job prunes it (only on a positive path-gone).
+            if let Err(e) = tokio::fs::metadata(&root.path).await {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) {
+                    continue;
+                }
             }
             let Some(permit) =
                 self.admit_automatic_pr_refresh(&ws.id, Some(root.id.as_str()), interval_secs)
@@ -7992,7 +8003,8 @@ impl Services {
     ///
     /// Forge admission follows the shared meaningful-work idle cadence and
     /// remembers failed attempts. Frontend automatic commands use the same
-    /// reservation; local git-root maintenance keeps its separate scan cadence.
+    /// reservation; local git-root maintenance runs as the `git.root-maintenance`
+    /// job ([`git_root_maintenance`]).
     ///
     /// The sweep operates on the workspace snapshot taken at sweep start
     /// (`list_workspaces`); each workspace is passed into the refresh path
@@ -8052,13 +8064,13 @@ impl Services {
         // Resolve the SourceControl provider once per sweep to avoid spamming
         // warnings when unconfigured and hitting keychain/gh on the blocking pool
         // once per workspace (Copilot review comment on PR #131). Forge work
-        // is admitted per workspace/root below; local root maintenance still runs.
+        // is admitted per workspace/root below.
         if workspaces.is_empty() {
             return;
         }
-        // An unavailable provider (no credentials / gh setup) skips only the
-        // forge-touching work; the git-root sweep's local steps (submodule
-        // auto-detect, prune, commit-sha backfill) still run below.
+        // An unavailable provider (no credentials / gh setup) ends the sweep:
+        // it does forge work only (local root maintenance is the
+        // `git.root-maintenance` job's).
         let sc = match pr_ops::resolve_source_control(
             self.source_control.clone(),
             self.github_api_base_uri.as_deref(),
@@ -8066,21 +8078,19 @@ impl Services {
         )
         .await
         {
-            Ok(sc) => Some(sc),
+            Ok(sc) => sc,
             Err(e) => {
                 tracing::warn!(error = %e, "pr refresh: source control unavailable, skipping PR refresh");
-                None
+                return;
             }
         };
         // A paused tick consults the shared quota probe here: the pause
         // lifts early once the quota has recovered (monorepo#2961).
-        if let Some(sc) = sc.as_ref() {
-            intent_sourcecontrol::traffic::with_caller(
-                intent_sourcecontrol::traffic::Caller::WorkspaceRefresh,
-                self.maybe_lift_rate_limit_pause(sc),
-            )
-            .await;
-        }
+        intent_sourcecontrol::traffic::with_caller(
+            intent_sourcecontrol::traffic::Caller::WorkspaceRefresh,
+            self.maybe_lift_rate_limit_pause(&sc),
+        )
+        .await;
         let mut deferrals = pr_discovery::DeferralTally::default();
         for ws in workspaces {
             if self.settings_tasks.is_closed() {
@@ -8098,11 +8108,11 @@ impl Services {
             // sweep) so a limit hit mid-sweep stops the remaining forge
             // calls immediately instead of burning them into the exhausted
             // quota (monorepo#2961).
-            let paused = sc.is_some() && self.sweeps_rate_limited().await;
-            let admitted = sc.as_ref().filter(|_| !paused).and_then(|sc| {
-                let permit = self.admit_automatic_pr_refresh(&ws_id, None, interval)?;
-                Some((sc, permit))
-            });
+            let paused = self.sweeps_rate_limited().await;
+            let admitted = (!paused)
+                .then(|| self.admit_automatic_pr_refresh(&ws_id, None, interval))
+                .flatten()
+                .map(|permit| (&sc, permit));
             let refreshed = match admitted {
                 // `None` from `run`: another process is refreshing it now.
                 Some((sc, permit)) => permit
@@ -8144,10 +8154,8 @@ impl Services {
             // roots' PRs (monorepo#2053). Fail-soft internally, per-root
             // timeouts inside. Their local maintenance is the
             // `git.root-maintenance` job's.
-            if let Some(sc) = sc.as_ref() {
-                self.sweep_workspace_git_roots_tallied(&ws, sc, interval, &mut deferrals)
-                    .await;
-            }
+            self.sweep_workspace_git_roots_tallied(&ws, &sc, interval, &mut deferrals)
+                .await;
             // Release the SQLite pool slot between workspaces so queued
             // interactive acquires win it (intent-hq/monorepo#703).
             tokio::time::sleep(SWEEP_INTER_WORKSPACE_PAUSE).await;
@@ -8164,7 +8172,9 @@ impl Services {
     /// shared idle cadence gates forge work. Each sweep pauses [`SWEEP_INTER_WORKSPACE_PAUSE`]
     /// between workspaces so it never monopolizes `SQLite` pool slots. Missed
     /// ticks are skipped (no pile-up). No-op-safe when source control is
-    /// unconfigured: local maintenance still runs and forge reads are skipped.
+    /// unconfigured: the sweep logs and does nothing. Local git-root
+    /// maintenance is the `git.root-maintenance` job
+    /// ([`git_root_maintenance`]).
     /// Returns the task handle so the composition root can
     /// hold/abort it.
     #[must_use]

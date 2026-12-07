@@ -1,22 +1,32 @@
 //! Local git-root maintenance (submodule auto-detect, prune, commit-SHA
 //! backfill) runs only as the `git.root-maintenance` job, on the job runner
-//! of both daemons. No other production source may call it, and the PR
-//! refresh sweep's old maintenance switch and tick counter must not come
-//! back: a second path would run the disk work outside the job's lease and
-//! on whichever process runs the forge sweep.
+//! of both daemons. No other production source may call it or its due
+//! predicate, and the PR refresh sweep's old tick must not come back: a
+//! second path would run the disk work outside the job's lease and on
+//! whichever process runs the forge sweep.
 
 use std::path::{Path, PathBuf};
 
-/// The PR refresh sweep's retired maintenance plumbing.
+/// The PR refresh sweep's retired maintenance tick.
 const RETIRED: &[&str] = &[
-    "local_maintenance: bool",
     "refresh_all_workspace_prs(tick",
     "refresh_all_workspace_prs_owned(tick",
 ];
 
-/// The maintenance entry point, callable only from its job's module.
-const MAINTENANCE: &str = "maintain_workspace_git_roots(";
-const MAINTENANCE_HOME: &str = "git_root_maintenance.rs";
+/// The maintenance entry points and their predicate, each callable only
+/// from its home file (and from test modules).
+const HOMED: &[(&str, &str)] = &[
+    ("maintain_workspace_git_roots(", "git_root_maintenance.rs"),
+    ("maintain_git_roots(", "git_root_maintenance.rs"),
+    ("local_root_maintenance_due(", "git_root_maintenance.rs"),
+];
+
+/// A file's production text: an inline `#[cfg(test)] mod tests` block (by
+/// convention the file's tail) is cut off.
+fn production_text(text: &str) -> &str {
+    text.find("#[cfg(test)]\nmod tests")
+        .map_or(text, |at| &text[..at])
+}
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -31,7 +41,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
             }
             rust_files(&path, out);
         } else if path.extension().is_some_and(|ext| ext == "rs")
-            && !path.file_name().is_some_and(|name| name == "tests.rs")
+            && path.file_name().is_none_or(|name| name != "tests.rs")
         {
             out.push(path);
         }
@@ -50,17 +60,24 @@ fn git_root_maintenance_runs_only_as_its_job() {
     assert!(files.len() > 100, "found the crates' sources");
     let mut found = Vec::new();
     for file in &files {
-        let text = std::fs::read_to_string(file).expect("read a source file");
+        let full = std::fs::read_to_string(file).expect("read a source file");
+        let text = production_text(&full);
         for retired in RETIRED {
             if text.contains(retired) {
                 found.push(format!("{}: {retired}", file.display()));
             }
         }
-        let home = file
-            .file_name()
-            .is_some_and(|name| name == MAINTENANCE_HOME);
-        if !home && text.contains(MAINTENANCE) {
-            found.push(format!("{}: {MAINTENANCE}", file.display()));
+        let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        for (call, home) in HOMED {
+            if name == *home {
+                continue;
+            }
+            let calls = text.matches(call).count();
+            // The definition (the predicate lives in `pr_ops.rs`).
+            let defined = usize::from(text.contains(&format!("fn {call}")));
+            if calls > defined {
+                found.push(format!("{}: {call}", file.display()));
+            }
         }
     }
     assert!(
