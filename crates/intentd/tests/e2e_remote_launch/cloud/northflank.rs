@@ -120,6 +120,12 @@ impl FakeNorthflank {
     async fn start(scratch: tempfile::TempDir, fixture: &str) -> Arc<Self> {
         let root = scratch.path().join("northflank");
         std::fs::create_dir_all(&root).unwrap();
+        // macOS folders take their parent's group (`wheel` under /tmp), not the
+        // user's own as on Linux: give the volumes the user's group, so the
+        // home is already owned.
+        if cfg!(target_os = "macos") {
+            std::os::unix::fs::chown(&root, None, Some(nix::unistd::getgid().as_raw())).unwrap();
+        }
         let shim_dir = scratch.path().join("nf-bin");
         std::fs::create_dir_all(&shim_dir).unwrap();
         let mut shims = vec![
