@@ -87,11 +87,11 @@ const REALISTIC_MAX_RATIO: f64 = 0.5;
 /// `workDone` result in the compact reference (+22 chars), and the
 /// workspace-lineage map entries and `details()` fields (+54 chars), and
 /// 3.20's "Link other agents" section in `common.md` (+373 chars), and
-/// 3.22's isolated sub-agents sentence (+108 chars). Revisit if
+/// 3.22's isolated sub-agents sentence (+109 chars). Revisit if
 /// either CLI's native load can be confirmed: add it to `native_rules` and drop
 /// its row.
 const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] =
-    &[("droid", 59_254, 57_328), ("grok", 59_254, 57_328)];
+    &[("droid", 59_255, 57_329), ("grok", 59_255, 57_329)];
 
 /// Clean-fixture ceiling per provider: `(provider, top-level chars,
 /// sub-agent chars)`. Measured on harness 3.12: the 3.10 compact ws.*
@@ -108,22 +108,22 @@ const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] =
 /// and 3.20's "Link other agents" section in `common.md` (+373 chars),
 /// and the `ws.app.question.{ask, list, dismiss}` map entry (+7 chars; agents
 /// list and withdraw their own pending questions),
-/// and 3.22's isolated sub-agents sentence (+108 chars).
+/// and 3.22's isolated sub-agents sentence (+109 chars).
 /// Lower each row again as further cuts land.
 const CLEAN_CEILING: &[(&str, usize, usize)] = &[
-    ("auggie", 28_517, 26_599),
-    ("claude-code", 28_796, 26_878),
-    ("codex", 28_517, 26_599),
-    ("cortex", 28_517, 26_599),
-    ("opencode", 28_517, 26_599),
-    ("unsloth", 28_517, 26_599),
-    ("pi", 28_517, 26_599),
-    ("droid", 28_796, 26_878),
-    ("grok", 28_796, 26_878),
-    ("antigravity", 28_517, 26_599),
-    ("cursor", 28_745, 26_827),
-    ("dsh", 28_517, 26_599),
-    ("mock", 28_517, 26_599),
+    ("auggie", 28_518, 26_592),
+    ("claude-code", 28_797, 26_871),
+    ("codex", 28_518, 26_592),
+    ("cortex", 28_518, 26_592),
+    ("opencode", 28_518, 26_592),
+    ("unsloth", 28_518, 26_592),
+    ("pi", 28_518, 26_592),
+    ("droid", 28_797, 26_871),
+    ("grok", 28_797, 26_871),
+    ("antigravity", 28_518, 26_592),
+    ("cursor", 28_746, 26_820),
+    ("dsh", 28_518, 26_592),
+    ("mock", 28_518, 26_592),
 ];
 
 /// Where the fixtures' paths appear to live, so sizes do not depend on the
