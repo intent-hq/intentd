@@ -2599,6 +2599,13 @@ example to **Plan**; it stays the root note with its tasks, and it still cannot
 be deleted. Older versions may differ: an older daemon keeps the title **Spec**,
 and an older app can still show **Spec** in some places after a rename.
 
+Download the Spec or any note as a `.md` file from the note panel's **…** menu
+(**Download as Markdown**) or by right-clicking it in **Context**. This fetches
+the full note content, including for notes shown truncated above 500 KB, and
+works on remote workspaces. Older versions may differ.
+
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/layout/tab-types/NoteTabType.svelte; src/lib/components/workspace/sidebar/{NotesPanel,ContextItemRow,ContextPanel}.svelte; src/store/renderer/slices/workspace-notes/sagas/note-download-saga.ts; src/features/notes/utils/note-markdown-download.ts; src/features/file/main/file.ipc.ts; messages/en.json. -->
+
 With a supporting daemon, the desktop app shows a note over 500 KB truncated and
 render-only, with a banner, so the user cannot edit it there. Agents still read
 and write the full content; make large-note edits with note tools rather than
