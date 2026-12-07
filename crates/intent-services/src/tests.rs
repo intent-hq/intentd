@@ -17486,6 +17486,7 @@ pub(crate) mod pr {
     mod accept_member;
     mod automatic_refresh;
     mod discovery_http;
+    mod git_root_maintenance;
     mod idle_refresh;
 
     use std::path::PathBuf;
@@ -19782,7 +19783,7 @@ pub(crate) mod pr {
         assert_eq!(before.pr_number, None);
 
         // Run the same sweep the background loop runs (tick 0 = full sweep).
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
 
         // After the sweep the workspace is linked to PR #42.
         let after = svc.store().get_workspace(&ws_id).await.unwrap();
@@ -19809,7 +19810,7 @@ pub(crate) mod pr {
         };
         let (_t, svc, ws_id) = refresh_setup(forge, "feature", None, false).await;
 
-        svc.refresh_all_workspace_prs(1).await;
+        svc.refresh_all_workspace_prs().await;
         let after = svc.store().get_workspace(&ws_id).await.unwrap();
         assert_eq!(after.pr_number, Some(42));
         let evs = svc
@@ -19844,7 +19845,7 @@ pub(crate) mod pr {
         svc.store().insert_workspace(&ws2).await.expect("ws2");
 
         let start = std::time::Instant::now();
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
         assert!(
             start.elapsed() >= crate::SWEEP_INTER_WORKSPACE_PAUSE * 2,
             "sweep should pause between each of the 2 workspaces"
@@ -19891,7 +19892,7 @@ pub(crate) mod pr {
         healthy.updated_at = now_iso();
         svc.store().insert_workspace(&healthy).await.expect("ws2");
 
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
 
         // The hung workspace was skipped untouched: no status persisted, no
         // event emitted.
@@ -23115,7 +23116,7 @@ pub(crate) mod pr {
         let (_t, svc, _) = refresh_setup(StubForge::default(), "feature", Some(42), false).await;
         let svc = svc.with_source_control(sc);
         let traffic = Traffic::default();
-        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs(0)).await;
+        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs()).await;
         assert!(svc.sweeps_rate_limited().await);
         let snapshot = traffic.snapshot();
         let probes = snapshot
@@ -23127,7 +23128,7 @@ pub(crate) mod pr {
             .counts
             .keys()
             .all(|(caller, _)| *caller == Caller::WorkspaceRefresh));
-        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs(0)).await;
+        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs()).await;
         assert_eq!(
             traffic.snapshot(),
             snapshot,
@@ -23187,7 +23188,7 @@ pub(crate) mod pr {
         svc.pause_forge_budget_for(std::time::Duration::from_secs(300), true)
             .await;
         let traffic = Traffic::default();
-        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs(0)).await;
+        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs()).await;
         assert!(
             svc.sweeps_rate_limited().await,
             "unknown quota must not lift the pause"
@@ -23203,7 +23204,7 @@ pub(crate) mod pr {
             1,
             "paused recovery must not refresh PRs"
         );
-        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs(0)).await;
+        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs()).await;
         assert_eq!(
             traffic.snapshot(),
             snapshot,
@@ -23283,7 +23284,7 @@ pub(crate) mod pr {
         });
         let svc = Services::new_isolated(store).with_source_control(sc.clone());
 
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
         assert_eq!(
             sc.seen_get_pr.lock().unwrap().len(),
             1,
@@ -23293,7 +23294,7 @@ pub(crate) mod pr {
 
         // The next tick is still inside the pause window: zero forge calls,
         // one probe for the early lift (no `remaining` → deadline kept).
-        svc.refresh_all_workspace_prs(1).await;
+        svc.refresh_all_workspace_prs().await;
         assert_eq!(sc.seen_get_pr.lock().unwrap().len(), 1);
         assert_eq!(*sc.seen_reset_probes.lock().unwrap(), 2);
         assert!(svc.sweeps_rate_limited().await, "the deadline stands");
@@ -23322,7 +23323,7 @@ pub(crate) mod pr {
         });
         let svc = Services::new_isolated(store).with_source_control(sc.clone());
 
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
         assert_eq!(sc.seen_get_pr.lock().unwrap().len(), 1);
         assert_eq!(*sc.seen_reset_probes.lock().unwrap(), 1);
         assert!(
@@ -23338,7 +23339,7 @@ pub(crate) mod pr {
             ..Default::default()
         });
         let svc = svc.with_source_control(recovered.clone());
-        svc.refresh_all_workspace_prs(1).await;
+        svc.refresh_all_workspace_prs().await;
         assert!(
             !svc.sweeps_rate_limited().await,
             "the recovered quota lifts the pause"
@@ -23350,7 +23351,7 @@ pub(crate) mod pr {
         // Tick 1 is one minute later in production; quota recovery does not
         // bypass the new per-workspace automatic attempt cadence.
         svc.age_automatic_pr_refresh(&ws_id, 60);
-        svc.refresh_all_workspace_prs(1).await;
+        svc.refresh_all_workspace_prs().await;
         assert_eq!(
             *recovered.seen_get_pr.lock().unwrap(),
             vec![42],
@@ -23449,7 +23450,7 @@ pub(crate) mod pr {
         });
         let svc = Services::new_isolated(store).with_source_control(sc.clone());
 
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
         assert_eq!(
             sc.seen_get_pr.lock().unwrap().len(),
             1,
@@ -23460,7 +23461,7 @@ pub(crate) mod pr {
         assert_eq!(ws.pr_status, Some(intent_core::PullRequestStatus::Merged));
 
         // The next tick is still inside the pause window: zero forge calls.
-        svc.refresh_all_workspace_prs(1).await;
+        svc.refresh_all_workspace_prs().await;
         assert_eq!(sc.seen_get_pr.lock().unwrap().len(), 1);
     }
 

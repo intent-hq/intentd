@@ -367,7 +367,7 @@ impl Services {
             }
         }
         let mut deferrals = pr_discovery::DeferralTally::default();
-        self.sweep_workspace_git_roots_tallied(&ws, Some(&sc), gate, false, &mut deferrals)
+        self.sweep_workspace_git_roots_tallied(&ws, &sc, gate, &mut deferrals)
             .await;
         deferrals.log(&self.pr_discovery);
         self.nudge_workspace_pr_monitors(&ws.id, gate).await;

@@ -166,6 +166,7 @@ mod file_ops;
 mod forge_budget;
 mod git_diff_singleflight;
 mod git_ops;
+pub mod git_root_maintenance;
 mod git_status_cache;
 mod git_status_singleflight;
 mod home_routing;
@@ -6876,128 +6877,30 @@ impl Services {
         Ok(())
     }
 
-    /// Sweep one workspace's tracked git roots (monorepo#2053), run by the
-    /// background PR-refresh loop after the workspace's own PR refresh:
-    /// 1. auto-detect the worktree's initialized git submodules (`.gitmodules`
-    ///    entries with a nested `.git`) and register them as `source: "auto"`
-    ///    roots — idempotent: already-tracked paths are left untouched, and a
-    ///    root removed via `ws.git.unregisterRoot` is re-added by the scan
-    ///    while the submodule exists on disk;
-    /// 2. auto-prune roots whose path no longer exists on disk — only a
-    ///    positive `NotFound`/`NotADirectory` stat prunes; any other stat
-    ///    error (transient `PermissionDenied`/EIO on a flaky mount) logs and
-    ///    skips (emitting `gitRoot:unregistered` via
-    ///    [`Services::unregister_git_root`] when pruning);
-    /// 3. best-effort backfill: a surviving root with a NULL
-    ///    `registered_commit_sha` (predates the column, or HEAD was
-    ///    unreadable at registration) is stamped with its CURRENT HEAD via
-    ///    the `IS NULL`-guarded store write, so old roots gain a boundary
-    ///    going forward (a set value is never overwritten);
-    /// 4. refresh each remaining root's PR linkage by its current branch
-    ///    against its detected repo ([`Services::refresh_git_root_pr`]).
+    /// Refresh one workspace's tracked git roots' PR linkage (monorepo#2053),
+    /// run by the background PR-refresh sweep after the workspace's own PR
+    /// refresh: each root whose automatic refresh is admitted is refreshed
+    /// by its current branch against its detected repo
+    /// ([`Services::refresh_git_root_pr`]). Forge work only: the local
+    /// maintenance (submodule auto-detect, prune, commit-SHA backfill) runs
+    /// as the `git.root-maintenance` job ([`git_root_maintenance`]).
     ///
     /// Fail-soft per root: every per-root error is logged and never aborts
     /// the sweep, so a bad root never fails the workspace refresh. A
-    /// request-budget deferral is not a per-root failure: it is counted and
-    /// logged once per repository (intent-hq/intent#7264). Each
-    /// per-root forge refresh is bounded by [`PR_REFRESH_FETCH_TIMEOUT`]
-    /// like the workspace refresh itself.
-    ///
-    /// `sc` is `None` when no `SourceControl` provider is configured: steps
-    /// 1–3 are pure git/store work and still run (so submodule detection,
-    /// pruning, and the commit-sha backfill don't require forge
-    /// credentials); only the per-root PR refresh (step 4) is skipped.
-    ///
-    /// Request-budget deferrals are counted into the caller's per-sweep
-    /// `deferrals`, which [`pr_discovery::DeferralTally::log`] reports once
-    /// per repository after the whole sweep.
+    /// request-budget deferral is not a per-root failure: it is counted into
+    /// the caller's per-sweep `deferrals`, which
+    /// [`pr_discovery::DeferralTally::log`] reports once per repository
+    /// (intent-hq/intent#7264). Each per-root forge refresh is bounded by
+    /// [`PR_REFRESH_FETCH_TIMEOUT`] like the workspace refresh itself.
     async fn sweep_workspace_git_roots_tallied(
         &self,
         ws: &Workspace,
-        sc: Option<&Arc<dyn intent_sourcecontrol::SourceControl>>,
+        sc: &Arc<dyn intent_sourcecontrol::SourceControl>,
         interval_secs: u64,
-        local_maintenance: bool,
         deferrals: &mut pr_discovery::DeferralTally,
     ) {
         if ws.is_remote || ws.archived || ws.plain_folder {
             return;
-        }
-        if let Some(worktree) = git_ops::worktree_path(ws).filter(|_| local_maintenance) {
-            let gitmodules = tokio::fs::read_to_string(worktree.join(".gitmodules"))
-                .await
-                .unwrap_or_default();
-            let primary = tokio::fs::canonicalize(&worktree).await.ok();
-            for rel in git_ops::parse_gitmodules_paths(&gitmodules) {
-                let Ok(canonical) = tokio::fs::canonicalize(worktree.join(&rel)).await else {
-                    continue;
-                };
-                // Only initialized submodules (a nested `.git` entry) are
-                // registrable roots; the primary root stays implicit.
-                if !canonical.join(".git").exists() || primary.as_ref() == Some(&canonical) {
-                    continue;
-                }
-                let path = canonical.to_string_lossy().into_owned();
-                match self
-                    .store
-                    .find_workspace_git_root_by_path(&ws.id, &path)
-                    .await
-                {
-                    // Already tracked — no churn (a re-register upsert would
-                    // emit `gitRoot:updated` on every sweep).
-                    Ok(Some(_)) => continue,
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::warn!(
-                            workspace = %ws.id.as_str(),
-                            error = %e,
-                            "git root sweep: root lookup failed"
-                        );
-                        continue;
-                    }
-                }
-                // Best-effort repo detection, mirroring `ws.git.registerRoot`;
-                // non-GitHub remotes leave owner/name unset. The remote read
-                // is git I/O (roots may live on network/FUSE mounts), so it
-                // runs on the blocking pool — never inline on the runtime.
-                let origin_dir = canonical.clone();
-                let (repo_owner, repo_name) = tokio::task::spawn_blocking(move || {
-                    intent_git::remote::origin_url(&origin_dir)
-                })
-                .await
-                .ok()
-                .and_then(std::result::Result::ok)
-                .flatten()
-                .and_then(|url| GitRemoteUrl::parse(&url)?.github_repo())
-                .map_or((None, None), |r| (Some(r.owner), Some(r.name)));
-                // Stamp the root's HEAD at registration time (fail-soft:
-                // unreadable HEAD ⇒ NULL, backfilled by a later sweep pass).
-                let registered_commit_sha = Self::read_git_root_head_sha(&canonical).await;
-                let ts = now_iso();
-                let root = intent_core::WorkspaceGitRoot {
-                    id: WorkspaceGitRootId::new(),
-                    workspace_id: ws.id.clone(),
-                    path,
-                    source: intent_core::WorkspaceGitRootSource::Auto,
-                    repo_owner,
-                    repo_name,
-                    registered_by_agent_ids: vec![],
-                    registered_commit_sha,
-                    pr_number: None,
-                    pr_url: None,
-                    pr_status: None,
-                    pull_requests: None,
-                    created_at: ts.clone(),
-                    updated_at: ts,
-                };
-                if let Err(e) = self.register_git_root(&root).await {
-                    tracing::warn!(
-                        workspace = %ws.id.as_str(),
-                        path = %root.path,
-                        error = %e,
-                        "git root sweep: submodule auto-register failed"
-                    );
-                }
-            }
         }
         let roots = match self.store.list_workspace_git_roots(&ws.id).await {
             Ok(roots) => roots,
@@ -7011,88 +6914,14 @@ impl Services {
             }
         };
         for root in roots {
-            let paused = sc.is_some() && self.sweeps_rate_limited().await;
-            let admitted = sc.filter(|_| !paused).and_then(|sc| {
-                let permit =
-                    self.admit_automatic_pr_refresh(&ws.id, Some(root.id.as_str()), interval_secs)?;
-                Some((sc, permit))
-            });
-            // Cached rows are cheap to list; avoid filesystem work on idle
-            // checkouts unless maintenance or their forge refresh is due.
-            if !local_maintenance && admitted.is_none() {
-                continue;
+            // A forge whose quota is exhausted is skipped for the remaining
+            // roots (monorepo#2961).
+            if self.sweeps_rate_limited().await {
+                break;
             }
-            // Auto-prune only on a genuine path-gone (`NotFound`, or a parent
-            // component that is no longer a directory). Roots may live
-            // anywhere on the host (network/FUSE mounts included), so a
-            // transient `PermissionDenied`/EIO must never delete an
-            // agent-registered root with its attribution and PR history —
-            // those kinds log and skip the root until the next sweep.
-            if let Err(e) = tokio::fs::metadata(&root.path).await {
-                match e.kind() {
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
-                        if let Err(e) = self.unregister_git_root(&root.id).await {
-                            tracing::warn!(
-                                workspace = %ws.id.as_str(),
-                                git_root = %root.id.as_str(),
-                                error = %e,
-                                "git root sweep: auto-prune failed"
-                            );
-                        }
-                    }
-                    _ => {
-                        tracing::warn!(
-                            workspace = %ws.id.as_str(),
-                            git_root = %root.id.as_str(),
-                            error = %e,
-                            "git root sweep: root path unreadable, skipping (not pruned)"
-                        );
-                    }
-                }
-                continue;
-            }
-            let mut root = root;
-            // Best-effort backfill: stamp a NULL `registered_commit_sha` with
-            // the root's CURRENT HEAD (rows predating the column, or whose
-            // HEAD was unreadable at registration). The store write is
-            // `IS NULL`-guarded, so a set value is never overwritten; a still
-            // unreadable HEAD leaves the row NULL for the next pass.
-            if root.registered_commit_sha.is_none() {
-                if let Some(sha) =
-                    Self::read_git_root_head_sha(std::path::Path::new(&root.path)).await
-                {
-                    let ts = now_iso();
-                    match self
-                        .store
-                        .backfill_workspace_git_root_commit_sha(&root.id, &sha, &ts)
-                        .await
-                    {
-                        Ok(true) => {
-                            root.registered_commit_sha = Some(sha);
-                            root.updated_at = ts;
-                            publish_event(
-                                self.event_bus.as_ref(),
-                                git_root_changed_event(GIT_ROOT_UPDATED, &root),
-                            )
-                            .await;
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            tracing::warn!(
-                                workspace = %ws.id.as_str(),
-                                git_root = %root.id.as_str(),
-                                error = %e,
-                                "git root sweep: commit-sha backfill failed"
-                            );
-                        }
-                    }
-                }
-            }
-            // Step 4 (PR refresh) needs a forge; without one the sweep's
-            // local steps above have already done their work. A forge whose
-            // quota is exhausted is treated the same for the remaining roots
-            // — the local steps 1–3 above still ran (monorepo#2961).
-            let Some((sc, permit)) = admitted else {
+            let Some(permit) =
+                self.admit_automatic_pr_refresh(&ws.id, Some(root.id.as_str()), interval_secs)
+            else {
                 continue;
             };
             let root_id = root.id.clone();
@@ -7136,28 +6965,6 @@ impl Services {
                 Ok(_) => {}
             }
         }
-    }
-
-    /// One workspace's git-root sweep with its own deferral summary — the
-    /// test entry point for [`Self::sweep_workspace_git_roots_tallied`].
-    #[cfg(test)]
-    async fn sweep_workspace_git_roots(
-        &self,
-        ws: &Workspace,
-        sc: Option<&Arc<dyn intent_sourcecontrol::SourceControl>>,
-        interval_secs: u64,
-        local_maintenance: bool,
-    ) {
-        let mut deferrals = pr_discovery::DeferralTally::default();
-        self.sweep_workspace_git_roots_tallied(
-            ws,
-            sc,
-            interval_secs,
-            local_maintenance,
-            &mut deferrals,
-        )
-        .await;
-        deferrals.log(&self.pr_discovery);
     }
 
     /// Refresh one tracked git root's PR linkage against the forge
@@ -8196,12 +8003,12 @@ impl Services {
     /// Each per-workspace refresh is bounded by [`PR_REFRESH_FETCH_TIMEOUT`]
     /// so a hung forge call maps into the existing log-and-continue error
     /// path instead of wedging the loop (intent-hq/monorepo#1988 lineage).
-    async fn refresh_all_workspace_prs(&self, tick: u64) {
+    async fn refresh_all_workspace_prs(&self) {
         let services = self.clone();
         if let Some(owner) =
             self.store_tasks
                 .spawn_draining(intent_sourcecontrol::traffic::inherit_context(async move {
-                    services.refresh_all_workspace_prs_owned(tick).await;
+                    services.refresh_all_workspace_prs_owned().await;
                 }))
         {
             if let Err(error) = owner.await {
@@ -8210,7 +8017,7 @@ impl Services {
         }
     }
 
-    async fn refresh_all_workspace_prs_owned(&self, tick: u64) {
+    async fn refresh_all_workspace_prs_owned(&self) {
         // Plain folders have no PRs or git roots (§5.1): they never enter the
         // sweep, so it spends no forge budget or local git work on them.
         let workspaces = match self
@@ -8333,17 +8140,14 @@ impl Services {
                     Ok(_) => {}
                 }
             }
-            // After the workspace's own refresh, sweep its tracked git roots
-            // (submodule auto-detect, auto-prune, per-root PR refresh;
-            // monorepo#2053). Fail-soft internally, per-root timeouts inside.
-            self.sweep_workspace_git_roots_tallied(
-                &ws,
-                sc.as_ref(),
-                interval,
-                pr_ops::local_root_maintenance_due(&ws, tick, time::OffsetDateTime::now_utc()),
-                &mut deferrals,
-            )
-            .await;
+            // After the workspace's own refresh, refresh its tracked git
+            // roots' PRs (monorepo#2053). Fail-soft internally, per-root
+            // timeouts inside. Their local maintenance is the
+            // `git.root-maintenance` job's.
+            if let Some(sc) = sc.as_ref() {
+                self.sweep_workspace_git_roots_tallied(&ws, sc, interval, &mut deferrals)
+                    .await;
+            }
             // Release the SQLite pool slot between workspaces so queued
             // interactive acquires win it (intent-hq/monorepo#703).
             tokio::time::sleep(SWEEP_INTER_WORKSPACE_PAUSE).await;
@@ -8374,15 +8178,13 @@ impl Services {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Consume the immediate first tick so the loop waits one interval.
             ticker.tick().await;
-            let mut tick: u64 = 0;
             loop {
                 tokio::select! {
                     biased;
                     () = services.settings_tasks.closed() => break,
                     _ = ticker.tick() => {}
                 }
-                services.refresh_all_workspace_prs(tick).await;
-                tick = tick.wrapping_add(1);
+                services.refresh_all_workspace_prs().await;
             }
         })
     }

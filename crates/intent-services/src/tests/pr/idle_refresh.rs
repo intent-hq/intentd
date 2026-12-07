@@ -60,7 +60,7 @@ async fn idle_refresh_inside_the_shared_gate_makes_no_forge_call() {
     let (_t, svc, ws) = refresh_setup_shared(forge.clone(), "feature", Some(42)).await;
     let svc = svc.with_pr_monitor_poll_seconds(60);
     // The 60 s sweep (or any automatic command) just checked this workspace.
-    svc.refresh_all_workspace_prs(0).await;
+    svc.refresh_all_workspace_prs().await;
     assert_eq!(get_pr_calls(&forge), 1);
     svc.refresh_prs_on_agent_idle(&ws).await;
     assert_eq!(get_pr_calls(&forge), 1, "fresh: no forge call");
@@ -71,7 +71,7 @@ async fn idle_refresh_inside_the_shared_gate_makes_no_forge_call() {
     svc.refresh_prs_on_agent_idle(&ws).await;
     assert_eq!(get_pr_calls(&forge), 2, "60 s old: one refresh");
     // The idle attempt resets the shared clock for the sweep too.
-    svc.refresh_all_workspace_prs(1).await;
+    svc.refresh_all_workspace_prs().await;
     assert_eq!(get_pr_calls(&forge), 2);
 }
 

@@ -287,6 +287,15 @@ pub struct TenantSweepTiming {
     /// first seeded ([`crate::auto_retire::DEFAULT_AUTO_RETIRE_START_DELAY`]
     /// by default).
     pub auto_retire_start_delay: StdDuration,
+    /// The git-root maintenance's period
+    /// ([`crate::git_root_maintenance::DEFAULT_GIT_ROOT_MAINTENANCE_INTERVAL`],
+    /// three minutes, by default).
+    pub git_root_maintenance_interval: StdDuration,
+    /// The delay before the git-root maintenance's first run once its row
+    /// is first seeded
+    /// ([`crate::git_root_maintenance::DEFAULT_GIT_ROOT_MAINTENANCE_START_DELAY`]
+    /// by default).
+    pub git_root_maintenance_start_delay: StdDuration,
     /// The tenant's job runner limits. A handler's next delay is at least
     /// [`crate::jobs::JobLimits::poll_min`].
     pub limits: crate::jobs::JobLimits,
@@ -306,6 +315,10 @@ impl Default for TenantSweepTiming {
             auto_archive_start_delay: crate::auto_archive::DEFAULT_AUTO_ARCHIVE_START_DELAY,
             auto_retire_interval: crate::auto_retire::DEFAULT_AUTO_RETIRE_INTERVAL,
             auto_retire_start_delay: crate::auto_retire::DEFAULT_AUTO_RETIRE_START_DELAY,
+            git_root_maintenance_interval:
+                crate::git_root_maintenance::DEFAULT_GIT_ROOT_MAINTENANCE_INTERVAL,
+            git_root_maintenance_start_delay:
+                crate::git_root_maintenance::DEFAULT_GIT_ROOT_MAINTENANCE_START_DELAY,
             limits: crate::jobs::JobLimits::default(),
         }
     }
