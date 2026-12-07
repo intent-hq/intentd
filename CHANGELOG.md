@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.371] - 2026-12-07
+
+### 🚀 Features
+
+- *(store)* Shared forge-call budget in the store ([#4189](https://github.com/intent-hq/intentd/pull/4189))
+- *(remote)* Add ws.file.publish, general assets, and automatic remote artifact transfer ([#4185](https://github.com/intent-hq/intentd/pull/4185))
+- *(hooks)* Run background hooks as keyed jobs ([#4194](https://github.com/intent-hq/intentd/pull/4194))
+
+### 🐛 Bug Fixes
+
+- *(store)* Open SQLite on a plain path on Windows ([#4190](https://github.com/intent-hq/intentd/pull/4190))
+- *(pr-monitor)* Clean up finished PR monitor rows on retire and retention sweep ([#4195](https://github.com/intent-hq/intentd/pull/4195))
+- *(providers)* Omit prompt cache expiry when exact provider TTL is unknown ([#4191](https://github.com/intent-hq/intentd/pull/4191))
+- *(services)* Replay completions a lagged event bus dropped ([#4196](https://github.com/intent-hq/intentd/pull/4196))
+
+### 📚 Documentation
+
+- *(guide)* Describe archived and purged card footers on board and lineage ([#4187](https://github.com/intent-hq/intentd/pull/4187))
+
+
 ## [0.11.370] - 2026-12-07
 
 ### 🚀 Features
