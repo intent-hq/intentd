@@ -1757,13 +1757,16 @@ hover over the button or press **Up Arrow** while it is focused to choose
 **Window** mode, click a window, or press **Tab** (**Shift-Tab** to go back) to step through
 open windows, including ones behind Intent, then press **Return**. When Intent has
 Accessibility permission, **Command-Tab** also steps through windows. Older versions only
-select the window under the pointer. The
+select the window under the pointer. While a browser tab is showing in the workspace, the
+button's menu also offers **Browser**, on every platform, to capture that page instead of
+the screen; with several shown, it captures the one focused last. Older versions may not
+offer it. The
 screenshot editor opens after capture. Draw boxes, arrows, or freehand marks, add
 text, blur sensitive details, or crop, then choose **Save changes**. Use **Attach**
 to keep the original or the trash button to discard the capture. If macOS denies
 capture, allow screen recording for Intent in System Settings.
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/ChatPanel.svelte; src/lib/components/chat/input/{SimpleRichInput,ChatScreenshotEditor}.svelte; src/features/hud/components/DockComposerCapturePicker.svelte; src/features/hud/media-editor/screenshot/DockScreenshotEditorWindow.svelte. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/ChatPanel.svelte; src/lib/components/chat/input/{SimpleRichInput,ChatScreenshotEditor}.svelte; src/features/hud/components/DockComposerCapturePicker.svelte; src/lib/components/browser/browser-page-capture.ts; src/features/hud/media-editor/screenshot/DockScreenshotEditorWindow.svelte. -->
 
 PNG, JPEG, GIF, and WebP attachments may be resized or re-encoded for provider
 delivery; original attachments and their displayed previews are unchanged. SVG and
