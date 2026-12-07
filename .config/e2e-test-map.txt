@@ -186,6 +186,10 @@ crates/intent-services/src/auto_retire.rs             intent-app::tenant_startup
 crates/intent-services/src/auto_retire.rs             intentd-orchestrator::store_sweeps
 crates/intent-services/src/auto_retire.rs             intentd-orchestrator::job_runner
 
+# The purge's lost-lease test (Postgres, two processes) lives in
+# intentd-orchestrator.
+crates/intent-services/src/retire.rs                  intentd-orchestrator::lifecycle_gates
+
 # Source readers: tests that read another crate's source text (scan it or run
 # it). A change to that source selects only its own crate, so each reader is
 # mapped from the files it reads. changed-tests.sh keeps this section
