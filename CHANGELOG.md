@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.367] - 2026-12-07
+
+### 🚀 Features
+
+- *(agents)* Show resume cost and add compaction and hand-off for large idle agents ([#4151](https://github.com/intent-hq/intentd/pull/4151))
+
+
 ## [0.11.366] - 2026-12-07
 
 ### 🚀 Features
