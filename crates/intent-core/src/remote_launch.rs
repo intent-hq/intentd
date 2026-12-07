@@ -697,10 +697,20 @@ pub fn sub_agent_notice(
         // Copied at launch, once its machine is ready (a cloud sandbox
         // starts after the create returns).
         None if work.workspace => "starts from its parent's work: the parent's commit and uncommitted changes, saved when its machine is ready to start it".to_owned(),
-        None => "starts from its parent's last saved work, copied when its machine is ready to start it (the workspace's last commit if the parent has saved none)".to_owned(),
+        // Not copied yet, or the parent had saved nothing.
+        None => "starts from its parent's last saved work, or the workspace's last commit if the parent has saved none".to_owned(),
+    };
+    // Only a parent in the workspace checkout has the child's refs; one on
+    // a machine reads only its own.
+    let back = if work.workspace {
+        format!(
+            "Nothing merges its commits on its own: they reach the backend on its `head` ref, so run `git merge refs/intent/ws/{workspace_id}/agents/{agent_id}/head` to take them."
+        )
+    } else {
+        "Its commits reach the parent through its `head` ref.".to_owned()
     };
     Some(format!(
-        "The agent runs on execution node \"{node_name}\" in its own checkout and {start}. Later work of either agent is not shared. Nothing merges its commits on its own: they reach the backend on its `head` ref, so run `git merge refs/intent/ws/{workspace_id}/agents/{agent_id}/head` to take them."
+        "The agent runs on execution node \"{node_name}\" in its own checkout and {start}. Later work of either agent is not shared. {back}"
     ))
 }
 
@@ -751,23 +761,49 @@ mod tests {
         );
     }
 
-    /// Nothing merges a child's commits on its own: every own-checkout
-    /// notice tells the parent which ref to merge.
+    /// Nothing merges a child's commits on its own: a parent in the
+    /// workspace checkout is told which ref to merge. A parent on a machine
+    /// reads only its own refs there, so it is never given that command.
     #[test]
-    fn own_checkout_notice_names_the_ref_to_merge() {
-        for copied in [ParentWorkCopy::Pushed, ParentWorkCopy::LastPush] {
-            let view = own_checkout_view(ParentWork {
-                agent_id: crate::AgentId::from("agent-parent"),
-                copied: Some(copied),
-                workspace: false,
-                home: None,
-            });
-            let notice = sub_agent_notice(&view, "ws-1", "agent-child").expect("a notice");
-            assert!(
-                notice.contains("git merge refs/intent/ws/ws-1/agents/agent-child/head"),
-                "{copied:?}: {notice}"
-            );
+    fn only_a_workspace_parent_is_told_to_merge_the_head_ref() {
+        let merge = "git merge refs/intent/ws/ws-1/agents/agent-child/head";
+        for copied in [
+            None,
+            Some(ParentWorkCopy::Pushed),
+            Some(ParentWorkCopy::LastPush),
+        ] {
+            for (workspace, home) in [
+                (true, None),
+                (false, None),
+                (false, Some(crate::HomeId::from("home-1"))),
+            ] {
+                let view = own_checkout_view(ParentWork {
+                    agent_id: crate::AgentId::from("agent-parent"),
+                    copied,
+                    workspace,
+                    home,
+                });
+                let notice = sub_agent_notice(&view, "ws-1", "agent-child").expect("a notice");
+                assert!(notice.contains("in its own checkout"), "{notice}");
+                assert!(!notice.contains("not carried"), "{notice}");
+                assert_eq!(notice.contains(merge), workspace, "{copied:?}: {notice}");
+            }
         }
+    }
+
+    /// A remote parent may have saved nothing: its child's notice never
+    /// promises a copy still to come.
+    #[test]
+    fn a_remote_parents_child_without_a_copy_is_not_promised_one() {
+        let view = own_checkout_view(ParentWork {
+            agent_id: crate::AgentId::from("agent-parent"),
+            copied: None,
+            workspace: false,
+            home: None,
+        });
+        let notice = sub_agent_notice(&view, "ws-1", "agent-child").expect("a notice");
+        assert!(!notice.contains("copied when"), "{notice}");
+        assert!(notice.contains("the workspace's last commit"), "{notice}");
     }
 
     /// Per-agent `CoW` sandboxes are retired: a backend sub-agent of a remote

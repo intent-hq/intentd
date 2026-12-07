@@ -139,6 +139,9 @@ const DELEGATE_PLACEMENT: (&str, &str) = ("behaviorPrompt?", ", placement?, isol
 
 fn with_delegate_placement(line: &str) -> String {
     let (after, options) = DELEGATE_PLACEMENT;
+    if line.contains("placement?") {
+        return line.to_owned();
+    }
     match line.find(after) {
         Some(at) => {
             let at = at + after.len();

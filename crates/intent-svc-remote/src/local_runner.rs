@@ -44,7 +44,8 @@ const START_WAIT_ENV: &str = "INTENTD_LOCAL_RUNNER_WAIT_SECS";
 /// Longest wait for a runner asked to shut down before it is killed.
 const STOP_WAIT: Duration = Duration::from_secs(20);
 /// Longest wait of one create for a starting runner's report of its
-/// provider, so a create from an agent's script stays inside its 30 s call
+/// provider, counted from the create's call (any start and pairing
+/// included), so a create from an agent's script stays inside its 30 s call
 /// budget.
 const REPORT_WAIT: Duration = Duration::from_secs(20);
 /// How long a failed start is reported again instead of retried.
@@ -159,11 +160,12 @@ impl LocalRunner {
         crate::lock(&self.started).get_or_insert_with(tokio::time::Instant::now);
     }
 
-    /// Until when a create waits for the runner's report: within
-    /// [`START_WAIT`] of its start, at most [`REPORT_WAIT`] from now.
-    fn report_deadline(&self) -> Option<tokio::time::Instant> {
+    /// Until when a create called at `called` waits for the runner's
+    /// report: within [`START_WAIT`] of its start, at most [`REPORT_WAIT`]
+    /// after the call.
+    fn report_deadline(&self, called: tokio::time::Instant) -> Option<tokio::time::Instant> {
         let started = (*crate::lock(&self.started))?;
-        let deadline = (started + start_wait()).min(tokio::time::Instant::now() + REPORT_WAIT);
+        let deadline = (started + start_wait()).min(called + REPORT_WAIT);
         (tokio::time::Instant::now() < deadline).then_some(deadline)
     }
 
@@ -191,6 +193,7 @@ pub(crate) async fn ensure(
     svc: &Services,
     provider: Option<&str>,
 ) -> Result<Option<String>> {
+    let called = tokio::time::Instant::now();
     let runner = &feature.local_runner;
     let Some(dir) = runner.dir() else {
         return Ok(None);
@@ -198,6 +201,25 @@ pub(crate) async fn ensure(
     if let Some(error) = runner.recent_failure() {
         return Err(unavailable(runner, &error));
     }
+    let node_id = ready(feature, svc, runner, &dir).await?;
+    // Outside the start lock: parallel creates wait side by side, each
+    // within its own budget. One whose report is not in by then is refused
+    // at once, never asked again by admission past that budget.
+    if let (Some(provider), Some(until)) = (provider, runner.report_deadline(called)) {
+        if !await_report(feature, svc, &node_id, provider, until).await {
+            return Err(still_starting(&node_id, provider));
+        }
+    }
+    Ok(Some(node_id))
+}
+
+/// [`ensure`]'s start and pairing, one at a time: the runner's machine id.
+async fn ready(
+    feature: &RemoteFeature,
+    svc: &Services,
+    runner: &LocalRunner,
+    dir: &Path,
+) -> Result<String> {
     let _starting = runner.starting.lock().await;
     if let Some(error) = runner.recent_failure() {
         return Err(unavailable(runner, &error));
@@ -208,7 +230,7 @@ pub(crate) async fn ensure(
         // (listener off), which `prepare` would then keep: ask only a runner
         // that has a socket.
         let running = if dir.join(SOCKET).exists() {
-            call(&dir, "system.status", None).await
+            call(dir, "system.status", None).await
         } else {
             Err(Error::Internal("the runner is not running".into()))
         };
@@ -219,11 +241,11 @@ pub(crate) async fn ensure(
             // runner in its folder would only fight it.
             Ok(_) => {
                 runner.mark_started();
-                wait_listening(runner, &dir, deadline).await?
+                wait_listening(runner, dir, deadline).await?
             }
-            Err(_) if socket_accepts(&dir) => {
+            Err(_) if socket_accepts(dir) => {
                 runner.mark_started();
-                wait_listening(runner, &dir, deadline).await?
+                wait_listening(runner, dir, deadline).await?
             }
             Err(_) => {
                 if feature.links_closed() || runner.stopping() {
@@ -236,8 +258,8 @@ pub(crate) async fn ensure(
                     let _ = stale.start_kill();
                     let _ = tokio::time::timeout(STOP_WAIT, stale.wait()).await;
                 }
-                prepare(&dir)?;
-                let spawned = spawn(&dir)?;
+                prepare(dir)?;
+                let spawned = spawn(dir)?;
                 *crate::lock(&runner.started) = Some(tokio::time::Instant::now());
                 *crate::lock(&runner.child) = Some(spawned);
                 // A stop that ran meanwhile did not see this child.
@@ -247,19 +269,15 @@ pub(crate) async fn ensure(
                     }
                     return Err(Error::Internal("this backend is shutting down".into()));
                 }
-                wait_listening(runner, &dir, deadline).await?
+                wait_listening(runner, dir, deadline).await?
             }
         };
-        let node_id = pair(feature, svc, &dir, &status).await?;
-        if let (Some(provider), Some(until)) = (provider, runner.report_deadline()) {
-            await_report(feature, svc, &node_id, provider, until.min(deadline)).await;
-        }
-        Ok(node_id)
+        pair(feature, svc, dir, &status).await
     };
     match ready.await {
         Ok(node_id) => {
             *crate::lock(&runner.failed) = None;
-            Ok(Some(node_id))
+            Ok(node_id)
         }
         Err(error) => {
             tracing::warn!(%error, "local runner: could not start or pair it");
@@ -375,15 +393,14 @@ async fn wait_listening(
 /// real provider's sign-in probe and model listing can outlast a
 /// capabilities request), and placement would pass it over for the next
 /// row. One request starts that report; it is recorded when it lands, even
-/// after the request timed out. A report not in by then is left to
-/// admission.
+/// after the request timed out. Whether it is in by then.
 async fn await_report(
     feature: &RemoteFeature,
     svc: &Services,
     node_id: &str,
     provider: &str,
     deadline: tokio::time::Instant,
-) {
+) -> bool {
     let reported = || async {
         svc.store()
             .get_exposed_machine(node_id)
@@ -394,30 +411,32 @@ async fn await_report(
             .is_some_and(|report| reports(&report, provider))
     };
     if reported().await {
-        return;
+        return true;
     }
     let Ok(node) = feature.node(svc, node_id).await else {
-        return;
+        return false;
     };
     // The bind records the runner's welcome report.
     if !matches!(
         tokio::time::timeout_at(deadline, node.connect()).await,
         Ok(Ok(()))
-    ) || reported().await
-    {
-        return;
+    ) {
+        return false;
+    }
+    if reported().await {
+        return true;
     }
     let _ = tokio::time::timeout_at(deadline, node.refresh_capabilities()).await;
     loop {
         if reported().await {
-            return;
+            return true;
         }
         if tokio::time::Instant::now() >= deadline {
             tracing::info!(
                 provider,
                 "local runner: still starting; its report of the provider is not in yet"
             );
-            return;
+            return false;
         }
         // timing-guard: the report lands on the store when the runner
         // pushes it; nothing signals it here.
@@ -603,6 +622,26 @@ fn log_tail(dir: &Path) -> String {
 
 fn io(what: &'static str) -> impl Fn(std::io::Error) -> Error {
     move |error| Error::Internal(format!("local runner: could not {what}: {error}"))
+}
+
+/// The refusal of a create the starting runner could not take in time:
+/// retryable, and a walk tries the next row.
+fn still_starting(node_id: &str, provider: &str) -> Error {
+    let failure = PlatformAvailability::none(intent_core::now_iso()).machine_unavailable(
+        AgentPlacement::default(),
+        PlacementUnavailableReason::MachineUnreachable,
+        MachineRef {
+            node_id: node_id.to_owned(),
+            name: NAME.into(),
+        },
+        None,
+    );
+    Error::PlacementUnavailable(Box::new(PlacementUnavailable {
+        hint: Some(format!(
+            "The local runner is still starting: it has not reported {provider} yet. Retry in a moment."
+        )),
+        ..failure
+    }))
 }
 
 /// The refusal of the "This computer" row of an isolated walk whose runner

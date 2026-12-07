@@ -1064,14 +1064,14 @@ async fn an_isolated_create_waits_for_a_starting_runners_report() {
         "{}/tests/fixtures/node-test-agent.mjs",
         env!("CARGO_MANIFEST_DIR")
     );
-    // The delay is longer than the backend's 10 s capabilities request; the
-    // runner inherits it.
+    // The delay is longer than the backend's 10 s capabilities request and
+    // well inside a create's 20 s budget; the runner inherits it.
     let (_head, port, cfg, ws_id) = start_backend_with(
         &head_dir,
         &repo,
         &[
             ("MOCK_AGENT_SCRIPT_PATH", fixture.as_str()),
-            ("INTENTD_TEST_REPORT_DELAY_SECS", "12"),
+            ("INTENTD_TEST_REPORT_DELAY_SECS", "11"),
         ],
     )
     .await;
@@ -1087,6 +1087,64 @@ async fn an_isolated_create_waits_for_a_starting_runners_report() {
         made["agent"]["nodeName"], "This computer (isolated)",
         "the create waited for the runner's first full report: {made}"
     );
+}
+
+/// Parallel isolated creates on a runner whose report is slower than one
+/// create's budget: each is refused within that budget (retryable, naming
+/// the runner), its time queued behind the other's start included, never
+/// stacked past an agent script's 30 s call budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_isolated_creates_stay_inside_their_budget() {
+    if intent_providers::resolve_on_path("node").is_none()
+        || intent_providers::resolve_on_path("git").is_none()
+    {
+        eprintln!("skipping local runner budget e2e: node or git not on PATH");
+        return;
+    }
+    let scratch = common::test_tempdir_in("/tmp", "itd-runbudget-");
+    let repo = repo_with_commit(scratch.path());
+    let head_dir = scratch.path().join("head");
+    let fixture = format!(
+        "{}/tests/fixtures/node-test-agent.mjs",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let (_head, port, cfg, ws_id) = start_backend_with(
+        &head_dir,
+        &repo,
+        &[
+            ("MOCK_AGENT_SCRIPT_PATH", fixture.as_str()),
+            ("INTENTD_TEST_REPORT_DELAY_SECS", "40"),
+        ],
+    )
+    .await;
+    let mut first_ws = connect(port, cfg.clone()).await;
+    let mut second_ws = connect(port, cfg.clone()).await;
+    let create = |name: &str| json!({ "workspaceId": ws_id, "name": name, "model": "default", "provider": "mock", "isolated": true });
+    let called = std::time::Instant::now();
+    let (first, second) = tokio::join!(
+        async {
+            let reply = rpc(&mut first_ws, 2, "agent.create", create("First")).await;
+            (reply, called.elapsed())
+        },
+        async {
+            let reply = rpc(&mut second_ws, 2, "agent.create", create("Second")).await;
+            (reply, called.elapsed())
+        },
+    );
+    for (reply, took) in [first, second] {
+        assert!(
+            took < std::time::Duration::from_secs(28),
+            "a create took {took:?}: {reply}"
+        );
+        assert_eq!(
+            reply["error"]["data"]["reason"], "machine-unreachable",
+            "{reply}"
+        );
+        assert!(
+            reply.to_string().contains("still starting"),
+            "the refusal says the runner is still starting: {reply}"
+        );
+    }
 }
 
 /// A local runner that cannot start refuses an isolated create, naming the

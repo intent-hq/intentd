@@ -1677,10 +1677,11 @@ impl MachineReport for DaemonReport {
         Box::pin(async move {
             self.prime();
             let _single = self.refreshing.lock().await;
-            // Test seam: a full report as slow as a real provider's sign-in
-            // probe and model listing.
-            if let Some(secs) = std::env::var("INTENTD_TEST_REPORT_DELAY_SECS")
-                .ok()
+            // Test seam, compiled out of release builds: a full report as
+            // slow as a real provider's sign-in probe and model listing.
+            if let Some(secs) = cfg!(debug_assertions)
+                .then(|| std::env::var("INTENTD_TEST_REPORT_DELAY_SECS").ok())
+                .flatten()
                 .and_then(|secs| secs.parse::<u64>().ok())
             {
                 // timing-guard: test-only stand-in for slow provider probes.
