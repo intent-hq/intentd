@@ -25,6 +25,9 @@ use crate::WorkspaceMcpServer;
 /// `git_root_id`).
 type AgentCommitCall = (String, Option<String>, bool, Option<String>);
 
+/// Recorded `file_publish` call arguments: `(path, original_name, mime_type)`.
+type FilePublishCall = (String, Option<String>, Option<String>);
+
 // `status_message_state` is `Option<Option<_>>`: no-override vs landed value.
 #[expect(clippy::option_option)]
 #[derive(Default)]
@@ -62,6 +65,8 @@ struct FakeApi {
     status_message_state: Mutex<Option<Option<String>>>,
     /// Recorded `save_asset` calls: (data, `mime_type`, `original_name`).
     save_asset_calls: Mutex<Vec<(String, String, Option<String>)>>,
+    /// Recorded `file_publish` calls: (path, `original_name`, `mime_type`).
+    file_publish_calls: Mutex<Vec<FilePublishCall>>,
     /// Recorded `git_root_register` calls: (path, `agent_id`).
     git_root_register_calls: Mutex<Vec<(String, String)>>,
     /// Recorded `git_root_unregister` calls: path.
@@ -555,6 +560,39 @@ impl WorkspaceApi for FakeApi {
             Ok(json!({
                 "ok": true, "oldPath": old_path, "newPath": new_path,
                 "renamed": true, "isDirectory": false,
+            }))
+        })
+    }
+
+    fn file_publish(
+        &self,
+        ws: WorkspaceId,
+        _caller_agent_id: Option<AgentId>,
+        path: String,
+        original_name: Option<String>,
+        mime_type: Option<String>,
+    ) -> BoxFuture<'_, Result<Value>> {
+        self.file_publish_calls.lock().unwrap().push((
+            path.clone(),
+            original_name.clone(),
+            mime_type.clone(),
+        ));
+        Box::pin(async move {
+            let name = original_name.unwrap_or_else(|| {
+                std::path::Path::new(&path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("artifact")
+                    .to_string()
+            });
+            let url = format!("workspace-asset://{}/pub-1.pdf", ws.0);
+            Ok(json!({
+                "assetId": "pub-1.pdf",
+                "url": url,
+                "originalName": name,
+                "mimeType": mime_type.unwrap_or_else(|| "application/pdf".to_string()),
+                "size": 42,
+                "markdownLink": format!("[{name}]({url})"),
             }))
         })
     }
@@ -1788,6 +1826,45 @@ async fn file_rename_forwards_pair() {
     assert_eq!(
         api.file_rename_calls.lock().unwrap()[0],
         ("a.txt".to_string(), "b.txt".to_string())
+    );
+}
+
+#[tokio::test]
+async fn file_publish_forwards_object_and_positional_args() {
+    let (srv, api) = server();
+    let missing = call(&srv, "return await ws.file.publish({});").await;
+    assert_eq!(missing["result"]["isError"], json!(true));
+    assert!(text(&missing).contains("path is required"));
+
+    let obj = call(
+        &srv,
+        "return await ws.file.publish({ path: 'out/q4.pdf', originalName: 'Q4.pdf', mimeType: 'application/pdf' });",
+    )
+    .await;
+    assert_eq!(obj["result"]["isError"], json!(false));
+    assert_eq!(body(&obj)["assetId"], json!("pub-1.pdf"));
+    assert_eq!(body(&obj)["url"], json!("workspace-asset://ws-1/pub-1.pdf"));
+
+    let pos = call(
+        &srv,
+        "return await ws.file.publish('out/other.pdf', { originalName: 'Other.pdf' });",
+    )
+    .await;
+    assert_eq!(pos["result"]["isError"], json!(false));
+    assert_eq!(
+        *api.file_publish_calls.lock().unwrap(),
+        vec![
+            (
+                "out/q4.pdf".to_string(),
+                Some("Q4.pdf".to_string()),
+                Some("application/pdf".to_string())
+            ),
+            (
+                "out/other.pdf".to_string(),
+                Some("Other.pdf".to_string()),
+                None
+            ),
+        ]
     );
 }
 
