@@ -14930,7 +14930,7 @@ mod tests {
             .await
             .unwrap();
         forge.edit(|s| s.rate_limit_get_pr = true);
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
         assert!(
             svc.sweeps_rate_limited().await,
             "the PR-refresh sweep opened the global pause"

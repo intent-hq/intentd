@@ -54,6 +54,8 @@ fn fast() -> TenantSweepTiming {
         auto_archive_start_delay: Duration::ZERO,
         auto_retire_interval: Duration::from_millis(100),
         auto_retire_start_delay: Duration::ZERO,
+        git_root_maintenance_interval: Duration::from_millis(100),
+        git_root_maintenance_start_delay: Duration::ZERO,
         limits: JobLimits {
             poll_min: Duration::from_millis(50),
             poll_max: Duration::from_millis(100),

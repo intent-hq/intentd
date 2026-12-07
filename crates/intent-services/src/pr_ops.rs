@@ -112,15 +112,14 @@ pub(crate) fn parse_repo_slug(slug: &str) -> Result<(String, String)> {
     )))
 }
 
-/// Keep local checkout scans on their existing three-minute active and
-/// thirty-minute idle cadence, independently of forge admission. `tick` now
-/// advances once a minute. These metadata clocks schedule local work only.
-pub(crate) fn local_root_maintenance_due(ws: &Workspace, tick: u64, now: OffsetDateTime) -> bool {
-    if tick.is_multiple_of(30) {
+/// Whether a `git.root-maintenance` run maintains `ws`'s git roots: a
+/// `full` run maintains every workspace, any other run those active (by
+/// `updatedAt` or `lastActivity`, an unparseable stamp counting as active)
+/// in the 30 minutes before `now`. These metadata clocks schedule local
+/// work only, independently of forge admission.
+pub(crate) fn local_root_maintenance_due(ws: &Workspace, full: bool, now: OffsetDateTime) -> bool {
+    if full {
         return true;
-    }
-    if !tick.is_multiple_of(3) {
-        return false;
     }
     let cutoff = now - time::Duration::minutes(30);
     let active = |ts: &str| parse_iso(ts).is_none_or(|at| at >= cutoff);

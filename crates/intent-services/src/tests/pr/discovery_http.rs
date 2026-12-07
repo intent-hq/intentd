@@ -1185,7 +1185,7 @@ async fn shared_discovery_redirected_quota_admission_opens_sweep_pause() {
             .is_none());
         assert_eq!(counts(&traffic), (1, 0, 0));
         let first = consumer(&svc, "feature", "r").await;
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
         assert_eq!(
             counts(&traffic),
             (1, 4, 0),
@@ -1208,7 +1208,7 @@ async fn shared_discovery_redirected_quota_admission_opens_sweep_pause() {
         let checkout = SweepRepo::init("later", Some("https://github.com/o/other.git"));
         let root = sweep_root(&later.id, &checkout.dir, Some(("o", "other")));
         svc.store().upsert_workspace_git_root(&root).await.unwrap();
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
         assert!(svc.shared_pr_record(sc.as_ref(), &repo, 43).await.is_err());
         assert_eq!(counts(&traffic), (1, 4, 0));
         assert_eq!(
@@ -1867,7 +1867,7 @@ async fn budget_deferral_logs_one_summary_per_repository_not_per_root() {
     with_traffic(traffic.clone(), async {
         svc.exhaust_forge_budget().await;
         let guard = warnings.install();
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
         drop(guard);
     })
     .await;
@@ -1919,7 +1919,7 @@ async fn mid_listing_lease_denial_is_summarized_like_an_up_front_deferral() {
     let warnings = Warnings::default();
     with_traffic(traffic.clone(), async {
         let guard = warnings.install();
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
         drop(guard);
     })
     .await;
@@ -1962,7 +1962,7 @@ async fn relink_discovery_deferral_is_counted_in_the_summary() {
             .unwrap();
         svc.exhaust_forge_budget().await;
         let guard = warnings.install();
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
         drop(guard);
     })
     .await;
@@ -2007,7 +2007,7 @@ async fn non_deferral_root_failures_still_warn_per_root() {
     }
     let warnings = Warnings::default();
     let guard = warnings.install();
-    svc.refresh_all_workspace_prs(0).await;
+    svc.refresh_all_workspace_prs().await;
     drop(guard);
     assert_eq!(
         warnings.containing("root refresh failed").len(),
