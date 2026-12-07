@@ -210,6 +210,7 @@ impl FixtureMetadata {
             device_kind: self.host.device_kind.clone(),
             hardware_model: self.host.hardware_model.clone(),
             cpu_percent: process.cpu_usage(),
+            load_average: None,
             memory_bytes: process.memory(),
             child_processes: None,
             child_memory_bytes: None,

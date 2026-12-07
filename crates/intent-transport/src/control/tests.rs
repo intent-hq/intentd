@@ -44,6 +44,11 @@ impl FakeControl {
                 device_kind: Some("macStudio".to_string()),
                 hardware_model: Some("Mac Studio".to_string()),
                 cpu_percent: 12.5,
+                load_average: Some(LoadAverage {
+                    one: 1.42,
+                    five: 1.18,
+                    fifteen: 0.95,
+                }),
                 memory_bytes: 104_857_600,
                 child_processes: Some(4),
                 child_memory_bytes: Some(2_684_354_560),
@@ -179,6 +184,10 @@ fn status_json_local_vs_remote_locality() {
     assert_eq!(local["buildCommit"], "0123456789abcdef");
     assert_eq!(local["uptimeSeconds"], 123);
     assert_eq!(local["cpuPercent"], 12.5);
+    assert_eq!(
+        local["loadAverage"],
+        json!({ "one": 1.42, "five": 1.18, "fifteen": 0.95 })
+    );
     assert_eq!(local["memoryBytes"], 104_857_600u64);
     assert_eq!(local["fingerprint"], "AB:CD");
     assert_eq!(local["localIps"], json!(["192.168.1.10", "10.0.0.5"]));
@@ -246,6 +255,7 @@ fn status_json_uds_only_has_no_port_or_fingerprint() {
         device_kind: None,
         hardware_model: None,
         cpu_percent: 0.0,
+        load_average: None,
         memory_bytes: 0,
         child_processes: None,
         child_memory_bytes: None,
@@ -299,6 +309,8 @@ fn status_json_uds_only_has_no_port_or_fingerprint() {
     assert!(!obj.contains_key("fileWatch"));
     // A daemon that does not report link counts ⇒ remoteLinks is ABSENT.
     assert!(!obj.contains_key("remoteLinks"));
+    // No load average (e.g. Windows) ⇒ loadAverage is ABSENT, not null.
+    assert!(!obj.contains_key("loadAverage"));
     // No descriptor sample / unreadable limit ⇒ fd fields are ABSENT, not null.
     assert!(!obj.contains_key("fdCount"));
     assert!(!obj.contains_key("fdLimit"));
@@ -384,6 +396,41 @@ fn status_json_carries_the_workspaces_disk_fields_when_sampled() {
 /// `remoteLinks` carries the live daemon-to-daemon link counts: the
 /// backends linked in to this machine and the exposed machines it is linked
 /// out to, zero when none, and is administrator-only.
+#[test]
+fn status_json_carries_load_average_and_omits_invalid_values() {
+    let mut status = FakeControl::new().status;
+    let v = status_json(&status, true);
+    assert_eq!(
+        v["loadAverage"],
+        json!({ "one": 1.42, "five": 1.18, "fifteen": 0.95 })
+    );
+    assert!(
+        !super::COLLABORATOR_STATUS_FIELDS.contains(&"loadAverage"),
+        "host load averages stay administrator-only"
+    );
+
+    assert_eq!(
+        LoadAverage::new(0.0, 0.0, 0.0),
+        Some(LoadAverage {
+            one: 0.0,
+            five: 0.0,
+            fifteen: 0.0
+        })
+    );
+    assert_eq!(LoadAverage::new(-0.1, 1.0, 1.0), None);
+    assert_eq!(LoadAverage::new(1.0, f64::NAN, 1.0), None);
+    assert_eq!(LoadAverage::new(1.0, 1.0, f64::INFINITY), None);
+
+    // Even a manually constructed invalid LoadAverage is omitted instead of emitting null.
+    status.load_average = Some(LoadAverage {
+        one: f64::NAN,
+        five: 1.0,
+        fifteen: 0.5,
+    });
+    let v = status_json(&status, true);
+    assert!(!v.as_object().unwrap().contains_key("loadAverage"));
+}
+
 #[test]
 fn status_json_carries_the_remote_link_counts() {
     let mut status = FakeControl::new().status;

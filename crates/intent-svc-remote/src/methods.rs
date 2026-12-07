@@ -824,7 +824,7 @@ async fn remove(feature: &RemoteFeature, svc: &Services, params: &Value) -> Resu
 /// to remove again), then announce the removal (with `reason`, when the
 /// backend removed it on its own) and drop its order entry. The removed
 /// credential's id, if any.
-async fn forget(
+pub(crate) async fn forget(
     svc: &Services,
     machine_id: &str,
     reason: Option<&str>,

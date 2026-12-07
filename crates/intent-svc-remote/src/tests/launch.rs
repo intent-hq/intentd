@@ -700,6 +700,90 @@ async fn a_start_failure_is_the_agents_placement_error() {
 }
 
 #[tokio::test]
+async fn relaunching_after_a_start_failure_clears_the_placement_error() {
+    let (f, mut link, _machine) = fixture().await;
+    let (agent, _) = f.placed().await;
+    let first = f.port().runtime(&f.services, &agent).await.unwrap();
+    link.expect(|frame| match frame {
+        LinkFrame::Launch(command) => Some(command),
+        _ => None,
+    })
+    .await;
+    link.journal(JournalRecord {
+        seq: NodeCounter(1),
+        owner: agent.clone().into(),
+        workspace_id: workspace(),
+        turn_id: None,
+        recorded_at: intent_core::now_iso(),
+        body: JournalBody::Exited {
+            exit_code: None,
+            error: Some("node-agent-start-failed: request `initialize` timed out".into()),
+            failure: None,
+        },
+    })
+    .await;
+    link.acked(1).await;
+    assert!(f.view(&agent).await.placement_error.is_some());
+    assert!(!first.is_alive());
+
+    let mut sub = f
+        .backend
+        .bus
+        .subscribe(intent_services::feature_api::SubscriptionFilter {
+            event_types: vec![intent_core::events::AGENT_UPDATED.to_owned()],
+            ..Default::default()
+        });
+
+    let _second = f.port().runtime(&f.services, &agent).await.unwrap();
+    link.expect(|frame| match frame {
+        LinkFrame::Launch(command) => Some(command),
+        _ => None,
+    })
+    .await;
+
+    // Cleared as soon as the fresh launch starts, before Started arrives.
+    assert_eq!(f.view(&agent).await.placement_error, None);
+    let announced = tokio::time::timeout(wait(), async {
+        loop {
+            let events = sub.recv().await.expect("subscription open");
+            if let Some(event) = events
+                .into_iter()
+                .find(|e| e.session_id.as_deref() == Some(agent.as_str()))
+            {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("agent:updated announces the cleared placement error");
+    assert_eq!(announced.data["agentId"], agent.as_str());
+
+    // A failure on the new launch still records its own placement error.
+    link.journal(JournalRecord {
+        seq: NodeCounter(2),
+        owner: agent.clone().into(),
+        workspace_id: workspace(),
+        turn_id: None,
+        recorded_at: intent_core::now_iso(),
+        body: JournalBody::Exited {
+            exit_code: None,
+            error: Some("node-agent-start-failed: second attempt timed out".into()),
+            failure: None,
+        },
+    })
+    .await;
+    link.acked(2).await;
+    let second_error = f
+        .view(&agent)
+        .await
+        .placement_error
+        .expect("new error recorded");
+    assert_eq!(second_error.code, "node-agent-start-failed");
+    assert!(second_error.detail.contains("second attempt timed out"));
+    f.node.shutdown();
+}
+
+#[tokio::test]
 async fn an_agent_never_placed_has_no_remote_runtime() {
     let (f, _link, _machine) = fixture().await;
     let view = f.admit(r#"{"target":"remote"}"#).await.unwrap();

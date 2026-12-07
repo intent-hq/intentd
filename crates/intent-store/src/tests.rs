@@ -7178,6 +7178,13 @@ async fn store_with_wal_frames(tmp: &TempDb) -> Store {
     store
 }
 
+async fn writer_of(store: &Store) -> crate::connection_tracking::Writer {
+    let mut conn = store.write_pool().acquire().await.unwrap();
+    crate::connection_tracking::Writer::of(&mut conn)
+        .await
+        .unwrap()
+}
+
 async fn write_wal_frames(store: &Store, first_id: i64) {
     let body = vec![7_u8; 256 * 1024];
     for id in first_id..first_id + 8 {
@@ -7373,9 +7380,271 @@ async fn closing_a_read_connection_stops_tracking_it() {
     let store = store_with_wal_frames(&tmp).await;
     let mut conn = store.read_pool().acquire().await.unwrap();
     let db = conn.lock_handle().await.unwrap().as_raw_handle().as_ptr() as usize;
-    assert!(crate::read_tracking::is_tracked(db));
+    assert!(crate::connection_tracking::is_tracked(db));
     conn.detach().close().await.unwrap();
-    assert!(!crate::read_tracking::is_tracked(db));
+    assert!(!crate::connection_tracking::is_tracked(db));
+}
+
+/// Full-text search keeps statements open on its connection until the close
+/// disconnects it; such a connection still closes and leaves the registry.
+#[tokio::test]
+async fn closing_a_connection_that_used_full_text_search_stops_tracking_it() {
+    use sqlx::Connection;
+
+    let tmp = TempDb::new();
+    let store = store_with_wal_frames(&tmp).await;
+    sqlx::query("CREATE VIRTUAL TABLE tracking_fts USING fts5(body)")
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tracking_fts(body) VALUES ('pinned wal')")
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    let mut conn = store.read_pool().acquire().await.unwrap();
+    let hits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tracking_fts WHERE tracking_fts MATCH 'wal'")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(hits, 1);
+    let db = conn.lock_handle().await.unwrap().as_raw_handle().as_ptr() as usize;
+    conn.detach().close().await.unwrap();
+    assert!(!crate::connection_tracking::is_tracked(db));
+    let report = crate::connection_tracking::report(
+        Some(&writer_of(&store).await),
+        std::time::Duration::ZERO,
+        &[],
+    );
+    assert!(report.oldest.iter().all(|c| !c.close_refused), "{report}");
+}
+
+/// A close `SQLite` refuses (a statement still open) leaves the connection
+/// open; it stays tracked and is reported as such. `SQLx` panics on a refused
+/// close, so the test calls `sqlite3_close` itself.
+#[tokio::test]
+async fn a_refused_close_stays_tracked_and_reported() {
+    use sqlx::Connection;
+
+    let tmp = TempDb::new();
+    let store = store_with_wal_frames(&tmp).await;
+    let mut conn = store.read_pool().acquire().await.unwrap();
+    let (db, stmt) = {
+        let mut handle = conn.lock_handle().await.unwrap();
+        let db = handle.as_raw_handle().as_ptr();
+        let sql = std::ffi::CString::new("SELECT 1").unwrap();
+        let mut stmt = std::ptr::null_mut();
+        // SAFETY: the handle is locked. The statement stays unfinalized until
+        // after the close, so `SQLite` refuses the close.
+        unsafe {
+            assert_eq!(
+                libsqlite3_sys::sqlite3_prepare_v2(
+                    db,
+                    sql.as_ptr(),
+                    -1,
+                    &raw mut stmt,
+                    std::ptr::null_mut()
+                ),
+                libsqlite3_sys::SQLITE_OK
+            );
+            assert_eq!(
+                libsqlite3_sys::sqlite3_close(db),
+                libsqlite3_sys::SQLITE_BUSY
+            );
+        }
+        (db as usize, stmt as usize)
+    };
+    assert!(crate::connection_tracking::is_tracked(db));
+    let report = crate::connection_tracking::report(
+        Some(&writer_of(&store).await),
+        std::time::Duration::ZERO,
+        &[],
+    );
+    assert!(
+        report
+            .oldest
+            .iter()
+            .any(|c| c.role == "read" && c.close_refused),
+        "{report}"
+    );
+
+    {
+        let _handle = conn.lock_handle().await.unwrap();
+        // SAFETY: the handle is locked and the statement belongs to it.
+        unsafe {
+            libsqlite3_sys::sqlite3_finalize(stmt as *mut libsqlite3_sys::sqlite3_stmt);
+        }
+    }
+    conn.detach().close().await.unwrap();
+    assert!(!crate::connection_tracking::is_tracked(db));
+}
+
+/// A connection that left the write pool still holding a read pins the WAL
+/// from outside both pools: the drain finds nothing, and the connection
+/// report counts it and names the statements that opened its read. The
+/// pooled writer and another database's connections stay out of it.
+#[tokio::test]
+async fn pinned_wal_report_names_a_leaked_write_connection() {
+    let other_tmp = TempDb::new();
+    let other = store_with_wal_frames(&other_tmp).await;
+    write_wal_frames(&other, 0).await;
+    let tmp = TempDb::new();
+    let store = store_with_wal_frames(&tmp).await;
+    write_wal_frames(&store, 0).await;
+    // Idle readers whose last reads are older than the leaked one must not
+    // crowd it out of the report.
+    let mut readers = Vec::new();
+    for _ in 0..9 {
+        let mut conn = store.read_pool().acquire().await.unwrap();
+        sqlx::query("SELECT 'idle reader', count(*) FROM wal_load")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        readers.push(conn);
+    }
+    drop(readers);
+    let mut leaked = store.write_pool().acquire().await.unwrap().detach();
+    sqlx::query("BEGIN").execute(&mut leaked).await.unwrap();
+    sqlx::query("SELECT count(*) FROM wal_load")
+        .fetch_one(&mut leaked)
+        .await
+        .unwrap();
+    write_wal_frames(&store, 100).await;
+
+    let mut checkpointer = crate::WalCheckpointer::new(16, 0);
+    let outcome = store.sqlite().wal_checkpoint_tick(&mut checkpointer).await;
+    assert_eq!(outcome, crate::WalTickOutcome::PinnedOutside);
+
+    let logged = crate::LAST_PIN_REPORT
+        .with(|last| last.borrow().clone())
+        .expect("the pinned tick logs a connection report");
+    assert!(logged.contains("write=2 "), "{logged}");
+    assert_eq!(
+        logged.matches("write connected").count(),
+        1,
+        "only the leaked writer, not the pooled one: {logged}"
+    );
+    assert!(
+        logged.contains("BEGIN | SELECT count(*) FROM wal_load"),
+        "{logged}"
+    );
+    assert!(!logged.contains("idle reader"), "{logged}");
+    sqlx::query("ROLLBACK").execute(&mut leaked).await.unwrap();
+    drop(other);
+}
+
+/// A pin that ended does not date the next one: a new pin at the same frame
+/// lists a holder that opened its read after the first pin was seen.
+#[tokio::test]
+async fn a_new_pin_at_the_same_frame_reports_its_own_holder() {
+    use sqlx::Connection;
+
+    let tmp = TempDb::new();
+    let store = store_with_wal_frames(&tmp).await;
+    let mut checkpointer = crate::WalCheckpointer::new(16, 0);
+
+    for (episode, (holder, opener)) in [
+        (
+            "first holder",
+            "SELECT 'first holder', count(*) FROM wal_load",
+        ),
+        (
+            "second holder",
+            "SELECT 'second holder', count(*) FROM wal_load",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(store.write_pool())
+            .await
+            .unwrap();
+        let mut leaked = store.write_pool().acquire().await.unwrap().detach();
+        sqlx::query("BEGIN").execute(&mut leaked).await.unwrap();
+        sqlx::query(opener).fetch_one(&mut leaked).await.unwrap();
+        write_wal_frames(&store, i64::try_from(episode).unwrap() * 100).await;
+
+        assert_eq!(
+            store.sqlite().wal_checkpoint_tick(&mut checkpointer).await,
+            crate::WalTickOutcome::PinnedOutside
+        );
+        let logged = crate::LAST_PIN_REPORT
+            .with(|last| last.borrow().clone())
+            .expect("the pinned tick logs a connection report");
+        assert!(logged.contains(holder), "{logged}");
+
+        sqlx::query("ROLLBACK").execute(&mut leaked).await.unwrap();
+        leaked.close().await.unwrap();
+        if episode == 0 {
+            assert_eq!(
+                store.sqlite().wal_checkpoint_tick(&mut checkpointer).await,
+                crate::WalTickOutcome::Truncated
+            );
+        }
+    }
+}
+
+/// A rewind seen while backing off ends the pin too: the WAL can grow past
+/// its old size before the next forced attempt, which pins at the same frame
+/// but must still list a holder opened after the first pin.
+#[tokio::test]
+async fn a_wal_rewind_seen_while_backing_off_starts_a_new_pin() {
+    use sqlx::Connection;
+
+    let tmp = TempDb::new();
+    let store = store_with_wal_frames(&tmp).await;
+    let mut checkpointer = crate::WalCheckpointer::new(16, 1);
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    let mut first = store.write_pool().acquire().await.unwrap().detach();
+    sqlx::query("BEGIN").execute(&mut first).await.unwrap();
+    sqlx::query("SELECT 'first holder', count(*) FROM wal_load")
+        .fetch_one(&mut first)
+        .await
+        .unwrap();
+    write_wal_frames(&store, 0).await;
+    assert_eq!(
+        store.sqlite().wal_checkpoint_tick(&mut checkpointer).await,
+        crate::WalTickOutcome::PinnedOutside
+    );
+    sqlx::query("ROLLBACK").execute(&mut first).await.unwrap();
+    first.close().await.unwrap();
+
+    // Copy every frame so the next write rewinds the WAL, then pin it again
+    // at frame 0 and write fewer frames than before.
+    sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    let mut second = store.write_pool().acquire().await.unwrap().detach();
+    sqlx::query("BEGIN").execute(&mut second).await.unwrap();
+    sqlx::query("SELECT 'second holder', count(*) FROM wal_load")
+        .fetch_one(&mut second)
+        .await
+        .unwrap();
+    let body = vec![7_u8; 256 * 1024];
+    sqlx::query("INSERT INTO wal_load (id, body) VALUES (100, ?)")
+        .bind(&body)
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.sqlite().wal_checkpoint_tick(&mut checkpointer).await,
+        crate::WalTickOutcome::BackingOff
+    );
+    write_wal_frames(&store, 200).await;
+    assert_eq!(
+        store.sqlite().wal_checkpoint_tick(&mut checkpointer).await,
+        crate::WalTickOutcome::PinnedOutside
+    );
+    let logged = crate::LAST_PIN_REPORT
+        .with(|last| last.borrow().clone())
+        .expect("the pinned tick logs a connection report");
+    assert!(logged.contains("second holder"), "{logged}");
+    sqlx::query("ROLLBACK").execute(&mut second).await.unwrap();
 }
 
 /// A read-pool transaction that never ends is an intentd bug: the drain

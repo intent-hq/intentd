@@ -669,3 +669,190 @@ async fn a_one_shot_job_always_gets_one_attempt() {
     until("the run", || probe.runs() == 1).await;
     runner.abort();
 }
+
+/// A due job whose lease another runner still holds (a killed process's,
+/// never renewed or released) runs once that lease lapses, not a
+/// `poll_max` later: the runner sleeps until the held lease's expiry.
+#[tokio::test]
+async fn a_job_held_by_a_dead_runner_runs_soon_after_its_lease_lapses() {
+    let (_dir, services) = services().await;
+    let ttl = Duration::from_millis(500);
+    // Before the acquire, which sets the lease's deadline.
+    let acquired = tokio::time::Instant::now();
+    let held = services
+        .store()
+        .acquire_job_lease("test.held", "", ttl, 2)
+        .await
+        .unwrap()
+        .expect("no other holder");
+    let probe = Probe::new(periodic("test.held"), Behavior::Succeed(JobNext::Period));
+    // A `poll_max` far past the bound below: only the lease's expiry can
+    // wake the runner in time.
+    let limits = JobLimits {
+        poll_max: HOUR,
+        ..fast()
+    };
+    let runner = services
+        .spawn_job_runner(handlers(&[&probe]), limits)
+        .unwrap();
+    let bound = ttl + intentd_test_support::test_timeout(Duration::from_secs(5));
+    tokio::time::timeout(bound, async {
+        while probe.runs() == 0 {
+            // timing-guard: poll interval while waiting for the runner
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the job did not run within {bound:?} of the lease's acquire"));
+    assert!(
+        acquired.elapsed() >= ttl,
+        "the job ran before the held lease lapsed"
+    );
+    assert_eq!(*probe.attempts.lock().unwrap(), vec![1]);
+    drop(held);
+    runner.abort();
+}
+
+/// A due job left untaken because the tenant cap is full of another
+/// kind's leases (a killed runner with other handlers held them) runs
+/// once that lease lapses, not a `poll_max` later. (That the wait follows
+/// any kind's lease is `with_no_live_job_lease_the_held_wait_is_poll_min`.)
+#[tokio::test]
+async fn a_job_blocked_by_the_cap_runs_soon_after_another_kinds_lease_lapses() {
+    let (_dir, services) = services().await;
+    let ttl = Duration::from_millis(500);
+    // Before the acquire, which sets the lease's deadline.
+    let acquired = tokio::time::Instant::now();
+    let held = services
+        .store()
+        .acquire_job_lease("test.unhandled", "", ttl, 1)
+        .await
+        .unwrap()
+        .expect("no other holder");
+    let probe = Probe::new(periodic("test.capped"), Behavior::Succeed(JobNext::Period));
+    let limits = JobLimits {
+        tenant_cap: 1,
+        poll_max: HOUR,
+        ..fast()
+    };
+    let runner = services
+        .spawn_job_runner(handlers(&[&probe]), limits)
+        .unwrap();
+    let bound = ttl + intentd_test_support::test_timeout(Duration::from_secs(5));
+    tokio::time::timeout(bound, async {
+        while probe.runs() == 0 {
+            // timing-guard: poll interval while waiting for the runner
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the job did not run within {bound:?} of the lease's acquire"));
+    assert!(
+        acquired.elapsed() >= ttl,
+        "the job ran while the cap was full"
+    );
+    drop(held);
+    runner.abort();
+}
+
+/// The boundary between a pass and its expiry read: the lease that kept
+/// a due job from this pass lapsed before the read, so no job lease is
+/// live and the job may be free now. The runner looks again after
+/// `poll_min`, not `poll_max`; while a lease is live it sleeps until that
+/// lease's expiry.
+#[tokio::test]
+async fn with_no_live_job_lease_the_held_wait_is_poll_min() {
+    let (_dir, services) = services().await;
+    let limits = JobLimits {
+        poll_max: HOUR,
+        ..fast()
+    };
+    let runner = super::runner::JobRunner::new(services.clone(), Vec::new(), limits);
+    assert_eq!(
+        runner.held_lease_wait(tokio::time::Instant::now()).await,
+        limits.poll_min
+    );
+
+    let ttl = Duration::from_secs(60);
+    let held = services
+        .store()
+        .acquire_job_lease("test.other", "", ttl, 2)
+        .await
+        .unwrap()
+        .expect("no other holder");
+    let wait = runner.held_lease_wait(tokio::time::Instant::now()).await;
+    assert_within(
+        wait,
+        ttl.saturating_sub(SLACK),
+        ttl,
+        "until the live lease lapses",
+    );
+    services.store().release_lease(held).await.unwrap();
+    assert_eq!(
+        runner.held_lease_wait(tokio::time::Instant::now()).await,
+        limits.poll_min
+    );
+}
+
+/// A take that failed (a store error, or a job no longer due at its
+/// start) leaves nothing held, so the held wait would be `poll_min`: a
+/// write that keeps failing would be retried every second. After a failed
+/// take the runner waits `poll_max`, as after any store error.
+#[tokio::test]
+async fn after_a_failed_take_the_untaken_wait_is_poll_max() {
+    let (_dir, services) = services().await;
+    let limits = JobLimits {
+        poll_max: HOUR,
+        ..fast()
+    };
+    let mut runner = super::runner::JobRunner::new(services.clone(), Vec::new(), limits);
+    assert_eq!(
+        runner.untaken_wait().await,
+        limits.poll_min,
+        "only held jobs: the held wait"
+    );
+    runner.fail_take_for_tests();
+    assert_eq!(runner.untaken_wait().await, limits.poll_max);
+}
+
+/// A due job's blocking lease that lapsed during the pass (between the
+/// refused acquire and the expiry read) is not masked by another job's
+/// longer live lease: the held wait counts a lease that lapsed since the
+/// pass began as lapsed just now, so the runner looks again after
+/// `poll_min`, not at the other lease's expiry.
+#[tokio::test]
+async fn a_blocker_that_lapsed_during_the_pass_is_not_masked_by_a_longer_lease() {
+    let (_dir, services) = services().await;
+    let limits = JobLimits {
+        poll_max: HOUR,
+        ..fast()
+    };
+    let runner = super::runner::JobRunner::new(services.clone(), Vec::new(), limits);
+    let store = services.store();
+    let ttl = Duration::from_secs(60);
+    let _long = store
+        .acquire_job_lease("test.long", "", ttl, 4)
+        .await
+        .unwrap()
+        .expect("free");
+    let pass_started = tokio::time::Instant::now();
+    let short = Duration::from_millis(100);
+    let _blocker = store
+        .acquire_job_lease("test.blocked", "", short, 4)
+        .await
+        .unwrap()
+        .expect("free");
+    // timing-guard: the blocker must lapse; nothing to observe before it
+    tokio::time::sleep(short * 3).await;
+    assert_eq!(
+        runner.held_lease_wait(pass_started).await,
+        limits.poll_min,
+        "the blocker lapsed during the pass"
+    );
+    assert_within(
+        runner.held_lease_wait(tokio::time::Instant::now()).await,
+        ttl.saturating_sub(SLACK),
+        ttl,
+        "a lapse before the pass does not count",
+    );
+}

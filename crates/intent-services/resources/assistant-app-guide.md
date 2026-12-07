@@ -833,7 +833,11 @@ disabled when **Enable Remote Access** is off, data is loading, or no running li
 port is available. Explain the required enablement; do not silently change it.
 Turning on **Enable Remote Access** also turns on the Tailcat tunnel and keeps listening on
 loopback only, unless the user chose other networks under **Advanced → Available Networks**
-before; those choices, tunnel included, are kept.
+before; those choices, tunnel included, are kept. On macOS with **Keep hosts in sync between
+machines** enabled, turning on **Enable Remote Access** also publishes this computer to iCloud
+Keychain unless it was previously removed; under **Advanced**, use **Remove from iCloud Keychain**
+to unpublish it while keeping Remote Access on (older versions may differ). Explicit removal
+persists across Remote Access toggles until **Re-publish** is chosen.
 For a generation error, inspect the displayed connection/listener error. TLS and
 tunnel switches are not visibility requirements: do not suggest toggling them to
 reveal the controls. Local pairing grants access to that machine; do not offer it
@@ -944,7 +948,14 @@ it. A sub-agent that an agent starts without naming a machine (or naming only a 
 where its parent runs when that place has the platform, provider, model and room for it;
 otherwise it goes to the first row that can take it, by the order or by **Least busy** below.
 Naming a machine always starts it there. Older versions may differ: they kept a remote agent's
-sub-agents on its machine even when it was full. Pending frontend release (not in
+sub-agents on its machine even when it was full. An agent can ask for an **isolated** sub-agent when
+parallel sub-agents would edit the same files or run colliding builds: it gets
+its own checkout, started from a copy of the parent's work, on the parent's machine or sandbox
+or the first other row that can take it, and its commits come back on its own refs. Only the
+files are separate: agents on the same computer still share its ports and dev servers. On **This
+computer** it runs in a second Intent process that the app starts and adds to the machine list
+as **This computer (isolated)**; it uses the same sign-ins. Removing that row is safe: the next
+isolated sub-agent adds it again. Older versions may differ. Pending frontend release (not in
 current builds): below the list, the owner can turn **Use runner order** off to prefer the
 least busy runner. Reordering controls are hidden while the switch is off. An agent started without a **Start on**
 choice tries the rows from the least loaded: connected machines and the host itself are compared by
@@ -1031,16 +1042,22 @@ An agent running on one of those machines uses that machine's skills (its
 them; to give it a skill, add the skill there. A **/name** it lacks still sends, with a
 notice in the chat.
 When the workspace has a setup script, it runs in the agent's own checkout on its machine
-before the agent starts. If it fails, the agent's chat shows **Setup script failed on
-<machine>** with the exit code or timeout and its output, and the agent starts anyway. The
-agent can run it again itself after fixing the cause (`ws.workspace.retrySetup()` runs the
-workspace's current setup script in the same checkout and reports the result). Pending
-frontend release (not in current builds): the card has **Retry setup**, which does the same
-once the agent's turn ends; the card then shows the new run and its output. A retry needs
+before the agent starts. While an agent starts on another machine or a cloud machine, a bar
+at the top of its chat shows **Starting on <machine>…** or **Starting cloud machine…** with
+the current step, and **Show output** opens the checkout and setup output in the bar. The
+bar stays hidden while the workspace's home banner already shows that machine starting. If
+setup fails, the bar shows **Setup script failed on <machine>** with the exit code or
+timeout, and the agent starts anyway; the X dismisses it. The agent can run the script
+again itself after fixing the cause (`ws.workspace.retrySetup()` runs the workspace's
+current setup script in the same checkout and reports the result). Owners (not members
+or guests) also get **Retry setup** in the bar, which does the same once the turn ends;
+the bar then shows **Running setup again on <machine>** and its output. A retry needs
 the agent to be running on its machine (send it a message first) and that machine to be up
-to date, and a sub-agent that works in its parent's checkout retries on the parent. Older
+to date, and a sub-agent that works in its parent's checkout retries on the parent. When
+an agent can't start, or its machine can't be reached or its access was revoked, the notice
+stays in the chat. Dismissing a failure with the X also hides its **Retry setup**. Older
 versions may differ.
-<!-- Sources: packages/intentd/crates/intentd/src/executor/setup.rs; packages/intentd/crates/intent-svc-remote/src/setup_retry.rs; packages/cloudlands-fe/src/features/remote-machines/AgentPlacementNotice.svelte. -->
+<!-- Sources: packages/intentd/crates/intentd/src/executor/setup.rs; packages/intentd/crates/intent-svc-remote/src/setup_retry.rs; packages/cloudlands-fe/src/features/remote-machines/{AgentStatusBar.svelte,AgentPlacementNotice.svelte}. -->
 For a GitHub workspace, a new checkout on a machine first downloads the repository's
 main branch straight from GitHub, so the backend sends only the commits it lacks. The
 setup output shows **Fetched from GitHub in Ns** and how much came from the backend. If
@@ -1953,11 +1970,16 @@ In **Home → Workspaces**, click a list row or board card to select it and show
 preview. Double-click it, or press Cmd+Enter (Ctrl+Enter on Windows and Linux) on a
 focused row or card, to open the workspace directly.
 
-To select several workspaces, Cmd-click (Ctrl-click on Windows and Linux) each one.
-Shift-click selects every workspace between the last workspace you plain-clicked or
-Cmd/Ctrl-clicked and the one you Shift-click; further Shift-clicks keep that starting
-point (click A, Shift-click C, then Shift-click E selects A to E). With nothing
-selected, Shift-click selects just that workspace.
+To open a workspace in a background tab, middle-click its row or card, or
+Cmd-click its title (Ctrl-click on Windows and Linux). Your current tab and Home
+selection stay the same.
+
+To select several workspaces, Cmd-click (Ctrl-click on Windows and Linux) each row
+or card outside its title. Shift-click selects every workspace between the last
+workspace you clicked normally or toggled with Cmd/Ctrl-click and the one you
+Shift-click. Further Shift-clicks keep that starting point (click A, Shift-click C,
+then Shift-click E selects A to E). With nothing selected, Shift-click selects just
+that workspace.
 A bar at the bottom shows the count with **Archive**, **Transfer…**, **Purge folders**
 and **Delete**; right-clicking a selected workspace offers the same actions. Each
 action applies only to the selected workspaces it fits (Archive to active ones,
@@ -2117,8 +2139,10 @@ For broader temporary-work cleanup and disk pressure monitoring, apps with the
 available disk space (left axis) and consumption rate (right axis), and a prioritized
 list of safe-to-delete Intent-managed directories (stale OS temp files, orphaned
 staging folders, logs, per-repo caches, untracked build artifacts in idle or archived
-workspaces, and clean archived workspaces) that you can delete manually; older
-versions without that tab still apply configured `storage.*` settings in `config.toml`.
+workspaces, and clean archived workspaces) that you can delete manually. Each entry
+shows its workspace name and targeted git repository when applicable (older versions may
+omit the repository). Older versions without that tab still apply configured `storage.*`
+settings in `config.toml`.
 Workspaces in active use, actual source repositories, git-tracked build directories,
 and workspaces with uncommitted or unpushed work are never included. **Proactive disk
 cleanup** (`storage.autoCleanupEnabled`) is off by default; when turned on, Intent
@@ -2723,6 +2747,18 @@ Open a pull request from the sidebar's **Pull requests** list.
 Line-change totals appear at the right of each row. **Workspace start**
 marks the boundary; select it to show or hide earlier commits. For a secondary Git
 root, **Root registered** marks that root's boundary.
+
+## Daemon Status
+
+The **Daemon Status** menu shows live health and resource telemetry for the connected host
+(such as agent slots, daemon **CPU** and **Memory**, **Agent memory**, and **Workspace disk**).
+On macOS and Linux hosts, **Load average** appears directly below **CPU** and displays the
+host's 1-, 5-, and 15-minute load averages (average runnable tasks over those intervals, matching
+`uptime`). The row is hidden on Windows (which does not report Unix load averages), for guest
+collaborator connections, and when either the connected daemon or the desktop app does not
+support it (older versions may omit the row).
+
+<!-- Sources: packages/cloudlands-fe/src/lib/components/layout/DaemonStatusIndicator.svelte; packages/cloudlands-fe/src/lib/utils/daemon-status-format.ts; packages/cloudlands-fe/src/store/renderer/slices/daemon-health/daemon-health-slice.ts; packages/intentd/crates/intent-transport/src/control.rs (LoadAverage, status_json); packages/intentd/crates/intent-services/src/host_resources.rs (sample_load_average); packages/intentd/crates/intentd/src/main.rs (spawn_proc_usage_sampler); packages/intentd/crates/intentd-orchestrator/src/listen.rs (sample_usage). -->
 
 ## Daemon lifecycle from the terminal
 

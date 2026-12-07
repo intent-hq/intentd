@@ -318,6 +318,35 @@ impl Store {
         dispatch!(self, backend => backend.next_job_due_in(kinds).await)
     }
 
+    /// The time until the tenant's earliest job lease (any kind, any
+    /// process) lapses, by the clock the leases expire by: the database
+    /// clock on Postgres, this process's clock on `SQLite`. A lease that
+    /// lapsed at or after `lapsed_since` (this process's clock) and was not
+    /// released counts as zero (it lapsed just now); `None` without either.
+    /// A read.
+    ///
+    /// A runner that could not take a due job (another runner holds its
+    /// lease, or the tenant cap is full) sleeps until then rather than its
+    /// longest poll: any job lease that lapses may free that job or a place
+    /// under the cap, so a dead runner's job is taken soon after its lease
+    /// lapses. A live holder renews before then, so the runner finds it
+    /// held and sleeps again. The runner passes the start of its pass, so
+    /// a blocking lease that lapsed during the pass wakes it at once,
+    /// whatever other leases are live. On Postgres the time since
+    /// `lapsed_since` is measured once the read holds its connection and
+    /// taken back from the database clock, so waiting for the connection
+    /// does not move the cutoff.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Internal` if the read fails.
+    pub async fn next_job_lease_expiry_in(
+        &self,
+        lapsed_since: tokio::time::Instant,
+    ) -> Result<Option<Duration>> {
+        dispatch!(self, backend => backend.next_job_lease_expiry_in(lapsed_since).await)
+    }
+
     /// Acquires the lease of job (`kind`, `key`) for `ttl`, as
     /// [`Store::acquire_lease`] of scope `job.<kind>`. `None` while another
     /// lease holds the key, or while the tenant holds `tenant_cap` live job
@@ -469,6 +498,14 @@ impl crate::SqliteStore {
         .await
         .map_err(internal("read next job due time"))?;
         Ok(due.map(|due| from_millis(due.saturating_sub(now_ms()))))
+    }
+
+    #[expect(clippy::unused_async, reason = "mirrors the Postgres read")]
+    pub async fn next_job_lease_expiry_in(
+        &self,
+        lapsed_since: tokio::time::Instant,
+    ) -> Result<Option<Duration>> {
+        Ok(self.leases.next_job_expiry_in(lapsed_since))
     }
 
     #[expect(clippy::unused_async, reason = "mirrors the Postgres lease")]

@@ -46,6 +46,18 @@ const NEXT_DUE_SQL: &str = "SELECT GREATEST(0, CEIL(EXTRACT(EPOCH FROM \
        WHERE tenant_id = $1 AND state = 'scheduled' AND kind = ANY($2)) AS earliest \
      WHERE next_due IS NOT NULL";
 
+/// Milliseconds until tenant $1's earliest job lease (scope `job.…`, as
+/// `LIVE_JOB_LEASES_SQL` counts them) expires, by the database clock: 0
+/// for one that expired within the last $2 ms and was not released (a
+/// release clears `lease_id`); no row without either. Filtered as
+/// [`NEXT_DUE_SQL`] is.
+const NEXT_LEASE_EXPIRY_SQL: &str = "SELECT GREATEST(0, CEIL(EXTRACT(EPOCH FROM \
+     (next_expiry - clock_timestamp())) * 1000))::bigint \
+     FROM (SELECT MIN(expires_at) AS next_expiry FROM lease \
+       WHERE tenant_id = $1 AND left(scope, 4) = 'job.' AND lease_id IS NOT NULL \
+       AND expires_at > clock_timestamp() - $2::bigint * interval '1 millisecond') AS earliest \
+     WHERE next_expiry IS NOT NULL";
+
 /// Starts job ($2 kind, $3 key) of tenant $1 while it is due: counts the
 /// attempt, records lease token $4 and lease id $6, clears the last finish
 /// (this run has none yet), and makes it due again $5 ms from now.
@@ -150,6 +162,24 @@ impl PgStore {
             .fetch_optional(&mut *tx)
             .await
             .map_err(internal("read next job due time"))?;
+        tx.commit().await.map_err(db)?;
+        Ok(ms.map(from_millis))
+    }
+
+    pub async fn next_job_lease_expiry_in(
+        &self,
+        lapsed_since: tokio::time::Instant,
+    ) -> Result<Option<Duration>> {
+        let mut tx = self.begin().await?;
+        // Measured once the connection is held, so the wait for it does not
+        // move the cutoff (the statement's own round trip still does).
+        let lapsed_within = lapsed_since.elapsed().min(crate::JOB_DELAY_MAX);
+        let ms = sqlx::query_scalar::<_, i64>(NEXT_LEASE_EXPIRY_SQL)
+            .bind(self.tenant())
+            .bind(millis(lapsed_within))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal("read next job lease expiry"))?;
         tx.commit().await.map_err(db)?;
         Ok(ms.map(from_millis))
     }

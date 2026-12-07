@@ -369,6 +369,31 @@ async fn push_parent_now(svc: &Services, owner: &AgentId) -> bool {
     }
 }
 
+/// Ask the workspace's home `home_id` to push its work now. `false` when it
+/// is no longer the workspace's home or could not push: the copy is then
+/// its last backup.
+async fn push_home_now(
+    svc: &Services,
+    workspace_id: &WorkspaceId,
+    home_id: &intent_core::HomeId,
+) -> bool {
+    let home = match svc.store().get_workspace_home(workspace_id).await {
+        Ok(Some(home)) if home.home_id == *home_id => home,
+        Ok(_) => return false,
+        Err(error) => {
+            tracing::warn!(workspace = %workspace_id, %error, "remote launch: could not read the workspace's home");
+            return false;
+        }
+    };
+    match crate::home_calls::push_home(svc, &home, workspace_id).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::info!(workspace = %workspace_id, %error, "remote launch: the home did not push its work now");
+            false
+        }
+    }
+}
+
 /// Copy `from`'s saved work to `to` in head's repositories: `from`'s
 /// `wip` (when it is not its `head`) becomes `to`'s, also in each of
 /// `pins`' submodules. Returns `from`'s `head` and the pins moved to its
@@ -417,6 +442,138 @@ pub(crate) fn copy_work(
     Ok(Some((head.to_string(), copied_pins)))
 }
 
+/// Longest a workspace copy may take, all its repositories together.
+const COPY_GIT_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Start `to` from the workspace checkout as it is now: its `wip` ref is a
+/// commit of every change since `HEAD` (tracked and untracked, ignored files
+/// left out), as a machine's push makes it, and so is each checked-out
+/// submodule's of `pins`. Returns `HEAD`, the base, and the pins moved to
+/// their submodules' `HEAD`. No checkout or index is changed.
+pub(crate) async fn copy_workspace_work(
+    git: Arc<dyn GitStorage>,
+    checkout: &Path,
+    to: &AgentRemote,
+    pins: Vec<SubmodulePin>,
+) -> Result<(String, Vec<SubmodulePin>)> {
+    let deadline = tokio::time::Instant::now() + COPY_GIT_WAIT;
+    let head = snapshot(git.clone(), checkout, to.clone(), deadline).await?;
+    let mut copied = Vec::with_capacity(pins.len());
+    for mut pin in pins {
+        match node_git::module_repository(checkout, &pin.path, &pin.module_key) {
+            Ok(module) => {
+                let to_module = to.with_module(&pin.module_key)?;
+                pin.commit = snapshot(git.clone(), &module.worktree, to_module, deadline).await?;
+            }
+            // A submodule that is not checked out has no work to copy.
+            Err(node_git::ModuleRefusal::Unavailable(_)) => {}
+            Err(refusal) => {
+                return Err(Error::Internal(format!(
+                    "remote launch: submodule {} is not the pinned repository: {refusal:?}",
+                    pin.path
+                )))
+            }
+        }
+        copied.push(pin);
+    }
+    Ok((head, copied))
+}
+
+/// [`copy_workspace_work`] in one repository: its `HEAD`.
+async fn snapshot(
+    git: Arc<dyn GitStorage>,
+    checkout: &Path,
+    to: AgentRemote,
+    deadline: tokio::time::Instant,
+) -> Result<String> {
+    let index = std::env::temp_dir().join(format!("intent-wip-{}.index", uuid::Uuid::new_v4()));
+    let copied = snapshot_into(git, checkout, to, &index, deadline).await;
+    let _ = std::fs::remove_file(&index);
+    copied
+}
+
+async fn snapshot_into(
+    git: Arc<dyn GitStorage>,
+    checkout: &Path,
+    to: AgentRemote,
+    index: &Path,
+    deadline: tokio::time::Instant,
+) -> Result<String> {
+    let run = |args: Vec<&str>, with_index: bool| {
+        let mut command = tokio::process::Command::new("git");
+        command
+            .arg("-C")
+            .arg(checkout)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        if with_index {
+            command.env("GIT_INDEX_FILE", index);
+        }
+        let what = args.first().copied().unwrap_or_default().to_owned();
+        async move {
+            let output = tokio::time::timeout_at(deadline, command.output())
+                .await
+                .map_err(|_| {
+                    Error::Internal(format!(
+                        "remote launch: workspace copy: git {what}: the copy took over {}s",
+                        COPY_GIT_WAIT.as_secs()
+                    ))
+                })?
+                .map_err(|e| Error::Internal(format!("remote launch: workspace copy: {e}")))?;
+            if !output.status.success() {
+                return Err(Error::Internal(format!(
+                    "remote launch: workspace copy: git {what} failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        }
+    };
+    let head = run(vec!["rev-parse", "--verify", "HEAD"], false).await?;
+    let head_tree = run(vec!["rev-parse", "HEAD^{tree}"], false).await?;
+    // A copy of the checkout's index keeps its file stat data, so `add`
+    // reads only changed files; without one the index starts from `HEAD`.
+    let own_index = run(
+        vec!["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        false,
+    )
+    .await
+    .ok()
+    .filter(|path| std::fs::copy(path, index).is_ok());
+    if own_index.is_none() {
+        run(vec!["read-tree", "HEAD"], true).await?;
+    }
+    run(vec!["add", "--all"], true).await?;
+    let tree = run(vec!["write-tree"], true).await?;
+    if tree != head_tree {
+        let wip = run(
+            vec![
+                "-c",
+                "user.name=Intent",
+                "-c",
+                "user.email=noreply@intent.local",
+                "commit-tree",
+                &tree,
+                "-p",
+                &head,
+                "-m",
+                "WIP workspace",
+            ],
+            false,
+        )
+        .await?;
+        let wip = git2::Oid::from_str(&wip)
+            .map_err(|_| Error::Internal("remote launch: workspace copy: bad commit".into()))?;
+        let checkout = checkout.to_path_buf();
+        blocking(move || {
+            node_git::write_agent_ref(git.as_ref(), &checkout, &to, AgentRef::Wip, wip)
+        })
+        .await?;
+    }
+    Ok(head)
+}
+
 /// Point `remote`'s `base` refs at `commit` and at each of `pins`.
 pub(crate) fn write_base_refs(
     git: &dyn GitStorage,
@@ -437,23 +594,42 @@ pub(crate) fn write_base_refs(
 /// Start sub-agent `agent_id` from its parent `owner`'s pushed work: its
 /// `base` is the parent's `head`, its `wip` the parent's `wip`, in the
 /// superproject and each pinned submodule (nodeProtocol 13). The parent's
-/// machine is asked to push first. Without a parent `head` the view is left
-/// as admitted (the workspace's last commit).
+/// machine is asked to push first; for a parent in the home checkout, the
+/// home is, and its `home/*` refs are copied. Without a parent `head` the
+/// view is left as admitted (the workspace's last commit).
 async fn copy_parent_work(
     svc: &Services,
     workspace_id: &WorkspaceId,
     (checkout, agent_id): (&Path, &AgentId),
-    owner: AgentId,
+    work: ParentWork,
     view: &mut RemotePlacementView,
 ) -> Result<()> {
-    let pushed = push_parent_now(svc, &owner).await;
-    let parent = AgentRemote::new(workspace_id.as_str(), owner.as_str())?;
+    let ParentWork {
+        agent_id: owner,
+        workspace: from_workspace,
+        home,
+        ..
+    } = work;
     let child = AgentRemote::new(workspace_id.as_str(), agent_id.as_str())?;
     let pins = view.pins().to_vec();
     let checkout = checkout.to_path_buf();
     let git = crate::git_storage(svc);
-    let copied =
-        blocking(move || copy_work(git.as_ref(), &checkout, &parent, &child, pins)).await?;
+    let (pushed, copied) = if from_workspace {
+        let copied = copy_workspace_work(git, &checkout, &child, pins).await?;
+        (true, Some(copied))
+    } else if let Some(home_id) = &home {
+        let pushed = push_home_now(svc, workspace_id, home_id).await;
+        let from = AgentRemote::home(workspace_id.as_str(), home_id.as_str())?;
+        let copied =
+            blocking(move || copy_work(git.as_ref(), &checkout, &from, &child, pins)).await?;
+        (pushed, copied)
+    } else {
+        let pushed = push_parent_now(svc, &owner).await;
+        let parent = AgentRemote::new(workspace_id.as_str(), owner.as_str())?;
+        let copied =
+            blocking(move || copy_work(git.as_ref(), &checkout, &parent, &child, pins)).await?;
+        (pushed, copied)
+    };
     let Some((head, pins)) = copied else {
         return Ok(());
     };
@@ -468,6 +644,8 @@ async fn copy_parent_work(
         } else {
             ParentWorkCopy::LastPush
         }),
+        workspace: from_workspace,
+        home,
     });
     let stored = view.clone();
     crate::view::update(svc.store(), workspace_id, agent_id, move |current| {
@@ -767,13 +945,12 @@ pub(crate) async fn launch_linked(svc: &Services, request: RemoteLaunchRequest) 
     } = request;
     check_machine_prepares(svc, &workspace_id, &view).await?;
     let checkout = workspace_checkout(svc, &workspace_id).await?;
-    if let Some(owner) = view
+    if let Some(from) = view
         .parent_work
-        .as_ref()
+        .clone()
         .filter(|work| work.copied.is_none())
-        .map(|work| work.agent_id.clone())
     {
-        copy_parent_work(svc, &workspace_id, (&checkout, &agent_id), owner, &mut view).await?;
+        copy_parent_work(svc, &workspace_id, (&checkout, &agent_id), from, &mut view).await?;
     }
     let remote = AgentRemote::new(workspace_id.as_str(), agent_id.as_str())?;
     let commit = view.base_commit.clone();
@@ -1086,14 +1263,28 @@ impl RemoteLaunchPort for RemoteLaunch {
         svc: &'a Services,
         (parent, parent_view): (&'a AgentId, &'a RemotePlacementView),
         child: &'a mut RemotePlacementView,
+        isolated: bool,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             // A parent in the home checkout has no checkout of its own: a
             // child on the home's machine works in the home checkout too
-            // (when it was placed there), one elsewhere starts from the
-            // workspace's base, the home's last backup.
-            if parent_view.home_checkout.is_some() && !parent_view.is_unlinked() {
-                if child.node_id != parent_view.node_id {
+            // (when it was placed there and is not isolated), one elsewhere
+            // starts from the workspace's base, the home's last backup. An
+            // isolated child starts from the home's work, pushed at launch.
+            if let Some(home) = parent_view
+                .home_checkout
+                .clone()
+                .filter(|_| !parent_view.is_unlinked())
+            {
+                if isolated {
+                    child.home_checkout = None;
+                    child.parent_work = Some(ParentWork {
+                        agent_id: parent.clone(),
+                        copied: None,
+                        workspace: false,
+                        home: Some(home),
+                    });
+                } else if child.node_id != parent_view.node_id {
                     child.home_checkout = None;
                 }
                 return Ok(());
@@ -1106,11 +1297,15 @@ impl RemoteLaunchPort for RemoteLaunch {
             // A child waiting for a new sandbox never shares, even while
             // its parent's own sandbox is still starting (both unlinked).
             // It continues the parent's work, so it leaves the home.
-            if child.is_unlinked() || child.node_id != parent_view.node_id {
+            // An isolated child gets a new checkout from the same copy, also
+            // on the parent's own machine (nodes.md "Isolated sub-agents").
+            if isolated || child.is_unlinked() || child.node_id != parent_view.node_id {
                 child.home_checkout = None;
                 child.parent_work = Some(ParentWork {
                     agent_id: owner,
                     copied: None,
+                    workspace: false,
+                    home: None,
                 });
                 return Ok(());
             }
@@ -1121,6 +1316,15 @@ impl RemoteLaunchPort for RemoteLaunch {
                 child.home_checkout = None;
             }
             Ok(())
+        })
+    }
+
+    fn local_runner<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            match svc.remote_feature() {
+                Some(feature) => crate::local_runner::ensure(feature, svc).await,
+                None => Ok(None),
+            }
         })
     }
 
@@ -1642,6 +1846,22 @@ impl RemoteLaunchPort for RemoteLaunch {
             // launched with: only a fresh launch records this one's.
             let reattach = node.reattaches(agent_id);
             let workspace_id = record.workspace_id.clone();
+            if !reattach && view.placement_error.is_some() {
+                match crate::view::update(svc.store(), &workspace_id, agent_id, |current| {
+                    current.placement_error = None;
+                })
+                .await
+                {
+                    Ok(true) => {
+                        svc.publish_agent_placement_changed(&workspace_id, agent_id)
+                            .await;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(agent = %agent_id, %error, "remote launch: could not clear the prior placement error");
+                    }
+                }
+            }
             let runtime = node
                 .launch(LaunchCommand {
                     agent_id: agent_id.clone(),

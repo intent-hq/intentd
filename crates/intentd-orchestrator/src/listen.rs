@@ -267,6 +267,7 @@ struct StatusControl {
 #[derive(Default)]
 struct UsageSample {
     cpu_percent: f32,
+    load_average: Option<intent_transport::LoadAverage>,
     memory_bytes: u64,
     local_v4: Vec<String>,
     local_v6: Vec<String>,
@@ -335,6 +336,9 @@ async fn sample_usage(
                     .process(*pid)
                     .map(|process| (process.cpu_usage(), process.memory()))
             });
+            let load_average = intent_services::host_resources::sample_load_average().and_then(
+                |(one, five, fifteen)| intent_transport::LoadAverage::new(one, five, fifteen),
+            );
             let routes = routes.then(|| {
                 (
                     intent_transport::collect_local_ips(),
@@ -346,10 +350,12 @@ async fn sample_usage(
                     workspaces_root.as_deref().and_then(disk_sample),
                 )
             });
-            (usage, routes)
+            (usage, load_average, routes)
         })
         .await;
-        let Ok((usage, routes)) = read else { continue };
+        let Ok((usage, load_average, routes)) = read else {
+            continue;
+        };
         let mut sample = sample
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -357,6 +363,7 @@ async fn sample_usage(
             sample.cpu_percent = cpu;
             sample.memory_bytes = memory;
         }
+        sample.load_average = load_average;
         if let Some((v4, v6, names, disk)) = routes {
             sample.local_v4 = v4;
             sample.local_v6 = v6;
@@ -376,7 +383,7 @@ impl StatusControl {
         // counted as `intentd` counts its own.
         let services = self.services.upgrade();
         let manager = services.as_ref().and_then(|s| s.agent_manager());
-        let (cpu_percent, memory_bytes, local_ips, names, workspaces_disk) = {
+        let (cpu_percent, load_average, memory_bytes, local_ips, names, workspaces_disk) = {
             let sample = self
                 .sample
                 .lock()
@@ -391,6 +398,7 @@ impl StatusControl {
             };
             (
                 sample.cpu_percent,
+                sample.load_average,
                 sample.memory_bytes,
                 local_ips,
                 sample.names.clone(),
@@ -427,6 +435,7 @@ impl StatusControl {
             device_kind: self.host.device_kind.clone(),
             hardware_model: self.host.hardware_model.clone(),
             cpu_percent,
+            load_average,
             memory_bytes,
             child_processes: None,
             child_memory_bytes: None,

@@ -1,4 +1,4 @@
-//! Harness 3.10, 3.12, 3.13 and 3.20 doctrine goldens: the composed bundled
+//! Harness 3.10, 3.12, 3.13, 3.20 and 3.22 doctrine goldens: the composed bundled
 //! rules are pinned per agent type and feature/plain-folder variant, the cut
 //! sections stay out, and every feature gate and plain-folder rewrite still
 //! bites.
@@ -123,6 +123,42 @@ const GOLDEN_V3_20: &[(&str, usize, &str)] = &[
         "chat",
         44_003,
         "a5409d1a1606c160b43192dcc00544ec44518bfa5d73e7646b78c4f72b24bc07",
+    ),
+    (
+        "code-review",
+        14_393,
+        "c530af1e49d099ffd8e067fb97edd8aa2e0f3b114bb68e063ec6a81ab709b45f",
+    ),
+];
+
+/// 3.22's composed doctrine (3.20's with the Isolated sub-agents section in
+/// `common.md`), in the same layout as [`GOLDEN`]. Change it only through a new
+/// harness version once released.
+const GOLDEN_V3_22: &[(&str, usize, &str)] = &[
+    (
+        "interactive",
+        42_725,
+        "9c357d041656941ac911da21471e052edd38bd09977848c15f08c15f17a64d0e",
+    ),
+    (
+        "workspace",
+        42_725,
+        "9c357d041656941ac911da21471e052edd38bd09977848c15f08c15f17a64d0e",
+    ),
+    (
+        "workspace-agent",
+        57_481,
+        "7db9e462b0bbcfaf4785ee8770b1f709eb6b65172ca460b3be60b57d16c1c8b4",
+    ),
+    (
+        "task-breakdown",
+        76_848,
+        "6ed281679775d009b4b1ebe68e8ea8996aa1fd71b4e5b42e18c3942b9b941bb3",
+    ),
+    (
+        "chat",
+        44_221,
+        "89791a8631ff4de06214c2fa6374549722a9299a0f9ff3559ea3e3c230dbd1d1",
     ),
     (
         "code-review",
@@ -413,6 +449,17 @@ fn golden_v3_20_composed_doctrine() {
     }
 }
 
+#[test]
+fn golden_v3_22_composed_doctrine() {
+    if let Some(diff) = check_table("GOLDEN_V3_22", GOLDEN_V3_22, &crate::instructions::V3_22) {
+        panic!(
+            "harness 3.22 doctrine differs ({diff}). Gate the change on a new harness \
+             version, or for a deliberate all-session fix refresh the rows with:\n\
+             {UPDATE_COMMAND}"
+        );
+    }
+}
+
 /// The update command rewrites the tables in rustfmt's layout: rebuilding
 /// each table from its own rows leaves this file byte-identical. An update
 /// run rewrites the file under the compiled tables, so it skips this check.
@@ -428,6 +475,7 @@ fn tables_regenerate_in_rustfmt_layout() {
         ("GOLDEN_V3_12", GOLDEN_V3_12),
         ("GOLDEN_V3_13", GOLDEN_V3_13),
         ("GOLDEN_V3_20", GOLDEN_V3_20),
+        ("GOLDEN_V3_22", GOLDEN_V3_22),
     ] {
         let body = table_source(table.iter().copied());
         assert_eq!(

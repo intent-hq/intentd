@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use intent_core::{
-    now_iso, Result as CoreResult, Workspace, WorkspaceApi, WorkspaceId, WorkspaceStatus,
+    now_iso, AgentId, AgentSession, AgentStatus, Result as CoreResult, Workspace, WorkspaceApi,
+    WorkspaceId, WorkspaceStatus,
 };
 use intent_services::{EventBus, Services, SettingsRegistry};
 use intent_store::Store;
@@ -254,6 +255,8 @@ async fn e2e_wss_storage_scan_rate_and_safe_delete() {
             status: WorkspaceStatus::Archived,
             archived: true,
             archived_at: Some(old_ts.clone()),
+            repository_owner: Some("intent-hq".into()),
+            repository_name: Some("intent".into()),
             worktree_path: Some(archived_repo.to_string_lossy().into_owned()),
             created_at: old_ts.clone(),
             updated_at: old_ts.clone(),
@@ -262,6 +265,112 @@ async fn e2e_wss_storage_scan_rate_and_safe_delete() {
         })
         .await
         .expect("insert archived");
+
+    // 2b. Script output and retired agent logs belonging to the archived workspace.
+    let data_dir = dir.join("data");
+    let script_out_ws = data_dir.join("script-output").join(archived_id.as_str());
+    std::fs::create_dir_all(&script_out_ws).expect("mkdir script output");
+    std::fs::write(script_out_ws.join("build.log"), vec![b'L'; 16 * 1024]).expect("write log");
+    set_mtime_hours_ago(&script_out_ws, 3);
+
+    let retired_agent_id = AgentId::from("agt-archived-worker");
+    store
+        .insert_agent_session(&AgentSession {
+            id: retired_agent_id.clone(),
+            workspace_id: archived_id.clone(),
+            name: "Archived Worker".into(),
+            status: AgentStatus::Idle,
+            is_active: false,
+            retired_at: Some(old_ts.clone()),
+            created_at: old_ts.clone(),
+            updated_at: old_ts.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("insert retired agent");
+    let agent_log_dir = data_dir.join("agent-logs").join(retired_agent_id.as_str());
+    std::fs::create_dir_all(&agent_log_dir).expect("mkdir agent logs");
+    std::fs::write(agent_log_dir.join("2025-01-01.log"), vec![b'E'; 16 * 1024])
+        .expect("write agent log");
+    set_mtime_hours_ago(&agent_log_dir, 48);
+
+    // 2c. Plain-folder archived workspace (no git repo targeted -> repository must be null).
+    let plain_ws_id = WorkspaceId::from("plain-notes-ws");
+    let plain_tool_outputs = workspaces_root
+        .join(plain_ws_id.as_str())
+        .join("tool-outputs");
+    std::fs::create_dir_all(&plain_tool_outputs).expect("mkdir plain tool-outputs");
+    std::fs::write(plain_tool_outputs.join("dump.txt"), vec![b'P'; 16 * 1024])
+        .expect("write plain output");
+    store
+        .insert_workspace(&Workspace {
+            id: plain_ws_id.clone(),
+            title: "Plain Notes".into(),
+            status: WorkspaceStatus::Archived,
+            archived: true,
+            archived_at: Some(old_ts.clone()),
+            plain_folder: true,
+            repository_path: Some("/tmp/plain-notes".into()),
+            created_at: old_ts.clone(),
+            updated_at: old_ts.clone(),
+            last_activity: Some(old_ts.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("insert plain workspace");
+
+    // 2d. Retired workspace with residual script output (must still resolve title & repo).
+    let retired_ws_id = WorkspaceId::from("retired-demo-ws");
+    let retired_script_out = data_dir.join("script-output").join(retired_ws_id.as_str());
+    std::fs::create_dir_all(&retired_script_out).expect("mkdir retired script output");
+    std::fs::write(retired_script_out.join("run.log"), vec![b'R'; 16 * 1024])
+        .expect("write retired log");
+    set_mtime_hours_ago(&retired_script_out, 5);
+    store
+        .insert_workspace(&Workspace {
+            id: retired_ws_id.clone(),
+            title: "Retired Demo".into(),
+            status: WorkspaceStatus::Archived,
+            archived: true,
+            archived_at: Some(old_ts.clone()),
+            retired_at: Some(old_ts.clone()),
+            repository_owner: Some("acme".into()),
+            repository_name: Some("retired-svc".into()),
+            created_at: old_ts.clone(),
+            updated_at: old_ts.clone(),
+            last_activity: Some(old_ts.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("insert retired workspace");
+
+    // 2e. Orphaned workspace on disk (no DB row) with git remote origin -> repository detected from disk.
+    let orphan_repo = workspaces_root.join("orphan-disk-ws").join("orphan-app");
+    git_init_commit(&orphan_repo);
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&orphan_repo)
+        .args([
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/orphan-app.git",
+        ])
+        .status()
+        .expect("git remote add")
+        .success());
+    let orphan_target = orphan_repo.join("target");
+    std::fs::create_dir_all(&orphan_target).expect("mkdir orphan target");
+    std::fs::write(orphan_target.join("out.bin"), vec![0x44; 128 * 1024])
+        .expect("write orphan target");
+
+    // 2f. Orphaned local-only checkout with a multi-byte Unicode directory name (no .git suffix).
+    let unicode_repo = workspaces_root.join("orphan-unicode-ws").join("日本語");
+    git_init_commit(&unicode_repo);
+    let unicode_target = unicode_repo.join("target");
+    std::fs::create_dir_all(&unicode_target).expect("mkdir unicode target");
+    std::fs::write(unicode_target.join("out.bin"), vec![0x55; 128 * 1024])
+        .expect("write unicode target");
 
     // 3. Active workspace touched right now (must be completely protected)
     let active_id = WorkspaceId::from("active-recent-ws");
@@ -331,6 +440,7 @@ async fn e2e_wss_storage_scan_rate_and_safe_delete() {
     let services = Arc::new(
         Services::new_isolated(store)
             .with_workspaces_root(workspaces_root)
+            .with_script_output_dir(&data_dir)
             .with_settings_registry(registry)
             .with_storage_temp_roots(vec![fake_tmp])
             .with_event_bus(bus.clone()),
@@ -417,9 +527,71 @@ async fn e2e_wss_storage_scan_rate_and_safe_delete() {
 
     let target_item = items
         .iter()
-        .find(|i| i["category"] == "build_artifact" && i["artifactType"] == "target")
+        .find(|i| {
+            i["category"] == "build_artifact"
+                && i["artifactType"] == "target"
+                && i["workspaceId"] == "archived-dirty-ws"
+        })
         .expect("untracked target/ should be listed in Tier 3");
     assert_eq!(target_item["tier"], 3);
+    assert_eq!(target_item["workspaceTitle"], "Archived Dirty");
+    assert_eq!(target_item["repository"], "intent-hq/intent");
+
+    let script_out_item = items
+        .iter()
+        .find(|i| {
+            i["category"] == "daemon_script_output" && i["workspaceId"] == "archived-dirty-ws"
+        })
+        .expect("script output for archived workspace should be listed");
+    assert_eq!(script_out_item["workspaceTitle"], "Archived Dirty");
+    assert_eq!(script_out_item["repository"], "intent-hq/intent");
+
+    let retired_script_item = items
+        .iter()
+        .find(|i| i["category"] == "daemon_script_output" && i["workspaceId"] == "retired-demo-ws")
+        .expect("script output for retired workspace should resolve metadata");
+    assert_eq!(retired_script_item["workspaceTitle"], "Retired Demo");
+    assert_eq!(retired_script_item["repository"], "acme/retired-svc");
+
+    let agent_log_item = items
+        .iter()
+        .find(|i| i["category"] == "daemon_agent_logs" && i["workspaceId"] == "archived-dirty-ws")
+        .expect("retired agent logs should map back to workspace and repo");
+    assert_eq!(agent_log_item["workspaceTitle"], "Archived Dirty");
+    assert_eq!(agent_log_item["repository"], "intent-hq/intent");
+
+    let plain_item = items
+        .iter()
+        .find(|i| i["category"] == "tool_outputs" && i["workspaceId"] == "plain-notes-ws")
+        .expect("plain-folder workspace tool-outputs should be listed");
+    assert_eq!(plain_item["workspaceTitle"], "Plain Notes");
+    assert!(
+        plain_item["repository"].is_null(),
+        "plain-folder workspace must not report a git repository: {plain_item}"
+    );
+
+    let orphan_target_item = items
+        .iter()
+        .find(|i| {
+            i["category"] == "build_artifact"
+                && i["path"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("orphan-disk-ws"))
+        })
+        .expect("orphaned workspace target/ should be listed");
+    assert!(orphan_target_item["workspaceTitle"].is_null());
+    assert_eq!(orphan_target_item["repository"], "acme/orphan-app");
+
+    let unicode_target_item = items
+        .iter()
+        .find(|i| {
+            i["category"] == "build_artifact"
+                && i["path"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("orphan-unicode-ws"))
+        })
+        .expect("orphaned Unicode workspace target/ should be listed");
+    assert_eq!(unicode_target_item["repository"], "日本語");
 
     // Ensure tracked build/ and active workspace target/ are NOT in the list.
     assert!(
