@@ -51,6 +51,11 @@ const HOME_WORKSPACE: &str = "workspace";
 /// Retained across restarts and `remoteAgents.workDir` switches so lookup,
 /// removal, and revocation cleanup never lose track of them.
 const LEGACY_WORK_BASES: &str = "legacy-work-bases";
+/// In the daemon's `data_dir`: durable last-known runner work bases so
+/// external on-disk edits to `config.toml` (including rejected reloads
+/// followed by a restart) or incomplete startup scans still recover legacy
+/// workspace homes from the previous custom `remoteAgents.workDir`.
+const EXECUTOR_WORK_BASES: &str = "executor-work-bases";
 
 /// Dynamic resolver for the base directory holding runner checkouts (read live
 /// from `SettingsRegistry` in the daemon; constant in tests).
@@ -286,13 +291,8 @@ fn is_plain_absolute(path: &Path) -> bool {
         && parts.all(|part| matches!(part, Component::Normal(_)))
 }
 
-/// Read the retained unmigrated legacy work bases recorded in
-/// `<root>/legacy-work-bases`.
-fn read_legacy_work_bases(root: &Path) -> Vec<PathBuf> {
+fn parse_path_list(bytes: &[u8]) -> Vec<PathBuf> {
     use std::os::unix::ffi::OsStrExt as _;
-    let Ok(bytes) = std::fs::read(root.join(LEGACY_WORK_BASES)) else {
-        return Vec::new();
-    };
     let mut bases = Vec::new();
     for line in bytes.split(|&b| b == b'\n') {
         if line.is_empty() {
@@ -304,6 +304,29 @@ fn read_legacy_work_bases(root: &Path) -> Vec<PathBuf> {
         }
     }
     bases
+}
+
+fn read_path_list_strict(file: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    match std::fs::read(file) {
+        Ok(bytes) => Ok(parse_path_list(&bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| format!("read {}", file.display())),
+    }
+}
+
+fn read_path_list(file: &Path) -> Vec<PathBuf> {
+    read_path_list_strict(file).unwrap_or_default()
+}
+
+/// Read the retained unmigrated legacy work bases recorded in
+/// `<root>/legacy-work-bases`.
+fn read_legacy_work_bases(root: &Path) -> Vec<PathBuf> {
+    read_path_list(&root.join(LEGACY_WORK_BASES))
+}
+
+/// Read durable last-known runner work bases from `<data_dir>/executor-work-bases`.
+pub(super) fn read_known_work_bases(data_dir: &Path) -> Vec<PathBuf> {
+    read_path_list(&data_dir.join(EXECUTOR_WORK_BASES))
 }
 
 /// Outcome of migrating pre-pointer workspace homes under one work base.
@@ -322,13 +345,11 @@ pub(super) enum LegacyMigration {
     RetentionFailed,
 }
 
-/// Atomically persist `bases` to `<root>/legacy-work-bases`, or remove the
-/// file when empty.
-fn write_legacy_work_bases(root: &Path, bases: &[PathBuf]) -> anyhow::Result<()> {
+/// Atomically persist `bases` to `file`, or remove `file` when empty.
+fn write_path_list(file: &Path, bases: &[PathBuf]) -> anyhow::Result<()> {
     use std::os::unix::ffi::OsStrExt as _;
-    let file = root.join(LEGACY_WORK_BASES);
     if bases.is_empty() {
-        match std::fs::remove_file(&file) {
+        match std::fs::remove_file(file) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => {
@@ -345,7 +366,7 @@ fn write_legacy_work_bases(root: &Path, bases: &[PathBuf]) -> anyhow::Result<()>
         body.push(b'\n');
     }
     if body.is_empty() {
-        match std::fs::remove_file(&file) {
+        match std::fs::remove_file(file) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => {
@@ -353,13 +374,30 @@ fn write_legacy_work_bases(root: &Path, bases: &[PathBuf]) -> anyhow::Result<()>
             }
         }
     }
-    let scratch = root.join("legacy-work-bases.tmp");
-    let written = std::fs::write(&scratch, &body).and_then(|()| std::fs::rename(&scratch, &file));
+    let mut tmp_name = file
+        .file_name()
+        .map(std::ffi::OsString::from)
+        .unwrap_or_default();
+    tmp_name.push(".tmp");
+    let scratch = file.with_file_name(tmp_name);
+    let written = std::fs::write(&scratch, &body).and_then(|()| std::fs::rename(&scratch, file));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&scratch);
         return Err(e).with_context(|| format!("persist {}", file.display()));
     }
     Ok(())
+}
+
+/// Atomically persist `bases` to `<root>/legacy-work-bases`, or remove the
+/// file when empty.
+fn write_legacy_work_bases(root: &Path, bases: &[PathBuf]) -> anyhow::Result<()> {
+    write_path_list(&root.join(LEGACY_WORK_BASES), bases)
+}
+
+/// Atomically persist durable last-known runner work bases to
+/// `<data_dir>/executor-work-bases`, or remove the file when empty.
+pub(super) fn write_known_work_bases(data_dir: &Path, bases: &[PathBuf]) -> anyhow::Result<()> {
+    write_path_list(&data_dir.join(EXECUTOR_WORK_BASES), bases)
 }
 
 fn retain_legacy_work_base(root: &Path, base: &Path) -> anyhow::Result<()> {
@@ -368,7 +406,7 @@ fn retain_legacy_work_base(root: &Path, base: &Path) -> anyhow::Result<()> {
         "legacy work base {} must be a plain absolute path",
         base.display()
     );
-    let mut bases = read_legacy_work_bases(root);
+    let mut bases = read_path_list_strict(&root.join(LEGACY_WORK_BASES))?;
     let owned = base.to_path_buf();
     if !bases.contains(&owned) {
         bases.push(owned);
@@ -378,7 +416,7 @@ fn retain_legacy_work_base(root: &Path, base: &Path) -> anyhow::Result<()> {
 }
 
 fn forget_legacy_work_base(root: &Path, base: &Path) -> anyhow::Result<()> {
-    let mut bases = read_legacy_work_bases(root);
+    let mut bases = read_path_list_strict(&root.join(LEGACY_WORK_BASES))?;
     let before = bases.len();
     bases.retain(|b| b != base);
     if bases.len() != before {

@@ -3097,10 +3097,10 @@ fn work_dir_change_refused_while_retention_is_unpersisted_and_recovers_after_res
     ro.set_mode(0o500);
     std::fs::set_permissions(&root, ro).unwrap();
 
-    let retained = Arc::new(Mutex::new(super::migrate_executor_legacy_homes(
-        &executor_dir,
-        std::slice::from_ref(&work_a),
-        &HashMap::new(),
+    let retained = Arc::new(Mutex::new(super::startup_migrate_executor_legacy_homes(
+        dir.path(),
+        None,
+        Some(work_a.as_path()),
     )));
     assert!(
         retained
@@ -3112,12 +3112,12 @@ fn work_dir_change_refused_while_retention_is_unpersisted_and_recovers_after_res
 
     let registry = intent_services::SettingsRegistry::load(&config_path).unwrap();
     {
-        let executor_dir = executor_dir.clone();
+        let data_dir = dir.path().to_path_buf();
         let retained = retained.clone();
         let home = dir.path().to_path_buf();
         registry
             .install_runner_work_dir_guard(Arc::new(move |old, new| {
-                super::guard_runner_work_dir_change(&executor_dir, &retained, Some(&home), old, new)
+                super::guard_runner_work_dir_change(&data_dir, &retained, Some(&home), old, new)
             }))
             .unwrap();
     }
@@ -3175,19 +3175,19 @@ fn work_dir_change_refused_while_retention_is_unpersisted_and_recovers_after_res
             .as_deref(),
         Some(work_a.to_string_lossy().as_ref())
     );
-    let restarted_retained = Arc::new(Mutex::new(super::migrate_executor_legacy_homes(
-        &executor_dir,
-        std::slice::from_ref(&work_a),
-        &HashMap::new(),
+    let restarted_retained = Arc::new(Mutex::new(super::startup_migrate_executor_legacy_homes(
+        dir.path(),
+        None,
+        Some(work_a.as_path()),
     )));
     assert!(restarted_retained.lock().unwrap().is_empty());
     {
-        let executor_dir = executor_dir.clone();
+        let data_dir = dir.path().to_path_buf();
         let retained = restarted_retained.clone();
         let home = dir.path().to_path_buf();
         restarted_registry
             .install_runner_work_dir_guard(Arc::new(move |old, new| {
-                super::guard_runner_work_dir_change(&executor_dir, &retained, Some(&home), old, new)
+                super::guard_runner_work_dir_change(&data_dir, &retained, Some(&home), old, new)
             }))
             .unwrap();
     }
@@ -3217,6 +3217,321 @@ fn work_dir_change_refused_while_retention_is_unpersisted_and_recovers_after_res
         .exists());
     storage.remove_home(&hid).unwrap();
     assert!(!legacy_home.exists());
+}
+
+#[test]
+fn external_config_edit_rejected_reload_and_restart_recovers_legacy_home() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let executor_dir = dir.path().join("executor");
+    let cred_id = "cred-ext-edit";
+    let root = executor_dir.join(cred_id);
+    let work_a = dir.path().join("custom-work-a");
+    let work_b = dir.path().join("custom-work-b");
+    let ws_dir = dir.path().join("workspaces");
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let legacy_home = storage::work_dir(&work_a, cred_id)
+        .join("homes")
+        .join("h-ext");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(legacy_home.join("work"))
+        .unwrap();
+    std::fs::write(legacy_home.join("workspace"), "ws-ext").unwrap();
+
+    std::fs::write(
+        &config_path,
+        format!(
+            "[workspace]\nworktreesLocation = \"{}\"\n[remoteAgents]\nworkDir = \"{}\"\n",
+            ws_dir.display(),
+            work_a.display()
+        ),
+    )
+    .unwrap();
+
+    // Fail BOTH legacy tracking writes: `.home` inside `legacy_home` AND
+    // `<root>/legacy-work-bases` inside `<root>`.
+    let mut locked_home = std::fs::metadata(&legacy_home).unwrap().permissions();
+    locked_home.set_mode(0o500);
+    std::fs::set_permissions(&legacy_home, locked_home).unwrap();
+    let mut locked_root = std::fs::metadata(&root).unwrap().permissions();
+    locked_root.set_mode(0o500);
+    std::fs::set_permissions(&root, locked_root).unwrap();
+
+    // Boot 1 on `work_a`: startup records `work_a` in `<data_dir>/executor-work-bases`
+    // even while `<root>` is unwritable.
+    let retained = Arc::new(Mutex::new(super::startup_migrate_executor_legacy_homes(
+        dir.path(),
+        None,
+        Some(work_a.as_path()),
+    )));
+    assert_eq!(
+        storage::read_known_work_bases(dir.path()),
+        vec![work_a.clone()]
+    );
+    assert!(retained
+        .lock()
+        .unwrap()
+        .contains_key(&ExecutorCredentialId::from(cred_id)));
+
+    let registry = intent_services::SettingsRegistry::load(&config_path).unwrap();
+    {
+        let data_dir = dir.path().to_path_buf();
+        let retained = retained.clone();
+        let home = dir.path().to_path_buf();
+        registry
+            .install_runner_work_dir_guard(Arc::new(move |old, new| {
+                super::guard_runner_work_dir_change(&data_dir, &retained, Some(&home), old, new)
+            }))
+            .unwrap();
+    }
+
+    // Externally edit `config.toml` ON DISK to `work_b`, then run the real
+    // watcher reload path (read from disk + `reload`). The reload is rejected,
+    // leaving `work_b` persisted on disk while the running daemon stays on `work_a`.
+    let edited_toml = format!(
+        "[workspace]\nworktreesLocation = \"{}\"\n[remoteAgents]\nworkDir = \"{}\"\n",
+        ws_dir.display(),
+        work_b.display()
+    );
+    std::fs::write(&config_path, &edited_toml).unwrap();
+    let disk_text = std::fs::read_to_string(&config_path).unwrap();
+    let reload_err = registry
+        .reload(&disk_text)
+        .expect_err("external edit reload must be rejected while retention is unpersisted");
+    assert!(
+        reload_err.to_string().contains("durably tracked"),
+        "{reload_err}"
+    );
+    assert_eq!(
+        registry
+            .snapshot()
+            .effective
+            .remote_agents
+            .work_dir
+            .as_deref(),
+        Some(work_a.to_string_lossy().as_ref())
+    );
+
+    // Restart 1: daemon reboots from the on-disk `config.toml` (`work_b`)
+    // while `<root>` is STILL read-only. Startup reads `<data_dir>/executor-work-bases`,
+    // recovers `work_a` into `retained`, and keeps both `work_b` and `work_a` durable.
+    drop(registry);
+    drop(retained);
+    let restarted_1 = intent_services::SettingsRegistry::load(&config_path).unwrap();
+    let boot_base_1 =
+        intent_services::resolve_runner_work_dir(&restarted_1.snapshot(), Some(dir.path()))
+            .unwrap();
+    assert_eq!(boot_base_1, Some(work_b.clone()));
+    let retained_1 =
+        super::startup_migrate_executor_legacy_homes(dir.path(), None, boot_base_1.as_deref());
+    assert_eq!(
+        retained_1.get(&ExecutorCredentialId::from(cred_id)),
+        Some(&vec![work_a.clone()])
+    );
+    let known_after_restart_1 = storage::read_known_work_bases(dir.path());
+    assert!(known_after_restart_1.contains(&work_a));
+    assert!(known_after_restart_1.contains(&work_b));
+
+    // Restart 2: restore `<root>` to writable (keep `legacy_home` read-only so
+    // pointer backfill still fails and fallback `<root>/legacy-work-bases` must
+    // take over). Startup on `work_b` migrates/retains `work_a` durably into
+    // `<root>/legacy-work-bases` and prunes `work_a` from `executor-work-bases`.
+    let mut restored_root = std::fs::metadata(&root).unwrap().permissions();
+    restored_root.set_mode(0o700);
+    std::fs::set_permissions(&root, restored_root).unwrap();
+
+    let retained_2 =
+        super::startup_migrate_executor_legacy_homes(dir.path(), None, boot_base_1.as_deref());
+    assert!(retained_2.is_empty());
+    assert_eq!(
+        storage::read_known_work_bases(dir.path()),
+        vec![work_b.clone()]
+    );
+
+    // Fresh Storage booting directly on `work_b` (with no in-memory retained
+    // bases) still finds, lists, and cleans up `h-ext` in `work_a`.
+    let storage = storage::Storage::open(&root, None)
+        .unwrap()
+        .with_work_base(Some(&work_b));
+    let hid = intent_core::HomeId::from("h-ext");
+    let wid = intent_core::WorkspaceId::from("ws-ext");
+    assert_eq!(
+        storage.existing_home_worktree(&hid),
+        Some(legacy_home.join("work"))
+    );
+    assert_eq!(storage.home_ids(), vec![(hid.clone(), Some(wid.clone()))]);
+
+    // Restore `legacy_home` permissions so cleanup can delete it.
+    let mut restored_home = std::fs::metadata(&legacy_home).unwrap().permissions();
+    restored_home.set_mode(0o700);
+    std::fs::set_permissions(&legacy_home, restored_home).unwrap();
+    storage.remove_home(&hid).unwrap();
+    assert!(!legacy_home.exists());
+    assert!(!storage::work_dir(&work_b, cred_id)
+        .join("homes")
+        .join("h-ext")
+        .exists());
+}
+
+#[test]
+fn work_dir_change_fails_closed_on_unreadable_executor_dir_and_preserves_retained_bases() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let executor_dir = dir.path().join("executor");
+    let work_a = dir.path().join("custom-work-a");
+    let work_b = dir.path().join("custom-work-b");
+    let work_c = dir.path().join("custom-work-c");
+    let ws_dir = dir.path().join("workspaces");
+
+    std::fs::write(
+        &config_path,
+        format!(
+            "[workspace]\nworktreesLocation = \"{}\"\n[remoteAgents]\nworkDir = \"{}\"\n",
+            ws_dir.display(),
+            work_a.display()
+        ),
+    )
+    .unwrap();
+
+    // Absent `executor_dir` (`NotFound`) is not an enumeration failure: switch succeeds.
+    let empty_retained = Arc::new(Mutex::new(HashMap::new()));
+    let registry = intent_services::SettingsRegistry::load(&config_path).unwrap();
+    {
+        let data_dir = dir.path().to_path_buf();
+        let retained = empty_retained.clone();
+        let home = dir.path().to_path_buf();
+        registry
+            .install_runner_work_dir_guard(Arc::new(move |old, new| {
+                super::guard_runner_work_dir_change(&data_dir, &retained, Some(&home), old, new)
+            }))
+            .unwrap();
+    }
+    registry
+        .apply(&[(
+            "remoteAgents.workDir".to_string(),
+            serde_json::json!(work_b.to_string_lossy()),
+        )])
+        .expect("absent executor dir must not block workDir switch");
+
+    // Create a credential with an unpersisted legacy home under `work_b`.
+    let cred_id = "cred-enum-fail";
+    let root = executor_dir.join(cred_id);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let legacy_home = storage::work_dir(&work_b, cred_id)
+        .join("homes")
+        .join("h-enum");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(legacy_home.join("work"))
+        .unwrap();
+    std::fs::write(legacy_home.join("workspace"), "ws-enum").unwrap();
+
+    let mut locked_root = std::fs::metadata(&root).unwrap().permissions();
+    locked_root.set_mode(0o500);
+    std::fs::set_permissions(&root, locked_root).unwrap();
+
+    let unpersisted =
+        super::startup_migrate_executor_legacy_homes(dir.path(), None, Some(work_b.as_path()));
+    assert_eq!(
+        unpersisted.get(&ExecutorCredentialId::from(cred_id)),
+        Some(&vec![work_b.clone()])
+    );
+    *empty_retained.lock().unwrap() = unpersisted;
+
+    // Make `executor_dir` itself unreadable (`0o000`): `read_dir` fails with
+    // `PermissionDenied`. The guard must fail closed AND preserve the already-known
+    // `retained_legacy_bases` entry instead of clearing it.
+    let mut no_read = std::fs::metadata(&executor_dir).unwrap().permissions();
+    no_read.set_mode(0o000);
+    std::fs::set_permissions(&executor_dir, no_read).unwrap();
+
+    let err = registry
+        .apply(&[(
+            "remoteAgents.workDir".to_string(),
+            serde_json::json!(work_c.to_string_lossy()),
+        )])
+        .expect_err("unreadable executor dir must fail closed");
+    assert!(
+        err.to_string().contains("scanning executor metadata fails"),
+        "{err}"
+    );
+    assert_eq!(
+        empty_retained
+            .lock()
+            .unwrap()
+            .get(&ExecutorCredentialId::from(cred_id)),
+        Some(&vec![work_b.clone()]),
+        "incomplete scan must preserve existing unresolved retention entries"
+    );
+    assert_eq!(
+        registry
+            .snapshot()
+            .effective
+            .remote_agents
+            .work_dir
+            .as_deref(),
+        Some(work_b.to_string_lossy().as_ref())
+    );
+    assert!(storage::read_known_work_bases(dir.path()).contains(&work_b));
+
+    // Even with an empty in-memory map, an unreadable `executor_dir` still fails closed.
+    let fresh_retained = Arc::new(Mutex::new(HashMap::new()));
+    let mut probe_new = (*registry.snapshot()).clone();
+    probe_new.effective.remote_agents.work_dir = Some(work_c.to_string_lossy().into_owned());
+    let err_empty = super::guard_runner_work_dir_change(
+        dir.path(),
+        &fresh_retained,
+        Some(dir.path()),
+        &registry.snapshot(),
+        &probe_new,
+    )
+    .expect_err("unreadable executor dir must fail closed even when retained map is empty");
+    assert!(
+        err_empty
+            .to_string()
+            .contains("scanning executor metadata fails"),
+        "{err_empty}"
+    );
+
+    // Restore permissions on `executor_dir` and `<root>`: switching to `work_c`
+    // now migrates `h-enum` to a durable pointer and succeeds.
+    let mut restored_exec = std::fs::metadata(&executor_dir).unwrap().permissions();
+    restored_exec.set_mode(0o700);
+    std::fs::set_permissions(&executor_dir, restored_exec).unwrap();
+    let mut restored_root = std::fs::metadata(&root).unwrap().permissions();
+    restored_root.set_mode(0o700);
+    std::fs::set_permissions(&root, restored_root).unwrap();
+
+    registry
+        .apply(&[(
+            "remoteAgents.workDir".to_string(),
+            serde_json::json!(work_c.to_string_lossy()),
+        )])
+        .expect("switching succeeds once executor dir and root are readable/writable");
+    assert!(empty_retained.lock().unwrap().is_empty());
+    let storage = storage::Storage::open(&root, None)
+        .unwrap()
+        .with_work_base(Some(&work_c));
+    assert_eq!(
+        storage.existing_home_worktree(&intent_core::HomeId::from("h-enum")),
+        Some(legacy_home.join("work"))
+    );
 }
 
 mod homes;
