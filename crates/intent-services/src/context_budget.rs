@@ -109,19 +109,19 @@ const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] =
 /// list and withdraw their own pending questions).
 /// Lower each row again as further cuts land.
 const CLEAN_CEILING: &[(&str, usize, usize)] = &[
-    ("auggie", 28_409, 26_491),
-    ("claude-code", 28_688, 26_770),
-    ("codex", 28_409, 26_491),
-    ("cortex", 28_409, 26_491),
-    ("opencode", 28_409, 26_491),
-    ("unsloth", 28_409, 26_491),
-    ("pi", 28_409, 26_491),
-    ("droid", 28_688, 26_770),
-    ("grok", 28_688, 26_770),
-    ("antigravity", 28_409, 26_491),
-    ("cursor", 28_637, 26_719),
-    ("dsh", 28_409, 26_491),
-    ("mock", 28_409, 26_491),
+    ("auggie", 28_418, 26_492),
+    ("claude-code", 28_697, 26_771),
+    ("codex", 28_418, 26_492),
+    ("cortex", 28_418, 26_492),
+    ("opencode", 28_418, 26_492),
+    ("unsloth", 28_418, 26_492),
+    ("pi", 28_418, 26_492),
+    ("droid", 28_697, 26_771),
+    ("grok", 28_697, 26_771),
+    ("antigravity", 28_418, 26_492),
+    ("cursor", 28_646, 26_720),
+    ("dsh", 28_418, 26_492),
+    ("mock", 28_418, 26_492),
 ];
 
 /// Where the fixtures' paths appear to live, so sizes do not depend on the

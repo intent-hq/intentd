@@ -2696,8 +2696,10 @@ media URL, even when the file exists on the daemon's computer.
 Agents running on a remote machine or cloud sandbox can publish images, videos, PDFs,
 reports, archives, and binary files from their checkout with `ws.file.publish` (and the
 daemon automatically transfers local media, document, and binary links they return) so
-those files stay viewable and downloadable in the app even after the sandbox stops; older
-versions may differ.
+those files stay available even after the sandbox stops. Opening and downloading published
+document, report, archive, and binary assets requires a supporting desktop app; older apps
+display saved images and videos but do not open or download non-media document or binary
+asset links (and older daemons may differ).
 
 <!-- Sources: packages/cloudlands-fe/src/lib/utils/workspace-file-image.ts; packages/cloudlands-fe/src/main/protocol-handlers.ts; packages/intentd/crates/intent-acp/src/mcp_server/bindings/note.rs (saveAsset); packages/intentd/crates/intent-acp/src/mcp_server/bindings/file.rs (publish); packages/intentd/crates/intent-services/src/remote_artifacts.rs. -->
 

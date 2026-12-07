@@ -234,17 +234,31 @@ fn extension_for_mime(mime_type: &str) -> &'static str {
 }
 
 /// Derive a safe persisted extension (with leading dot) for a published asset.
+/// Prefers the canonical extension for `mime_type` so viewer routing never
+/// disagrees with the persisted MIME type, preserving safe aliases of the same
+/// MIME type (such as `.jpeg` for `image/jpeg`) and falling back to
+/// `original_name`'s extension only for opaque/unrecognized MIME types.
 pub(crate) fn safe_extension_for_asset(original_name: &str, mime_type: &str) -> String {
-    if let Some(ext) = Path::new(original_name)
+    let name_ext = Path::new(original_name)
         .extension()
         .and_then(|e| e.to_str())
-    {
-        let lower = ext.to_ascii_lowercase();
-        if (1..=12).contains(&lower.len()) && lower.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return format!(".{lower}");
+        .map(str::to_ascii_lowercase)
+        .filter(|ext| {
+            (1..=12).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+    let mime_ext = extension_for_mime(mime_type);
+    if mime_ext != ".bin" {
+        if let Some(ext) = name_ext {
+            if mime_from_known_extension(&format!("x.{ext}")) == Some(mime_type) {
+                return format!(".{ext}");
+            }
         }
+        return mime_ext.to_string();
     }
-    extension_for_mime(mime_type).to_string()
+    if let Some(ext) = name_ext {
+        return format!(".{ext}");
+    }
+    mime_ext.to_string()
 }
 
 /// Whether `mime_type` renders inline via `![alt](url)` in Intent chat and notes.
@@ -548,7 +562,12 @@ fn parse_fence_open(line: &str) -> Option<(u8, usize, &str)> {
     if count < 3 {
         return None;
     }
-    Some((first, count, trimmed[count..].trim()))
+    let info = trimmed[count..].trim();
+    // Per CommonMark §4.5, a backtick code fence info string cannot contain backticks.
+    if first == b'`' && info.contains('`') {
+        return None;
+    }
+    Some((first, count, info))
 }
 
 fn is_fence_close(line: &str, marker: u8, min_count: usize) -> bool {
@@ -556,8 +575,50 @@ fn is_fence_close(line: &str, marker: u8, min_count: usize) -> bool {
     trimmed.len() >= min_count && trimmed.bytes().all(|b| b == marker)
 }
 
+/// Compute the changed byte range in `after` relative to `before`, aligned to
+/// UTF-8 character boundaries.
+pub(crate) fn changed_byte_range(before: &str, after: &str) -> std::ops::Range<usize> {
+    let mut prefix = 0usize;
+    for (a, b) in before.chars().zip(after.chars()) {
+        if a != b {
+            break;
+        }
+        prefix += a.len_utf8();
+    }
+    let before_tail = &before[prefix..];
+    let after_tail = &after[prefix..];
+    let mut suffix = 0usize;
+    for (a, b) in before_tail.chars().rev().zip(after_tail.chars().rev()) {
+        if a != b {
+            break;
+        }
+        suffix += a.len_utf8();
+    }
+    prefix..(after.len() - suffix)
+}
+
+pub(crate) fn adjusted_char_len(base: usize, before: usize, after: usize) -> usize {
+    if after >= before {
+        base.saturating_add(after - before)
+    } else {
+        base.saturating_sub(before - after)
+    }
+}
+
+fn span_touched_by_edit(
+    span_start: usize,
+    span_end: usize,
+    active: &std::ops::Range<usize>,
+) -> bool {
+    if active.is_empty() {
+        span_start <= active.start && active.start <= span_end
+    } else {
+        span_start < active.end && active.start < span_end
+    }
+}
+
 /// Shared transfer state and caps for one turn or note write.
-struct TransferSession<'a> {
+pub(crate) struct TransferSession<'a> {
     services: &'a Services,
     workspace_id: &'a WorkspaceId,
     agent_id: &'a AgentId,
@@ -568,7 +629,11 @@ struct TransferSession<'a> {
 }
 
 impl<'a> TransferSession<'a> {
-    fn new(services: &'a Services, workspace_id: &'a WorkspaceId, agent_id: &'a AgentId) -> Self {
+    pub(crate) fn new(
+        services: &'a Services,
+        workspace_id: &'a WorkspaceId,
+        agent_id: &'a AgentId,
+    ) -> Self {
         Self {
             services,
             workspace_id,
@@ -639,6 +704,22 @@ impl<'a> TransferSession<'a> {
     }
 
     async fn rewrite_text(&mut self, text: &str) -> String {
+        self.rewrite_text_in_range(text, None).await
+    }
+
+    pub(crate) async fn rewrite_note_edit(&mut self, before: &str, after: &str) -> String {
+        if before == after {
+            return after.to_string();
+        }
+        let active = changed_byte_range(before, after);
+        self.rewrite_text_in_range(after, Some(&active)).await
+    }
+
+    async fn rewrite_text_in_range(
+        &mut self,
+        text: &str,
+        active: Option<&std::ops::Range<usize>>,
+    ) -> String {
         let mut out = String::with_capacity(text.len());
         let mut pos = 0usize;
         let mut lines = text.split_inclusive('\n').peekable();
@@ -648,6 +729,7 @@ impl<'a> TransferSession<'a> {
             let line_no_cr = line_no_nl.strip_suffix('\r').unwrap_or(line_no_nl);
             if let Some((marker, count, info)) = parse_fence_open(line_no_cr) {
                 let is_video_fence = info == "ws-block:video";
+                let body_start = pos + line.len();
                 let mut body = String::new();
                 let mut closing: Option<&str> = None;
                 for next_line in lines.by_ref() {
@@ -662,8 +744,14 @@ impl<'a> TransferSession<'a> {
                     }
                     body.push_str(next_line);
                 }
-                if is_video_fence && closing.is_some() {
-                    if let Some(rewritten_body) = self.rewrite_video_fence_json(&body).await {
+                let body_end = body_start + body.len();
+                let body_touched =
+                    active.is_none_or(|range| span_touched_by_edit(body_start, body_end, range));
+                if is_video_fence && closing.is_some() && body_touched {
+                    if let Some(rewritten_body) = self
+                        .rewrite_video_fence_json(&body, body_start, active)
+                        .await
+                    {
                         out.push_str(line);
                         out.push_str(&rewritten_body);
                         if !rewritten_body.ends_with('\n') {
@@ -692,8 +780,15 @@ impl<'a> TransferSession<'a> {
                 let mut cursor = pos;
                 for span in spans {
                     out.push_str(&text[cursor..span.url_start]);
-                    if let Some(asset_url) = self.resolve(&span.rel_path).await {
-                        out.push_str(&asset_url);
+                    let should_rewrite = active.is_none_or(|range| {
+                        span_touched_by_edit(span.url_start, span.url_end, range)
+                    });
+                    if should_rewrite {
+                        if let Some(asset_url) = self.resolve(&span.rel_path).await {
+                            out.push_str(&asset_url);
+                        } else {
+                            out.push_str(&text[span.url_start..span.url_end]);
+                        }
                     } else {
                         out.push_str(&text[span.url_start..span.url_end]);
                     }
@@ -706,15 +801,42 @@ impl<'a> TransferSession<'a> {
         out
     }
 
-    async fn rewrite_video_fence_json(&mut self, body: &str) -> Option<String> {
+    async fn rewrite_video_fence_json(
+        &mut self,
+        body: &str,
+        body_start: usize,
+        active: Option<&std::ops::Range<usize>>,
+    ) -> Option<String> {
         let mut payload: Value = serde_json::from_str(body.trim()).ok()?;
         let obj = payload.as_object_mut()?;
         let mut changed = false;
         for field in ["path", "poster"] {
-            let Some(raw) = obj.get(field).and_then(Value::as_str) else {
+            let Some(raw) = obj
+                .get(field)
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+            else {
                 continue;
             };
-            let Some(rel_path) = extract_local_artifact_path(raw, &self.workspace_id.0) else {
+            if let Some(range) = active {
+                let quoted = serde_json::to_string(&raw).ok();
+                let touched = quoted.as_deref().is_none_or(|needle| {
+                    let mut search_from = 0;
+                    while let Some(idx) = body[search_from..].find(needle) {
+                        let start = body_start + search_from + idx;
+                        let end = start + needle.len();
+                        if span_touched_by_edit(start, end, range) {
+                            return true;
+                        }
+                        search_from += idx + needle.len();
+                    }
+                    false
+                });
+                if !touched {
+                    continue;
+                }
+            }
+            let Some(rel_path) = extract_local_artifact_path(&raw, &self.workspace_id.0) else {
                 continue;
             };
             if let Some(asset_url) = self.resolve(&rel_path).await {
@@ -744,6 +866,7 @@ impl<'a> TransferSession<'a> {
                     }
                 }
                 "video" | "image" => {
+                    let is_video = kind == "video";
                     let url = obj
                         .get("source")
                         .and_then(|s| s.get("url"))
@@ -758,6 +881,26 @@ impl<'a> TransferSession<'a> {
                                     obj.get_mut("source").and_then(Value::as_object_mut)
                                 {
                                     src.insert("url".to_string(), Value::String(asset_url));
+                                }
+                            }
+                        }
+                    }
+                    if is_video {
+                        let poster = obj
+                            .get("metadata")
+                            .and_then(|m| m.get("poster"))
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        if let Some(raw_poster) = poster {
+                            if let Some(rel_path) =
+                                extract_local_artifact_path(&raw_poster, &self.workspace_id.0)
+                            {
+                                if let Some(asset_url) = self.resolve(&rel_path).await {
+                                    if let Some(meta) =
+                                        obj.get_mut("metadata").and_then(Value::as_object_mut)
+                                    {
+                                        meta.insert("poster".to_string(), Value::String(asset_url));
+                                    }
                                 }
                             }
                         }
@@ -1030,6 +1173,20 @@ impl Services {
         }))
     }
 
+    /// Returns the agent ID when automatic remote-artifact transfer applies to
+    /// `caller_agent_id` in `workspace_id`.
+    pub(crate) async fn auto_transfer_remote_agent(
+        &self,
+        workspace_id: &WorkspaceId,
+        caller_agent_id: Option<&AgentId>,
+    ) -> Option<AgentId> {
+        let agent_id = caller_agent_id?;
+        self.assets_root.as_ref()?;
+        self.is_isolated_remote_agent(workspace_id, agent_id)
+            .await
+            .then(|| agent_id.clone())
+    }
+
     /// Rewrite local artifact links in markdown text written by an isolated
     /// remote agent (fail-soft). No-op for local agents, workspace-home agents,
     /// or when asset storage is unconfigured.
@@ -1039,16 +1196,16 @@ impl Services {
         caller_agent_id: Option<&AgentId>,
         text: String,
     ) -> String {
-        let Some(agent_id) = caller_agent_id else {
+        if text.is_empty() {
+            return text;
+        }
+        let Some(agent_id) = self
+            .auto_transfer_remote_agent(workspace_id, caller_agent_id)
+            .await
+        else {
             return text;
         };
-        if self.assets_root.is_none() || text.is_empty() {
-            return text;
-        }
-        if !self.is_isolated_remote_agent(workspace_id, agent_id).await {
-            return text;
-        }
-        let mut session = TransferSession::new(self, workspace_id, agent_id);
+        let mut session = TransferSession::new(self, workspace_id, &agent_id);
         session.rewrite_text(&text).await
     }
 
@@ -1365,6 +1522,17 @@ mod tests {
             ".parquet"
         );
         assert_eq!(safe_extension_for_asset("noext", "application/pdf"), ".pdf");
+        assert_eq!(safe_extension_for_asset("Q4.2026", "image/png"), ".png");
+        assert_eq!(
+            safe_extension_for_asset("fake.png", "application/pdf"),
+            ".pdf"
+        );
+        assert_eq!(
+            safe_extension_for_asset("photo.jpeg", "image/jpeg"),
+            ".jpeg"
+        );
+        assert!(parse_fence_open("```code``` see [report](out/report.pdf)").is_none());
+        assert!(parse_fence_open("```rust").is_some());
     }
 
     #[tokio::test]
@@ -1418,12 +1586,39 @@ mod tests {
             .unwrap();
         assert_eq!(decoded, pdf_bytes);
 
-        let chunk = intent_core::with_caller(caller, svc.read_asset_chunk(ws, asset_id, 0, 1024))
-            .await
-            .unwrap();
+        let chunk = intent_core::with_caller(
+            caller.clone(),
+            svc.read_asset_chunk(ws.clone(), asset_id.clone(), 0, 1024),
+        )
+        .await
+        .unwrap();
         assert_eq!(chunk["mimeType"], json!("application/pdf"));
         assert_eq!(chunk["originalName"], json!("q4.pdf"));
         assert_eq!(chunk["size"], json!(pdf_bytes.len()));
+
+        let middle = intent_core::with_caller(
+            caller.clone(),
+            svc.read_asset_chunk(ws.clone(), asset_id.clone(), 5, 6),
+        )
+        .await
+        .unwrap();
+        assert_eq!(middle["bytesRead"], json!(6));
+        assert_eq!(middle["size"], json!(pdf_bytes.len()));
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(middle["content"].as_str().unwrap().as_bytes())
+                .unwrap(),
+            &pdf_bytes[5..11]
+        );
+
+        let past_eof = intent_core::with_caller(
+            caller,
+            svc.read_asset_chunk(ws, asset_id, pdf_bytes.len() as u64 + 10, 64),
+        )
+        .await
+        .unwrap();
+        assert_eq!(past_eof["bytesRead"], json!(0));
+        assert_eq!(past_eof["content"], json!(""));
     }
 
     #[tokio::test]
@@ -1445,6 +1640,7 @@ mod tests {
                     "See ![Shot](intent://local/file/out/shot.png) and again ![Two](out/shot.png).\n",
                     "Report: [Q4](intent://local/file/docs/Q4%20%231.pdf) and code [lib](intent://local/file/src/lib.rs).\n",
                     "Inline code `![ignored](intent://local/file/out/shot.png)` stays.\n",
+                    "```code``` and [InlineTick](intent://local/file/docs/Q4%20%231.pdf) transfers.\n",
                     "```\n![fenced](intent://local/file/out/shot.png)\n```\n",
                     "```ws-block:video\n{\"path\":\"out/demo.mp4\",\"poster\":\"intent://local/file/out/shot.png\"}\n```\n",
                     "Missing: [gone](intent://local/file/out/missing.pdf)\n",
@@ -1456,6 +1652,9 @@ mod tests {
                     "kind": "workspace",
                     "url": format!("workspace-file://{}/out/demo.mp4", ws.0),
                     "mimeType": "video/mp4"
+                },
+                "metadata": {
+                    "poster": format!("workspace-file://{}/out/shot.png", ws.0)
                 }
             }),
         ];
@@ -1467,6 +1666,10 @@ mod tests {
         assert!(!text.contains("See ![Shot](intent://"), "{text}");
         assert!(!text.contains("![Two](out/shot.png)"), "{text}");
         assert!(!text.contains("Report: [Q4](intent://"), "{text}");
+        assert!(
+            !text.contains("[InlineTick](intent://"),
+            "triple-backtick inline code at line start must not open a fence: {text}"
+        );
         assert!(
             text.contains("[lib](intent://local/file/src/lib.rs)"),
             "{text}"
@@ -1494,6 +1697,14 @@ mod tests {
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
             "{video_url}"
+        );
+        let poster_url = blocks[1]["metadata"]["poster"].as_str().unwrap();
+        assert!(
+            poster_url.starts_with(&format!("workspace-asset://{}/", ws.0))
+                && Path::new(poster_url)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("png")),
+            "{poster_url}"
         );
         // Each distinct path (3 existing + 1 missing) was read only once thanks to deduplication.
         let reads = remote.reads.lock().unwrap().clone();
@@ -1601,5 +1812,163 @@ mod tests {
             added.new_content
         );
         assert_eq!(remote.reads.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn partial_note_edits_respect_surrounding_markdown_context_and_scope() {
+        let pdf_new = b"%PDF-1.7\nnew-report".to_vec();
+        let pdf_other = b"%PDF-1.7\nunrelated".to_vec();
+        let png = b"\x89PNG\r\n\x1a\nfence-shot".to_vec();
+        let (_dir, svc, ws, agent, remote) = setup_remote_services(vec![
+            ("out/new.pdf", pdf_new),
+            ("out/unrelated.pdf", pdf_other),
+            ("out/shot.png", png),
+        ])
+        .await;
+
+        // Create initial note as a human/local writer so unrelated.pdf stays a raw local link.
+        let initial = concat!(
+            "Unrelated: [Other](intent://local/file/out/unrelated.pdf)\n",
+            "Current: [Report](intent://local/file/out/old.pdf)\n",
+            "```markdown\n",
+            "Example: ![Before](intent://local/file/out/placeholder.png)\n",
+            "```\n",
+        );
+        let created = intent_core::with_caller(
+            intent_core::Caller::Daemon,
+            svc.create_note(
+                ws.clone(),
+                intent_core::NoteCreate {
+                    title: "Context".to_string(),
+                    content: Some(initial.to_string()),
+                    tags: None,
+                    parent_id: None,
+                },
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+
+        let caller = intent_core::Caller::Agent {
+            agent_id: agent.clone(),
+        };
+
+        // 1. Editing inside an existing fenced code block must NOT transfer or rewrite links.
+        let fenced_edit = intent_core::with_caller(
+            caller.clone(),
+            svc.edit_note(
+                ws.clone(),
+                created.note.id.clone(),
+                intent_core::NoteEditInput {
+                    old: "Example: ![Before](intent://local/file/out/placeholder.png)".to_string(),
+                    new: "Example: ![After](intent://local/file/out/shot.png)".to_string(),
+                },
+                Some(agent.clone()),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            fenced_edit
+                .new_content
+                .contains("Example: ![After](intent://local/file/out/shot.png)"),
+            "{}",
+            fenced_edit.new_content
+        );
+        assert!(remote.reads.lock().unwrap().is_empty());
+
+        // 2. Replacing only a link destination via edit_note must transfer & rewrite that link
+        // while leaving the unrelated link elsewhere in the note untouched.
+        let dest_edit = intent_core::with_caller(
+            caller.clone(),
+            svc.edit_note(
+                ws.clone(),
+                created.note.id.clone(),
+                intent_core::NoteEditInput {
+                    old: "old.pdf".to_string(),
+                    new: "new.pdf".to_string(),
+                },
+                Some(agent.clone()),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            dest_edit
+                .new_content
+                .contains(&format!("Current: [Report](workspace-asset://{}/", ws.0)),
+            "{}",
+            dest_edit.new_content
+        );
+        assert!(
+            dest_edit
+                .new_content
+                .contains("Unrelated: [Other](intent://local/file/out/unrelated.pdf)"),
+            "{}",
+            dest_edit.new_content
+        );
+        assert_eq!(remote.reads.lock().unwrap().as_slice(), &["out/new.pdf"]);
+
+        // 3. edit_note_lines inside an existing fenced code block must NOT transfer or rewrite.
+        let fenced_lines = intent_core::with_caller(
+            caller.clone(),
+            svc.edit_note_lines(
+                ws.clone(),
+                created.note.id.clone(),
+                intent_core::NoteEditLinesInput {
+                    start: 4,
+                    end: 4,
+                    content: "Example: ![LineEdit](intent://local/file/out/shot.png)".to_string(),
+                },
+                Some(agent.clone()),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            fenced_lines
+                .new_content
+                .contains("Example: ![LineEdit](intent://local/file/out/shot.png)"),
+            "{}",
+            fenced_lines.new_content
+        );
+        assert_eq!(remote.reads.lock().unwrap().as_slice(), &["out/new.pdf"]);
+
+        // 4. edit_note_lines outside fences transfers the edited link without touching unrelated.pdf.
+        let outside_lines = intent_core::with_caller(
+            caller,
+            svc.edit_note_lines(
+                ws.clone(),
+                created.note.id,
+                intent_core::NoteEditLinesInput {
+                    start: 2,
+                    end: 2,
+                    content: "Updated: ![Shot](intent://local/file/out/shot.png)".to_string(),
+                },
+                Some(agent),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            outside_lines
+                .new_content
+                .contains(&format!("Updated: ![Shot](workspace-asset://{}/", ws.0)),
+            "{}",
+            outside_lines.new_content
+        );
+        assert!(
+            outside_lines
+                .new_content
+                .contains("Unrelated: [Other](intent://local/file/out/unrelated.pdf)"),
+            "{}",
+            outside_lines.new_content
+        );
+        assert_eq!(
+            remote.reads.lock().unwrap().as_slice(),
+            &["out/new.pdf", "out/shot.png"]
+        );
     }
 }
