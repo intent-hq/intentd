@@ -7378,6 +7378,94 @@ async fn closing_a_read_connection_stops_tracking_it() {
     assert!(!crate::connection_tracking::is_tracked(db));
 }
 
+/// Full-text search keeps statements open on its connection until the close
+/// disconnects it; such a connection still closes and leaves the registry.
+#[tokio::test]
+async fn closing_a_connection_that_used_full_text_search_stops_tracking_it() {
+    use sqlx::Connection;
+
+    let tmp = TempDb::new();
+    let store = store_with_wal_frames(&tmp).await;
+    sqlx::query("CREATE VIRTUAL TABLE tracking_fts USING fts5(body)")
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tracking_fts(body) VALUES ('pinned wal')")
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    let mut conn = store.read_pool().acquire().await.unwrap();
+    let hits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tracking_fts WHERE tracking_fts MATCH 'wal'")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(hits, 1);
+    let db = conn.lock_handle().await.unwrap().as_raw_handle().as_ptr() as usize;
+    conn.detach().close().await.unwrap();
+    assert!(!crate::connection_tracking::is_tracked(db));
+    let report =
+        crate::connection_tracking::report(store.write_pool(), std::time::Duration::ZERO, &[]);
+    assert!(report.oldest.iter().all(|c| !c.close_refused), "{report}");
+}
+
+/// A close `SQLite` refuses (a statement still open) leaves the connection
+/// open; it stays tracked and is reported as such. `SQLx` panics on a refused
+/// close, so the test calls `sqlite3_close` itself.
+#[tokio::test]
+async fn a_refused_close_stays_tracked_and_reported() {
+    use sqlx::Connection;
+
+    let tmp = TempDb::new();
+    let store = store_with_wal_frames(&tmp).await;
+    let mut conn = store.read_pool().acquire().await.unwrap();
+    let (db, stmt) = {
+        let mut handle = conn.lock_handle().await.unwrap();
+        let db = handle.as_raw_handle().as_ptr();
+        let sql = std::ffi::CString::new("SELECT 1").unwrap();
+        let mut stmt = std::ptr::null_mut();
+        // SAFETY: the handle is locked. The statement stays unfinalized until
+        // after the close, so `SQLite` refuses the close.
+        unsafe {
+            assert_eq!(
+                libsqlite3_sys::sqlite3_prepare_v2(
+                    db,
+                    sql.as_ptr(),
+                    -1,
+                    &raw mut stmt,
+                    std::ptr::null_mut()
+                ),
+                libsqlite3_sys::SQLITE_OK
+            );
+            assert_eq!(
+                libsqlite3_sys::sqlite3_close(db),
+                libsqlite3_sys::SQLITE_BUSY
+            );
+        }
+        (db as usize, stmt as usize)
+    };
+    assert!(crate::connection_tracking::is_tracked(db));
+    let report =
+        crate::connection_tracking::report(store.write_pool(), std::time::Duration::ZERO, &[]);
+    assert!(
+        report
+            .oldest
+            .iter()
+            .any(|c| c.role == "read" && c.close_refused),
+        "{report}"
+    );
+
+    {
+        let _handle = conn.lock_handle().await.unwrap();
+        // SAFETY: the handle is locked and the statement belongs to it.
+        unsafe {
+            libsqlite3_sys::sqlite3_finalize(stmt as *mut libsqlite3_sys::sqlite3_stmt);
+        }
+    }
+    conn.detach().close().await.unwrap();
+    assert!(!crate::connection_tracking::is_tracked(db));
+}
+
 /// A connection that left the write pool still holding a read pins the WAL
 /// from outside both pools: the drain finds nothing, and the connection
 /// report counts it and names the statements that opened its read.
@@ -7386,6 +7474,18 @@ async fn pinned_wal_report_names_a_leaked_write_connection() {
     let tmp = TempDb::new();
     let store = store_with_wal_frames(&tmp).await;
     write_wal_frames(&store, 0).await;
+    // Idle readers whose last reads are older than the leaked one must not
+    // crowd it out of the report.
+    let mut readers = Vec::new();
+    for _ in 0..9 {
+        let mut conn = store.read_pool().acquire().await.unwrap();
+        sqlx::query("SELECT 'idle reader', count(*) FROM wal_load")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        readers.push(conn);
+    }
+    drop(readers);
     let mut leaked = store.write_pool().acquire().await.unwrap().detach();
     sqlx::query("BEGIN").execute(&mut leaked).await.unwrap();
     sqlx::query("SELECT count(*) FROM wal_load")
@@ -7398,14 +7498,16 @@ async fn pinned_wal_report_names_a_leaked_write_connection() {
     let outcome = store.sqlite().wal_checkpoint_tick(&mut checkpointer).await;
     assert_eq!(outcome, crate::WalTickOutcome::PinnedOutside);
 
-    let report = crate::connection_tracking::report(store.write_pool()).await;
-    assert_eq!(report.count("write"), 2, "{report}");
-    let leaked_entry = report
-        .oldest
-        .iter()
-        .find(|c| c.opened_by == "BEGIN | SELECT count(*) FROM wal_load")
-        .unwrap_or_else(|| panic!("the leaked read is reported: {report}"));
-    assert_eq!(leaked_entry.role, "write", "{report}");
+    let logged = crate::LAST_PIN_REPORT
+        .with(|last| last.borrow().clone())
+        .expect("the pinned tick logs a connection report");
+    assert!(logged.contains("write=2"), "{logged}");
+    assert!(
+        logged.contains("write connected")
+            && logged.contains("BEGIN | SELECT count(*) FROM wal_load"),
+        "{logged}"
+    );
+    assert!(!logged.contains("idle reader"), "{logged}");
     sqlx::query("ROLLBACK").execute(&mut leaked).await.unwrap();
 }
 

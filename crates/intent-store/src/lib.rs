@@ -170,7 +170,6 @@ mod invite_nonce_repo;
 mod presence_focus_repo;
 mod principal_repo;
 mod quota;
-
 mod repository_authority_repo;
 mod repository_lifecycle;
 mod repository_selection_repo;
@@ -1486,6 +1485,8 @@ pub(crate) struct WalCheckpointer {
     skip_force_ticks: u32,
     pinned_in_a_row: u32,
     drain_wait: Duration,
+    /// The frame a busy forced checkpoint first stopped at, and when.
+    pin_seen: Option<(i64, std::time::Instant)>,
 }
 
 impl WalCheckpointer {
@@ -1496,6 +1497,7 @@ impl WalCheckpointer {
             skip_force_ticks: 0,
             pinned_in_a_row: 0,
             drain_wait: WAL_DRAIN_WAIT,
+            pin_seen: None,
         }
     }
 
@@ -1530,8 +1532,20 @@ impl WalCheckpointer {
                 WalTickOutcome::Truncated
             }
             Ok((_, frames, pinned_at)) => {
-                force_after_draining(write_pool, read_pool, self.drain_wait, frames, pinned_at)
-                    .await
+                let since = match self.pin_seen {
+                    Some((at, since)) if at == pinned_at => since,
+                    _ => {
+                        let now = std::time::Instant::now();
+                        self.pin_seen = Some((pinned_at, now));
+                        now
+                    }
+                };
+                let pin = Pin {
+                    frames,
+                    at: pinned_at,
+                    seen_for: since.elapsed(),
+                };
+                force_after_draining(write_pool, read_pool, self.drain_wait, pin).await
             }
             Err(e) => {
                 tracing::warn!(error = %e, "forced WAL checkpoint failed");
@@ -1556,22 +1570,40 @@ impl WalCheckpointer {
     }
 }
 
-/// Handle a forced checkpoint that stayed busy at frame `pinned_at` of
-/// `frames` (intent-hq/intent#10613): drain the read pool, copy, retry, and
-/// log where the pinning reader is.
+#[cfg(test)]
+thread_local! {
+    /// The connection report the last `PinnedOutside` tick logged.
+    pub(crate) static LAST_PIN_REPORT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A forced checkpoint that stayed busy at frame `at` of `frames`, first seen
+/// stopped there `seen_for` ago.
+struct Pin {
+    frames: i64,
+    at: i64,
+    seen_for: Duration,
+}
+
+/// Handle a forced checkpoint that stayed busy (intent-hq/intent#10613):
+/// drain the read pool, copy, retry, and log where the pinning reader is.
 async fn force_after_draining(
     write_pool: &StorePool,
     read_pool: &StorePool,
     drain_wait: Duration,
-    frames: i64,
-    pinned_at: i64,
+    pin: Pin,
 ) -> WalTickOutcome {
+    let Pin {
+        frames,
+        at: pinned_at,
+        seen_for,
+    } = pin;
     let started = std::time::Instant::now();
     let (held, drained) = drain_read_pool(read_pool, drain_wait).await;
     if matches!(drained, Err(DrainError::Closed)) {
         return WalTickOutcome::Failed;
     }
-    let closed_stale_readers = close_stale_readers(held).await;
+    let (closed_stale_readers, idle_without_read) = close_stale_readers(held).await;
     match drained {
         Ok(()) | Err(DrainError::Closed) => {}
         Err(DrainError::InUse(connections_busy)) => {
@@ -1606,18 +1638,26 @@ async fn force_after_draining(
         // Every connection intentd opened, pooled or not: a count above the
         // pool sizes, or a transaction opened about when the pin began,
         // names the holder.
-        let connections = connection_tracking::report(write_pool).await;
+        let connections = connection_tracking::report(write_pool, seen_for, &idle_without_read);
+        #[cfg(test)]
+        LAST_PIN_REPORT.with(|last| *last.borrow_mut() = Some(connections.to_string()));
         tracing::warn!(
             frames = log,
             checkpointed,
             closed_stale_readers,
+            pinned_secs = seen_for.as_secs(),
             intentd_connections = %connections.counts_text(),
-            oldest_transactions = %connections.oldest_text(),
+            read_pool_size = read_pool.size(),
+            read_pool_idle = read_pool.num_idle(),
+            write_pool_size = write_pool.size(),
+            idle_since_pin = %connections.oldest_text(),
             "WAL checkpoint stayed pinned with no intentd read-pool connection holding a read \
              from before (idle ones included); another process, or an intentd connection \
              outside the read pool, holds a read transaction on the database. \
-             intentd_connections counts intentd's open connections (the write pool has one), \
-             and oldest_transactions lists the ones whose transaction opened longest ago"
+             intentd_connections counts every open intentd connection; more than the pool \
+             sizes means one left its pool still open. idle_since_pin lists connections with \
+             no transaction started since the pin was first seen (pinned_secs ago), oldest \
+             first, and any whose close SQLite refused"
         );
         return WalTickOutcome::PinnedOutside;
     }
@@ -1703,14 +1743,20 @@ const STALE_READER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// (intent-hq/intent#10613). Each is logged with what `SQLite` still knows
 /// about it, as a lead to the code that left it open. Returns how many were
 /// taken out of the pool, whether or not their close succeeded.
-async fn close_stale_readers(held: Vec<PooledReader>) -> u32 {
+async fn close_stale_readers(held: Vec<PooledReader>) -> (u32, Vec<usize>) {
     use sqlx::Connection;
 
     let mut closed = 0;
+    let mut clean = Vec::new();
     for mut conn in held {
         let open = match open_read_state(&mut conn).await {
             Ok(Some(open)) => open,
-            Ok(None) => continue,
+            Ok(None) => {
+                if let Ok(mut handle) = conn.lock_handle().await {
+                    clean.push(handle.as_raw_handle().as_ptr() as usize);
+                }
+                continue;
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "could not inspect an idle read connection");
                 continue;
@@ -1731,7 +1777,7 @@ async fn close_stale_readers(held: Vec<PooledReader>) -> u32 {
         }
         closed += 1;
     }
-    closed
+    (closed, clean)
 }
 
 /// What an idle connection still holding a transaction shows about it.

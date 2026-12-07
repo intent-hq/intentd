@@ -11,6 +11,11 @@
 //! the second entry, which ends as the one that took the read. The copy is
 //! bounded and does not allocate.
 //!
+//! A tracker leaves the registry only when `SQLite` actually closes the
+//! connection: its client-data destructor runs after `sqlite3_close` has
+//! checked that no statement is still open. One whose close was refused stays
+//! listed as such.
+//!
 //! This module owns the connection's trace hook: another `sqlite3_trace_v2`
 //! call on a tracked connection would leak the tracker and leave a stale
 //! entry.
@@ -72,9 +77,19 @@ struct Tracker {
     file: String,
     connected: Instant,
     opener: Mutex<Opener>,
-    /// `SQLite` refused to close the connection, so it stays open.
-    close_failed: std::sync::atomic::AtomicBool,
+    /// A close started. Still registered afterwards means `SQLite` refused
+    /// it (a statement still open), so the connection stays open.
+    closing: std::sync::atomic::AtomicBool,
 }
+
+/// Client data whose destructor `SQLite` runs once it commits to closing.
+struct CloseGuard {
+    db: *mut ffi::sqlite3,
+    /// The trace hook's tracker reference.
+    ctx: *const Tracker,
+}
+
+const CLIENT_DATA: &std::ffi::CStr = c"intentd_connection_tracking";
 
 impl Opener {
     fn describe(&self) -> String {
@@ -115,34 +130,62 @@ pub(crate) async fn install(
         file,
         connected: Instant::now(),
         opener: Mutex::default(),
-        close_failed: std::sync::atomic::AtomicBool::new(false),
+        closing: std::sync::atomic::AtomicBool::new(false),
     });
     if let Ok(mut registry) = registry().lock() {
         registry.insert(db as usize, tracker.clone());
     }
-    let ctx = Arc::into_raw(tracker).cast_mut().cast::<c_void>();
+    let ctx = Arc::into_raw(tracker);
     // SAFETY: `handle` locks the connection, so no statement runs while the
-    // hook is installed. `ctx` owns one reference to the tracker; `trace`
-    // releases it on SQLITE_TRACE_CLOSE, or it is released here on failure.
-    let rc = unsafe {
+    // hook is installed. `ctx` owns one reference to the tracker, released by
+    // `release` once SQLite closes the connection, or here on failure.
+    let installed = unsafe {
         ffi::sqlite3_trace_v2(
             db,
             ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_CLOSE,
             Some(trace),
-            ctx,
-        )
+            ctx.cast_mut().cast::<c_void>(),
+        ) == ffi::SQLITE_OK
+            && ffi::sqlite3_set_clientdata(
+                db,
+                CLIENT_DATA.as_ptr(),
+                Box::into_raw(Box::new(CloseGuard { db, ctx })).cast::<c_void>(),
+                Some(release),
+            ) == ffi::SQLITE_OK
     };
-    if rc != ffi::SQLITE_OK {
-        // SAFETY: the hook was not installed, so `ctx` is still ours.
-        drop(unsafe { Arc::from_raw(ctx.cast_const().cast::<Tracker>()) });
-        forget(db);
+    if !installed {
+        // SAFETY: a failed `sqlite3_set_clientdata` has already run the
+        // destructor, which releases everything; otherwise the hook never
+        // went in, so remove it and release `ctx` here.
+        unsafe {
+            if is_tracked(db as usize) {
+                ffi::sqlite3_trace_v2(db, 0, None, std::ptr::null_mut());
+                drop(Arc::from_raw(ctx));
+                forget(db);
+            }
+        }
         tracing::warn!(
-            rc,
             role,
             "could not install the SQLite connection statement hook"
         );
     }
     Ok(())
+}
+
+/// The client-data destructor: `SQLite` is closing the connection for good.
+///
+/// # Safety
+/// `data` must be the `CloseGuard` boxed by `install`, passed once.
+unsafe extern "C" fn release(data: *mut c_void) {
+    // SAFETY: per the contract; the hook is removed before its tracker
+    // reference is released, so no later trace event can use it (with
+    // `sqlite3_close_v2`, statements may still run after this).
+    unsafe {
+        let guard = Box::from_raw(data.cast::<CloseGuard>());
+        ffi::sqlite3_trace_v2(guard.db, 0, None, std::ptr::null_mut());
+        drop(Arc::from_raw(guard.ctx));
+        forget(guard.db);
+    }
 }
 
 /// The main database file of `db`.
@@ -178,7 +221,7 @@ pub(crate) fn opened_by(db: *mut ffi::sqlite3) -> Option<(String, Option<Duratio
 }
 
 /// How many connections to name, oldest transaction first.
-const REPORTED: usize = 5;
+const REPORTED: usize = 8;
 
 /// One tracked connection in a [`Report`].
 pub(crate) struct OpenConnection {
@@ -186,22 +229,18 @@ pub(crate) struct OpenConnection {
     pub(crate) opened_by: String,
     pub(crate) opened_ago: Option<Duration>,
     pub(crate) connected_ago: Duration,
-    pub(crate) close_failed: bool,
+    /// `SQLite` refused to close it.
+    pub(crate) close_refused: bool,
 }
 
 /// Every open connection to one database: a count per role, and the ones
-/// whose current or last transaction opened longest ago.
+/// that started no transaction since the pin was seen, or whose close was
+/// refused.
 pub(crate) struct Report {
     pub(crate) counts: BTreeMap<&'static str, usize>,
     pub(crate) oldest: Vec<OpenConnection>,
 }
-
 impl Report {
-    #[cfg(test)]
-    pub(crate) fn count(&self, role: &str) -> usize {
-        self.counts.get(role).copied().unwrap_or(0)
-    }
-
     /// `read=3 write=1`
     pub(crate) fn counts_text(&self) -> String {
         self.counts
@@ -219,8 +258,8 @@ impl Report {
                 format!(
                     "{}{} connected {}s ago, opened {}: {}",
                     c.role,
-                    if c.close_failed {
-                        " (close failed)"
+                    if c.close_refused {
+                        " (close refused)"
                     } else {
                         ""
                     },
@@ -243,27 +282,45 @@ impl std::fmt::Display for Report {
     }
 }
 
-/// Every tracked connection to the database `write_pool` opens.
-pub(crate) async fn report(write_pool: &crate::StorePool) -> Report {
-    let file = match write_pool.acquire().await {
-        Ok(mut conn) => match conn.lock_handle().await {
-            // SAFETY: the handle is locked while the name is copied.
-            Ok(mut handle) => Some(unsafe { database_file(handle.as_raw_handle().as_ptr()) }),
-            Err(_) => None,
-        },
-        Err(_) => None,
-    };
-    report_for(file.as_deref())
+/// Every tracked connection to the database `write_pool` opens. Names those
+/// that could hold a read: idle for at least `idle_for`, and neither listed
+/// in `without_read` (raw addresses checked to hold none) nor the pooled
+/// write connection (a checkpoint on a connection holding a read fails
+/// instead of waiting). Never waits for a connection: when the writer is
+/// busy, connections to every database are counted.
+pub(crate) fn report(
+    write_pool: &crate::StorePool,
+    idle_for: Duration,
+    without_read: &[usize],
+) -> Report {
+    let writer = write_pool.try_acquire().and_then(|mut conn| {
+        let mut handle = futures_util::FutureExt::now_or_never(conn.lock_handle())?.ok()?;
+        let db = handle.as_raw_handle().as_ptr();
+        // SAFETY: the handle is locked while the name is copied.
+        Some((unsafe { database_file(db) }, db as usize))
+    });
+    let mut skip = without_read.to_vec();
+    skip.extend(writer.as_ref().map(|(_, db)| *db));
+    report_for(
+        writer.as_ref().map(|(file, _)| file.as_str()),
+        idle_for,
+        &skip,
+    )
 }
 
-fn report_for(file: Option<&str>) -> Report {
-    let trackers: Vec<Arc<Tracker>> = registry()
+fn report_for(file: Option<&str>, idle_for: Duration, skip: &[usize]) -> Report {
+    let trackers: Vec<(usize, Arc<Tracker>)> = registry()
         .lock()
-        .map(|registry| registry.values().cloned().collect())
+        .map(|registry| {
+            registry
+                .iter()
+                .map(|(db, tracker)| (*db, tracker.clone()))
+                .collect()
+        })
         .unwrap_or_default();
     let mut counts = BTreeMap::new();
     let mut open = Vec::new();
-    for tracker in trackers {
+    for (db, tracker) in trackers {
         if file.is_some_and(|file| tracker.file != file) {
             continue;
         }
@@ -271,18 +328,26 @@ fn report_for(file: Option<&str>) -> Report {
         let Ok(opener) = tracker.opener.lock() else {
             continue;
         };
+        let opened_ago = opener.at.map(|at| at.elapsed());
+        let close_refused = tracker.closing.load(std::sync::atomic::Ordering::Relaxed);
+        if !close_refused && (skip.contains(&db) || opened_ago.is_none_or(|ago| ago < idle_for)) {
+            continue;
+        }
         open.push(OpenConnection {
             role: tracker.role,
             opened_by: opener.describe(),
-            opened_ago: opener.at.map(|at| at.elapsed()),
+            opened_ago,
             connected_ago: tracker.connected.elapsed(),
-            close_failed: tracker
-                .close_failed
-                .load(std::sync::atomic::Ordering::Relaxed),
+            close_refused,
         });
     }
-    // Oldest transaction first; connections that never ran one last.
-    open.sort_by_key(|c| std::cmp::Reverse(c.opened_ago));
+    // Refused closes first, then the oldest transaction.
+    open.sort_by_key(|c| {
+        (
+            std::cmp::Reverse(c.close_refused),
+            std::cmp::Reverse(c.opened_ago),
+        )
+    });
     open.truncate(REPORTED);
     Report {
         counts,
@@ -291,7 +356,6 @@ fn report_for(file: Option<&str>) -> Report {
 }
 
 /// Whether a connection is tracked, by raw address.
-#[cfg(test)]
 pub(crate) fn is_tracked(db: usize) -> bool {
     registry()
         .lock()
@@ -337,36 +401,14 @@ unsafe extern "C" fn trace(
             }
         }
         ffi::SQLITE_TRACE_CLOSE => {
-            let db = p.cast::<ffi::sqlite3>();
-            // SAFETY: SQLite fires this before it checks that the close can
-            // proceed. A statement still open makes the close fail
-            // (SQLITE_BUSY) and the connection stay open, so it stays tracked
-            // and `ctx` stays valid. Otherwise the hook is removed first, so
-            // `ctx` is never used after it is released.
+            // SAFETY: `ctx` stays valid until `release` runs, after this.
+            // SQLite fires this before it decides whether the close can
+            // proceed, so only `release` removes the tracker.
             unsafe {
-                let stmt = ffi::sqlite3_next_stmt(db, std::ptr::null_mut());
-                if !stmt.is_null() {
-                    (*tracker)
-                        .close_failed
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    let sql = ffi::sqlite3_sql(stmt);
-                    let sql = if sql.is_null() {
-                        String::new()
-                    } else {
-                        Sql::copy_c(sql.cast::<u8>()).text().into_owned()
-                    };
-                    tracing::warn!(
-                        role = (*tracker).role,
-                        open_statement = %sql,
-                        "an intentd SQLite connection is closing with a statement still open; \
-                         SQLite keeps it open, with any read it holds"
-                    );
-                    return 0;
-                }
-                ffi::sqlite3_trace_v2(db, 0, None, std::ptr::null_mut());
-                drop(Arc::from_raw(tracker));
+                (*tracker)
+                    .closing
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            forget(db);
         }
         _ => {}
     }
