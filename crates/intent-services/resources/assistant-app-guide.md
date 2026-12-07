@@ -833,7 +833,10 @@ disabled when **Enable Remote Access** is off, data is loading, or no running li
 port is available. Explain the required enablement; do not silently change it.
 Turning on **Enable Remote Access** also turns on the Tailcat tunnel and keeps listening on
 loopback only, unless the user chose other networks under **Advanced → Available Networks**
-before; those choices, tunnel included, are kept.
+before; those choices, tunnel included, are kept. On macOS with **Keep hosts in sync between
+machines** enabled, turning on **Enable Remote Access** also publishes this computer to iCloud
+Keychain; under **Advanced**, use **Remove from iCloud Keychain** to unpublish it while keeping
+Remote Access on (older versions may differ; **Re-publish** adds it back).
 For a generation error, inspect the displayed connection/listener error. TLS and
 tunnel switches are not visibility requirements: do not suggest toggling them to
 reveal the controls. Local pairing grants access to that machine; do not offer it
