@@ -1024,13 +1024,16 @@ impl Storage {
         );
         let _homes = self.lock_homes();
         let record = self.record_dir(agent_id);
+        let current_work = self.current_work_best_effort();
         if let Some(home) = read_home(&record, &credential_tag(&self.root), &agent_id.0) {
             remove_dir(&home)?;
             if let Some(tag_dir) = home.parent() {
-                let _ = std::fs::remove_dir(tag_dir);
+                if current_work.as_deref() != Some(tag_dir) {
+                    let _ = std::fs::remove_dir(tag_dir);
+                }
             }
         }
-        if let Some(work) = self.current_work_best_effort() {
+        if let Some(work) = current_work {
             for dir in home_names(&work, agent_id) {
                 if owned_by(&dir, &agent_id.0) {
                     remove_dir(&dir)?;
@@ -1249,23 +1252,30 @@ impl Storage {
         ensure!(valid_id(&home_id.0), "home id is not a safe path component");
         let _homes = self.lock_homes();
         let record = self.home_record_dir(home_id);
+        let current_work = self.current_work_best_effort();
         if let Some(pointed) = read_workspace_home(&record, &credential_tag(&self.root), &home_id.0)
         {
             remove_dir(&pointed)?;
             if let Some(homes_dir) = pointed.parent() {
-                let _ = std::fs::remove_dir(homes_dir);
                 if let Some(tag_dir) = homes_dir.parent() {
-                    let _ = std::fs::remove_dir(tag_dir);
+                    if current_work.as_deref() != Some(tag_dir) {
+                        let _ = std::fs::remove_dir(homes_dir);
+                        let _ = std::fs::remove_dir(tag_dir);
+                    }
                 }
             }
         }
         for work in self.legacy_work_dirs() {
             let legacy = work.join(HOMES).join(&home_id.0);
-            remove_dir(&legacy)?;
-            if let Some(homes_dir) = legacy.parent() {
-                let _ = std::fs::remove_dir(homes_dir);
-                if let Some(tag_dir) = homes_dir.parent() {
-                    let _ = std::fs::remove_dir(tag_dir);
+            if std::fs::symlink_metadata(&legacy).is_ok() {
+                remove_dir(&legacy)?;
+                if current_work.as_deref() != Some(work.as_path()) {
+                    if let Some(homes_dir) = legacy.parent() {
+                        let _ = std::fs::remove_dir(homes_dir);
+                        if let Some(tag_dir) = homes_dir.parent() {
+                            let _ = std::fs::remove_dir(tag_dir);
+                        }
+                    }
                 }
             }
         }

@@ -1698,6 +1698,100 @@ pub(crate) struct DaemonParts<'a> {
     pub routes: Option<Arc<dyn intent_core::machines::MachineRoutesSource>>,
 }
 
+/// Ensure legacy workspace homes under `bases` for every credential under
+/// `executor_dir` are migrated to pointer records or durably retained in
+/// `<root>/legacy-work-bases`. Returns any `(credentialId, base)` pairs whose
+/// fallback retention write also failed (`RetentionFailed`).
+fn migrate_executor_legacy_homes(
+    executor_dir: &std::path::Path,
+    bases: &[PathBuf],
+    extra_by_cred: &HashMap<ExecutorCredentialId, Vec<PathBuf>>,
+) -> HashMap<ExecutorCredentialId, Vec<PathBuf>> {
+    let mut unpersisted: HashMap<ExecutorCredentialId, Vec<PathBuf>> = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(executor_dir) else {
+        return unpersisted;
+    };
+    for entry in entries.filter_map(std::result::Result::ok) {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !storage::valid_id(&name) {
+            continue;
+        }
+        let root = entry.path();
+        let cred_id = ExecutorCredentialId::from(name);
+        let mut cred_bases = bases.to_vec();
+        if let Some(extras) = extra_by_cred.get(&cred_id) {
+            for base in extras {
+                if !cred_bases.contains(base) {
+                    cred_bases.push(base.clone());
+                }
+            }
+        }
+        for base in &cred_bases {
+            if storage::migrate_legacy_homes_in_base(&root, base)
+                == storage::LegacyMigration::RetentionFailed
+            {
+                unpersisted
+                    .entry(cred_id.clone())
+                    .or_default()
+                    .push(base.clone());
+            }
+        }
+    }
+    unpersisted
+}
+
+/// Guard a `remoteAgents.workDir` change: before persisting or adopting a new
+/// work directory, ensure every credential's legacy workspace homes under the
+/// old work directory (and any previously unpersisted bases) are durably
+/// tracked on disk. Fails if any credential still hits `RetentionFailed`.
+fn guard_runner_work_dir_change(
+    executor_dir: &std::path::Path,
+    retained_legacy_bases: &Mutex<HashMap<ExecutorCredentialId, Vec<PathBuf>>>,
+    home: Option<&std::path::Path>,
+    old: &intent_services::SettingsSnapshot,
+    new: &intent_services::SettingsSnapshot,
+) -> intent_core::Result<()> {
+    let old_base = intent_services::try_runner_work_dir(old, home);
+    let new_base = intent_services::resolve_runner_work_dir(new, home)?;
+    if old_base == new_base {
+        return Ok(());
+    }
+    let mut bases = Vec::new();
+    if let Some(base) = home
+        .filter(|h| h.is_absolute())
+        .map(|h| h.join(".intentd").join("w"))
+    {
+        bases.push(base);
+    }
+    if let Some(base) = old_base {
+        if !bases.contains(&base) {
+            bases.push(base);
+        }
+    }
+    let existing = lock(retained_legacy_bases).clone();
+    let unpersisted = migrate_executor_legacy_homes(executor_dir, &bases, &existing);
+    (*lock(retained_legacy_bases)).clone_from(&unpersisted);
+    if let Some((cred, failed_bases)) = unpersisted.iter().next() {
+        let base_list = failed_bases
+            .iter()
+            .map(|b| b.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(intent_core::Error::Internal(format!(
+            "cannot change remoteAgents.workDir while legacy workspace homes for credential {} \
+             under {base_list} cannot be durably tracked; ensure executor metadata storage is \
+             writable and retry",
+            cred.0
+        )));
+    }
+    Ok(())
+}
+
 /// Start the executor service, install it behind the listeners' slot and
 /// report its live state to `executor.list`. A failure leaves the link
 /// refused as disabled and is logged; the daemon keeps running.
@@ -1840,7 +1934,9 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
     *lock(&service.refresher) = Some(refresher);
     // Migrate any pre-pointer workspace homes under the default `~/.intentd/w`
     // and the boot work dir into `<root>/homes/<homeId>/home` pointers before
-    // any live `remoteAgents.workDir` change can strand them.
+    // any live `remoteAgents.workDir` change can strand them, and guard future
+    // `remoteAgents.workDir` changes so `config.toml` is never updated while
+    // any legacy base exists only in memory.
     {
         let executor_dir = parts.data_dir.join(EXECUTOR_DIR);
         let default_base = machine_home()
@@ -1848,10 +1944,6 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
             .map(|h| h.join(".intentd").join("w"));
         let boot_base = (service.deps.work_base)().ok().flatten();
         if let Ok(unpersisted) = tokio::task::spawn_blocking(move || {
-            let mut unpersisted: HashMap<ExecutorCredentialId, Vec<PathBuf>> = HashMap::new();
-            let Ok(entries) = std::fs::read_dir(&executor_dir) else {
-                return unpersisted;
-            };
             let mut bases: Vec<PathBuf> = Vec::new();
             if let Some(base) = default_base {
                 bases.push(base);
@@ -1861,30 +1953,7 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
                     bases.push(base);
                 }
             }
-            for entry in entries.filter_map(std::result::Result::ok) {
-                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    continue;
-                }
-                let Ok(name) = entry.file_name().into_string() else {
-                    continue;
-                };
-                if !storage::valid_id(&name) {
-                    continue;
-                }
-                let root = entry.path();
-                let cred_id = ExecutorCredentialId::from(name);
-                for base in &bases {
-                    if storage::migrate_legacy_homes_in_base(&root, base)
-                        == storage::LegacyMigration::RetentionFailed
-                    {
-                        unpersisted
-                            .entry(cred_id.clone())
-                            .or_default()
-                            .push(base.clone());
-                    }
-                }
-            }
-            unpersisted
+            migrate_executor_legacy_homes(&executor_dir, &bases, &HashMap::new())
         })
         .await
         {
@@ -1892,6 +1961,24 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
                 *lock(&service.retained_legacy_bases) = unpersisted;
             }
         }
+    }
+    {
+        let executor_dir = parts.data_dir.join(EXECUTOR_DIR);
+        let guard_service = Arc::downgrade(&service);
+        let _ = parts
+            .settings
+            .install_runner_work_dir_guard(Arc::new(move |old, new| {
+                let Some(service) = guard_service.upgrade() else {
+                    return Ok(());
+                };
+                guard_runner_work_dir_change(
+                    &executor_dir,
+                    &service.retained_legacy_bases,
+                    machine_home().as_deref(),
+                    old,
+                    new,
+                )
+            }));
     }
     parts.slot.install(service.clone());
     parts.services.attach_executor_liveness(parts.slot.clone());

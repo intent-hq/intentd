@@ -419,8 +419,9 @@ pub use settings::{
     tool_payload_retention_days, workload_memory_ceiling, InMemorySecretStore, SecretStore,
 };
 pub use settings_registry::{
-    resolve_runner_work_dir, try_runner_work_dir, SettingOrigin, SettingsDocumentStore,
-    SettingsRegistry, SettingsSnapshot, SettingsWrite, StoredSettings, WsApiPortPolicy,
+    resolve_runner_work_dir, try_runner_work_dir, RunnerWorkDirChangeGuard, SettingOrigin,
+    SettingsDocumentStore, SettingsRegistry, SettingsSnapshot, SettingsWrite, StoredSettings,
+    WsApiPortPolicy,
 };
 pub(crate) use settings_registry::{SettingsChanged, KNOWN_PATHS};
 

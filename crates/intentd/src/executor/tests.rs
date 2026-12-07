@@ -3053,4 +3053,170 @@ async fn a_remote_launch_carries_the_providers_remote_env() {
     node.stop().await;
 }
 
+#[test]
+fn work_dir_change_refused_while_retention_is_unpersisted_and_recovers_after_restart() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let executor_dir = dir.path().join("executor");
+    let cred_id = "cred-restart-1";
+    let root = executor_dir.join(cred_id);
+    let work_a = dir.path().join("custom-work-a");
+    let work_b = dir.path().join("custom-work-b");
+    let ws_dir = dir.path().join("workspaces");
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let legacy_home = storage::work_dir(&work_a, cred_id)
+        .join("homes")
+        .join("h-restart");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(legacy_home.join("work"))
+        .unwrap();
+    std::fs::write(legacy_home.join("workspace"), "ws-restart").unwrap();
+
+    std::fs::write(
+        &config_path,
+        format!(
+            "[workspace]\nworktreesLocation = \"{}\"\n[remoteAgents]\nworkDir = \"{}\"\n",
+            ws_dir.display(),
+            work_a.display()
+        ),
+    )
+    .unwrap();
+
+    // Make `<root>` read-only so BOTH pointer writes AND `<root>/legacy-work-bases`
+    // fallback retention fail during startup migration.
+    let mut ro = std::fs::metadata(&root).unwrap().permissions();
+    ro.set_mode(0o500);
+    std::fs::set_permissions(&root, ro).unwrap();
+
+    let retained = Arc::new(Mutex::new(super::migrate_executor_legacy_homes(
+        &executor_dir,
+        std::slice::from_ref(&work_a),
+        &HashMap::new(),
+    )));
+    assert!(
+        retained
+            .lock()
+            .unwrap()
+            .contains_key(&ExecutorCredentialId::from(cred_id)),
+        "startup migration must report unpersisted retention failure"
+    );
+
+    let registry = intent_services::SettingsRegistry::load(&config_path).unwrap();
+    {
+        let executor_dir = executor_dir.clone();
+        let retained = retained.clone();
+        let home = dir.path().to_path_buf();
+        registry
+            .install_runner_work_dir_guard(Arc::new(move |old, new| {
+                super::guard_runner_work_dir_change(&executor_dir, &retained, Some(&home), old, new)
+            }))
+            .unwrap();
+    }
+
+    // Both RPC `apply` and external file `reload` must refuse switching away
+    // from `work_a` while legacy retention exists only in memory.
+    let apply_err = registry
+        .apply(&[(
+            "remoteAgents.workDir".to_string(),
+            serde_json::json!(work_b.to_string_lossy()),
+        )])
+        .expect_err("must refuse persisting workDir change before retention is durable");
+    assert!(
+        apply_err.to_string().contains("durably tracked"),
+        "{apply_err}"
+    );
+    let reload_toml = format!(
+        "[workspace]\nworktreesLocation = \"{}\"\n[remoteAgents]\nworkDir = \"{}\"\n",
+        ws_dir.display(),
+        work_b.display()
+    );
+    let reload_err = registry
+        .reload(&reload_toml)
+        .expect_err("must refuse reloading workDir change before retention is durable");
+    assert!(
+        reload_err.to_string().contains("durably tracked"),
+        "{reload_err}"
+    );
+    assert_eq!(
+        registry
+            .snapshot()
+            .effective
+            .remote_agents
+            .work_dir
+            .as_deref(),
+        Some(work_a.to_string_lossy().as_ref())
+    );
+
+    // Simulate daemon restart: drop registry + in-memory map, then recover `<root>`.
+    drop(registry);
+    drop(retained);
+    let mut writable = std::fs::metadata(&root).unwrap().permissions();
+    writable.set_mode(0o700);
+    std::fs::set_permissions(&root, writable).unwrap();
+
+    // After restart, `config.toml` still boots on `work_a`, startup migration
+    // promotes `h-restart` to a durable pointer, and switching to `work_b` succeeds.
+    let restarted_registry = intent_services::SettingsRegistry::load(&config_path).unwrap();
+    assert_eq!(
+        restarted_registry
+            .snapshot()
+            .effective
+            .remote_agents
+            .work_dir
+            .as_deref(),
+        Some(work_a.to_string_lossy().as_ref())
+    );
+    let restarted_retained = Arc::new(Mutex::new(super::migrate_executor_legacy_homes(
+        &executor_dir,
+        std::slice::from_ref(&work_a),
+        &HashMap::new(),
+    )));
+    assert!(restarted_retained.lock().unwrap().is_empty());
+    {
+        let executor_dir = executor_dir.clone();
+        let retained = restarted_retained.clone();
+        let home = dir.path().to_path_buf();
+        restarted_registry
+            .install_runner_work_dir_guard(Arc::new(move |old, new| {
+                super::guard_runner_work_dir_change(&executor_dir, &retained, Some(&home), old, new)
+            }))
+            .unwrap();
+    }
+    restarted_registry
+        .apply(&[(
+            "remoteAgents.workDir".to_string(),
+            serde_json::json!(work_b.to_string_lossy()),
+        )])
+        .expect("switching to work_b succeeds once legacy home is durably tracked");
+
+    // Simulate a second restart on `work_b`: fresh Storage still finds, reuses,
+    // and cleans `h-restart` in `work_a` without creating a duplicate in `work_b`.
+    let storage = storage::Storage::open(&root, None)
+        .unwrap()
+        .with_work_base(Some(&work_b));
+    let hid = intent_core::HomeId::from("h-restart");
+    let wid = intent_core::WorkspaceId::from("ws-restart");
+    assert_eq!(
+        storage.existing_home_worktree(&hid),
+        Some(legacy_home.join("work"))
+    );
+    assert_eq!(storage.home_ids(), vec![(hid.clone(), Some(wid.clone()))]);
+    assert_eq!(storage.home_dir(&wid, &hid).unwrap(), legacy_home);
+    assert!(!storage::work_dir(&work_b, cred_id)
+        .join("homes")
+        .join("h-restart")
+        .exists());
+    storage.remove_home(&hid).unwrap();
+    assert!(!legacy_home.exists());
+}
+
 mod homes;

@@ -2724,7 +2724,10 @@ mod runner_work_dir_guard_tests {
             temp_roots: vec![],
             workspaces: vec![],
             active_workspace_ids: HashSet::new(),
+            active_agent_ids: HashSet::new(),
             active_agent_tmp_dirs: HashSet::new(),
+            agent_id_to_workspace_id: HashMap::new(),
+            agent_tmp_name_to_workspace_id: HashMap::new(),
             policy: StoragePolicy {
                 auto_cleanup_enabled: false,
                 low_space_threshold_gb: 20,
@@ -2751,7 +2754,10 @@ mod runner_work_dir_guard_tests {
             temp_roots: vec![],
             workspaces: vec![archived_ws],
             active_workspace_ids: HashSet::new(),
+            active_agent_ids: HashSet::new(),
             active_agent_tmp_dirs: HashSet::new(),
+            agent_id_to_workspace_id: HashMap::new(),
+            agent_tmp_name_to_workspace_id: HashMap::new(),
             policy: StoragePolicy {
                 auto_cleanup_enabled: false,
                 low_space_threshold_gb: 20,

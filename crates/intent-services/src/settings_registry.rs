@@ -416,9 +416,16 @@ impl SettingsSnapshot {
     }
 }
 
+/// Guard checked before persisting or adopting a `remoteAgents.workDir` change
+/// (used by the executor to ensure legacy workspace homes in the old base are
+/// durably tracked before switching away).
+pub type RunnerWorkDirChangeGuard =
+    Arc<dyn Fn(&SettingsSnapshot, &SettingsSnapshot) -> Result<()> + Send + Sync>;
+
 /// Layered runtime settings store. See the module docs for the full contract.
 pub struct SettingsRegistry {
     repository_gate: OnceLock<GitlabCredentialGate>,
+    runner_work_dir_guard: OnceLock<RunnerWorkDirChangeGuard>,
     #[cfg(test)]
     pub(crate) context_publication_probe: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// The `config.toml` path, or for a store backend a name that is never
@@ -465,6 +472,18 @@ impl SettingsRegistry {
             .map_err(|_| Error::Internal("repository settings boundary already installed".into()))
     }
 
+    /// Install a guard checked before persisting or adopting any change to
+    /// `remoteAgents.workDir` (applied on `settings.update`, `reload`, and `pin`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if a guard was already installed.
+    pub fn install_runner_work_dir_guard(&self, guard: RunnerWorkDirChangeGuard) -> Result<()> {
+        self.runner_work_dir_guard
+            .set(guard)
+            .map_err(|_| Error::Internal("runner workDir guard already installed".into()))
+    }
+
     pub(crate) fn preview(&self, changes: &[(String, Value)]) -> Result<Arc<SettingsSnapshot>> {
         let inner = self.inner.lock().expect("settings registry lock poisoned");
         Self::validate_changes(&inner, changes).map(|(_, _, snapshot)| snapshot)
@@ -493,6 +512,11 @@ impl SettingsRegistry {
         }
         if let Some(gate) = self.repository_gate.get() {
             gate.before_settings_publication(&old, snapshot, write, auth)?;
+        }
+        if old.effective.remote_agents.work_dir != snapshot.effective.remote_agents.work_dir {
+            if let Some(guard) = self.runner_work_dir_guard.get() {
+                guard(&old, snapshot)?;
+            }
         }
         Ok(())
     }
@@ -593,6 +617,7 @@ impl SettingsRegistry {
         let (tx, _rx) = watch::channel(SettingsChanged::default());
         Ok(Self {
             repository_gate: OnceLock::new(),
+            runner_work_dir_guard: OnceLock::new(),
             #[cfg(test)]
             context_publication_probe: Mutex::new(None),
             path,
