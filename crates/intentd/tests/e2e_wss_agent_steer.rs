@@ -1133,8 +1133,8 @@ async fn task_running_before_the_steer_does_not_hold_the_implicit_turn_over_wss(
         "agentInfo": claude_info(),
         "asyncTasks": {
             "spawnOn": "RUN_BG", "command": "npm run dev",
-            "autoCompleteOn": "AUTO_DONE", "completeAfterMs": 12000,
-            "tailText": "TAIL_START serving. ", "tailDelayMs": 4000,
+            "autoCompleteOn": "AUTO_DONE", "completeAfterMs": 14000,
+            "tailText": "TAIL_START serving. ", "tailDelayMs": 6000,
             "tailAfterText": "TAIL_END stopped.",
         },
         "steering": {
