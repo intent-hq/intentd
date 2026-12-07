@@ -30,6 +30,13 @@ const ENSURE_SQL: &str = "INSERT INTO job \
      ON CONFLICT (tenant_id, kind, job_key) DO UPDATE SET period_ms = excluded.period_ms \
      WHERE (job.period_ms IS NULL) = (excluded.period_ms IS NULL)";
 
+/// Schedules the dead one-shot job ($2 kind, $3 key) of tenant $1 again,
+/// attempt 0, due $4 ms from now.
+const REVIVE_SQL: &str = "UPDATE job SET state = 'scheduled', attempt = 0, \
+     due_at = clock_timestamp() + $4::bigint * interval '1 millisecond' \
+     WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND state = 'dead' \
+     AND period_ms IS NULL";
+
 /// Up to $2 scheduled jobs of tenant $1 of kinds $3 that are due, oldest due
 /// first.
 const DUE_SQL: &str = "SELECT kind, job_key, attempt FROM job \
@@ -132,6 +139,21 @@ impl PgStore {
             return Err(shape_changed(seed));
         }
         tx.commit().await.map_err(db)
+    }
+
+    pub async fn revive_dead_job(&self, seed: &JobSeed<'_>) -> Result<bool> {
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        let revived = sqlx::query(REVIVE_SQL)
+            .bind(self.tenant())
+            .bind(seed.kind)
+            .bind(seed.key)
+            .bind(millis(seed.first_delay))
+            .execute(&mut *tx)
+            .await
+            .map_err(internal("revive job"))?
+            .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(revived > 0)
     }
 
     pub async fn due_jobs(&self, kinds: &[&str], limit: u32) -> Result<Vec<DueJob>> {

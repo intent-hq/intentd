@@ -39,7 +39,7 @@ async fn settled() {
 async fn refused_admissions_start_no_loop() {
     let dir = tempfile::tempdir().unwrap();
     let services = composed(&dir).await;
-    tenant::restore_registries(&services, &Fixed(false), &Fixed(false)).await;
+    tenant::restore_registries(&services, &Fixed(false)).await;
     let mut background =
         tenant::start_background(&services, dir.path(), &Fixed(false), &Fixed(false));
     settled().await;
@@ -51,7 +51,7 @@ async fn refused_admissions_start_no_loop() {
 async fn admitted_loops_run_until_stopped() {
     let dir = tempfile::tempdir().unwrap();
     let services = composed(&dir).await;
-    tenant::restore_registries(&services, &Fixed(true), &Fixed(true)).await;
+    tenant::restore_registries(&services, &Fixed(true)).await;
     let mut background =
         tenant::start_background(&services, dir.path(), &Fixed(true), &Fixed(true));
     settled().await;
@@ -128,11 +128,12 @@ fn fast_jobs() -> intent_services::retention::TenantSweepTiming {
 }
 
 /// Both daemons run the same shared jobs: the attachment idempotency
-/// sweep (backend upkeep, so node mode runs it too), the token-usage scan,
-/// the auto-archive and the auto-retire sweeps (orchestration work, which
-/// node mode does not run).
+/// sweep and the primary identity refresh (backend upkeep, so node mode
+/// runs them too), the token-usage scan, the auto-archive and the
+/// auto-retire sweeps (orchestration work, which node mode does not run).
 #[test]
-fn the_shared_jobs_are_the_attachment_sweep_the_scan_auto_archive_and_auto_retire() {
+fn the_shared_jobs_are_the_attachment_sweep_the_identity_refresh_the_scan_auto_archive_and_auto_retire(
+) {
     let timing = intent_services::retention::TenantSweepTiming::default();
     let kinds = |orchestration: bool| -> Vec<String> {
         tenant::shared_jobs(&Fixed(orchestration), &timing)
@@ -144,6 +145,7 @@ fn the_shared_jobs_are_the_attachment_sweep_the_scan_auto_archive_and_auto_retir
         kinds(true),
         [
             intent_services::attachment_idempotency_sweep::ATTACHMENT_IDEMPOTENCY_SWEEP_JOB,
+            intent_services::primary_identity_refresh::PRIMARY_IDENTITY_REFRESH_JOB,
             intent_services::token_usage_scan::TOKEN_USAGE_SCAN_JOB,
             intent_services::auto_archive::AUTO_ARCHIVE_JOB,
             intent_services::auto_retire::AUTO_RETIRE_JOB,
@@ -151,7 +153,10 @@ fn the_shared_jobs_are_the_attachment_sweep_the_scan_auto_archive_and_auto_retir
     );
     assert_eq!(
         kinds(false),
-        [intent_services::attachment_idempotency_sweep::ATTACHMENT_IDEMPOTENCY_SWEEP_JOB]
+        [
+            intent_services::attachment_idempotency_sweep::ATTACHMENT_IDEMPOTENCY_SWEEP_JOB,
+            intent_services::primary_identity_refresh::PRIMARY_IDENTITY_REFRESH_JOB,
+        ]
     );
     let specs: Vec<_> = tenant::shared_jobs(&Fixed(true), &timing)
         .iter()
@@ -161,11 +166,12 @@ fn the_shared_jobs_are_the_attachment_sweep_the_scan_auto_archive_and_auto_retir
         specs[0].period,
         Some(std::time::Duration::from_secs(24 * 3600))
     );
-    assert_eq!(specs[1].period, Some(std::time::Duration::from_secs(300)));
-    assert_eq!(specs[2].period, Some(std::time::Duration::from_secs(3600)));
-    assert_eq!(specs[2].first_delay, std::time::Duration::from_secs(180));
+    assert_eq!(specs[1].period, None, "the identity refresh is one-shot");
+    assert_eq!(specs[2].period, Some(std::time::Duration::from_secs(300)));
     assert_eq!(specs[3].period, Some(std::time::Duration::from_secs(3600)));
-    assert_eq!(specs[3].first_delay, std::time::Duration::from_secs(120));
+    assert_eq!(specs[3].first_delay, std::time::Duration::from_secs(180));
+    assert_eq!(specs[4].period, Some(std::time::Duration::from_secs(3600)));
+    assert_eq!(specs[4].first_delay, std::time::Duration::from_secs(120));
 }
 
 /// The desktop daemon's job runner runs the token-usage scan: a scan job

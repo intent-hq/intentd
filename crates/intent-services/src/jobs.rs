@@ -4,8 +4,10 @@
 //! of the tenant.
 //!
 //! A [`JobHandler`] names its job ([`JobSpec`]) and does one run. The
-//! runner ([`Services::spawn_job_runner`]) seeds every handler's job, then
-//! in each pass:
+//! runner ([`Services::spawn_job_runner`]) seeds every handler's job that
+//! the handler wants on this start ([`JobHandler::wanted`]), first reviving
+//! a dead one-shot job whose spec asks for it ([`JobSpec::revive_dead`]),
+//! then in each pass:
 //!
 //! 1. reads the due jobs of its kinds, the oldest due first (due rows of
 //!    other kinds, such as a retired kind, never fill the list);
@@ -97,6 +99,9 @@ pub const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(5);
 /// One run of a job: its result is the next delay.
 pub type JobFuture = Pin<Box<dyn Future<Output = Result<JobNext>> + Send>>;
 
+/// Whether a runner seeds and runs a handler's job ([`JobHandler::wanted`]).
+pub type WantedFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+
 /// The job a handler runs. A (`kind`, `key`) keeps its one-shot or periodic
 /// shape for good; a job whose shape changes takes a new kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +125,11 @@ pub struct JobSpec {
     pub max_attempts: u32,
     /// Input for the run (JSON), kept from the first seed.
     pub payload: Option<String>,
+    /// Whether each runner start revives the job when it is dead
+    /// ([`intent_store::Store::revive_dead_job`]): scheduled again after
+    /// `first_delay`, with `max_attempts` fresh attempts. Without it a dead
+    /// one-shot job stays dead. A periodic job is never dead.
+    pub revive_dead: bool,
 }
 
 impl JobSpec {
@@ -135,7 +145,8 @@ impl JobSpec {
     /// A one-shot job (`kind`, `key`), due at once. A runner seeds its
     /// handlers' jobs each time it starts, so a handler's one-shot job runs
     /// once per runner start (its row goes on success); a dead one stays
-    /// dead.
+    /// dead unless [`Self::with_revive_dead`]. A start while the row is
+    /// still pending keeps it as is (its due time and attempts).
     #[must_use]
     pub fn one_shot(kind: &str, key: &str) -> Self {
         Self {
@@ -146,6 +157,7 @@ impl JobSpec {
             lease_ttl: DEFAULT_LEASE_TTL,
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             payload: None,
+            revive_dead: false,
         }
     }
 
@@ -170,6 +182,14 @@ impl JobSpec {
     #[must_use]
     pub fn with_payload(mut self, payload: impl Into<String>) -> Self {
         self.payload = Some(payload.into());
+        self
+    }
+
+    /// Each runner start revives the job when it is dead; see
+    /// [`Self::revive_dead`].
+    #[must_use]
+    pub fn with_revive_dead(mut self) -> Self {
+        self.revive_dead = true;
         self
     }
 
@@ -230,6 +250,14 @@ impl JobContext {
 pub trait JobHandler: Send + Sync + 'static {
     /// The job this handler runs; read once, when the runner starts.
     fn spec(&self) -> JobSpec;
+
+    /// Whether this runner seeds and runs the job; asked once per runner
+    /// start, before the seed. `false` leaves the kind out of this runner:
+    /// no row is written and an existing row is left as it is. Every job
+    /// is wanted unless its handler says otherwise.
+    fn wanted(&self, _services: &Services) -> WantedFuture {
+        Box::pin(std::future::ready(true))
+    }
 
     /// One run.
     fn run(&self, ctx: JobContext) -> JobFuture;

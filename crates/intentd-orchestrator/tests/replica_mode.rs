@@ -204,7 +204,7 @@ async fn owner_starters_do_nothing_on_a_replica() {
     let services = served.services();
     let state = services.replica().unwrap().clone();
 
-    intent_app::tenant::restore_registries(services, &Open, &Open).await;
+    intent_app::tenant::restore_registries(services, &Open).await;
     assert_eq!(state.refused_starts(), 1);
     let background = intent_app::tenant::start_background(services, dir.path(), &Open, &Open);
     assert_eq!(background.loops_running(), 0);

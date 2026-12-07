@@ -308,6 +308,7 @@ mod pr_monitor;
 mod pr_ops;
 mod pr_overlap;
 pub mod presence;
+pub mod primary_identity_refresh;
 mod primitive_ops;
 mod principal_ops;
 mod profile_activation;
