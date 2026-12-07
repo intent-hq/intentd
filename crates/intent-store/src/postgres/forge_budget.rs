@@ -123,6 +123,9 @@ impl PgStore {
                 .await
                 .map_err(internal("forge budget write"))?;
         }
+        if let Some(sync) = op.monitor_sync(key, &answer) {
+            super::pr_monitors::sync_monitor_pause_on(&mut tx, self.tenant(), &sync).await?;
+        }
         tx.commit().await.map_err(db)?;
         Ok(answer)
     }

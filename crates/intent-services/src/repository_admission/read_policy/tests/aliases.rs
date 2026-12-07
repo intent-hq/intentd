@@ -493,7 +493,12 @@ async fn partial_quota_is_identical_for_both_aliases_without_legacy_pause_or_fal
         assert_eq!(first["availability"]["checks"], "available");
         assert_eq!(first["availability"]["discussions"], "rate-limited");
         assert!(first.get("pausedUntil").is_none());
-        assert!(f.auth.service.sweep_rate_limit_paused_until().is_none());
+        assert!(f
+            .auth
+            .service
+            .sweep_rate_limit_paused_until()
+            .await
+            .is_none());
         // Reusing a partial observation is not authorized by spelling. Both
         // retries retain the actual existing backoff result without another HTTP read.
         let errors = value["errors"].as_array().unwrap();

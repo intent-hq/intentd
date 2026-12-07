@@ -419,6 +419,51 @@ pub(crate) enum BudgetOp<'a> {
         policy: &'a ForgeBudgetPolicy,
         probe: &'a ForgeProbe,
     },
+    /// Answers whether no pause is in force; changes nothing. Its follow-up
+    /// strips every PR monitor pause annotation when the bucket is open.
+    ClearIfOpen,
+    /// Test seam: ends the pause as if its deadline passed, and/or forgets
+    /// the probe and its claim.
+    #[cfg(any(test, feature = "test-support"))]
+    Expire {
+        pause: bool,
+        probe: bool,
+    },
+}
+
+/// The PR monitors' pause annotation write that follows a transition in the
+/// same transaction, so the rows always match the row that holds the pause:
+/// a pause opened or extended stamps its deadline, a lift clears the
+/// deadline it lifted, and an open bucket clears every annotation. Holding
+/// the row lock through the annotation write orders it against every other
+/// process's pause or lift (the process-local reconcile lock did this
+/// before, intent-hq/intentd#1945).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MonitorPauseSync {
+    /// [`Store::annotate_active_pr_monitors_pause`] with this annotation.
+    Stamp(String),
+    /// [`Store::clear_active_pr_monitors_pause`] with this lifted
+    /// annotation (`None`: every annotation).
+    Clear(Option<String>),
+}
+
+/// The pause deadline `until_ms` (Unix milliseconds) as RFC 3339 in whole
+/// seconds, the `pausedUntil` value every surface names.
+#[must_use]
+pub fn forge_pause_deadline_rfc3339(until_ms: i64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(until_ms.div_euclid(1000))
+        .ok()
+        .and_then(|at| {
+            at.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_default()
+}
+
+/// Only the legacy GitHub monitors carry the pause annotation, and they poll
+/// the GitHub budget.
+fn annotates_monitors(key: &str) -> bool {
+    key.starts_with("github:")
 }
 
 /// What a [`BudgetOp`] answered.
@@ -459,6 +504,50 @@ impl BudgetOp<'_> {
                 rules::record_probe(row, policy, now, probe);
                 BudgetAnswer::Settled
             }
+            Self::ClearIfOpen => {
+                BudgetAnswer::Flag(row.paused_until_ms.is_none_or(|until| until <= now))
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Expire { pause, probe } => {
+                if *pause {
+                    row.paused_until_ms = None;
+                    row.pause_early_lift = true;
+                }
+                if *probe {
+                    row.probed_at_ms = None;
+                    row.probe_claimed_at_ms = None;
+                    row.probe_remaining = None;
+                    row.probe_limit = None;
+                    row.probe_reset_at_ms = None;
+                }
+                BudgetAnswer::Settled
+            }
+        }
+    }
+
+    /// The annotation write that must follow `answer` in the same
+    /// transaction, if any.
+    pub(crate) fn monitor_sync(
+        &self,
+        key: &str,
+        answer: &BudgetAnswer,
+    ) -> Option<MonitorPauseSync> {
+        if !annotates_monitors(key) {
+            return None;
+        }
+        let annotation =
+            |until_ms| crate::pr_monitor_pause_error(Some(&forge_pause_deadline_rfc3339(until_ms)));
+        match (self, answer) {
+            (Self::Pause { .. }, BudgetAnswer::Pause(change))
+                if change.opened || change.extended =>
+            {
+                Some(MonitorPauseSync::Stamp(annotation(change.paused_until_ms)))
+            }
+            (Self::Lift { expected_until_ms }, BudgetAnswer::Flag(true)) => Some(
+                MonitorPauseSync::Clear(Some(annotation(*expected_until_ms))),
+            ),
+            (Self::ClearIfOpen, BudgetAnswer::Flag(true)) => Some(MonitorPauseSync::Clear(None)),
+            _ => None,
         }
     }
 }
@@ -560,7 +649,10 @@ impl Store {
     /// [`FORGE_BUDGET_MAX_PAUSE`]) after a rate-limited call, or extends the
     /// pause in force (never earlier).
     /// `early_lift: false` keeps the whole window even if a probe recovers;
-    /// an extension can clear the early lift but not set it.
+    /// an extension can clear the early lift but not set it. On a GitHub
+    /// key, a pause opened or extended stamps its deadline on every active
+    /// PR monitor ([`Store::annotate_active_pr_monitors_pause`]) in the same
+    /// transaction.
     ///
     /// # Errors
     ///
@@ -589,7 +681,9 @@ impl Store {
     /// Lifts the pause of forge budget `key` before its deadline: `true`
     /// when the pause in force is still `expected_until_ms` (the deadline
     /// the caller read) and allows an early lift. A pause extended or
-    /// reopened since the read stays.
+    /// reopened since the read stays. On a GitHub key, a lift clears the
+    /// lifted deadline from the PR monitors
+    /// ([`Store::clear_active_pr_monitors_pause`]) in the same transaction.
     ///
     /// # Errors
     ///
@@ -645,6 +739,42 @@ impl Store {
             BudgetAnswer::Settled => Ok(()),
             _ => Err(unexpected("record probe")),
         }
+    }
+
+    /// Strips every PR monitor pause annotation when forge budget `key` has
+    /// no pause in force (a GitHub key; a restart may find rows naming a
+    /// pause that was lifted or never recorded). `true` when the bucket is
+    /// open. The check and the clear share the row lock, so a pause another
+    /// process opens meanwhile keeps its stamp.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::take_forge_budget`].
+    pub async fn clear_pr_monitor_pauses_if_forge_open(&self, key: &str) -> Result<bool> {
+        match self.forge_budget_write(key, BudgetOp::ClearIfOpen).await? {
+            BudgetAnswer::Flag(open) => Ok(open),
+            _ => Err(unexpected("clear if open")),
+        }
+    }
+
+    /// Test seam: ends forge budget `key`'s pause as if its deadline passed
+    /// (no annotation write, as a natural expiry), and/or forgets its probe
+    /// and the probe claim.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::take_forge_budget`].
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn expire_forge_budget_state(
+        &self,
+        key: &str,
+        pause: bool,
+        probe: bool,
+    ) -> Result<()> {
+        self.forge_budget_write(key, BudgetOp::Expire { pause, probe })
+            .await
+            .map(|_| ())
     }
 
     /// Forge budget `key`'s row, `None` before its first write. A read.
@@ -728,6 +858,9 @@ impl crate::SqliteStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(internal("forge budget write"))?;
+            }
+            if let Some(sync) = op.monitor_sync(key, &answer) {
+                crate::pr_monitor_repo::sqlite_sync_monitor_pause(&mut tx, &sync).await?;
             }
             tx.commit().await.map_err(internal("forge budget commit"))?;
             Ok(answer)

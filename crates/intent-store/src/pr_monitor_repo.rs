@@ -987,6 +987,37 @@ static CLEAR_ACTIVE_PR_MONITORS_PAUSE_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// Runs a forge budget transition's annotation write
+/// ([`crate::forge_budget_repo::MonitorPauseSync`]) inside its transaction.
+pub(crate) async fn sqlite_sync_monitor_pause(
+    conn: &mut sqlx::SqliteConnection,
+    sync: &crate::forge_budget_repo::MonitorPauseSync,
+) -> Result<u64> {
+    use crate::forge_budget_repo::MonitorPauseSync;
+    let res = match sync {
+        MonitorPauseSync::Stamp(pause) => {
+            sqlx::query(sqlx::AssertSqlSafe(
+                ANNOTATE_ACTIVE_PR_MONITORS_PAUSE_SQL.as_str(),
+            ))
+            .bind(pause)
+            .bind(PR_MONITOR_PAUSE_MARKER)
+            .execute(&mut *conn)
+            .await
+        }
+        MonitorPauseSync::Clear(lifted) => {
+            sqlx::query(sqlx::AssertSqlSafe(
+                CLEAR_ACTIVE_PR_MONITORS_PAUSE_SQL.as_str(),
+            ))
+            .bind(PR_MONITOR_PAUSE_MARKER)
+            .bind(lifted.as_deref())
+            .execute(&mut *conn)
+            .await
+        }
+    }
+    .map_err(|e| intent_core::Error::Internal(format!("sync pr monitor pause failed: {e}")))?;
+    Ok(res.rows_affected())
+}
+
 /// The narrow projection of one non-cancelled monitor row consumed by the
 /// `workspace.list` / `workspace.subscribe` seq-0 PR merge: the identity /
 /// lifecycle columns plus the handful of scalar fields the list decoration

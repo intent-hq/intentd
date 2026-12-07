@@ -450,6 +450,7 @@ async fn qualified_scheduler_quota_pause_does_not_busy_poll_or_pause_github() {
         .auth
         .service
         .sweep_rate_limit_paused_until()
+        .await
         .is_none());
     fixture.auth.service.poll_pr_monitors().await;
     assert_eq!(provider.count(), paused);

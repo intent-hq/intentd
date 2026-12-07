@@ -18,23 +18,31 @@
 //!   [`REPOSITORY_LIST_COST`].
 //! - On-demand (user) forge calls take no tokens. The probe's `remaining`
 //!   counts them, so the refill slows when users spend quota.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the background forge jobs take from the budget once they move to it"
-    )
-)]
+//! - **Pause.** A rate-limited background call closes the bucket
+//!   ([`Services::pause_sweeps_for_rate_limit`]) for every process of the
+//!   tenant, and a recovered quota probe reopens it early
+//!   ([`Services::maybe_lift_rate_limit_pause`]). The PR monitors' pause
+//!   annotation is written in the same transaction as the pause or lift.
 
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
 use intent_core::config::{
     MAX_PR_MONITOR_HOURLY_REQUEST_BUDGET, MAX_PR_MONITOR_QUOTA_SHARE_PERCENT,
     MIN_PR_MONITOR_HOURLY_REQUEST_BUDGET, MIN_PR_MONITOR_QUOTA_SHARE_PERCENT,
 };
-use intent_store::ForgeBudgetPolicy;
+use intent_sourcecontrol::{RateLimitStatus, SourceControl};
+use intent_store::{ForgeBudgetPolicy, ForgeBudgetStatus, ForgeGrant, ForgeProbe};
 
-use crate::Services;
+use crate::{rate_limit, Services};
+
+/// The GitHub API the background sweeps call when no base URI is set.
+const DEFAULT_GITHUB_API: &str = "https://api.github.com";
+
+/// How long a background job waits when the budget cannot be read or
+/// written (the store is unavailable, or this process lost the tenant).
+const FORGE_BUDGET_UNAVAILABLE_WAIT: Duration = Duration::from_secs(60);
 
 /// The smallest bucket: enough for a repository list plus a few polls.
 pub(crate) const FORGE_BUDGET_MIN_CAPACITY: u64 = 50;
@@ -51,11 +59,18 @@ pub(crate) const PR_MONITOR_POLL_COST: u64 = crate::pr_monitor::PR_MONITOR_REQUE
 pub(crate) const WORKSPACE_REFRESH_COST: u64 = 4;
 pub(crate) const ROOT_REFRESH_COST: u64 = 4;
 
+/// One background PR record read (the record, plus retry and redirect hops).
+pub(crate) const RECORD_READ_COST: u64 = 4;
+
 /// A capped repository-wide PR list (every page).
 pub(crate) const REPOSITORY_LIST_COST: u64 = crate::pr_discovery::LIST_RESERVATION as u64;
 
 /// The cost of refreshing a workspace with `roots_with_pr` git roots that
 /// carry a PR.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the PR refresh job reserves it (slice 3b)")
+)]
 pub(crate) fn workspace_refresh_cost(roots_with_pr: usize) -> u64 {
     let roots = u64::try_from(roots_with_pr).unwrap_or(u64::MAX);
     WORKSPACE_REFRESH_COST.saturating_add(roots.saturating_mul(ROOT_REFRESH_COST))
@@ -99,6 +114,32 @@ pub(crate) fn forge_budget_policy(rate_per_hour: u64, share_percent: u64) -> For
     }
 }
 
+/// The answer to a background job's take ([`Services::take_sweep_budget`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SweepBudget {
+    /// The cost was reserved; settle it with the counted requests.
+    Granted,
+    /// Too few tokens (or the budget is unavailable): make no forge call
+    /// and come back after this long. Not a failure.
+    Wait(Duration),
+    /// The rate-limit pause is in force for this much longer.
+    Paused(Duration),
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn status_from_probe(probe: ForgeProbe) -> Option<RateLimitStatus> {
+    (probe != ForgeProbe::default()).then_some(RateLimitStatus {
+        reset_at: probe.reset_at,
+        remaining: probe.remaining,
+        limit: probe.limit,
+    })
+}
+
 impl Services {
     /// The forge budget policy from the live settings
     /// (`prMonitor.hourlyRequestBudget`, `prMonitor.quotaSharePercent`).
@@ -108,6 +149,423 @@ impl Services {
             self.pr_monitor_quota_share_percent(),
         )
     }
+
+    /// The budget the background sweeps draw from: the configured GitHub
+    /// instance, the one the sweeps' source control calls.
+    pub(crate) fn sweep_forge_key(&self) -> String {
+        forge_budget_key(
+            "github",
+            self.github_api_base_uri
+                .as_deref()
+                .unwrap_or(DEFAULT_GITHUB_API),
+        )
+    }
+
+    fn note_forge_pause(&self, paused_until_ms: Option<i64>) {
+        self.forge_pause_seen
+            .store(paused_until_ms.unwrap_or(0), Ordering::SeqCst);
+    }
+
+    /// Whether the last pause this process saw on the budget row is still
+    /// in force: the synchronous check a running background read makes
+    /// before each HTTP attempt. Every run starts with a take, which
+    /// reads the row itself.
+    pub(crate) fn forge_pause_seen_in_force(&self) -> bool {
+        self.forge_pause_seen.load(Ordering::SeqCst) > now_ms()
+    }
+
+    /// The sweep budget row, `None` before its first write or when the
+    /// store cannot be read (logged; a take then decides).
+    async fn sweep_forge_status(&self) -> Option<ForgeBudgetStatus> {
+        match self
+            .store
+            .forge_budget_status(&self.sweep_forge_key())
+            .await
+        {
+            Ok(status) => {
+                self.note_forge_pause(status.and_then(|s| s.paused_until_ms));
+                status
+            }
+            Err(error) => {
+                tracing::debug!(%error, "forge budget: reading the pause failed");
+                None
+            }
+        }
+    }
+
+    /// True while the forge rate-limit pause on the sweep budget is in
+    /// force (monorepo#2961), whichever process opened it: forge-touching
+    /// background work is skipped, silently — the one WARN for the window
+    /// was logged when the pause opened.
+    pub(crate) async fn sweeps_rate_limited(&self) -> bool {
+        self.sweep_forge_status()
+            .await
+            .and_then(|s| s.paused_for())
+            .is_some()
+    }
+
+    /// How long the pause is still in force, `None` while it is open.
+    pub(crate) async fn sweep_rate_limit_remaining(&self) -> Option<Duration> {
+        self.sweep_forge_status().await.and_then(|s| s.paused_for())
+    }
+
+    /// The RFC 3339 (whole-second) deadline of the pause in force, or
+    /// `None` while it is open — the `pausedUntil` value the PR-monitor
+    /// surfaces carry so a checklist can be labelled stale.
+    pub(crate) async fn sweep_rate_limit_paused_until(&self) -> Option<String> {
+        let status = self.sweep_forge_status().await?;
+        status.paused_for()?;
+        status
+            .paused_until_ms
+            .map(intent_store::forge_pause_deadline_rfc3339)
+    }
+
+    /// The pause annotation a PR monitor carries as `lastError` while the
+    /// pause is in force, naming its deadline: the error a rate-limited
+    /// fetch resolves to. It is never the annotation a write-back lands —
+    /// the store keeps the row's own (`PrMonitorPollUpdate::last_error`);
+    /// the rows are stamped and cleared only with the pause and lift writes.
+    pub(crate) async fn rate_limit_pause_error(&self) -> String {
+        rate_limit::pause_error(self.sweep_rate_limit_paused_until().await.as_deref())
+    }
+
+    /// Takes `cost` tokens from the sweep budget before a background forge
+    /// run. A store failure answers [`SweepBudget::Wait`]: without the
+    /// budget no background call is made.
+    pub(crate) async fn take_sweep_budget(&self, cost: u64) -> SweepBudget {
+        let policy = self.forge_budget_policy();
+        match self
+            .store
+            .take_forge_budget(&self.sweep_forge_key(), cost, &policy)
+            .await
+        {
+            Ok(ForgeGrant::Granted { .. }) => {
+                self.note_forge_pause(None);
+                SweepBudget::Granted
+            }
+            Ok(ForgeGrant::Wait(wait)) => {
+                self.note_forge_pause(None);
+                SweepBudget::Wait(wait)
+            }
+            Ok(ForgeGrant::Paused(left)) => {
+                self.note_forge_pause(Some(
+                    now_ms().saturating_add(i64::try_from(left.as_millis()).unwrap_or(i64::MAX)),
+                ));
+                SweepBudget::Paused(left)
+            }
+            Err(error) => {
+                tracing::debug!(%error, "forge budget: take failed; deferring the background call");
+                SweepBudget::Wait(FORGE_BUDGET_UNAVAILABLE_WAIT)
+            }
+        }
+    }
+
+    /// Settles a granted take once the run counted its HTTP attempts.
+    pub(crate) async fn settle_sweep_budget(&self, reserved: u64, used: u64) {
+        let policy = self.forge_budget_policy();
+        if let Err(error) = self
+            .store
+            .settle_forge_budget(&self.sweep_forge_key(), reserved, used, &policy)
+            .await
+        {
+            tracing::debug!(%error, reserved, used, "forge budget: settle failed");
+        }
+    }
+
+    /// The forge's quota, probed at most once per provider interval across
+    /// every process of the tenant: the process that claims the probe asks
+    /// the forge and records the result; the others reuse the recorded
+    /// result while it is younger than the interval. A claim whose probe
+    /// is in flight (or whose claimant died) reads as no evidence until the
+    /// interval ends.
+    pub(crate) async fn forge_quota_probe(
+        &self,
+        sc: &dyn SourceControl,
+    ) -> Option<RateLimitStatus> {
+        let key = self.sweep_forge_key();
+        let interval = sc.rate_limit_probe_interval();
+        match self.store.claim_forge_probe(&key, interval).await {
+            Ok(true) => {
+                let status = match sc.rate_limit_status().await {
+                    Ok(status) => Some(status),
+                    Err(error) => {
+                        tracing::debug!(%error, "forge quota probe failed; quota remains unknown");
+                        None
+                    }
+                };
+                let probe = status.map_or_else(ForgeProbe::default, |s| ForgeProbe {
+                    remaining: s.remaining,
+                    limit: s.limit,
+                    reset_at: s.reset_at,
+                });
+                if let Err(error) = self
+                    .store
+                    .record_forge_probe(&key, &probe, &self.forge_budget_policy())
+                    .await
+                {
+                    tracing::debug!(%error, "forge budget: recording the quota probe failed");
+                }
+                status
+            }
+            Ok(false) => {
+                let status = self.store.forge_budget_status(&key).await.ok().flatten()?;
+                let probed = status.probed_at_ms?;
+                let age = u64::try_from(status.now_ms.saturating_sub(probed)).unwrap_or(0);
+                (Duration::from_millis(age) < interval)
+                    .then(|| status_from_probe(status.probe))
+                    .flatten()
+            }
+            Err(error) => {
+                tracing::debug!(%error, "forge budget: claiming the quota probe failed");
+                None
+            }
+        }
+    }
+
+    /// A background forge call failed with `Error::RateLimited`: close the
+    /// sweep budget for every process of the tenant until the quota window
+    /// resets — the forge-reported reset plus a margin, clamped, else a
+    /// fixed fallback ([`rate_limit::pause_duration`]). Exactly one WARN
+    /// per pause window (the call that opened it); a repeat trigger
+    /// extends the deadline silently. Opening or extending the pause stamps
+    /// the deadline on every active PR monitor's `lastError` in the same
+    /// transaction (`Store::pause_forge_budget`), so a monitor whose
+    /// checklist goes stale says so; the stamp leaves the rows'
+    /// concurrency token alone and the first successful post-pause poll
+    /// clears it. The probe runs before the write, never under it.
+    pub(crate) async fn pause_sweeps_for_rate_limit(
+        &self,
+        sc: &Arc<dyn SourceControl>,
+        detail: &str,
+    ) {
+        let status = self.forge_quota_probe(sc.as_ref()).await;
+        // A rejection followed by already-healthy counters is contradictory
+        // evidence, not recovery (secondary limits and unmeasured resources
+        // also look this way). Keep a bounded fallback pause; those same
+        // counters cannot lift it early.
+        let allow_early_lift =
+            !status.is_some_and(|s| rate_limit::quota_recovered(s.remaining, s.limit));
+        let reset_unix = status.filter(|_| allow_early_lift).and_then(|s| s.reset_at);
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let pause = rate_limit::pause_duration(reset_unix, now_unix);
+        match self
+            .store
+            .pause_forge_budget(&self.sweep_forge_key(), pause, allow_early_lift)
+            .await
+        {
+            Ok(change) => {
+                self.note_forge_pause(Some(change.paused_until_ms));
+                if change.opened {
+                    tracing::warn!(
+                        pause_secs = pause.as_secs(),
+                        reset_unix,
+                        detail,
+                        "forge rate limit hit: pausing pr refresh, git root + pr monitor sweeps \
+                         for every process"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(
+                %error,
+                detail,
+                "forge rate limit hit: recording the pause failed"
+            ),
+        }
+    }
+
+    /// While the pause in force allows an early lift, consult the shared
+    /// quota probe and lift it once the PR-read quota recovered
+    /// ([`rate_limit::quota_recovered`]: a reported `remaining` at or above
+    /// `max(500, 10% of limit)`), instead of sitting out the full `reset +
+    /// margin` window. A probe failure, a host without the signal, or a
+    /// quota still below the floor keeps the deadline.
+    ///
+    /// Returns the probe's status when this call lifted the pause (so the
+    /// caller can plan its cadence on it without a second probe) and `None`
+    /// otherwise. The lift is a compare-and-set on the deadline read before
+    /// the probe, so a pause another process extended or reopened meanwhile
+    /// stays; it clears that deadline's annotation from the PR monitors in
+    /// the same transaction (`Store::lift_forge_budget_pause`), so a newer
+    /// pause's stamp is never erased.
+    pub(crate) async fn maybe_lift_rate_limit_pause(
+        &self,
+        sc: &Arc<dyn SourceControl>,
+    ) -> Option<RateLimitStatus> {
+        let read = self.sweep_forge_status().await?;
+        read.paused_for()?;
+        let until_ms = read.paused_until_ms?;
+        if !read.pause_early_lift {
+            return None;
+        }
+        let status = self.forge_quota_probe(sc.as_ref()).await?;
+        if !rate_limit::quota_recovered(status.remaining, status.limit) {
+            tracing::debug!(
+                remaining = status.remaining,
+                limit = status.limit,
+                until_ms,
+                "forge rate limit pause: quota not recovered; keeping the deadline"
+            );
+            return None;
+        }
+        match self
+            .store
+            .lift_forge_budget_pause(&self.sweep_forge_key(), until_ms)
+            .await
+        {
+            Ok(true) => {
+                self.note_forge_pause(None);
+                tracing::info!(
+                    remaining = status.remaining,
+                    limit = status.limit,
+                    until_ms,
+                    "forge quota recovered: lifting the sweep rate-limit pause early"
+                );
+                Some(status)
+            }
+            Ok(false) => {
+                tracing::debug!(
+                    until_ms,
+                    "forge rate limit pause: the window moved during the probe; not lifting"
+                );
+                None
+            }
+            Err(error) => {
+                tracing::debug!(%error, "forge rate limit pause: lifting failed");
+                None
+            }
+        }
+    }
+
+    /// Strips the pause annotation from every active PR monitor when the
+    /// sweep budget has no pause in force — a restart can find rows naming
+    /// a pause that was lifted, or a deadline from before the budget kept
+    /// the pause. The check and the clear share the budget row's lock, so a
+    /// pause another process opens meanwhile keeps its stamp. Fail-soft: the
+    /// first successful poll after the deadline clears each row anyway.
+    pub(crate) async fn clear_pr_monitor_pauses_if_forge_open(&self) {
+        match self
+            .store
+            .clear_pr_monitor_pauses_if_forge_open(&self.sweep_forge_key())
+            .await
+        {
+            Ok(open) => tracing::debug!(
+                open,
+                "forge rate limit pause: boot reconcile of pr monitors"
+            ),
+            Err(error) => tracing::warn!(
+                %error,
+                "forge rate limit pause: failed to reconcile the pause on active pr monitors"
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Services {
+    /// Test seam: spends the sweep budget down to its floor, so every take
+    /// waits for minutes (the default rate refills a token in seconds).
+    pub(crate) async fn exhaust_forge_budget(&self) {
+        let policy = self.forge_budget_policy();
+        let key = self.sweep_forge_key();
+        // Create and refill the row first (a new row's first take refills it
+        // from the epoch), then an overrun charge takes it to `-capacity`.
+        self.store
+            .take_forge_budget(&key, 1, &policy)
+            .await
+            .expect("take from the forge budget");
+        self.store
+            .settle_forge_budget(&key, 0, policy.capacity.saturating_mul(2), &policy)
+            .await
+            .expect("charge the forge budget");
+        assert!(
+            matches!(
+                self.store.take_forge_budget(&key, 1, &policy).await,
+                Ok(ForgeGrant::Wait(_))
+            ),
+            "the forge budget ran dry"
+        );
+    }
+
+    /// Test seam: opens (or extends) the pause as a rate-limited call of
+    /// this process would, without the probe.
+    pub(crate) async fn pause_forge_budget_for(
+        &self,
+        pause: Duration,
+        early_lift: bool,
+    ) -> intent_store::ForgePauseChange {
+        let change = self
+            .store
+            .pause_forge_budget(&self.sweep_forge_key(), pause, early_lift)
+            .await
+            .expect("pause the forge budget");
+        self.note_forge_pause(Some(change.paused_until_ms));
+        change
+    }
+
+    /// Test seam: the pause deadline elapses now (no annotation write, as a
+    /// natural expiry).
+    pub(crate) async fn expire_forge_pause(&self) {
+        self.store
+            .expire_forge_budget_state(&self.sweep_forge_key(), true, false)
+            .await
+            .expect("expire the forge pause");
+        self.note_forge_pause(None);
+    }
+
+    /// Test seam: the next probe is due now.
+    pub(crate) async fn expire_forge_probe(&self) {
+        self.store
+            .expire_forge_budget_state(&self.sweep_forge_key(), false, true)
+            .await
+            .expect("expire the forge probe");
+    }
+}
+
+/// A budget edit made by another process (test seam).
+#[cfg(test)]
+pub(crate) enum OtherProcessBudgetEdit {
+    /// A rate-limited call opens (or extends) the pause.
+    Pause(Duration),
+    /// The pause deadline elapses.
+    EndPause,
+}
+
+/// Test seam: another process edits the budget row of the database at
+/// `db` — its own store handle on its own runtime thread — while the caller
+/// blocks, e.g. inside a synchronous forge hook.
+#[cfg(test)]
+pub(crate) fn edit_forge_budget_from_another_process(
+    db: &std::path::Path,
+    key: &str,
+    edit: OtherProcessBudgetEdit,
+) {
+    let db = db.to_path_buf();
+    let key = key.to_string();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let store = intent_store::Store::open(&db).await.expect("open store");
+            match edit {
+                OtherProcessBudgetEdit::Pause(pause) => {
+                    store
+                        .pause_forge_budget(&key, pause, true)
+                        .await
+                        .expect("pause");
+                }
+                OtherProcessBudgetEdit::EndPause => store
+                    .expire_forge_budget_state(&key, true, false)
+                    .await
+                    .expect("end the pause"),
+            }
+        });
+    })
+    .join()
+    .expect("the other process's edit");
 }
 
 #[cfg(test)]

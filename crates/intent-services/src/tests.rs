@@ -19193,17 +19193,25 @@ pub(crate) mod pr {
     #[intent_test_macros::daemon_test]
     async fn state_snapshot_paused_until_reflects_the_gate_after_the_forge_reads() {
         let forge = Arc::new(StubForge::default());
-        let (_t, svc, ws) = setup_with_shared(forge.clone(), true).await;
+        let (t, svc, ws) = setup_with_shared(forge.clone(), true).await;
+        let (db, key) = (t.path.clone(), svc.sweep_forge_key());
 
         // Gate open at the start, paused by the last forge read.
-        let gate = (*svc.sweep_rate_limit).clone();
+        let (db1, key1) = (db.clone(), key.clone());
         *forge.on_list_comments.lock().unwrap() = Some(Box::new(move || {
-            assert!(gate.pause_for(std::time::Duration::from_secs(3600), true));
+            crate::forge_budget::edit_forge_budget_from_another_process(
+                &db1,
+                &key1,
+                crate::forge_budget::OtherProcessBudgetEdit::Pause(std::time::Duration::from_secs(
+                    3600,
+                )),
+            );
         }));
         let _git = snapshot_git_root(&svc, &ws).await;
         let v = svc.pr_state(ws.clone(), 42, None).await.expect("snapshot");
         let until = svc
             .sweep_rate_limit_paused_until()
+            .await
             .expect("the read left the gate paused");
         assert_eq!(
             v["pausedUntil"],
@@ -19219,14 +19227,17 @@ pub(crate) mod pr {
         // Gate paused at the start, lifted by the last forge read — which
         // only runs if the second snapshot MISSES the shared PR cache the
         // first one seeded.
-        let gate = (*svc.sweep_rate_limit).clone();
         *forge.on_list_comments.lock().unwrap() = Some(Box::new(move || {
-            assert!(gate.lift());
+            crate::forge_budget::edit_forge_budget_from_another_process(
+                &db,
+                &key,
+                crate::forge_budget::OtherProcessBudgetEdit::EndPause,
+            );
         }));
         svc.backdate_pr_cache(svc.pr_cache_max_age() + std::time::Duration::from_secs(1));
         let v = svc.pr_state(ws, 42, None).await.expect("snapshot");
         assert!(
-            svc.sweep_rate_limit_paused_until().is_none(),
+            svc.sweep_rate_limit_paused_until().await.is_none(),
             "the read left the gate open"
         );
         assert!(
@@ -21201,9 +21212,11 @@ pub(crate) mod pr {
         svc.store().upsert_workspace_git_root(&root).await.unwrap();
         let forge = Arc::new(StubForge::default());
         let svc = svc.with_source_control(forge.clone());
-        assert!(svc
-            .sweep_rate_limit
-            .pause_for(std::time::Duration::from_millis(300), false));
+        assert!(
+            svc.pause_forge_budget_for(std::time::Duration::from_millis(300), false)
+                .await
+                .opened
+        );
 
         let created = vec![(intent_sourcecontrol::RepoRef::new("o", "r"), 42)];
         svc.spawn_link_created_prs(&ws.id, created.clone());
@@ -21243,9 +21256,11 @@ pub(crate) mod pr {
         svc.store().upsert_workspace_git_root(&root).await.unwrap();
         let forge = Arc::new(StubForge::default());
         let svc = svc.with_source_control(forge.clone());
-        assert!(svc
-            .sweep_rate_limit
-            .pause_for(std::time::Duration::from_secs(600), false));
+        assert!(
+            svc.pause_forge_budget_for(std::time::Duration::from_secs(600), false)
+                .await
+                .opened
+        );
         svc.spawn_link_created_prs(
             &ws.id,
             vec![(intent_sourcecontrol::RepoRef::new("o", "r"), 42)],
@@ -23101,7 +23116,7 @@ pub(crate) mod pr {
         let svc = svc.with_source_control(sc);
         let traffic = Traffic::default();
         with_traffic(traffic.clone(), svc.refresh_all_workspace_prs(0)).await;
-        assert!(svc.sweeps_rate_limited());
+        assert!(svc.sweeps_rate_limited().await);
         let snapshot = traffic.snapshot();
         let probes = snapshot
             .counts
@@ -23138,7 +23153,7 @@ pub(crate) mod pr {
             svc.sweep_workspace_git_roots(&ws, Some(&sc), 60, true),
         )
         .await;
-        assert!(svc.sweeps_rate_limited());
+        assert!(svc.sweeps_rate_limited().await);
         let snapshot = traffic.snapshot();
         let probes = snapshot
             .counts
@@ -23169,12 +23184,12 @@ pub(crate) mod pr {
             Arc::new(intent_sourcecontrol::GitHubSourceControl::new("fake", Some(&base)).unwrap());
         let (_t, svc, _) = refresh_setup(StubForge::default(), "feature", Some(42), false).await;
         let svc = svc.with_source_control(sc);
-        svc.sweep_rate_limit
-            .pause_for(std::time::Duration::from_secs(300), true);
+        svc.pause_forge_budget_for(std::time::Duration::from_secs(300), true)
+            .await;
         let traffic = Traffic::default();
         with_traffic(traffic.clone(), svc.refresh_all_workspace_prs(0)).await;
         assert!(
-            svc.sweeps_rate_limited(),
+            svc.sweeps_rate_limited().await,
             "unknown quota must not lift the pause"
         );
         let snapshot = traffic.snapshot();
@@ -23281,7 +23296,7 @@ pub(crate) mod pr {
         svc.refresh_all_workspace_prs(1).await;
         assert_eq!(sc.seen_get_pr.lock().unwrap().len(), 1);
         assert_eq!(*sc.seen_reset_probes.lock().unwrap(), 2);
-        assert!(svc.sweeps_rate_limited(), "the deadline stands");
+        assert!(svc.sweeps_rate_limited().await, "the deadline stands");
     }
 
     /// A paused PR-refresh tick whose probe reports the quota recovered
@@ -23310,7 +23325,10 @@ pub(crate) mod pr {
         svc.refresh_all_workspace_prs(0).await;
         assert_eq!(sc.seen_get_pr.lock().unwrap().len(), 1);
         assert_eq!(*sc.seen_reset_probes.lock().unwrap(), 1);
-        assert!(svc.sweeps_rate_limited(), "exhaustion opened the pause");
+        assert!(
+            svc.sweeps_rate_limited().await,
+            "exhaustion opened the pause"
+        );
 
         // Keep the service and its existing gate, but let the forge report
         // a genuinely recovered window and successful PR reads on tick 1.
@@ -23322,7 +23340,7 @@ pub(crate) mod pr {
         let svc = svc.with_source_control(recovered.clone());
         svc.refresh_all_workspace_prs(1).await;
         assert!(
-            !svc.sweeps_rate_limited(),
+            !svc.sweeps_rate_limited().await,
             "the recovered quota lifts the pause"
         );
         assert!(
@@ -23339,7 +23357,10 @@ pub(crate) mod pr {
             "the lifted tick refreshes instead of skipping"
         );
         assert_eq!(*recovered.seen_reset_probes.lock().unwrap(), 1);
-        assert!(!svc.sweeps_rate_limited(), "successful recovery stays open");
+        assert!(
+            !svc.sweeps_rate_limited().await,
+            "successful recovery stays open"
+        );
         assert_eq!(
             svc.store().get_workspace(&ws_id).await.unwrap().pr_status,
             Some(intent_core::PullRequestStatus::Open)
