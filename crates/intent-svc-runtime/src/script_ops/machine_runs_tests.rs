@@ -1886,3 +1886,37 @@ async fn command_activity_counts_live_commands_and_stamps_settlement() {
     assert_eq!(after_lost.in_flight, 0);
     assert!(after_lost.last_settled_at >= after_exit.last_settled_at);
 }
+
+/// intent-hq/intent#10943: once `shutdown_all` runs, `MachineRuns` refuses any
+/// subsequent `start` or `monitor` admission so in-flight RPCs cannot insert
+/// unstopped runs or unpersisted monitors before `rpc_limiter.drain()`.
+#[tokio::test]
+async fn shutdown_all_rejects_subsequent_start_and_monitor() {
+    let rec = Arc::new(Recorded::default());
+    let runs = MachineRuns::new(hooks(&rec));
+    let agent = AgentId::new();
+    let here = place(&agent);
+    let (stopped, wakes) = runs.shutdown_all("daemon stopping").await;
+    assert_eq!(stopped, 0);
+    assert!(wakes.is_empty());
+
+    let start_err = runs
+        .start(&here, &script(ScriptMode::Command, "test"), None)
+        .await
+        .expect_err("start after shutdown_all must fail");
+    assert!(
+        start_err
+            .to_string()
+            .contains("remote-script-shutting-down"),
+        "{start_err}"
+    );
+
+    let mon_err = runs
+        .monitor(&here, &serde_json::json!({ "ttlMs": 60000 }))
+        .await
+        .expect_err("monitor after shutdown_all must fail");
+    assert!(
+        mon_err.to_string().contains("remote-script-shutting-down"),
+        "{mon_err}"
+    );
+}

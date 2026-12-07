@@ -261,6 +261,26 @@ async fn apply_setup_retry(
     Some(LinkFrame::SetupRetryReply(reply))
 }
 
+/// Apply a `workerStop` frame (nodeProtocol 25, §5.5b) for `binding`'s
+/// session and build its `workerStopReply`. A replaced link stops and answers
+/// nothing.
+async fn apply_worker_stop(
+    runner: &Runner,
+    binding: &LeaseBinding,
+    closed: impl Fn() -> bool,
+    stop: intent_core::node_link::WorkerStop,
+) -> Option<LinkFrame> {
+    {
+        let gate = runner.link_gate().lock().await;
+        if admit(gate.as_ref(), binding, closed()) == Admission::Replaced {
+            tracing::debug!("node: dropping a worker stop from a replaced link");
+            return None;
+        }
+    }
+    let reply = runner.stop_worker(stop).await;
+    Some(LinkFrame::WorkerStopReply(reply))
+}
+
 /// Apply a `forgeToken` frame (nodeProtocol 15, node-link.md § Forge token
 /// on the machine) for `binding`'s session and build its one
 /// `forgeTokenReply`. A replaced session holds, drops and answers nothing.
@@ -301,7 +321,14 @@ pub(super) async fn serve_link(
         Adopted::Ready => {
             // Before any frame of this link: a restarted backend's hello
             // drops the secrets the previous process handed over.
-            runner.adopt_head(hello.head_session.as_deref(), &hello.lease_agents);
+            let restarted = runner.adopt_head(hello.head_session.as_deref(), &hello.lease_agents);
+            if restarted && protocol >= AGENT_WORKERS_PROTOCOL {
+                // Re-emit active §5.5b worker sessions and running tasks into
+                // the journal before `stream_journal` starts so a restarted
+                // backend restores its projection even when original records
+                // were already acknowledged.
+                runner.reemit_agent_workers().await;
+            }
             // Terminals from the same backend session resume on this link;
             // a new session (or a link without homes) ends them.
             runner.terminals().bound(
@@ -440,10 +467,13 @@ pub(super) async fn serve_link(
             LinkEvent::Frame(LinkFrame::WorkerStop(stop)) if protocol >= AGENT_WORKERS_PROTOCOL => {
                 let link = link.clone();
                 let runner = runner.clone();
+                let binding = binding.clone();
                 // caller-binding: allow — answers one worker stop on its link
                 tokio::spawn(async move {
-                    let reply = runner.stop_worker(stop).await;
-                    let _ = link.send(&LinkFrame::WorkerStopReply(reply)).await;
+                    let closed = || link.is_closed();
+                    if let Some(reply) = apply_worker_stop(&runner, &binding, closed, stop).await {
+                        let _ = link.send(&reply).await;
+                    }
                 });
             }
             // Reads a piece of an agent's checkout for another agent's pull

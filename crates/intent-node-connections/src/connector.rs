@@ -859,6 +859,9 @@ impl Shared {
             None => None,
         };
         self.agents.close(agent_id);
+        if let Some(inbound) = &self.inbound {
+            inbound.agent_worker_exited(agent_id);
+        }
         let (stop_id, durable) = match recorded {
             Some(stop_id) => (stop_id, true),
             None => (StopId::new_v4(), false),
@@ -1456,6 +1459,18 @@ impl Shared {
         }
     }
 
+    /// End every live agent sink with `error` and notify `inbound` that each
+    /// ended agent's remote worker connection is gone.
+    pub(crate) fn end_all_agents(&self, error: &str) -> usize {
+        let ended = self.agents.end_all(error);
+        if let Some(inbound) = &self.inbound {
+            for agent_id in &ended {
+                inbound.agent_worker_exited(agent_id);
+            }
+        }
+        ended.len()
+    }
+
     /// The machine started again from its disk: `agents`' processes are
     /// gone, so no exit record of theirs is coming, and their runtimes here
     /// end with `error` (a waiting prompt is redriven on a relaunch).
@@ -1470,7 +1485,12 @@ impl Shared {
             }
         }
         self.stops_changed.send_modify(|n| *n += 1);
-        self.agents.end_all(error);
+        self.end_all_agents(error);
+        if let Some(inbound) = &self.inbound {
+            for agent_id in agents {
+                inbound.agent_worker_exited(agent_id);
+            }
+        }
     }
 
     /// A new process of `agent_id` is launched here: the mark of one lost
@@ -3097,7 +3117,7 @@ async fn run(
                     // Revocation stopped this binding's agents on the
                     // machine: their stops are moot, and they no longer run.
                     shared.drop_stops();
-                    let ended = shared.agents.end_all(&format!(
+                    let ended = shared.end_all_agents(&format!(
                         "{}: {} revoked this backend's credential and stopped the agent",
                         crate::connect::MACHINE_REVOKED,
                         target.name
@@ -3109,7 +3129,7 @@ async fn run(
                 // Only an exposed machine can become an orchestrator.
                 if matches!(failure, ConnectFailure::Orchestrator) && target.gate.is_none() {
                     shared.drop_stops();
-                    shared.agents.end_all(&format!(
+                    shared.end_all_agents(&format!(
                         "{}: {} is now an orchestrator and no longer runs agents for other backends",
                         crate::connect::MACHINE_ORCHESTRATOR,
                         target.name

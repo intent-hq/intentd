@@ -1609,6 +1609,7 @@ struct Recording {
     requests: Mutex<Vec<(String, Option<intent_core::node_link::LeaseBinding>, String)>>,
     after_binds: Mutex<Vec<String>>,
     stop_acks: Mutex<Vec<String>>,
+    worker_exits: Mutex<Vec<AgentId>>,
 }
 
 impl intent_node_connections::NodeInbound for Recording {
@@ -1760,7 +1761,9 @@ impl intent_node_connections::NodeInbound for Recording {
         Box::pin(async {})
     }
 
-    fn agent_worker_exited(&self, _: &AgentId) {}
+    fn agent_worker_exited(&self, agent_id: &AgentId) {
+        self.worker_exits.lock().unwrap().push(agent_id.clone());
+    }
 
     fn machine_became_orchestrator(&self, _: String, _: String) {}
 
@@ -4565,5 +4568,42 @@ mod home_stops {
             .unwrap();
         assert_eq!(home.home_id, HomeId::from("h1"));
         assert_eq!(home.state, intent_core::HomeState::Detached);
+    }
+
+    /// intent-hq/intent#10944: ending remote agents without a `JournalBody::Exited`
+    /// record (`processes_lost`, `final_stop`) still notifies `agent_worker_exited`
+    /// so `AgentWorkers` entries never leak and permanently block idle updates.
+    #[tokio::test]
+    async fn non_exited_agent_endings_disconnect_remote_workers() {
+        let (machine, backend, bare) = exposed().await;
+        bare.shutdown();
+        let inbound = Arc::new(Recording::default());
+        let node = RemoteNode::start(
+            backend.store().clone(),
+            backend.target(&machine).await,
+            tuning(),
+            Some(inbound.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        let a1 = AgentId::from("lost-disk-agent");
+        let a2 = AgentId::from("final-stopped-agent");
+        node.processes_lost(std::slice::from_ref(&a1), "disk restart");
+        node.final_stop(
+            &a2,
+            intent_core::remote_launch::FinalStopReason::AgentDeleted,
+        )
+        .await;
+        let exits = inbound.worker_exits.lock().unwrap().clone();
+        assert!(
+            exits.contains(&a1),
+            "processes_lost must disconnect workers: {exits:?}"
+        );
+        assert!(
+            exits.contains(&a2),
+            "final_stop must disconnect workers: {exits:?}"
+        );
+        node.shutdown();
     }
 }

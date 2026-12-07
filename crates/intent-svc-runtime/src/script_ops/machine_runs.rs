@@ -210,6 +210,10 @@ struct Inner {
     /// Agents whose final stop is under way: no new process starts for
     /// them until the machine acknowledges it.
     ending: Mutex<HashSet<AgentId>>,
+    /// Set under `runs` in [`MachineRuns::shutdown_all`] so concurrent
+    /// `start_run` / `monitor` / `respawn_now` calls cannot admit new runs or
+    /// monitors after shutdown drains the map.
+    shutting_down: std::sync::atomic::AtomicBool,
     /// Orders `scriptMonitor:*` publications: a monitor's terminal event
     /// never goes out before its `registered` one.
     publishing: tokio::sync::Mutex<()>,
@@ -304,6 +308,7 @@ impl MachineRuns {
                 command_settled_at: Mutex::new(None),
                 settled: watch::channel(0).0,
                 ending: Mutex::default(),
+                shutting_down: std::sync::atomic::AtomicBool::new(false),
                 publishing: tokio::sync::Mutex::default(),
             }),
         }
@@ -428,6 +433,13 @@ impl MachineRuns {
         started_by: Option<ScriptStartedBy>,
         existing: bool,
     ) -> Result<ScriptRuntimeState> {
+        if self
+            .inner
+            .shutting_down
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(shutting_down_err());
+        }
         self.refuse_if_ending(place)?;
         if let Some(state) = self.state(place).filter(is_live) {
             return Ok(state);
@@ -436,6 +448,13 @@ impl MachineRuns {
         let spawn_id = new_id();
         let state = {
             let mut runs = lock(&self.inner.runs);
+            if self
+                .inner
+                .shutting_down
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(shutting_down_err());
+            }
             // A final stop may have begun while the link was looked up.
             if lock(&self.inner.ending).contains(&place.agent_id) {
                 return Err(agent_ending(place));
@@ -1054,6 +1073,13 @@ impl MachineRuns {
     async fn respawn_now(&self, place: &RunPlace) {
         let respawn = {
             let mut runs = lock(&self.inner.runs);
+            if self
+                .inner
+                .shutting_down
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
             let Some(run) = runs.get_mut(place) else {
                 return;
             };
@@ -1285,6 +1311,9 @@ impl MachineRuns {
     pub(crate) async fn shutdown_all(&self, reason: &str) -> (usize, Vec<LostMonitorWake>) {
         let drained: Vec<(RunPlace, Run)> = {
             let mut runs = lock(&self.inner.runs);
+            self.inner
+                .shutting_down
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             let drained: Vec<(RunPlace, Run)> = runs.drain().collect();
             if drained
                 .iter()
@@ -1400,6 +1429,13 @@ impl MachineRuns {
         let lane = self.inner.publishing.lock().await;
         let registered = {
             let mut runs = lock(&self.inner.runs);
+            if self
+                .inner
+                .shutting_down
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(shutting_down_err());
+            }
             match Self::register(&mut runs, place, options)? {
                 Ok(registered) => registered,
                 Err(refused) => return Ok(refused),
@@ -1857,6 +1893,13 @@ fn agent_ending(place: &RunPlace) -> Error {
         "remote-script-agent-ending: agent {} is being stopped for good; its scripts cannot start",
         place.agent_id
     ))
+}
+
+fn shutting_down_err() -> Error {
+    Error::InvalidParams(
+        "remote-script-shutting-down: the daemon is shutting down; machine runs cannot start or be monitored"
+            .into(),
+    )
 }
 
 fn no_run(place: &RunPlace) -> Error {

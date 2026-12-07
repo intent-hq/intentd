@@ -83,7 +83,7 @@ impl GateLink for Shared {
     }
 
     fn end_all_agents(&self, error: &str) -> usize {
-        self.agents.end_all(error)
+        Shared::end_all_agents(self, error)
     }
 }
 
@@ -105,6 +105,6 @@ impl GateLink for RemoteNode {
     }
 
     fn end_all_agents(&self, error: &str) -> usize {
-        self.shared_ref().agents.end_all(error)
+        self.shared_ref().end_all_agents(error)
     }
 }

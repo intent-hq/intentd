@@ -766,12 +766,56 @@ struct Agent {
     workers: Arc<Mutex<AgentWorkerState>>,
 }
 
+#[derive(Clone)]
+struct WorkerSessionInfo {
+    connection_generation: String,
+    acp_session_id: String,
+    adapter_name: Option<String>,
+    adapter_version: Option<String>,
+    negotiated: bool,
+}
+
+#[derive(Clone)]
+struct StoredWorkerSpawn {
+    async_task_id: String,
+    session_id: Option<String>,
+    update: Value,
+    received_at_ms: u64,
+}
+
 #[derive(Default)]
 struct AgentWorkerState {
-    generation: Option<String>,
+    provider: String,
+    session: Option<WorkerSessionInfo>,
     connection: Weak<Connection>,
     fence: Option<Arc<std::sync::atomic::AtomicBool>>,
-    running: HashSet<String>,
+    /// Running tasks in spawn order, storing their original spawn frame so a
+    /// restarted backend can restore its live projection on reconnect.
+    running: Vec<StoredWorkerSpawn>,
+    /// Bounded seen-ID tombstones (matching `Projection::ingest` `MAX_SEEN`).
+    seen: HashSet<String>,
+}
+
+const WORKER_MAX_ROWS: usize = 256;
+const WORKER_MAX_SEEN: usize = 1024;
+const WORKER_MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+fn worker_accepted_task_type(provider: &str, task_type: Option<&Value>) -> Option<String> {
+    let raw = task_type?.as_str()?;
+    let trimmed: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    if trimmed.is_empty() || matches!(trimmed.as_str(), "agent" | "local_agent") {
+        return None;
+    }
+    if intent_providers::base_provider_id(provider) == "codex" && trimmed != "shell" {
+        return None;
+    }
+    Some(trimmed)
 }
 
 impl AgentWorkerState {
@@ -779,28 +823,87 @@ impl AgentWorkerState {
         if let Some(fence) = self.fence.take() {
             fence.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        self.generation = None;
+        self.provider.clear();
+        self.session = None;
         self.connection = Weak::new();
         self.running.clear();
+        self.seen.clear();
     }
 
-    fn note_frame(&mut self, update: &Value) {
-        let Some(task_id) = update.get("asyncTaskId").and_then(Value::as_str) else {
+    fn begin(
+        &mut self,
+        provider: String,
+        info: WorkerSessionInfo,
+        connection: Weak<Connection>,
+        fence: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.clear();
+        self.provider = provider;
+        self.session = Some(info);
+        self.connection = connection;
+        self.fence = Some(fence);
+    }
+
+    fn generation(&self) -> Option<&str> {
+        self.session
+            .as_ref()
+            .map(|info| info.connection_generation.as_str())
+    }
+
+    fn note_frame(&mut self, frame: &intent_acp::workers::WorkerFrame) {
+        let Some(info) = &self.session else {
             return;
         };
+        if frame.session_id.as_deref() != Some(info.acp_session_id.as_str()) {
+            return;
+        }
+        if frame.received_at_ms > WORKER_MAX_SAFE_INTEGER {
+            return;
+        }
+        let update = &frame.update;
+        let Some(task_id) = update
+            .get("asyncTaskId")
+            .and_then(Value::as_str)
+            .filter(|id| intent_acp::workers::is_wire_id(id))
+        else {
+            return;
+        };
+        match update.get("toolCallId") {
+            None => {}
+            Some(Value::String(id)) if intent_acp::workers::is_wire_id(id) => {}
+            Some(_) => return,
+        }
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("async_task_spawned") => {
-                let task_type = update.get("taskType").and_then(Value::as_str).unwrap_or("");
-                if !task_type.is_empty() && task_type != "agent" && task_type != "local_agent" {
-                    self.running.insert(task_id.to_owned());
+                if worker_accepted_task_type(&self.provider, update.get("taskType")).is_none() {
+                    if self.seen.len() < WORKER_MAX_SEEN {
+                        self.seen.insert(task_id.to_owned());
+                    }
+                    return;
                 }
+                if self.seen.contains(task_id) || self.seen.len() >= WORKER_MAX_SEEN {
+                    return;
+                }
+                self.seen.insert(task_id.to_owned());
+                if self.running.len() >= WORKER_MAX_ROWS {
+                    self.running.remove(0);
+                }
+                self.running.push(StoredWorkerSpawn {
+                    async_task_id: task_id.to_owned(),
+                    session_id: frame.session_id.clone(),
+                    update: update.clone(),
+                    received_at_ms: frame.received_at_ms,
+                });
             }
             Some("async_task_state_update") => {
                 if matches!(
                     update.get("state").and_then(Value::as_str),
                     Some("completed" | "failed" | "stopped")
                 ) {
-                    self.running.remove(task_id);
+                    self.running.retain(|row| row.async_task_id != task_id);
+                    if self.seen.len() < WORKER_MAX_SEEN {
+                        self.seen.insert(task_id.to_owned());
+                    }
                 }
             }
             _ => {}
@@ -1219,6 +1322,9 @@ enum Mark {
         update: Value,
         received_at_ms: u64,
     },
+    /// Fence: acknowledged once every earlier `WorkerSession` / `WorkerEvent`
+    /// mark has been appended to the journal.
+    WorkerFlush { ack: oneshot::Sender<()> },
     Exited {
         exit_code: Option<i32>,
         error: Option<String>,
@@ -1380,10 +1486,13 @@ impl Runner {
 
     /// Adopt a bound hello's `headSession` and lease agents (nodeProtocol
     /// 14). A different session, or none, means another backend process:
-    /// every secret this backend's agents held here is dropped.
-    pub(super) fn adopt_head(&self, session: Option<&str>, lease_agents: &[AgentId]) {
+    /// every secret this backend's agents held here is dropped, and `true` is
+    /// returned so the session can re-emit in-memory state (such as live
+    /// §5.5b workers) for surviving agents.
+    pub(super) fn adopt_head(&self, session: Option<&str>, lease_agents: &[AgentId]) -> bool {
         let mut head = lock(&self.inner.head_session);
-        if session.is_none() || head.session.as_deref() != session {
+        let restarted = session.is_none() || head.session.as_deref() != session;
+        if restarted {
             self.inner.head.secrets().clear();
             self.inner.head.forge().clear();
         }
@@ -1391,6 +1500,44 @@ impl Runner {
         head.lease_agents = lease_agents.iter().cloned().collect();
         drop(head);
         lock(&self.inner.start_timeouts).cold_pending = true;
+        restarted
+    }
+
+    /// Re-emit every surviving agent's live `WorkerSession` and still-running
+    /// `async_task_spawned` `WorkerEvent`s into its journal and wait until
+    /// they are appended, so a restarted backend restores its in-memory
+    /// `AgentWorkers` projection before `ReplayComplete`.
+    pub(super) async fn reemit_agent_workers(&self) {
+        let agents: Vec<Arc<Agent>> = lock(&self.inner.state).agents.values().cloned().collect();
+        let mut acks = Vec::new();
+        for agent in agents {
+            let state = lock(&agent.workers);
+            let Some(info) = &state.session else {
+                continue;
+            };
+            let _ = agent.marks.send(Mark::WorkerSession {
+                connection_generation: info.connection_generation.clone(),
+                acp_session_id: info.acp_session_id.clone(),
+                adapter_name: info.adapter_name.clone(),
+                adapter_version: info.adapter_version.clone(),
+                negotiated: info.negotiated,
+            });
+            for spawn in &state.running {
+                let _ = agent.marks.send(Mark::WorkerEvent {
+                    connection_generation: info.connection_generation.clone(),
+                    session_id: spawn.session_id.clone(),
+                    update: spawn.update.clone(),
+                    received_at_ms: spawn.received_at_ms,
+                });
+            }
+            let (tx, rx) = oneshot::channel();
+            if agent.marks.send(Mark::WorkerFlush { ack: tx }).is_ok() {
+                acks.push(rx);
+            }
+        }
+        for ack in acks {
+            let _ = ack.await;
+        }
     }
 
     /// The `initialize` timeout for a provider starting now: the cold one
@@ -1662,7 +1809,7 @@ impl Runner {
             let state = lock(&self.inner.state);
             state.agents.get(&stop.agent_id).and_then(|agent| {
                 let workers = lock(&agent.workers);
-                if workers.generation.as_deref() != Some(stop.connection_generation.as_str()) {
+                if workers.generation() != Some(stop.connection_generation.as_str()) {
                     return None;
                 }
                 let connection = workers.connection.upgrade()?;
@@ -2156,6 +2303,10 @@ impl Runner {
                                 received_at_ms,
                             },
                         )
+                    }
+                    Mark::WorkerFlush { ack } => {
+                        let _ = ack.send(());
+                        continue;
                     }
                     Mark::Exited { exit_code, error } => {
                         let error = error.map(|error| redactor.text(error));
@@ -3616,26 +3767,36 @@ impl Runner {
         let _worker_guard = workers_rx.map(|mut rx| {
             let generation = intent_core::node_link::LinkId::new_v4().to_string();
             let fence = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            {
-                let mut state = lock(&agent.workers);
-                state.clear();
-                state.generation = Some(generation.clone());
-                state.connection = Arc::downgrade(connection);
-                state.fence = Some(fence);
-            }
-            let _ = agent.marks.send(Mark::WorkerSession {
+            let info = WorkerSessionInfo {
                 connection_generation: generation.clone(),
                 acp_session_id: session.clone(),
                 adapter_name,
                 adapter_version,
                 negotiated: request_workers,
-            });
+            };
+            {
+                let mut state = lock(&agent.workers);
+                state.begin(
+                    agent.provider.clone(),
+                    info.clone(),
+                    Arc::downgrade(connection),
+                    fence,
+                );
+                let _ = agent.marks.send(Mark::WorkerSession {
+                    connection_generation: info.connection_generation,
+                    acp_session_id: info.acp_session_id,
+                    adapter_name: info.adapter_name,
+                    adapter_version: info.adapter_version,
+                    negotiated: info.negotiated,
+                });
+            }
             let workers = agent.workers.clone();
             let marks = agent.marks.clone();
             // caller-binding: allow — forwards diverted ACP worker frames to this agent's journal
             let pump = tokio::spawn(async move {
                 while let Some(frame) = rx.recv().await {
-                    lock(&workers).note_frame(&frame.update);
+                    let mut state = lock(&workers);
+                    state.note_frame(&frame);
                     let _ = marks.send(Mark::WorkerEvent {
                         connection_generation: generation.clone(),
                         session_id: frame.session_id,
