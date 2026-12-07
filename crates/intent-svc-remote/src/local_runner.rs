@@ -62,6 +62,7 @@ const OWN_ENV: &[&str] = &[
     "INTENTD_POSTGRES_URL",
     "INTENTD_SPECIALISTS_DIR",
     "INTENTD_TEST_PANIC_METHOD",
+    "INTENTD_PRIVATE_TEST_PROFILE",
 ];
 
 /// The runner of one backend: its folder (set at daemon start, regular
@@ -75,6 +76,8 @@ pub(crate) struct LocalRunner {
     /// Kept apart from `starting`, so [`LocalRunner::stop`] never waits.
     child: std::sync::Mutex<Option<tokio::process::Child>>,
     failed: std::sync::Mutex<Option<(Instant, String)>>,
+    /// Set by [`LocalRunner::stop`]: no runner starts after it.
+    stopping: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -104,6 +107,12 @@ impl LocalRunner {
         let Some(dir) = self.dir() else {
             return;
         };
+        if self
+            .stopping
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
         let child = crate::lock(&self.child).take();
         if child.is_none() && !dir.join(SOCKET).exists() {
             return;
@@ -133,6 +142,10 @@ impl LocalRunner {
         if watch.is_err() {
             tracing::warn!("local runner: could not watch its shutdown");
         }
+    }
+
+    fn stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn recent_failure(&self) -> Option<String> {
@@ -175,15 +188,31 @@ pub(crate) async fn ensure(feature: &RemoteFeature, svc: &Services) -> Result<Op
         };
         let status = match running {
             Ok(status) if port_of(&status).is_some() => status,
-            _ => {
-                if feature.links_closed() {
+            // A runner that answers without a port is still starting, and
+            // one whose socket accepts but did not answer is busy: a second
+            // runner in its folder would only fight it.
+            Ok(_) => wait_listening(runner, &dir).await?,
+            Err(_) if socket_accepts(&dir) => wait_listening(runner, &dir).await?,
+            Err(_) => {
+                if feature.links_closed() || runner.stopping() {
                     return Err(Error::Internal("this backend is shutting down".into()));
+                }
+                // A runner this backend started that no longer answers ends
+                // before the next one starts in its folder.
+                let stale = crate::lock(&runner.child).take();
+                if let Some(mut stale) = stale {
+                    let _ = stale.start_kill();
+                    let _ = tokio::time::timeout(STOP_WAIT, stale.wait()).await;
                 }
                 prepare(&dir)?;
                 let spawned = spawn(&dir)?;
-                // A runner this backend started that no longer answers.
-                if let Some(mut stale) = crate::lock(&runner.child).replace(spawned) {
-                    let _ = stale.start_kill();
+                *crate::lock(&runner.child) = Some(spawned);
+                // A stop that ran meanwhile did not see this child.
+                if runner.stopping() {
+                    if let Some(mut child) = crate::lock(&runner.child).take() {
+                        let _ = child.start_kill();
+                    }
+                    return Err(Error::Internal("this backend is shutting down".into()));
                 }
                 wait_listening(runner, &dir).await?
             }
@@ -227,6 +256,8 @@ fn spawn(dir: &Path) -> Result<tokio::process::Child> {
         .and_then(|listener| listener.local_addr())
         .map_err(io("choose a port"))?
         .port();
+    // The last run's log is kept beside the new one, for its crash.
+    let _ = std::fs::rename(dir.join("serve.log"), dir.join("serve.log.1"));
     let log = std::fs::File::create(dir.join("serve.log")).map_err(io("open its log"))?;
     let mut command = tokio::process::Command::new(exe);
     own_env_removed(&mut command);
@@ -335,6 +366,12 @@ async fn pair(
                 .await?;
                 return Ok(saved.node_id);
             }
+            // A row whose credential is gone cannot bind: it is replaced,
+            // not kept beside the new one.
+            if let Some(node) = feature.take_node(&row.id) {
+                node.shutdown();
+            }
+            crate::methods::forget(svc, &row.id, None).await?;
         }
     }
     let backend_id = svc.store().daemon_id().await?;
@@ -418,6 +455,17 @@ fn call_command(
         command.arg("--params").arg(params.to_string());
     }
     Ok(command)
+}
+
+/// Whether something accepts connections on the runner's socket.
+#[cfg(unix)]
+fn socket_accepts(dir: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(dir.join(SOCKET)).is_ok()
+}
+
+#[cfg(not(unix))]
+fn socket_accepts(_dir: &Path) -> bool {
+    false
 }
 
 fn port_of(status: &Value) -> Option<u16> {

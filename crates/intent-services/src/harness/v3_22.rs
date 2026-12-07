@@ -38,9 +38,8 @@ mod tests {
         assert_eq!(V3_22.workspace, V3_20.workspace);
         assert_eq!(V3_22.chat, V3_20.chat);
 
-        let sentence = "Sub-agents share your checkout: when parallel ones would collide on \
-                        files, builds or ports, pass `isolated: true` instead of making \
-                        worktrees.\n\n";
+        let sentence = "If parallel sub-agents would collide on files or builds, pass \
+                        `isolated: true` instead of making worktrees.\n\n";
         assert!(!V3_20.common.contains("`isolated: true`"));
         let start = V3_22.common.find(sentence).expect("isolation sentence");
         assert!(

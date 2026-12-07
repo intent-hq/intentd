@@ -137,28 +137,28 @@ const GOLDEN_V3_20: &[(&str, usize, &str)] = &[
 const GOLDEN_V3_22: &[(&str, usize, &str)] = &[
     (
         "interactive",
-        42_795,
-        "49dbf89ceeefc43f07429b777006f667aae971b23e1fe18e9dfeac78ac282a6d",
+        42_725,
+        "9c357d041656941ac911da21471e052edd38bd09977848c15f08c15f17a64d0e",
     ),
     (
         "workspace",
-        42_795,
-        "49dbf89ceeefc43f07429b777006f667aae971b23e1fe18e9dfeac78ac282a6d",
+        42_725,
+        "9c357d041656941ac911da21471e052edd38bd09977848c15f08c15f17a64d0e",
     ),
     (
         "workspace-agent",
-        57_551,
-        "c5f16f5c30188fb93e0f6288572803123afff56ae3878bbd14ba7515d49bcffd",
+        57_481,
+        "7db9e462b0bbcfaf4785ee8770b1f709eb6b65172ca460b3be60b57d16c1c8b4",
     ),
     (
         "task-breakdown",
-        76_918,
-        "aa10e56c542423d2e7f0b22bd3dc0b3dd1ee74f524f763533c6eb81bc0dbb3e0",
+        76_848,
+        "6ed281679775d009b4b1ebe68e8ea8996aa1fd71b4e5b42e18c3942b9b941bb3",
     ),
     (
         "chat",
-        44_291,
-        "a530ee567ce319e74f99f7ed2e37e05742b8cc229c34dfab04ed9eb659646a48",
+        44_221,
+        "89791a8631ff4de06214c2fa6374549722a9299a0f9ff3559ea3e3c230dbd1d1",
     ),
     (
         "code-review",

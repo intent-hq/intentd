@@ -10,7 +10,7 @@ Delegate existing tasks by ID: get the IDs with `ws.note.listTasks("spec")` (fas
 
 Individual delegation starts a task as asked; batch calls (`tasks: [...]`) enforce relations (`dependsOn`/`conflictsWith`). Read the batch result — `summary`, per-task dispositions with reasons, `warning` when zero started, `unlockPlan` — not just `ok`. Holds are advisory and never auto-start: delegate a held task yourself when its blocker clears; a hold flagged "decision needed" (dep cancelled/deleted) goes to the user, and a persisting `held:blocked-on-deps` can hide a failed dependency agent. Completion wakes may list newly unblocked tasks — a hint, nothing auto-starts; resolve a "needs attention" annotation before (re)starting that task.
 
-Sub-agents share your checkout: when parallel ones would collide on files, builds or ports, pass `isolated: true` instead of making worktrees.
+If parallel sub-agents would collide on files or builds, pass `isolated: true` instead of making worktrees.
 
 Keep delegated tasks visible in the note so users see what is being worked on.
 

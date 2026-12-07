@@ -945,9 +945,10 @@ where its parent runs when that place has the platform, provider, model and room
 otherwise it goes to the first row that can take it, by the order or by **Least busy** below.
 Naming a machine always starts it there. Older versions may differ: they kept a remote agent's
 sub-agents on its machine even when it was full. An agent can ask for an **isolated** sub-agent when
-parallel sub-agents would edit the same files or run colliding builds or dev servers: it gets
+parallel sub-agents would edit the same files or run colliding builds: it gets
 its own checkout, started from a copy of the parent's work, on the parent's machine or sandbox
-or the first other row that can take it, and its commits come back on its own refs. On **This
+or the first other row that can take it, and its commits come back on its own refs. Only the
+files are separate: agents on the same computer still share its ports and dev servers. On **This
 computer** it runs in a second Intent process that the app starts and adds to the machine list
 as **This computer (isolated)**; it uses the same sign-ins. Removing that row is safe: the next
 isolated sub-agent adds it again. Older versions may differ. Pending frontend release (not in

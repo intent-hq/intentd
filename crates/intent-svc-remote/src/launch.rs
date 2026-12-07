@@ -442,7 +442,7 @@ pub(crate) fn copy_work(
     Ok(Some((head.to_string(), copied_pins)))
 }
 
-/// Longest a workspace copy's git command may take.
+/// Longest a workspace copy may take, all its repositories together.
 const COPY_GIT_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Start `to` from the workspace checkout as it is now: its `wip` ref is a
@@ -456,13 +456,23 @@ pub(crate) async fn copy_workspace_work(
     to: &AgentRemote,
     pins: Vec<SubmodulePin>,
 ) -> Result<(String, Vec<SubmodulePin>)> {
-    let head = snapshot(git.clone(), checkout, to.clone()).await?;
+    let deadline = tokio::time::Instant::now() + COPY_GIT_WAIT;
+    let head = snapshot(git.clone(), checkout, to.clone(), deadline).await?;
     let mut copied = Vec::with_capacity(pins.len());
     for mut pin in pins {
-        // A submodule that is not checked out has no work to copy.
-        if let Ok(module) = node_git::module_repository(checkout, &pin.path, &pin.module_key) {
-            let to_module = to.with_module(&pin.module_key)?;
-            pin.commit = snapshot(git.clone(), &module.worktree, to_module).await?;
+        match node_git::module_repository(checkout, &pin.path, &pin.module_key) {
+            Ok(module) => {
+                let to_module = to.with_module(&pin.module_key)?;
+                pin.commit = snapshot(git.clone(), &module.worktree, to_module, deadline).await?;
+            }
+            // A submodule that is not checked out has no work to copy.
+            Err(node_git::ModuleRefusal::Unavailable(_)) => {}
+            Err(refusal) => {
+                return Err(Error::Internal(format!(
+                    "remote launch: submodule {} is not the pinned repository: {refusal:?}",
+                    pin.path
+                )))
+            }
         }
         copied.push(pin);
     }
@@ -470,9 +480,14 @@ pub(crate) async fn copy_workspace_work(
 }
 
 /// [`copy_workspace_work`] in one repository: its `HEAD`.
-async fn snapshot(git: Arc<dyn GitStorage>, checkout: &Path, to: AgentRemote) -> Result<String> {
+async fn snapshot(
+    git: Arc<dyn GitStorage>,
+    checkout: &Path,
+    to: AgentRemote,
+    deadline: tokio::time::Instant,
+) -> Result<String> {
     let index = std::env::temp_dir().join(format!("intent-wip-{}.index", uuid::Uuid::new_v4()));
-    let copied = snapshot_into(git, checkout, to, &index).await;
+    let copied = snapshot_into(git, checkout, to, &index, deadline).await;
     let _ = std::fs::remove_file(&index);
     copied
 }
@@ -482,6 +497,7 @@ async fn snapshot_into(
     checkout: &Path,
     to: AgentRemote,
     index: &Path,
+    deadline: tokio::time::Instant,
 ) -> Result<String> {
     let run = |args: Vec<&str>, with_index: bool| {
         let mut command = tokio::process::Command::new("git");
@@ -496,11 +512,11 @@ async fn snapshot_into(
         }
         let what = args.first().copied().unwrap_or_default().to_owned();
         async move {
-            let output = tokio::time::timeout(COPY_GIT_WAIT, command.output())
+            let output = tokio::time::timeout_at(deadline, command.output())
                 .await
                 .map_err(|_| {
                     Error::Internal(format!(
-                        "remote launch: workspace copy: git {what} took over {}s",
+                        "remote launch: workspace copy: git {what}: the copy took over {}s",
                         COPY_GIT_WAIT.as_secs()
                     ))
                 })?
@@ -514,16 +530,20 @@ async fn snapshot_into(
             Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
         }
     };
-    let head = run(vec!["rev-parse", "--verify", "HEAD"], false)
-        .await
-        .map_err(|_| {
-            Error::Internal(format!(
-                "remote launch: workspace copy: {} has no commit yet",
-                checkout.display()
-            ))
-        })?;
+    let head = run(vec!["rev-parse", "--verify", "HEAD"], false).await?;
     let head_tree = run(vec!["rev-parse", "HEAD^{tree}"], false).await?;
-    run(vec!["read-tree", "HEAD"], true).await?;
+    // A copy of the checkout's index keeps its file stat data, so `add`
+    // reads only changed files; without one the index starts from `HEAD`.
+    let own_index = run(
+        vec!["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        false,
+    )
+    .await
+    .ok()
+    .filter(|path| std::fs::copy(path, index).is_ok());
+    if own_index.is_none() {
+        run(vec!["read-tree", "HEAD"], true).await?;
+    }
     run(vec!["add", "--all"], true).await?;
     let tree = run(vec!["write-tree"], true).await?;
     if tree != head_tree {
