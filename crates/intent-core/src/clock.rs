@@ -97,3 +97,21 @@ pub fn iso_minus_ms(iso: &str, ms: u64) -> Option<String> {
 pub fn iso_ms_from_now(ms: u64) -> String {
     format_utc_fixed9(OffsetDateTime::now_utc() + Duration::milliseconds(ms.cast_signed()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_minus_ms_keeps_the_fixed_width_sortable_format() {
+        assert_eq!(
+            iso_minus_ms("2026-01-01T00:00:10.000000000Z", 30_000).as_deref(),
+            Some("2025-12-31T23:59:40.000000000Z")
+        );
+        assert_eq!(
+            iso_minus_ms("2026-01-01T00:00:00.5Z", 1).as_deref(),
+            Some("2026-01-01T00:00:00.499000000Z")
+        );
+        assert_eq!(iso_minus_ms("not a time", 1), None);
+    }
+}

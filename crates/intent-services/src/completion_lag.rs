@@ -26,22 +26,26 @@ pub(crate) const COMPLETION_EVENT_TYPES: [&str; 4] =
 /// with an older stamp after a newer one; the window covers that, and the
 /// seen set drops what the loop already handled.
 const REPLAY_SKEW_MS: u64 = 30_000;
-/// Event ids remembered for de-duplication. Covers far more completions than
-/// one replay window holds; an id that falls out is harmless (its watch is
-/// already retired, so a second pass finds nothing to deliver).
-const SEEN_CAPACITY: usize = 4_096;
-/// Log rows read per page during a replay.
+/// Log rows read per page during a replay. A replay reads every page: the
+/// query is newest first, so a row cap would drop the oldest rows, which
+/// are the ones the ring dropped.
 const REPLAY_PAGE: i64 = 256;
-/// Upper bound on rows one replay reads.
-const REPLAY_MAX: usize = 4_096;
 
-/// What the completion loop has handled: recent event ids and the newest
-/// event timestamp, bounded below by the loop's start.
+/// What the completion loop has handled: the ids of handled events that a
+/// replay can still read, and the newest event timestamp, bounded below by
+/// the loop's start.
+///
+/// An id is forgotten only once its timestamp falls before the replay
+/// window's start, which never moves back, so no replay can read it again.
+/// Forgetting by count instead could let a replay handle a report-less
+/// `agent:idle` twice and fire a watch re-armed since (no report identity
+/// guards it).
 pub(crate) struct CompletionLagState {
     started_at: String,
     newest: Option<String>,
     seen: HashSet<String>,
-    order: VecDeque<String>,
+    /// `(timestamp, id)` in handling order, for forgetting old ids.
+    order: VecDeque<(String, String)>,
 }
 
 impl CompletionLagState {
@@ -59,18 +63,23 @@ impl CompletionLagState {
         if !self.seen.insert(event.id.clone()) {
             return false;
         }
-        self.order.push_back(event.id.clone());
-        if self.order.len() > SEEN_CAPACITY {
-            if let Some(old) = self.order.pop_front() {
-                self.seen.remove(&old);
-            }
-        }
+        self.order
+            .push_back((event.timestamp.clone(), event.id.clone()));
         if self
             .newest
             .as_deref()
             .is_none_or(|n| event.timestamp.as_str() > n)
         {
             self.newest = Some(event.timestamp.clone());
+        }
+        // Forget ids no replay can read again. Handling order is close to
+        // timestamp order; an out-of-order entry behind a newer one is kept
+        // longer, which is safe.
+        let cutoff = self.replay_since();
+        while self.order.front().is_some_and(|(ts, _)| *ts < cutoff) {
+            if let Some((_, id)) = self.order.pop_front() {
+                self.seen.remove(&id);
+            }
         }
         true
     }
@@ -115,14 +124,6 @@ impl Services {
                     let short = page.len() < usize::try_from(REPLAY_PAGE).unwrap_or(usize::MAX);
                     events.extend(page);
                     if short {
-                        break;
-                    }
-                    if events.len() >= REPLAY_MAX {
-                        tracing::warn!(
-                            read = events.len(),
-                            %since,
-                            "completion lag replay hit its row cap; older completions rely on reconcile"
-                        );
                         break;
                     }
                 }
@@ -181,12 +182,28 @@ mod tests {
     }
 
     #[test]
-    fn the_seen_set_is_bounded() {
+    fn an_id_is_forgotten_only_once_no_replay_can_read_it() {
         let mut state = CompletionLagState::new("2026-01-01T00:00:00.000000000Z".into());
-        for i in 0..=SEEN_CAPACITY {
+        let old = event("old", "2026-01-01T00:01:00.000000000Z");
+        state.first_sighting(&old);
+        // 20 s later: still inside the next replay's window, so remembered.
+        state.first_sighting(&event("mid", "2026-01-01T00:01:20.000000000Z"));
+        assert!(state.seen.contains("old"));
+        assert!(!state.first_sighting(&old));
+        // 40 s later: the window starts at 00:01:10, after `old`.
+        state.first_sighting(&event("new", "2026-01-01T00:01:40.000000000Z"));
+        assert!(!state.seen.contains("old"), "an unreadable id is forgotten");
+        assert!(state.seen.contains("mid"), "a readable id is kept");
+        assert!(old.timestamp < state.replay_since());
+    }
+
+    #[test]
+    fn many_events_in_one_window_are_all_remembered() {
+        let mut state = CompletionLagState::new("2026-01-01T00:00:00.000000000Z".into());
+        for i in 0..10_000 {
             state.first_sighting(&event(&i.to_string(), "2026-01-01T00:01:00.000000000Z"));
         }
-        assert_eq!(state.seen.len(), SEEN_CAPACITY);
-        assert!(state.first_sighting(&event("0", "2026-01-01T00:01:00.000000000Z")));
+        assert_eq!(state.seen.len(), 10_000);
+        assert!(!state.first_sighting(&event("0", "2026-01-01T00:01:00.000000000Z")));
     }
 }

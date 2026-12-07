@@ -8969,8 +8969,11 @@ impl Services {
                         .collect(),
                     ..Default::default()
                 };
-                let mut lag = completion_lag::CompletionLagState::new(now_iso());
                 let mut sub = bus.subscribe(filter);
+                // Stamped after subscribing: a completion published before
+                // this point never reaches the subscription and belongs to
+                // startup recovery, so the replay window must not reach it.
+                let mut lag = completion_lag::CompletionLagState::new(now_iso());
                 while let Some(delivery) = sub.recv_delivery().await {
                     let events = match delivery {
                         Delivery::Batch(events) => events,

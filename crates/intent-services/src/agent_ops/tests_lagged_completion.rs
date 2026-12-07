@@ -107,6 +107,7 @@ async fn a_lagged_bus_does_not_drop_a_completion() {
     let parent = create_agent(&svc, &ws, "Parent").await;
     let blocker = delegate(&svc, &ws, &parent).await;
     let target = delegate(&svc, &ws, &parent).await;
+    let sentinel = delegate(&svc, &ws, &parent).await;
     assert_eq!(svc.find_watches_for_child(&target).len(), 1);
 
     let _worker = svc.spawn_completion_delivery_loop();
@@ -146,29 +147,25 @@ async fn a_lagged_bus_does_not_drop_a_completion() {
     fill(&bus, &ws, FILL_AFTER);
     park.open();
 
-    // The parent is still woken for the target, exactly once.
-    let woken = timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(10)),
-        async {
-            loop {
-                if parent_text(&svc, &parent).await.contains("target report")
-                    && svc.find_watches_for_child(&target).is_empty()
-                {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        },
-    )
-    .await;
-    let text = parent_text(&svc, &parent).await;
+    // The parent is still woken for the target.
+    let text = wait_for_wake(&svc, &parent, "target report").await;
     assert!(
-        woken.is_ok(),
-        "a lagged ring dropped the target's completion wake; parent transcript:\n{text}"
+        svc.find_watches_for_child(&target).is_empty(),
+        "the target's watch is retired:\n{text}"
     );
-    // Let any duplicate delivery land before counting.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let text = parent_text(&svc, &parent).await;
+
+    // Exactly once: the loop handles deliveries in order, so once a later
+    // completion's wake lands, every event queued before it (including any
+    // replayed duplicate of the target) has been handled.
+    bus.publish(&completion(
+        &ws,
+        AGENT_IDLE,
+        &sentinel.0,
+        json!({ "agentId": sentinel.0, "completionReport": "sentinel report" }),
+    ))
+    .await
+    .expect("publish sentinel idle");
+    let text = wait_for_wake(&svc, &parent, "sentinel report").await;
     assert_eq!(
         text.matches("target report").count(),
         1,
@@ -178,5 +175,71 @@ async fn a_lagged_bus_does_not_drop_a_completion() {
         text.matches("blocker report").count(),
         1,
         "the blocker's wake must not be replayed:\n{text}"
+    );
+}
+
+/// Wait until the parent's transcript contains `needle`; returns the
+/// transcript, or fails naming it.
+async fn wait_for_wake(svc: &Services, parent: &AgentId, needle: &str) -> String {
+    let woken = timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            loop {
+                if parent_text(svc, parent).await.contains(needle) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await;
+    let text = parent_text(svc, parent).await;
+    assert!(
+        woken.is_ok(),
+        "no wake containing {needle:?} reached the parent (a lagged ring dropped it); transcript:\n{text}"
+    );
+    text
+}
+
+/// A replay returns every logged completion in the window, oldest first,
+/// across many pages: the oldest rows are the ones a lagged ring dropped, so
+/// no page or row limit may cut them (the log query is newest first).
+#[intent_test_macros::daemon_test]
+async fn a_replay_keeps_the_oldest_completion_across_pages() {
+    // More than the 4,096-row limit an earlier version had, so a limit
+    // on the newest rows would drop `agent-0`.
+    const ROWS: usize = 5_000;
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let ws = WorkspaceId::new();
+    store.insert_workspace(&workspace(&ws)).await.expect("ws");
+    let svc = Services::new_isolated(store);
+    let state = crate::completion_lag::CompletionLagState::new(now_iso());
+
+    let rows: Vec<NewEvent> = (0..ROWS)
+        .map(|i| {
+            let agent = format!("agent-{i}");
+            completion(&ws, AGENT_FAILED, &agent, json!({ "agentId": agent }))
+        })
+        .collect();
+    // Batched: one insert of every row exceeds SQLite's bind-variable limit.
+    for batch in rows.chunks(500) {
+        svc.store()
+            .insert_events_seq(batch)
+            .await
+            .expect("log completions");
+    }
+
+    let replayed = svc.completion_events_for_replay(&state).await;
+    assert_eq!(replayed.len(), ROWS, "every logged completion is replayed");
+    assert_eq!(
+        replayed[0].data["agentId"], "agent-0",
+        "the oldest completion (the first one a lagged ring drops) is kept"
+    );
+    assert!(
+        replayed
+            .windows(2)
+            .all(|w| (&w[0].timestamp, &w[0].id) <= (&w[1].timestamp, &w[1].id)),
+        "replayed in publish order"
     );
 }
