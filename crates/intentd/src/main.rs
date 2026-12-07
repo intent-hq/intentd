@@ -3787,6 +3787,7 @@ struct ProcUsage {
     cpu_bits: std::sync::atomic::AtomicU32,
     memory_bytes: std::sync::atomic::AtomicU64,
     fd_count: std::sync::atomic::AtomicU64,
+    load_average: std::sync::RwLock<Option<intent_transport::LoadAverage>>,
 }
 
 impl ProcUsage {
@@ -3815,6 +3816,20 @@ impl ProcUsage {
     fn fd_count(&self) -> Option<u64> {
         let n = self.fd_count.load(std::sync::atomic::Ordering::Relaxed);
         (n > 0).then_some(n)
+    }
+
+    fn store_load_average(&self, load: Option<intent_transport::LoadAverage>) {
+        *self
+            .load_average
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = load;
+    }
+
+    fn load_average(&self) -> Option<intent_transport::LoadAverage> {
+        *self
+            .load_average
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -4006,6 +4021,14 @@ fn spawn_proc_usage_sampler() -> Arc<ProcUsage> {
         }
     };
     sample_fds(&usage);
+    let sample_load = |usage: &ProcUsage| {
+        usage.store_load_average(
+            intent_services::host_resources::sample_load_average().and_then(
+                |(one, five, fifteen)| intent_transport::LoadAverage::new(one, five, fifteen),
+            ),
+        );
+    };
+    sample_load(&usage);
 
     // Descriptor sampling does not need the pid, so a pid lookup failure only
     // disables the cpu/memory half of the tick.
@@ -4045,6 +4068,7 @@ fn spawn_proc_usage_sampler() -> Arc<ProcUsage> {
                 sample(sys, &task_usage);
             }
             sample_fds(&task_usage);
+            sample_load(&task_usage);
         }
     });
     usage
@@ -4991,6 +5015,7 @@ impl SystemControl for DaemonControl {
             device_kind: host_environment.device_kind,
             hardware_model: host_environment.hardware_model,
             cpu_percent,
+            load_average: self.proc_usage.load_average(),
             memory_bytes,
             child_processes: child_tree.as_ref().map(|s| s.count),
             child_memory_bytes: child_tree.as_ref().map(|s| s.memory_bytes),
@@ -7741,6 +7766,13 @@ fn print_status(config: &Config, r: &Value) {
         "  cpuPercent: {:.1}",
         r["cpuPercent"].as_f64().unwrap_or(0.0)
     );
+    if let (Some(one), Some(five), Some(fifteen)) = (
+        r["loadAverage"]["one"].as_f64(),
+        r["loadAverage"]["five"].as_f64(),
+        r["loadAverage"]["fifteen"].as_f64(),
+    ) {
+        println!("  loadAverage: {one:.2}, {five:.2}, {fifteen:.2}");
+    }
     println!("  memoryBytes: {}", r["memoryBytes"].as_u64().unwrap_or(0));
     if let Some(count) = r["fdCount"].as_u64() {
         match r["fdLimit"].as_u64() {

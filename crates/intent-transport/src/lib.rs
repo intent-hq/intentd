@@ -19,7 +19,7 @@ pub use context::{
     Caller,
 };
 pub use control::{
-    FileWatchStatus, IdleUpdateCheckStatus, RemoteLinks, SystemControl, SystemStatus,
+    FileWatchStatus, IdleUpdateCheckStatus, LoadAverage, RemoteLinks, SystemControl, SystemStatus,
 };
 pub use drafts::handle_frame as drafts_fast_path;
 pub use host_env::{
