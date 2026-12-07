@@ -43,13 +43,189 @@ pub trait Admission {
     }
 }
 
+/// Which admission gates a recurring background loop.
+#[derive(Clone, Copy)]
+enum LoopGate {
+    /// The backend's own upkeep (`startup_work`), started in node mode too.
+    Upkeep,
+    /// Orchestration work (`orchestration`), skipped in node mode.
+    Orchestration,
+}
+
+impl LoopGate {
+    const fn is(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Upkeep, Self::Upkeep) | (Self::Orchestration, Self::Orchestration)
+        )
+    }
+}
+
+/// One recurring background loop started by [`start_background`].
+#[derive(Clone, Copy)]
+struct BackgroundLoop {
+    name: &'static str,
+    gate: LoopGate,
+    start: fn(&Services) -> JoinHandle<()>,
+}
+
+/// Every recurring background loop [`start_background`] keeps in
+/// [`Background`], in start order. [`LOOPS`], [`UPKEEP_LOOPS`], and
+/// [`TENANT_LOOPS`] are derived from this list so adding or removing a loop
+/// updates the counts automatically.
+const BACKGROUND_LOOPS: &[BackgroundLoop] = &[
+    // Background PR refresh (§7.6): periodically re-fetch linked PRs (and
+    // discover/link PRs for workspaces without one), persist any change, and
+    // emit `pr:*` events so clients update without polling.
+    // Tiered by workspace recency to trim forge load (§7.7): recently-active
+    // workspaces refresh every 180s tick, idle ones only on every 10th tick
+    // (~30 min). Safe when source control is unconfigured (a sweep with due
+    // workspaces logs and swallows the missing-provider error). Aborted on
+    // clean shutdown.
+    BackgroundLoop {
+        name: "pr_refresh",
+        gate: LoopGate::Orchestration,
+        start: |services| services.spawn_pr_refresh_loop(Duration::from_secs(60)),
+    },
+    // Centralized PR-monitor loop (`ws.pr.monitor`): every `[prMonitor]
+    // pollSeconds` (read live, floor 10s), poll the due active monitors —
+    // each PR on an effective interval stretched to fit the `[prMonitor]
+    // hourlyRequestBudget` cost model (a cadence planner, not a request
+    // limiter) and stretched further ahead of exhaustion when the tick's
+    // shared quota probe shows the remaining quota would not cover the
+    // projected spend to reset within `quotaSharePercent`, a capped
+    // oldest-first subset per tick — diff each
+    // against its persisted baseline, and deliver one consolidated wake once
+    // the PR has been quiet for the debounce window. Safe when source control
+    // is unconfigured (the tick logs and returns). Aborted on clean shutdown.
+    BackgroundLoop {
+        name: "pr_monitor",
+        gate: LoopGate::Orchestration,
+        start: Services::spawn_pr_monitor_loop,
+    },
+    // Completion-delivery worker (AS-3): wake parents holding a
+    // completion watch when their delegated child finishes. No-op-safe without
+    // an event bus. Held for the process lifetime and aborted on clean shutdown.
+    BackgroundLoop {
+        name: "completion_delivery",
+        gate: LoopGate::Orchestration,
+        start: Services::spawn_completion_delivery_loop,
+    },
+    // Auto-commit-on-idle worker (LNI-1, §5.6): subscribe to `agent:idle` and
+    // commit each task-linked agent's changes with `Agent-Id:` and
+    // `Linked-Note-Id:` trailers via `git_agent_commit`. No-op-safe without an
+    // event bus. Aborted on clean shutdown.
+    BackgroundLoop {
+        name: "auto_commit",
+        gate: LoopGate::Orchestration,
+        start: Services::spawn_auto_commit_loop,
+    },
+    // Push relay publisher: idle until `push.relayEnabled` is on and a phone
+    // is linked. Aborted on clean shutdown.
+    BackgroundLoop {
+        name: "push_publisher",
+        gate: LoopGate::Orchestration,
+        start: Services::spawn_push_publisher,
+    },
+    // Idle PR refresh worker: on `agent:idle`, check that workspace's branch
+    // PR, git roots, and stale PR monitors once, through the same automatic
+    // admission, rate-limit pause, and budgets as the 60 s sweep. No-op-safe
+    // without an event bus. Aborted on clean shutdown.
+    BackgroundLoop {
+        name: "idle_pr_refresh",
+        gate: LoopGate::Orchestration,
+        start: Services::spawn_idle_pr_refresh_loop,
+    },
+    // Agent-locks recompute worker (§5.19/§6.5): watch agent lifecycle, task
+    // status, auto-commit policy, and tracked-change events and publish the
+    // per-workspace `changes:agent-locks` snapshot when it changes. No-op-safe
+    // without an event bus. Aborted on clean shutdown.
+    BackgroundLoop {
+        name: "agent_locks",
+        gate: LoopGate::Orchestration,
+        start: Services::spawn_agent_locks_loop,
+    },
+    // Stale tracked-change sweep (intent-hq/intent#7266): shortly after
+    // startup and then periodically, delete working-stage attribution rows
+    // whose path git reports clean (ignored, deleted, reverted, committed
+    // outside the daemon). Aborted on clean shutdown.
+    BackgroundLoop {
+        name: "tracked_changes_sweep",
+        gate: LoopGate::Orchestration,
+        start: Services::spawn_tracked_changes_sweep_loop,
+    },
+    // Script output cleanup: at startup delete the on-disk output of
+    // workspaces that no longer exist, then hourly delete run logs older than
+    // `scripts.outputRetentionHours` (read live; `0` disables), keeping the
+    // current run of any running script. Aborted on clean shutdown.
+    BackgroundLoop {
+        name: "script_output_sweep",
+        gate: LoopGate::Orchestration,
+        start: crate::RuntimeServicesExt::spawn_script_output_sweep_loop,
+    },
+    // Automatic archive and automatic purge (PROTOCOL §5.1) run as jobs:
+    // see `shared_jobs`.
+    // Idle auto-compaction (PROTOCOL §5.5): every 30 s, compact a large idle
+    // agent shortly before its prompt cache expires when
+    // `agents.autoCompactEnabled` is on (read live). Started after the
+    // context-usage hydration, so agents already in their window are
+    // considered. Aborted on clean shutdown.
+    BackgroundLoop {
+        name: "auto_compact",
+        gate: LoopGate::Orchestration,
+        start: Services::spawn_auto_compact_loop,
+    },
+    BackgroundLoop {
+        name: "execution_context",
+        gate: LoopGate::Upkeep,
+        start: crate::RuntimeServicesExt::spawn_execution_context_loop,
+    },
+];
+
+const fn count_loops(loops: &[BackgroundLoop], gate: LoopGate) -> usize {
+    let mut count = 0;
+    let mut i = 0;
+    while i < loops.len() {
+        if loops[i].gate.is(gate) {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+fn start_loops(
+    loops: &[BackgroundLoop],
+    services: &Services,
+    startup_work: &impl Admission,
+    orchestration: &impl Admission,
+) -> Vec<JoinHandle<()>> {
+    loops
+        .iter()
+        .map(|spec| {
+            let start = spec.start;
+            match spec.gate {
+                LoopGate::Upkeep => startup_work.spawn(|| start(services)),
+                LoopGate::Orchestration => orchestration.spawn(|| start(services)),
+            }
+        })
+        .collect()
+}
+
+/// Names of the recurring background loops started by [`start_background`], in
+/// start order.
+#[must_use]
+pub fn background_loop_names() -> impl ExactSizeIterator<Item = &'static str> {
+    BACKGROUND_LOOPS.iter().map(|spec| spec.name)
+}
+
 /// How many loops [`start_background`] keeps in [`Background`] when both
 /// admissions allow them.
-pub const LOOPS: usize = 11;
+pub const LOOPS: usize = BACKGROUND_LOOPS.len();
 
 /// How many of them are the backend's own upkeep (`startup_work`), started
 /// in node mode too.
-pub const UPKEEP_LOOPS: usize = 1;
+pub const UPKEEP_LOOPS: usize = count_loops(BACKGROUND_LOOPS, LoopGate::Upkeep);
 
 /// The job runner a [`TenantRuntime`] adds to [`start_background`]'s loops
 /// ([`start_job_runner`]). It runs the tenant's store sweeps (event
@@ -224,84 +400,9 @@ pub fn start_background(
             services_remote_resume.resume_exposed_machines().await;
         })
     }));
-    // Background PR refresh (§7.6): periodically re-fetch linked PRs (and
-    // discover/link PRs for workspaces without one), persist any change, and
-    // emit `pr:*` events so clients update without polling.
-    // Tiered by workspace recency to trim forge load (§7.7): recently-active
-    // workspaces refresh every 180s tick, idle ones only on every 10th tick
-    // (~30 min). Safe when source control is unconfigured (a sweep with due
-    // workspaces logs and swallows the missing-provider error). Aborted on
-    // clean shutdown.
-    let pr_refresh =
-        orchestration.spawn(|| services.spawn_pr_refresh_loop(std::time::Duration::from_secs(60)));
-    // Centralized PR-monitor loop (`ws.pr.monitor`): every `[prMonitor]
-    // pollSeconds` (read live, floor 10s), poll the due active monitors —
-    // each PR on an effective interval stretched to fit the `[prMonitor]
-    // hourlyRequestBudget` cost model (a cadence planner, not a request
-    // limiter) and stretched further ahead of exhaustion when the tick's
-    // shared quota probe shows the remaining quota would not cover the
-    // projected spend to reset within `quotaSharePercent`, a capped
-    // oldest-first subset per tick — diff each
-    // against its persisted baseline, and deliver one consolidated wake once
-    // the PR has been quiet for the debounce window. Safe when source control
-    // is unconfigured (the tick logs and returns). Aborted on clean shutdown.
-    let pr_monitor_loop = orchestration.spawn(|| services.spawn_pr_monitor_loop());
-    // Completion-delivery worker (AS-3): wake parents holding a
-    // completion watch when their delegated child finishes. No-op-safe without
-    // an event bus. Held for the process lifetime and aborted on clean shutdown.
-    let completion_delivery = orchestration.spawn(|| services.spawn_completion_delivery_loop());
-    // Auto-commit-on-idle worker (LNI-1, §5.6): subscribe to `agent:idle` and
-    // commit each task-linked agent's changes with `Agent-Id:` and
-    // `Linked-Note-Id:` trailers via `git_agent_commit`. No-op-safe without an
-    // event bus. Aborted on clean shutdown.
-    let auto_commit_loop = orchestration.spawn(|| services.spawn_auto_commit_loop());
-    // Push relay publisher: idle until `push.relayEnabled` is on and a phone
-    // is linked. Aborted on clean shutdown.
-    let push_publisher = orchestration.spawn(|| services.spawn_push_publisher());
-    // Idle PR refresh worker: on `agent:idle`, check that workspace's branch
-    // PR, git roots, and stale PR monitors once, through the same automatic
-    // admission, rate-limit pause, and budgets as the 60 s sweep. No-op-safe
-    // without an event bus. Aborted on clean shutdown.
-    let idle_pr_refresh_loop = orchestration.spawn(|| services.spawn_idle_pr_refresh_loop());
-    // Agent-locks recompute worker (§5.19/§6.5): watch agent lifecycle, task
-    // status, auto-commit policy, and tracked-change events and publish the
-    // per-workspace `changes:agent-locks` snapshot when it changes. No-op-safe
-    // without an event bus. Aborted on clean shutdown.
-    let agent_locks_loop = orchestration.spawn(|| services.spawn_agent_locks_loop());
-    // Stale tracked-change sweep (intent-hq/intent#7266): shortly after
-    // startup and then periodically, delete working-stage attribution rows
-    // whose path git reports clean (ignored, deleted, reverted, committed
-    // outside the daemon). Aborted on clean shutdown.
-    let tracked_changes_sweep = orchestration.spawn(|| services.spawn_tracked_changes_sweep_loop());
-    // Script output cleanup: at startup delete the on-disk output of
-    // workspaces that no longer exist, then hourly delete run logs older than
-    // `scripts.outputRetentionHours` (read live; `0` disables), keeping the
-    // current run of any running script. Aborted on clean shutdown.
-    let script_output_sweep = orchestration.spawn(|| services.spawn_script_output_sweep_loop());
-    // Automatic archive and automatic purge (PROTOCOL §5.1) run as jobs:
-    // see `shared_jobs`.
-    // Idle auto-compaction (PROTOCOL §5.5): every 30 s, compact a large idle
-    // agent shortly before its prompt cache expires when
-    // `agents.autoCompactEnabled` is on (read live). Started after the
-    // context-usage hydration, so agents already in their window are
-    // considered. Aborted on clean shutdown.
-    let auto_compact_loop = orchestration.spawn(|| services.spawn_auto_compact_loop());
-    let execution_context_loop = startup_work.spawn(|| services.spawn_execution_context_loop());
     Background {
         sweeps,
-        loops: vec![
-            pr_refresh,
-            pr_monitor_loop,
-            completion_delivery,
-            auto_commit_loop,
-            push_publisher,
-            idle_pr_refresh_loop,
-            agent_locks_loop,
-            tracked_changes_sweep,
-            script_output_sweep,
-            auto_compact_loop,
-            execution_context_loop,
-        ],
+        loops: start_loops(BACKGROUND_LOOPS, services, startup_work, orchestration),
     }
 }
 
@@ -1081,5 +1182,96 @@ mod tests {
         let _ = release.send(());
         graceful.await.unwrap();
         recovery.drain().await;
+    }
+
+    struct FixedAdmission(bool);
+
+    impl Admission for FixedAdmission {
+        fn allowed(&self) -> bool {
+            self.0
+        }
+    }
+
+    fn dummy_loop(_services: &Services) -> JoinHandle<()> {
+        tokio::spawn(std::future::pending::<()>())
+    }
+
+    /// Adding loops to a list updates both the derived counts and what
+    /// `start_loops` spawns under every admission pair, with no separate
+    /// count constant to keep in sync.
+    #[tokio::test]
+    async fn derived_counts_and_spawns_follow_the_loop_list() {
+        assert_eq!(
+            count_loops(BACKGROUND_LOOPS, LoopGate::Upkeep)
+                + count_loops(BACKGROUND_LOOPS, LoopGate::Orchestration),
+            LOOPS
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("svc.db"))
+            .await
+            .unwrap();
+        let services = Services::new_isolated(store);
+
+        let base = [
+            BackgroundLoop {
+                name: "base_orch",
+                gate: LoopGate::Orchestration,
+                start: dummy_loop,
+            },
+            BackgroundLoop {
+                name: "base_upkeep",
+                gate: LoopGate::Upkeep,
+                start: dummy_loop,
+            },
+        ];
+        let mut with_extra = base.to_vec();
+        with_extra.push(BackgroundLoop {
+            name: "extra_orch",
+            gate: LoopGate::Orchestration,
+            start: dummy_loop,
+        });
+        with_extra.push(BackgroundLoop {
+            name: "extra_upkeep",
+            gate: LoopGate::Upkeep,
+            start: dummy_loop,
+        });
+
+        assert_eq!(with_extra.len(), base.len() + 2);
+        assert_eq!(
+            count_loops(&with_extra, LoopGate::Upkeep),
+            count_loops(&base, LoopGate::Upkeep) + 1
+        );
+        assert_eq!(
+            count_loops(&with_extra, LoopGate::Orchestration),
+            count_loops(&base, LoopGate::Orchestration) + 1
+        );
+
+        for (upkeep, orch, expected) in [
+            (false, false, 0),
+            (true, false, count_loops(&with_extra, LoopGate::Upkeep)),
+            (
+                false,
+                true,
+                count_loops(&with_extra, LoopGate::Orchestration),
+            ),
+            (true, true, with_extra.len()),
+        ] {
+            let mut bg = Background {
+                sweeps: Vec::new(),
+                loops: start_loops(
+                    &with_extra,
+                    &services,
+                    &FixedAdmission(upkeep),
+                    &FixedAdmission(orch),
+                ),
+            };
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(bg.loops_running(), expected);
+            bg.stop_loops().await;
+            assert_eq!(bg.loops_running(), 0);
+        }
     }
 }
