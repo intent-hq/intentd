@@ -8,6 +8,7 @@
 use std::time::{Duration, Instant};
 
 use intent_store::{Error, ForgeBudgetPolicy, ForgeGrant, ForgeProbe, Store};
+use intent_store::{FORGE_BUDGET_MAX_PAUSE, FORGE_PROBE_MAX_RESET};
 
 use crate::harness::{parity_test, TestDb};
 
@@ -220,8 +221,15 @@ parity_test!(
 parity_test!(one_probe_per_interval_is_shared, |store, tenant, db| {
     let other = second_handle(&store, tenant, db).await;
     let interval = Duration::from_secs(60);
+    let policy = policy();
     assert!(store.claim_forge_probe(KEY, interval).await.unwrap());
     assert!(!other.claim_forge_probe(KEY, interval).await.unwrap());
+    let claimed = other.forge_budget_status(KEY).await.unwrap().unwrap();
+    assert!(
+        claimed.probe_claimed_at_ms.is_some(),
+        "every handle sees the claim"
+    );
+    assert_eq!(claimed.probed_at_ms, None, "no result recorded yet");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -231,11 +239,13 @@ parity_test!(one_probe_per_interval_is_shared, |store, tenant, db| {
         limit: Some(5000),
         reset_at: Some(now + 120),
     };
-    store.record_forge_probe(KEY, &probe).await.unwrap();
+    store
+        .record_forge_probe(KEY, &probe, &policy)
+        .await
+        .unwrap();
     let status = other.forge_budget_status(KEY).await.unwrap().unwrap();
     assert_eq!(status.probe, probe);
     assert!(!other.claim_forge_probe(KEY, interval).await.unwrap());
-    let policy = policy();
     drain(&other, &policy).await;
     let ForgeGrant::Wait(wait) = other.take_forge_budget(KEY, 1, &policy).await.unwrap() else {
         panic!("an exhausted quota makes the take wait");
@@ -273,3 +283,144 @@ parity_test!(a_budget_refuses_bad_arguments, |store| {
     }
     assert_eq!(store.forge_budget_status(KEY).await.unwrap(), None);
 });
+
+// Two handles' first writes to a new key at once: both land, so a pause
+// opened beside a take is kept and the two takes share one full bucket.
+parity_test!(concurrent_first_writes_both_land, |store, tenant, db| {
+    let other = second_handle(&store, tenant, db).await;
+    let policy = policy();
+    for n in 0..5 {
+        let key = format!("github:https://race-{n}.example");
+        let (paused, taken) = tokio::join!(
+            store.pause_forge_budget(&key, Duration::from_secs(60), true),
+            other.take_forge_budget(&key, 15, &policy),
+        );
+        assert!(paused.unwrap().opened);
+        taken.unwrap();
+        assert!(
+            store
+                .forge_budget_status(&key)
+                .await
+                .unwrap()
+                .unwrap()
+                .paused_until_ms
+                .is_some(),
+            "the pause survives the concurrent first take"
+        );
+        let key = format!("github:https://share-{n}.example");
+        let (a, b) = tokio::join!(
+            store.take_forge_budget(&key, 15, &policy),
+            other.take_forge_budget(&key, 15, &policy),
+        );
+        let granted = [a.unwrap(), b.unwrap()]
+            .iter()
+            .filter(|g| matches!(g, ForgeGrant::Granted { .. }))
+            .count();
+        assert_eq!(granted, 1, "one bucket of 20 serves one take of 15");
+    }
+});
+
+// Nonsense times from a forge are cut on both backends instead of failing
+// on Postgres's timestamp range.
+parity_test!(nonsense_resets_and_pauses_are_cut, |store| {
+    let policy = policy();
+    let probe = ForgeProbe {
+        remaining: Some(10),
+        limit: Some(u64::MAX),
+        reset_at: Some(u64::MAX),
+    };
+    store
+        .record_forge_probe(KEY, &probe, &policy)
+        .await
+        .unwrap();
+    let status = store.forge_budget_status(KEY).await.unwrap().unwrap();
+    let reset_ms = i64::try_from(status.probe.reset_at.unwrap()).unwrap() * 1000;
+    let max_ms = i64::try_from(FORGE_PROBE_MAX_RESET.as_millis()).unwrap();
+    assert!(reset_ms <= status.now_ms + max_ms, "the reset is cut");
+    assert_eq!(
+        status.probe.limit, None,
+        "a limit over i64 reads as unknown"
+    );
+    let change = store
+        .pause_forge_budget(KEY, Duration::MAX, true)
+        .await
+        .unwrap();
+    let left = store
+        .forge_budget_status(KEY)
+        .await
+        .unwrap()
+        .unwrap()
+        .paused_for()
+        .unwrap();
+    assert!(left <= FORGE_BUDGET_MAX_PAUSE && change.opened);
+});
+
+/// A request handle never writes the budget: forge budget writes are owner
+/// work. It still reads.
+#[tokio::test]
+async fn a_request_handle_writes_no_budget() {
+    let Some(db) = crate::harness::test_db(false).await else {
+        return;
+    };
+    let owner = crate::harness::open_as_process(&db, "budget", "process-a").await;
+    let policy = policy();
+    owner.take_forge_budget(KEY, 1, &policy).await.unwrap();
+    let request = Store::open_postgres_request_as_process(
+        db.app.clone(),
+        intent_store::postgres::TenantId::new("budget").unwrap(),
+        intent_store::postgres::PostgresOptions::default(),
+        "process-r",
+        intent_store::OrchestratorOnly::for_tests(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        request.take_forge_budget(KEY, 1, &policy).await,
+        Err(Error::NotOwner(_))
+    ));
+    assert!(matches!(
+        request
+            .pause_forge_budget(KEY, Duration::from_secs(60), true)
+            .await,
+        Err(Error::NotOwner(_))
+    ));
+    assert!(matches!(
+        request
+            .claim_forge_probe(KEY, Duration::from_secs(60))
+            .await,
+        Err(Error::NotOwner(_))
+    ));
+    assert!(request.forge_budget_status(KEY).await.unwrap().is_some());
+}
+
+/// Tenants with the same forge key keep separate buckets and pauses.
+#[tokio::test]
+async fn tenants_keep_separate_budgets() {
+    let Some(db) = crate::harness::test_db(false).await else {
+        return;
+    };
+    let a = crate::harness::open(&db, "budget-a").await;
+    let b = crate::harness::open(&db, "budget-b").await;
+    let policy = policy();
+    a.pause_forge_budget(KEY, Duration::from_secs(60), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        drain(&b, &policy).await,
+        policy.capacity,
+        "b has its own full bucket"
+    );
+    assert!(matches!(
+        a.take_forge_budget(KEY, 1, &policy).await.unwrap(),
+        ForgeGrant::Paused(_)
+    ));
+    assert_eq!(
+        b.forge_budget_status(KEY)
+            .await
+            .unwrap()
+            .unwrap()
+            .paused_until_ms,
+        None,
+        "a's pause stays a's"
+    );
+}

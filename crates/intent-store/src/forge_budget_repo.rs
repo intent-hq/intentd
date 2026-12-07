@@ -34,6 +34,14 @@ use crate::Store;
 /// often, so a changed setting or a lifted pause is seen.
 pub const FORGE_BUDGET_MAX_WAIT: Duration = Duration::from_secs(60 * 60);
 
+/// The longest pause [`Store::pause_forge_budget`] records: a nonsense
+/// duration is cut to this.
+pub const FORGE_BUDGET_MAX_PAUSE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The furthest a recorded probe's reset may lie ahead (a quota window is
+/// at most an hour on GitHub): a nonsense reset is cut to this.
+pub const FORGE_PROBE_MAX_RESET: Duration = Duration::from_secs(2 * 60 * 60);
+
 /// The refill and capacity of a forge budget, from settings
 /// (`intent-services` `forge_budget`). Passed to every take, so a changed
 /// setting applies at the next take.
@@ -97,8 +105,12 @@ pub struct ForgeBudgetStatus {
     pub paused_until_ms: Option<i64>,
     /// Whether a recovered probe may lift the pause before its deadline.
     pub pause_early_lift: bool,
-    /// When the last probe was claimed or recorded.
+    /// When the last probe result was recorded: the age of `probe`.
     pub probed_at_ms: Option<i64>,
+    /// When the last probe was claimed. A claim later than `probed_at_ms`
+    /// is a probe in flight (or one whose claimant died); its result is
+    /// not in `probe` yet.
+    pub probe_claimed_at_ms: Option<i64>,
     /// The last recorded probe (all `None` before one, or after a failed one).
     pub probe: ForgeProbe,
     /// The database clock at the read.
@@ -122,6 +134,7 @@ pub(crate) struct BudgetRow {
     pub(crate) paused_until_ms: Option<i64>,
     pub(crate) pause_early_lift: bool,
     pub(crate) probed_at_ms: Option<i64>,
+    pub(crate) probe_claimed_at_ms: Option<i64>,
     pub(crate) probe_remaining: Option<i64>,
     pub(crate) probe_limit: Option<i64>,
     pub(crate) probe_reset_at_ms: Option<i64>,
@@ -136,6 +149,7 @@ impl BudgetRow {
         paused_until_ms: None,
         pause_early_lift: true,
         probed_at_ms: None,
+        probe_claimed_at_ms: None,
         probe_remaining: None,
         probe_limit: None,
         probe_reset_at_ms: None,
@@ -148,6 +162,7 @@ impl BudgetRow {
             paused_until_ms: self.paused_until_ms.filter(|until| *until > now_ms),
             pause_early_lift: self.pause_early_lift,
             probed_at_ms: self.probed_at_ms,
+            probe_claimed_at_ms: self.probe_claimed_at_ms,
             probe: ForgeProbe {
                 remaining: self.probe_remaining.and_then(|v| u64::try_from(v).ok()),
                 limit: self.probe_limit.and_then(|v| u64::try_from(v).ok()),
@@ -178,13 +193,15 @@ fn as_f64(v: u64) -> f64 {
 
 /// The pure transitions every backend applies to a locked row.
 pub(crate) mod rules {
+    use super::FORGE_PROBE_MAX_RESET;
     use super::{as_f64, duration_ms, ms_duration, BudgetRow, ForgeBudgetPolicy, ForgeGrant};
-    use super::{ForgePauseChange, ForgeProbe, FORGE_BUDGET_MAX_WAIT};
+    use super::{ForgePauseChange, ForgeProbe, FORGE_BUDGET_MAX_PAUSE, FORGE_BUDGET_MAX_WAIT};
     use std::time::Duration;
 
     /// Tokens per millisecond at `now`: the policy rate, lowered while a
     /// fresh probe's share of its `remaining`, spread over the time from
     /// the probe to its reset, is lower.
+    #[cfg(test)]
     pub(crate) fn rate_per_ms(row: &BudgetRow, policy: &ForgeBudgetPolicy, now: i64) -> f64 {
         refill_rate(row, policy, now).0
     }
@@ -200,7 +217,7 @@ pub(crate) mod rules {
             return (base, None);
         };
         let stale_at = reset.min(probed.saturating_add(duration_ms(policy.probe_fresh_for)));
-        if now >= stale_at || reset <= probed {
+        if now < probed || now >= stale_at || reset <= probed {
             return (base, None);
         }
         let share = as_f64(policy.share_percent.min(100)) / 100.0;
@@ -213,13 +230,19 @@ pub(crate) mod rules {
         }
     }
 
-    /// Adds the tokens earned since the last refill, up to capacity.
+    /// Adds the tokens earned since the last refill, up to capacity: at the
+    /// probe-lowered rate until the probe went stale, at the policy rate
+    /// after. Every write that changes the probe refills first, so the
+    /// probe in the row held over the whole span.
     pub(crate) fn refill(row: &mut BudgetRow, policy: &ForgeBudgetPolicy, now: i64) {
         let capacity = as_f64(policy.capacity);
         if now > row.refilled_at_ms {
+            let start = row.refilled_at_ms;
+            let (rate, lowered_until) = refill_rate(row, policy, start);
+            let split = lowered_until.map_or(now, |at| at.min(now));
             #[expect(clippy::cast_precision_loss, reason = "elapsed milliseconds")]
-            let elapsed = (now - row.refilled_at_ms) as f64;
-            let earned = elapsed * rate_per_ms(row, policy, now);
+            let earned = (split - start) as f64 * rate
+                + (now - split) as f64 * refill_rate(row, policy, split).0;
             if row.tokens < capacity {
                 row.tokens = (row.tokens + earned).min(capacity);
             }
@@ -245,8 +268,9 @@ pub(crate) mod rules {
 
     /// Refills, then grants `cost` when the bucket holds `min(cost,
     /// capacity)` tokens (a cost over capacity is granted on a full bucket
-    /// and leaves it negative), else reports the wait. A pause in force
-    /// denies first.
+    /// and leaves it negative, at least `-capacity`), else reports the
+    /// wait. A pause in force denies first; tokens keep refilling during
+    /// a pause, as the forge's window resets behind it.
     pub(crate) fn take(
         row: &mut BudgetRow,
         policy: &ForgeBudgetPolicy,
@@ -260,7 +284,7 @@ pub(crate) mod rules {
         let cost = as_f64(cost);
         let need = cost.min(as_f64(policy.capacity));
         if row.tokens >= need {
-            row.tokens -= cost;
+            row.tokens = (row.tokens - cost).max(-as_f64(policy.capacity));
             return ForgeGrant::Granted { tokens: row.tokens };
         }
         let (rate, lowered_until) = refill_rate(row, policy, now);
@@ -300,7 +324,7 @@ pub(crate) mod rules {
         pause_for: Duration,
         early_lift: bool,
     ) -> ForgePauseChange {
-        let until = now.saturating_add(duration_ms(pause_for));
+        let until = now.saturating_add(duration_ms(pause_for.min(FORGE_BUDGET_MAX_PAUSE)));
         let Some(current) = row.paused_until_ms.filter(|current| *current > now) else {
             row.paused_until_ms = Some(until);
             row.pause_early_lift = early_lift;
@@ -336,26 +360,37 @@ pub(crate) mod rules {
     }
 
     /// Claims the next probe when none was claimed or recorded within
-    /// `min_interval`.
+    /// `min_interval`. The claim has its own timestamp: the last result
+    /// keeps its age and its rate while the new probe is in flight.
     pub(crate) fn claim_probe(row: &mut BudgetRow, now: i64, min_interval: Duration) -> bool {
-        let due = row
-            .probed_at_ms
-            .is_none_or(|at| now >= at.saturating_add(duration_ms(min_interval)));
+        let last = row.probed_at_ms.max(row.probe_claimed_at_ms);
+        let due = last.is_none_or(|at| now >= at.saturating_add(duration_ms(min_interval)));
         if due {
-            row.probed_at_ms = Some(now);
+            row.probe_claimed_at_ms = Some(now);
         }
         due
     }
 
-    /// Stores a probe's result; the next interval starts now.
-    pub(crate) fn record_probe(row: &mut BudgetRow, now: i64, probe: &ForgeProbe) {
+    /// Stores a probe's result (a reset further than
+    /// [`FORGE_PROBE_MAX_RESET`] ahead is cut to it); the next interval
+    /// starts now.
+    pub(crate) fn record_probe(
+        row: &mut BudgetRow,
+        policy: &ForgeBudgetPolicy,
+        now: i64,
+        probe: &ForgeProbe,
+    ) {
+        refill(row, policy, now);
         row.probed_at_ms = Some(now);
         row.probe_remaining = probe.remaining.and_then(|v| i64::try_from(v).ok());
         row.probe_limit = probe.limit.and_then(|v| i64::try_from(v).ok());
         row.probe_reset_at_ms = probe
             .reset_at
-            .and_then(|s| i64::try_from(s).ok())
-            .map(|s| s.saturating_mul(1000));
+            .map(|s| i64::try_from(s).unwrap_or(i64::MAX))
+            .map(|s| {
+                s.saturating_mul(1000)
+                    .min(now.saturating_add(duration_ms(FORGE_PROBE_MAX_RESET)))
+            });
     }
 }
 
@@ -380,7 +415,10 @@ pub(crate) enum BudgetOp<'a> {
     ClaimProbe {
         min_interval: Duration,
     },
-    RecordProbe(&'a ForgeProbe),
+    RecordProbe {
+        policy: &'a ForgeBudgetPolicy,
+        probe: &'a ForgeProbe,
+    },
 }
 
 /// What a [`BudgetOp`] answered.
@@ -417,8 +455,8 @@ impl BudgetOp<'_> {
             Self::ClaimProbe { min_interval } => {
                 BudgetAnswer::Flag(rules::claim_probe(row, now, *min_interval))
             }
-            Self::RecordProbe(probe) => {
-                rules::record_probe(row, now, probe);
+            Self::RecordProbe { policy, probe } => {
+                rules::record_probe(row, policy, now, probe);
                 BudgetAnswer::Settled
             }
         }
@@ -518,8 +556,9 @@ impl Store {
         }
     }
 
-    /// Closes forge budget `key` for `pause_for` from now after a
-    /// rate-limited call, or extends the pause in force (never earlier).
+    /// Closes forge budget `key` for `pause_for` from now (at most
+    /// [`FORGE_BUDGET_MAX_PAUSE`]) after a rate-limited call, or extends the
+    /// pause in force (never earlier).
     /// `early_lift: false` keeps the whole window even if a probe recovers;
     /// an extension can clear the early lift but not set it.
     ///
@@ -567,7 +606,9 @@ impl Store {
 
     /// Claims the next quota probe of forge budget `key`: `true` (and the
     /// interval starts now) when no probe was claimed or recorded within
-    /// `min_interval`, so one process probes per interval.
+    /// `min_interval`, so one process probes per interval. The last result
+    /// keeps its age and rate meanwhile; [`ForgeBudgetStatus`] shows the
+    /// claim beside it.
     ///
     /// # Errors
     ///
@@ -582,15 +623,23 @@ impl Store {
         }
     }
 
-    /// Records a quota probe's result for every process; the next probe
-    /// interval starts now.
+    /// Records a quota probe's result for every process (a reset more than
+    /// [`FORGE_PROBE_MAX_RESET`] ahead is cut to it); the next probe
+    /// interval starts now. `policy` refills the tokens earned under the
+    /// previous result first.
     ///
     /// # Errors
     ///
     /// As [`Store::take_forge_budget`].
-    pub async fn record_forge_probe(&self, key: &str, probe: &ForgeProbe) -> Result<()> {
+    pub async fn record_forge_probe(
+        &self,
+        key: &str,
+        probe: &ForgeProbe,
+        policy: &ForgeBudgetPolicy,
+    ) -> Result<()> {
+        validate_policy(policy)?;
         match self
-            .forge_budget_write(key, BudgetOp::RecordProbe(probe))
+            .forge_budget_write(key, BudgetOp::RecordProbe { policy, probe })
             .await?
         {
             BudgetAnswer::Settled => Ok(()),
@@ -622,6 +671,7 @@ fn row_from_sqlite(r: &sqlx::sqlite::SqliteRow) -> BudgetRow {
         paused_until_ms: r.get("paused_until"),
         pause_early_lift: r.get::<i64, _>("pause_early_lift") != 0,
         probed_at_ms: r.get("probed_at"),
+        probe_claimed_at_ms: r.get("probe_claimed_at"),
         probe_remaining: r.get("probe_remaining"),
         probe_limit: r.get("probe_limit"),
         probe_reset_at_ms: r.get("probe_reset_at"),
@@ -629,7 +679,7 @@ fn row_from_sqlite(r: &sqlx::sqlite::SqliteRow) -> BudgetRow {
 }
 
 const SQLITE_COLUMNS: &str = "tokens, refilled_at, paused_until, pause_early_lift, probed_at, \
-     probe_remaining, probe_limit, probe_reset_at";
+     probe_claimed_at, probe_remaining, probe_limit, probe_reset_at";
 
 impl crate::SqliteStore {
     pub(crate) async fn forge_budget_write(
@@ -654,11 +704,12 @@ impl crate::SqliteStore {
             if row.is_none() || budget != before {
                 sqlx::query(
                     "INSERT INTO forge_budget (forge_key, tokens, refilled_at, paused_until, \
-                     pause_early_lift, probed_at, probe_remaining, probe_limit, probe_reset_at, \
-                     updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     pause_early_lift, probed_at, probe_claimed_at, probe_remaining, probe_limit, \
+                     probe_reset_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                      ON CONFLICT (forge_key) DO UPDATE SET tokens = excluded.tokens, \
                      refilled_at = excluded.refilled_at, paused_until = excluded.paused_until, \
                      pause_early_lift = excluded.pause_early_lift, probed_at = excluded.probed_at, \
+                     probe_claimed_at = excluded.probe_claimed_at, \
                      probe_remaining = excluded.probe_remaining, \
                      probe_limit = excluded.probe_limit, probe_reset_at = excluded.probe_reset_at, \
                      updated_at = excluded.updated_at",
@@ -669,6 +720,7 @@ impl crate::SqliteStore {
                 .bind(budget.paused_until_ms)
                 .bind(i64::from(budget.pause_early_lift))
                 .bind(budget.probed_at_ms)
+                .bind(budget.probe_claimed_at_ms)
                 .bind(budget.probe_remaining)
                 .bind(budget.probe_limit)
                 .bind(budget.probe_reset_at_ms)
@@ -684,15 +736,18 @@ impl crate::SqliteStore {
     }
 
     pub(crate) async fn forge_budget_status(&self, key: &str) -> Result<Option<ForgeBudgetStatus>> {
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {SQLITE_COLUMNS} FROM forge_budget WHERE forge_key = ?"
-        )))
-        .bind(key)
-        .fetch_optional(self.read_pool())
+        crate::with_read_retry(|| async {
+            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {SQLITE_COLUMNS} FROM forge_budget WHERE forge_key = ?"
+            )))
+            .bind(key)
+            .fetch_optional(self.read_pool())
+            .await
+            .map_err(internal("forge budget status"))?;
+            let now = crate::job_repo::now_ms();
+            Ok(row.map(|r| row_from_sqlite(&r).status(now)))
+        })
         .await
-        .map_err(internal("forge budget status"))?;
-        let now = crate::job_repo::now_ms();
-        Ok(row.map(|r| row_from_sqlite(&r).status(now)))
     }
 }
 
@@ -783,6 +838,101 @@ mod tests {
             ForgeGrant::Wait(Duration::from_secs(130)),
             "it waits for capacity (100) from -30"
         );
+        let mut row = full(now);
+        assert_eq!(
+            take(&mut row, &policy(), now, 250),
+            ForgeGrant::Granted { tokens: -100.0 },
+            "an overdraw stops at -capacity"
+        );
+    }
+
+    #[test]
+    fn a_claim_keeps_the_last_results_age_and_rate() {
+        let now = HOUR_MS;
+        let mut row = full(now);
+        let low = ForgeProbe {
+            remaining: Some(600),
+            limit: Some(5000),
+            reset_at: Some(u64::try_from((now + 1_200_000) / 1000).unwrap()),
+        };
+        record_probe(&mut row, &policy(), now, &low);
+        let before = rate_per_ms(&row, &policy(), now + 60_000);
+        assert!(claim_probe(&mut row, now + 60_000, Duration::from_secs(60)));
+        assert_eq!(row.probed_at_ms, Some(now), "the result keeps its age");
+        assert_eq!(row.probe_claimed_at_ms, Some(now + 60_000));
+        assert!((rate_per_ms(&row, &policy(), now + 60_000) - before).abs() < 1e-15);
+        // The claimant died: the old result still goes stale on time.
+        assert!(
+            (rate_per_ms(&row, &policy(), now + 300_000) * 1000.0 - 1.0).abs() < 1e-9,
+            "stale 300 s after it was recorded, not after the claim"
+        );
+    }
+
+    #[test]
+    fn a_probe_replaced_between_takes_changes_only_the_rate_after_it() {
+        let now = HOUR_MS;
+        let mut row = full(now);
+        row.tokens = 0.0;
+        // 100 s at the policy rate (one a second), then a probe allowing
+        // none: the 100 tokens earned before it stay.
+        record_probe(
+            &mut row,
+            &policy(),
+            now + 100_000,
+            &ForgeProbe {
+                remaining: Some(0),
+                limit: Some(5000),
+                reset_at: Some(u64::try_from((now + 1_200_000) / 1000).unwrap()),
+            },
+        );
+        assert!((row.tokens - 100.0).abs() < 1e-6, "{}", row.tokens);
+        row.tokens = 0.0;
+        refill(&mut row, &policy(), now + 200_000);
+        assert!(row.tokens.abs() < 1e-9, "nothing after it: {}", row.tokens);
+    }
+
+    #[test]
+    fn a_refill_spanning_a_probes_staleness_splits_the_rates() {
+        let now = HOUR_MS;
+        let mut row = full(now);
+        row.tokens = 0.0;
+        // Remaining 0 keeps the rate at zero for the 300 s the probe is
+        // fresh, then the policy rate (one a second) applies.
+        record_probe(
+            &mut row,
+            &policy(),
+            now,
+            &ForgeProbe {
+                remaining: Some(0),
+                limit: Some(5000),
+                reset_at: Some(u64::try_from((now + 1_200_000) / 1000).unwrap()),
+            },
+        );
+        refill(&mut row, &policy(), now + 310_000);
+        assert!(
+            (row.tokens - 10.0).abs() < 1e-6,
+            "only the 10 s after: {}",
+            row.tokens
+        );
+    }
+
+    #[test]
+    fn nonsense_resets_and_pauses_are_cut() {
+        let now = HOUR_MS;
+        let mut row = full(now);
+        record_probe(
+            &mut row,
+            &policy(),
+            now,
+            &ForgeProbe {
+                remaining: Some(1),
+                limit: None,
+                reset_at: Some(u64::MAX),
+            },
+        );
+        assert_eq!(row.probe_reset_at_ms, Some(now + 2 * HOUR_MS));
+        let change = pause(&mut row, now, Duration::MAX, true);
+        assert_eq!(change.paused_until_ms, now + 24 * HOUR_MS);
     }
 
     #[test]
@@ -793,6 +943,7 @@ mod tests {
         // half a token a second (the policy allows one).
         record_probe(
             &mut row,
+            &policy(),
             now,
             &ForgeProbe {
                 remaining: Some(1200),
@@ -808,6 +959,7 @@ mod tests {
         // A generous probe never raises the rate over the policy.
         record_probe(
             &mut row,
+            &policy(),
             now,
             &ForgeProbe {
                 remaining: Some(1_000_000),
@@ -825,6 +977,7 @@ mod tests {
         row.tokens = 0.0;
         record_probe(
             &mut row,
+            &policy(),
             now,
             &ForgeProbe {
                 remaining: Some(0),
@@ -848,6 +1001,7 @@ mod tests {
         // would take two hours at that rate; the probe is stale in 300 s.
         record_probe(
             &mut row,
+            &policy(),
             now,
             &ForgeProbe {
                 remaining: Some(10),
@@ -936,7 +1090,7 @@ mod tests {
         let interval = Duration::from_secs(60);
         assert!(claim_probe(&mut row, now, interval));
         assert!(!claim_probe(&mut row, now + 59_999, interval));
-        record_probe(&mut row, now + 10_000, &ForgeProbe::default());
+        record_probe(&mut row, &policy(), now + 10_000, &ForgeProbe::default());
         assert!(
             !claim_probe(&mut row, now + 60_000, interval),
             "the interval restarts at the record"

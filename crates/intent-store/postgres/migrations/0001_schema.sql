@@ -754,6 +754,7 @@ CREATE TABLE IF NOT EXISTS forge_budget (
     paused_until timestamptz,
     pause_early_lift boolean NOT NULL DEFAULT true,
     probed_at timestamptz,
+    probe_claimed_at timestamptz,
     probe_remaining bigint,
     probe_limit bigint,
     probe_reset_at timestamptz,

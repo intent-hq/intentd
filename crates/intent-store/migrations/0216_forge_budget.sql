@@ -10,6 +10,7 @@ CREATE TABLE forge_budget (
     paused_until INTEGER,
     pause_early_lift INTEGER NOT NULL DEFAULT 1,
     probed_at INTEGER,
+    probe_claimed_at INTEGER,
     probe_remaining INTEGER,
     probe_limit INTEGER,
     probe_reset_at INTEGER,
