@@ -790,10 +790,25 @@ pub fn hermetic_fixture_identity(cmd: &mut std::process::Command, data_dir: &Pat
         .env("INTENTD_SECRETS_FILE", secrets)
         // A machine's agent checkouts stay out of the runner's home.
         .env("INTENTD_EXECUTOR_WORK_DIR", data_dir.join("w"));
-    if cfg!(target_os = "macos") && host_gh_would_run(cmd) {
-        // macOS `gh` reads its login from the Keychain, so an empty
-        // GH_CONFIG_DIR does not hide the host's GitHub account.
-        cmd.env(intent_core::process_policy::DISABLE_GH_CREDENTIALS_ENV, "1");
+    // macOS `gh` reads its login from the Keychain, so an empty GH_CONFIG_DIR
+    // does not hide the host's GitHub account. Tagged, so a later pass (after
+    // the caller put its own `gh` shim on PATH) can undo it; a caller's own
+    // setting stays.
+    const HOST_GH_OFF: &str = "macos-host-gh";
+    let disable = intent_core::process_policy::DISABLE_GH_CREDENTIALS_ENV;
+    let ours = cmd.get_envs().any(|(key, value)| {
+        key == std::ffi::OsStr::new(disable) && value == Some(HOST_GH_OFF.as_ref())
+    });
+    let caller_set = !ours
+        && cmd
+            .get_envs()
+            .any(|(key, _)| key == std::ffi::OsStr::new(disable));
+    if cfg!(target_os = "macos") && !caller_set {
+        if host_gh_would_run(cmd) {
+            cmd.env(disable, HOST_GH_OFF);
+        } else if ours {
+            cmd.env_remove(disable);
+        }
     }
 }
 
