@@ -375,31 +375,61 @@ pub const MACHINE_UNREACHABLE: &str = "machine-unreachable";
 #[serde(rename_all = "kebab-case")]
 pub enum RemoteMachineState {
     Connected,
-    Disconnected,
+    #[serde(alias = "disconnected")]
+    Standby,
     Unreachable,
     Revoked,
     UpdateRequired,
 }
 
 impl RemoteMachineState {
-    /// The wire name, also the persisted value.
+    /// The wire name.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Connected => "connected",
-            Self::Disconnected => "disconnected",
+            Self::Standby => "standby",
             Self::Unreachable => "unreachable",
             Self::Revoked => "revoked",
             Self::UpdateRequired => "update-required",
         }
     }
 
-    /// Parse a wire name.
+    /// The persisted SQL column value in `exposed_machine.state`.
+    ///
+    /// Keeps `'disconnected'` on disk for [`Self::Standby`] so existing
+    /// SQLite/Postgres `CHECK` constraints and older daemons stay compatible
+    /// without a schema migration.
+    #[must_use]
+    pub fn db_str(self) -> &'static str {
+        match self {
+            Self::Standby => "disconnected",
+            other => other.as_str(),
+        }
+    }
+
+    /// The legacy wire name for `RemoteMachine.state` responses and events.
+    ///
+    /// Keeps `"disconnected"` on desktop-consumed `RemoteMachine` payloads so
+    /// older desktop builds (whose strict allowlist rejects `"standby"`) do not
+    /// drop standby runners; upgraded clients normalize `"disconnected"` to
+    /// `"standby"`, and `remoteMachines.models` (`ws.agent.machineModels`)
+    /// emits [`Self::as_str`] (`"standby"`) directly.
+    #[must_use]
+    pub fn legacy_wire_str(self) -> &'static str {
+        match self {
+            Self::Standby => "disconnected",
+            other => other.as_str(),
+        }
+    }
+
+    /// Parse a wire or persisted state name (accepting legacy `"disconnected"`
+    /// as [`Self::Standby`]).
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "connected" => Self::Connected,
-            "disconnected" => Self::Disconnected,
+            "standby" | "disconnected" => Self::Standby,
             "unreachable" => Self::Unreachable,
             "revoked" => Self::Revoked,
             "update-required" => Self::UpdateRequired,
@@ -423,7 +453,7 @@ pub struct ExposedMachine {
     pub fingerprint: String,
     pub credential_id: ExecutorCredentialId,
     pub platform: Option<AgentPlatform>,
-    /// The last capabilities report, kept while disconnected.
+    /// The last capabilities report, kept while on standby.
     pub capabilities: Option<MachineCapabilities>,
     /// When `capabilities` was reported.
     pub observed_at: Option<String>,
@@ -432,7 +462,7 @@ pub struct ExposedMachine {
     pub added_at: String,
     pub last_connected_at: Option<String>,
     /// The node-link protocol the last bind negotiated (`RemoteMachine.nodeProtocol`),
-    /// kept while disconnected; `None` before the first bind. Saved scripts
+    /// kept while on standby; `None` before the first bind. Saved scripts
     /// need 8.
     pub node_protocol: Option<u32>,
     /// Set on a machine the backend started itself in a cloud sandbox

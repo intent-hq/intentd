@@ -24,3 +24,22 @@ tokio-tungstenite = { git = "https://github.com/intent-hq/tokio-tungstenite-fork
 # Keep the anonymous collector spill-file repair in packaged verification too.
 # Paths in this config resolve from the repository root. See vendor/pprof/ORIGIN.
 pprof = { path = "vendor/pprof" }
+# MSVC bindings for local Whisper on Windows. See vendor/whisper-rs-sys/ORIGIN.
+whisper-rs-sys = { path = "vendor/whisper-rs-sys" }
+
+# whisper.cpp (intent-voice `local-whisper`): never tune for the build
+# machine's CPU, so release binaries run elsewhere. x86_64 gets a fixed
+# Haswell-class (AVX2) baseline whether or not CMake thinks it is
+# cross-compiling (it drops all SIMD when it does); ARM builds ignore these.
+# whisper-rs-sys ships bindings for its pinned whisper.cpp; use them instead
+# of bindgen, which needs libclang on every builder. The vendored copy ignores
+# this on x86_64-pc-windows-msvc and uses its checked-in MSVC bindings.
+[env]
+WHISPER_DONT_GENERATE_BINDINGS = "1"
+GGML_NATIVE = "OFF"
+GGML_SSE42 = "ON"
+GGML_AVX = "ON"
+GGML_AVX2 = "ON"
+GGML_FMA = "ON"
+GGML_F16C = "ON"
+GGML_BMI2 = "ON"

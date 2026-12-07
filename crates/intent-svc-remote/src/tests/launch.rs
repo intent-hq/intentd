@@ -341,7 +341,7 @@ async fn a_placed_agent_launches_on_its_first_runtime() {
         .unwrap()
         .title;
     assert_eq!(
-        *launch.labels,
+        launch.labels,
         intent_core::node_link::LaunchLabels::new(Some(&session.name), Some(&title))
     );
     assert!(launch.labels.agent_name.is_some(), "{:?}", launch.labels);

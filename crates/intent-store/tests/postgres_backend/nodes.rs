@@ -790,7 +790,7 @@ fn machine(tenant: &str, id: &str, added_at: &str) -> ExposedMachine {
         platform: None,
         capabilities: None,
         observed_at: None,
-        state: RemoteMachineState::Disconnected,
+        state: RemoteMachineState::Standby,
         added_at: added_at.into(),
         last_connected_at: None,
         node_protocol: None,

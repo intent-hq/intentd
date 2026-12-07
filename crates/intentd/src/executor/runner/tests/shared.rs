@@ -2,14 +2,14 @@
 //! `checkoutOf` works in the owner's checkout, pushes go to the owner's
 //! refs, and the owner's checkout outlives every agent that shares it.
 
-use intent_core::node_link::{FinalPush, StopOutcome};
+use intent_core::node_link::{FinalPush, LaunchLabels, StopOutcome};
 
 use super::*;
 
 fn sharing(id: &str, owner: &str) -> LaunchCommand {
     LaunchCommand {
         is_sub_agent: true,
-        checkout_of: Some(Box::new(AgentId::from(owner).into())),
+        checkout_of: Some(AgentId::from(owner).into()),
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
@@ -19,7 +19,8 @@ fn sharing(id: &str, owner: &str) -> LaunchCommand {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
-        labels: Box::default(),
+        warm: None,
+        labels: LaunchLabels::default(),
         ..launch(id)
     }
 }

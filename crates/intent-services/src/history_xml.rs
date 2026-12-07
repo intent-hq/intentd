@@ -210,7 +210,7 @@ fn sanitize_messages_for_history(messages: &[AgentMessage]) -> Vec<Msg> {
             match block.get("type").and_then(Value::as_str) {
                 Some("tool_use") => {
                     // Drop tool_use blocks that don't have a valid tool_result.
-                    let id = str_field(block, &["tool_use_id", "id"]);
+                    let id = str_field(block, &["toolCallId", "tool_use_id", "id"]);
                     if !id.is_empty() && valid_tool_result_ids.contains(&id) {
                         clean.push(block.clone());
                     }
@@ -285,7 +285,8 @@ fn render_content_blocks(blocks: &[Value], indent: &str, tool_content_chars: usi
                     raw_name
                 };
                 let tool_name = escape_xml(&name);
-                let tool_use_id = escape_xml(&str_field(block, &["tool_use_id", "id"]));
+                let tool_use_id =
+                    escape_xml(&str_field(block, &["toolCallId", "tool_use_id", "id"]));
                 let raw_input = match block.get("input") {
                     Some(v) if is_truthy(v) => v.clone(),
                     _ => json!({}),

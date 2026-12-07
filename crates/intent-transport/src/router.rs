@@ -383,6 +383,13 @@ fn domain_to_rpc(e: Error) -> RpcErr {
             message: "Internal error".to_string(),
             data: Some(json!({ "code": "voice-no-api-key", "detail": detail })),
         },
+        // Local Whisper model not downloaded: the same envelope with its
+        // own data code, so clients offer the download, not a key prompt.
+        ref e @ Error::VoiceModelMissing { ref detail } => RpcErr {
+            code: e.code(),
+            message: "Internal error".to_string(),
+            data: Some(json!({ "code": "voice-whisper-model-missing", "detail": detail })),
+        },
         // `git.showFile` on a non-blob tree entry (gitlink / tree): -32602
         // with machine-readable `data = { code: "not-a-file", path, mode }`
         // so clients can route submodule pins to a dedicated presentation
@@ -541,7 +548,7 @@ fn domain_to_rpc(e: Error) -> RpcErr {
             message: e.to_string(),
             data: goal_error.data(),
         },
-        ref e @ Error::SecretRequest { code, .. } => RpcErr {
+        ref e @ (Error::SecretRequest { code, .. } | Error::AgentCompact { code, .. }) => RpcErr {
             code: e.code(),
             message: e.to_string(),
             data: Some(json!({ "code": code })),
@@ -1515,6 +1522,7 @@ async fn dispatch(
             crate::stack_frame::boxed_await(|| providers_methods(api, method, params)).await
         }
         "unsloth" => crate::stack_frame::boxed_await(|| unsloth_methods(api, method, params)).await,
+        "storage" => crate::stack_frame::boxed_await(|| storage_methods(api, method, params)).await,
         "voice" => crate::stack_frame::boxed_await(|| voice_methods(api, method, params)).await,
         "input" => crate::stack_frame::boxed_await(|| input_methods(api, method, params)).await,
         "accept-changes" => {
@@ -3806,6 +3814,37 @@ async fn agent_methods(
                 .await
                 .map_err(domain_to_rpc)
         }
+        "agent.compact" => {
+            let agent_id = require_agent_id(params)?;
+            // `thenMessage` is an ordinary user send: the caller-supplied
+            // metadata is cleaned like the `agent.sendMessage` front door's.
+            let then_message = match params.get("thenMessage") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(then)) => {
+                    let metadata = strip_sender_attribution(then.get("messageMetadata").cloned());
+                    let metadata = merge_user_app_message_id(then, metadata)?;
+                    let mut then = then.clone();
+                    then.remove("userAppMessageId");
+                    match metadata {
+                        Some(metadata) => then.insert("messageMetadata".into(), metadata),
+                        None => then.remove("messageMetadata"),
+                    };
+                    Some(Value::Object(then))
+                }
+                Some(_) => return Err(invalid_params("thenMessage must be an object")),
+            };
+            api.agent_compact(opt_workspace_id(params), agent_id, then_message)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "agent.handOff" => {
+            if let Some(message) = intent_core::placement::misplaced_member(params) {
+                return Err(invalid_params(message));
+            }
+            api.agent_hand_off(Value::Object(params.clone()))
+                .await
+                .map_err(domain_to_rpc)
+        }
         "agent.markSeen" => {
             let agent_id = require_agent_id(params)?;
             let message_id = require_str_param(params, "messageId")?;
@@ -5928,6 +5967,36 @@ async fn providers_methods(
             let r = api.providers_catalog().await.map_err(domain_to_rpc)?;
             Ok(r)
         }
+        "providers.authFlow.start" => api
+            .provider_auth_flow_start(Value::Object(params.clone()))
+            .await
+            .map_err(domain_to_rpc),
+        "providers.authFlow.status" => {
+            let flow_id = opt_str(params, "flowId");
+            api.provider_auth_flow_status(flow_id)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "providers.authFlow.submitCode" => {
+            let flow_id = require_str_param(params, "flowId")?;
+            let code = require_str_param(params, "code")?;
+            api.provider_auth_flow_submit_code(flow_id, code)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "providers.authFlow.deliverCallback" => {
+            let flow_id = require_str_param(params, "flowId")?;
+            let query = require_str_param(params, "query")?;
+            api.provider_auth_flow_deliver_callback(flow_id, query)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "providers.authFlow.cancel" => {
+            let flow_id = opt_str(params, "flowId");
+            api.provider_auth_flow_cancel(flow_id)
+                .await
+                .map_err(domain_to_rpc)
+        }
         "providers.profiles.list" => {
             // Administrator-only, daemon-global (§5.54).
             let base = opt_str(params, "baseProviderId");
@@ -5991,6 +6060,70 @@ async fn unsloth_methods(
     }
 }
 
+async fn storage_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        "storage.status" => {
+            let range_hours = match params.get("rangeHours") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let n = v
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| invalid_params("rangeHours must be a positive integer"))?;
+                    Some(n)
+                }
+            };
+            api.storage_status(range_hours).await.map_err(domain_to_rpc)
+        }
+        "storage.scan" => {
+            let force = match params.get("force") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(invalid_params("force must be a boolean")),
+            };
+            api.storage_scan(force).await.map_err(domain_to_rpc)
+        }
+        "storage.delete" => {
+            let arr = params
+                .get("itemIds")
+                .and_then(Value::as_array)
+                .ok_or_else(|| invalid_params("Missing required parameter: itemIds"))?;
+            let mut item_ids = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| invalid_params("itemIds entries must be strings"))?;
+                item_ids.push(s.to_string());
+            }
+            api.storage_delete(item_ids).await.map_err(domain_to_rpc)
+        }
+        "storage.runCleanup" => {
+            let dry_run = match params.get("dryRun") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(invalid_params("dryRun must be a boolean")),
+            };
+            let include_archived = match params.get("includeArchivedWorkspaces") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => {
+                    return Err(invalid_params(
+                        "includeArchivedWorkspaces must be a boolean",
+                    ));
+                }
+            };
+            api.storage_run_cleanup(dry_run, include_archived)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
 async fn voice_methods(
     api: &dyn WorkspaceApi,
     method: &str,
@@ -6022,6 +6155,27 @@ async fn voice_methods(
             match api.voice_get_workspace_vocabulary(ws).await {
                 Ok(v) => Ok(v),
                 Err(Error::NotFound(_)) => Err(not_found("Workspace not found")),
+                Err(e) => Err(domain_to_rpc(e)),
+            }
+        }
+        // Local Whisper models (§5.41): the catalog with download state, a
+        // background SHA-256-verified download, and delete (which also
+        // cancels a running download). Owner-only; an unknown `model` and
+        // a missing `model` are -32602; orchestrators refuse with -32003.
+        "voice.whisperModels.list" => match api.voice_whisper_models_list().await {
+            Ok(v) => Ok(v),
+            Err(e) => Err(domain_to_rpc(e)),
+        },
+        "voice.whisperModels.download" | "voice.whisperModels.delete" => {
+            let model = require_str_param(params, "model")?;
+            let result = if method == "voice.whisperModels.download" {
+                api.voice_whisper_models_download(model).await
+            } else {
+                api.voice_whisper_models_delete(model).await
+            };
+            match result {
+                Ok(v) => Ok(v),
+                Err(Error::InvalidParams(m)) => Err(invalid_params(m)),
                 Err(e) => Err(domain_to_rpc(e)),
             }
         }

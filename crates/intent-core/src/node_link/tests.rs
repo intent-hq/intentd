@@ -95,11 +95,12 @@ fn the_daemon_to_daemon_link_speaks_protocols_7_to_16() {
     // of an agent's checkout files, 17 sub-agent fetch through the backend,
     // 18 an orchestrator's quick actions on the machine, 19 workspace
     // homes, 20 run exit reasons, 21 the provider session `_meta`, 22 the
-    // setup retry, 23 `forge` in a home; a protocol-7 peer still binds and
-    // runs agents.
-    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 23 });
+    // setup retry, 23 `forge` in a home, 24 the GitLab token and forge; a
+    // protocol-7 peer still binds and runs agents.
+    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 24 });
     assert_eq!(SETUP_RETRY_PROTOCOL, 22);
     assert_eq!(HOME_FORGE_PROTOCOL, 23);
+    assert_eq!(GITLAB_FORGE_PROTOCOL, 24);
     assert_eq!(ONE_SHOT_PROTOCOL, 18);
     assert_eq!(SCRIPT_PROTOCOL, 8);
     assert_eq!(FINAL_STOP_PROTOCOL, 9);
@@ -487,7 +488,7 @@ fn every_frame() -> Vec<LinkFrame> {
         }),
         LinkFrame::Heartbeat { nonce: 1 },
         LinkFrame::HeartbeatReply { nonce: 1 },
-        LinkFrame::Launch(LaunchCommand {
+        LinkFrame::Launch(Box::new(LaunchCommand {
             agent_id: agent_id.clone(),
             workspace_id: WorkspaceId::new(),
             provider: "claude".into(),
@@ -515,8 +516,9 @@ fn every_frame() -> Vec<LinkFrame> {
             resumed_from_disk: false,
             harness_version: None,
             session_meta: None,
-            labels: Box::default(),
-        }),
+            warm: None,
+            labels: LaunchLabels::default(),
+        })),
         LinkFrame::Prompt {
             agent_id: agent_id.clone(),
             turn_id: "turn-1".into(),
@@ -1373,12 +1375,16 @@ fn launch_profile_env_never_debug_renders_its_values() {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
-        labels: Box::default(),
+        warm: None,
+        labels: LaunchLabels::default(),
     };
-    let rendered = format!("{command:?} {:?}", LinkFrame::Launch(command.clone()));
+    let rendered = format!(
+        "{command:?} {:?}",
+        LinkFrame::Launch(Box::new(command.clone()))
+    );
     assert!(!rendered.contains("canary-secret-7f3a"), "{rendered}");
     assert!(rendered.contains("<redacted>"), "{rendered}");
-    let wire = serde_json::to_value(LinkFrame::Launch(command)).unwrap();
+    let wire = serde_json::to_value(LinkFrame::Launch(Box::new(command))).unwrap();
     assert_eq!(
         wire["profileEnv"]["env"][0]["value"], "canary-secret-7f3a",
         "the overlay itself crosses the authenticated link"
@@ -1411,7 +1417,8 @@ fn launch_without_a_profile_omits_profile_env() {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
-        labels: Box::default(),
+        warm: None,
+        labels: LaunchLabels::default(),
     };
     let wire = serde_json::to_value(&command).unwrap();
     assert!(wire.get("profileEnv").is_none(), "{wire}");
@@ -1825,8 +1832,8 @@ fn skills_frames_and_journal_body_have_the_documented_shape() {
 /// gate is explicit. Without `checkout` a launch travels on any link.
 #[test]
 fn a_launch_with_a_checkout_needs_protocol_10() {
-    let launch = |checkout: Option<Box<PreparedCheckout>>| {
-        LinkFrame::Launch(LaunchCommand {
+    let launch = |checkout: Option<PreparedCheckout>| {
+        LinkFrame::Launch(Box::new(LaunchCommand {
             agent_id: AgentId::from("a1"),
             workspace_id: WorkspaceId::from("ws-1"),
             provider: "codex".into(),
@@ -1850,12 +1857,13 @@ fn a_launch_with_a_checkout_needs_protocol_10() {
             resumed_from_disk: false,
             harness_version: None,
             session_meta: None,
-            labels: Box::default(),
-        })
+            warm: None,
+            labels: LaunchLabels::default(),
+        }))
     };
     assert_eq!(launch(None).min_protocol(), NODE_LINK_PROTOCOLS.min);
     assert_eq!(
-        launch(Some(Box::default())).min_protocol(),
+        launch(Some(PreparedCheckout::default())).min_protocol(),
         PREPARED_CHECKOUT_PROTOCOL
     );
 }
@@ -1865,44 +1873,44 @@ fn a_launch_with_a_checkout_needs_protocol_10() {
 /// the agent without them), and one without them travels as before.
 #[test]
 fn a_launch_with_mcp_proxies_needs_protocol_11_and_carries_names_only() {
-    let launch =
-        |mcp_proxies: Vec<McpProxy>, checkout: Option<Box<PreparedCheckout>>| LaunchCommand {
-            agent_id: AgentId::from("a1"),
-            workspace_id: WorkspaceId::from("ws-1"),
-            provider: "codex".into(),
-            model: None,
-            reasoning_effort: None,
-            base_commit: "base".into(),
-            repo_key: "repo".into(),
-            agent_features: json!({}),
-            is_sub_agent: false,
-            profile_env: None,
-            checkout,
-            mcp_proxies,
-            compact_tool_descriptions: false,
-            checkout_of: None,
-            forge: None,
-            forge_fetch: None,
-            forge_fetch_modules: Vec::new(),
-            forge_modules: Vec::new(),
-            git_identity: None,
-            new_machine: None,
-            resumed_from_disk: false,
-            harness_version: None,
-            session_meta: None,
-            labels: Box::default(),
-        };
+    let launch = |mcp_proxies: Vec<McpProxy>, checkout: Option<PreparedCheckout>| LaunchCommand {
+        agent_id: AgentId::from("a1"),
+        workspace_id: WorkspaceId::from("ws-1"),
+        provider: "codex".into(),
+        model: None,
+        reasoning_effort: None,
+        base_commit: "base".into(),
+        repo_key: "repo".into(),
+        agent_features: json!({}),
+        is_sub_agent: false,
+        profile_env: None,
+        checkout,
+        mcp_proxies,
+        compact_tool_descriptions: false,
+        checkout_of: None,
+        forge: None,
+        forge_fetch: None,
+        forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
+        git_identity: None,
+        new_machine: None,
+        resumed_from_disk: false,
+        harness_version: None,
+        session_meta: None,
+        warm: None,
+        labels: LaunchLabels::default(),
+    };
     let proxy = McpProxy {
         name: "Linear".into(),
         server_id: "srv-1".into(),
     };
-    let with = launch(vec![proxy.clone()], Some(Box::default()));
+    let with = launch(vec![proxy.clone()], Some(PreparedCheckout::default()));
     assert_eq!(
-        LinkFrame::Launch(with.clone()).min_protocol(),
+        LinkFrame::Launch(Box::new(with.clone())).min_protocol(),
         MCP_PROXY_PROTOCOL
     );
     assert_eq!(
-        LinkFrame::Launch(launch(Vec::new(), None)).min_protocol(),
+        LinkFrame::Launch(Box::new(launch(Vec::new(), None))).min_protocol(),
         NODE_LINK_PROTOCOLS.min
     );
     let wire = serde_json::to_value(&with).unwrap();
@@ -1927,7 +1935,7 @@ fn a_launch_with_mcp_proxies_needs_protocol_11_and_carries_names_only() {
 /// to none), and no protocol gate.
 #[test]
 fn a_launch_carries_the_harness_version_on_any_protocol() {
-    let launch = |harness_version: Option<Box<str>>| LaunchCommand {
+    let launch = |harness_version: Option<String>| LaunchCommand {
         agent_id: AgentId::from("a1"),
         workspace_id: WorkspaceId::from("ws-1"),
         provider: "codex".into(),
@@ -1951,11 +1959,12 @@ fn a_launch_carries_the_harness_version_on_any_protocol() {
         resumed_from_disk: false,
         harness_version,
         session_meta: None,
-        labels: Box::default(),
+        warm: None,
+        labels: LaunchLabels::default(),
     };
     let with = launch(Some("7.42".into()));
     assert_eq!(
-        LinkFrame::Launch(with.clone()).min_protocol(),
+        LinkFrame::Launch(Box::new(with.clone())).min_protocol(),
         NODE_LINK_PROTOCOLS.min
     );
     let wire = serde_json::to_value(&with).unwrap();
@@ -1984,7 +1993,7 @@ fn a_launch_into_another_agents_checkout_needs_protocol_13() {
         is_sub_agent: true,
         profile_env: None,
         checkout: None,
-        checkout_of: Some(Box::new(AgentId::from("parent").into())),
+        checkout_of: Some(AgentId::from("parent").into()),
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
@@ -1994,18 +2003,19 @@ fn a_launch_into_another_agents_checkout_needs_protocol_13() {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
-        labels: Box::default(),
+        warm: None,
+        labels: LaunchLabels::default(),
         mcp_proxies: Vec::new(),
         compact_tool_descriptions: false,
     };
-    let wire = serde_json::to_value(LinkFrame::Launch(command.clone())).unwrap();
+    let wire = serde_json::to_value(LinkFrame::Launch(Box::new(command.clone()))).unwrap();
     assert_eq!(wire["checkoutOf"], "parent", "{wire}");
     assert_eq!(
-        LinkFrame::Launch(command.clone()).min_protocol(),
+        LinkFrame::Launch(Box::new(command.clone())).min_protocol(),
         SHARED_CHECKOUT_PROTOCOL
     );
     command.checkout_of = None;
-    let wire = serde_json::to_value(LinkFrame::Launch(command)).unwrap();
+    let wire = serde_json::to_value(LinkFrame::Launch(Box::new(command))).unwrap();
     assert!(wire.get("checkoutOf").is_none(), "{wire}");
     assert!(NODE_LINK_PROTOCOLS.contains(SHARED_CHECKOUT_PROTOCOL));
 }
@@ -2238,9 +2248,8 @@ fn launch_forge_fetch_modules_are_optional_closed_and_ignorable() {
         unreachable!()
     };
     command.is_sub_agent = true;
-    command.forge_fetch = Some(Box::new(
-        ForgeFetchLaunch::for_github("https://github.com/o/root.git").unwrap(),
-    ));
+    command.forge_fetch =
+        Some(ForgeFetchLaunch::for_github("https://github.com/o/root.git").unwrap());
     let module =
         ForgeFetchModule::for_github("packages/ios", "k1", "git@github.com:o/ios.git").unwrap();
     assert_eq!(module.remote_url, "https://github.com/o/ios.git");
@@ -2326,10 +2335,11 @@ fn launch_forge_in_a_home_needs_protocol_23_and_forge_modules_ride_with_forge() 
         unreachable!()
     };
     command.is_sub_agent = false;
-    command.forge = Some(Box::new(ForgeLaunch {
+    command.forge = Some(ForgeLaunch {
         remote_url: "https://github.com/o/root.git".into(),
         branch: "main".into(),
-    }));
+        gitlab: None,
+    });
     assert_eq!(
         LinkFrame::Launch(command.clone()).min_protocol(),
         FORGE_TOKEN_PROTOCOL
@@ -2339,7 +2349,7 @@ fn launch_forge_in_a_home_needs_protocol_23_and_forge_modules_ride_with_forge() 
         home_id: HomeId::new(),
     };
     let mut in_home = command.clone();
-    in_home.checkout_of = Some(Box::new(CheckoutOf::Home(home.clone())));
+    in_home.checkout_of = Some(CheckoutOf::Home(home.clone()));
     assert_eq!(
         LinkFrame::Launch(in_home.clone()).min_protocol(),
         HOME_FORGE_PROTOCOL
@@ -2402,9 +2412,7 @@ fn launch_forge_fetch_needs_protocol_17_and_is_closed() {
         unreachable!()
     };
     command.is_sub_agent = true;
-    command.forge_fetch = Some(Box::new(
-        ForgeFetchLaunch::for_github("git@github.com:o/r.git").unwrap(),
-    ));
+    command.forge_fetch = Some(ForgeFetchLaunch::for_github("git@github.com:o/r.git").unwrap());
     let frame = LinkFrame::Launch(command);
     let mut value = serde_json::to_value(&frame).unwrap();
     assert_eq!(
@@ -2417,7 +2425,7 @@ fn launch_forge_fetch_needs_protocol_17_and_is_closed() {
     let LinkFrame::Launch(mut sharing) = frame.clone() else {
         unreachable!()
     };
-    sharing.checkout_of = Some(Box::new(AgentId::from("agent-owner").into()));
+    sharing.checkout_of = Some(AgentId::from("agent-owner").into());
     assert_eq!(
         LinkFrame::Launch(sharing).min_protocol(),
         FORGE_FETCH_PROTOCOL
@@ -2447,10 +2455,11 @@ fn launch_forge_is_optional_and_needs_protocol_15() {
     let plain = LinkFrame::Launch(command.clone());
     assert!(serde_json::to_value(&plain).unwrap().get("forge").is_none());
     assert!(plain.min_protocol() < FORGE_TOKEN_PROTOCOL);
-    command.forge = Some(Box::new(ForgeLaunch {
+    command.forge = Some(ForgeLaunch {
         remote_url: "https://github.com/o/r.git".into(),
         branch: "feat/x".into(),
-    }));
+        gitlab: None,
+    });
     let forged = LinkFrame::Launch(command);
     let value = serde_json::to_value(&forged).unwrap();
     assert_eq!(
@@ -2479,6 +2488,7 @@ fn forge_launch_normalizes_github_origins_and_refuses_the_rest() {
             Some(ForgeLaunch {
                 remote_url: "https://github.com/acme/widget.git".into(),
                 branch: "feat/x".into(),
+                gitlab: None,
             }),
             "{origin}"
         );
@@ -2502,8 +2512,198 @@ fn forge_launch_normalizes_github_origins_and_refuses_the_rest() {
     let bad_url = ForgeLaunch {
         remote_url: "https://github.com/acme/widget.git/../x.git".into(),
         branch: "main".into(),
+        gitlab: None,
     };
     assert!(!bad_url.is_valid());
+}
+
+#[test]
+fn gitlab_roots_are_bare_lowercase_hosts_with_an_optional_port_and_path() {
+    for root in [
+        "gitlab.com",
+        "gitlab.acme.test:8443",
+        "gitlab.acme.test:8443/gitlab",
+        "10.0.0.5/a/b",
+    ] {
+        assert!(gitlab_root_valid(root), "{root}");
+    }
+    for root in [
+        "",
+        "github.com",
+        "GitLab.com",
+        "https://gitlab.com",
+        "user@gitlab.com",
+        "gitlab.com/",
+        "gitlab.com//x",
+        "gitlab.com/../x",
+        "gitlab.com/./x",
+        "gitlab.com:",
+        "gitlab.com:abc",
+        "gitlab.com:0",
+        "gitlab.com:65536",
+        "github.com:443",
+        "gitlab.com?x",
+        "gitlab.com#x",
+        "gitlab.com/%2e",
+        "gitlab.com/a\\b",
+        "gitlab .com",
+        "-gitlab.com",
+    ] {
+        assert!(!gitlab_root_valid(root), "{root:?}");
+    }
+    assert!(!gitlab_root_valid(&"a".repeat(2049)));
+    assert_eq!(
+        gitlab_root_authority("gitlab.acme.test:8443/gitlab"),
+        "gitlab.acme.test:8443"
+    );
+}
+
+#[test]
+fn gitlab_origins_normalize_under_their_root_and_the_rest_are_refused() {
+    let root = "gitlab.com";
+    for origin in [
+        "https://gitlab.com/acme/tools/widget.git",
+        "https://gitlab.com/acme/tools/widget",
+        "git@gitlab.com:acme/tools/widget.git",
+        "ssh://git@gitlab.com/acme/tools/widget.git",
+    ] {
+        assert_eq!(
+            ForgeLaunch::for_gitlab(origin, root, "main"),
+            Some(ForgeLaunch {
+                remote_url: "https://gitlab.com/acme/tools/widget.git".into(),
+                branch: "main".into(),
+                gitlab: Some(root.into()),
+            }),
+            "{origin}"
+        );
+    }
+    for origin in [
+        "https://github.com/acme/widget.git",
+        "https://gitlab.example.invalid/acme/widget.git",
+        "https://gitlab.com/widget.git",
+        "https://gitlab.com/acme/../widget.git",
+        "https://gitlab.com/acme/.hidden.git",
+        "git@gitlab.example.invalid:acme/widget.git",
+        "/srv/acme/widget.git",
+    ] {
+        assert_eq!(
+            ForgeLaunch::for_gitlab(origin, root, "main"),
+            None,
+            "{origin}"
+        );
+    }
+    // A self-managed root with a port and an installation path.
+    let root = "gitlab.acme.test:8443/gitlab";
+    assert_eq!(
+        ForgeLaunch::for_gitlab(
+            "https://gitlab.acme.test:8443/gitlab/team/app.git",
+            root,
+            "main"
+        )
+        .map(|forge| forge.remote_url),
+        Some("https://gitlab.acme.test:8443/gitlab/team/app.git".into())
+    );
+    assert_eq!(
+        ForgeLaunch::for_gitlab("https://gitlab.acme.test:8443/team/app.git", root, "main"),
+        None
+    );
+    assert_eq!(
+        ForgeLaunch::for_gitlab("git@gitlab.acme.test:team/app.git", root, "main")
+            .map(|forge| forge.remote_url),
+        Some("https://gitlab.acme.test:8443/gitlab/team/app.git".into())
+    );
+    // SSH paths never hold the installation path: a group named like it
+    // keeps its segment, and a lookalike prefix is not stripped.
+    for (origin, url) in [
+        (
+            "ssh://git@gitlab.acme.test/gitlab/app.git",
+            "https://gitlab.acme.test:8443/gitlab/gitlab/app.git",
+        ),
+        (
+            "ssh://git@gitlab.acme.test:2222/gitlabx/team/app.git",
+            "https://gitlab.acme.test:8443/gitlab/gitlabx/team/app.git",
+        ),
+    ] {
+        assert_eq!(
+            ForgeLaunch::for_gitlab(origin, root, "main").map(|forge| forge.remote_url),
+            Some(url.into()),
+            "{origin}"
+        );
+    }
+    // HTTPS: userinfo dropped and the host compared case-insensitively;
+    // a lookalike installation prefix is refused.
+    assert_eq!(
+        ForgeLaunch::for_gitlab(
+            "https://ci:tok@GitLab.Acme.Test:8443/gitlab/team/app",
+            root,
+            "main"
+        )
+        .map(|forge| forge.remote_url),
+        Some("https://gitlab.acme.test:8443/gitlab/team/app.git".into())
+    );
+    assert_eq!(
+        ForgeLaunch::for_gitlab(
+            "https://gitlab.acme.test:8443/gitlabx/team/app.git",
+            root,
+            "main"
+        ),
+        None
+    );
+    let forge = ForgeLaunch::for_gitlab("git@gitlab.acme.test:team/app.git", root, "main").unwrap();
+    assert_eq!(
+        forge.credential_root(),
+        "https://gitlab.acme.test:8443/gitlab"
+    );
+    assert_eq!(forge.forge_name(), "GitLab");
+    // A GitLab URL without its root, or a root that does not match, is invalid.
+    let mismatched = ForgeLaunch {
+        gitlab: Some("gitlab.example.invalid".into()),
+        ..forge
+    };
+    assert!(!mismatched.is_valid());
+}
+
+#[test]
+fn a_gitlab_forge_and_a_gitlab_token_need_protocol_24() {
+    let LinkFrame::Launch(mut command) = every_frame()
+        .into_iter()
+        .find(|frame| matches!(frame, LinkFrame::Launch(c) if c.checkout.is_none() && c.mcp_proxies.is_empty() && c.checkout_of.is_none()))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    command.forge = Some(
+        ForgeLaunch::for_gitlab("https://gitlab.com/acme/widget.git", "gitlab.com", "main")
+            .unwrap(),
+    );
+    command.forge_modules = vec![ForgeFetchModule {
+        path: "lib".into(),
+        module_key: "lib".into(),
+        remote_url: "https://gitlab.com/acme/lib.git".into(),
+    }];
+    assert!(command.forge_modules_valid());
+    let mut github_module = command.clone();
+    github_module.forge_modules[0].remote_url = "https://github.com/acme/lib.git".into();
+    assert!(!github_module.forge_modules_valid());
+    let forged = LinkFrame::Launch(command);
+    assert_eq!(forged.min_protocol(), GITLAB_FORGE_PROTOCOL);
+    let value = serde_json::to_value(&forged).unwrap();
+    assert_eq!(value["forge"]["gitlab"], "gitlab.com");
+    assert_eq!(
+        LinkFrame::decode(value.to_string().as_bytes()).unwrap(),
+        forged
+    );
+    let token = |host: &str| {
+        LinkFrame::ForgeToken(ForgeToken {
+            request_id: LinkId::new_v4(),
+            host: host.into(),
+            token: None,
+        })
+        .min_protocol()
+    };
+    assert_eq!(token(FORGE_HOST_GITHUB), FORGE_TOKEN_PROTOCOL);
+    assert_eq!(token("gitlab.com"), GITLAB_FORGE_PROTOCOL);
+    const { assert!(NODE_LINK_PROTOCOLS.max >= GITLAB_FORGE_PROTOCOL) };
 }
 
 /// `launch.gitIdentity` is optional on the open launch body: absent from the
@@ -2533,33 +2733,35 @@ fn a_launchs_git_identity_is_optional_and_closed() {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
-        labels: Box::default(),
+        warm: None,
+        labels: LaunchLabels::default(),
         mcp_proxies: Vec::new(),
         compact_tool_descriptions: false,
     };
     let bare = serde_json::to_value(&command).unwrap();
     assert!(bare.get("gitIdentity").is_none(), "{bare}");
 
-    command.git_identity = Some(Box::new(GitIdentity {
+    command.git_identity = Some(GitIdentity {
         name: "Ada".into(),
         email: "ada@example.invalid".into(),
-    }));
+    });
     let wire = serde_json::to_value(&command).unwrap();
     assert_eq!(
         wire["gitIdentity"],
         json!({ "name": "Ada", "email": "ada@example.invalid" })
     );
     assert_eq!(
-        LinkFrame::Launch(command.clone()).min_protocol(),
-        LinkFrame::Launch(LaunchCommand {
+        LinkFrame::Launch(Box::new(command.clone())).min_protocol(),
+        LinkFrame::Launch(Box::new(LaunchCommand {
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
             harness_version: None,
             session_meta: None,
-            labels: Box::default(),
+            warm: None,
+            labels: LaunchLabels::default(),
             ..command.clone()
-        })
+        }))
         .min_protocol()
     );
     let decoded: LaunchCommand = serde_json::from_value(wire.clone()).unwrap();
@@ -2612,7 +2814,8 @@ fn labelled_launch(labels: LaunchLabels) -> LaunchCommand {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
-        labels: Box::new(labels),
+        warm: None,
+        labels,
     }
 }
 
@@ -2623,10 +2826,10 @@ fn labelled_launch(labels: LaunchLabels) -> LaunchCommand {
 fn a_launch_carries_display_labels_on_any_protocol() {
     let with = labelled_launch(LaunchLabels::new(Some("Fix login"), Some("Auth work")));
     assert_eq!(
-        LinkFrame::Launch(with.clone()).min_protocol(),
+        LinkFrame::Launch(Box::new(with.clone())).min_protocol(),
         NODE_LINK_PROTOCOLS.min
     );
-    let wire = serde_json::to_value(LinkFrame::Launch(with)).unwrap();
+    let wire = serde_json::to_value(LinkFrame::Launch(Box::new(with))).unwrap();
     assert_eq!(wire["agentName"], json!("Fix login"), "{wire}");
     assert_eq!(wire["workspaceTitle"], json!("Auth work"), "{wire}");
     let LinkFrame::Launch(decoded) = serde_json::from_value(wire).unwrap() else {
@@ -2639,7 +2842,7 @@ fn a_launch_carries_display_labels_on_any_protocol() {
     assert!(bare.get("agentName").is_none(), "{bare}");
     assert!(bare.get("workspaceTitle").is_none(), "{bare}");
     let decoded: LaunchCommand = serde_json::from_value(bare).unwrap();
-    assert_eq!(*decoded.labels, LaunchLabels::default());
+    assert_eq!(decoded.labels, LaunchLabels::default());
 }
 
 /// The machine treats a label that is not a string, is blank or is over
@@ -2658,7 +2861,7 @@ fn a_bad_display_label_counts_as_absent_and_keeps_the_launch() {
         wire["workspaceTitle"] = bad.clone();
         let decoded: LaunchCommand = serde_json::from_value(wire.clone())
             .unwrap_or_else(|error| panic!("{bad} refused the launch: {error}"));
-        assert_eq!(*decoded.labels, LaunchLabels::default(), "{bad}");
+        assert_eq!(decoded.labels, LaunchLabels::default(), "{bad}");
     }
     wire["agentName"] = json!("x".repeat(LaunchLabels::MAX_BYTES));
     let decoded: LaunchCommand = serde_json::from_value(wire).unwrap();
@@ -2950,10 +3153,10 @@ fn a_launch_fits_its_session_meta_to_the_link() {
     };
     let with = |new: Option<Value>| {
         let mut command = labelled_launch(LaunchLabels::default());
-        command.session_meta = Some(Box::new(LaunchSessionMeta {
+        command.session_meta = Some(LaunchSessionMeta {
             new: new.map(object),
             load: None,
-        }));
+        });
         command
     };
     let prompt = || Some(serde_json::json!({ "systemPrompt": "INSTRUCTIONS" }));
@@ -2965,7 +3168,7 @@ fn a_launch_fits_its_session_meta_to_the_link() {
     let mut older = with(prompt());
     assert!(!older.fit_session_meta(SESSION_META_PROTOCOL - 1));
     assert_eq!(older.session_meta, None);
-    let encoded = String::from_utf8(LinkFrame::Launch(older).encode().unwrap()).unwrap();
+    let encoded = String::from_utf8(LinkFrame::Launch(Box::new(older)).encode().unwrap()).unwrap();
     assert!(!encoded.contains("sessionMeta"), "{encoded}");
 
     let mut titled = with(Some(serde_json::json!({ "sessionTitle": "Named" })));
@@ -3053,4 +3256,98 @@ fn launch_reasoning_effort_is_optional_on_the_wire() {
         serde_json::from_value::<LaunchCommand>(sent).unwrap(),
         command
     );
+}
+
+/// Every `LaunchCommand` member set: the frame's JSON is fixed, so moving a
+/// member in or out of a `Box` can never change the wire.
+#[test]
+fn a_full_launch_frame_keeps_its_wire_shape() {
+    let command = LaunchCommand {
+        agent_id: AgentId::from("a1"),
+        workspace_id: WorkspaceId::from("ws-1"),
+        provider: "codex".into(),
+        model: Some("gpt-5".into()),
+        reasoning_effort: Some("high".into()),
+        base_commit: "base".into(),
+        repo_key: "repo".into(),
+        agent_features: json!({ "notes": true }),
+        is_sub_agent: true,
+        profile_env: Some(LaunchProfileEnv(json!({ "providerRef": "codex@work" }))),
+        checkout: Some(PreparedCheckout::default()),
+        mcp_proxies: vec![McpProxy {
+            name: "Linear".into(),
+            server_id: "srv-1".into(),
+        }],
+        compact_tool_descriptions: true,
+        checkout_of: Some(AgentId::from("owner").into()),
+        forge: Some(ForgeLaunch {
+            remote_url: "https://github.com/o/r.git".into(),
+            branch: "feat/x".into(),
+            gitlab: None,
+        }),
+        forge_modules: vec![ForgeFetchModule {
+            path: "lib".into(),
+            module_key: "lib".into(),
+            remote_url: "https://github.com/o/lib.git".into(),
+        }],
+        forge_fetch: ForgeFetchLaunch::for_github("https://github.com/o/r.git"),
+        forge_fetch_modules: vec![ForgeFetchModule {
+            path: "sub".into(),
+            module_key: "sub".into(),
+            remote_url: "https://github.com/o/sub.git".into(),
+        }],
+        git_identity: Some(GitIdentity {
+            name: "Ada".into(),
+            email: "ada@example.com".into(),
+        }),
+        new_machine: Some(MachineName("box-2".into())),
+        resumed_from_disk: true,
+        harness_version: Some("3.2".into()),
+        session_meta: Some(LaunchSessionMeta {
+            new: Some(serde_json::Map::from_iter([("n".to_owned(), json!(1))])),
+            load: Some(serde_json::Map::from_iter([("l".to_owned(), json!(2))])),
+        }),
+        warm: Some(WarmCommand {
+            script: "make warm".into(),
+            refresh_hours: 24,
+        }),
+        labels: LaunchLabels::new(Some("Fixer"), Some("Login bug")),
+    };
+    let frame = LinkFrame::Launch(Box::new(command));
+    let wire = json!({
+        "type": "launch",
+        "agentId": "a1",
+        "workspaceId": "ws-1",
+        "provider": "codex",
+        "model": "gpt-5",
+        "reasoningEffort": "high",
+        "baseCommit": "base",
+        "repoKey": "repo",
+        "agentFeatures": { "notes": true },
+        "isSubAgent": true,
+        "profileEnv": { "providerRef": "codex@work" },
+        "checkout": { "submodules": [] },
+        "mcpProxies": [{ "name": "Linear", "serverId": "srv-1" }],
+        "compactToolDescriptions": true,
+        "checkoutOf": "owner",
+        "forge": { "remoteUrl": "https://github.com/o/r.git", "branch": "feat/x" },
+        "forgeModules": [
+            { "path": "lib", "moduleKey": "lib", "remoteUrl": "https://github.com/o/lib.git" }
+        ],
+        "forgeFetch": { "remoteUrl": "https://github.com/o/r.git" },
+        "forgeFetchModules": [
+            { "path": "sub", "moduleKey": "sub", "remoteUrl": "https://github.com/o/sub.git" }
+        ],
+        "gitIdentity": { "name": "Ada", "email": "ada@example.com" },
+        "newMachine": "box-2",
+        "resumedFromDisk": true,
+        "harnessVersion": "3.2",
+        "sessionMeta": { "new": { "n": 1 }, "load": { "l": 2 } },
+        "warm": { "script": "make warm", "refreshHours": 24 },
+        "agentName": "Fixer",
+        "workspaceTitle": "Login bug",
+    });
+    assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    assert_eq!(serde_json::from_value::<LinkFrame>(wire).unwrap(), frame);
+    assert_eq!(LinkFrame::decode(&frame.encode().unwrap()).unwrap(), frame);
 }

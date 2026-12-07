@@ -117,6 +117,12 @@ pub enum Error {
     #[error("{message}")]
     SecretRequest { code: &'static str, message: String },
 
+    /// `agent.compact` refused the compaction (§5.5 "Resume cost"):
+    /// `no_compact_command` or `agent_busy`. Surfaces as `-32602` with
+    /// `error.data = { code }`.
+    #[error("invalid params: {message}")]
+    AgentCompact { code: &'static str, message: String },
+
     /// `priority: "steer"` reached a busy agent whose live provider session
     /// cannot take a steer (PROTOCOL §5.5 "Steering a running turn").
     /// Surfaces as `-32602` with `error.data = { code: "steer-unsupported",
@@ -296,6 +302,13 @@ pub enum Error {
     /// text unchanged from the pre-structured shape.
     #[error("internal error: {detail}")]
     VoiceNotConfigured { detail: String },
+
+    /// The selected local Whisper model is not downloaded. Surfaces like
+    /// [`Error::VoiceNotConfigured`] (`-32603`, "Internal error") with
+    /// `error.data = { code: "voice-whisper-model-missing", detail }`, so
+    /// clients offer the model download instead of a key prompt.
+    #[error("internal error: {detail}")]
+    VoiceModelMissing { detail: String },
 
     /// A `git.showFile` path resolves to a non-blob tree entry (a `160000`
     /// gitlink / submodule pin, or a `040000` tree), so there is no file
@@ -1006,6 +1019,7 @@ impl Error {
             | Error::PlainFolderInvalidParams(_)
             | Error::PlainFolderPathRejected(_)
             | Error::SecretRequest { .. }
+            | Error::AgentCompact { .. }
             | Error::SteerUnsupported { .. }
             | Error::RepoNameTaken(_)
             | Error::ConversationGoal(_)
@@ -1033,6 +1047,7 @@ impl Error {
             | Error::BaseRefreshFailed(_)
             | Error::GitAuthorization(_)
             | Error::VoiceNotConfigured { .. }
+            | Error::VoiceModelMissing { .. }
             | Error::ListenerDown
             | Error::TunnelDown
             | Error::WarmInFlight { .. }

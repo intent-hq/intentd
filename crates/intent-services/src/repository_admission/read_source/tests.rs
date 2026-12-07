@@ -88,23 +88,14 @@ impl ActualRead {
         f
     }
 
-    async fn from_auth(server: &ReadServer, auth: Fixture) -> Self {
-        Self::from_auth_with(server, auth, GitFixture::new().await).await
-    }
-
-    async fn from_auth_with(server: &ReadServer, mut auth: Fixture, mut git: GitFixture) -> Self {
+    async fn from_auth(server: &ReadServer, mut auth: Fixture) -> Self {
+        let git = GitFixture::with_store(auth.service.store.clone()).await;
         auth.service = Arc::new(
             auth.service
                 .as_ref()
                 .clone()
                 .with_workspaces_root(git.dir.path().join("owned-workspaces")),
         );
-        auth.service
-            .store
-            .insert_workspace(&git.workspace)
-            .await
-            .unwrap();
-        git.store = auth.service.store.clone();
         git.git(
             &git.path,
             &[
@@ -665,6 +656,51 @@ async fn review_monitor_registration_quota_defers_baseline_but_retains_private_t
     let stopped = routing_json(&run(&f.server(), "return await ws.pr.unmonitor(4);").await);
     assert_eq!(stopped["ok"], true);
     assert_eq!(provider.count(), before);
+}
+
+#[intent_test_macros::daemon_test]
+async fn review_monitor_registration_judges_quota_reset_on_the_provider_clock() {
+    let provider = ReadServer::new().await;
+    let f = ActualRead::new(&provider).await;
+    routing_options(&f);
+    // The reset is already past on the wall clock but still ahead on the
+    // provider clock, so a registration check reading the wall clock drops
+    // it every run.
+    let real = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let fixed = std::time::UNIX_EPOCH + std::time::Duration::from_secs(real - 3600);
+    let reset = real - 1800;
+    f.auth
+        .service
+        .repository_connection_directory()
+        .set_provider_clock(std::sync::Arc::new(move || fixed));
+    provider.replies.quota_headers.lock().unwrap().insert(
+        MR.into(),
+        format!("RateLimit-Remaining: 0\r\nRateLimit-Reset: {reset}\r\n"),
+    );
+    provider.status(MR, 429);
+    let registered = routing_json(&run(&f.server(), "return await ws.mr.monitor(4);").await);
+    assert_eq!(registered["ok"], true);
+    // The stored retryAt is the registration's decision; the wire `pausedUntil`
+    // is a separate display-time projection of it.
+    let rows = f
+        .auth
+        .service
+        .store
+        .list_pr_monitors_by_agent(&f.agent)
+        .await
+        .unwrap();
+    let private: Value = serde_json::from_str(rows[0].last_snapshot.as_ref().unwrap()).unwrap();
+    let retry = private["retryAt"]
+        .as_str()
+        .and_then(intent_core::parse_iso)
+        .expect("registration keeps a reset that is ahead on the provider clock");
+    assert_eq!(
+        retry,
+        time::OffsetDateTime::from_unix_timestamp(i64::try_from(reset).unwrap()).unwrap()
+    );
 }
 
 #[intent_test_macros::daemon_test]

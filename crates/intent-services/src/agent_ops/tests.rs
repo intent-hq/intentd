@@ -818,7 +818,7 @@ async fn retire_and_restore_reject_cross_workspace_targets() {
 
 /// Link `child` under `parent` and pin its persisted status — the fixture
 /// for the retire guard/cascade tests below.
-async fn link_child(
+pub(super) async fn link_child(
     svc: &Services,
     ws: &WorkspaceId,
     child: &AgentId,
@@ -2078,6 +2078,59 @@ async fn busy_misclassified_terminal_idle_heals_on_worker_exit_redelivery() {
     assert!(
         svc.find_watches_for_child(&child).is_empty(),
         "watch retired by the synthesized completion"
+    );
+}
+
+/// The rebuilt idle carries the skipped idle's turn fields: after a
+/// daemon-injected follow-up turn, the parent is often woken by the
+/// queue-retraction rebuild, and that wake must still show the child's reply
+/// summary. A later boot-style idle with no turn (no `reason`) must not wipe
+/// the stored copy.
+#[tokio::test]
+async fn queue_retraction_rebuild_carries_skipped_idle_summary() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+
+    svc.set_test_busy(&child, true);
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({
+            "agentId": child.0,
+            "reason": "stream_complete",
+            "status": "idle",
+            "finishReason": "end_turn",
+            "lastResponseSummary": "I will be notified when it finishes.",
+        }),
+    ))
+    .await;
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({ "agentId": child.0, "status": "idle" }),
+    ))
+    .await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 0);
+
+    svc.set_test_busy(&child, false);
+    svc.redeliver_completion_after_queue_mutation(&child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
+    let text = parent_messages_text(&svc, &parent).await;
+    assert!(
+        text.contains("Summary: I will be notified when it finishes."),
+        "the rebuilt idle's wake carries the summary: {text}"
     );
 }
 
@@ -10873,7 +10926,7 @@ async fn worst_case_agent_list_row(
     seed_active_hook(svc, ws, &id, "Wait for shipped alpha").await;
     seed_active_pr_monitor(svc, ws, &id, 1993).await;
     seed_active_pr_monitor(svc, ws, &id, 5383).await;
-    svc.record_context_usage(&id, 123_456, 200_000);
+    svc.record_context_usage(&id, 123_456, 200_000).await;
     svc.register_completion_watch(ws, ws, id.clone(), "Worst-case row".into(), child, None)
         .expect("outgoing watch");
     svc.agent_schedule_delete_op(id.clone(), Some(ws.clone()), 60_000)
@@ -19927,7 +19980,7 @@ async fn fetch_auggie_models_child_path_includes_binary_dir() {
 async fn fetch_session_stats_child_path_includes_binary_dir() {
     let (_dir, bin) =
         fake_path_gated_auggie(r#"{"creditsUsed":1.5,"messageCount":2,"toolCount":3}"#);
-    let stats = fetch_session_stats(Some(bin), &AgentId::from("agent-x"))
+    let stats = fetch_session_stats(Some(bin), "agent-x")
         .await
         .expect("stats when the child PATH carries the binary dir");
     assert_eq!(stats.credits_used, Some(1.5));
@@ -19947,11 +20000,9 @@ async fn auggie_fetches_return_none_for_unresolvable_binary() {
         .await
         .expect("no error")
         .is_none());
-    assert!(
-        fetch_session_stats(Some(missing), &AgentId::from("agent-x"))
-            .await
-            .is_none()
-    );
+    assert!(fetch_session_stats(Some(missing), "agent-x")
+        .await
+        .is_none());
 }
 
 #[tokio::test]
@@ -22337,7 +22388,7 @@ async fn get_subscriptions_preserves_chief_identity_and_runtime_overlays() {
     .unwrap();
     seed_active_hook(&svc, &ws, &child, "Build watcher").await;
     seed_active_pr_monitor(&svc, &ws, &child, 42).await;
-    svc.record_context_usage(&child, 123, 1000);
+    svc.record_context_usage(&child, 123, 1000).await;
     let _admission = manager.try_begin_turn(&child, &ws).await.unwrap();
     svc.set_live_turn(
         &child,
@@ -25588,7 +25639,7 @@ async fn seed_active_hook(
 /// the idle-visibility lookups read persisted monitor rows, so no poll loop
 /// is needed. Mirrors [`seed_active_hook`] for the pr-monitor-waiting
 /// classification.
-async fn seed_active_pr_monitor(
+pub(super) async fn seed_active_pr_monitor(
     svc: &Services,
     ws: &WorkspaceId,
     agent: &AgentId,
@@ -41541,6 +41592,47 @@ async fn truncation_redrive_counter_and_handoff_semantics() {
         !svc.take_truncation_redrive(&agent),
         "the take consumed the flag"
     );
+}
+
+/// Background job reminders: each job is reminded once; the end of a
+/// reminder turn never arms another; and the reminder-turn marker never
+/// outlives its turn, even when that turn's end does not reach the arm
+/// (the reminder turn registered a wait or its jobs finished).
+#[tokio::test]
+async fn background_job_reminder_state_semantics() {
+    use crate::agent_workers::RunningWorker;
+    let (_t, svc, ws) = setup().await;
+    let agent = create_agent(&svc, &ws, "Backgrounder").await;
+    let job = |id: &str| RunningWorker {
+        async_task_id: id.into(),
+        name: Some("npm test".into()),
+    };
+
+    assert!(svc.arm_background_job_reminder(&agent, "g1", &[job("bg-1")], false));
+    let reminder = svc.take_background_job_reminder(&agent).expect("armed");
+    assert!(reminder.contains("\"npm test\" (bg-1)"), "{reminder}");
+    assert!(
+        !svc.arm_background_job_reminder(&agent, "g1", &[job("bg-1")], false),
+        "a job is reminded once"
+    );
+
+    // The reminder turn's end: a job it started is not reminded.
+    svc.mark_background_job_reminder_turn(&agent);
+    assert!(svc.take_background_job_reminder_turn(&agent));
+    assert!(!svc.arm_background_job_reminder(&agent, "g1", &[job("bg-1"), job("bg-2")], true));
+
+    // A reminder turn whose end never reached the arm still clears its
+    // marker, so a later ordinary turn reminds a new job.
+    svc.mark_background_job_reminder_turn(&agent);
+    assert!(svc.take_background_job_reminder_turn(&agent));
+    assert!(!svc.take_background_job_reminder_turn(&agent), "consumed");
+    assert!(svc.arm_background_job_reminder(&agent, "g1", &[job("bg-3")], false));
+
+    // Abort paths discard both the armed reminder and the marker.
+    svc.mark_background_job_reminder_turn(&agent);
+    assert!(svc.take_background_job_reminder(&agent).is_some());
+    assert!(!svc.take_background_job_reminder_turn(&agent));
+    assert!(svc.take_background_job_reminder(&agent).is_none());
 }
 
 // ---------------------------------------------------------------------------

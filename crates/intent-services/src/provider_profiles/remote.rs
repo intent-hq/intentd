@@ -310,11 +310,7 @@ pub(super) fn resolve_choice(
 
 /// The user-facing name of a base provider.
 fn base_display(base: &str) -> &str {
-    match base {
-        "claude-code" => "Claude Code",
-        "codex" => "Codex",
-        other => other,
-    }
+    intent_providers::find_provider(base).map_or(base, |p| p.short_name)
 }
 
 /// `profile-not-remote-compatible` (nodes.md "Remote machine errors"):

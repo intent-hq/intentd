@@ -159,6 +159,13 @@ pub trait WorkspaceApi: Send + Sync {
         false
     }
 
+    /// Whether hello advertises `localWhisper: 1`: this build carries the
+    /// in-process Whisper engine and the daemon is not an orchestrator
+    /// (tenants never run inference on the shared host). `false` by default.
+    fn local_whisper_capability(&self) -> bool {
+        false
+    }
+
     fn desktop_agent_call(
         &self,
         _workspace: WorkspaceId,
@@ -1617,7 +1624,7 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
-    /// `note.updateMetadata`: title/tags (spec title is skipped) (PROTOCOL §5.2).
+    /// `note.updateMetadata`: title/tags, including the spec title (PROTOCOL §5.2).
     /// `expected_version` gates the write on the current `rev` when `Some` (§5.6).
     ///
     /// `caller_agent_id` is accepted for uniformity with the other note-mutation
@@ -2611,6 +2618,14 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async { None })
     }
 
+    /// `ws.help(topic)` for the bundled Assistant app guide: `"guide"`,
+    /// `"guide.<section>"` or `"guide <words>"`. `None` when `topic` is not
+    /// a guide topic or this API has no guide.
+    fn app_guide_help(&self, topic: &str) -> Option<std::result::Result<String, String>> {
+        let _ = topic;
+        None
+    }
+
     /// Whether this agent's `ws.help("workspace")` documents
     /// `ws.workspace.retrySetup()`: a remote agent on a machine whose link to
     /// its backend has the setup retry. Only such an agent can use it, so
@@ -2930,6 +2945,40 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::agent_set_goal not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `agent.compact` (PROTOCOL §5.5 "Resume cost"): compact the agent's
+    /// context with its adapter's `compact` command as a bare prompt turn,
+    /// then deliver `then_message` (the wire `thenMessage` object) as an
+    /// ordinary user message. Returns `{ success: true, compactionId }`.
+    fn agent_compact(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        agent_id: AgentId,
+        then_message: Option<serde_json::Value>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id, then_message);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_compact not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `agent.handOff` (PROTOCOL §5.5 "Resume cost"): continue the source
+    /// agent's work in a new top-level agent, move its PR monitors, watches
+    /// and task assignment there, and retire it. `params` is the wire params
+    /// object (`fromAgentId`, `message`, …).
+    fn agent_hand_off(
+        &self,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = params;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_hand_off not implemented".to_string(),
             ))
         })
     }
@@ -3698,6 +3747,38 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::agent_snapshot not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `ws.app.question.list` (MCP-only, PROTOCOL §5.5): the calling agent's
+    /// own pending structured questions — those queued earlier in the current
+    /// turn and those shown on the pending question message.
+    fn agent_question_list(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_question_list not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `ws.app.question.dismiss` (MCP-only, PROTOCOL §5.5): withdraw ALL of the
+    /// calling agent's pending structured questions, without the user-facing
+    /// questions-dismissed notice.
+    fn agent_question_dismiss(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_question_dismiss not implemented".to_string(),
             ))
         })
     }
@@ -7323,6 +7404,48 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `voice.whisperModels.list` — the local Whisper catalog with each
+    /// model's download state, plus the selected `voice.whisper.model`:
+    /// `{ models: [{ id, sizeBytes, englishOnly, state, downloadedBytes,
+    /// error }], selected }`. Unsupported builds → `Internal` (-32603).
+    fn voice_whisper_models_list(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::voice_whisper_models_list not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `voice.whisperModels.download { model }` — start a background,
+    /// SHA-256-verified download (idempotent) → `{ state }`. An unknown
+    /// model → `InvalidParams` (-32602).
+    fn voice_whisper_models_download(
+        &self,
+        model: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = model;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::voice_whisper_models_download not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `voice.whisperModels.delete { model }` — cancel a running download
+    /// and remove the model file → `{ deleted }`. An unknown model →
+    /// `InvalidParams` (-32602).
+    fn voice_whisper_models_delete(
+        &self,
+        model: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = model;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::voice_whisper_models_delete not implemented".to_string(),
+            ))
+        })
+    }
+
     /// `file-tracking.getChanges`: the filtered tracked-change list
     /// (`{ changes, truncated, totalCount }`) (PROTOCOL §5.19).
     fn file_tracking_get_changes(
@@ -7598,6 +7721,81 @@ pub trait WorkspaceApi: Send + Sync {
     /// `providers.profiles.list` (PROTOCOL §5.54): `{ profiles, revision }`,
     /// optionally filtered by `baseProviderId`. Env values are masked.
     /// Administrator-only.
+    /// `providers.authFlow.start` (PROTOCOL §5.62): start a daemon-owned guided
+    /// provider CLI sign-in flow (`authLogin` or `setupToken`) inside a private
+    /// PTY; returns the initial `ProviderAuthFlowSnapshot` and emits
+    /// `providers:auth-flow-changed`.
+    fn provider_auth_flow_start(
+        &self,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = params;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::provider_auth_flow_start not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `providers.authFlow.status` (PROTOCOL §5.62): return the current (or
+    /// `flowId`-matched) `ProviderAuthFlowSnapshot` without secrets.
+    fn provider_auth_flow_status(
+        &self,
+        flow_id: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = flow_id;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::provider_auth_flow_status not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `providers.authFlow.submitCode` (PROTOCOL §5.62): submit a pasted
+    /// verification code or localhost callback URL to the active auth flow.
+    fn provider_auth_flow_submit_code(
+        &self,
+        flow_id: String,
+        code: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (flow_id, code);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::provider_auth_flow_submit_code not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `providers.authFlow.deliverCallback` (PROTOCOL §5.62): forward a
+    /// client-captured OAuth callback query string to the active flow's local
+    /// loopback listener on the daemon host.
+    fn provider_auth_flow_deliver_callback(
+        &self,
+        flow_id: String,
+        query: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (flow_id, query);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::provider_auth_flow_deliver_callback not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `providers.authFlow.cancel` (PROTOCOL §5.62): cooperatively cancel the
+    /// active auth flow (optionally scoped to `flowId`) and reap its PTY.
+    fn provider_auth_flow_cancel(
+        &self,
+        flow_id: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = flow_id;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::provider_auth_flow_cancel not implemented".to_string(),
+            ))
+        })
+    }
+
     fn provider_profiles_list(
         &self,
         base_provider_id: Option<String>,
@@ -7765,6 +7963,55 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::unsloth_stop not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `storage.status`: read-only snapshot of volume space, consumption rate,
+    /// downsampled disk-space history, cached prioritized reclaimable
+    /// inventory, and recent cleanup audit entries (§5.61).
+    fn storage_status(&self, range_hours: Option<u32>) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = range_hours;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::storage_status not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `storage.scan`: trigger a single-flight background scan of Intent-managed
+    /// directories using the parallel `gdu`-strategy walker (§5.61).
+    fn storage_scan(&self, force: bool) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = force;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::storage_scan not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `storage.delete`: delete one or more items from the cached prioritized
+    /// inventory by opaque id after re-verifying all safety guards (§5.61).
+    fn storage_delete(&self, item_ids: Vec<String>) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = item_ids;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::storage_delete not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `storage.runCleanup`: execute one immediate pass of the proactive
+    /// cleanup algorithm (or dry-run preview) (§5.61).
+    fn storage_run_cleanup(
+        &self,
+        dry_run: bool,
+        include_archived_workspaces: Option<bool>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (dry_run, include_archived_workspaces);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::storage_run_cleanup not implemented".to_string(),
             ))
         })
     }

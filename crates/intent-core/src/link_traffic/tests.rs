@@ -5,8 +5,8 @@ use serde_json::{json, Value};
 
 use super::{Limits, LinkTap, LinkTraffic, PeerKind, TrafficDirection, TrafficPeer};
 use crate::node_link::{
-    JournalBody, JournalRecord, LaunchCommand, LaunchProfileEnv, LinkFrame, LinkOutcome,
-    LinkRequest,
+    JournalBody, JournalRecord, LaunchCommand, LaunchLabels, LaunchProfileEnv, LinkFrame,
+    LinkOutcome, LinkRequest,
 };
 use crate::nodes::NodeCounter;
 use crate::{AgentId, WorkspaceId};
@@ -38,7 +38,7 @@ fn traffic(limits: Limits) -> (Arc<LinkTraffic>, Arc<Mutex<Vec<Value>>>) {
 }
 
 fn launch_frame() -> LinkFrame {
-    LinkFrame::Launch(LaunchCommand {
+    LinkFrame::Launch(Box::new(LaunchCommand {
         agent_id: AgentId::from_string("agent-1"),
         workspace_id: WorkspaceId::from_string("ws-1"),
         provider: "claude-code".into(),
@@ -61,7 +61,8 @@ fn launch_frame() -> LinkFrame {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
-        labels: Box::default(),
+        warm: None,
+        labels: LaunchLabels::default(),
         profile_env: Some(LaunchProfileEnv(json!({
             "providerRef": "claude-code@work",
             "fingerprint": "fp-1",
@@ -70,7 +71,7 @@ fn launch_frame() -> LinkFrame {
                 { "key": "UNSET_ME", "value": null }
             ]
         }))),
-    })
+    }))
 }
 
 fn journal_frame(seq: u64) -> LinkFrame {

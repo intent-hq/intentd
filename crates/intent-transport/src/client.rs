@@ -138,6 +138,12 @@ pub(crate) fn server_json(
     // Agent steer (§5.5 "Steering a running turn"): `steerable`,
     // `priority: "steer"` and `agent.sendQueuedMessageNow { mode: "steer" }`.
     capabilities["agentSteer"] = json!(1);
+    // Resume cost (§5.5): persisted `contextUsage` with its cache expiry,
+    // `compactable` and `agent.compact`.
+    capabilities["agentCompact"] = json!(1);
+    // `agent.handOff` and read-only retired transcript reads on the agent
+    // surface (§5.5).
+    capabilities["agentHandOff"] = json!(1);
     // `script.output` `cursor: true` and positioned `script:output` (§5.8).
     capabilities["scriptOutputCursor"] = json!(1);
     // Per-agent CoW sandboxes are retired (protocol 16).
@@ -232,12 +238,34 @@ pub(crate) fn with_runtime_capabilities(
                 // again in its kept checkout (nodeProtocol 22).
                 capabilities["remoteSetupRetry"] = json!(1);
             }
+            // Guided provider auth flow (§5.62): served by regular daemons
+            // (never orchestrators or node-mode hosts).
+            if daemon_mode == intent_core::settings_file::DaemonMode::Regular {
+                capabilities["providerAuthFlow"] = json!(1);
+            }
             // Workspace homes are part of orchestrator mode
             // (`Services::workspace_homes`).
             if daemon_mode == intent_core::settings_file::DaemonMode::Orchestrator {
                 capabilities["workspaceHomes"] = json!(1);
             }
         }
+        value.to_string()
+    })
+}
+
+/// Add `localWhisper: 1` to a successful hello `frame` when the daemon runs
+/// Whisper in-process (`WorkspaceApi::local_whisper_capability`): it gates
+/// the `whisper` voice provider and `voice.whisperModels.*` (§5.41).
+pub(crate) fn with_local_whisper(frame: Option<String>, local_whisper: bool) -> Option<String> {
+    if !local_whisper {
+        return frame;
+    }
+    frame.map(|frame| {
+        let mut value: Value = serde_json::from_str(&frame).expect("encoded hello");
+        if value.get("result").is_none() {
+            return frame;
+        }
+        value["result"]["server"]["capabilities"]["localWhisper"] = json!(1);
         value.to_string()
     })
 }

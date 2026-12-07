@@ -418,7 +418,9 @@ parity_test!(delegation_group_round_trip, |store, tenant| {
         ["ws-B", "ws-a"]
     );
 
-    // Conflict: identity columns stay, the fan-in state is replaced.
+    // Conflict: the group's workspace, await mode and creation time stay;
+    // its parent and fan-in state are replaced (a hand-off moves a group to
+    // the successor, and the saved row must follow).
     let mut changed = group("g1", "ws-B", T5, false, "changed");
     changed.parent_agent_id = aid("p9");
     changed.await_mode = "other".into();
@@ -430,6 +432,7 @@ parity_test!(delegation_group_round_trip, |store, tenant| {
     changed.raw_events_json = vec![];
     store.upsert_delegation_group(&changed).await.unwrap();
     let mut g1 = pick(&["g1"]).remove(0);
+    g1.parent_agent_id = changed.parent_agent_id.clone();
     g1.expected_agent_ids = changed.expected_agent_ids.clone();
     g1.completed_agent_ids = changed.completed_agent_ids.clone();
     g1.deleted_agent_ids = changed.deleted_agent_ids.clone();

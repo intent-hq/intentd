@@ -76,6 +76,9 @@ pub(crate) struct TailText {
     pub text: String,
     /// `text.split('\n').count()` over the whole log.
     pub total_lines: usize,
+    /// True when the full log contains any non-whitespace output (even if the
+    /// requested tail slice ends in blank lines).
+    pub has_output: bool,
 }
 
 /// A run log's newest bytes with their stream positions (see the module docs).
@@ -369,8 +372,13 @@ impl ScriptOutputStore {
         let err = |e: io::Error| self.key_err(&key, &e);
         let text = tail_lines(&mut *file, max_lines.max(1)).map_err(err)?;
         file.seek(SeekFrom::Start(0)).map_err(err)?;
-        let total_lines = count_newlines(&mut *file).map_err(err)? + 1;
-        Ok(Some(TailText { text, total_lines }))
+        let (newlines, has_output) = count_newlines_and_non_ws(&mut *file).map_err(err)?;
+        let total_lines = newlines + 1;
+        Ok(Some(TailText {
+            text,
+            total_lines,
+            has_output,
+        }))
     }
 
     /// At most the trailing `max_bytes` bytes of a run's log, or `None` when
@@ -951,10 +959,21 @@ fn open_append(
     Ok((file, on_disk, len))
 }
 
-/// The trailing `n` `'\n'`-delimited lines, read backwards in chunks.
+/// The trailing `n` `'\n'`-delimited lines, read backwards in chunks. A single
+/// trailing `'\n'` terminates the last line rather than counting as an extra
+/// empty line.
 fn tail_lines(file: &mut dyn BlobFile, n: usize) -> io::Result<String> {
     let len = file.len()?;
-    let cut = tail_cut(file, len, n)?;
+    let mut scan_len = len;
+    if scan_len > 0 {
+        let mut last = [0u8; 1];
+        file.seek(SeekFrom::Start(scan_len - 1))?;
+        file.read_exact(&mut last)?;
+        if last[0] == b'\n' {
+            scan_len -= 1;
+        }
+    }
+    let cut = tail_cut(file, scan_len, n)?;
     file.seek(SeekFrom::Start(cut))?;
     let mut out = Vec::new();
     file.take(len - cut).read_to_end(&mut out)?;
@@ -985,14 +1004,25 @@ fn tail_cut(file: &mut dyn BlobFile, len: u64, n: usize) -> io::Result<u64> {
 }
 
 fn count_newlines(file: &mut (impl Read + ?Sized)) -> io::Result<usize> {
+    count_newlines_and_non_ws(file).map(|(count, _)| count)
+}
+
+fn count_newlines_and_non_ws(file: &mut (impl Read + ?Sized)) -> io::Result<(usize, bool)> {
     let mut buf = vec![0u8; SCAN_CHUNK];
     let mut count = 0;
+    let mut has_non_ws = false;
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
-            return Ok(count);
+            return Ok((count, has_non_ws));
         }
-        count += buf[..n].iter().fold(0, |c, &b| c + usize::from(b == b'\n'));
+        for &b in &buf[..n] {
+            if b == b'\n' {
+                count += 1;
+            } else if !b.is_ascii_whitespace() {
+                has_non_ws = true;
+            }
+        }
     }
 }
 

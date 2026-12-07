@@ -1314,3 +1314,210 @@ async fn restart_interrupts_an_idle_agent_with_a_running_worker_over_wss() {
     );
     store.close().await;
 }
+
+/// A delegated child that ends its turn with a background shell still
+/// running and nothing set to wake it (no script monitor, hook or watch) is
+/// reminded at once: its idle is held back and a reminder turn, tagged
+/// `background_job_reminder`, names the job. When it ends that turn still
+/// unwatched, the idle carries `unwatchedBackgroundJobs` and the parent's
+/// completion wake says the child may be stalled. Each job is reminded once,
+/// and a reminder turn never triggers another: the job's name carries the
+/// mock's spawn marker, so the reminder turn starts a second job, which must
+/// not earn a second reminder.
+#[tokio::test]
+async fn delegated_child_with_unwatched_background_job_is_reminded_over_wss() {
+    const PARENT_GO: &str = "BG_REMINDER_PARENT_GO";
+    const CHILD_MARK: &str = "BG_REMINDER_CHILD_TURN RUN_BG";
+    const REMINDER_MARK: &str = "still running in the background";
+    let Some(script) = gate("WSS unwatched background job reminder E2E") else {
+        return;
+    };
+    let data_dir_guard = temp_data_dir();
+    let data_dir = data_dir_guard.path().to_path_buf();
+    let bin_dir = data_dir.join("bin");
+    let home_dir = data_dir.join("home");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&home_dir).unwrap();
+    write_fake_npx(&bin_dir, &data_dir.join("npx-report"), &script);
+    let source_repo = make_source_repo(&data_dir);
+    let path = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let create_child = format!(
+        "return await ws.agent.create('Background child', {}, {{ provider: 'claude-code' }});",
+        json!(CHILD_MARK)
+    );
+    let behavior = json!({
+        "agentInfo": {
+            "name": "@agentclientprotocol/claude-agent-acp",
+            "version": intent_providers::CLAUDE_AGENT_ACP_VERSION,
+        },
+        "asyncTasks": { "spawnOn": "RUN_BG", "command": "npm test RUN_BG" },
+        "rules": [
+            { "ifPromptContains": REMINDER_MARK, "response": "I will be notified when it finishes." },
+            { "ifPromptContains": "BG_REMINDER_CHILD_TURN", "response": "Started the tests in the background." },
+            { "ifPromptContains": "[WORKSPACE EVENTS]", "response": "parent saw the wake" },
+            {
+                "ifPromptContains": PARENT_GO,
+                "toolCall": {
+                    "name": "workspace_api",
+                    "arguments": { "code": create_child, "summary": "create child" },
+                },
+                "response": "parent created the child",
+            },
+        ],
+    })
+    .to_string();
+    let env: [(&str, &str); 6] = [
+        ("INTENTD_AUTH_TOKEN", TOKEN),
+        ("PATH", path.as_str()),
+        ("HOME", home_dir.to_str().unwrap()),
+        ("SHELL", "/bin/sh"),
+        ("MOCK_AGENT_SCRIPT_PATH", &script),
+        ("MOCK_AGENT_BEHAVIOR", &behavior),
+    ];
+    let child = spawn_serve(&data_dir, &env);
+    let _daemon = Daemon {
+        child,
+        data_dir: data_dir_guard,
+    };
+    let socket = data_dir.join("intentd.sock");
+    assert!(await_uds(&socket).await, "daemon did not start");
+    let status = common::await_wss_status(&socket).await;
+    let port =
+        u16::try_from(status["result"]["port"].as_u64().expect("port")).expect("value fits in u16");
+    let cfg = client_config(
+        status["result"]["fingerprint"]
+            .as_str()
+            .expect("fingerprint"),
+    );
+
+    let mut sub = connect_ws(port, cfg.clone()).await;
+    let created = wss_rpc(
+        &mut sub,
+        1,
+        "workspace.create",
+        json!({
+            "title": "Background Job Reminder E2E",
+            "repositoryPath": source_repo.to_string_lossy(),
+            "repositoryName": "source-repo",
+            "baseRef": "main",
+            "noPrompt": true,
+        }),
+    )
+    .await;
+    let ws_id = created["workspace"]["id"]
+        .as_str()
+        .expect("workspace id")
+        .to_string();
+    let subscribed = wss_rpc(
+        &mut sub,
+        2,
+        "events.subscribe",
+        json!({ "eventTypes": ["agent:idle"], "workspaceId": ws_id }),
+    )
+    .await;
+    assert!(subscribed["subscriptionId"].is_string(), "{subscribed}");
+
+    let mut rpc = connect_ws(port, cfg.clone()).await;
+    let parent = wss_rpc(
+        &mut rpc,
+        10,
+        "agent.create",
+        json!({ "workspaceId": ws_id, "name": "Parent", "model": "mock-model", "provider": "claude-code" }),
+    )
+    .await;
+    let parent_id = parent["agent"]["id"]
+        .as_str()
+        .expect("parent id")
+        .to_string();
+    let sent = wss_rpc(
+        &mut rpc,
+        11,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": parent_id, "content": PARENT_GO }),
+    )
+    .await;
+    assert_eq!(sent["success"], true, "{sent}");
+
+    // The parent idles after creating the child and again after the wake.
+    // The child's first turn must not idle: the reminder turn runs instead.
+    let mut parent_idles = 0u32;
+    let mut child_idles: Vec<Value> = Vec::new();
+    for _ in 0..400 {
+        let frame = wss_event(&mut sub, 90).await;
+        let ev = &frame["params"]["event"];
+        if ev["type"] != "agent:idle" {
+            continue;
+        }
+        if ev["data"]["agentId"] == json!(parent_id) {
+            parent_idles += 1;
+        } else {
+            child_idles.push(ev["data"].clone());
+        }
+        if parent_idles >= 2 && !child_idles.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(child_idles.len(), 1, "one child idle: {child_idles:?}");
+    let idle = &child_idles[0];
+    assert_eq!(
+        idle["unwatchedBackgroundJobs"],
+        json!([
+            { "asyncTaskId": "bg-1", "name": "npm test RUN_BG" },
+            { "asyncTaskId": "bg-2", "name": "npm test RUN_BG" },
+        ]),
+        "the idle after the reminder names both still-unwatched jobs: {idle}"
+    );
+    let child_id = idle["agentId"].as_str().expect("child id").to_string();
+
+    let conversation = |messages: &Value| -> Vec<Value> {
+        messages["messages"].as_array().expect("messages").clone()
+    };
+    let child_messages = conversation(
+        &wss_rpc(
+            &mut rpc,
+            20,
+            "agent.getConversation",
+            json!({ "agentId": child_id }),
+        )
+        .await,
+    );
+    let reminders: Vec<&Value> = child_messages
+        .iter()
+        .filter(|m| m["metadata"]["type"] == "background_job_reminder")
+        .collect();
+    assert_eq!(
+        reminders.len(),
+        1,
+        "one reminder per job: {child_messages:?}"
+    );
+    assert_eq!(reminders[0]["role"], "user", "{}", reminders[0]);
+    let reminder = serde_json::to_string(&reminders[0]["contentBlocks"]).unwrap();
+    for needle in [REMINDER_MARK, "npm test", "ws.script.monitor"] {
+        assert!(reminder.contains(needle), "{needle}: {reminder}");
+    }
+
+    let parent_messages = conversation(
+        &wss_rpc(
+            &mut rpc,
+            21,
+            "agent.getConversation",
+            json!({ "agentId": parent_id }),
+        )
+        .await,
+    );
+    let wakes: Vec<String> = parent_messages
+        .iter()
+        .map(|m| serde_json::to_string(&m["contentBlocks"]).unwrap())
+        .filter(|text| text.contains("[WORKSPACE EVENTS]") && text.contains(&child_id))
+        .collect();
+    assert_eq!(wakes.len(), 1, "one completion wake: {wakes:?}");
+    // The wake can come from the queue-retraction rebuild of the reminder
+    // turn's idle, which must still carry that turn's reply summary.
+    for needle in [
+        "npm test",
+        "may be stalled",
+        "Summary: I will be notified when it finishes.",
+    ] {
+        assert!(wakes[0].contains(needle), "{needle}: {}", wakes[0]);
+    }
+}

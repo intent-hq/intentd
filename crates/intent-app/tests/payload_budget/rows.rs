@@ -1544,6 +1544,14 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
             vec![v("default", json!({}), Fixed("/id"))],
         ),
         fixed(
+            "providers.authFlow.status",
+            "Active guided provider sign-in flow snapshot (at most one).",
+            vec![
+                v("default", json!({}), Fixed("")),
+                v("flowId", json!({ "flowId": "auth-flow-none" }), Fixed("")),
+            ],
+        ),
+        fixed(
             "providers.catalog",
             "The compiled-in provider registry.",
             vec![v("default", json!({}), Fixed("/providers"))],
@@ -2050,9 +2058,22 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
             vec![v("default", json!({}), Fixed("/running"))],
         ),
         fixed(
+            "storage.status",
+            "Downsampled disk space history (<=288 points) and capped reclaimable inventory (<=200 items).",
+            vec![
+                v("default", json!({}), Fixed("/inventory")),
+                v("maxRange", json!({ "rangeHours": 720 }), Fixed("/inventory")),
+            ],
+        ),
+        fixed(
             "voice.getWorkspaceVocabulary",
             "Derived vocabulary terms; capped by the deriver (default 50).",
             vec![v("default", w.clone(), Items("/terms", 40))],
+        ),
+        fixed(
+            "voice.whisperModels.list",
+            "The fixed six-model local Whisper catalog with download state.",
+            vec![v("default", json!({}), Items("/models", 6))],
         ),
         fixed(
             "workspace.detectProjectType",

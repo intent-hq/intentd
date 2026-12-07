@@ -547,11 +547,11 @@ impl ExecutorService {
         // The live forge token for `intentd git-credential --node`
         // (nodeProtocol 15); the socket is the user's own.
         let forge = runner.forge_token();
+        // GitLab's (nodeProtocol 24) only for the held instance's host.
         let credential: HelperCredential = Arc::new(move |host: &str| {
-            (host == intent_core::node_link::FORGE_HOST_GITHUB)
-                .then(|| forge.get())
-                .flatten()
-                .map(intent_core::node_link::SecretValue::from)
+            forge
+                .credential(host)
+                .map(|(_, token)| intent_core::node_link::SecretValue::from(token))
         });
         // caller-binding: allow — machine-local git helper socket for one backend's agents
         let helpers = tokio::spawn(serve_helpers_with(

@@ -16,7 +16,7 @@
 //! holds every documented addition, so strict equality would block each
 //! component PR on every other pending one.
 
-use super::{server_json, with_runtime_capabilities};
+use super::{server_json, with_local_whisper, with_runtime_capabilities};
 use intent_core::settings_file::DaemonMode;
 use serde_json::{json, Value};
 
@@ -34,6 +34,7 @@ struct Profile {
     mode: DaemonMode,
     startup_status: bool,
     remote_machines: bool,
+    local_whisper: bool,
 }
 
 const PROFILES: [Profile; 3] = [
@@ -43,6 +44,7 @@ const PROFILES: [Profile; 3] = [
         mode: DaemonMode::Regular,
         startup_status: true,
         remote_machines: true,
+        local_whisper: true,
     },
     Profile {
         id: "orchestrator",
@@ -50,6 +52,7 @@ const PROFILES: [Profile; 3] = [
         mode: DaemonMode::Orchestrator,
         startup_status: true,
         remote_machines: true,
+        local_whisper: false,
     },
     Profile {
         id: "node",
@@ -57,6 +60,7 @@ const PROFILES: [Profile; 3] = [
         mode: DaemonMode::Node,
         startup_status: true,
         remote_machines: false,
+        local_whisper: false,
     },
 ];
 
@@ -64,11 +68,14 @@ fn announced_server(profile: &Profile) -> Value {
     let frame = json!({ "jsonrpc": "2.0", "id": 1, "result": {
         "server": server_json(false, "linux", "x86_64", "fixture", None, true) } })
     .to_string();
-    let frame = with_runtime_capabilities(
-        Some(frame),
-        profile.mode,
-        profile.startup_status,
-        profile.remote_machines,
+    let frame = with_local_whisper(
+        with_runtime_capabilities(
+            Some(frame),
+            profile.mode,
+            profile.startup_status,
+            profile.remote_machines,
+        ),
+        profile.local_whisper,
     )
     .expect("hello frame");
     serde_json::from_str::<Value>(&frame).expect("hello json")["result"]["server"].take()

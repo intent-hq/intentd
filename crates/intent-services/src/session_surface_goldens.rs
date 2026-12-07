@@ -5,8 +5,10 @@
 //! variants joined: top-level, sub-agent, chief, top-level with remote
 //! placement text, and a plain folder with placement text (dropped there).
 //!
-//! Refresh every table here after a deliberate change with
-//! `INTENTD_UPDATE_GOLDENS=1 make test-select E='test(session_surface_goldens)'`.
+//! Refresh every table here (together with context ceilings and the condensed
+//! budget) after an additive bound `ws.*` command or all-version fix with
+//! `make update-surface-goldens` (low-level:
+//! `INTENTD_UPDATE_GOLDENS=1 make test-select E='test(session_surface_goldens)'`).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -30,8 +32,8 @@ const FROZEN_VERSIONS: &[&str] = &["3.8", "3.9"];
 const FROZEN_SURFACES: &[(&str, usize, &str, usize, &str)] = &[
     (
         "auggie",
-        473_862,
-        "bef57b71fc65b6c3bded3929a4a1c9a1f5c8d867926e10b769471e31f52684a0",
+        474_172,
+        "f1556002aea29690775cb7a1550ec86c5cd8b79c4e1fe7b28c94cff0791f1db1",
         128_784,
         "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
     ),
@@ -39,41 +41,41 @@ const FROZEN_SURFACES: &[(&str, usize, &str, usize, &str)] = &[
         "claude-code",
         9_527,
         "383f2f93e47a0c71d326b3e8e2c996b4ec153d5468109e1f77ba8e763b7e3f16",
-        254_511,
-        "e6b806aafa7e6b1101c81f65a3a1d268a7fa50b7ca6d188c824c890fcda5cc66",
+        255_271,
+        "60143a0d7ab875f4c66fd3e27e8f3e72badf7ce2d509a2597da7c7bbd6daf27e",
     ),
     (
         "codex",
-        473_862,
-        "bef57b71fc65b6c3bded3929a4a1c9a1f5c8d867926e10b769471e31f52684a0",
+        474_172,
+        "f1556002aea29690775cb7a1550ec86c5cd8b79c4e1fe7b28c94cff0791f1db1",
         128_784,
         "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
     ),
     (
         "cortex",
-        473_862,
-        "bef57b71fc65b6c3bded3929a4a1c9a1f5c8d867926e10b769471e31f52684a0",
+        474_172,
+        "f1556002aea29690775cb7a1550ec86c5cd8b79c4e1fe7b28c94cff0791f1db1",
         128_784,
         "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
     ),
     (
         "opencode",
-        473_862,
-        "bef57b71fc65b6c3bded3929a4a1c9a1f5c8d867926e10b769471e31f52684a0",
+        474_172,
+        "f1556002aea29690775cb7a1550ec86c5cd8b79c4e1fe7b28c94cff0791f1db1",
         128_784,
         "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
     ),
     (
         "unsloth",
-        473_862,
-        "bef57b71fc65b6c3bded3929a4a1c9a1f5c8d867926e10b769471e31f52684a0",
+        474_172,
+        "f1556002aea29690775cb7a1550ec86c5cd8b79c4e1fe7b28c94cff0791f1db1",
         128_784,
         "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
     ),
     (
         "pi",
-        473_862,
-        "bef57b71fc65b6c3bded3929a4a1c9a1f5c8d867926e10b769471e31f52684a0",
+        474_172,
+        "f1556002aea29690775cb7a1550ec86c5cd8b79c4e1fe7b28c94cff0791f1db1",
         128_784,
         "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
     ),
@@ -81,41 +83,41 @@ const FROZEN_SURFACES: &[(&str, usize, &str, usize, &str)] = &[
         "droid",
         9_527,
         "383f2f93e47a0c71d326b3e8e2c996b4ec153d5468109e1f77ba8e763b7e3f16",
-        254_511,
-        "e6b806aafa7e6b1101c81f65a3a1d268a7fa50b7ca6d188c824c890fcda5cc66",
+        255_271,
+        "60143a0d7ab875f4c66fd3e27e8f3e72badf7ce2d509a2597da7c7bbd6daf27e",
     ),
     (
         "grok",
         9_527,
         "383f2f93e47a0c71d326b3e8e2c996b4ec153d5468109e1f77ba8e763b7e3f16",
-        254_511,
-        "e6b806aafa7e6b1101c81f65a3a1d268a7fa50b7ca6d188c824c890fcda5cc66",
+        255_271,
+        "60143a0d7ab875f4c66fd3e27e8f3e72badf7ce2d509a2597da7c7bbd6daf27e",
     ),
     (
         "antigravity",
-        473_862,
-        "bef57b71fc65b6c3bded3929a4a1c9a1f5c8d867926e10b769471e31f52684a0",
+        474_172,
+        "f1556002aea29690775cb7a1550ec86c5cd8b79c4e1fe7b28c94cff0791f1db1",
         128_784,
         "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
     ),
     (
         "cursor",
-        473_862,
-        "bef57b71fc65b6c3bded3929a4a1c9a1f5c8d867926e10b769471e31f52684a0",
+        474_172,
+        "f1556002aea29690775cb7a1550ec86c5cd8b79c4e1fe7b28c94cff0791f1db1",
         129_924,
         "220273303306a122e130b914bd99d4067fa16d8536f3840210ce6d24576633b5",
     ),
     (
         "dsh",
-        473_862,
-        "bef57b71fc65b6c3bded3929a4a1c9a1f5c8d867926e10b769471e31f52684a0",
+        474_172,
+        "f1556002aea29690775cb7a1550ec86c5cd8b79c4e1fe7b28c94cff0791f1db1",
         128_784,
         "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
     ),
     (
         "mock",
-        473_862,
-        "bef57b71fc65b6c3bded3929a4a1c9a1f5c8d867926e10b769471e31f52684a0",
+        474_172,
+        "f1556002aea29690775cb7a1550ec86c5cd8b79c4e1fe7b28c94cff0791f1db1",
         128_784,
         "28623c0928067b359b58504796cc59d75e5dc3cd21eb5d20b0bd2df28d9fcf0c",
     ),
@@ -126,8 +128,7 @@ const PLACEMENT: &str = "Remote placement (experimental): fixture machine list.\
 const SEPARATOR: &str = "\n\u{0}\n";
 
 const SOURCE: &str = "src/session_surface_goldens.rs";
-const UPDATE_COMMAND: &str =
-    "INTENTD_UPDATE_GOLDENS=1 make test-select E='test(session_surface_goldens)'";
+const UPDATE_COMMAND: &str = "make update-surface-goldens";
 
 type Row<'a> = (&'a str, usize, &'a str, usize, &'a str);
 
@@ -290,8 +291,8 @@ pub(crate) fn workspace_api_surfaces_for(
 const V3_10_WORKSPACE_API: &[(&str, usize, &str, usize, &str)] = &[
     (
         "auggie",
-        55_374,
-        "208b24015034b860de058cc7fb59e2992584d25b34c799ce9b60ba3f5e4a89a0",
+        55_434,
+        "7e9ed38831294f2e8cd4bc740be0a46dcf340798b52780c4288d0a20eb8c2a7e",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
@@ -299,41 +300,41 @@ const V3_10_WORKSPACE_API: &[(&str, usize, &str, usize, &str)] = &[
         "claude-code",
         4_682,
         "7e0084a973e2675cb00e155af601296de3a1ac373611d5a9b8a7b77146f9a643",
-        51_604,
-        "14170fa9b1fa4233b8a8496094777975778630ab426ffc72d5f0feeb0fa40fcf",
+        51_664,
+        "fcf648b02c61fabeb8144cd89eab5a08b6827b541e4d5fb57d788285e892cded",
     ),
     (
         "codex",
-        55_374,
-        "208b24015034b860de058cc7fb59e2992584d25b34c799ce9b60ba3f5e4a89a0",
+        55_434,
+        "7e9ed38831294f2e8cd4bc740be0a46dcf340798b52780c4288d0a20eb8c2a7e",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
     (
         "cortex",
-        55_374,
-        "208b24015034b860de058cc7fb59e2992584d25b34c799ce9b60ba3f5e4a89a0",
+        55_434,
+        "7e9ed38831294f2e8cd4bc740be0a46dcf340798b52780c4288d0a20eb8c2a7e",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
     (
         "opencode",
-        55_374,
-        "208b24015034b860de058cc7fb59e2992584d25b34c799ce9b60ba3f5e4a89a0",
+        55_434,
+        "7e9ed38831294f2e8cd4bc740be0a46dcf340798b52780c4288d0a20eb8c2a7e",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
     (
         "unsloth",
-        55_374,
-        "208b24015034b860de058cc7fb59e2992584d25b34c799ce9b60ba3f5e4a89a0",
+        55_434,
+        "7e9ed38831294f2e8cd4bc740be0a46dcf340798b52780c4288d0a20eb8c2a7e",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
     (
         "pi",
-        55_374,
-        "208b24015034b860de058cc7fb59e2992584d25b34c799ce9b60ba3f5e4a89a0",
+        55_434,
+        "7e9ed38831294f2e8cd4bc740be0a46dcf340798b52780c4288d0a20eb8c2a7e",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
@@ -341,41 +342,41 @@ const V3_10_WORKSPACE_API: &[(&str, usize, &str, usize, &str)] = &[
         "droid",
         4_682,
         "7e0084a973e2675cb00e155af601296de3a1ac373611d5a9b8a7b77146f9a643",
-        51_604,
-        "14170fa9b1fa4233b8a8496094777975778630ab426ffc72d5f0feeb0fa40fcf",
+        51_664,
+        "fcf648b02c61fabeb8144cd89eab5a08b6827b541e4d5fb57d788285e892cded",
     ),
     (
         "grok",
         4_682,
         "7e0084a973e2675cb00e155af601296de3a1ac373611d5a9b8a7b77146f9a643",
-        51_604,
-        "14170fa9b1fa4233b8a8496094777975778630ab426ffc72d5f0feeb0fa40fcf",
+        51_664,
+        "fcf648b02c61fabeb8144cd89eab5a08b6827b541e4d5fb57d788285e892cded",
     ),
     (
         "antigravity",
-        55_374,
-        "208b24015034b860de058cc7fb59e2992584d25b34c799ce9b60ba3f5e4a89a0",
+        55_434,
+        "7e9ed38831294f2e8cd4bc740be0a46dcf340798b52780c4288d0a20eb8c2a7e",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
     (
         "cursor",
-        55_374,
-        "208b24015034b860de058cc7fb59e2992584d25b34c799ce9b60ba3f5e4a89a0",
+        55_434,
+        "7e9ed38831294f2e8cd4bc740be0a46dcf340798b52780c4288d0a20eb8c2a7e",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
     (
         "dsh",
-        55_374,
-        "208b24015034b860de058cc7fb59e2992584d25b34c799ce9b60ba3f5e4a89a0",
+        55_434,
+        "7e9ed38831294f2e8cd4bc740be0a46dcf340798b52780c4288d0a20eb8c2a7e",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
     (
         "mock",
-        55_374,
-        "208b24015034b860de058cc7fb59e2992584d25b34c799ce9b60ba3f5e4a89a0",
+        55_434,
+        "7e9ed38831294f2e8cd4bc740be0a46dcf340798b52780c4288d0a20eb8c2a7e",
         12,
         "f7d22e953339e7f028ddc4032d85b654a7f5318c291240414f24c4ac1bc147d4",
     ),
@@ -407,9 +408,26 @@ async fn v3_10_workspace_api_surfaces() {
     if let Some(diff) = check_table("V3_10_WORKSPACE_API", V3_10_WORKSPACE_API, &actual) {
         panic!(
             "harness 3.10 workspace_api surfaces differ ({diff}). \
-             3.12 reuses these surfaces, so live sessions carry this text: move the change to a \
-             new harness version, or for a deliberate all-session fix refresh the rows with:\n\
+             3.12+ reuses these surfaces, so live sessions carry this text. \
+             Wording/behavior changes to existing commands go in a new harness version \
+             (`make new-harness-version`); additive bound ws.* commands or all-session \
+             fixes refresh all surface goldens and budgets with:\n\
              {UPDATE_COMMAND}"
+        );
+    }
+}
+
+/// Harness 3.21 changes only `ws.help("note")`: its tool description and
+/// system-prompt reference are 3.20's bytes for every provider.
+#[tokio::test]
+async fn v3_21_workspace_api_surfaces_match_3_20() {
+    let (_db, _dir, services, session) = fixture().await;
+    for provider in intent_providers::config::ACP_PROVIDERS {
+        assert_eq!(
+            workspace_api_surfaces_for(&services, &session, "3.21", provider),
+            workspace_api_surfaces_for(&services, &session, "3.20", provider),
+            "{}",
+            provider.id
         );
     }
 }
@@ -506,10 +524,10 @@ async fn frozen_sessions_keep_tool_description_and_system_prompt() {
     }
     if let Some(diff) = check_table("FROZEN_SURFACES", FROZEN_SURFACES, &actual) {
         panic!(
-            "frozen surfaces differ ({diff}). A new provider \
-             adds its row. A changed row means sessions on a frozen harness see new text: \
-             gate the change on a new harness version, or for a deliberate fix to every \
-             version refresh the rows with:\n{UPDATE_COMMAND}"
+            "frozen surfaces differ ({diff}). A new provider adds its row. \
+             Wording/behavior changes to existing commands go in a new harness version \
+             (`make new-harness-version`); additive bound ws.* commands or all-session \
+             fixes refresh all surface goldens and budgets with:\n{UPDATE_COMMAND}"
         );
     }
 }

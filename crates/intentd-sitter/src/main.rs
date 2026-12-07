@@ -273,6 +273,7 @@ fn run_update_command(
         };
     }
 
+    intentd_sitter::self_update::check_and_log(&updater);
     match updater.check_and_install(channel, CheckTrigger::Manual) {
         Ok(UpdateOutcome::AlreadyCurrent { version }) => {
             println!("already up to date: intentd {version} (channel {channel})");

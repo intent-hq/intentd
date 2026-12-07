@@ -12,7 +12,7 @@ impl Fixture {
     async fn mcp_launch(&self, link: &mut NodeEnd, agent: &AgentId) -> LaunchCommand {
         let _runtime = self.port().runtime(&self.services, agent).await.unwrap();
         link.expect(|frame| match frame {
-            LinkFrame::Launch(command) => Some(command),
+            LinkFrame::Launch(command) => Some(*command),
             _ => None,
         })
         .await

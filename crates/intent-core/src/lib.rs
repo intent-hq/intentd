@@ -84,6 +84,7 @@ pub mod settings_file;
 pub mod shutdown;
 pub mod slug;
 pub mod startup;
+pub mod storage;
 pub mod tailcat;
 pub mod tenant_fence;
 pub mod test_isolation;
@@ -117,7 +118,8 @@ pub use caller::{
 };
 pub use chief_cwd::{chief_cwd_root, create_chief_cwd_dir, sweep_chief_cwd};
 pub use clock::{
-    iso_from_unix_secs, iso_minutes_ago, iso_ms_from_now, now_epoch_ms, now_iso, parse_iso,
+    iso_from_unix_secs, iso_minutes_ago, iso_ms_from_now, iso_plus_ms, now_epoch_ms, now_iso,
+    parse_iso,
 };
 pub use config::Config;
 pub use discovery_cache::DiscoveryCache;

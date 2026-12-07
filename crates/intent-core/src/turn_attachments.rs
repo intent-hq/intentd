@@ -83,9 +83,10 @@ pub fn is_workspace_api_input(input: &Value) -> bool {
         .and_then(Value::as_str)
         .is_some_and(|s| !s.is_empty())
         && obj.get("summary").is_some_and(Value::is_string)
+        && obj.get("toolSummary").is_none_or(Value::is_string)
         && obj
             .keys()
-            .all(|k| matches!(k.as_str(), "code" | "summary" | "_acpTitle"))
+            .all(|k| matches!(k.as_str(), "code" | "summary" | "toolSummary" | "_acpTitle"))
 }
 
 /// Where in the turn transcript a registered attachment is emitted.
@@ -276,6 +277,42 @@ impl TurnAttachmentRegistry {
             .count()
     }
 
+    /// `agent_id`'s pending attachments carrying `mime_type`, in registration
+    /// order, without consuming them (expired entries evicted first).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
+    pub fn pending_by_mime(&self, agent_id: &AgentId, mime_type: &str) -> Vec<TurnAttachment> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(entries) = inner.get_mut(agent_id) else {
+            return Vec::new();
+        };
+        evict_expired(entries);
+        entries
+            .iter()
+            .filter(|e| e.attachment.mime_type == mime_type)
+            .map(|e| e.attachment.clone())
+            .collect()
+    }
+
+    /// Drop `agent_id`'s pending attachments carrying `mime_type`; returns how
+    /// many live (unexpired) entries were removed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
+    pub fn remove_by_mime(&self, agent_id: &AgentId, mime_type: &str) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(entries) = inner.get_mut(agent_id) else {
+            return 0;
+        };
+        evict_expired(entries);
+        let before = entries.len();
+        entries.retain(|e| e.attachment.mime_type != mime_type);
+        before - entries.len()
+    }
+
     /// Finish `agent_id`'s turn: return the pending `AtTurnEnd` attachments
     /// (in registration order) and clear ALL remaining entries — unclaimed
     /// `AtToolResult` leftovers are dropped so they cannot attach to a later
@@ -462,6 +499,17 @@ mod tests {
         assert!(is_workspace_api_input(
             &json!({ "code": "return 1", "summary": "One", "_acpTitle": "One" })
         ));
+        assert!(is_workspace_api_input(&json!({
+            "code": "return 1",
+            "summary": "One",
+            "toolSummary": "Return one",
+            "_acpTitle": "Run mcp_workspace-mcp_workspace_api"
+        })));
+        assert!(!is_workspace_api_input(&json!({
+            "code": "return 1",
+            "summary": "One",
+            "toolSummary": 42
+        })));
         assert!(!is_workspace_api_input(&json!({ "code": "return 1" })));
         assert!(!is_workspace_api_input(&json!({ "summary": "One" })));
         assert!(!is_workspace_api_input(
@@ -535,6 +583,40 @@ mod tests {
         assert_eq!(reg.pending_count_by_mime(&a, mime), 2);
         reg.finish_turn(&a);
         assert_eq!(reg.pending_count_by_mime(&a, mime), 0);
+    }
+
+    #[test]
+    fn pending_and_remove_by_mime_touch_only_matching_entries() {
+        let reg = TurnAttachmentRegistry::new();
+        let a = agent();
+        let other = AgentId::from_string("agent-other");
+        let proposal = "application/vnd.intent.proposal+json";
+        let mut question = attachment("tar-q1", AttachmentPolicy::AtTurnEnd);
+        question.mime_type = "application/vnd.intent.question+json".to_string();
+        reg.register(&a, attachment("tar-p1", AttachmentPolicy::AtTurnEnd));
+        reg.register(&a, question.clone());
+        let mut second = question.clone();
+        second.id = "tar-q2".to_string();
+        reg.register(&a, second);
+        reg.register(&other, question.clone());
+
+        let pending = reg.pending_by_mime(&a, &question.mime_type);
+        assert_eq!(ids(&pending), vec!["tar-q1", "tar-q2"]);
+        assert_eq!(
+            ids(&reg.pending_by_mime(&a, &question.mime_type)),
+            vec!["tar-q1", "tar-q2"]
+        );
+
+        assert_eq!(reg.remove_by_mime(&a, &question.mime_type), 2);
+        assert!(reg.pending_by_mime(&a, &question.mime_type).is_empty());
+        assert_eq!(reg.remove_by_mime(&a, &question.mime_type), 0);
+        assert_eq!(reg.pending_count_by_mime(&a, proposal), 1);
+        assert_eq!(reg.pending_count_by_mime(&other, &question.mime_type), 1);
+        assert_eq!(ids(&reg.finish_turn(&a)), vec!["tar-p1"]);
+        assert_eq!(
+            reg.remove_by_mime(&AgentId::from_string("agent-none"), proposal),
+            0
+        );
     }
 
     #[test]

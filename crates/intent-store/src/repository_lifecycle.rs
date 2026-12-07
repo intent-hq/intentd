@@ -139,6 +139,9 @@ enum DatabaseIdentity {
     /// One tenant of one Postgres database.
     #[cfg(feature = "postgres")]
     Postgres(String),
+    /// An isolated in-memory test database.
+    #[cfg(any(test, feature = "test-support"))]
+    InMemory(u64),
 }
 
 #[derive(Default)]
@@ -246,6 +249,20 @@ pub(crate) fn postgres_domain(key: String) -> Result<Arc<LifecycleDomain>> {
     });
     domains.files.insert(identity, Arc::downgrade(&domain));
     Ok(domain)
+}
+
+/// An isolated lifecycle domain for a test-only in-memory `SQLite` database.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn in_memory_domain() -> Arc<LifecycleDomain> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    Arc::new(LifecycleDomain {
+        identity: DatabaseIdentity::InMemory(NEXT.fetch_add(1, Ordering::Relaxed)),
+        state: Mutex::default(),
+        writers: Arc::default(),
+        _database_file: None,
+    })
 }
 
 impl LifecycleDomain {

@@ -2078,3 +2078,282 @@ async fn dismiss_older_question_delivers_notice_while_newer_pending_over_wss() {
         "queue empty after both dismissals: {q}"
     );
 }
+
+/// Trigger for the asker's model-side list + dismiss of an already SHOWN set.
+const MODEL_DISMISS_MARKER: &str = "MODEL_DISMISS_SHOWN_NOW_E2E";
+/// Trigger for the asker's ask + list + dismiss inside ONE turn.
+const MODEL_DISMISS_QUEUED_MARKER: &str = "MODEL_DISMISS_QUEUED_NOW_E2E";
+/// The mock's reply on the model-side dismissal turns.
+const MODEL_DISMISS_ACK: &str = "withdrew my questions";
+
+/// Mock rule: on the turn whose prompt carries `marker`, run `prelude`, then
+/// `list()` → `dismiss()` → `list()` and capture all three results in a
+/// `model-dismiss` note.
+fn model_dismiss_rule(marker: &str, prelude: &str) -> Value {
+    let code = format!(
+        "{prelude} const before = await ws.app.question.list(); \
+         const dismissed = await ws.app.question.dismiss(); \
+         const after = await ws.app.question.list(); \
+         await ws.note.create('model-dismiss', JSON.stringify({{ before, dismissed, after }})); \
+         return dismissed;"
+    );
+    json!({
+        "ifPromptContains": marker,
+        "toolCall": {
+            "name": "workspace_api",
+            "arguments": { "code": code, "summary": "withdraw pending questions" }
+        },
+        "response": MODEL_DISMISS_ACK
+    })
+}
+
+/// Model-side list + dismiss of a SHOWN question set (PROTOCOL §5.5):
+///
+/// 1. The asker's kickoff turn shows one question (marker set).
+/// 2. A plain user message (no `question_answers` tag, so the set stays
+///    pending) drives a turn where the model calls `ws.app.question.list()`
+///    — it reports the shown question and its message id — then
+///    `ws.app.question.dismiss()`, then `list()` again, which is empty.
+/// 3. The dismissal rides the existing marker: `agent:updated` carries
+///    `dismissedQuestionsMessageId`, and `agent.get` projects it, so clients
+///    hide the cards with no new wire shape.
+/// 4. No questions-dismissed notice reaches the model (it withdrew the set
+///    itself), and nothing is queued.
+#[tokio::test]
+async fn model_lists_and_dismisses_shown_questions_over_wss() {
+    let Some(script) = gate("WSS model-side question dismiss (shown) E2E") else {
+        return;
+    };
+    let behavior = json!({
+        "rules": [
+            ask_rule(),
+            model_dismiss_rule(MODEL_DISMISS_MARKER, ""),
+            dismiss_ack_rule()
+        ],
+        "response": "plain reply"
+    })
+    .to_string();
+    let (_daemon, ws_id, port, cfg) = boot(&script, &behavior).await;
+
+    let mut sub = connect_ws(port, cfg.clone()).await;
+    let sub_resp = wss_rpc(
+        &mut sub,
+        "events.subscribe",
+        json!({ "eventTypes": ["agent:*"], "workspaceId": ws_id }),
+    )
+    .await;
+    assert!(sub_resp["subscriptionId"].is_string(), "sub: {sub_resp}");
+
+    let mut rpc = connect_ws(port, cfg.clone()).await;
+    let asker_id = create_agent(&mut rpc, &ws_id, "AskerA").await;
+
+    // ---- (1) Question shown ----
+    let question_mid = drive_question_turn(&mut rpc, &mut sub, &ws_id, &asker_id).await;
+    await_agent_idle(&mut rpc, &asker_id).await;
+
+    // ---- (2) Plain user message drives the model-side list + dismiss ----
+    let sent = wss_rpc(
+        &mut rpc,
+        "agent.sendMessage",
+        json!({
+            "workspaceId": ws_id,
+            "agentId": asker_id,
+            "content": format!("never mind, I'll decide later {MODEL_DISMISS_MARKER}"),
+        }),
+    )
+    .await;
+    assert_eq!(sent["success"], true, "dismiss kickoff ok: {sent}");
+
+    // ---- (3) The dismissal marker event fires for the shown set ----
+    let mut saw_dismissal = false;
+    for _ in 0..600 {
+        let frame = wss_event(&mut sub, 30).await;
+        let ev = &frame["params"]["event"];
+        if ev["type"] == "agent:updated"
+            && ev["data"]["agentId"].as_str() == Some(asker_id.as_str())
+            && ev["data"]["dismissedQuestionsMessageId"] == json!(question_mid)
+        {
+            saw_dismissal = true;
+            break;
+        }
+    }
+    assert!(
+        saw_dismissal,
+        "agent:updated carried the model's dismissal marker"
+    );
+    await_conversation(&mut rpc, &ws_id, &asker_id, "model dismiss turn", |m| {
+        assistant_row_index(m, MODEL_DISMISS_ACK).is_some()
+    })
+    .await;
+    await_agent_idle(&mut rpc, &asker_id).await;
+
+    let capture = read_capture_note(&mut rpc, &ws_id, "model-dismiss").await;
+    let before = &capture["before"];
+    assert_eq!(before["ok"], true, "list ok: {before}");
+    assert_eq!(
+        before["messageId"],
+        json!(question_mid),
+        "list names the shown set: {before}"
+    );
+    let questions = before["questions"].as_array().expect("questions array");
+    assert_eq!(questions.len(), 1, "one shown question: {before}");
+    assert_eq!(questions[0]["state"], "shown", "{before}");
+    assert_eq!(questions[0]["header"], "Deploy target", "{before}");
+    assert_eq!(
+        questions[0]["question"], "Which environment should I deploy to?",
+        "{before}"
+    );
+    assert_eq!(
+        questions[0]["options"][1]["label"], "Production",
+        "{before}"
+    );
+    assert!(questions[0]["attachmentId"].is_string(), "{before}");
+
+    let dismissed = &capture["dismissed"];
+    assert_eq!(dismissed["ok"], true, "dismiss ok: {dismissed}");
+    assert_eq!(dismissed["dismissed"], 1, "{dismissed}");
+    assert_eq!(dismissed["messageId"], json!(question_mid), "{dismissed}");
+
+    let after = &capture["after"];
+    assert_eq!(
+        after["questions"],
+        json!([]),
+        "nothing pending after dismiss: {after}"
+    );
+    assert!(after.get("messageId").is_none(), "{after}");
+
+    let got = wss_rpc(&mut rpc, "agent.get", json!({ "agentId": asker_id })).await;
+    assert_eq!(
+        got["agent"]["metadata"]["dismissedQuestionsMessageId"], question_mid,
+        "AgentLite projects the model's dismissal: {got}"
+    );
+
+    // ---- (4) No user-dismissal notice, nothing queued ----
+    let conv = wss_rpc(
+        &mut rpc,
+        "agent.getConversation",
+        json!({ "workspaceId": ws_id, "agentId": asker_id }),
+    )
+    .await;
+    let messages = conv["messages"].as_array().expect("messages array");
+    assert!(
+        notice_row_index(messages, &question_mid).is_none(),
+        "a model-side dismissal sends no questions-dismissed notice"
+    );
+    assert!(assistant_row_index(messages, DISMISS_ACK).is_none());
+    let q = wss_rpc(&mut rpc, "agent.getQueue", json!({ "agentId": asker_id })).await;
+    assert!(
+        q["queue"].as_array().expect("queue array").is_empty(),
+        "nothing queued: {q}"
+    );
+
+    // A stale user Dismiss of the same set stays silent too.
+    let user_dismissed = wss_rpc(
+        &mut rpc,
+        "agent.dismissQuestions",
+        json!({ "workspaceId": ws_id, "agentId": asker_id, "messageId": question_mid }),
+    )
+    .await;
+    assert_eq!(user_dismissed["success"], true, "{user_dismissed}");
+    // A notice would be promoted ahead of this follow-up, so once its reply
+    // lands any notice would already be in the transcript.
+    let follow_up = "follow-up after the stale dismissal";
+    let sent = wss_rpc(
+        &mut rpc,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": asker_id, "content": follow_up }),
+    )
+    .await;
+    assert_eq!(sent["success"], true, "follow-up ok: {sent}");
+    let conv = await_conversation(&mut rpc, &ws_id, &asker_id, "follow-up reply", |m| {
+        user_row_index(m, follow_up)
+            .is_some_and(|i| m[i + 1..].iter().any(|r| r["role"] == "assistant"))
+    })
+    .await;
+    let messages = conv["messages"].as_array().expect("messages array");
+    assert!(
+        notice_row_index(messages, &question_mid).is_none(),
+        "a later user Dismiss of a model-dismissed set sends no notice"
+    );
+}
+
+/// Model-side dismiss of questions asked earlier in the SAME turn: `list()`
+/// reports them `queued` (not yet shown, no message id), `dismiss()` drops
+/// them from the turn-end drain, so the turn's final message carries no
+/// question block and no pending marker is ever set.
+#[tokio::test]
+async fn model_dismisses_questions_queued_in_same_turn_over_wss() {
+    let Some(script) = gate("WSS model-side question dismiss (queued) E2E") else {
+        return;
+    };
+    let ask = format!("await ws.app.question.ask({});", json!(pending_question()));
+    let behavior = json!({
+        "rules": [model_dismiss_rule(MODEL_DISMISS_QUEUED_MARKER, &ask)],
+        "response": "plain reply"
+    })
+    .to_string();
+    let (_daemon, ws_id, port, cfg) = boot(&script, &behavior).await;
+
+    let mut sub = connect_ws(port, cfg.clone()).await;
+    let sub_resp = wss_rpc(
+        &mut sub,
+        "events.subscribe",
+        json!({ "eventTypes": ["agent:*"], "workspaceId": ws_id }),
+    )
+    .await;
+    assert!(sub_resp["subscriptionId"].is_string(), "sub: {sub_resp}");
+
+    let mut rpc = connect_ws(port, cfg.clone()).await;
+    let asker_id = create_agent(&mut rpc, &ws_id, "AskerA").await;
+
+    let sent = wss_rpc(
+        &mut rpc,
+        "agent.sendMessage",
+        json!({
+            "workspaceId": ws_id,
+            "agentId": asker_id,
+            "content": format!("plan the deploy {MODEL_DISMISS_QUEUED_MARKER}"),
+        }),
+    )
+    .await;
+    assert_eq!(sent["success"], true, "kickoff ok: {sent}");
+    await_stream_end(&mut sub, &asker_id).await;
+    let conv = await_conversation(&mut rpc, &ws_id, &asker_id, "dismiss turn", |m| {
+        assistant_row_index(m, MODEL_DISMISS_ACK).is_some()
+    })
+    .await;
+    await_agent_idle(&mut rpc, &asker_id).await;
+
+    let capture = read_capture_note(&mut rpc, &ws_id, "model-dismiss").await;
+    let before = &capture["before"];
+    let questions = before["questions"].as_array().expect("questions array");
+    assert_eq!(questions.len(), 1, "one queued question: {before}");
+    assert_eq!(questions[0]["state"], "queued", "{before}");
+    assert_eq!(questions[0]["header"], "Deploy target", "{before}");
+    assert!(
+        before.get("messageId").is_none(),
+        "queued questions have no message: {before}"
+    );
+    assert_eq!(capture["dismissed"]["dismissed"], 1, "{capture}");
+    assert!(capture["dismissed"].get("messageId").is_none(), "{capture}");
+    assert_eq!(capture["after"]["questions"], json!([]), "{capture}");
+
+    let messages = conv["messages"].as_array().expect("messages array");
+    let has_question_block = messages.iter().any(|m| {
+        m["contentBlocks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|b| b["type"] == "resource" && b["resource"]["mimeType"] == QUESTION_MIME)
+    });
+    assert!(
+        !has_question_block,
+        "dismissed questions never reach the transcript"
+    );
+    let got = wss_rpc(&mut rpc, "agent.get", json!({ "agentId": asker_id })).await;
+    let marker = &got["agent"]["metadata"]["pendingQuestionsMessageId"];
+    assert!(
+        marker.is_null() || marker == "",
+        "no pending marker after a same-turn dismiss: {got}"
+    );
+}

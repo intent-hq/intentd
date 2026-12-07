@@ -141,14 +141,31 @@ const STEPS: &[(&str, Step)] = &[
         "intent_app::tenant::start_background",
         Wired("start_background"),
     ),
-    ("settle_startup_attachment_retention", Wired("into_tasks")),
+    // Run as jobs on the tenant's job runner (`start_job_runner`).
     (
         "spawn_stream_retention_loop",
-        Wired("spawn_tenant_retention_loop"),
+        Wired("EventRetentionJob::new"),
     ),
     (
         "spawn_idempotency_reap_loop",
-        Wired("spawn_tenant_reap_loop"),
+        Wired("IdempotencyReapJob::new"),
+    ),
+    // The shared jobs (the token-usage scan): the daemon runs them on a job
+    // runner of its own, a tenant on its tenant runner (`start_job_runner`
+    // adds `shared_jobs`); both stop it cooperatively before the loops.
+    (
+        "intent_app::tenant::start_daemon_job_runner",
+        Wired("shared_jobs"),
+    ),
+    (
+        "intent_app::tenant::JobRunnerSlot::new",
+        Wired("JobRunnerSlot::new"),
+    ),
+    ("job_runner.stop", Wired("job_runner.stop")),
+    ("intent_services::jobs::JobLimits::default", Plumbing),
+    (
+        "intent_services::retention::TenantSweepTiming::default",
+        Plumbing,
     ),
     // The tenant's stop (its self-fence's order).
     (
@@ -230,6 +247,10 @@ const STEPS: &[(&str, Step)] = &[
     (
         "spawn_workspaces_disk_sampler",
         Wired("Disks::new_with_refreshed_list"),
+    ),
+    (
+        "services.spawn_storage_monitor_loop",
+        Refused("host-wide disk monitoring and proactive cleanup are single-host desktop only; an orchestrator shares one host across tenants"),
     ),
     // A tenant's workspaces root is its own (`<tenant dir>/workspaces`).
     (
@@ -417,7 +438,7 @@ const STEPS: &[(&str, Step)] = &[
     // never a config.toml under its directory.
     ("intent_services::SettingsRegistry::load", Wired("SettingsRegistry::load_from_store")),
     ("Store::prepare_for_daemon", Wired("Store::try_open_postgres_owned")),
-    ("prepared.open", Wired("Store::try_open_postgres_owned")),
+    ("prepared.open_observed", Wired("Store::try_open_postgres_owned")),
     ("RpcLimiter::new", Wired("RpcLimiter::new")),
     ("AsyncTokenStore::new", Wired("AsyncTokenStore::new")),
     ("WsApiServer::new_startup", Wired("WsApiServer::new_with_reverse")),

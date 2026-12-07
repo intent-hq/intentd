@@ -1537,6 +1537,41 @@ fn account_dir_tilde_expands_only_bare_and_slash_forms_of_account_keys() {
     );
 }
 
+#[test]
+fn daemon_home_from_falls_back_to_userprofile_when_home_unset_or_empty() {
+    use std::ffi::OsString;
+    assert_eq!(
+        daemon_home_from(|k| match k {
+            "HOME" => Some(OsString::from("/home/unix")),
+            "USERPROFILE" => Some(OsString::from(r"C:\Users\win")),
+            _ => None,
+        }),
+        Some(PathBuf::from("/home/unix"))
+    );
+    assert_eq!(
+        daemon_home_from(|k| match k {
+            "USERPROFILE" => Some(OsString::from(r"C:\Users\win")),
+            _ => None,
+        }),
+        Some(PathBuf::from(r"C:\Users\win"))
+    );
+    assert_eq!(
+        daemon_home_from(|k| match k {
+            "HOME" => Some(OsString::new()),
+            "USERPROFILE" => Some(OsString::from(r"C:\Users\win")),
+            _ => None,
+        }),
+        Some(PathBuf::from(r"C:\Users\win"))
+    );
+    assert_eq!(
+        daemon_home_from(|k| match k {
+            "HOME" | "USERPROFILE" => Some(OsString::new()),
+            _ => None,
+        }),
+        None
+    );
+}
+
 fn daemon_home() -> PathBuf {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))

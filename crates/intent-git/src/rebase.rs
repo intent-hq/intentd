@@ -141,6 +141,9 @@ pub(crate) fn run_rebase(repo: &Repository, trunk_ref: &str) -> (bool, Option<St
                     return (false, Some(CONFLICT_MSG.to_string()), true);
                 }
                 if let Err(e) = rebase.commit(None, &committer, None) {
+                    if e.code() == git2::ErrorCode::Applied {
+                        continue;
+                    }
                     let msg = classify(&e);
                     let _ = rebase.abort();
                     return (false, Some(msg), true);

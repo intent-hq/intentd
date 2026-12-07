@@ -16,7 +16,7 @@
 //!   appear in `config.toml`.
 //! - **Machine-state blobs** (`workspace.changeHistory`,
 //!   `workspaceInitializer.state`, `hardwareConsole.state`,
-//!   `providerSwitch.state`, `repos.known`,
+//!   `providerSwitch.state`, `setupScriptBanner.state`, `repos.known`,
 //!   `endUserRules`, `permissions.rules`, `userRules`, `workspaceRules`) —
 //!   high-churn state that stays SQLite-backed.
 //!
@@ -53,6 +53,9 @@ use crate::config::{
     MAX_CONCURRENT_ADAPTERS_LIMIT, MAX_SHARING_MAX_GUESTS_PER_WORKSPACE,
     MIN_UPDATES_IDLE_CHECK_INTERVAL_MINUTES, MIN_UPDATES_IDLE_GRACE_SECONDS,
     TOOL_PAYLOAD_RETENTION_DAYS_MAX,
+};
+use crate::config::{
+    CONTEXT_THRESHOLD_TOKENS_MAX, CONTEXT_THRESHOLD_TOKENS_MIN, DEFAULT_CONTEXT_THRESHOLD_TOKENS,
 };
 use crate::config::{
     DEFAULT_SCRIPT_OUTPUT_MAX_BYTES_PER_RUN, DEFAULT_SCRIPT_OUTPUT_RETENTION_HOURS,
@@ -637,6 +640,10 @@ pub struct GitlabSettings {
     /// API calls to the bound host (test seam); never changes the reported
     /// `host`.
     pub api_base_url: Option<String>,
+    /// `sourceControl.gitlab.shareTokenWithRemoteMachines` — hand the
+    /// backend's GitLab token to its remote machines, where every remote
+    /// agent gets it as `GITLAB_TOKEN` (nodeProtocol 24). Off sends none.
+    pub share_token_with_remote_machines: bool,
 }
 
 impl Default for GitlabSettings {
@@ -646,6 +653,7 @@ impl Default for GitlabSettings {
             instance_base_url: None,
             oauth_client_id: String::new(),
             api_base_url: None,
+            share_token_with_remote_machines: true,
         }
     }
 }
@@ -751,6 +759,10 @@ pub struct VoiceSettings {
     pub language: Option<String>,
     /// `[voice.openai]` — `OpenAI` provider tuning.
     pub openai: VoiceOpenAiSettings,
+    /// Hosted fal.ai model settings.
+    pub fal: VoiceFalSettings,
+    /// `[voice.whisper]` — local Whisper provider tuning.
+    pub whisper: VoiceWhisperSettings,
     /// `[voice.workspaceVocabulary]` — auto-derived workspace vocabulary.
     pub workspace_vocabulary: VoiceWorkspaceVocabularySettings,
 }
@@ -762,6 +774,43 @@ pub enum VoiceProvider {
     #[default]
     Elevenlabs,
     Openai,
+    Fal,
+    /// Local whisper.cpp on the daemon host (no API key).
+    Whisper,
+}
+
+/// Hosted fal.ai dictation settings.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct VoiceFalSettings {
+    /// Transcription model identifier.
+    pub model: Option<String>,
+}
+
+/// `[voice.whisper]` — local Whisper tuning (`voice.whisper.*`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct VoiceWhisperSettings {
+    /// `voice.whisper.model` — downloaded ggml model used for transcription.
+    pub model: VoiceWhisperModel,
+}
+
+/// `voice.whisper.model` values (the intent-voice Whisper catalog).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoiceWhisperModel {
+    #[serde(rename = "tiny")]
+    Tiny,
+    #[default]
+    #[serde(rename = "base")]
+    Base,
+    #[serde(rename = "base.en")]
+    BaseEn,
+    #[serde(rename = "small")]
+    Small,
+    #[serde(rename = "small.en")]
+    SmallEn,
+    #[serde(rename = "large-v3-turbo-q5_0")]
+    LargeV3TurboQ5,
 }
 
 /// `[voice.openai]` — `OpenAI` speech-to-text tuning (`voice.openai.*`,
@@ -865,12 +914,46 @@ impl Default for ContextSettings {
     }
 }
 
-/// `[storage]` — storage locations (`storage.*`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// `[storage]` — storage locations and proactive disk cleanup (`storage.*`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct StorageSettings {
     /// `storage.dataDir` — daemon data directory.
     pub data_dir: Option<String>,
+    /// `storage.autoCleanupEnabled` — enable proactive disk cleanup when space
+    /// is low or predicted to run out (off by default).
+    pub auto_cleanup_enabled: bool,
+    /// `storage.lowSpaceThresholdGb` — available GiB below which proactive
+    /// cleanup triggers.
+    pub low_space_threshold_gb: u32,
+    /// `storage.targetFreeSpaceGb` — target available GiB to reach when
+    /// proactive cleanup runs.
+    pub target_free_space_gb: u32,
+    /// `storage.predictHorizonHours` — trigger proactive cleanup when the
+    /// current consumption rate predicts running out within this many hours.
+    pub predict_horizon_hours: u32,
+    /// `storage.idleArtifactAgeHours` — minimum idle hours before untracked
+    /// build artifacts inside non-archived workspaces become eligible.
+    pub idle_artifact_age_hours: u32,
+    /// `storage.autoCleanupIncludeArchivedWorkspaces` — allow proactive
+    /// cleanup to also retire clean archived workspaces (Tier 5) when Tiers
+    /// 1-4 are not enough.
+    pub auto_cleanup_include_archived_workspaces: bool,
+}
+
+impl Default for StorageSettings {
+    fn default() -> Self {
+        Self {
+            data_dir: None,
+            auto_cleanup_enabled: crate::storage::DEFAULT_STORAGE_AUTO_CLEANUP_ENABLED,
+            low_space_threshold_gb: crate::storage::DEFAULT_STORAGE_LOW_SPACE_THRESHOLD_GB,
+            target_free_space_gb: crate::storage::DEFAULT_STORAGE_TARGET_FREE_SPACE_GB,
+            predict_horizon_hours: crate::storage::DEFAULT_STORAGE_PREDICT_HORIZON_HOURS,
+            idle_artifact_age_hours: crate::storage::DEFAULT_STORAGE_IDLE_ARTIFACT_AGE_HOURS,
+            auto_cleanup_include_archived_workspaces:
+                crate::storage::DEFAULT_STORAGE_AUTO_CLEANUP_INCLUDE_ARCHIVED,
+        }
+    }
 }
 
 /// `[workspaces]` — workspace roots (`workspaces.*`).
@@ -991,6 +1074,20 @@ pub struct AgentsSettings {
     /// `INTENTD_PERMISSION_POLICY` env var overrides this setting. Applies
     /// at each agent's next turn.
     pub permission_policy: AgentPermissionPolicy,
+    /// `agents.resumePromptEnabled` — whether clients ask before a user send
+    /// re-sends a large, cache-expired context (client-consumed;
+    /// intent-hq/intent#10787).
+    pub resume_prompt_enabled: bool,
+    /// `agents.resumePromptThresholdTokens` — the minimum
+    /// `contextUsage.used` for that prompt (client-consumed; range
+    /// [`CONTEXT_THRESHOLD_TOKENS_MIN`]–[`CONTEXT_THRESHOLD_TOKENS_MAX`]).
+    pub resume_prompt_threshold_tokens: u32,
+    /// `agents.autoCompactEnabled` — whether the daemon compacts a large idle
+    /// agent shortly before its prompt cache expires (read live).
+    pub auto_compact_enabled: bool,
+    /// `agents.autoCompactThresholdTokens` — the minimum `contextUsage.used`
+    /// for auto-compaction (read live; same range as the prompt threshold).
+    pub auto_compact_threshold_tokens: u32,
 }
 
 /// `agents.permissionPolicy` values (PROTOCOL §8).
@@ -1032,6 +1129,10 @@ impl Default for AgentsSettings {
             tool_payload_retention_days: DEFAULT_TOOL_PAYLOAD_RETENTION_DAYS,
             resume_interrupted_on_start: ResumeInterruptedOnStart::Auto,
             permission_policy: AgentPermissionPolicy::Allow,
+            resume_prompt_enabled: true,
+            resume_prompt_threshold_tokens: DEFAULT_CONTEXT_THRESHOLD_TOKENS,
+            auto_compact_enabled: false,
+            auto_compact_threshold_tokens: DEFAULT_CONTEXT_THRESHOLD_TOKENS,
         }
     }
 }
@@ -1834,6 +1935,25 @@ impl SettingsFile {
                 ),
             ));
         }
+        for (path, tokens) in [
+            (
+                "agents.resumePromptThresholdTokens",
+                self.agents.resume_prompt_threshold_tokens,
+            ),
+            (
+                "agents.autoCompactThresholdTokens",
+                self.agents.auto_compact_threshold_tokens,
+            ),
+        ] {
+            if !(CONTEXT_THRESHOLD_TOKENS_MIN..=CONTEXT_THRESHOLD_TOKENS_MAX).contains(&tokens) {
+                return Err(bad(
+                    path,
+                    &format!(
+                        "must be between {CONTEXT_THRESHOLD_TOKENS_MIN} and {CONTEXT_THRESHOLD_TOKENS_MAX}, got {tokens}"
+                    ),
+                ));
+            }
+        }
         let cache_hours = self.workspace.repo_cache_refresh_hours;
         if cache_hours > REPO_CACHE_REFRESH_HOURS_MAX {
             return Err(bad(
@@ -1849,6 +1969,62 @@ impl SettingsFile {
                 "scripts.outputRetentionHours",
                 &format!(
                     "must be 0 (keep until deleted) or between 1 and {SCRIPT_OUTPUT_RETENTION_HOURS_MAX}, got {script_hours}"
+                ),
+            ));
+        }
+        let low_gb = self.storage.low_space_threshold_gb;
+        if !(crate::storage::STORAGE_LOW_SPACE_THRESHOLD_GB_MIN
+            ..=crate::storage::STORAGE_LOW_SPACE_THRESHOLD_GB_MAX)
+            .contains(&low_gb)
+        {
+            return Err(bad(
+                "storage.lowSpaceThresholdGb",
+                &format!(
+                    "must be between {} and {}, got {low_gb}",
+                    crate::storage::STORAGE_LOW_SPACE_THRESHOLD_GB_MIN,
+                    crate::storage::STORAGE_LOW_SPACE_THRESHOLD_GB_MAX
+                ),
+            ));
+        }
+        let target_gb = self.storage.target_free_space_gb;
+        if !(crate::storage::STORAGE_TARGET_FREE_SPACE_GB_MIN
+            ..=crate::storage::STORAGE_TARGET_FREE_SPACE_GB_MAX)
+            .contains(&target_gb)
+        {
+            return Err(bad(
+                "storage.targetFreeSpaceGb",
+                &format!(
+                    "must be between {} and {}, got {target_gb}",
+                    crate::storage::STORAGE_TARGET_FREE_SPACE_GB_MIN,
+                    crate::storage::STORAGE_TARGET_FREE_SPACE_GB_MAX
+                ),
+            ));
+        }
+        let horizon_h = self.storage.predict_horizon_hours;
+        if !(crate::storage::STORAGE_PREDICT_HORIZON_HOURS_MIN
+            ..=crate::storage::STORAGE_PREDICT_HORIZON_HOURS_MAX)
+            .contains(&horizon_h)
+        {
+            return Err(bad(
+                "storage.predictHorizonHours",
+                &format!(
+                    "must be between {} and {}, got {horizon_h}",
+                    crate::storage::STORAGE_PREDICT_HORIZON_HOURS_MIN,
+                    crate::storage::STORAGE_PREDICT_HORIZON_HOURS_MAX
+                ),
+            ));
+        }
+        let idle_h = self.storage.idle_artifact_age_hours;
+        if !(crate::storage::STORAGE_IDLE_ARTIFACT_AGE_HOURS_MIN
+            ..=crate::storage::STORAGE_IDLE_ARTIFACT_AGE_HOURS_MAX)
+            .contains(&idle_h)
+        {
+            return Err(bad(
+                "storage.idleArtifactAgeHours",
+                &format!(
+                    "must be between {} and {}, got {idle_h}",
+                    crate::storage::STORAGE_IDLE_ARTIFACT_AGE_HOURS_MIN,
+                    crate::storage::STORAGE_IDLE_ARTIFACT_AGE_HOURS_MAX
                 ),
             ));
         }
@@ -2188,6 +2364,10 @@ oauthClientId = ""
 # GitLab API base URL -- optional origin override for API calls to the bound
 # host (test seam); never changes the reported host. Unset means the host.
 # apiBaseUrl = "https://gitlab.acme.internal"
+# Share the GitLab token with remote machines -- every remote agent gets the
+# backend's GitLab token as GITLAB_TOKEN, and agents of a GitLab workspace can
+# push and use glab there. Off sends the machines none.
+shareTokenWithRemoteMachines = true
 
 [identity]
 # Identity provider -- the linked forge the primary user's identity is keyed
@@ -2201,9 +2381,9 @@ oauthClientId = ""
 # organization = "my-org"
 
 [voice]
-# Voice provider -- active speech-to-text provider: "elevenlabs" or "openai".
-# The API keys are secrets and live in .secrets.json (voice.elevenlabs.apiKey /
-# voice.openai.apiKey).
+# Voice provider -- active speech-to-text provider: "elevenlabs", "openai",
+# "fal", or "whisper" (local, no key). The API keys are secrets and live in
+# .secrets.json (voice.elevenlabs.apiKey / voice.openai.apiKey / voice.fal.apiKey).
 provider = "elevenlabs"
 # Voice language -- default transcription language hint (ISO-639-1 code)
 # used when a voice.transcribe call has no per-call language. Unset means
@@ -2214,6 +2394,12 @@ provider = "elevenlabs"
 # OpenAI voice model -- transcription model: "gpt-4o-transcribe",
 # "gpt-4o-mini-transcribe", or "whisper-1".
 model = "gpt-4o-transcribe"
+
+[voice.whisper]
+# Whisper model -- local model used by the "whisper" provider: "tiny",
+# "base", "base.en", "small", "small.en", or "large-v3-turbo-q5_0". Download it
+# in Settings first.
+model = "base"
 
 [voice.workspaceVocabulary]
 # Workspace vocabulary max terms -- cap on the auto-derived workspace
@@ -2245,6 +2431,18 @@ allowIndexing = true
 [storage]
 # Data directory -- daemon data directory.
 # dataDir = "/path/to/data"
+# Proactive disk cleanup -- delete prioritized temporary artifacts when space is low.
+autoCleanupEnabled = false
+# Low-space threshold (GiB) -- trigger proactive cleanup below this free space.
+lowSpaceThresholdGb = 10
+# Target free space (GiB) -- stop proactive cleanup once free space reaches this target.
+targetFreeSpaceGb = 20
+# Predictive horizon (hours) -- trigger cleanup if consumption rate predicts running out within this window.
+predictHorizonHours = 4
+# Idle artifact age (hours) -- minimum idle hours before non-archived workspace build artifacts are eligible.
+idleArtifactAgeHours = 24
+# Include clean archived workspaces in proactive cleanup when caches and build artifacts are not enough.
+autoCleanupIncludeArchivedWorkspaces = false
 
 [workspaces]
 # Workspaces root -- root directory for workspaces.
@@ -2364,6 +2562,17 @@ toolPayloadRetentionDays = 0
 # headless hosts (no display detected), "on" always resumes, "off" never
 # resumes. --resume-all forces the sweep regardless of this setting.
 resumeInterruptedOnStart = "auto"
+# Resume prompt -- whether the app asks before a send re-sends a large
+# conversation whose prompt cache has expired, and the minimum context size in
+# tokens for that prompt (10000-10000000).
+resumePromptEnabled = true
+resumePromptThresholdTokens = 200000
+# Auto-compaction -- when on, the daemon compacts a large idle agent shortly
+# before its prompt cache expires (only providers with a cache of at least 30
+# minutes); the threshold is the minimum context size in tokens
+# (10000-10000000). Read live, no restart required.
+autoCompactEnabled = false
+autoCompactThresholdTokens = 200000
 
 [events]
 # Stream retention hours -- hours ephemeral events are retained before the
@@ -2573,6 +2782,7 @@ mod tests {
         assert_eq!(d.voice.provider, VoiceProvider::Elevenlabs);
         assert_eq!(d.voice.language, None);
         assert_eq!(d.voice.openai.model, VoiceOpenAiModel::Gpt4oTranscribe);
+        assert_eq!(d.voice.whisper.model, VoiceWhisperModel::Base);
         assert_eq!(
             d.voice.workspace_vocabulary.max_terms,
             DEFAULT_VOICE_WORKSPACE_VOCABULARY_MAX_TERMS
@@ -3971,6 +4181,45 @@ mod tests {
                 msg.contains("agents.toolPayloadRetentionDays"),
                 "error names the offending key: {msg}"
             );
+        }
+    }
+
+    /// The resume-cost keys (intent-hq/intent#10787): defaults, the template,
+    /// a TOML round trip, and the shared 10k–10M threshold range.
+    #[test]
+    fn resume_cost_settings_defaults_template_and_ranges() {
+        let d = SettingsFile::default().agents;
+        assert!(d.resume_prompt_enabled);
+        assert!(!d.auto_compact_enabled);
+        assert_eq!(d.resume_prompt_threshold_tokens, 200_000);
+        assert_eq!(d.auto_compact_threshold_tokens, 200_000);
+        let templated = SettingsFile::parse_str(DEFAULT_CONFIG_TEMPLATE).expect("template parses");
+        assert_eq!(templated.agents, d);
+
+        let parsed = SettingsFile::parse_str(
+            "[agents]\nresumePromptEnabled = false\nresumePromptThresholdTokens = 50000\n\
+             autoCompactEnabled = true\nautoCompactThresholdTokens = 10000\n",
+        )
+        .expect("legal values parse");
+        assert!(!parsed.agents.resume_prompt_enabled);
+        assert_eq!(parsed.agents.resume_prompt_threshold_tokens, 50_000);
+        assert!(parsed.agents.auto_compact_enabled);
+        assert_eq!(parsed.agents.auto_compact_threshold_tokens, 10_000);
+
+        for key in ["resumePromptThresholdTokens", "autoCompactThresholdTokens"] {
+            for bound in [CONTEXT_THRESHOLD_TOKENS_MIN, CONTEXT_THRESHOLD_TOKENS_MAX] {
+                SettingsFile::parse_str(&format!("[agents]\n{key} = {bound}\n"))
+                    .expect("both bounds are legal");
+            }
+            for bad in ["9999", "10000001", "0"] {
+                let err = SettingsFile::parse_str(&format!("[agents]\n{key} = {bad}\n"))
+                    .expect_err("out-of-range value must be rejected");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(&format!("agents.{key}")) && msg.contains(bad),
+                    "error names the key and value: {msg}"
+                );
+            }
         }
     }
 

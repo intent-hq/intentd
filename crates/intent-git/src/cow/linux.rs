@@ -56,9 +56,18 @@ fn clone_file(src: &Path, dst: &Path) -> Result<()> {
     let ret = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
 
     if ret == 0 {
+        let perms = src_file
+            .metadata()
+            .map_err(|e| Error::Internal(format!("stat source failed: {e}")))?
+            .permissions();
+        dst_file
+            .set_permissions(perms)
+            .map_err(|e| Error::Internal(format!("set file permissions failed: {e}")))?;
         Ok(())
     } else {
         let errno = io::Error::last_os_error();
+        drop(dst_file);
+        let _ = fs::remove_file(dst);
         match errno.raw_os_error() {
             Some(libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL) => {
                 Err(Error::Unsupported("CoW cloning not supported".to_string()))

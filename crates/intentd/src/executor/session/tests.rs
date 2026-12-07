@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use intent_acp::PermissionPolicy;
-use intent_core::node_link::{JournalBody, JournalRecord, LaunchCommand};
+use intent_core::node_link::{JournalBody, JournalRecord, LaunchCommand, LaunchLabels};
 use intent_core::{AgentId, WorkspaceId};
 use intent_nodes::journal::Journal;
 
@@ -88,7 +88,7 @@ fn binding(generation: u64, lease: &str) -> LeaseBinding {
 }
 
 fn launch(id: &str) -> LinkFrame {
-    LinkFrame::Launch(LaunchCommand {
+    LinkFrame::Launch(Box::new(LaunchCommand {
         agent_id: AgentId::from(id),
         workspace_id: WorkspaceId::from("ws-1"),
         provider: "codex".into(),
@@ -112,8 +112,9 @@ fn launch(id: &str) -> LinkFrame {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
-        labels: Box::default(),
-    })
+        warm: None,
+        labels: LaunchLabels::default(),
+    }))
 }
 
 const OPEN: fn() -> bool = || false;
@@ -456,7 +457,7 @@ async fn secret_frames_hold_values_for_leased_agents_until_the_backend_restarts(
     // A restored agent keeps its id: its launch lets it hold secrets again.
     h.runner
         .launch(match launch("a1") {
-            LinkFrame::Launch(command) => command,
+            LinkFrame::Launch(command) => *command,
             _ => unreachable!(),
         })
         .await;

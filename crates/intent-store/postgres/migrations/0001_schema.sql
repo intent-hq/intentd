@@ -263,6 +263,19 @@ CREATE TABLE IF NOT EXISTS agent_dismissal_notice (
     PRIMARY KEY (tenant_id, agent_id, message_id)
 );
 
+-- sqlite: 0214_agent_context_usage.sql
+-- Latest context-window occupancy per agent (ACP usage_update) and its
+-- advertised compact command, latest-wins.
+CREATE TABLE IF NOT EXISTS agent_context_usage (
+    tenant_id text NOT NULL,
+    agent_id text NOT NULL,
+    used bigint,
+    size bigint,
+    updated_at text,
+    compactable boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (tenant_id, agent_id)
+);
+
 CREATE TABLE IF NOT EXISTS agent_flipped_completion (
     tenant_id text NOT NULL,
     agent_id text NOT NULL,
@@ -693,6 +706,33 @@ CREATE TABLE IF NOT EXISTS lease (
     CHECK ((holder IS NULL) = (lease_id IS NULL)),
     CHECK (token >= 1)
 );
+
+-- Background jobs (`job_repo.rs`, `postgres/jobs.rs`): one row per
+-- (kind, job_key) with its schedule. Due times are set and compared by the
+-- database clock alone. The job's lease is the `lease` row
+-- ('job.<kind>', job_key), so the row has no lease columns; last_token and
+-- last_lease_id name the lease of the run that last started it.
+-- sqlite: 0212_job.sql
+CREATE TABLE IF NOT EXISTS job (
+    tenant_id text NOT NULL,
+    kind text NOT NULL,
+    job_key text NOT NULL,
+    state text NOT NULL DEFAULT 'scheduled',
+    period_ms bigint,
+    due_at timestamptz NOT NULL,
+    attempt integer NOT NULL DEFAULT 0,
+    last_error text,
+    last_token bigint,
+    last_lease_id text,
+    last_started_at timestamptz,
+    last_finished_at timestamptz,
+    payload text,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (tenant_id, kind, job_key),
+    CHECK (state IN ('scheduled', 'dead')),
+    CHECK (attempt >= 0)
+);
+CREATE INDEX IF NOT EXISTS idx_job_due ON job (tenant_id, due_at) WHERE state = 'scheduled';
 
 -- Postgres only (orchestrator mode): quota lock rows. A write that counts
 -- rows and then inserts (a quota) locks its (scope, lock_key) row first, in
@@ -1730,6 +1770,31 @@ CREATE TABLE IF NOT EXISTS usage_rate_minutely (
     PRIMARY KEY (tenant_id, bucket_utc)
 );
 
+-- sqlite: 0213_storage_monitoring.sql
+CREATE TABLE IF NOT EXISTS disk_space_sample (
+    tenant_id text NOT NULL,
+    sampled_at text NOT NULL,
+    available_bytes bigint NOT NULL,
+    total_bytes bigint NOT NULL,
+    mount_point text,
+    PRIMARY KEY (tenant_id, sampled_at)
+);
+
+CREATE TABLE IF NOT EXISTS storage_cleanup_log (
+    tenant_id text NOT NULL,
+    id text NOT NULL,
+    deleted_at text NOT NULL,
+    path text NOT NULL,
+    category text NOT NULL,
+    tier bigint NOT NULL,
+    bytes_freed bigint NOT NULL,
+    trigger text NOT NULL,
+    PRIMARY KEY (tenant_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_storage_cleanup_log_deleted_at
+    ON storage_cleanup_log (tenant_id, deleted_at DESC);
+
 CREATE TABLE IF NOT EXISTS usage_stats_hourly (
     tenant_id text NOT NULL,
     bucket_utc text NOT NULL,
@@ -2129,6 +2194,7 @@ ALTER TABLE advisory_wake_delivery DROP CONSTRAINT IF EXISTS advisory_wake_deliv
 ALTER TABLE advisory_wake_delivery DROP CONSTRAINT IF EXISTS advisory_wake_delivery_parent_agent_id_fkey, ADD CONSTRAINT advisory_wake_delivery_parent_agent_id_fkey FOREIGN KEY (tenant_id, parent_agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE agent_browser_sender DROP CONSTRAINT IF EXISTS agent_browser_sender_tenant_id_agent_id_fkey, ADD CONSTRAINT agent_browser_sender_tenant_id_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE agent_browser_sender DROP CONSTRAINT IF EXISTS agent_browser_sender_tenant_id_client_id_fkey, ADD CONSTRAINT agent_browser_sender_tenant_id_client_id_fkey FOREIGN KEY (tenant_id, client_id) REFERENCES client (tenant_id, id) ON DELETE SET NULL (client_id);
+ALTER TABLE agent_context_usage DROP CONSTRAINT IF EXISTS agent_context_usage_tenant_id_agent_id_fkey, ADD CONSTRAINT agent_context_usage_tenant_id_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE agent_dismissal_notice DROP CONSTRAINT IF EXISTS agent_dismissal_notice_tenant_id_agent_id_fkey, ADD CONSTRAINT agent_dismissal_notice_tenant_id_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE agent_flipped_completion DROP CONSTRAINT IF EXISTS agent_flipped_completion_agent_id_fkey, ADD CONSTRAINT agent_flipped_completion_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE agent_message DROP CONSTRAINT IF EXISTS agent_message_agent_id_fkey, ADD CONSTRAINT agent_message_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;

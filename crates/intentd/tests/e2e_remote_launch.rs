@@ -40,9 +40,11 @@ mod file_pull;
 mod first_agent_naming;
 mod forge_fetch;
 mod forge_push;
+mod forge_seed;
 mod forge_token;
 mod git_env;
 mod git_identity;
+mod gitlab_forge;
 mod home_calls;
 mod home_detached;
 mod home_events;
@@ -65,6 +67,7 @@ mod secrets;
 mod setup_retry;
 mod sub_agents;
 mod transfer_import;
+mod warm_checkout;
 
 const TOKEN: &str = "abababababababababababababababababababababababababababababababab";
 

@@ -31,6 +31,7 @@ const SAVED: &[(&str, &str)] = &[
     ("accounts.sentry.organization", "acme"),
     ("voice.elevenlabs.apiKey", "el-saved"),
     ("voice.openai.apiKey", "sk-openai-saved"),
+    ("voice.fal.apiKey", "fal-saved"),
     ("autocomplete.kilo.apiKey", "kilo-saved"),
     ("autocomplete.openrouter.apiKey", "sk-or-saved"),
 ];
@@ -70,6 +71,10 @@ async fn integration_lookups(svc: &Services) -> BTreeMap<&'static str, Option<St
         (
             "voice.openai.apiKey",
             intent_voice::token::resolve(intent_voice::VoiceProvider::OpenAi, &secrets).await,
+        ),
+        (
+            "voice.fal.apiKey",
+            intent_voice::token::resolve(intent_voice::VoiceProvider::Fal, &secrets).await,
         ),
         (
             "autocomplete.kilo.apiKey",

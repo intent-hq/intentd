@@ -108,6 +108,9 @@ impl InstalledContext {
         });
         let mut env = inherited;
         env.extend(overlay.into_iter().map(|(k, v)| (k.into(), v.into())));
+        env.remove(std::ffi::OsStr::new(
+            intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV,
+        ));
         Ok(Self {
             runtime,
             env,

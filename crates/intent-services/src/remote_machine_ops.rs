@@ -317,6 +317,33 @@ impl Services {
             .await
     }
 
+    /// The warm script a new remote checkout of `workspace_id` is warmed
+    /// with: the non-blank `cacheWarmScript` of the workspace worktree's
+    /// `.intent/config.json`, with `workspace.repoCacheRefreshHours`. None
+    /// when the setting is 0 (off), or for a workspace without a worktree.
+    pub async fn remote_warm_command(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Option<intent_core::node_link::WarmCommand> {
+        let refresh_hours = self.effective_settings().workspace.repo_cache_refresh_hours;
+        if refresh_hours == 0 {
+            return None;
+        }
+        let ws = self.store.get_workspace(workspace_id).await.ok()?;
+        if ws.skip_worktree || ws.plain_folder {
+            return None;
+        }
+        let worktree = crate::git_ops::worktree_path(&ws)?;
+        let script = crate::repo_config::read_repo_config(&worktree)
+            .await
+            .cache_warm_script?;
+        let script = script.trim();
+        (!script.is_empty()).then(|| intent_core::node_link::WarmCommand {
+            script: script.to_owned(),
+            refresh_hours,
+        })
+    }
+
     /// The workspace's setup script for its home checkout (nodes.md
     /// "Workspace homes"): the repository's, else the workspace's.
     ///

@@ -5342,10 +5342,10 @@ async fn update_note_metadata_returns_committed_rev() {
     }
 }
 
-/// The `skipped` arm of `note.updateMetadata` (spec title only) writes
-/// nothing, so it carries no `rev`.
+/// A spec rename is a real write, so it carries the committed `rev`
+/// and no `skipped` flag.
 #[intent_test_macros::daemon_test]
-async fn update_note_metadata_skipped_carries_no_rev() {
+async fn update_note_metadata_spec_title_carries_rev() {
     let tmp = TempDb::new();
     let store = Store::open(&tmp.path).await.expect("open store");
     let ws = WorkspaceId::new();
@@ -5355,7 +5355,7 @@ async fn update_note_metadata_skipped_carries_no_rev() {
         .await
         .expect("note");
     let svc = Services::new_isolated(store);
-    let skipped = svc
+    let renamed = svc
         .update_note_metadata(
             ws,
             NoteId::from("spec"),
@@ -5365,13 +5365,15 @@ async fn update_note_metadata_skipped_carries_no_rev() {
             None,
         )
         .await
-        .expect("skip");
-    assert_eq!(skipped.skipped, Some(true));
-    assert_eq!(skipped.rev, None);
+        .expect("rename spec");
+    assert_eq!(renamed.skipped, None);
+    assert_eq!(renamed.reason, None);
+    assert_eq!(renamed.title.as_deref(), Some("Renamed"));
+    assert_eq!(renamed.rev, Some(1));
 }
 
 #[intent_test_macros::daemon_test]
-async fn update_metadata_skips_spec_title_but_applies_tags() {
+async fn update_metadata_renames_spec_title_and_applies_tags() {
     let tmp = TempDb::new();
     let store = Store::open(&tmp.path).await.expect("open store");
     let ws = WorkspaceId::new();
@@ -5383,8 +5385,7 @@ async fn update_metadata_skips_spec_title_but_applies_tags() {
     let svc = Services::new_isolated(store);
     let spec = NoteId::from("spec");
 
-    // Title-only on spec → skipped, title unchanged.
-    let skipped = svc
+    let renamed = svc
         .update_note_metadata(
             ws.clone(),
             spec.clone(),
@@ -5395,26 +5396,28 @@ async fn update_metadata_skips_spec_title_but_applies_tags() {
         )
         .await
         .expect("meta");
-    assert_eq!(skipped.skipped, Some(true));
+    assert_eq!(renamed.skipped, None);
     assert_eq!(
         svc.get_note(ws.clone(), spec.clone()).await.unwrap().title,
-        "Title"
+        "New"
     );
 
-    // Tags still apply on spec.
     let applied = svc
         .update_note_metadata(
             ws.clone(),
             spec.clone(),
-            Some("New".into()),
+            Some("Plan".into()),
             Some(vec!["a".into()]),
-            None,
+            renamed.rev,
             None,
         )
         .await
         .expect("meta2");
     assert_eq!(applied.tags, Some(vec!["a".to_string()]));
-    assert_eq!(svc.get_note(ws, spec).await.unwrap().title, "Title");
+    assert_eq!(applied.title.as_deref(), Some("Plan"));
+    let stored = svc.get_note(ws, spec).await.unwrap();
+    assert_eq!(stored.title, "Plan");
+    assert_eq!(stored.tags, vec!["a".to_string()]);
 }
 
 /// Agent-flipped completion recording (verifier-flip wake triggers): a status
@@ -10333,6 +10336,81 @@ mod change_event_parity {
             ev["actor"],
             json!({ "type": "system", "id": "system", "name": "System" })
         );
+    }
+
+    /// Renaming the spec keeps its identity: id, tags, pin, default flag,
+    /// child tasks and task stats stay, `note:updated` carries the new
+    /// title, and the `note.list` self-heal neither reseeds nor adopts a
+    /// stray note titled "Spec".
+    #[intent_test_macros::daemon_test]
+    async fn spec_rename_keeps_root_identity() {
+        let h = harness().await;
+        let spec_id = intent_core::NoteId::from("spec");
+        let mut spec = note(&h.ws, "spec", "- [A](intent://local/task/task-a)");
+        spec.title = "Spec".to_string();
+        spec.tags = vec!["spec".to_string()];
+        spec.is_pinned = true;
+        spec.is_default = true;
+        h.store.insert_note(&spec).await.expect("spec");
+        let mut task = note(&h.ws, "task-a", "body");
+        task.parent_id = Some(spec_id.clone());
+        task.metadata.task = Some(TaskMetadata {
+            status: TaskStatus::InProgress,
+            ..Default::default()
+        });
+        h.store.insert_note(&task).await.expect("task");
+
+        let mut sub = subscribe(&h);
+        let renamed = h
+            .services
+            .update_note_metadata(
+                h.ws.clone(),
+                spec_id.clone(),
+                Some("Plan".to_string()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("rename spec");
+        assert_eq!(renamed.note_id, spec_id);
+        assert_eq!(renamed.title.as_deref(), Some("Plan"));
+        assert_eq!(renamed.skipped, None);
+        assert_eq!(renamed.rev, Some(1));
+        let ev = recv_one(&mut sub).await;
+        assert_envelope(&ev, &h.ws.0, "note:updated");
+        assert_eq!(ev["data"]["noteId"], json!("spec"));
+        assert_eq!(ev["data"]["title"], json!("Plan"));
+
+        let stored = h.store.get_note(&h.ws, &spec_id).await.expect("spec");
+        assert_eq!(stored.title, "Plan");
+        assert_eq!(stored.tags, vec!["spec".to_string()]);
+        assert!(stored.is_pinned);
+        assert!(stored.is_default);
+        let child = h
+            .store
+            .get_note(&h.ws, &intent_core::NoteId::from("task-a"))
+            .await
+            .expect("task");
+        assert_eq!(child.parent_id, Some(spec_id.clone()));
+        let stats = h
+            .services
+            .get_workspace(h.ws.clone())
+            .await
+            .expect("get")
+            .task_stats
+            .expect("task_stats present");
+        assert_eq!(stats.total, 1);
+        assert_eq!(stats.in_progress, 1);
+
+        let mut stray = note(&h.ws, "stray-spec", "stray");
+        stray.title = "Spec".to_string();
+        h.store.insert_note(&stray).await.expect("stray");
+        let listed = h.services.list_notes(&h.ws).await.expect("list");
+        assert_eq!(listed.len(), 3, "no reseed: {listed:?}");
+        let root = listed.iter().find(|n| n.id == spec_id).expect("spec");
+        assert_eq!(root.title, "Plan");
+        assert!(listed.iter().any(|n| n.id.as_str() == "stray-spec"));
     }
 
     #[intent_test_macros::daemon_test]
@@ -23693,7 +23771,12 @@ mod file_tracking {
             .submodule(&url, std::path::Path::new(sub_rel), true)
             .unwrap();
         let _ = std::fs::remove_dir_all(&sub_path);
-        Repository::clone(&url, &sub_path).unwrap();
+        let sub_repo = Repository::clone(&url, &sub_path).unwrap();
+        {
+            let mut cfg = sub_repo.config().unwrap();
+            cfg.set_str("user.name", "Test").unwrap();
+            cfg.set_str("user.email", "test@example.com").unwrap();
+        }
         sm.add_to_index(true).unwrap();
         sm.add_finalize().unwrap();
 
@@ -24597,6 +24680,567 @@ mod file_tracking {
         );
         let commits = intent_git::history::history(&repo.dir, 5).unwrap();
         assert_eq!(commits.len(), 2, "no new commit must have landed");
+    }
+
+    /// Explicit `files` naming a registered submodule root (under relative,
+    /// trailing-slash, `./`, absolute, or mixed-list spellings) must fail
+    /// before touching the index or advancing HEAD, naming `gitRootId` so the
+    /// caller can commit inside that root instead; committing with `gitRootId`
+    /// and paths relative to that root must still succeed.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_rejects_registered_submodule_root_and_allows_git_root_id()
+    {
+        let repo = init_git_repo();
+        let child = init_git_repo();
+        add_submodule(&repo.dir, &child.dir, "packages/sub");
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let sub_dir = repo.dir.join("packages").join("sub");
+        let reg = svc
+            .git_root_register(
+                ws.clone(),
+                "packages/sub".to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let root_id = WorkspaceGitRootId(reg["id"].as_str().unwrap().to_string());
+
+        // Move the submodule HEAD off the parent's pinned commit AND leave
+        // uncommitted edits inside the submodule — the exact failure mode
+        // where a parent commit on `packages/sub` would silently advance the
+        // gitlink pin while leaving the real edits uncommitted.
+        commit_file(&sub_dir, "upstream.txt", "upstream\n", "advance sub");
+        std::fs::write(sub_dir.join("edit.txt"), "uncommitted edit\n").unwrap();
+        std::fs::write(repo.dir.join("top.txt"), "top-level edit\n").unwrap();
+        let parent_head_before = intent_git::history::history(&repo.dir, 1).unwrap()[0]
+            .hash
+            .clone();
+
+        for spelling in [
+            "packages/sub".to_string(),
+            "packages/sub/".to_string(),
+            "./packages/sub".to_string(),
+            sub_dir.to_string_lossy().to_string(),
+        ] {
+            let err = svc
+                .git_agent_commit(
+                    ws.clone(),
+                    "sub edits".to_string(),
+                    Some(AgentId::from("agent-a")),
+                    None,
+                    Some(vec![spelling.clone()]),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            let msg = format!("{err}");
+            assert!(msg.contains(&spelling), "{spelling}: names path: {msg}");
+            assert!(
+                msg.contains(root_id.as_str()),
+                "{spelling}: names gitRootId: {msg}"
+            );
+            assert!(
+                msg.contains("gitRootId"),
+                "{spelling}: instructs passing gitRootId: {msg}"
+            );
+        }
+
+        // Mixed list with a regular parent file is rejected atomically.
+        let err = svc
+            .git_agent_commit(
+                ws.clone(),
+                "mixed".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["top.txt".to_string(), "packages/sub".to_string()]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains(root_id.as_str()), "got: {err}");
+
+        let parent_head_after = intent_git::history::history(&repo.dir, 1).unwrap()[0]
+            .hash
+            .clone();
+        assert_eq!(parent_head_before, parent_head_after, "parent HEAD moved");
+        let parent_st = intent_git::status::status(&repo.dir).unwrap();
+        assert!(
+            parent_st
+                .files
+                .iter()
+                .any(|f| f.path == "top.txt" && !f.staged),
+            "top.txt must remain unstaged: {parent_st:?}"
+        );
+        let sub_st = intent_git::status::status(&sub_dir).unwrap();
+        assert!(
+            sub_st.files.iter().any(|f| f.path == "edit.txt"),
+            "submodule dirty file must survive: {sub_st:?}"
+        );
+
+        // Committing with `gitRootId` and paths relative to that root works.
+        let ok = svc
+            .git_agent_commit(
+                ws,
+                "feat: edit inside sub".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["edit.txt".to_string()]),
+                false,
+                Some(root_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.files, vec!["edit.txt".to_string()]);
+        assert_eq!(ok.file_count, 1);
+        assert_eq!(
+            intent_git::history::history(&repo.dir, 1).unwrap()[0].hash,
+            parent_head_before,
+            "parent HEAD stays untouched when committing to gitRootId"
+        );
+    }
+
+    /// Explicit `files` naming an unregistered submodule gitlink is refused
+    /// with instructions to register it and use `gitRootId`; an intentional
+    /// staged-index `userRequested: true` checkpoint (no `files`) still works.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_rejects_unregistered_submodule_gitlink() {
+        let repo = init_git_repo();
+        let child = init_git_repo();
+        add_submodule(&repo.dir, &child.dir, "sub");
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let sub_dir = repo.dir.join("sub");
+        commit_file(&sub_dir, "next.txt", "next\n", "advance sub");
+        std::fs::write(sub_dir.join("dirty.txt"), "dirty\n").unwrap();
+        let head_before = intent_git::history::history(&repo.dir, 1).unwrap()[0]
+            .hash
+            .clone();
+
+        let err = svc
+            .git_agent_commit(
+                ws.clone(),
+                "try commit sub".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["sub".to_string()]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("sub"), "names submodule: {msg}");
+        assert!(msg.contains("registerRoot"), "advises registerRoot: {msg}");
+        assert!(msg.contains("gitRootId"), "advises gitRootId: {msg}");
+        assert_eq!(
+            intent_git::history::history(&repo.dir, 1).unwrap()[0].hash,
+            head_before,
+            "no commit must have landed"
+        );
+
+        // Explicitly staging the gitlink and running a staged-only
+        // `userRequested: true` commit (no `files`) still allows a deliberate
+        // pointer update.
+        intent_git::stage::stage(&repo.dir, &["sub".to_string()]).unwrap();
+        let ok = svc
+            .git_agent_commit(
+                ws,
+                "bump sub pointer".to_string(),
+                None,
+                None,
+                None,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.files, vec!["sub".to_string()]);
+    }
+
+    /// Explicit `files` naming a non-submodule nested git repo registered as a
+    /// git root (either the root directory itself or a file inside it) is
+    /// refused with its `gitRootId`; committing with `gitRootId` succeeds.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_rejects_nested_non_submodule_registered_root() {
+        let repo = init_git_repo();
+        let nested = repo.dir.join("vendor").join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        {
+            let nested_git = Repository::init(&nested).unwrap();
+            let mut cfg = nested_git.config().unwrap();
+            cfg.set_str("user.name", "Test").unwrap();
+            cfg.set_str("user.email", "test@example.com").unwrap();
+        }
+        commit_file(&nested, "seed.txt", "seed\n", "seed nested");
+
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let reg = svc
+            .git_root_register(
+                ws.clone(),
+                "vendor/nested".to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let root_id = WorkspaceGitRootId(reg["id"].as_str().unwrap().to_string());
+        std::fs::write(nested.join("inner.txt"), "hello\n").unwrap();
+        let parent_head_before = intent_git::history::history(&repo.dir, 1).unwrap()[0]
+            .hash
+            .clone();
+
+        for path in ["vendor/nested", "vendor/nested/inner.txt"] {
+            let err = svc
+                .git_agent_commit(
+                    ws.clone(),
+                    "nested edit".to_string(),
+                    Some(AgentId::from("agent-a")),
+                    None,
+                    Some(vec![path.to_string()]),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            let msg = format!("{err}");
+            assert!(msg.contains(root_id.as_str()), "{path}: {msg}");
+            assert!(msg.contains("gitRootId"), "{path}: {msg}");
+        }
+        assert_eq!(
+            intent_git::history::history(&repo.dir, 1).unwrap()[0].hash,
+            parent_head_before
+        );
+
+        let ok = svc
+            .git_agent_commit(
+                ws,
+                "nested commit".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["inner.txt".to_string()]),
+                false,
+                Some(root_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.files, vec!["inner.txt".to_string()]);
+    }
+
+    /// When a submodule is registered as a git root, naming a file strictly
+    /// inside it keeps the submodule-internal error and includes its `gitRootId`.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_submodule_internal_path_includes_git_root_id() {
+        let repo = init_git_repo();
+        let child = init_git_repo();
+        add_submodule(&repo.dir, &child.dir, "sub");
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let reg = svc
+            .git_root_register(ws.clone(), "sub".to_string(), AgentId::from("agent-a"))
+            .await
+            .unwrap();
+        let root_id = WorkspaceGitRootId(reg["id"].as_str().unwrap().to_string());
+        std::fs::write(repo.dir.join("sub").join("inner.txt"), "changed\n").unwrap();
+
+        let err = svc
+            .git_agent_commit(
+                ws,
+                "explicit sub internal".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["sub/inner.txt".to_string()]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("sub/inner.txt"), "{msg}");
+        assert!(msg.contains("submodule 'sub'"), "{msg}");
+        assert!(
+            msg.contains("Commit these changes from within the submodule repo"),
+            "{msg}"
+        );
+        assert!(msg.contains(root_id.as_str()), "names gitRootId: {msg}");
+        assert!(msg.contains("gitRootId"), "{msg}");
+    }
+
+    /// Targeting an outer registered root with `files` naming a nested
+    /// registered root inside it fails naming the inner root's `gitRootId`.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_rejects_nested_root_inside_target_root() {
+        let primary = init_git_repo();
+        let outer = init_git_repo();
+        let inner_src = init_git_repo();
+        add_submodule(&outer.dir, &inner_src.dir, "inner");
+        let inner_dir = outer.dir.join("inner");
+        commit_file(&inner_dir, "bump.txt", "bump\n", "bump inner");
+        std::fs::write(inner_dir.join("edit.txt"), "dirty\n").unwrap();
+
+        let (_t, svc, ws) = svc_with_repo(&primary).await;
+        let outer_reg = svc
+            .git_root_register(
+                ws.clone(),
+                outer.dir.to_string_lossy().to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let outer_id = WorkspaceGitRootId(outer_reg["id"].as_str().unwrap().to_string());
+        let inner_reg = svc
+            .git_root_register(
+                ws.clone(),
+                inner_dir.to_string_lossy().to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let inner_id = WorkspaceGitRootId(inner_reg["id"].as_str().unwrap().to_string());
+
+        let err = svc
+            .git_agent_commit(
+                ws,
+                "outer commit naming inner".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["inner".to_string()]),
+                false,
+                Some(outer_id),
+            )
+            .await
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains(inner_id.as_str()), "names inner root: {msg}");
+        assert!(msg.contains("gitRootId"), "{msg}");
+    }
+
+    /// Regression: a symlink owned by the parent repository that points to a
+    /// registered git root or into a submodule must remain committable in the
+    /// parent repo (Git records the `120000` symlink blob itself), while a
+    /// symlink inside a nested registered git root pointing back to a parent
+    /// file must still be refused with that nested root's `gitRootId`.
+    #[cfg(unix)]
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_preserves_terminal_symlink_boundaries() {
+        let repo = init_git_repo();
+        let child = init_git_repo();
+        add_submodule(&repo.dir, &child.dir, "packages/sub");
+        let nested = repo.dir.join("vendor").join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        {
+            let nested_git = Repository::init(&nested).unwrap();
+            let mut cfg = nested_git.config().unwrap();
+            cfg.set_str("user.name", "Test").unwrap();
+            cfg.set_str("user.email", "test@example.com").unwrap();
+        }
+        commit_file(&nested, "seed.txt", "seed\n", "seed nested");
+
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let sub_reg = svc
+            .git_root_register(
+                ws.clone(),
+                "packages/sub".to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let sub_root_id = WorkspaceGitRootId(sub_reg["id"].as_str().unwrap().to_string());
+        let nested_reg = svc
+            .git_root_register(
+                ws.clone(),
+                "vendor/nested".to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let nested_root_id = WorkspaceGitRootId(nested_reg["id"].as_str().unwrap().to_string());
+
+        // Parent-owned symlinks pointing to the registered submodule root, a
+        // file inside the submodule, and the non-submodule registered root.
+        std::os::unix::fs::symlink("packages/sub", repo.dir.join("sub_link")).unwrap();
+        std::os::unix::fs::symlink("packages/sub/seed.txt", repo.dir.join("file_link")).unwrap();
+        std::os::unix::fs::symlink("vendor/nested", repo.dir.join("nested_link")).unwrap();
+
+        let ok = svc
+            .git_agent_commit(
+                ws.clone(),
+                "add parent symlinks".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec![
+                    "sub_link".to_string(),
+                    "file_link".to_string(),
+                    "nested_link".to_string(),
+                ]),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.file_count, 3);
+        for name in ["sub_link", "file_link", "nested_link"] {
+            assert!(
+                ok.files.iter().any(|f| f == name),
+                "expected {name} in committed files: {:?}",
+                ok.files
+            );
+        }
+
+        // Naming the actual destination root still fails.
+        let err = svc
+            .git_agent_commit(
+                ws.clone(),
+                "commit actual sub".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["packages/sub".to_string()]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains(sub_root_id.as_str()), "{err}");
+
+        // A symlink inside a nested registered root pointing back to a parent
+        // file still belongs to the nested root and must be refused with its id.
+        std::os::unix::fs::symlink("../../seed.txt", nested.join("escape_link")).unwrap();
+        let err = svc
+            .git_agent_commit(
+                ws,
+                "commit nested escape symlink".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["vendor/nested/escape_link".to_string()]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains(nested_root_id.as_str()), "{msg}");
+        assert!(msg.contains("gitRootId"), "{msg}");
+    }
+
+    /// Regression: when targeting a nested registered root `inner` whose parent
+    /// `outer` is also registered, a path inside an unregistered submodule
+    /// `deep` of `inner` must NOT suggest the ancestor `outer`'s `gitRootId`.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_submodule_internal_ignores_ancestor_registered_root() {
+        let primary = init_git_repo();
+        let outer = init_git_repo();
+        let inner = outer.dir.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        {
+            let inner_git = Repository::init(&inner).unwrap();
+            let mut cfg = inner_git.config().unwrap();
+            cfg.set_str("user.name", "Test").unwrap();
+            cfg.set_str("user.email", "test@example.com").unwrap();
+        }
+        commit_file(&inner, "seed.txt", "seed\n", "seed inner");
+        let deep_src = init_git_repo();
+        add_submodule(&inner, &deep_src.dir, "deep");
+        std::fs::write(inner.join("deep").join("file.txt"), "dirty\n").unwrap();
+
+        let (_t, svc, ws) = svc_with_repo(&primary).await;
+        let outer_reg = svc
+            .git_root_register(
+                ws.clone(),
+                outer.dir.to_string_lossy().to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let outer_id = WorkspaceGitRootId(outer_reg["id"].as_str().unwrap().to_string());
+        let inner_reg = svc
+            .git_root_register(
+                ws.clone(),
+                inner.to_string_lossy().to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let inner_id = WorkspaceGitRootId(inner_reg["id"].as_str().unwrap().to_string());
+
+        let err = svc
+            .git_agent_commit(
+                ws,
+                "commit inside unregistered deep sub".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["deep/file.txt".to_string()]),
+                false,
+                Some(inner_id),
+            )
+            .await
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("submodule 'deep'"), "{msg}");
+        assert!(
+            !msg.contains(outer_id.as_str()),
+            "must not suggest ancestor root id: {msg}"
+        );
+    }
+
+    /// Regression: a mixed `files` list spanning an unregistered outer
+    /// submodule and a registered nested root inside it must not conflate
+    /// their `gitRootId` attributions in the error message.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_keeps_distinct_roots_under_same_submodule_separate() {
+        let repo = init_git_repo();
+        let outer_src = init_git_repo();
+        add_submodule(&repo.dir, &outer_src.dir, "outer");
+        let outer_dir = repo.dir.join("outer");
+        let inner_dir = outer_dir.join("inner");
+        std::fs::create_dir_all(&inner_dir).unwrap();
+        {
+            let inner_git = Repository::init(&inner_dir).unwrap();
+            let mut cfg = inner_git.config().unwrap();
+            cfg.set_str("user.name", "Test").unwrap();
+            cfg.set_str("user.email", "test@example.com").unwrap();
+        }
+        commit_file(&inner_dir, "seed.txt", "seed\n", "seed inner");
+        std::fs::write(inner_dir.join("a.txt"), "a\n").unwrap();
+        std::fs::write(outer_dir.join("b.txt"), "b\n").unwrap();
+
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let inner_reg = svc
+            .git_root_register(
+                ws.clone(),
+                "outer/inner".to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let inner_id = WorkspaceGitRootId(inner_reg["id"].as_str().unwrap().to_string());
+
+        for files in [
+            vec!["outer/inner/a.txt".to_string(), "outer/b.txt".to_string()],
+            vec!["outer/b.txt".to_string(), "outer/inner/a.txt".to_string()],
+        ] {
+            let err = svc
+                .git_agent_commit(
+                    ws.clone(),
+                    "mixed outer and inner".to_string(),
+                    Some(AgentId::from("agent-a")),
+                    None,
+                    Some(files),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            let msg = format!("{err}");
+            assert!(
+                msg.contains(&format!(
+                    "outer/inner/a.txt (submodule 'outer', gitRootId: '{}')",
+                    inner_id.as_str()
+                )),
+                "inner file attributed to inner_id: {msg}"
+            );
+            assert!(
+                msg.contains("outer/b.txt (submodule 'outer')"),
+                "outer file not conflated with inner_id: {msg}"
+            );
+        }
     }
 
     /// A `userRequested` no-files checkpoint still commits only the
@@ -28493,7 +29137,8 @@ mod usage_stats_recording {
         for (agent, (added, deleted)) in
             [("agent-a", first), ("agent-b", replay), ("agent-c", grown)]
         {
-            crate::usage_stats::record_lines_changed(store, &ws, Some(agent), added, deleted).await;
+            crate::usage_stats::record_lines_changed(store, &ws, Some(agent), None, added, deleted)
+                .await;
         }
         assert_eq!(lines_for(&svc, "unknown").await, (14, 5));
     }
@@ -28579,7 +29224,7 @@ mod usage_stats_recording {
             (Some("agent-a"), solo_first),
             (Some("agent-a"), solo_growth),
         ] {
-            crate::usage_stats::record_lines_changed(store, &ws, agent, added, deleted).await;
+            crate::usage_stats::record_lines_changed(store, &ws, agent, None, added, deleted).await;
         }
         assert_eq!(lines_for(&svc, "unknown").await, (21, 5));
     }
@@ -28598,12 +29243,14 @@ mod usage_stats_recording {
             crate::file_tracking::track_change(store, change(&ws, "a.ts", Some(&agent), 10, 2))
                 .await
                 .expect("track");
-        crate::usage_stats::record_lines_changed(store, &ws, Some(&agent), delta.0, delta.1).await;
+        crate::usage_stats::record_lines_changed(store, &ws, Some(&agent), None, delta.0, delta.1)
+            .await;
         let delta =
             crate::file_tracking::track_change(store, change(&ws, "a.ts", Some(&agent), 15, 3))
                 .await
                 .expect("track grown");
-        crate::usage_stats::record_lines_changed(store, &ws, Some(&agent), delta.0, delta.1).await;
+        crate::usage_stats::record_lines_changed(store, &ws, Some(&agent), None, delta.0, delta.1)
+            .await;
         assert_eq!(lines_for(&svc, "Opus 4.8").await, (15, 3));
         assert_eq!(providers_for(&svc, "Opus 4.8").await, vec!["auggie"]);
 
@@ -28631,9 +29278,9 @@ mod usage_stats_recording {
         let (_t, svc, ws) = setup().await;
         let store = svc.store();
         // No acting agent → not agentic activity → skipped.
-        crate::usage_stats::record_lines_changed(store, &ws, None, 5, 1).await;
+        crate::usage_stats::record_lines_changed(store, &ws, None, None, 5, 1).await;
         // Attributed but zero delta → skipped.
-        crate::usage_stats::record_lines_changed(store, &ws, Some("agent-x"), 0, 0).await;
+        crate::usage_stats::record_lines_changed(store, &ws, Some("agent-x"), None, 0, 0).await;
         assert!(store
             .list_usage_stats_hourly()
             .await
@@ -28641,7 +29288,7 @@ mod usage_stats_recording {
             .is_empty());
         // Attributed to an agent whose session (and thus model) is unknown →
         // recorded under the "unknown" model AND the "unknown" provider.
-        crate::usage_stats::record_lines_changed(store, &ws, Some("agent-ghost"), 3, 1).await;
+        crate::usage_stats::record_lines_changed(store, &ws, Some("agent-ghost"), None, 3, 1).await;
         assert_eq!(lines_for(&svc, "unknown").await, (3, 1));
         assert_eq!(providers_for(&svc, "unknown").await, vec!["unknown"]);
     }
@@ -37977,7 +38624,7 @@ async fn scan_all_token_usage_sweeps_multiple_workspaces() {
         .await
         .expect("msg");
 
-    svc.scan_all_token_usage().await;
+    svc.scan_all_token_usage(None).await;
 
     let w1 = svc.get_workspace(ws1).await.expect("get ws1");
     assert!(w1.token_usage.is_some());
@@ -38014,7 +38661,7 @@ async fn scan_all_token_usage_pauses_between_workspaces() {
     let svc = Services::new_isolated(store).with_workspaces_root(root.path().to_path_buf());
 
     let start = std::time::Instant::now();
-    svc.scan_all_token_usage().await;
+    svc.scan_all_token_usage(None).await;
     assert!(
         start.elapsed() >= crate::SWEEP_INTER_WORKSPACE_PAUSE * 3,
         "sweep should pause between each of the 3 workspaces"
@@ -44657,8 +45304,8 @@ mod context_usage_projection {
         let lite = svc.project_lite_with_flags(session);
         assert_eq!(lite.context_usage, None, "no report → omitted");
 
-        svc.record_context_usage(&id, 53_000, 200_000);
-        svc.record_context_usage(&id, 61_500, 200_000);
+        svc.record_context_usage(&id, 53_000, 200_000).await;
+        svc.record_context_usage(&id, 61_500, 200_000).await;
         let session = svc
             .store()
             .get_agent_session_with_transcript(&id)
@@ -44686,8 +45333,8 @@ mod context_usage_projection {
         let (_tmp, svc, ws) = setup().await;
         let id = create_agent(&svc, &ws).await;
         let other = create_agent(&svc, &ws).await;
-        svc.record_context_usage(&id, 10_000, 200_000);
-        svc.record_context_usage(&other, 20_000, 200_000);
+        svc.record_context_usage(&id, 10_000, 200_000).await;
+        svc.record_context_usage(&other, 20_000, 200_000).await;
 
         svc.agent_delete_op(id.clone(), None).await.expect("delete");
         assert_eq!(
@@ -44717,7 +45364,7 @@ mod context_usage_projection {
         let root = tempfile::tempdir().expect("workspaces root");
         let svc = svc.with_workspaces_root(root.path().to_path_buf());
         let id = create_agent(&svc, &ws).await;
-        svc.record_context_usage(&id, 10_000, 200_000);
+        svc.record_context_usage(&id, 10_000, 200_000).await;
 
         intent_core::with_caller(
             intent_core::Caller::Daemon,
@@ -44730,6 +45377,79 @@ mod context_usage_projection {
             None,
             "deleted workspace's agent entry dropped"
         );
+    }
+
+    /// intent-hq/intent#10787: usage and the advertised compact command are
+    /// persisted, so a restarted daemon (a fresh `Services` over the same
+    /// store) serves them after hydration, with the cache expiry computed
+    /// from the provider's lifetime.
+    #[tokio::test]
+    async fn persisted_usage_survives_restart_with_cache_expiry() {
+        let (_tmp, svc, ws) = setup().await;
+        let id = create_agent(&svc, &ws).await;
+        svc.record_compact_command(&id, true).await;
+        svc.record_context_usage(&id, 352_000, 1_000_000).await;
+
+        let restarted = Services::new_isolated(svc.store().clone());
+        assert_eq!(
+            restarted.context_usage_for(&id),
+            None,
+            "nothing before hydration"
+        );
+        assert_eq!(
+            restarted.hydrate_context_usages().await.expect("hydrate"),
+            1
+        );
+        let session = restarted
+            .store()
+            .get_agent_session_with_transcript(&id)
+            .await
+            .expect("get");
+        let lite = restarted.project_lite_with_flags(session);
+        assert!(lite.compactable, "compact command survives restart");
+        let usage = lite.context_usage.clone().expect("usage survives restart");
+        assert_eq!((usage.used, usage.size), (352_000, 1_000_000));
+        let lifetime = intent_providers::cache_lifetime(
+            lite.provider.as_deref().unwrap_or_default(),
+            lite.model.as_deref(),
+        );
+        let lifetime_ms = u64::try_from(lifetime.as_millis()).unwrap();
+        assert_eq!(usage.cache_lifetime_ms, Some(lifetime_ms));
+        assert_eq!(
+            usage.cache_expires_at,
+            intent_core::iso_plus_ms(&usage.updated_at, lifetime_ms)
+        );
+        let wire = serde_json::to_value(&lite).expect("serialize");
+        assert!(wire["contextUsage"]["cacheExpiresAt"].is_string());
+        assert_eq!(wire["compactable"], true);
+    }
+
+    /// A fresh-context session recreate clears the persisted usage (and the
+    /// compact flag, which the new session re-advertises); a later report
+    /// overwrites nothing stale. An agent that never advertised `compact`
+    /// omits `compactable` on the wire.
+    #[tokio::test]
+    async fn fresh_context_reset_clears_persisted_usage() {
+        let (_tmp, svc, ws) = setup().await;
+        let id = create_agent(&svc, &ws).await;
+        svc.record_compact_command(&id, true).await;
+        svc.record_context_usage(&id, 352_000, 1_000_000).await;
+
+        svc.reset_context_usage(&id).await;
+        assert_eq!(svc.context_usage_for(&id), None);
+        let restarted = Services::new_isolated(svc.store().clone());
+        assert_eq!(
+            restarted.hydrate_context_usages().await.expect("hydrate"),
+            0
+        );
+        let session = restarted
+            .store()
+            .get_agent_session_with_transcript(&id)
+            .await
+            .expect("get");
+        let wire = serde_json::to_value(restarted.project_lite_with_flags(session)).unwrap();
+        assert!(wire.get("contextUsage").is_none());
+        assert!(wire.get("compactable").is_none());
     }
 }
 

@@ -1,12 +1,10 @@
 # Intent app guide for the Assistant
 
-This bundled guide describes the app shipped with the daemon build supplying it. Use this copy instead of
-earlier copies in the conversation for UI facts; preserve the user's customized
+This bundled guide describes the app shipped with the daemon build supplying it. Use its current
+sections instead of earlier answers or copies in the conversation for UI facts; preserve the user's customized
 Assistant behavior. It describes supported paths, not the user's current settings,
 connection, permissions, or installed frontend version. Read live tools when those
 facts matter, and explain any mismatch with the user's actual UI.
-
-## Features ready for users
 
 Keep ordinary answers and recommendations focused on supported features ready for
 users. Do not proactively mention or recommend unfinished, experimental, Labs-only,
@@ -18,6 +16,13 @@ When the user explicitly asks about an experiment, or is developing or testing i
 answer honestly, label its experimental status, and explain known limits. Do not deny
 that it exists or present it as ready for general use. Ordinary setup or permission
 requirements do not, by themselves, make a supported feature experimental.
+
+<!-- Maintainers: the text above the first `##` heading reaches every Assistant
+session with the list of `##` headings; the Assistant reads each section on demand
+with ws.help("guide.<heading-slug>"). Keep this opening to rules for every answer,
+and keep headings unique and descriptive. -->
+
+## Features ready for users
 
 Multiplayer is always on: there is no switch to enable or disable it, and opening an
 invitation link joins directly without an enable step. Invitation prompts appear in
@@ -317,7 +322,7 @@ Open Settings and use these sidebar labels (English labels shown):
 | Token Savings | RTK, tool output and retention, agent features, tool approvals | `/settings?tab=token-savings#cli-optimization` |
 | Machines | Local machine, connected backend and saved remote connections | `/settings?tab=devices#devices` |
 | Mobile | Intent Mobile pairing and Remote Access | `/settings?tab=mobile#mobile` |
-| General | Notifications, updates, external apps, GitHub link behavior | `/settings?tab=app-behavior#notifications` |
+| General | Notifications, updates, external apps, terminal and GitHub link behavior | `/settings?tab=app-behavior#notifications` |
 | Appearance | Theme, colors, language, fonts, and chat display | `/settings?tab=display#theme` |
 | Performance | Animations and effects, agent backend | `/settings?tab=performance#agent-backend` |
 | Inputs | Notch, voice dictation, autocomplete, keyboard shortcuts, hardware | `/settings?tab=input#keyboard-shortcuts` |
@@ -418,13 +423,30 @@ Check the provider's official setup instructions before choosing a URL or local 
 
 A failed local server start or restart reports `error` with `lastError`. Fix its configuration and retry; the failure remains visible until the server is stopped or another start replaces it.
 
-**Skills that need an MCP server.** New agents don't see a skill that names tools from an MCP server that isn't enabled here. They also don't see a skill whose `compatibility` field names other agent products but not Intent or the agent's provider. For Claude Code and Codex, servers set up in the provider's own config also count; for other providers, only Intent's settings do. To bring such a skill back, add or enable its server in **Connections → MCP servers**; the next new agent sees it. Existing agents keep the skills they started with. Long skill lists are shortened: descriptions are trimmed, and the last skills appear by name only.
+**Skills that need an MCP server.** New agents don't see a skill that names tools from an MCP server that isn't enabled here. They also don't see a skill whose `compatibility` field names other agent products but not Intent or the agent's provider. For Claude Code and Codex, servers set up in the provider's own config also count; for other providers, only Intent's settings do. To bring such a skill back, add or enable its server in **Connections → MCP servers**; the next new agent sees it. Existing agents keep the skills they started with. Long skill lists are shortened: descriptions are trimmed, and the last skills appear by name only. Assistant chat has no project folder, so it gets the user's global skills (`~/.agents/skills`, `~/.claude/skills`, `~/.intent/skills`), plugin skills and the built-in ones; older versions may differ.
 
 <!-- Sources: packages/intentd/crates/intent-services/src/skills.rs; packages/intentd/crates/intent-services/src/harness/v3_10.rs. -->
 
 <!-- Sources: packages/intentd/crates/intent-services/src/plugins.rs; packages/intentd/crates/intent-services/src/plugins/ops.rs; packages/cloudlands-fe/src/lib/components/settings/{PluginsSettings.svelte,plugins/PluginList.svelte}. -->
 
 Plugins follow the [Agent Plugins](https://agent-plugins.org/specification) format: a folder with `plugin.json`, optional `skills/` and an optional `mcp.json`. Install one once in **Connections → Plugins** (`/settings?tab=connections#plugins`) from a folder path or a git URL, and every agent gets it on any provider. Its skills appear as `<plugin>:<skill>`. Its MCP servers appear in **Connections → MCP servers** as `<plugin>-<server>`, labelled with the plugin; they work like the user's own servers (status, sign-in, switches, `ws.app.mcp` reads) but can only be changed by updating or removing the plugin. Changes reach new agents only. The row shows warnings for parts that were skipped, and **Update** fetches the source again. The Assistant cannot install plugins for the user yet: send the user to that page.
+
+## Local Whisper dictation
+
+<!-- Sources: packages/intentd/crates/intent-voice/src/whisper/{models,store,engine}.rs; packages/intentd/crates/intent-services/src/voice_ops.rs; packages/cloudlands-fe/src/lib/components/settings/VoiceSettings.svelte; packages/cloudlands-fe/src/features/voice/voice-settings-service.ts. -->
+
+**Settings → Inputs → Voice Dictation** (`/settings?tab=input#voice`) offers
+**Local Whisper** next to the ElevenLabs, OpenAI, and fal.ai providers. It transcribes on the
+computer running Intent's background service, with no API key, and the audio never
+leaves that computer. Pick a model and select **Download** first: **Base** (148 MB)
+is the default; **Tiny** is fastest, **Small** and **Large v3 Turbo** (574 MB) are
+more accurate but slower, and models marked English only ignore the language
+setting. Progress shows while the model downloads; **Delete** removes it. Dictation
+with Local Whisper fails with a prompt to download the model until the selected one
+is ready. The first dictation after a restart takes a moment longer while the model
+loads. Local Whisper is available when Intent's background service runs on macOS,
+Linux, or Windows; it is not offered on an orchestrator or with an older background
+service. Older versions may differ (earlier Windows services did not offer it).
 
 ## Suggest as you type
 
@@ -503,7 +525,15 @@ first hour after midnight UTC) and restarts into an update once no agent turn is
 running, forcing the restart only after 24 hours. Alpha and beta still check
 hourly when idle. `intentd update` always checks immediately.
 
-<!-- Sources: packages/intentd/crates/intentd-sitter/src/{telemetry.rs,activity.rs,updater.rs,config.rs,supervisor.rs}; packages/cloudlands-fe/src/features/auto-update/main/auto-update.service.ts. -->
+The same checks also update the `intentd` launcher itself (the sitter) when it was
+installed with the install script or by direct download: the newer launcher is
+saved in place and used the next time the service starts, with no restart of its
+own. Homebrew and `.deb` installs only log that a newer launcher is available
+(`brew upgrade intentd`, or install the new `.deb`). Turn it off with
+`INTENTD_SITTER_SELF_UPDATE=0` or `self_update = false` in
+`<data-dir>/sitter/config.toml`. Older versions do not update the launcher.
+
+<!-- Sources: packages/intentd/crates/intentd-sitter/src/{telemetry.rs,activity.rs,updater.rs,config.rs,supervisor.rs,self_update.rs}; packages/cloudlands-fe/src/features/auto-update/main/auto-update.service.ts. -->
 
 ## Manage Assistant chats
 
@@ -624,10 +654,11 @@ provider's install command, and a card that needs sign-in shows **Log in** for C
 Code or a provider whose catalog lists a login command. These buttons run that command
 in Intent's terminal drawer, and the drawer closes when the card's check passes.
 Otherwise the card shows a plain status: send the user to the provider's docs, linked
-from the card, to run the command in a terminal. Pending frontend release: a sign-in
-link clicked in that drawer opens in the system browser (in current builds the click
-does nothing; open the link from a workspace terminal instead, which uses Intent's
-browser panel).
+from the card, to run the command in a terminal. A sign-in link clicked in that drawer
+follows the **Terminal links** setting (see the link menu section): with the default,
+**Open in browser**, it opens in the system browser, and right-clicking it shows **Open in
+browser** and **Copy link**. Older versions may differ (they showed the link menu, or did
+nothing and required opening the link from a workspace terminal).
 
 Pending frontend release: on Intent OS, which has no system browser, every web link
 Intent would send to the system browser (sign-in and help links, "open externally",
@@ -679,7 +710,11 @@ CLI with its own environment variables, for example a work and a personal accoun
 or a different endpoint. In **Settings → Providers**, open the ⋯ menu on Codex or
 Claude Code and choose **Add profile**, then a kind: **Different login**, **API key**
 (Claude Code only), **Token**, or **Advanced**. **Different login** creates a new
-sign-in folder under `~/intent/profiles/` on the daemon host. **Create & sign in**
+sign-in folder under `~/intent/profiles/` on the daemon host. For Claude Code, **Create & sign in**
+(and default Claude Code **Log in** or ⋯ → **Log In** on a Different-login profile) opens a guided
+in-app sign-in dialog that launches your browser and verifies your account without opening a
+terminal drawer, with a **Use terminal instead** option and manual code paste fallback (older
+versions open the bottom terminal drawer). For Codex, **Create & sign in**
 closes the dialog and runs the sign-in in the bottom terminal; the profile row shows
 **Waiting for sign-in…**, then a **Signed in** toast. Codex signs in with a one-time
 device code (`codex login --device-auth`) instead of a browser redirect; older versions
@@ -688,7 +723,9 @@ be turned on in ChatGPT → **Settings → Security** (or allowed by a workspace
 settings (instructions, MCP servers, skills). Later, ⋯ → **Log In** on a Different-login
 profile signs in again to the same folder. Removing that profile leaves its folder,
 with its saved login, on disk. **API key** saves an Anthropic key (optionally a custom
-endpoint); **Token** saves a `claude setup-token` token, or a Codex access token
+endpoint); **Token** saves a `claude setup-token` token — either via **Sign in with Claude**
+(guided browser sign-in that saves the token automatically; older versions require pasting it
+manually) or by pasting one — or a Codex access token
 (ChatGPT Business or Enterprise only). After **Create**, Intent runs a test prompt and
 shows **Key works** or **Key was rejected**. These kinds also unset inherited
 credentials that would otherwise win. Pending frontend release (not in current builds):
@@ -696,20 +733,20 @@ credentials that would otherwise win. Pending frontend release (not in current b
 keys); Intent signs Codex in with it in a folder of its own on the machine that runs the
 agent (`~/.intent/codex-api-key/`), so the user's own Codex login is never changed. On an
 orchestrator, **API key** and **Token** check only the key's format before **Create**,
-because an orchestrator runs no test prompt. Grok, Cursor, DeepSeek Harness and Factory
+because an orchestrator runs no test prompt. Grok, Cursor, DeepSeek Harness, Antigravity and Factory
 Droid (only while Droid is enabled) also offer **Add profile** with an **API key**
-(`xai-…`, a Cursor user API key, a DeepSeek key `sk-…`, `fk-…`), and Auggie with an **Access token**: paste what `auggie token print`
+(`xai-…`, a Cursor user API key, a DeepSeek key `sk-…`, a Gemini API key `AIza…` with optional **Custom endpoint** `GOOGLE_GEMINI_BASE_URL`, `fk-…`), and Auggie with an **Access token**: paste what `auggie token print`
 shows, and Intent keeps only the session after `SESSION=`. These providers have one kind,
-so the dialog opens on it; **Switch to Advanced** opens the raw editor. Grok and Cursor
-prefer a saved login over a key, so their API key profiles run in a folder of their own
-on the machine that runs the agent (`~/.intent/grok-api-key/`, `~/.intent/cursor-api-key/`):
-the user's own login is never used or changed, and a Grok key profile does not see the
-user's own Grok settings or skills. Cursor has no npm package, so each runner needs
-`cursor-agent` installed. Grok, Cursor and DeepSeek Harness also offer **Set API key**,
+so the dialog opens on it; **Switch to Advanced** opens the raw editor. Grok, Cursor and Antigravity
+prefer a saved login over a key (and `agy` ignores a bare `GEMINI_API_KEY` without `modelProvider: "gemini"`), so their API key profiles run in a folder of their own
+on the machine that runs the agent (`~/.intent/grok-api-key/`, `~/.intent/cursor-api-key/`, `~/.intent/antigravity-api-key/`):
+the user's own login is never used or changed, and a Grok or Antigravity key profile does not see the
+user's own CLI settings or skills. Cursor and Antigravity have no npm package, so each runner needs
+their CLI installed. Grok, Cursor, DeepSeek Harness and Antigravity also offer **Set API key**,
 which saves the key on the provider's Default configuration instead of a profile, so
-agents that pick the provider without a profile use it; there a saved Grok or Cursor
-login (or a key saved with `dsh web`) still takes priority. Older versions may offer
-profiles for Claude Code and Codex only, or lack **Set API key**. **Advanced** is the raw editor: a name and
+agents that pick the provider without a profile use it; for Grok, Cursor and DeepSeek Harness a saved CLI
+login (or a key saved with `dsh web`) still takes priority, while Antigravity's Default key runs in its own isolated `~/.intent/antigravity-api-key/` folder instead of the user's `agy` Google sign-in. Older versions may offer
+profiles for Claude Code and Codex only, or lack **Set API key** or the Antigravity API key screen (use **Environment variables** or **Advanced** with `GEMINI_API_KEY` instead). **Advanced** is the raw editor: a name and
 environment variables (literal values, **Empty value**, or **Unset**; no shell
 expansion). Use `CODEX_HOME`, `CLAUDE_CONFIG_DIR` or `GROK_HOME` to choose an account folder; there
 only, a leading `~` or `~/` means the provider host user's home folder (`~user` stays
@@ -736,7 +773,7 @@ provider's own ⋯ menu lists provider-wide actions first (**Set custom path**, 
 profile**, **Install**, **Disable**, as they apply), then a **Default (name)**
 section with the Default profile's actions: **Log in**, **Fast mode** (**Service
 Tier** for Codex) and **Recheck**, plus **Environment variables**, **Use on remote
-machines** and (DeepSeek Harness, Grok, Cursor) **Set API key** on providers with
+machines** and (DeepSeek Harness, Grok, Cursor, Antigravity) **Set API key** on providers with
 profiles, whether or not profiles exist yet. To rename
 it or give it its own environment variables (same rules as a profile, without the
 backup switch), choose **Environment variables** in the provider's ⋯ menu; a blank
@@ -832,7 +869,7 @@ version only when the machine's intentd is older than the app expects. Pending f
 (not in current builds): hover or focus a saved machine or node name to see the
 **Operating system** and **Providers** sections when those details are available.
 Switched-off providers are hidden, and offline or unknown machines show no icons, except
-a machine the backend runs agents on: while idle (disconnected) it still
+a machine the backend runs agents on: while on standby (older versions may show idle or disconnected) it still
 shows the providers from its last report, or **Needs Node.js** when some providers would run once Node.js is installed (they fetch their adapter through `npx`; hover it for which ones), else **No providers ready**. **Add machine** opens **Set up a new machine** (when cloud machines can be added, it
 is the first item of a menu next to **Add cloud**; the machine rail's **Add machine** opens
 it too), which offers **Paste an intent:// link**, **Enter connection details** (host, port and access
@@ -860,14 +897,15 @@ adds the host to the window's host rail when the rail is on, shows it, and opens
 shows its plain name (no **(connected backend)**). An orchestrator's row shows a hub icon after its name instead of a subtitle. A row whose
 intentd is older than the app's shows an orange dot after its name. Hovering the name
 shows one plain-text tooltip with the row's details: **Host only: sends agents to runners**,
-**Status**, **Version** (with the app's version when it is older), **Address** for a remote,
+**Status** (**Standby** when a runner or saved host has no live link; older versions may show **Idle** or **Disconnected**), **Version** (with the app's version when it is older), **Address** for a remote,
 agent load, **OS** and providers. On the host on screen it also lists
 **Runner for** (hosts that may run agents on it), and its **…** menu has **Revoke access
 for <host>** for each; there is no separate Hosts with access section (older versions may differ). A saved host stays
 under Hosts even when it also runs agents for the current host. **Add host** under Hosts opens
 setup with the host choices (paste a link, enter details, **Install a host**); **Add runner**
 under Runners offers **Install a runner** and, when cloud runners can be added, the cloud
-providers.
+providers. Running agents on other machines and cloud machines is available whenever the
+backend supports it, with no Labs switch (older versions had a Labs **Remote agents** switch).
 <!-- Sources: packages/cloudlands-fe/src/lib/components/settings/{DevicesSettings,DeviceRow}.svelte; packages/cloudlands-fe/src/features/remote-machines/{MachineName,MachineOrderPlainRow}.svelte; packages/cloudlands-fe/src/features/remote-machines/{machine-order,start-on}.ts. -->
 <!-- Labs (SSH machine setup, desktop app only): describe only when the user asks about
 installing over SSH, and say it is Labs (turn on **SSH machine setup** in
@@ -890,7 +928,7 @@ listed under **Machines <backend> can run agents on**. An orchestrator (hub icon
 offers **Let <backend> run agents here**: it never runs agents for another host, and
 adding it anyway fails with **<machine> is an orchestrator, so it can't run agents for
 <backend>. To use it, switch to it as a host.** (older versions may differ).
-Running agents on those machines is experimental. That list is in the user's order of
+That list is in the user's order of
 preference, and its first row is marked **Preferred**: **This computer** first by default, then machines and cloud entries as they
 were added (pending frontend release: the list is the **Runners** section, with no
 **Preferred** mark, and the host's own row shows its name with **This host**). Reorder it by dragging a row, or with **Move up** / **Move down** in the row's
@@ -913,8 +951,8 @@ or the first other row that can take it, and its commits come back on its own re
 computer** it runs in a second Intent process that the app starts and adds to the machine list
 as **This computer (isolated)**; it uses the same sign-ins. Removing that row is safe: the next
 isolated sub-agent adds it again. Older versions may differ. Pending frontend release (not in
-current builds): above the list, the owner can set **Start new agents on** to **First available in
-order** (the default) or **Least busy**. With **Least busy**, an agent started without a **Start on**
+current builds): below the list, the owner can turn **Use runner order** off to prefer the
+least busy runner. Reordering controls are hidden while the switch is off. An agent started without a **Start on**
 choice tries the rows from the least loaded: connected machines and the host itself are compared by
 the busiest of their agent slots, memory and CPU load (load average where the system has one).
 Machines whose load is unknown (not connected) come next, then cloud entries (each agent there
@@ -937,8 +975,7 @@ omit the placement still get the first available runner. A backend choice saved 
 change follows the order too. Also pending: first-run onboarding on an
 orchestrator checks only git (no Node.js), shows each provider card as **Runs on a
 runner** with no install or sign-in step, and keeps **Let's go** disabled with a link to
-**Settings → Machines** while its runner list is empty (an orchestrator shows **Settings → Machines**
-and reads that list without the Labs **Remote agents** switch; if the list can't be read,
+**Settings → Machines** while its runner list is empty (if the list can't be read,
 onboarding does not block). Also pending: on an orchestrator, onboarding and **Settings →
 Providers** offer the providers with profiles: Claude Code, Codex, Grok, Cursor, Auggie
 and (while enabled) Factory Droid (in Settings, another provider stays listed while it is
@@ -1010,8 +1047,19 @@ the agent to be running on its machine (send it a message first) and that machin
 to date, and a sub-agent that works in its parent's checkout retries on the parent. Older
 versions may differ.
 <!-- Sources: packages/intentd/crates/intentd/src/executor/setup.rs; packages/intentd/crates/intent-svc-remote/src/setup_retry.rs; packages/cloudlands-fe/src/features/remote-machines/AgentPlacementNotice.svelte. -->
-<!-- Labs (remote agents): describe only when the user asks about cloud machines,
-and say it is Labs. The backend can start its own machines from a saved cloud entry:
+For a GitHub workspace, a new checkout on a machine first downloads the repository's
+main branch straight from GitHub, so the backend sends only the commits it lacks. The
+setup output shows **Fetched from GitHub in Ns** and how much came from the backend. If
+GitHub can't be reached, the backend sends everything and the output says so. A GitLab
+workspace on the backend's connected GitLab instance works the same way (**Fetched from
+GitLab in Ns**). Remote agents also get the backend's GitLab token as `GITLAB_TOKEN`, so
+`glab` works there, and a top-level agent can `git push` the workspace branch and open a
+merge request with `glab mr create` (older `glab` versions may not handle a GitLab
+instance installed under a path, like `https://host/gitlab`). There is no switch in the app for this; the
+backend's settings file key `sourceControl.gitlab.shareTokenWithRemoteMachines = false`
+turns it off. Older versions may differ.
+<!-- Sources: packages/intentd/crates/intentd/src/executor/checkout.rs; packages/intentd/crates/intent-git/src/node_git/forge.rs; packages/intentd/crates/intentd/src/executor/forge.rs; packages/intentd/crates/intent-svc-remote/src/forge_token.rs. -->
+The backend can also start its own machines from a saved cloud entry:
 an E2B entry (API key) starts a sandbox, a Northflank entry (API token and project id)
 starts a Northflank service with its own disk, an Agent37 entry (API key) starts an
 Agent37 instance, and a Vercel entry (access token, team id and project id) starts a
@@ -1047,7 +1095,7 @@ button in the picker header asks again (the machine also sends its list once rea
 A report with nothing the agent can use says **Nothing to choose on <machine>** with
 **Check again**. On an orchestrator, pickers not tied to one machine (such as the
 default model in Settings) list the models its machines report.
-Sources: packages/intentd/crates/intent-svc-remote/src/cloud/ (config.rs, lifecycle.rs, bootstrap.rs),
+<!-- Sources: packages/intentd/crates/intent-svc-remote/src/cloud/ (config.rs, lifecycle.rs, bootstrap.rs),
 packages/intentd/crates/intentd/src/executor/checkout.rs (first_turn_notice),
 packages/intentd/crates/intentd/src/executor.rs (refresh_report),
 packages/cloudlands-fe/src/lib/components/chat/input/ModelPicker.svelte (remoteCloudEmpty, orchestratorCatalogModels),
@@ -1072,6 +1120,14 @@ shows **Starting intentd** and **Finishing startup** while services initialize.
 Keep the app open; it reconnects when ready. Unopened notes stay lazy: startup does
 not rebuild their indexes or report indexing counts or an ETA. Preparing a note
 on demand after startup does not make the daemon unready again.
+
+During a slow one-time step the screen names it: **Recovering recent database
+changes** (intentd stopped before folding recent changes into the database) or
+**Updating the database** (a database upgrade after an update). On a large
+database either can take several minutes; the screen shows no percentage or
+estimate, and an app update keeps waiting while the daemon still reports
+progress. Older app versions may show only **Starting intentd** and may stop
+waiting for an update sooner.
 
 If a connected daemon reports an indexing phase, **Rebuilding note indexes** shows
 its measured counts and approximate indexing-only estimate; an unchanged count
@@ -1129,7 +1185,14 @@ starts an agent or refreshes models. Sign in once on that host with
 `agy acp --login`. Intent runs `agy acp`; a custom path in **Providers** must point to
 the `agy` executable.
 
-Antigravity agents use the user's own agy settings, hooks, and MCP servers. Model
+Antigravity agents use the user's own agy settings, hooks, and MCP servers. You can
+also use a Gemini API key from Google AI Studio (with an optional custom endpoint
+`GOOGLE_GEMINI_BASE_URL`): on the Antigravity row in **Providers**, **Add profile**
+creates a Gemini API key profile and **Set API key** saves a key on Antigravity's
+Default configuration. Both run `agy acp` in a separate `~/.intent/antigravity-api-key/`
+folder with `modelProvider: "gemini"`, so your `~/.gemini/antigravity-cli` sign-in and
+settings are not used or changed. Older versions may lack **Set API key** or the
+Antigravity API key screen. Model
 lists and sign-in checks run in a separate agy data folder, so they do not appear in
 the user's agy history. Choose the thinking level as the reasoning effort. Intent adds
 its instructions to agy's own system prompt when a new session starts. Older versions
@@ -1337,6 +1400,36 @@ and then retire. Older versions may differ.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/modals/ReplaceAgentModal.svelte; src/shared/utils/{replace-agent-handoff,replace-agent-eligibility}.ts; src/features/remote-machines/agent-location.ts; messages/en.json. -->
 
+**Large idle agents.** An agent's tab header shows its context size, such as
+"352K / 1M". Once the agent has been idle long enough for its provider's prompt cache to
+expire, the size is marked **cache expired**: the next message re-sends the whole
+context at full price. When you send to such an agent and its context is large, Intent
+asks first:
+
+- **Hand off** opens a dialog with a first message for a fresh agent (a summary of the
+  conversation, its task, PR monitors and watches, then your draft) that you can edit,
+  and a model picker that starts on the agent's current model and machine. The new
+  agent has the same name and starts with that message. The old agent's PR monitors,
+  agent watches (its own and other agents' watches on it) and task assignment move to
+  the new agent, and the old agent is retired without another turn. Agents can still
+  read a retired agent's conversation, so the new agent can look things up there. If the
+  old agent still has sub-agents running, it stays active until they finish; if a move
+  fails, the dialog says what did not move and the old agent stays. Delegated agents
+  cannot be handed off, and in a shared workspace only the owner and Managers can hand
+  off.
+- **Compact first** asks the agent to compact its conversation, then sends your
+  message. This saves usage on later messages, not on this one. It appears only for
+  providers that can compact.
+- **Send anyway** sends the message as is.
+
+In **Settings → Large idle agents** you can turn the prompt off or change the size it
+asks from. You can also have Intent compact large idle agents automatically shortly
+before their cache expires; this is off by default and works only for providers with a
+long prompt cache. Apps without these controls send messages normally. Older versions
+may differ.
+
+<!-- Sources: packages/intentd/crates/intent-services/src/{hand_off.rs,settings.rs,agent_manager/compaction.rs,agent_manager/auto_compact.rs}; packages/intentd/crates/intent-acp/src/mcp_server/bindings/agent.rs (require_readable_transcript); packages/cloudlands-fe/src/features/resume-cost/components/{ContextUsageIndicator,ResumeCostPrompt,HandOffAgentModal}.svelte; packages/cloudlands-fe/src/features/resume-cost/utils/{resume-prompt,hand-off}.ts; packages/cloudlands-fe/src/lib/components/settings/ResumeCostSettings.svelte; packages/cloudlands-fe/messages/en.json. -->
+
 Grouped by status, Home sorts workspaces into **Needs you**, **Running**, **Waiting**,
 and **Done & idle**, in that priority order. **Running** covers an agent at work, a
 running command script such as a build or test, or an agent's background task such as
@@ -1358,9 +1451,6 @@ includes the other linked PRs, even when their details are not loaded.
 
 <!-- Sources: packages/cloudlands-fe/src/lib/components/workspace/{CompactWorkspaceInitializer,MultiSelectTabbedSidebar,CreateAgentSection}.svelte; packages/cloudlands-fe/src/lib/components/workspace/initializer/{InitialAgentPicker,RepoSelector,BranchSelector,SetupScriptPicker,SetupScriptEditor,StartOnPicker,WorkspaceCreateButton,CreateButtonProgress}.svelte; packages/cloudlands-fe/src/lib/components/modals/SetupScriptModal.svelte; packages/cloudlands-fe/src/store/renderer/slices/workspace-initializer/utils/agent-settings-repo-key.ts; packages/cloudlands-fe/src/features/onboarding/messages/ProjectPickerMessage.svelte; packages/cloudlands-fe/src/features/hardware-console/voice/transcription-service.ts; packages/cloudlands-fe/src/features/voice/components/{DictationStopButton,DictationMeter}.svelte; packages/cloudlands-fe/messages/en.json. -->
 
-<!-- The searchable Machines picker for initial-agent placement is Labs-only;
-do not list it among the normal workspace settings below. -->
-
 Open **New workspace** (`/workspace/new`), describe the work in the prompt, and
 choose **Create workspace**. During creation, the button shows the current step
 and a loader on the right, with a progress bar along its bottom edge. While a
@@ -1379,6 +1469,11 @@ While you dictate, the microphone becomes an orange pill with a stop icon, the
 elapsed time, and bars that move with your voice. If the bars stay flat while
 you speak, check your microphone. Click the pill to stop. The chat box microphone and the
 dock's microphone work the same way.
+In **Settings → Inputs → Voice dictation**, choose fal.ai and enter a fal.ai API
+key to send recordings to fal.ai. The picker offers ElevenLabs Scribe v2 and
+v1, Cohere Transcribe, NVIDIA Canary and Canary Turbo, and experimental Wizper.
+Direct ElevenLabs is also available. Older apps may lack the fal.ai
+controls and continue using their selected provider.
 **Transcribing…** stays visible while dictation is transcribed. If transcription
 fails, Intent retries up to three times and shows a toast for each retry before
 it reports the failure; a missing or rejected provider key fails right away.
@@ -1469,13 +1564,13 @@ the top tab strip, and the current workspace stays selected. Once created, the
 card shows **Open workspace**, whoever applied it; if that workspace was deleted,
 a message says it no longer exists.
 
-<!-- Labs (remote agents): describe only when the user asks about remote agents,
-and say it is Labs. The card's **Start on** defaults to where the proposing agent
+The card's **Start on** defaults to where the proposing agent
 runs: the backend, its remote machine, or a new cloud machine (E2B, Northflank, Agent37 or Vercel)
 from the same entry.
 The user can change it before **Create workspace**; an offline machine shows a
 warning. An agent applying its own proposal uses that default, and a machine
-error is reported back with its reason. Sources: packages/intentd/crates/intent-acp/src/mcp_server/bindings/workspace.rs (proposer_placement, apply_create_failure). -->
+error is reported back with its reason.
+<!-- Sources: packages/intentd/crates/intent-acp/src/mcp_server/bindings/workspace.rs (proposer_placement, apply_create_failure). -->
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/features/workspace/utils/workspace-tab-navigation.ts; src/lib/utils/shortcut-bindings.ts; src/lib/components/terminal/QuakeTerminalOverlay.svelte; messages/en.json. -->
 
@@ -1489,6 +1584,13 @@ drawer terminals instead. From **Home**, next opens the first workspace tab and
 previous opens the last, regardless of which workspace was selected before
 Home. With no open workspace tabs, these shortcuts do nothing. Customize them in
 **Settings → Inputs → Keyboard shortcuts**.
+
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/layout/workspace-tab-context-actions.ts; messages/en.json. -->
+
+Right-click a workspace tab to **Close** it, **Close all others**, or **Close
+tabs to the right**. When any open tab belongs to an archived workspace, the menu
+also offers **Close all archived**, which closes every archived tab, including
+the clicked one. Older versions may not show it.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/features/recent-agents/RecentAgentSwitcher.svelte; src/features/recent-agents/RecentAgentCard.svelte; src/features/recent-agents/main/recent-agents.ipc.ts; src/shared/recent-agents.ts; src/shared/keyboard-shortcut-bindings.ts; src/store/renderer/slices/recent-agents/sagas/recent-agents-saga.ts. -->
 
@@ -1688,12 +1790,17 @@ the images needed if sending fewer images still fails.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/input/image-context-items.ts (REFERENCE_IMAGE_MAX_BYTES, INLINE_IMAGE_MAX_BYTES, admitImageItems); src/lib/components/chat/input/SimpleRichInput.svelte (imageMaxBytes). Daemon: packages/intentd/crates/intent-services/src/agent_ops.rs (IMAGE_REF_MAX_BYTES). -->
 
-<!-- Sources: packages/intentd/crates/intent-services/src/lib.rs (SETUP_TERMINAL_NAME); packages/intentd/crates/intent-pty/src/host.rs. -->
+<!-- Sources: packages/intentd/crates/intent-services/src/lib.rs (SETUP_TERMINAL_NAME); packages/intentd/crates/intent-pty/src/host.rs; packages/cloudlands-fe/src/lib/components/terminal/SetupScriptBanner.svelte; packages/cloudlands-fe/src/store/renderer/slices/setup-scripts/setup-scripts-slice.ts. -->
 
 Workspace setup runs in the **Setup Script** terminal and can finish without that
 terminal being open. If setup stays running, inspect its last output before
 retrying. Include that output, the Intent version, and the operating system when
-reporting the problem.
+reporting the problem. In workspaces without a setup script, the terminal drawer
+shows a setup-script suggestion bar with **Create setup script** and **Don't show
+again**. With a supporting app and host-administrator access, choosing **Don't
+show again** saves that dismissal on the daemon for the repository or folder so
+it is not asked again across reloads or other workspaces for the same path;
+guests, unsupported daemons, and older apps fall back to session-only dismissal.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/terminal/QuakeTerminalOverlay.svelte; src/lib/components/terminal/TerminalSidebar.svelte; src/features/layout/tab-types/TerminalTabType.svelte; src/lib/components/workspace/WorkspaceShellList.svelte (Start automatically toggle, ordering); src/features/scripts/confirm-script-deletion.ts; src/store/renderer/slices/scripts/scripts-selectors.ts; src/lib/components/chat/EventSubscriptionsCard.svelte; messages/en.json. Backend sources: packages/intentd/crates/intent-svc-runtime/src/script_monitor.rs; packages/intentd/crates/intent-svc-runtime/src/script_ops.rs (boot restore of running services); packages/intentd/crates/intent-svc-runtime/src/script_ops/home_runs.rs (autoStart); packages/intentd/crates/intent-svc-runtime/src/script_ops/machine_runs.rs (remote agents' runs, stopped on archive); packages/intentd/crates/intentd/src/main.rs (staged update restart watcher); packages/intentd/crates/intentd/src/executor.rs (other backends' work counted before an update). -->
 
@@ -1745,6 +1852,8 @@ an agent is a particular conversation doing work.
 <!-- Sources: packages/cloudlands-fe/src/lib/components/chat/questions/QuestionWizard.svelte. -->
 
 When answering agent questions above the composer, paste images into **Or type your own answer…** to attach removable previews and send them with your answers, with or without text.
+
+If you answer an agent's questions in a normal message instead, the agent can withdraw its open questions itself and the question cards disappear. Older versions may keep the cards until you answer or dismiss them.
 
 In an empty composer, press **Up Arrow** to recall a previous prompt. Recalled
 prompts use the visible message text, without hidden sender or delivery metadata.
@@ -1806,18 +1915,31 @@ expand its diff in place. Multiple files
 can stay open, and the preview scrolls through them together. If a patch is
 unavailable, use **Open file on GitHub** when offered or **Review on GitHub**.
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/features/navigation/{LinkActionMenu.svelte,link-action-menu-state.svelte.ts}; messages/en.json. Daemon: workspace.findByPullRequest, packages/intentd/crates/intent-store/migrations/0161_pull_request_workspace.sql. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/navigation/{LinkActionMenu.svelte,link-action-menu-state.svelte.ts,link-handler.ts}; src/features/terminal/TerminalAdapter.ts; src/features/terminal/utils/terminal-link.ts; src/lib/components/settings/{TerminalLinkSettings,GitHubLinkSettings}.svelte; src/lib/components/terminal/ScriptOutputViewer.svelte; messages/en.json. Daemon: workspace.findByPullRequest, packages/intentd/crates/intent-store/migrations/0161_pull_request_workspace.sql. -->
 
-Clicking a GitHub pull request link opens the link menu (when **GitHub link
-behavior** is **Show choices**, the default). If another workspace worked on that
-PR, the last menu item is **Open in original workspace**, which opens it; with
-several such workspaces it opens a submenu of their names, most recent first.
-Archived workspaces are included, and the submenu marks them **Archived**. Intent
-links a PR to a workspace when it discovers the PR on that workspace's branch or
-one of its submodules, or when an agent (on this computer or a remote machine) opens
-it with `gh pr create` in one of its submodules; such a PR stays listed after the
-agent leaves that branch. PRs seen only before this feature shipped are not linked
-until Intent sees them again; older versions may differ.
+Clicking a GitHub issue or pull request link in a chat or a note opens the link menu
+(when **GitHub issues and pull requests** in **Settings → General → Links** is **Show
+choices**, the default). In terminals and script output, a plain click on an `http` or
+`https` link does what **Terminal links** in the same card says: **Open in browser** (the
+default), **Show choices**, **Open in app**, or **Copy link**. A GitHub issue or pull
+request setting other than **Show choices** takes precedence for those links.
+When that plain-click action opens a link from a workspace terminal, `daemon.localhost`
+links open in the app (the system browser cannot reach them), and with **Open in app**
+sign-in links open in the system browser.
+Right-click a terminal link (or **Ctrl**-click on macOS) for the link menu with **Open in
+browser**, **Open in app**, and **Copy link**; root and onboarding terminals omit **Open
+in app**, and popped-out tab windows open directly in the system browser. Hold **⌘**
+(**Ctrl** on Windows and Linux) while clicking a terminal link to open it directly in the
+workspace browser. Older versions may differ: they showed the link menu on every plain
+click and ignored right-clicks. If another workspace worked on a clicked PR,
+the last menu item is **Open in original workspace**, which opens it; with several such
+workspaces it opens a submenu of their names, most recent first. Archived workspaces
+are included, and the submenu marks them **Archived**. Intent links a PR to a workspace
+when it discovers the PR on that workspace's branch or one of its submodules, or when an
+agent (on this computer or a remote machine) opens it with `gh pr create` in one of its
+submodules; such a PR stays listed after the agent leaves that branch. PRs seen only
+before this feature shipped are not linked until Intent sees them again; older versions
+may differ.
 
 ## Rename a workspace
 
@@ -1929,7 +2051,7 @@ in the HUD and Dock.
 
 ## Archive, auto-archive and disk cleanup
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/features/home/{home-workspace-menu.ts,HomeWorkspaceControls.svelte}; src/lib/components/modals/RetireWorkspaceConfirmDialog.svelte; src/lib/components/settings/GitWorkspaceSettings.svelte; messages/en.json. Daemon: workspace.archive, workspace.retire, workspace.update `autoArchiveDisabled`, packages/intentd/crates/intent-services/src/{archive_script,auto_archive,retire,auto_retire,local_work}.rs. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/home/{home-workspace-menu.ts,HomeWorkspaceControls.svelte}; src/lib/components/modals/RetireWorkspaceConfirmDialog.svelte; src/lib/components/settings/GitWorkspaceSettings.svelte; messages/en.json. Daemon: workspace.archive, workspace.retire, workspace.update `autoArchiveDisabled`, storage.status, storage.scan, storage.delete, storage.runCleanup, packages/intentd/crates/intent-services/src/{archive_script,auto_archive,retire,auto_retire,local_work,storage_guard}.rs. -->
 
 In **Home → Workspaces**, right-click a workspace and choose **Archive Workspace**.
 A workspace's top tab, its card, and the workspace sidebar's **⋯** menu list the same
@@ -1980,21 +2102,35 @@ tag, and commits Intent saw merged in a pull request count as pushed; older vers
 may treat tag-only commits as unpushed).
 When a purge is refused, the error says why; older versions show only that the
 purge failed.
-<!-- Labs (remote agents): describe only when the user asks about remote agents,
-and say it is Labs. Purging a CoW or Direct workspace first stops its remote agents
+Purging a CoW or Direct workspace first stops its remote agents
 for good: each machine saves the agent's work into the folder and removes its copy,
 and the purge waits up to about a minute and a half for that, then checks the folder
 as above. A machine that is offline or does not confirm in time refuses the purge;
 the error names the machine and how many agents wait on it (older versions of the app
 show only that the purge failed). Purge again once the machine is online, or remove
 the machine. The automatic purge retries every hour. Older versions refused
-the purge while the workspace had any remote agent. Sources: packages/intentd/crates/intent-services/src/retire.rs (drain_remote_agents_for_purge); packages/intentd/crates/intent-svc-remote/src/purge_drain.rs. -->
+the purge while the workspace had any remote agent.
+<!-- Sources: packages/intentd/crates/intent-services/src/retire.rs (drain_remote_agents_for_purge); packages/intentd/crates/intent-svc-remote/src/purge_drain.rs. -->
 To purge automatically, turn on **Workspaces → Free disk space for
 archived workspaces** and set the number of days (7 when first turned on), or set
 `purgeArchivedAfterDays` in `config.toml`. It is off by default, runs about once an
 hour, and skips workspaces with uncommitted changes or with unpushed commits in a
 nested repository (such as a submodule), unless Intent saw those commits merged in a
 pull request; CoW and Direct workspaces get the stricter check above.
+
+For broader temporary-work cleanup and disk pressure monitoring, apps with the
+**Settings → Storage** tab show current temporary disk usage, a dual-axis chart of
+available disk space (left axis) and consumption rate (right axis), and a prioritized
+list of safe-to-delete Intent-managed directories (stale OS temp files, orphaned
+staging folders, logs, per-repo caches, untracked build artifacts in idle or archived
+workspaces, and clean archived workspaces) that you can delete manually; older
+versions without that tab still apply configured `storage.*` settings in `config.toml`.
+Workspaces in active use, actual source repositories, git-tracked build directories,
+and workspaces with uncommitted or unpushed work are never included. **Proactive disk
+cleanup** (`storage.autoCleanupEnabled`) is off by default; when turned on, Intent
+deletes prioritized items automatically if available space falls below the threshold
+(default 10 GiB) or the consumption rate predicts running out within the configured
+horizon (default 4 hours), stopping once target free space (default 20 GiB) is reached.
 
 A purged workspace still shows as archived and its history stays readable.
 Unarchiving it, or sending a message, recreates it from a fresh checkout of the
@@ -2005,7 +2141,7 @@ the cache is gone, create a new workspace instead.
 
 ## Prepare new workspaces faster with a warm script
 
-<!-- Sources: packages/intentd/crates/intent-svc-runtime/src/repo_cache_upkeep.rs; packages/intentd/crates/intent-git/src/repo_cache/upkeep.rs; packages/intentd/crates/intent-core/src/settings_file.rs. -->
+<!-- Sources: packages/intentd/crates/intent-svc-runtime/src/repo_cache_upkeep.rs; packages/intentd/crates/intent-git/src/repo_cache/upkeep.rs; packages/intentd/crates/intent-core/src/settings_file.rs; packages/intentd/crates/intent-git/src/node_git/warm.rs; packages/intentd/crates/intentd/src/executor/checkout.rs. -->
 
 When you create a workspace from a GitHub or GitLab repository, Intent copies it
 from a cached clone of the repository on the computer. On a filesystem that supports
@@ -2031,6 +2167,17 @@ was purged can still be restored: Intent clones the repository cache again.
 An orchestrator and a machine that only runs agents for another Intent (node mode) do
 neither. The warm script runs unattended with the same access as the setup script, from
 whatever the repository's default branch holds.
+
+Remote machines use the script too. When the workspace's own `.intent/config.json`
+sets `cacheWarmScript`, a machine builds a warm copy of the repository in the background
+after an agent's checkout is created there, and runs the script in it. Each later new
+agent checkout on that machine (sub-agents included) gets that copy's ignored folders,
+such as `node_modules` or `target`, before its setup script runs, so setup and the first
+build are faster. The first agent on a machine still starts cold. This needs a machine
+disk that supports copy-on-write (APFS, btrfs, XFS); elsewhere, and on cloud machines that
+start new for each agent, setup runs as before. The machine builds the copy again after
+`repoCacheRefreshHours` or when the script changes, and keeps the old copy if the script
+fails. Older versions may differ.
 
 ## Home workspace status icons
 
@@ -2210,6 +2357,20 @@ host's login shell, including `CLAUDE_CODE_OAUTH_TOKEN`. Restart that host's
 daemon after changing shell exports so it reloads them; an existing daemon
 environment value takes precedence. Never paste tokens into chat.
 
+<!-- Sources: packages/intentd/crates/intent-services/src/{claude_account_models.rs,model_catalog.rs}. -->
+
+Claude Code can save a list of account models such as Fable after a full
+sign-in, and that saved list replaces its built-in entries. A
+`CLAUDE_CODE_OAUTH_TOKEN` token cannot update it, so an old saved list can hide a
+newer model (for example a new Fable version). When Claude Code uses only that
+token and the saved list is two weeks old or more, the Claude Code model picker
+shows a warning. Refreshing the model list then removes the saved list from
+Claude Code's `.claude.json`, so the picker shows Claude Code's built-in models.
+A saved list from a full sign-in in the last two weeks is kept. Older versions
+may show no warning and keep the old list; there, run `claude` on that host
+without the token (`env -u CLAUDE_CODE_OAUTH_TOKEN claude`), sign in with its login command, send
+one message, then refresh the picker.
+
 <!-- Sources: packages/intentd/crates/intent-services/src/{pi_cli.rs,agent_manager.rs,pi_mcp_wrapper.cmd}; packages/intentd/crates/intent-providers/src/config.rs. -->
 
 Pi requires the installed Pi CLI version shown in **Providers**. Intent supplies
@@ -2282,15 +2443,20 @@ If the page closed itself, its empty page shows the message and **Retry** direct
 
 ## Open daemon links in the workspace browser
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/features/navigation/link-handler.ts; src/lib/components/terminal/ScriptOutputViewer.svelte; src/lib/components/ui/tooltip/LinkTooltip.svelte; src/shared/utils/link-helpers.ts; messages/en.json. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/navigation/link-handler.ts; src/features/terminal/TerminalAdapter.ts; src/lib/components/terminal/ScriptOutputViewer.svelte; src/lib/components/ui/tooltip/LinkTooltip.svelte; src/shared/utils/link-helpers.ts; messages/en.json. -->
 
-In a workspace, clicking a `daemon.localhost` or `client.localhost` link in a chat,
-a note or script output opens it in the workspace browser, not the system browser:
-only Intent resolves these names, `daemon.localhost` to the daemon's machine and
-`client.localhost` to yours. Hovering one shows **Click to open in app**. Most
-other web links open in the system browser unless you hold **⌘** (**Ctrl** on
-Windows and Linux) while clicking. Outside a workspace, such as in Settings, these
-links open in the system browser. Older versions may differ.
+In a workspace, clicking a `daemon.localhost` or `client.localhost` link in a chat or a
+note opens it in the workspace browser, not the system browser: only Intent resolves
+these names, `daemon.localhost` to the daemon's machine and `client.localhost` to yours.
+Hovering one in chat or a note shows **Click to open in app**. Most other web links in
+chat and notes open in the system browser unless you hold **⌘** (**Ctrl** on Windows
+and Linux) while clicking. In terminals and script output, clicking any `http` or
+`https` link (including `daemon.localhost` and `localhost`) opens the link menu so you
+can choose **Open in app** (which tunnels remote-daemon dev servers), **Open in
+browser**, or **Copy link**, and holding **⌘** (**Ctrl** on Windows and Linux) opens it
+directly in the workspace browser; popped-out tab windows open links in the system
+browser. Outside a workspace, such as in Settings or a root terminal, **Open in app**
+is unavailable and direct opens use the system browser. Older versions may differ.
 
 ## View images in desktop browser popups
 
@@ -2434,6 +2600,11 @@ with a child count. Select the chevron to show or hide the children
 without opening the note; that choice is saved for the workspace. Searching shows
 the matching children of notes you have not expanded or collapsed.
 
+The Spec is the workspace's root note. Users and agents can rename it, for
+example to **Plan**; it stays the root note with its tasks, and it still cannot
+be deleted. Older versions may differ: an older daemon keeps the title **Spec**,
+and an older app can still show **Spec** in some places after a rename.
+
 With a supporting daemon, the desktop app shows a note over 500 KB truncated and
 render-only, with a banner, so the user cannot edit it there. Agents still read
 and write the full content; make large-note edits with note tools rather than
@@ -2474,12 +2645,22 @@ succeeded. Use live workspace, note, and agent tools for actual IDs, progress, a
 available actions. Never construct links from guessed IDs or claim completion from
 this static guide.
 
-Workspace file links open a file panel. HTML files (`.html` and `.htm`) open in a
-read-only preview with their inline styles and embedded images and fonts. The
-preview blocks scripts and external resources. Turn off **HTML preview** in the
-panel menu to view or edit the source. Links to a specific line open the source
-directly. Files that exceed the preview limits open in source view. Older
-versions may differ.
+Workspace file links in chat or notes—including standalone inline-code file
+paths and trailing line references such as `:100` or `#L100` when file opening
+is allowed—open a diff panel and switch the sidebar to **Changes** (keeping a
+multi-select group that already includes **Changes**) when the file has
+working-tree or workspace-branch changes, including changes in registered
+secondary git roots. While checking for changes, the clicked link shows an
+inline loading indicator until the target opens. Unchanged files,
+binary/media/PDF files, plain-folder workspaces, links to a specific line, and
+explicit file-editor actions open a file panel instead. HTML files (`.html` and
+`.htm`) opened in a file panel use a read-only preview with their inline styles
+and embedded images and fonts. The preview blocks scripts and external
+resources. Turn off **HTML preview** in the panel menu to view or edit the
+source. Links to a specific line open the source directly. Files that exceed
+the preview limits open in source view. Older versions may differ.
+
+<!-- Sources: packages/cloudlands-fe/src/store/renderer/slices/workspace-navigation/sagas/workspace-navigation-tab-saga.ts; packages/cloudlands-fe/src/store/renderer/slices/sidebar-nav/sagas/sidebar-nav-saga.ts; packages/cloudlands-fe/src/features/layout/tab-types/FileTabType.svelte; packages/cloudlands-fe/src/lib/components/markdown/MarkdownViewer.svelte; packages/cloudlands-fe/src/lib/utils/file-path-detector.ts. -->
 
 Markdown files open in a read-only preview that renders Mermaid diagrams.
 For files in the main workspace checkout, relative image paths such as
@@ -2556,7 +2737,9 @@ For a separately installed `intentd` launcher on Windows, macOS, or Linux, use
 `intentd stop` to confirm shutdown (including a supervisor still starting or recovering;
 already stopped succeeds), and `intentd restart` to replace the supervised daemon
 or start it if stopped. These commands act on the
-host where they run; stopping the daemon disconnects its clients.
+host where they run; stopping the daemon disconnects its clients. The supervisor
+restarts the daemon whenever it exits for any other reason, including a signal sent to
+the daemon alone; older versions may differ.
 
 Startup-aware launchers keep waiting while fresh startup status arrives, with a
 60-second budget for silence. Older launchers can return once the daemon is alive

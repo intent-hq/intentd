@@ -1139,43 +1139,79 @@ impl Transcript {
     }
 
     /// Where a steer may close the assistant row (PROTOCOL §5.5 "Steering a
-    /// running turn"): the blocks before the index stay in the current row,
-    /// the rest move to the next. A tool call that is still running moves to
-    /// the next row with every block after the first such call, so its later
-    /// updates patch that row. `None` when a block that would move was staged
-    /// mid-turn (its body is stored under the current id). Flushes pending
-    /// text so it belongs to the current row.
-    fn split_point(&mut self) -> Option<usize> {
+    /// running turn"): every finished block stays in the current row, in
+    /// order. A tool call that is still running moves to the next row with
+    /// its result and proposal blocks, so its later updates patch that row.
+    /// A call the provider abandoned stays open for the rest of the turn, so
+    /// moving every block after it would move the work done since then too.
+    /// `None` when a block that would move was staged mid-turn (its body is
+    /// stored under the current id). Flushes pending text so it belongs to
+    /// the current row.
+    fn split_point(&mut self) -> Option<SplitPlan> {
         self.flush_text();
-        let first_open = self
+        let mut moved: Vec<usize> = self
             .open_tool_calls
             .iter()
-            .filter_map(|id| self.tool_use_index.get(id).copied())
-            .min()
-            .unwrap_or(self.blocks.len());
-        if self.prestaged.range(first_open..).next().is_some() {
+            .flat_map(|id| {
+                [
+                    self.tool_use_index.get(id),
+                    self.tool_result_index.get(id),
+                    self.proposal_index.get(id),
+                ]
+            })
+            .flatten()
+            .copied()
+            .collect();
+        moved.sort_unstable();
+        moved.dedup();
+        if moved.iter().any(|i| self.prestaged.contains(i)) {
             return None;
         }
-        Some(first_open)
+        Some(SplitPlan {
+            moved,
+            payload_moves: Vec::new(),
+        })
     }
 
-    /// Continue the turn under `next_id` from [`split_point`](Self::split_point)
-    /// `at`: drop the blocks before it (the caller persisted them under the
-    /// returned old id) and re-stamp the moved ones `{next_id}:{index}`.
-    fn split_off_at(&mut self, at: usize, next_id: String) -> (String, Vec<Value>) {
+    /// Continue the turn under `next_id` with the blocks `plan` moves,
+    /// re-stamped `{next_id}:{index}`. Returns the old id and the finished
+    /// blocks, which keep their ids (the caller persists them under the old
+    /// id). Clears [`prestaged`](Self::prestaged) and records in `plan` where
+    /// each staged block now sits in the closed row.
+    fn split_off_at(&mut self, plan: &mut SplitPlan, next_id: String) -> (String, Vec<Value>) {
+        let moved_at: HashMap<usize, usize> = plan
+            .moved
+            .iter()
+            .enumerate()
+            .map(|(new, &old)| (old, new))
+            .collect();
+        let blocks = std::mem::take(&mut self.blocks);
+        let mut kept = Vec::with_capacity(blocks.len() - moved_at.len());
+        let mut moved = Vec::with_capacity(moved_at.len());
+        for (index, block) in blocks.into_iter().enumerate() {
+            if moved_at.contains_key(&index) {
+                moved.push(block);
+            } else {
+                if self.prestaged.contains(&index) && index != kept.len() {
+                    plan.payload_moves.push((index, kept.len()));
+                }
+                kept.push(block);
+            }
+        }
         self.prestaged.clear();
-        let moved = self.blocks.split_off(at);
-        let kept = std::mem::take(&mut self.blocks);
         let old_id = std::mem::replace(&mut self.message_id, next_id);
         for index in [
             &mut self.tool_use_index,
             &mut self.tool_result_index,
             &mut self.proposal_index,
         ] {
-            index.retain(|_, i| *i >= at);
-            for i in index.values_mut() {
-                *i -= at;
-            }
+            index.retain(|_, i| match moved_at.get(i) {
+                Some(&new) => {
+                    *i = new;
+                    true
+                }
+                None => false,
+            });
         }
         for mut block in moved {
             let id = self.block_id(self.blocks.len());
@@ -1187,10 +1223,12 @@ impl Transcript {
         (old_id, kept)
     }
 
-    /// The index state [`split_off_at`](Self::split_off_at) rewrites, so
+    /// The state [`split_off_at`](Self::split_off_at) rewrites, so
     /// [`restore_split`](Self::restore_split) can undo it exactly.
     fn split_state(&self) -> SplitState {
         SplitState {
+            message_id: self.message_id.clone(),
+            blocks: self.blocks.clone(),
             tool_use_index: self.tool_use_index.clone(),
             tool_result_index: self.tool_result_index.clone(),
             proposal_index: self.proposal_index.clone(),
@@ -1199,17 +1237,10 @@ impl Transcript {
     }
 
     /// Undo [`split_off_at`](Self::split_off_at) when the closed row could not
-    /// be stored: put `prefix` back under `old_id` and re-stamp the rest.
-    fn restore_split(&mut self, saved: SplitState, old_id: String, prefix: Vec<Value>) {
-        self.message_id = old_id;
-        let moved = std::mem::replace(&mut self.blocks, prefix);
-        for mut block in moved {
-            let id = self.block_id(self.blocks.len());
-            if let Some(obj) = block.as_object_mut() {
-                obj.insert("id".to_string(), Value::String(id));
-            }
-            self.blocks.push(block);
-        }
+    /// be stored. Nothing routes into the transcript in between.
+    fn restore_split(&mut self, saved: SplitState) {
+        self.message_id = saved.message_id;
+        self.blocks = saved.blocks;
         self.tool_use_index = saved.tool_use_index;
         self.tool_result_index = saved.tool_result_index;
         self.proposal_index = saved.proposal_index;
@@ -1219,8 +1250,8 @@ impl Transcript {
     /// [`split_point`](Self::split_point) then [`split_off_at`](Self::split_off_at).
     #[cfg(test)]
     fn split_off(&mut self, next_id: String) -> Option<(String, Vec<Value>)> {
-        let at = self.split_point()?;
-        Some(self.split_off_at(at, next_id))
+        let mut plan = self.split_point()?;
+        Some(self.split_off_at(&mut plan, next_id))
     }
 
     /// A non-consuming snapshot of the coalesced blocks AS THEY STAND mid-turn
@@ -1388,8 +1419,19 @@ struct ChunkEvent<'a> {
     media: Option<Map<String, Value>>,
 }
 
-/// [`Transcript`] index state saved across a steer split's write.
+/// Which blocks a steer split moves to the next row (indices, ascending),
+/// and how the closed row's staged bodies shift: `(old, new)` block ordinals,
+/// filled by [`Transcript::split_off_at`].
+#[derive(Debug, Default)]
+struct SplitPlan {
+    moved: Vec<usize>,
+    payload_moves: Vec<(usize, usize)>,
+}
+
+/// [`Transcript`] state saved across a steer split's write.
 struct SplitState {
+    message_id: String,
+    blocks: Vec<Value>,
     tool_use_index: HashMap<String, usize>,
     tool_result_index: HashMap<String, usize>,
     proposal_index: HashMap<String, usize>,
@@ -1403,6 +1445,8 @@ pub(crate) struct SplitPrefix {
     pub(crate) blocks: Vec<Value>,
     pub(crate) metadata: Value,
     pub(crate) created_at: String,
+    /// Staged bodies to move with their blocks: `(old, new)` ordinals.
+    pub(crate) payload_moves: Vec<(usize, usize)>,
 }
 
 #[derive(Clone)]
@@ -1623,13 +1667,118 @@ pub(crate) const ACTIVITY_THROTTLE: std::time::Duration = std::time::Duration::f
 /// writer observe the same state.
 pub(crate) type LiveTurns = Arc<Mutex<HashMap<AgentId, LiveTurn>>>;
 
-/// Per-agent latest context-window occupancy from ACP `usage_update`
-/// (intent-hq/intent#3797): latest-wins per live session, in-memory only —
-/// never a token-tally input, dropped with the session on delete and on
-/// daemon restart. Shared across [`Services`] clones so the notification
-/// writer and the `agent.get`/`agent.list` projection overlay observe the
-/// same state.
-pub(crate) type ContextUsages = Arc<Mutex<HashMap<AgentId, ContextUsage>>>;
+/// One agent's context state: the latest ACP `usage_update` occupancy
+/// (intent-hq/intent#3797) and whether its adapter advertised a `compact`
+/// command (intent-hq/intent#10787).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct AgentContextState {
+    pub(crate) usage: Option<ContextUsage>,
+    pub(crate) compactable: bool,
+    /// The agent's latest compaction (in memory only).
+    pub(crate) compaction: Option<crate::agent_manager::compaction::CompactionTracker>,
+    /// `agent:updated` rate state (§6.5): a prompt turn is running, the last
+    /// context emit, and a change held back by the in-turn rate.
+    pub(crate) turn_open: bool,
+    pub(crate) last_emit: Option<std::time::Instant>,
+    pub(crate) emit_pending: bool,
+}
+
+/// While a turn runs, at most one context `agent:updated` per agent in this
+/// window; the value current at turn end is always emitted (§6.5).
+pub(crate) const CONTEXT_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl AgentContextState {
+    /// Whether a context change may be emitted at `now`: always outside a
+    /// turn; inside one, once per [`CONTEXT_EMIT_INTERVAL`] (a held-back
+    /// change is marked pending). Records the emit.
+    pub(crate) fn take_emit(&mut self, now: std::time::Instant) -> bool {
+        if self.turn_open
+            && self
+                .last_emit
+                .is_some_and(|at| now.duration_since(at) < CONTEXT_EMIT_INTERVAL)
+        {
+            self.emit_pending = true;
+            return false;
+        }
+        self.emit_pending = false;
+        self.last_emit = Some(now);
+        true
+    }
+
+    /// Close the turn window at `now`. Returns whether a held-back change
+    /// must be emitted now (and records that emit).
+    pub(crate) fn end_turn(&mut self, now: std::time::Instant) -> bool {
+        self.turn_open = false;
+        if !self.emit_pending {
+            return false;
+        }
+        self.emit_pending = false;
+        self.last_emit = Some(now);
+        true
+    }
+}
+
+/// Closes the context-emit turn window on any exit of the prompt turn
+/// (including an aborted worker) and flushes a held-back change.
+pub(crate) struct ContextTurnGuard {
+    services: Services,
+    agent_id: AgentId,
+}
+
+impl Drop for ContextTurnGuard {
+    fn drop(&mut self) {
+        if !self.services.end_context_turn(&self.agent_id) {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let services = self.services.clone();
+        let agent_id = self.agent_id.clone();
+        drop(intent_core::spawn_daemon(async move {
+            services.emit_context_state(&agent_id).await;
+        }));
+    }
+}
+
+/// Per-agent context state, latest-wins — never a token-tally input. A
+/// write-through cache of the `agent_context_usage` table (hydrated at
+/// startup), so it survives a daemon restart. Shared across [`Services`]
+/// clones so the notification writer and the `agent.get`/`agent.list`
+/// projection overlay observe the same state.
+pub(crate) type ContextUsages = Arc<Mutex<HashMap<AgentId, AgentContextState>>>;
+
+/// `usage` with `cacheExpiresAt` / `cacheLifetimeMs` for the agent's provider
+/// and model (intent-hq/intent#10787).
+pub(crate) fn with_cache_expiry(
+    mut usage: ContextUsage,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> ContextUsage {
+    let lifetime = intent_providers::cache_lifetime(provider.unwrap_or_default(), model);
+    let lifetime_ms = u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX);
+    usage.cache_expires_at = intent_core::iso_plus_ms(&usage.updated_at, lifetime_ms);
+    usage.cache_lifetime_ms = Some(lifetime_ms);
+    usage
+}
+
+fn context_state_row(
+    agent_id: &AgentId,
+    state: &AgentContextState,
+) -> intent_store::AgentContextUsageRow {
+    intent_store::AgentContextUsageRow {
+        agent_id: agent_id.clone(),
+        usage: state
+            .usage
+            .as_ref()
+            .map(|u| intent_store::StoredContextUsage {
+                used: u.used,
+                size: u.size,
+                updated_at: u.updated_at.clone(),
+            }),
+        compactable: state.compactable,
+    }
+}
 
 /// Per-agent silent tail (ms of `session/update` silence before the prompt
 /// resolved) of the most recently ended turn (intent-hq/monorepo#2669):
@@ -1793,6 +1942,21 @@ pub(crate) type TruncationRedrives = Arc<Mutex<HashMap<AgentId, u32>>>;
 /// [`Services`] clones.
 pub(crate) type PendingTruncationRedrives = Arc<Mutex<std::collections::HashSet<AgentId>>>;
 
+/// One agent's unwatched background job reminders: the jobs
+/// (`{generation}/{asyncTaskId}`) it was already reminded about, the
+/// reminder the turn worker injects next, and whether the turn now ending is
+/// a reminder turn (it never arms another, so reminders cannot loop).
+#[derive(Debug, Default)]
+pub(crate) struct BackgroundJobReminderState {
+    reminded: HashSet<String>,
+    armed: Option<String>,
+    reminder_turn: bool,
+}
+
+/// Per-agent [`BackgroundJobReminderState`]. In-memory only: after a restart
+/// the provider and its jobs are gone. Shared across [`Services`] clones.
+pub(crate) type BackgroundJobReminders = Arc<Mutex<HashMap<AgentId, BackgroundJobReminderState>>>;
+
 /// Max consecutive suspected-truncation auto-redrives per stall episode
 /// (intent-hq/monorepo#2863): the 1st–3rd back-to-back truncated turns each
 /// get a system nudge; past the cap the turn falls through to today's
@@ -1844,6 +2008,78 @@ impl Drop for LiveTurnGuard<'_> {
 
 /// The turn's wall-clock window, stamped on every assistant row a turn
 /// persists (PROTOCOL §7.4). `ended_at` is also the row's own timestamp.
+/// The `agent:idle` `unwatchedBackgroundJobs` stamp: `[{ asyncTaskId, name? }]`.
+fn stamp_unwatched_background_jobs(data: &mut Value, jobs: &[crate::agent_workers::RunningWorker]) {
+    data["unwatchedBackgroundJobs"] = jobs
+        .iter()
+        .map(|job| {
+            let mut entry = json!({ "asyncTaskId": job.async_task_id });
+            if let Some(name) = &job.name {
+                entry["name"] = json!(name);
+            }
+            entry
+        })
+        .collect();
+}
+
+/// The `agent:idle` fields that describe the turn that just ended. Nothing
+/// can recompute them later, so the interim-skip marker stores a copy and
+/// the queue-retraction rebuild stamps it back. One serde shape writes and
+/// reads them: a field added here reaches both the live idle and its rebuild.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IdleTurnFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) finish_reason: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_response_summary: Option<String>,
+    /// Advisory truncation signal (intent-hq/monorepo#2669); present only on
+    /// a suspected-truncated turn, with `suspectedTruncated: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) silent_tail_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) suspected_truncated: Option<bool>,
+    /// A no-op harness wake (intent-hq/monorepo#3262); omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) empty_wake_response: bool,
+}
+
+impl IdleTurnFields {
+    /// Read the turn fields back out of a payload built by
+    /// [`Services::idle_payload`] (it carries `reason`). `None` for an idle
+    /// rebuilt from the session row at boot or watch registration: it knows
+    /// no turn, so a stored copy must survive it. Malformed fields read as
+    /// none.
+    pub(crate) fn from_idle_payload(data: &Value) -> Option<Self> {
+        data.get("reason")?.as_str()?;
+        Some(<Self as serde::Deserialize>::deserialize(data).unwrap_or_default())
+    }
+
+    fn stamp(&self, data: &mut Value) {
+        if let (Value::Object(target), Ok(Value::Object(fields))) =
+            (data, serde_json::to_value(self))
+        {
+            target.extend(fields);
+        }
+    }
+}
+
+/// Inputs to [`Services::idle_payload`] that differ per emit site.
+pub(crate) struct IdlePayloadInput<'a> {
+    /// `stream_complete`, `harness_wake_complete` or `queue_retraction`.
+    pub(crate) reason: &'a str,
+    pub(crate) turn: &'a IdleTurnFields,
+    /// The session row; `None` when the lookup failed (the identity and
+    /// report fields are then omitted, never an error).
+    pub(crate) session: Option<&'a intent_store::AgentSessionSummary>,
+    /// `false` drops the completion report keys (a stale-report rebuild,
+    /// monorepo#2532 Gap B).
+    pub(crate) include_report: bool,
+    /// Background jobs still unwatched after their reminder; omitted when
+    /// `None` or empty.
+    pub(crate) unwatched_jobs: Option<&'a [crate::agent_workers::RunningWorker]>,
+}
+
 fn turn_timing_metadata(started_at: &str, ended_at: &str) -> Value {
     json!({ "turnStartedAt": started_at, "turnEndedAt": ended_at })
 }
@@ -2681,40 +2917,166 @@ impl Services {
 
     /// Record the latest context-window occupancy reported by an ACP
     /// `usage_update` for `agent_id` (intent-hq/intent#3797): latest-wins,
-    /// in-memory only — never folded into token tallies. `pub(crate)` so
-    /// in-crate tests can seed the registry without driving a stream.
-    pub(crate) fn record_context_usage(&self, agent_id: &AgentId, used: u64, size: u64) {
-        if let Ok(mut usages) = self.context_usages.lock() {
-            usages.insert(
-                agent_id.clone(),
-                ContextUsage {
-                    used,
-                    size,
-                    updated_at: now_iso(),
-                },
-            );
+    /// never folded into token tallies, and written through to the store so
+    /// it survives a restart (intent-hq/intent#10787).
+    pub(crate) async fn record_context_usage(&self, agent_id: &AgentId, used: u64, size: u64) {
+        let row = {
+            let Ok(mut states) = self.context_usages.lock() else {
+                return;
+            };
+            let state = states.entry(agent_id.clone()).or_default();
+            state.usage = Some(ContextUsage {
+                used,
+                size,
+                updated_at: now_iso(),
+                cache_expires_at: None,
+                cache_lifetime_ms: None,
+            });
+            context_state_row(agent_id, state)
+        };
+        self.persist_context_state(row).await;
+        self.note_compaction_usage(agent_id, used).await;
+        self.publish_context_state(agent_id).await;
+    }
+
+    /// Record whether the agent's adapter advertised a `compact` command in
+    /// its latest ACP `available_commands_update` (intent-hq/intent#10787).
+    /// Writes only on a change.
+    pub(crate) async fn record_compact_command(&self, agent_id: &AgentId, compactable: bool) {
+        let row = {
+            let Ok(mut states) = self.context_usages.lock() else {
+                return;
+            };
+            let state = states.entry(agent_id.clone()).or_default();
+            if state.compactable == compactable {
+                return;
+            }
+            state.compactable = compactable;
+            context_state_row(agent_id, state)
+        };
+        self.persist_context_state(row).await;
+        self.publish_context_state(agent_id).await;
+    }
+
+    async fn persist_context_state(&self, row: intent_store::AgentContextUsageRow) {
+        if let Err(e) = self.store.upsert_agent_context_usage(&row).await {
+            tracing::debug!(agent = %row.agent_id, error = %e, "persist context usage failed");
         }
     }
 
-    /// The latest recorded context-window occupancy for `agent_id`, or `None`
-    /// when no live `usage_update` has reported one (fresh session, daemon
-    /// restart). Read by the `AgentLite` service projection overlay.
+    /// Load every persisted context state into the registry (daemon
+    /// startup). Returns the number of agents loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error when the read fails.
+    pub async fn hydrate_context_usages(&self) -> Result<usize> {
+        let rows = self.store.list_agent_context_usages().await?;
+        let count = rows.len();
+        if let Ok(mut states) = self.context_usages.lock() {
+            for row in rows {
+                states.insert(
+                    row.agent_id,
+                    AgentContextState {
+                        usage: row.usage.map(|u| ContextUsage {
+                            used: u.used,
+                            size: u.size,
+                            updated_at: u.updated_at,
+                            cache_expires_at: None,
+                            cache_lifetime_ms: None,
+                        }),
+                        compactable: row.compactable,
+                        ..AgentContextState::default()
+                    },
+                );
+            }
+        }
+        Ok(count)
+    }
+
+    /// The latest recorded context-window occupancy for `agent_id`, without
+    /// the cache expiry (see [`with_cache_expiry`]), or `None` when no
+    /// report exists. Read by the `AgentLite` service projection overlay.
     pub(crate) fn context_usage_for(&self, agent_id: &AgentId) -> Option<ContextUsage> {
         self.context_usages
             .lock()
             .ok()
-            .and_then(|usages| usages.get(agent_id).cloned())
+            .and_then(|states| states.get(agent_id).and_then(|s| s.usage.clone()))
     }
 
-    /// Drop an agent's recorded context occupancy (registry hygiene, mirrors
-    /// the other per-agent in-memory maps): called on agent delete, session
-    /// recreate (CAS winner only — the old session's report is stale), and
-    /// the vanished-session cleanup sweep, so the map never leaks entries or
-    /// serves a snapshot for a session that no longer exists.
+    /// Whether the agent's adapter advertised a `compact` command.
+    pub(crate) fn compactable_for(&self, agent_id: &AgentId) -> bool {
+        self.context_usages
+            .lock()
+            .ok()
+            .is_some_and(|states| states.get(agent_id).is_some_and(|s| s.compactable))
+    }
+
+    /// Drop an agent's in-memory context state (registry hygiene, mirrors
+    /// the other per-agent in-memory maps): called on agent delete and the
+    /// vanished-session cleanup sweep, whose session-row delete cascades the
+    /// persisted row.
     pub(crate) fn clear_context_usage(&self, agent_id: &AgentId) {
-        if let Ok(mut usages) = self.context_usages.lock() {
-            usages.remove(agent_id);
+        if let Ok(mut states) = self.context_usages.lock() {
+            states.remove(agent_id);
         }
+    }
+
+    /// Drop an agent's context state, in memory and in the store: a session
+    /// recreate that starts a fresh provider context (intent-hq/intent#10787).
+    pub(crate) async fn reset_context_usage(&self, agent_id: &AgentId) {
+        // A compaction tracked for this agent outlives the reset: its turn
+        // still settles its notice row.
+        let compaction = self
+            .context_usages
+            .lock()
+            .ok()
+            .and_then(|mut states| states.get_mut(agent_id).and_then(|s| s.compaction.take()));
+        self.clear_context_usage(agent_id);
+        if let Some(compaction) = compaction {
+            if let Ok(mut states) = self.context_usages.lock() {
+                states.entry(agent_id.clone()).or_default().compaction = Some(compaction);
+            }
+        }
+        if let Err(e) = self.store.delete_agent_context_usage(agent_id).await {
+            tracing::debug!(agent = %agent_id, error = %e, "clear persisted context usage failed");
+        }
+        self.publish_context_state(agent_id).await;
+    }
+
+    /// Open the agent's context-emit turn window (a prompt turn starts).
+    pub(crate) fn begin_context_turn(&self, agent_id: &AgentId) -> ContextTurnGuard {
+        if let Ok(mut states) = self.context_usages.lock() {
+            states.entry(agent_id.clone()).or_default().turn_open = true;
+        }
+        ContextTurnGuard {
+            services: self.clone(),
+            agent_id: agent_id.clone(),
+        }
+    }
+
+    /// Close the window. Returns whether a held-back change must be emitted
+    /// now (and marks it emitted).
+    pub(crate) fn end_context_turn(&self, agent_id: &AgentId) -> bool {
+        let Ok(mut states) = self.context_usages.lock() else {
+            return false;
+        };
+        states
+            .get_mut(agent_id)
+            .is_some_and(|state| state.end_turn(std::time::Instant::now()))
+    }
+
+    /// Whether a context change may be emitted now: always outside a turn;
+    /// inside one, once per [`CONTEXT_EMIT_INTERVAL`] (a held-back change is
+    /// emitted when the turn ends). Records the emit.
+    pub(crate) fn context_emit_due(&self, agent_id: &AgentId) -> bool {
+        let Ok(mut states) = self.context_usages.lock() else {
+            return true;
+        };
+        states
+            .entry(agent_id.clone())
+            .or_default()
+            .take_emit(std::time::Instant::now())
     }
 
     /// Record the just-ended turn's silent tail (intent-hq/monorepo#2669) —
@@ -2802,6 +3164,142 @@ impl Services {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(agent_id)
+    }
+
+    /// The provider background jobs `agent_id` leaves running at turn end
+    /// with nothing set to wake it, with their worker generation. `None`
+    /// unless the agent is delegated, has not reported, its task (if any) is
+    /// still open, and it has no wait that wakes it
+    /// ([`WaitPolicy::BackgroundJobReminder`](crate::waiting_reasons::WaitPolicy)).
+    /// Store failures fail closed (`None`): a reminder is a turn the agent
+    /// did not ask for.
+    pub(crate) async fn unwatched_background_jobs(
+        &self,
+        agent_id: &AgentId,
+    ) -> Option<(String, Vec<crate::agent_workers::RunningWorker>)> {
+        use crate::waiting_reasons::{WaitPolicy, WaitingProbe};
+        let (generation, jobs) = self.agent_workers().running_workers(agent_id)?;
+        if jobs.is_empty() {
+            return None;
+        }
+        let session = self.store.get_agent_session_summary(agent_id).await.ok()?;
+        if session.parent_agent_id.is_none()
+            || session
+                .completion_report
+                .as_deref()
+                .is_some_and(|r| !r.is_empty())
+        {
+            return None;
+        }
+        if let Some(task_note_id) = session.task_note_id.as_ref() {
+            let note = self
+                .store
+                .get_note(&session.workspace_id, task_note_id)
+                .await
+                .ok()?;
+            if note.metadata.task.as_ref().is_some_and(|t| {
+                matches!(
+                    t.status,
+                    intent_core::TaskStatus::Complete
+                        | intent_core::TaskStatus::Cancelled
+                        | intent_core::TaskStatus::ReviewRequired
+                )
+            }) {
+                return None;
+            }
+        }
+        if self
+            .agent_waiting_reasons(
+                WaitingProbe::session(&session),
+                WaitPolicy::BackgroundJobReminder,
+            )
+            .await
+            .is_waiting()
+        {
+            return None;
+        }
+        Some((generation, jobs))
+    }
+
+    /// Arm the reminder turn for `jobs` when any of them was not reminded
+    /// before; `false` when every job already was (each job is reminded
+    /// once) or `reminder_turn` (the turn ending is itself a reminder turn:
+    /// an agent that answers a reminder by starting another job is not
+    /// reminded again). Jobs that stopped running are forgotten.
+    pub(crate) fn arm_background_job_reminder(
+        &self,
+        agent_id: &AgentId,
+        generation: &str,
+        jobs: &[crate::agent_workers::RunningWorker],
+        reminder_turn: bool,
+    ) -> bool {
+        let keys: HashSet<String> = jobs
+            .iter()
+            .map(|j| format!("{generation}/{}", j.async_task_id))
+            .collect();
+        let mut map = self
+            .background_job_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = map.entry(agent_id.clone()).or_default();
+        state.reminded.retain(|k| keys.contains(k));
+        if reminder_turn || keys.is_subset(&state.reminded) {
+            state.reminded.extend(keys);
+            return false;
+        }
+        let labels: Vec<(&str, Option<&str>)> = jobs
+            .iter()
+            .map(|j| (j.async_task_id.as_str(), j.name.as_deref()))
+            .collect();
+        let Some(reminder) = crate::harness::latest().background_job_reminder(&labels) else {
+            return false;
+        };
+        state.reminded.extend(keys);
+        state.armed = Some(reminder);
+        true
+    }
+
+    /// Take the armed reminder turn for `agent_id`, if any, and clear the
+    /// reminder-turn marker. Worker-abort paths also call this to discard
+    /// stale reminder state.
+    pub(crate) fn take_background_job_reminder(&self, agent_id: &AgentId) -> Option<String> {
+        self.background_job_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(agent_id)
+            .and_then(|state| {
+                state.reminder_turn = false;
+                state.armed.take()
+            })
+    }
+
+    /// Whether the turn now ending is a reminder turn; clears the marker, so
+    /// it never outlives that turn.
+    pub(crate) fn take_background_job_reminder_turn(&self, agent_id: &AgentId) -> bool {
+        self.background_job_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(agent_id)
+            .is_some_and(|state| std::mem::take(&mut state.reminder_turn))
+    }
+
+    /// Record that the turn worker is injecting a reminder turn: that turn's
+    /// end never arms another reminder.
+    pub(crate) fn mark_background_job_reminder_turn(&self, agent_id: &AgentId) {
+        self.background_job_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(agent_id.clone())
+            .or_default()
+            .reminder_turn = true;
+    }
+
+    /// Drop a deleted agent's reminder state.
+    pub(crate) fn forget_background_job_reminders(&self, agent_id: &AgentId) {
+        self.background_job_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent_id);
     }
 
     /// The intent-hq/monorepo#2863 auto-redrive eligibility predicate: the
@@ -3862,7 +4360,7 @@ impl Services {
         // Preserve the winner's usage, effective model and effort metadata.
         let (modes, thought_level, filled_model) = if canonical == resp.session_id.0.as_ref() {
             if replacing {
-                self.clear_context_usage(&stored.id);
+                self.reset_context_usage(&stored.id).await;
             }
             Box::pin(self.bind_profile_native_session(&stored)).await;
             self.persist_effective_model(
@@ -4281,11 +4779,18 @@ impl Services {
         notifications: &mut mpsc::UnboundedReceiver<IncomingNotification>,
         agent_id: &AgentId,
         workspace_id: Option<&WorkspaceId>,
-    ) {
+    ) -> Option<bool> {
         use tokio::time::{timeout, Duration, Instant};
         const SETTLE: Duration = Duration::from_millis(50);
         const CAP: Duration = Duration::from_millis(500);
-        let log_notice = |note: IncomingNotification| {
+        // The adapter's command list is live state, not replay: keep the
+        // latest compact advertisement for the caller (intent-hq/intent#10787).
+        let mut compact = None;
+        let mut log_notice = |note: IncomingNotification| {
+            if let Some(advertised) = session::advertised_compact_command(&note) {
+                compact = Some(advertised);
+                return;
+            }
             // Notices are live diagnostics, never replayed conversation. Avoid
             // parsing/accumulating the discarded historical text and tool payloads.
             if note.params["update"]["sessionUpdate"] == "notice" {
@@ -4314,6 +4819,7 @@ impl Services {
                                                      // quiet for the settle window → done
             }
         }
+        compact
     }
 
     /// Drive a `session/prompt` turn: stream `session/update`s onto the bus and
@@ -4372,6 +4878,14 @@ impl Services {
         // first-turn context. Persisted originals and local capture are untouched.
         let prompt = prompt.into_blocks();
         let required = local.as_ref().is_some_and(|input| input.required.is_some());
+        // An `agent.compact` turn (intent-hq/intent#10787) is not a
+        // completion: it persists no assistant row, never parks the agent in
+        // Error, and emits no `agent:idle` / `agent:failed`. Its notice row
+        // is the transcript record; the worker settles it.
+        let compaction = self.compaction_running(agent_id);
+        // Context `agent:updated` emits are rate-limited while this turn
+        // runs; the guard emits the value current at its end (§6.5).
+        let _context_turn = self.begin_context_turn(agent_id);
         // Mint the assistant message id at turn START (CS-0 D1) so streaming
         // block ids `{messageId}:{index}` match the blocks ultimately persisted.
         let message_id = Uuid::now_v7().to_string();
@@ -4799,6 +5313,12 @@ impl Services {
                 _ => break attempt_result,
             }
         };
+        // Streamed output also proves the provider holds the prompt.
+        if result.is_ok() || any_update_received {
+            if let Some(captured) = local.as_ref().and_then(|input| input.captured.as_ref()) {
+                captured.guidance_delivered();
+            }
+        }
         // Drain updates buffered before the prompt response resolved. Each
         // drained note is streamed activity that arrived BEFORE the prompt
         // settled (`prompt_fut` can win the `select!` while updates sit
@@ -5064,6 +5584,7 @@ impl Services {
         // episode is over.
         let mut truncation_terminal_outcome = "suspected_truncated_ineligible";
         let truncation_redrive = if suspected_truncated
+            && !compaction
             && !questions_persisted
             && !self.has_ready_to_send(agent_id)
             && self.truncation_redrive_eligible(agent_id).await
@@ -5096,6 +5617,29 @@ impl Services {
             }
             false
         };
+        // Unwatched background jobs: a delegated agent that ends its turn
+        // while a provider background job runs, with nothing set to wake it,
+        // sits idle until someone notices. The first time for each job the
+        // idle is held back and the turn worker injects a reminder turn; once
+        // every job was reminded, the idle carries `unwatchedBackgroundJobs`
+        // so the parent's wake flags the stall. A monitor-wake turn
+        // (`required`) has no worker to inject the reminder, so it only
+        // stamps. The reminder-turn marker is consumed on every turn end.
+        let reminder_turn = self.take_background_job_reminder_turn(agent_id);
+        let unwatched_jobs = if matches!(&result, Ok(stop) if *stop != StopReason::Cancelled)
+            && !compaction
+            && !truncation_redrive
+            && !questions_persisted
+            && !self.has_ready_to_send(agent_id)
+        {
+            self.unwatched_background_jobs(agent_id).await
+        } else {
+            None
+        };
+        let background_job_reminder = !required
+            && unwatched_jobs.as_ref().is_some_and(|(generation, jobs)| {
+                self.arm_background_job_reminder(agent_id, generation, jobs, reminder_turn)
+            });
         // Abnormal finish reason (PROTOCOL §7): a turn that resolved with a
         // non-`end_turn` stop reason (`refusal`, `max_tokens`,
         // `max_turn_requests`, …) is durably tagged on the assistant row so
@@ -5110,7 +5654,10 @@ impl Services {
             .ok()
             .map(|stop| serde_json::to_value(stop).unwrap_or(Value::Null))
             .filter(|v| !matches!(v.as_str(), Some("end_turn" | "stream_complete") | None));
-        if !spurious_cancel && (!blocks.is_empty() || abnormal_finish_reason.is_some()) {
+        if !compaction
+            && !spurious_cancel
+            && (!blocks.is_empty() || abnormal_finish_reason.is_some())
+        {
             let ended_at = now_iso();
             let mut row_metadata = turn_timing_metadata(&turn_started_at, &ended_at);
             if let Some(reason) = &abnormal_finish_reason {
@@ -5541,28 +6088,33 @@ impl Services {
         // redrives the same user message on the backup. Output this attempt
         // already persisted stays in the transcript. Only a worker-armed turn
         // can fail over, and the chain is bounded per user turn.
-        let quota_outcome = if prompt_quota_failure && prompt_actionable_error.is_none() {
-            self.try_quota_failover(
-                workspace_id,
-                agent_id,
-                prompt_quota_provider.as_deref(),
-                &result
-                    .as_ref()
-                    .err()
-                    .map(ToString::to_string)
-                    .unwrap_or_default(),
-            )
-            .await
-        } else {
-            crate::quota_failover::QuotaFailoverOutcome::Terminal
-        };
+        let quota_outcome =
+            if !compaction && prompt_quota_failure && prompt_actionable_error.is_none() {
+                self.try_quota_failover(
+                    workspace_id,
+                    agent_id,
+                    prompt_quota_provider.as_deref(),
+                    &result
+                        .as_ref()
+                        .err()
+                        .map(ToString::to_string)
+                        .unwrap_or_default(),
+                )
+                .await
+            } else {
+                crate::quota_failover::QuotaFailoverOutcome::Terminal
+            };
         let quota_failover = quota_outcome.switched();
         // A remote agent whose backups cannot run on its machine fails with
         // the actionable message instead of the raw quota error.
         let prompt_actionable_error =
             prompt_actionable_error.or_else(|| quota_outcome.into_refusal());
         if let Err(e) = &result {
-            if !pre_output_transport_failure && !prompt_idle_timeout && !quota_failover {
+            if !compaction
+                && !pre_output_transport_failure
+                && !prompt_idle_timeout
+                && !quota_failover
+            {
                 let fallback = Error::Internal(format!("session/prompt failed: {e}"));
                 let wrapped = prompt_actionable_error.as_ref().unwrap_or(&fallback);
                 if !crate::agent_manager::prompt_cancellation_error(wrapped) {
@@ -5605,6 +6157,8 @@ impl Services {
                 "suspected_truncated_redrive"
             } else if suspected_truncated {
                 truncation_terminal_outcome
+            } else if background_job_reminder {
+                "background_job_reminder"
             } else {
                 "complete"
             };
@@ -5669,11 +6223,29 @@ impl Services {
             self.clear_daemon_stall_blocker_after_success(workspace_id, agent_id)
                 .await;
         }
+        // The context value current at turn end reaches clients before the
+        // turn's terminal events (§6.5); the guard then has nothing left.
+        if self.end_context_turn(agent_id) {
+            self.emit_context_state(agent_id).await;
+        }
         match &result {
+            _ if compaction => {
+                tracing::debug!(
+                    agent = %agent_id,
+                    ok = result.is_ok(),
+                    "agent:idle / agent:failed suppressed — compaction turn (intent#10787)",
+                );
+            }
             Ok(_) if truncation_redrive => {
                 tracing::debug!(
                     agent = %agent_id,
                     "agent:idle suppressed — truncation auto-redrive armed (monorepo#2863)",
+                );
+            }
+            Ok(_) if background_job_reminder => {
+                tracing::info!(
+                    agent = %agent_id,
+                    "agent:idle suppressed — reminding the agent of its unwatched background jobs",
                 );
             }
             Ok(stop_reason) if !self.has_ready_to_send(agent_id) => {
@@ -5694,73 +6266,33 @@ impl Services {
                 // and then the idle — never a "quiet idle" that later grows
                 // an attention card.
                 self.flush_deferred_attention(agent_id, workspace_id).await;
-                let mut data = json!({
-                    "agentId": agent_id.0,
-                    "reason": "stream_complete",
-                    "finishReason": stop_reason,
-                    "status": "idle",
-                });
-                if let Some(summary) = last_response_summary {
-                    data["lastResponseSummary"] = Value::String(summary);
-                }
                 // Suspicious bare `end_turn` after a sustained silent tail
-                // (intent-hq/monorepo#2669): additive advisory fields —
-                // `silentTailMs` (the measured gap) + `suspectedTruncated:
-                // true` — omitted entirely on healthy turns (absent, never
-                // `false`), so subscribers get a machine-readable truncation
-                // signal without any change to the normal payload.
-                if suspected_truncated {
-                    data["silentTailMs"] = json!(silent_tail_ms);
-                    data["suspectedTruncated"] = json!(true);
-                }
-                // DELIV-1: enrich the idle payload with `agentName` (so
-                // subscribers don't fall back to a generic "Agent" label)
-                // and — when the child persisted one via `agent.reportToParent`
-                // — the completion report, emitted under both
-                // `completionReport` (canonical) and `report` (back-compat).
-                // `isBackground` rides along so subscribers (e.g. iOS
-                // notifications) can branch on the session's background flag
-                // without a follow-up read. The lookup is a single indexed row
-                // read per idle event; a store error is swallowed and the
-                // event still fires with the base payload.
-                if let Ok(session) = self.store.get_agent_session_summary(agent_id).await {
-                    data["agentName"] = Value::String(session.name.clone());
-                    data["isBackground"] = Value::Bool(session.is_background);
-                    // Mute hint: present only when true (absent ≠ false, like
-                    // `workspaceArchived`) so notification clients stay quiet
-                    // for a muted agent without a follow-up read.
-                    if session.notifications_muted {
-                        data["notificationsMuted"] = Value::Bool(true);
-                    }
-                    if let Some(report) = session.completion_report.clone() {
-                        data["completionReport"] = Value::String(report.clone());
-                        data["report"] = Value::String(report);
-                    }
-                }
-                // `isWaitingForOtherAgents` is computed at emit time from the
-                // idle agent's pending completion watches (same derivation as
-                // the `AgentLite` flag) so notification clients can suppress
-                // alerts snapshot-consistently — a follow-up `agent.list`
-                // read can race the child's completion consuming the watch.
-                data["isWaitingForOtherAgents"] =
-                    Value::Bool(!self.waiting_watches_for_parent(agent_id).is_empty());
-                // Idle-visibility: an idle agent still owning active
-                // (scheduled/running) background hooks is waiting, not
-                // stalled — stamp `waitingOnHooks` (omitted when none) so
-                // subscribers and the completion-watch wake can surface it.
-                self.ports
-                    .runtime()
-                    .annotate_waiting_on_hooks(self, agent_id, &mut data)
-                    .await;
-                // Idle-visibility (unified external-wait, mirrors the hook
-                // stamp above): same `waitingOnPrMonitors` stamp for active
-                // PR monitors (omitted when none).
-                self.annotate_waiting_on_pr_monitors(agent_id, &mut data)
-                    .await;
-                // Archived-workspace suppression hint: stamp
-                // `workspaceArchived: true` (omitted when not archived) so
-                // notification clients stay quiet for parked workspaces.
-                self.annotate_workspace_archived(workspace_id, &mut data)
+                // (intent-hq/monorepo#2669): `silentTailMs` +
+                // `suspectedTruncated: true`, omitted on healthy turns.
+                let turn = IdleTurnFields {
+                    finish_reason: serde_json::to_value(stop_reason).ok(),
+                    last_response_summary,
+                    silent_tail_ms: suspected_truncated.then_some(silent_tail_ms),
+                    suspected_truncated: suspected_truncated.then_some(true),
+                    empty_wake_response: false,
+                };
+                // A store error is swallowed: the event still fires with the
+                // base payload.
+                let session = self.store.get_agent_session_summary(agent_id).await.ok();
+                let data = self
+                    .idle_payload(
+                        agent_id,
+                        workspace_id,
+                        IdlePayloadInput {
+                            reason: "stream_complete",
+                            turn: &turn,
+                            session: session.as_ref(),
+                            include_report: true,
+                            unwatched_jobs: unwatched_jobs
+                                .as_ref()
+                                .map(|(_, jobs)| jobs.as_slice()),
+                        },
+                    )
                     .await;
                 // DURABLE-BEFORE-OBSERVABLE: record delegation-group completion
                 // BEFORE publishing the idle event so the persisted state is
@@ -6519,6 +7051,63 @@ impl Services {
         false
     }
 
+    /// Build an `agent:idle` payload. Every idle site uses this: the prompt
+    /// turn end, the harness-wake turn end, and the queue-retraction rebuild
+    /// (`redeliver_completion_after_queue_mutation`), so their payloads
+    /// cannot drift apart.
+    pub(crate) async fn idle_payload(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        input: IdlePayloadInput<'_>,
+    ) -> Value {
+        let mut data = json!({
+            "agentId": agent_id.0,
+            "reason": input.reason,
+            "status": "idle",
+        });
+        input.turn.stamp(&mut data);
+        if let Some(jobs) = input.unwatched_jobs {
+            stamp_unwatched_background_jobs(&mut data, jobs);
+        }
+        // DELIV-1: `agentName` so subscribers never fall back to a generic
+        // label, `isBackground` for notification branching, and the
+        // `agent.reportToParent` report under `completionReport` (canonical)
+        // and `report` (back-compat).
+        if let Some(session) = input.session {
+            data["agentName"] = Value::String(session.name.clone());
+            data["isBackground"] = Value::Bool(session.is_background);
+            // Present only when true (absent ≠ false), like
+            // `workspaceArchived`.
+            if session.notifications_muted {
+                data["notificationsMuted"] = Value::Bool(true);
+            }
+            if input.include_report {
+                if let Some(report) = session.completion_report.clone() {
+                    data["completionReport"] = Value::String(report.clone());
+                    data["report"] = Value::String(report);
+                }
+            }
+        }
+        // Computed at emit time from the agent's pending completion watches
+        // (same derivation as the `AgentLite` flag): a follow-up
+        // `agent.list` read can race the child's completion consuming the
+        // watch.
+        data["isWaitingForOtherAgents"] =
+            Value::Bool(!self.waiting_watches_for_parent(agent_id).is_empty());
+        // Idle-visibility: an idle agent that still owns active hooks or PR
+        // monitors is waiting, not stalled (each stamp omitted when none).
+        self.ports
+            .runtime()
+            .annotate_waiting_on_hooks(self, agent_id, &mut data)
+            .await;
+        self.annotate_waiting_on_pr_monitors(agent_id, &mut data)
+            .await;
+        self.annotate_workspace_archived(workspace_id, &mut data)
+            .await;
+        data
+    }
+
     /// Emit the `agent:idle` lifecycle signal for a finished harness-wake turn
     /// (monorepo#855), honoring the same ready-to-send suppression as a prompt
     /// turn's idle emit. `reason: "harness_wake_complete"` distinguishes it
@@ -6543,43 +7132,23 @@ impl Services {
         // Surface an attention request the wake turn raised mid-flight before
         // the idle emit (same ordering as the prompt-turn idle).
         self.flush_deferred_attention(agent_id, workspace_id).await;
-        let mut data = json!({
-            "agentId": agent_id.0,
-            "reason": "harness_wake_complete",
-            "status": "idle",
-        });
-        if empty_wake_response {
-            data["emptyWakeResponse"] = Value::Bool(true);
-        }
-        if let Ok(session) = self.store.get_agent_session_summary(agent_id).await {
-            data["agentName"] = Value::String(session.name.clone());
-            data["isBackground"] = Value::Bool(session.is_background);
-            if session.notifications_muted {
-                data["notificationsMuted"] = Value::Bool(true);
-            }
-            if let Some(report) = session.completion_report.clone() {
-                data["completionReport"] = Value::String(report.clone());
-                data["report"] = Value::String(report);
-            }
-        }
-        // Same emit-time waiting flag as the prompt-turn idle (see
-        // `run_prompt_turn`) so wake-turn subscribers get the identical signal.
-        data["isWaitingForOtherAgents"] =
-            Value::Bool(!self.waiting_watches_for_parent(agent_id).is_empty());
-        // Idle-visibility: same `waitingOnHooks` stamp as the prompt-turn
-        // idle (omitted when the agent owns no active hook).
-        self.ports
-            .runtime()
-            .annotate_waiting_on_hooks(self, agent_id, &mut data)
-            .await;
-        // Idle-visibility (unified external-wait): same `waitingOnPrMonitors`
-        // stamp as the prompt-turn idle (omitted when the agent owns no
-        // active monitor).
-        self.annotate_waiting_on_pr_monitors(agent_id, &mut data)
-            .await;
-        // Same archived-workspace suppression hint as the prompt-turn idle
-        // (omitted when the workspace is not archived).
-        self.annotate_workspace_archived(workspace_id, &mut data)
+        let session = self.store.get_agent_session_summary(agent_id).await.ok();
+        let turn = IdleTurnFields {
+            empty_wake_response,
+            ..IdleTurnFields::default()
+        };
+        let data = self
+            .idle_payload(
+                agent_id,
+                workspace_id,
+                IdlePayloadInput {
+                    reason: "harness_wake_complete",
+                    turn: &turn,
+                    session: session.as_ref(),
+                    include_report: true,
+                    unwatched_jobs: None,
+                },
+            )
             .await;
         self.record_group_completion_pre_publish(workspace_id, agent_id, &data)
             .await;
@@ -7032,7 +7601,7 @@ impl Services {
     /// steered user row is persisted after this returns, so it sits between
     /// the two rows in every read. Returns whether the turn split; it stays
     /// whole (nothing lost) when an interrupt flush already owns the live
-    /// slot, a staged block would move, or the row cannot be stored. The
+    /// slot, a running call's block was staged, or the row cannot be stored. The
     /// slot moves to the continued row before the write and keeps the closed
     /// row as a pending prefix, so an interrupt in between stores both.
     async fn split_steered_segment(
@@ -7045,14 +7614,15 @@ impl Services {
     ) -> bool {
         self.publish_held_text(workspace_id, agent_id, transcript)
             .await;
-        let Some(at) = transcript.split_point() else {
+        let Some(mut plan) = transcript.split_point() else {
             tracing::debug!(agent = %agent_id, "steer: a staged block would move; the turn keeps one assistant row");
             return false;
         };
         let split_at = now_iso();
         let next_id = Uuid::now_v7().to_string();
         let saved = transcript.split_state();
-        let (message_id, blocks) = transcript.split_off_at(at, next_id.clone());
+        let (message_id, blocks) = transcript.split_off_at(&mut plan, next_id.clone());
+        let payload_moves = plan.payload_moves;
         let metadata = turn_timing_metadata(segment_started_at, &split_at);
         // Hand the live slot to the continued row BEFORE the write, with the
         // closed row as its pending prefix: a Stop that aborts this worker at
@@ -7075,11 +7645,12 @@ impl Services {
                 blocks: blocks.clone(),
                 metadata: metadata.clone(),
                 created_at: split_at.clone(),
+                payload_moves: payload_moves.clone(),
             });
             true
         });
         if !handed_over {
-            transcript.restore_split(saved, message_id, blocks);
+            transcript.restore_split(saved);
             return false;
         }
         let message = if blocks.is_empty() {
@@ -7087,13 +7658,13 @@ impl Services {
         } else {
             match self
                 .store
-                .append_agent_message_prestaged(
+                .append_split_agent_message(
                     agent_id,
                     &message_id,
-                    "assistant",
                     &Value::Array(blocks.clone()),
                     Some(&metadata),
                     &split_at,
+                    &payload_moves,
                 )
                 .await
             {
@@ -7101,7 +7672,7 @@ impl Services {
                 Err(e) => {
                     tracing::warn!(agent = %agent_id, message_id = %message_id, error = %e, "steer: failed to persist the output before the steer; the turn keeps one assistant row");
                     let started_at = segment_started_at.clone();
-                    transcript.restore_split(saved, message_id.clone(), blocks);
+                    transcript.restore_split(saved);
                     if let Ok(mut slots) = self.live_turns.lock() {
                         if let Some(slot) = slots.get_mut(agent_id) {
                             if !slot.flush_pending {
@@ -7157,13 +7728,13 @@ impl Services {
     async fn store_split_prefix(&self, agent_id: &AgentId, prefix: SplitPrefix) -> bool {
         match self
             .store
-            .append_agent_message_prestaged(
+            .append_split_agent_message(
                 agent_id,
                 &prefix.message_id,
-                "assistant",
                 &Value::Array(prefix.blocks),
                 Some(&prefix.metadata),
                 &prefix.created_at,
+                &prefix.payload_moves,
             )
             .await
         {
@@ -7330,6 +7901,11 @@ impl Services {
         workspace_id: &WorkspaceId,
         transcript: &mut Transcript,
     ) -> bool {
+        if let Some(compactable) = session::advertised_compact_command(note) {
+            self.record_compact_command(agent_id, compactable).await;
+            return false;
+        }
+        self.observe_compaction_update(agent_id, &note.params["update"]);
         let Some(mut mapped) =
             session::map_notification_with_callback_routes(note, &transcript.callback_routes)
         else {
@@ -7448,7 +8024,8 @@ impl Services {
                 // latest-wins in the in-memory per-agent registry — a signal
                 // for the `contextUsage` read overlay, NEVER folded into the
                 // token tallies.
-                self.record_context_usage(agent_id, usage.used, usage.size);
+                self.record_context_usage(agent_id, usage.used, usage.size)
+                    .await;
                 // §5.23: cumulative per ACP session, so the latest report
                 // wins. Recorded on the transcript and persisted with the
                 // turn's token snapshot; it materializes no transcript

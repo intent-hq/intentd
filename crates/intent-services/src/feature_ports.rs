@@ -994,6 +994,16 @@ pub trait RuntimePort: Send + Sync + 'static {
         workspace_id: &'a WorkspaceId,
     ) -> BoxFuture<'a, Box<dyn ScriptsClosing>>;
 
+    /// Atomically refuse new script launches for `workspace_id` if no script
+    /// (command, service, or remote machine run) is currently live or admitted.
+    /// Returns `None` without stopping anything when a script is active;
+    /// dropping the returned guard reopens launches.
+    fn try_guard_workspace_no_running_scripts<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, Option<Box<dyn ScriptsClosing>>>;
+
     // Daemon and workspace lifecycle entry points core reaches the runtime
     // through (boot hydration, shutdown, workspace delete / archive, the
     // host execution context, and agents' ACP terminal host). Each behaves
@@ -1025,6 +1035,10 @@ pub trait RuntimePort: Send + Sync + 'static {
 
     /// Whether `workspace_id` has a command-mode script run in flight.
     fn workspace_scripts_running(&self, svc: &Services, workspace_id: &WorkspaceId) -> bool;
+
+    /// Whether `workspace_id` has any live or admitted script (command,
+    /// service, or remote machine run).
+    fn workspace_any_script_running(&self, svc: &Services, workspace_id: &WorkspaceId) -> bool;
 
     /// Stop every managed script and kill every PTY session for daemon
     /// shutdown; resolves to `(scripts_stopped, ptys_killed)`.
@@ -1063,14 +1077,21 @@ pub trait RuntimePort: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<HostExecutionContext>>;
 
     /// The ACP terminal host an agent session's provider drives: PTY
-    /// terminals on the shared host, spawned through a shell when
-    /// `terminal_requires_shell`, defaulting to `session_cwd`.
+    /// terminals on the shared host, scoped to `agent_id`, spawned through a
+    /// shell when `terminal_requires_shell`, defaulting to `session_cwd`.
     fn agent_terminal_host(
         &self,
         svc: &Services,
+        agent_id: &AgentId,
         terminal_requires_shell: bool,
         session_cwd: Option<PathBuf>,
     ) -> Arc<dyn intent_acp::TerminalHost>;
+}
+
+/// Deterministic `PtyHost` scope for ACP terminals spawned by `agent_id`.
+#[must_use]
+pub fn agent_terminal_scope(agent_id: &AgentId) -> String {
+    format!("agent:{}", agent_id.0)
 }
 
 /// A workspace's script closing mark ([`RuntimePort::close_workspace_scripts`]):
@@ -2750,6 +2771,14 @@ impl RuntimePort for UnavailableRuntime {
         Box::pin(async { Box::new(NoScriptsClosing) as Box<dyn ScriptsClosing> })
     }
 
+    fn try_guard_workspace_no_running_scripts<'a>(
+        &'a self,
+        _svc: &'a Services,
+        _workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, Option<Box<dyn ScriptsClosing>>> {
+        Box::pin(async { Some(Box::new(NoScriptsClosing) as Box<dyn ScriptsClosing>) })
+    }
+
     fn hydrate_scripts<'a>(&'a self, _svc: &'a Services) -> BoxFuture<'a, Result<usize>> {
         Box::pin(async { Ok(0) })
     }
@@ -2772,6 +2801,10 @@ impl RuntimePort for UnavailableRuntime {
     }
 
     fn workspace_scripts_running(&self, _svc: &Services, _workspace_id: &WorkspaceId) -> bool {
+        false
+    }
+
+    fn workspace_any_script_running(&self, _svc: &Services, _workspace_id: &WorkspaceId) -> bool {
         false
     }
 
@@ -2815,6 +2848,7 @@ impl RuntimePort for UnavailableRuntime {
     fn agent_terminal_host(
         &self,
         _svc: &Services,
+        _agent_id: &AgentId,
         _terminal_requires_shell: bool,
         _session_cwd: Option<PathBuf>,
     ) -> Arc<dyn intent_acp::TerminalHost> {

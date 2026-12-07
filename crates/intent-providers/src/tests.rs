@@ -1935,6 +1935,7 @@ fn profile_spec_drives_the_profile_bases_consistently() {
     assert_eq!(
         bases,
         [
+            "antigravity",
             "auggie",
             "claude-code",
             "codex",

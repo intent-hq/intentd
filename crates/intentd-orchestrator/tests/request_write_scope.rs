@@ -1988,6 +1988,8 @@ const READ_ONLY_HANDOFFS: &[(&str, &[&str])] = &[
     ("sentry.listProjects", &["spawn_daemon"]),
     ("settings.list", &["spawn_daemon"]),
     ("skill.list", &["event_writer"]),
+    // Stale-while-revalidate read triggers a single-flight background disk scan.
+    ("storage.status", &["spawn_daemon"]),
     (
         "workspace.members.list",
         &["settings_tasks", "spawn_daemon"],
@@ -2101,6 +2103,7 @@ const READ_ONLY_OWNER_LOCAL_READS: &[(&str, &[&str])] = &[
     ("presence.snapshot", &["presence"]),
     ("principal.list", &["principal_identity_refreshed_at"]),
     ("principal.me", &["principal_identity_refreshed_at"]),
+    ("providers.authFlow.status", &["provider_auth_flow"]),
     ("providers.catalog", &["provider_profiles"]),
     (
         "providers.profiles.list",
@@ -2141,6 +2144,7 @@ const READ_ONLY_OWNER_LOCAL_READS: &[(&str, &[&str])] = &[
         &["github_auth_flow", "secrets", "settings_registry"],
     ),
     ("sourceControl.getUser", &["secrets", "settings_registry"]),
+    ("storage.status", &["settings_registry", "storage_guard"]),
     ("unsloth.status", &["agent_manager"]),
     (
         "voice.getWorkspaceVocabulary",

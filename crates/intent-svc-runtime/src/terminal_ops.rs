@@ -803,6 +803,9 @@ pub(crate) struct PtyTerminalHost {
     /// in — and resolves the commit identity from — the session's repository
     /// (intent-hq/intent#4142) instead of the daemon's own cwd.
     session_cwd: Option<PathBuf>,
+    /// Deterministic PTY host scope for this agent (e.g. `agent:<agentId>`) so
+    /// agent stop/retire/delete can reap every terminal the agent spawned.
+    scope: Option<String>,
 }
 
 impl PtyTerminalHost {
@@ -810,22 +813,25 @@ impl PtyTerminalHost {
     /// Only the unix-gated test module below calls it.
     #[cfg(all(test, unix))]
     pub fn new(pty: Arc<PtyHost>, settings: Option<Arc<SettingsRegistry>>) -> Self {
-        Self::with_shell_mode(pty, settings, false, None)
+        Self::with_shell_mode(pty, settings, false, None, None)
     }
 
-    /// Like [`Self::new`], with an explicit shell-wrap mode for the provider
-    /// and the session cwd fallback for requests that omit `cwd`.
+    /// Like [`Self::new`], with an explicit shell-wrap mode for the provider,
+    /// the session cwd fallback for requests that omit `cwd`, and an optional
+    /// deterministic agent PTY scope.
     pub(crate) fn with_shell_mode(
         pty: Arc<PtyHost>,
         settings: Option<Arc<SettingsRegistry>>,
         terminal_requires_shell: bool,
         session_cwd: Option<PathBuf>,
+        scope: Option<String>,
     ) -> Self {
         Self {
             pty,
             settings,
             terminal_requires_shell,
             session_cwd,
+            scope,
         }
     }
 }
@@ -836,6 +842,7 @@ impl TerminalHost for PtyTerminalHost {
         let settings = self.settings.clone();
         let terminal_requires_shell = self.terminal_requires_shell;
         let session_cwd = self.session_cwd.clone();
+        let fixed_scope = self.scope.clone();
         Box::pin(async move {
             let spawn_cwd = params.cwd.or(session_cwd);
             let credential = injected_git_env(settings.as_deref(), spawn_cwd.as_deref());
@@ -844,7 +851,8 @@ impl TerminalHost for PtyTerminalHost {
             } else {
                 (params.command, params.args)
             };
-            let mut spec = SpawnSpec::new(params.session_id, command);
+            let scope = fixed_scope.unwrap_or(params.session_id);
+            let mut spec = SpawnSpec::new(scope, command);
             spec.workload = Some(intent_core::workload::Workload::new(
                 intent_core::workload::WorkloadKind::Terminal,
                 format!("agent terminal in session {}", spec.scope),
@@ -1343,7 +1351,7 @@ mod tests {
             let spec = terminal_spawn_spec_for("ws-1", shell, true, false, Vec::new());
             assert_eq!(spec.command, shell);
             assert_eq!(spec.args, ["-l"]);
-            assert_eq!(spec.env_remove, ["npm_config_prefix"]);
+            assert_eq!(spec.env_remove, ["npm_config_prefix", "XPC_FLAGS"]);
         }
 
         let sh = terminal_spawn_spec_for("ws-1", "/bin/sh", true, false, Vec::new());
@@ -1352,11 +1360,11 @@ mod tests {
         let explicit = terminal_spawn_spec_for("ws-1", "/usr/bin/env", false, false, Vec::new());
         assert_eq!(explicit.command, "/usr/bin/env");
         assert!(explicit.args.is_empty());
-        assert_eq!(explicit.env_remove, ["npm_config_prefix"]);
+        assert_eq!(explicit.env_remove, ["npm_config_prefix", "XPC_FLAGS"]);
 
         let overlay = vec![("npm_config_prefix".to_string(), "/custom".to_string())];
         let user_value = terminal_spawn_spec_for("ws-1", "/bin/zsh", true, false, overlay);
-        assert!(user_value.env_remove.is_empty());
+        assert_eq!(user_value.env_remove, ["XPC_FLAGS"]);
         assert_eq!(
             user_value.env,
             [("npm_config_prefix".to_string(), "/custom".to_string())]
@@ -2835,7 +2843,8 @@ mod tests {
         let dir = dir.canonicalize().unwrap();
 
         let pty = host();
-        let adapter = PtyTerminalHost::with_shell_mode(pty.clone(), None, false, Some(dir.clone()));
+        let adapter =
+            PtyTerminalHost::with_shell_mode(pty.clone(), None, false, Some(dir.clone()), None);
         let params = TerminalCreateParams {
             session_id: "sess-cwd".to_string(),
             command: "sh".to_string(),
@@ -2909,7 +2918,7 @@ mod tests {
     #[tokio::test]
     async fn acp_shell_mode_accepts_packed_shell_command() {
         let pty = host();
-        let adapter = PtyTerminalHost::with_shell_mode(pty.clone(), None, true, None);
+        let adapter = PtyTerminalHost::with_shell_mode(pty.clone(), None, true, None, None);
         let params = TerminalCreateParams {
             session_id: "sess-shell".to_string(),
             // Grok-style packed shell line (would ENOENT under argv-only

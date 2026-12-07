@@ -13,6 +13,7 @@ accept-changes.release refuse
 agent.appendMessage refuse
 agent.cancelDelete refuse
 agent.cancelSubscriptions refuse
+agent.compact refuse
 agent.completeOnce refuse
 agent.create refuse
 agent.delegate refuse
@@ -31,6 +32,7 @@ agent.getQueue refuse
 agent.getSession refuse
 agent.getSessionStats refuse
 agent.getSubscriptions refuse
+agent.handOff refuse
 agent.importSession refuse
 agent.importableSessions.list refuse
 agent.list refuse
@@ -356,6 +358,11 @@ primitive.addReference local
 principal.list refuse
 principal.me refuse
 principal.revokeSelf refuse
+providers.authFlow.cancel refuse
+providers.authFlow.deliverCallback refuse
+providers.authFlow.start refuse
+providers.authFlow.status refuse
+providers.authFlow.submitCode refuse
 providers.catalog refuse
 providers.profiles.create refuse
 providers.profiles.delete refuse
@@ -465,6 +472,10 @@ specialist.get refuse
 specialist.list refuse
 stats.getRateHistory refuse
 stats.getUsage refuse
+storage.delete refuse
+storage.runCleanup refuse
+storage.scan refuse
+storage.status refuse
 system.capabilities local
 system.gitCredential refuse
 system.requestUpdate refuse
@@ -499,6 +510,9 @@ unsloth.status refuse
 unsloth.stop refuse
 voice.getWorkspaceVocabulary refuse
 voice.transcribe refuse
+voice.whisperModels.delete refuse
+voice.whisperModels.download refuse
+voice.whisperModels.list refuse
 workspace.archive refuse
 workspace.cancelDelete refuse
 workspace.cleanup refuse

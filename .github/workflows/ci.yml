@@ -531,6 +531,26 @@ jobs:
     uses: ./.github/workflows/cache-smoke.yml
     secrets: inherit
 
+  # The cargo-dist release legs for x86_64/aarch64 Linux musl and Apple
+  # Silicon, on PRs that change native build inputs (build scripts, C/C++
+  # sources, toolchain or dist config, release build setup, a Cargo profile,
+  # or a Cargo.toml/Cargo.lock edit that adds a native crate or changes its
+  # features; scripts/native-build-inputs.py). Other
+  # PRs finish after the classifier. Intentd#4046 passed every PR check, then
+  # its x86_64 musl leg had no C++ compiler and no daemon release published
+  # for about 6 hours (Release run 47331266031). PR-only: the queue's merged
+  # tree differs from the PR's only by main, which release-cache.yml builds.
+  release-build:
+    needs: [route, release-fast-path]
+    if: ${{ !cancelled() && needs.route.result == 'success' && github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true' }}
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/release-build-check.yml
+    secrets:
+      CI_QUEUE_READ_TOKEN: ${{ secrets.CI_QUEUE_READ_TOKEN }}
+      INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+
   check:
     # Runs on same-repo PRs and in the merge queue; skipped on push to main —
     # a redundant re-test of a tree the queue already checked (see the
@@ -575,6 +595,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # openssl-sys needs the OpenSSL headers. GitHub-hosted and intent-cache images
       # ship libssl-dev, so this is normally a no-op; the install path needs
       # passwordless sudo, which intent-cache slots do not have.
@@ -919,6 +941,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       - name: Install libssl-dev if missing
         run: |
           if ! pkg-config --exists openssl; then
@@ -986,6 +1010,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # The host build scripts need OpenSSL headers (as in `check`) and the
       # target's C compiler. Retries cover concurrent apt runs (see `check`).
       - name: Install MinGW-w64 and libssl-dev if missing
@@ -1053,6 +1079,9 @@ jobs:
       CC_aarch64_apple_darwin: ${{ github.workspace }}/scripts/macos-lint-cc.sh
       CXX_aarch64_apple_darwin: ${{ github.workspace }}/scripts/macos-lint-cc.sh
       AR_aarch64_apple_darwin: ar
+      # Lint never links: skip whisper.cpp's C++ build, which needs the
+      # macOS SDK. Only whisper-rs-sys and whisper-rs read DOCS_RS.
+      DOCS_RS: 1
     steps:
       - uses: actions/setup-python@v6
         with:
@@ -1065,6 +1094,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # The host build scripts need OpenSSL headers (as in `check`); the
       # stub compiler needs the host cc, and openssl-src's build perl and make.
       - name: Install libssl-dev if missing
@@ -1299,6 +1330,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       - name: Resolve pinned Rust channel
         if: needs.release-fast-path.outputs.fast_path != 'true'
         id: toolchain
@@ -1566,6 +1599,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # Persistent target dir outside the work dir on the single-slot
       # self-hosted runner (see the `check` job's comment). Under Git Bash
       # $HOME is an MSYS-style path cargo (spawned from the default pwsh
@@ -1627,6 +1662,13 @@ jobs:
       - name: Native lifecycle runtime proof (Windows)
         shell: bash
         run: python3 -I -B scripts/test-daemon-lifecycle.py
+      # Local Whisper on MSVC: the vendored whisper-rs-sys bindings, the /MD
+      # C runtime and the AVX2 baseline, proven by a spawned daemon
+      # transcribing real speech with the tiny model (windows-setup.yml's
+      # local_whisper dispatch runs the same proof before merge).
+      - name: Local Whisper proof (Windows)
+        shell: bash
+        run: python3 -I -B scripts/local-whisper-proof.py --target ${{ matrix.target }}
       - name: Build (release)
         run: cargo build --workspace --release --target ${{ matrix.target }}
 
@@ -1682,6 +1724,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # See the `check` job's comment on the OpenSSL headers.
       - name: Install libssl-dev if missing
         run: |
@@ -1844,6 +1888,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # See the `check` job's comment on the OpenSSL headers.
       - name: Install libssl-dev if missing
         run: |
@@ -1947,8 +1993,10 @@ jobs:
     if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
     runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')['coverage-changed'] || fromJSON('["warp-ubuntu-2404-x64-16x"]') }}
     # A multi-crate selection compiles and runs each scope sequentially.
-    # Shared-runner coverage can exceed 30 minutes while still making progress.
-    timeout-minutes: 60
+    # Shared-runner coverage can exceed 30 minutes while still making progress;
+    # a Cargo.lock or manifest change selects the full suite (~55 minutes).
+    # Test phases (75 + 8) plus 2 minutes, per scripts/test-ci-test-policy.py.
+    timeout-minutes: 85
     env:
       # WarpBuild runners preset NODE_OPTIONS (GitHub-hosted runners do not), and
       # the ACP callback fixture refuses any NODE_OPTIONS injection; clear it so
@@ -1995,6 +2043,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # PRs check out GitHub's synthetic merge commit: its second parent is
       # the PR head and its first parent the base tip it merged against —
       # never pull_request.base.sha, which is not guaranteed to be that
@@ -2143,7 +2193,9 @@ jobs:
         id: home-intent
         run: python3 -I -B scripts/home-intent-guard.py snapshot "$RUNNER_TEMP/home-intent-changed.json"
       - name: Run changed tests under llvm-cov
-        timeout-minutes: 50
+        # The full suite (selected by a lockfile or manifest change) needs
+        # ~55 minutes instrumented; 50 timed it out (intentd#4046).
+        timeout-minutes: 75
         if: steps.select.outputs.has_selection == 'true'
         # Armed bound-caller seam — see coverage-e2e's run step. The
         # script also enforces the same policy at its test launch boundary.
@@ -2506,6 +2558,8 @@ jobs:
           python3 -S scripts/test-auto-cut-alpha.py
       - name: Test release quota failure guidance (offline)
         run: python3 -S scripts/test-release-plz-release.py
+      - name: Test sitter release tagging (offline)
+        run: python3 -I -B scripts/test-sitter-release-tag.py
       - name: Test aggregate-channel-notes.sh
         run: ./scripts/test-aggregate-channel-notes.sh
       - name: Test notify-fixed-issues.sh
@@ -2515,6 +2569,7 @@ jobs:
           python3 -m pip install PyYAML==6.0.2
           python3 -B scripts/test-prerelease-cleanup-workflow.py
           python3 -B scripts/test-release-rust-cache.py
+          python3 -I -B scripts/test-native-build-inputs.py
           python3 -I -B scripts/test-optional-intel-release.py
           python3 -B scripts/test-release-host-network.py
           python3 -B scripts/test-release-plz-network.py
@@ -2593,6 +2648,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # Job-private, unmanaged install: keeps cargo-dist out of a home
       # directory that a persistent runner may share between jobs. Cached by
       # the dist config; install-cargo-dist.sh checks the version and builds
@@ -2615,10 +2672,14 @@ jobs:
         run: ./scripts/test-publish-channel-manifest.sh
       - name: Test mirror-release-assets.sh
         run: ./scripts/test-mirror-release-assets.sh
+      - name: Test zigbuild-x86-64-musl.sh
+        run: ./scripts/test-zigbuild-x86-64-musl.sh
       - name: Test ci-lld-retry.sh
         run: ./scripts/test-ci-lld-retry.sh
       - name: Test apt-retry.sh
         run: ./scripts/test-apt-retry.sh
+      - name: Test apt-foreign-arch.sh
+        run: ./scripts/test-apt-foreign-arch.sh
       - name: Test ci-killed-rustc-retry.sh
         run: ./scripts/test-ci-killed-rustc-retry.sh
       - name: Test macos-lint-cc.sh
@@ -2873,6 +2934,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       - name: Resolve pinned Rust channel
         id: toolchain
         shell: bash
@@ -2922,7 +2985,13 @@ jobs:
           POSTGRES_PASSWORD: postgres
         ports:
           - 5432:5432
+        # Every test keeps its own database, and Postgres keeps each
+        # database's statistics in dynamic shared memory segments that
+        # double as they grow; Docker's default 64 MB /dev/shm ran out late
+        # in the suite ("could not resize shared memory segment ... No space
+        # left on device", intentd#4078).
         options: >-
+          --shm-size 512m
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s
           --health-timeout 5s
@@ -3054,7 +3123,7 @@ jobs:
     name: CI Gate
     if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ${{ fromJSON(needs.route.outputs.runners || '{}')['ubuntu-24.04'] || fromJSON('["ubuntu-24.04"]') }}
-    needs: [route, pr-static, release-fast-path, supersede, cache-smoke, daemon-lifecycle, check, gitlab-fixtures, windows-cross-lint, macos-cross-lint, build, windows, coverage-e2e, coverage-all, coverage-changed, pr-title, docs-pr-scope, conflict-markers, monorepo-consumer-checks, deb-packaging, release-scripts, install-ps1, pi-session-paths, store-postgres, passkey]
+    needs: [route, pr-static, release-fast-path, supersede, cache-smoke, release-build, daemon-lifecycle, check, gitlab-fixtures, windows-cross-lint, macos-cross-lint, build, windows, coverage-e2e, coverage-all, coverage-changed, pr-title, docs-pr-scope, conflict-markers, monorepo-consumer-checks, deb-packaging, release-scripts, install-ps1, pi-session-paths, store-postgres, passkey]
     steps:
       - name: Check results
         run: |
@@ -3071,8 +3140,8 @@ jobs:
               # release-fast-path itself is advisory: a failed classifier must
               # degrade to full CI, never block the PR. Release-metadata PRs
               # skip the slow compile jobs (`check`, `windows-cross-lint`,
-              # `macos-cross-lint`, `coverage-changed`, `store-postgres`; see
-              # `check`) and
+              # `macos-cross-lint`, `coverage-changed`, `store-postgres`,
+              # `release-build`; see `check`) and
               # `release-scripts`; the skip is accepted
               # only when the classifier job succeeded and reported the fast
               # path. Any other PR must run them.
@@ -3081,6 +3150,7 @@ jobs:
                 slow=optional
               fi
               optional cache-smoke "${{ needs.cache-smoke.result }}"
+              "$slow" release-build "${{ needs.release-build.result }}"
               optional daemon-lifecycle "${{ needs.daemon-lifecycle.result }}"
               "$slow" check "${{ needs.check.result }}"
               optional gitlab-fixtures "${{ needs.gitlab-fixtures.result }}"
@@ -3106,6 +3176,7 @@ jobs:
               require route "${{ needs.route.result }}"
               optional pr-static "${{ needs.pr-static.result }}"
               require cache-smoke "${{ needs.cache-smoke.result }}"
+              optional release-build "${{ needs.release-build.result }}"
               require daemon-lifecycle "${{ needs.daemon-lifecycle.result }}"
               require check "${{ needs.check.result }}"
               require gitlab-fixtures "${{ needs.gitlab-fixtures.result }}"
@@ -3148,6 +3219,7 @@ jobs:
               require route "${{ needs.route.result }}"
               optional pr-static "${{ needs.pr-static.result }}"
               optional cache-smoke "${{ needs.cache-smoke.result }}"
+              optional release-build "${{ needs.release-build.result }}"
               optional daemon-lifecycle "${{ needs.daemon-lifecycle.result }}"
               optional check "${{ needs.check.result }}"
               optional gitlab-fixtures "${{ needs.gitlab-fixtures.result }}"

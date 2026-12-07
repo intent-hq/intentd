@@ -74,7 +74,7 @@ fn machine(tenant: &str, id: &str, sandbox_of: Option<&str>) -> ExposedMachine {
         platform: None,
         capabilities: None,
         observed_at: None,
-        state: RemoteMachineState::Disconnected,
+        state: RemoteMachineState::Standby,
         added_at: T0.into(),
         last_connected_at: None,
         node_protocol: None,

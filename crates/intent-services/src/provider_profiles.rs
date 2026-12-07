@@ -613,11 +613,15 @@ pub(crate) fn expand_account_dir(key: &str, value: &str, home: Option<&Path>) ->
 }
 
 /// The daemon user's home directory, as the installed-CLI context resolves
-/// it for the Default configuration (`HOME`, else `USERPROFILE`).
-fn daemon_home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|h| !h.is_empty())
+/// it for the Default configuration (`HOME`, else `USERPROFILE`, ignoring empty values).
+pub(crate) fn daemon_home() -> Option<PathBuf> {
+    daemon_home_from(|key| std::env::var_os(key))
+}
+
+fn daemon_home_from(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .find_map(|key| lookup(key).filter(|h| !h.is_empty()))
         .map(PathBuf::from)
 }
 
@@ -2678,6 +2682,161 @@ impl Services {
         })?
     }
 
+    /// Look up the expanded `CLAUDE_CONFIG_DIR` for an existing `claude-code`
+    /// profile (PROTOCOL §5.62 `authLogin`). Rejects unknown profiles, profiles
+    /// of other bases, and profiles without a non-empty `CLAUDE_CONFIG_DIR`.
+    pub(crate) async fn claude_profile_config_dir(
+        &self,
+        profile_id: &str,
+    ) -> Result<(String, PathBuf)> {
+        let meta = {
+            let profiles = self.provider_profiles.profiles()?;
+            profiles
+                .iter()
+                .find(|p| p.id == profile_id)
+                .cloned()
+                .ok_or_else(|| profile_not_found(profile_id))?
+        };
+        if meta.base_provider != "claude-code" {
+            return Err(Error::InvalidParams(format!(
+                "invalid params: profile {profile_id} belongs to {}, not claude-code",
+                meta.base_provider
+            )));
+        }
+        let provider_ref = meta.provider_ref();
+        let env = self
+            .resolve_profile_env(&provider_ref)
+            .await?
+            .ok_or_else(|| profile_not_found(profile_id))?;
+        let raw_dir = env
+            .entries()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"))
+            .last()
+            .and_then(|(_, v)| v.map(str::trim))
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                Error::InvalidParams(format!(
+                    "invalid params: profile {profile_id} does not configure CLAUDE_CONFIG_DIR"
+                ))
+            })?;
+        let expanded = expand_profile_tilde(raw_dir);
+        Ok((provider_ref, expanded))
+    }
+
+    /// Validate that `profile_id` names an existing `claude-code` profile
+    /// before launching `claude setup-token` to update it.
+    pub(crate) fn validate_claude_profile_exists(&self, profile_id: &str) -> Result<String> {
+        let profiles = self.provider_profiles.profiles()?;
+        let meta = profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| profile_not_found(profile_id))?;
+        if meta.base_provider != "claude-code" {
+            return Err(Error::InvalidParams(format!(
+                "invalid params: profile {profile_id} belongs to {}, not claude-code",
+                meta.base_provider
+            )));
+        }
+        Ok(meta.provider_ref())
+    }
+
+    /// Persist a `CLAUDE_CODE_OAUTH_TOKEN` captured internally by
+    /// `providers.authFlow.start { mode: "setupToken" }` (§5.62). Runs on the
+    /// daemon's owned profile mutation path (no caller context required on the
+    /// background task) and never returns or logs the token.
+    pub(crate) async fn persist_claude_setup_token_profile(
+        &self,
+        profile_id: Option<String>,
+        requested_name: Option<String>,
+        backup: bool,
+        remote_compatible: Option<bool>,
+        token: zeroize::Zeroizing<String>,
+    ) -> Result<(String, String)> {
+        let env_writes = json!([
+            { "key": "CLAUDE_CODE_OAUTH_TOKEN", "kind": "set", "value": token.as_str() },
+            { "key": "ANTHROPIC_API_KEY", "kind": "unset" },
+            { "key": "ANTHROPIC_AUTH_TOKEN", "kind": "unset" },
+        ]);
+        if let Some(id) = profile_id {
+            let mut params = serde_json::Map::new();
+            params.insert("env".into(), env_writes);
+            if let Some(rc) = remote_compatible {
+                params.insert("remoteCompatible".into(), json!(rc));
+            }
+            let result = self
+                .owned_profile_mutation(move |svc| async move {
+                    svc.provider_profiles_update_owned(id, Value::Object(params))
+                        .await
+                })
+                .await?;
+            let saved_id = result["profile"]["id"]
+                .as_str()
+                .ok_or_else(|| Error::Internal("missing saved profile id".into()))?
+                .to_owned();
+            let provider_ref = result["profile"]["providerRef"]
+                .as_str()
+                .ok_or_else(|| Error::Internal("missing saved providerRef".into()))?
+                .to_owned();
+            return Ok((saved_id, provider_ref));
+        }
+
+        let base_name = requested_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Claude subscription")
+            .to_owned();
+        let result = self
+            .owned_profile_mutation(move |svc| async move {
+                let unique_name = svc.pick_unique_claude_profile_name(&base_name)?;
+                let mut params = serde_json::Map::new();
+                params.insert("baseProviderId".into(), json!("claude-code"));
+                params.insert("name".into(), json!(unique_name));
+                params.insert("backup".into(), json!(backup));
+                params.insert("env".into(), env_writes);
+                if let Some(rc) = remote_compatible {
+                    params.insert("remoteCompatible".into(), json!(rc));
+                }
+                svc.provider_profiles_create_owned(Value::Object(params))
+                    .await
+            })
+            .await?;
+        let saved_id = result["profile"]["id"]
+            .as_str()
+            .ok_or_else(|| Error::Internal("missing created profile id".into()))?
+            .to_owned();
+        let provider_ref = result["profile"]["providerRef"]
+            .as_str()
+            .ok_or_else(|| Error::Internal("missing created providerRef".into()))?
+            .to_owned();
+        Ok((saved_id, provider_ref))
+    }
+
+    fn pick_unique_claude_profile_name(&self, preferred: &str) -> Result<String> {
+        let profiles = self.provider_profiles.profiles()?;
+        let default_name = self.provider_profiles.default_name("claude-code");
+        let is_taken = |candidate: &str| {
+            profiles
+                .iter()
+                .any(|p| p.base_provider == "claude-code" && p.name.eq_ignore_ascii_case(candidate))
+                || default_name
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(candidate))
+        };
+        if !is_taken(preferred) {
+            return Ok(preferred.to_owned());
+        }
+        for n in 2..=128 {
+            let candidate = format!("{preferred} {n}");
+            if !is_taken(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err(Error::Internal(
+            "could not allocate a unique provider profile name".into(),
+        ))
+    }
+
     pub(crate) async fn provider_profiles_create_impl(&self, params: Value) -> Result<Value> {
         Self::require_administrator("providers.profiles.create")?;
         self.owned_profile_mutation(move |svc| async move {
@@ -3127,6 +3286,19 @@ impl Services {
         )?;
         self.owned_settings_mutation(changes, None).await
     }
+}
+
+fn expand_profile_tilde(raw: &str) -> PathBuf {
+    if raw == "~" {
+        if let Some(dirs) = directories::BaseDirs::new() {
+            return dirs.home_dir().to_path_buf();
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(dirs) = directories::BaseDirs::new() {
+            return dirs.home_dir().join(rest);
+        }
+    }
+    PathBuf::from(raw)
 }
 
 #[cfg(test)]

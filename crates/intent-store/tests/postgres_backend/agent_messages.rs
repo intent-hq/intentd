@@ -1639,3 +1639,38 @@ crate::harness::parity_test!(agent_transcripts_insert_and_read, |store, tenant, 
             .unwrap();
     }
 });
+
+// A steer split's closed row (PROTOCOL §5.5 "Steered row order") moves the
+// body staged below a block the split took out, in the append's transaction;
+// a duplicate append fails and moves nothing.
+message_test!(split_append_moves_staged_bodies, |store, tenant| {
+    let a1 = agent("a1");
+    let heavy = heavy_tool_use(tenant);
+    let slim = store
+        .prestage_agent_message_payload(&a1, "s1", 2, &heavy)
+        .await
+        .unwrap()
+        .expect("heavy block is staged");
+    let content = json!([{ "type": "text", "text": "before" }, slim]);
+    let split = || {
+        store.append_split_agent_message(
+            &a1,
+            "s1",
+            &content,
+            None,
+            "2026-04-01T00:00:02Z",
+            &[(2, 1)],
+        )
+    };
+    split().await.unwrap();
+    assert!(split().await.is_err(), "the row is already stored");
+    let read = store
+        .get_agent_message_by_id(&a1, "s1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        read.content,
+        json!([{ "type": "text", "text": "before" }, heavy])
+    );
+});

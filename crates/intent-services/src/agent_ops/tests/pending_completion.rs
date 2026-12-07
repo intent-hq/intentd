@@ -105,7 +105,7 @@ async fn pending_notification_preserves_marker_before_synthetic_delivery() {
     let svc = svc.with_completion_classify_park(park.clone());
     let child = create_agent(&svc, &ws, "Child").await;
     pending_monitor(&svc, &ws, &child).await;
-    svc.mark_interim_skipped_idle_stale_report(&child);
+    svc.mark_interim_skipped_idle_stale_report(&child, None);
     assert_deferred_before_delivery(&svc, &child, &park).await;
     assert!(svc.has_stale_report_interim_skip(&child));
     svc.shutdown_agent_deliveries().await;
@@ -118,7 +118,7 @@ async fn pending_notification_blocks_group_seal_before_active_wait_guard() {
     delegate_after_all(&svc, &ws, &child).await;
     seed_active_hook(&svc, &ws, &child, "active wait").await;
     pending_monitor(&svc, &ws, &child).await;
-    svc.mark_interim_skipped_idle_stale_report(&child);
+    svc.mark_interim_skipped_idle_stale_report(&child, None);
     svc.redeliver_completion_after_queue_mutation(&child).await;
     assert!(
         !svc.delegation_group_for_parent(&child).unwrap().sealed,
@@ -189,7 +189,7 @@ async fn pending_query_error_preserves_advisory_provenance_before_delivery() {
     let svc = svc.with_completion_classify_park(park.clone());
     let child = create_agent(&svc, &ws, "Child").await;
     break_pending_query(&svc).await;
-    svc.mark_interim_skipped_idle_advisory_pending(&child);
+    svc.mark_interim_skipped_idle_advisory_pending(&child, None);
     assert_deferred_before_delivery(&svc, &child, &park).await;
     assert!(svc.has_advisory_pending_interim_skip(&child));
     svc.shutdown_agent_deliveries().await;
@@ -375,7 +375,7 @@ async fn pending_advisory_provenance_clears_when_notification_settles() {
     let parent = watch_child(&svc, &ws, &child).await;
     seed_active_pr_monitor(&svc, &ws, &child, 42).await;
     let row = pending_monitor(&svc, &ws, &child).await;
-    svc.mark_interim_skipped_idle_advisory_pending(&child);
+    svc.mark_interim_skipped_idle_advisory_pending(&child, None);
     assert!(svc.has_advisory_pending_interim_skip(&child));
     // Settle directly so this test alone drives the first admission attempt;
     // no dispatch callback or retry worker competes for the marker/park.

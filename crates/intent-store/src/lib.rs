@@ -102,9 +102,12 @@ mod client_repo;
 mod comment_repo;
 mod completion_wake_delivery_repo;
 mod completion_watch_repo;
+mod context_usage_repo;
 mod daemon_ownership;
 mod delegation_group_repo;
 mod derived_index;
+mod system_notice_repo;
+pub use context_usage_repo::{AgentContextUsageRow, StoredContextUsage};
 mod dismissal_notice_repo;
 pub use derived_index::{
     check_integrity, repair_derived_indexes, DerivedIndex, IntegrityProblem, IntegrityReport,
@@ -136,6 +139,11 @@ mod executor_repo;
 mod hook_repo;
 mod host_membership_repo;
 mod idempotency_repo;
+mod job_repo;
+pub use job_repo::{
+    job_retry_delay, DueJob, JobResult, JobRun, JobSeed, JobState, JobStatus, JOB_DELAY_MAX,
+    JOB_ERROR_MAX_BYTES, JOB_LEASE_SCOPE_PREFIX,
+};
 mod identity_transition_repo;
 pub use idempotency_repo::{IdempotencyClaim, IdempotencyReservation, IDEMPOTENCY_CLAIM_TTL};
 mod known_repo_repo;
@@ -161,6 +169,7 @@ mod invite_nonce_repo;
 mod presence_focus_repo;
 mod principal_repo;
 mod quota;
+mod read_tracking;
 mod repository_authority_repo;
 mod repository_lifecycle;
 mod repository_selection_repo;
@@ -169,6 +178,8 @@ pub use script_monitor_repo::ScriptNotificationJob;
 mod script_list_repo;
 mod script_repo;
 mod settings_repo;
+mod storage_repo;
+pub use storage_repo::DiskSpaceSampleRow;
 mod sharing_projection;
 mod stop_redelivery_repo;
 mod subscription_agent_repo;
@@ -743,11 +754,24 @@ impl PreparedDaemonStore {
     /// # Errors
     /// Returns initialization errors, preserving the database ownership guard.
     pub async fn open(self) -> Result<Store> {
+        self.open_observed(None).await
+    }
+
+    /// [`Self::open`], naming the slow preparing steps (leftover WAL replay,
+    /// pending migrations) on `startup` while they run.
+    ///
+    /// # Errors
+    /// Returns initialization errors, preserving the database ownership guard.
+    pub async fn open_observed(
+        self,
+        startup: Option<intent_core::startup::StartupStatus>,
+    ) -> Result<Store> {
         // SQLite initialization callbacks retain ownership even if this caller
         // disappears, matching open_for_daemon's existing cancellation guarantee.
         intent_core::spawn_detached(crate::SqliteStore::finish_owned_startup(
             self.physical,
             self.owner,
+            startup,
         ))
         .await
         .map_err(|e| Error::Internal(format!("daemon database initialization task failed: {e}")))?
@@ -764,6 +788,20 @@ impl Store {
     /// Returns `Error::Internal` if the database cannot be opened or created, a migration fails, or the migration ledger records a version newer than this build (downgrade).
     pub async fn open(db_path: &Path) -> Result<Self> {
         crate::SqliteStore::open(db_path)
+            .await
+            .map(Self::from_sqlite)
+    }
+
+    /// Open an isolated, migrated in-memory `SQLite` database for tests that do
+    /// not exercise on-disk WAL or fsync behavior.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the in-memory database cannot be opened or
+    /// migrations fail.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn open_in_memory() -> Result<Self> {
+        crate::SqliteStore::open_in_memory()
             .await
             .map(Self::from_sqlite)
     }
@@ -924,14 +962,51 @@ impl Store {
 
 impl crate::SqliteStore {
     pub async fn open(db_path: &Path) -> Result<Self> {
-        Self::open_with_owner(db_path, None).await
+        Self::open_with_owner(db_path, None, None).await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn open_in_memory() -> Result<Self> {
+        let opts = SqliteConnectOptions::new()
+            .in_memory(true)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .acquire_timeout(WRITE_ACQUIRE_TIMEOUT)
+            .connect_with(opts)
+            .await
+            .map_err(|e| Error::Internal(format!("failed to open in-memory store: {e}")))?;
+        MIGRATOR
+            .run(&pool)
+            .await
+            .map_err(|e| Error::Internal(format!("migrations failed: {e}")))?;
+        Ok(Self {
+            repository_lifecycle: repository_lifecycle::in_memory_domain(),
+            task_event_baselines: std::sync::Arc::default(),
+            task_events_enabled: std::sync::Arc::default(),
+            note_write_lanes: std::sync::Arc::default(),
+            leases: crate::lease_repo::LocalLeases::default(),
+            write_pool: StorePool::new(pool.clone(), false).for_writes(),
+            read_pool: StorePool::new(pool, false),
+            _daemon_owner: None,
+            browser_tab_displayed: browser_tab_repo::DisplayedOverlay::default(),
+            desktop_writes: desktop_repo::DesktopWrites::default(),
+            #[cfg(test)]
+            desktop_delete_barrier: std::sync::Arc::default(),
+            #[cfg(test)]
+            export_author_barrier: std::sync::Arc::default(),
+        })
     }
 
     async fn open_with_owner(
         db_path: &Path,
         owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
+        startup: Option<intent_core::startup::StartupStatus>,
     ) -> Result<Self> {
-        let wal_replay = replay_leftover_wal(db_path, owner.clone()).await;
+        let wal_replay = replay_leftover_wal(db_path, owner.clone(), startup.as_ref()).await;
         let write_pool = match &owner {
             Some(_) => connect_write_owned(db_path, WRITE_ACQUIRE_TIMEOUT, owner.clone()).await?,
             None => connect_write_with_acquire_timeout(db_path, WRITE_ACQUIRE_TIMEOUT).await?,
@@ -949,8 +1024,30 @@ impl crate::SqliteStore {
                 tracing::warn!(%error, "closing the WAL replay connection failed");
             }
         }
+        let pending = pending_migrations(&write_pool).await;
+        let started = std::time::Instant::now();
+        if pending > 0 {
+            tracing::info!(pending, "applying pending database migrations");
+            enter_preparing_step(
+                startup.as_ref(),
+                intent_core::startup::PreparingStep::MigratingDatabase,
+            )
+            .await;
+        }
         // Run migrations on the write pool (migrations are write operations).
-        MIGRATOR.run(&write_pool).await.map_err(|e| match e {
+        let migrated = MIGRATOR.run(&write_pool).await;
+        if pending > 0 {
+            if let Some(status) = &startup {
+                status.preparing_step(None);
+            }
+            tracing::info!(
+                pending,
+                ok = migrated.is_ok(),
+                elapsed_ms = elapsed_ms(started),
+                "finished applying database migrations"
+            );
+        }
+        migrated.map_err(|e| match e {
             sqlx::migrate::MigrateError::VersionMissing(version) => Error::Internal(format!(
                 "database schema is newer than this intentd build (found applied \
                  migration {version} not known to this build); downgrades are \
@@ -1012,8 +1109,9 @@ impl crate::SqliteStore {
     async fn finish_owned_startup(
         physical: std::path::PathBuf,
         owner: std::sync::Arc<daemon_ownership::DaemonOwnership>,
+        startup: Option<intent_core::startup::StartupStatus>,
     ) -> Result<Self> {
-        let store = Self::open_with_owner(&physical, Some(owner)).await?;
+        let store = Self::open_with_owner(&physical, Some(owner), startup).await?;
         // No Store has escaped this constructor yet, and the OS lock excludes
         // competing daemon startups. The delete trigger rebalances byte counts.
         let reaped = sqlx::query(
@@ -1043,6 +1141,7 @@ impl crate::SqliteStore {
 
     pub fn spawn_periodic_wal_checkpoint(&self) -> tokio::task::JoinHandle<()> {
         let write_pool = self.write_pool.clone();
+        let read_pool = self.read_pool.clone();
         intent_core::spawn_detached(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1050,14 +1149,17 @@ impl crate::SqliteStore {
                 WalCheckpointer::new(WAL_FORCE_CHECKPOINT_FRAMES, WAL_FORCE_BACKOFF_TICKS);
             loop {
                 interval.tick().await;
-                checkpointer.tick(&write_pool).await;
+                checkpointer.tick(&write_pool, &read_pool).await;
             }
         })
     }
 
     #[cfg(test)]
-    pub(crate) async fn wal_checkpoint_tick(&self, checkpointer: &mut WalCheckpointer) {
-        checkpointer.tick(&self.write_pool).await;
+    pub(crate) async fn wal_checkpoint_tick(
+        &self,
+        checkpointer: &mut WalCheckpointer,
+    ) -> WalTickOutcome {
+        checkpointer.tick(&self.write_pool, &self.read_pool).await
     }
 
     pub async fn freelist_count(&self) -> Result<i64> {
@@ -1319,8 +1421,46 @@ macro_rules! wal_journal_size_limit {
     };
 }
 const WAL_JOURNAL_SIZE_LIMIT: &str = wal_journal_size_limit!();
-/// Ticks skipped after a forced checkpoint stays busy (a pinned reader).
+/// Ticks skipped after a forced checkpoint stays pinned. Each further
+/// pinned attempt in a row doubles it, up to [`WAL_FORCE_BACKOFF_MAX_TICKS`]:
+/// a pin lasts hours, and every attempt stalls reads for the drain.
 const WAL_FORCE_BACKOFF_TICKS: u32 = 10;
+const WAL_FORCE_BACKOFF_MAX_TICKS: u32 = 60;
+/// How long a pinned forced checkpoint waits for the read connections that
+/// are checked out to come back. A transaction pinning the WAL lasts hours,
+/// so a short wait tells it apart. Readers never wait on the drain: it holds
+/// only idle connections, and the pool opens new ones for them.
+const WAL_DRAIN_WAIT: Duration = Duration::from_secs(2);
+/// How often the drain re-checks the read pool.
+const WAL_DRAIN_POLL: Duration = Duration::from_millis(10);
+
+/// What one [`WalCheckpointer::tick`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalTickOutcome {
+    /// The WAL is below the force threshold; only PASSIVE ran.
+    Passive,
+    /// Over the threshold, but backing off after a pinned attempt.
+    BackingOff,
+    /// The forced TRUNCATE checkpoint rewound the WAL.
+    Truncated,
+    /// The forced checkpoint stayed busy; after the drain saw every earlier
+    /// intentd read end (closing idle read connections that still held a
+    /// read transaction), a second one rewound the WAL.
+    TruncatedAfterDrain { closed_stale_readers: u32 },
+    /// The old pin is gone, but short readers kept the second checkpoint
+    /// busy; the next tick retries.
+    BusyAfterDrain,
+    /// Read-pool connections stayed checked out (or still opening) through
+    /// the drain. A long-lived intentd read transaction would do this, but
+    /// so would a connection whose setup outlasts the drain: inconclusive.
+    DrainTimedOut { connections_busy: u32 },
+    /// No read-pool connection was left from before the drain, yet the
+    /// checkpoint still stopped at the pinned frame: the reader is another
+    /// process, or a connection outside the read pool.
+    PinnedOutside,
+    /// A checkpoint or pool acquire failed.
+    Failed,
+}
 
 /// Periodic WAL checkpoint policy (intent-hq/intent#10613).
 ///
@@ -1331,10 +1471,20 @@ const WAL_FORCE_BACKOFF_TICKS: u32 = 10;
 /// WAL passes `force_frames`, a TRUNCATE checkpoint waits briefly for the
 /// open readers (new readers no longer pin the WAL once it is fully copied),
 /// then rewinds and truncates the file.
+///
+/// A reader that stays open for hours keeps that checkpoint busy for good.
+/// The tick then drains the read pool: it waits until every read connection
+/// is idle or its own, so every intentd read that was open before has
+/// ended. It hands them back at once, copies the WAL with a
+/// PASSIVE checkpoint, and retries the TRUNCATE. An unfinished copy that
+/// still stops at the pinned frame shows the reader is not intentd's; a
+/// drain that times out points at a long-lived intentd reader.
 pub(crate) struct WalCheckpointer {
     force_frames: i64,
     backoff_ticks: u32,
     skip_force_ticks: u32,
+    pinned_in_a_row: u32,
+    drain_wait: Duration,
 }
 
 impl WalCheckpointer {
@@ -1343,47 +1493,301 @@ impl WalCheckpointer {
             force_frames,
             backoff_ticks,
             skip_force_ticks: 0,
+            pinned_in_a_row: 0,
+            drain_wait: WAL_DRAIN_WAIT,
         }
     }
 
-    async fn tick(&mut self, write_pool: &StorePool) {
+    #[cfg(test)]
+    pub(crate) fn with_drain_wait(mut self, drain_wait: Duration) -> Self {
+        self.drain_wait = drain_wait;
+        self
+    }
+
+    async fn tick(&mut self, write_pool: &StorePool, read_pool: &StorePool) -> WalTickOutcome {
         let frames = match wal_checkpoint(write_pool, "PRAGMA wal_checkpoint(PASSIVE)").await {
             Ok((_, frames, _)) => frames,
             Err(e) => {
                 tracing::warn!(error = %e, "periodic WAL checkpoint failed");
-                return;
+                return WalTickOutcome::Failed;
             }
         };
         if frames <= self.force_frames {
-            return;
+            return WalTickOutcome::Passive;
         }
         if self.skip_force_ticks > 0 {
             self.skip_force_ticks -= 1;
-            return;
+            return WalTickOutcome::BackingOff;
         }
-        match force_wal_checkpoint(write_pool).await {
+        let outcome = match force_wal_checkpoint(write_pool).await {
             Ok((0, frames, checkpointed)) => {
                 tracing::info!(
                     frames,
                     checkpointed,
                     "forced WAL checkpoint truncated the WAL"
                 );
+                WalTickOutcome::Truncated
             }
-            Ok((busy, frames, checkpointed)) => {
-                self.skip_force_ticks = self.backoff_ticks;
-                tracing::warn!(
-                    busy,
-                    frames,
-                    checkpointed,
-                    "forced WAL checkpoint stayed busy; a long-lived read transaction is pinning the WAL"
-                );
+            Ok((_, frames, pinned_at)) => {
+                force_after_draining(write_pool, read_pool, self.drain_wait, frames, pinned_at)
+                    .await
             }
             Err(e) => {
-                self.skip_force_ticks = self.backoff_ticks;
                 tracing::warn!(error = %e, "forced WAL checkpoint failed");
+                WalTickOutcome::Failed
             }
+        };
+        self.skip_force_ticks = match outcome {
+            WalTickOutcome::DrainTimedOut { .. } | WalTickOutcome::PinnedOutside => {
+                self.pinned_in_a_row = self.pinned_in_a_row.saturating_add(1);
+                let doublings = self.pinned_in_a_row.saturating_sub(1).min(31);
+                self.backoff_ticks
+                    .saturating_mul(1 << doublings)
+                    .min(WAL_FORCE_BACKOFF_MAX_TICKS.max(self.backoff_ticks))
+            }
+            WalTickOutcome::Failed => self.backoff_ticks,
+            _ => {
+                self.pinned_in_a_row = 0;
+                0
+            }
+        };
+        outcome
+    }
+}
+
+/// Handle a forced checkpoint that stayed busy at frame `pinned_at` of
+/// `frames` (intent-hq/intent#10613): drain the read pool, copy, retry, and
+/// log where the pinning reader is.
+async fn force_after_draining(
+    write_pool: &StorePool,
+    read_pool: &StorePool,
+    drain_wait: Duration,
+    frames: i64,
+    pinned_at: i64,
+) -> WalTickOutcome {
+    let started = std::time::Instant::now();
+    let (held, drained) = drain_read_pool(read_pool, drain_wait).await;
+    if matches!(drained, Err(DrainError::Closed)) {
+        return WalTickOutcome::Failed;
+    }
+    let closed_stale_readers = close_stale_readers(held).await;
+    match drained {
+        Ok(()) | Err(DrainError::Closed) => {}
+        Err(DrainError::InUse(connections_busy)) => {
+            tracing::warn!(
+                connections_busy,
+                closed_stale_readers,
+                frames,
+                checkpointed = pinned_at,
+                "forced WAL checkpoint stayed busy, and intentd read connections stayed checked \
+                 out or opening for the whole drain; a long-lived intentd read transaction is \
+                 the likely cause, but this attempt cannot rule out slow connection setup"
+            );
+            return WalTickOutcome::DrainTimedOut { connections_busy };
         }
     }
+    // Every intentd read open before the drain has ended. A reader started
+    // since then holds a newer frame, so the copy passes `pinned_at` unless
+    // the pinning reader is not one of ours.
+    let copied = match wal_checkpoint(write_pool, "PRAGMA wal_checkpoint(PASSIVE)").await {
+        Ok((_, log, checkpointed)) => (log, checkpointed),
+        Err(e) => {
+            tracing::warn!(error = %e, "WAL checkpoint after draining the read pool failed");
+            return WalTickOutcome::Failed;
+        }
+    };
+    // Only an unfinished copy that has not moved shows an outside reader: a
+    // busy TRUNCATE may have copied every frame and waited only on a reader
+    // at the newest frame, which has ended. A smaller log means SQLite
+    // rewound the WAL meanwhile.
+    let (log, checkpointed) = copied;
+    if log >= frames && checkpointed < log && checkpointed <= pinned_at {
+        tracing::warn!(
+            frames = log,
+            checkpointed,
+            closed_stale_readers,
+            "WAL checkpoint stayed pinned with no intentd read-pool connection holding a read \
+             from before (idle ones included); another process (or a connection outside the \
+             read pool) holds a read transaction on the database, for example a SQLite browser \
+             or script. Close it so the WAL can shrink"
+        );
+        return WalTickOutcome::PinnedOutside;
+    }
+    match force_wal_checkpoint(write_pool).await {
+        Ok((0, frames, checkpointed)) => {
+            tracing::info!(
+                frames,
+                checkpointed,
+                closed_stale_readers,
+                elapsed_ms = elapsed_ms(started),
+                "forced WAL checkpoint truncated the WAL after draining the read pool"
+            );
+            WalTickOutcome::TruncatedAfterDrain {
+                closed_stale_readers,
+            }
+        }
+        Ok((busy, frames, checkpointed)) => {
+            tracing::info!(
+                busy,
+                frames,
+                checkpointed,
+                closed_stale_readers,
+                "forced WAL checkpoint after draining the read pool stayed busy behind short \
+                 readers; the next tick retries"
+            );
+            WalTickOutcome::BusyAfterDrain
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "forced WAL checkpoint after draining the read pool failed");
+            WalTickOutcome::Failed
+        }
+    }
+}
+
+/// Wait until every read-pool connection is idle or held here: then no read
+/// transaction open before the drain is still open on a checked-out
+/// connection. Idle connections are taken as they appear so other readers
+/// cannot reuse them; the drain never opens one, so slow connection setup is
+/// never counted as a reader. Returns the held connections, for
+/// [`close_stale_readers`]. `InUse` carries the fewest connections seen
+/// checked out by others or still opening (`SQLx` counts a connection in
+/// `size` before its setup ends); a pinning reader is one of them at every
+/// sample.
+async fn drain_read_pool(
+    read_pool: &StorePool,
+    wait: Duration,
+) -> (Vec<PooledReader>, std::result::Result<(), DrainError>) {
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut held = Vec::new();
+    let mut fewest_in_use = usize::MAX;
+    loop {
+        while let Some(conn) = read_pool.try_acquire() {
+            held.push(conn);
+        }
+        if read_pool.is_closed() {
+            return (held, Err(DrainError::Closed));
+        }
+        // Idle first: a connection checked out between the reads lowers
+        // `idle`, which only makes the check stricter.
+        let idle = read_pool.num_idle();
+        let size = read_pool.size() as usize;
+        let in_use = size.saturating_sub(idle + held.len());
+        if in_use == 0 {
+            return (held, Ok(()));
+        }
+        fewest_in_use = fewest_in_use.min(in_use);
+        if tokio::time::Instant::now() >= deadline {
+            let busy = u32::try_from(fewest_in_use).unwrap_or(u32::MAX);
+            return (held, Err(DrainError::InUse(busy)));
+        }
+        tokio::time::sleep(WAL_DRAIN_POLL).await;
+    }
+}
+
+type PooledReader = sqlx::pool::PoolConnection<sqlx::Sqlite>;
+
+/// How long closing one stale read connection may take before the tick moves on.
+const STALE_READER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Close every idle read connection the drain holds that still has a read
+/// transaction open, and hand the rest back to the pool. An idle connection
+/// should never hold one; one that does pins the WAL for good
+/// (intent-hq/intent#10613). Each is logged with what `SQLite` still knows
+/// about it, as a lead to the code that left it open. Returns how many were
+/// taken out of the pool, whether or not their close succeeded.
+async fn close_stale_readers(held: Vec<PooledReader>) -> u32 {
+    use sqlx::Connection;
+
+    let mut closed = 0;
+    for mut conn in held {
+        let open = match open_read_state(&mut conn).await {
+            Ok(Some(open)) => open,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not inspect an idle read connection");
+                continue;
+            }
+        };
+        tracing::warn!(
+            explicit_transaction = open.explicit_transaction,
+            running_sql = %open.running_sql,
+            opened_by = %open.opened_by,
+            opened_secs_ago = open.opened_ago.map(|ago| ago.as_secs()),
+            "an idle intentd read connection still held a read transaction, pinning the WAL; \
+             closing it"
+        );
+        match tokio::time::timeout(STALE_READER_CLOSE_TIMEOUT, conn.detach().close()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "closing a stale idle read connection failed"),
+            Err(_) => tracing::warn!("closing a stale idle read connection timed out"),
+        }
+        closed += 1;
+    }
+    closed
+}
+
+/// What an idle connection still holding a transaction shows about it.
+pub(crate) struct OpenRead {
+    /// A `BEGIN` without its `COMMIT`/`ROLLBACK` (autocommit off), rather than
+    /// a statement that was never reset.
+    pub(crate) explicit_transaction: bool,
+    /// Statements stepped but not reset; `SQLx` resets each after use, so
+    /// usually none.
+    pub(crate) running_sql: String,
+    /// The statement that opened the transaction, and for a `BEGIN` the one
+    /// after it ([`read_tracking`]).
+    pub(crate) opened_by: String,
+    /// How long ago the transaction opened.
+    pub(crate) opened_ago: Option<Duration>,
+}
+
+/// `Some` when `conn` holds a transaction.
+pub(crate) async fn open_read_state(conn: &mut PooledReader) -> sqlx::Result<Option<OpenRead>> {
+    const SQL_CHARS: usize = 200;
+    let mut handle = conn.lock_handle().await?;
+    let db = handle.as_raw_handle().as_ptr();
+    let mut running = Vec::new();
+    // SAFETY: `handle` locks the connection for this scope, so no statement
+    // runs on `db` concurrently; the statement pointers come from `db` and
+    // are only read here, and `sqlite3_sql` text lives as long as its
+    // statement, which is not finalized while the lock is held.
+    let explicit_transaction = unsafe {
+        if libsqlite3_sys::sqlite3_txn_state(db, std::ptr::null())
+            == libsqlite3_sys::SQLITE_TXN_NONE
+        {
+            return Ok(None);
+        }
+        let mut stmt = libsqlite3_sys::sqlite3_next_stmt(db, std::ptr::null_mut());
+        while !stmt.is_null() {
+            if libsqlite3_sys::sqlite3_stmt_busy(stmt) != 0 {
+                let sql = libsqlite3_sys::sqlite3_sql(stmt);
+                if !sql.is_null() {
+                    let text = std::ffi::CStr::from_ptr(sql).to_string_lossy();
+                    running.push(text.chars().take(SQL_CHARS).collect::<String>());
+                }
+            }
+            stmt = libsqlite3_sys::sqlite3_next_stmt(db, stmt);
+        }
+        libsqlite3_sys::sqlite3_get_autocommit(db) == 0
+    };
+    let (opened_by, opened_ago) =
+        read_tracking::opened_by(db).unwrap_or_else(|| ("not tracked".to_string(), None));
+    Ok(Some(OpenRead {
+        explicit_transaction,
+        running_sql: if running.is_empty() {
+            "none".to_string()
+        } else {
+            running.join(" | ")
+        },
+        opened_by,
+        opened_ago,
+    }))
+}
+
+enum DrainError {
+    /// At least this many read connections stayed checked out or opening until the deadline.
+    InUse(u32),
+    Closed,
 }
 
 /// A `PRAGMA wal_checkpoint` row as `(busy, log_frames, checkpointed_frames)`.
@@ -1461,7 +1865,7 @@ async fn connect_write_owned(
         opts
     };
 
-    retain_pool_owner(SqlitePoolOptions::new(), owner.clone())
+    retain_pool_owner(SqlitePoolOptions::new(), owner.clone(), false)
         .max_connections(1)
         .acquire_timeout(acquire_timeout)
         .connect_with(retain_owner(opts, owner))
@@ -1535,6 +1939,76 @@ async fn with_wal_progress<T>(
 async fn replay_leftover_wal(
     db_path: &Path,
     owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
+    startup: Option<&intent_core::startup::StartupStatus>,
+) -> Option<sqlx::SqliteConnection> {
+    let conn = replay_leftover_wal_inner(db_path, owner, startup).await;
+    if let Some(status) = startup {
+        status.preparing_step(None);
+    }
+    conn
+}
+
+/// Migrations this build would apply. An unmigrated (new) database counts
+/// none: creating it is not a slow upgrade worth naming. A recorded but
+/// failed (dirty) migration is not pending: the run refuses it at once.
+async fn pending_migrations(pool: &sqlx::SqlitePool) -> usize {
+    let Ok(rows) = sqlx::query("SELECT version FROM _sqlx_migrations")
+        .fetch_all(pool)
+        .await
+    else {
+        return 0;
+    };
+    let applied: std::collections::HashSet<i64> =
+        rows.iter().map(|row| row.get::<i64, _>(0)).collect();
+    if applied.is_empty() {
+        return 0;
+    }
+    MIGRATOR
+        .iter()
+        .filter(|m| m.migration_type.is_up_migration() && !applied.contains(&m.version))
+        .count()
+}
+
+#[cfg_attr(
+    not(all(unix, debug_assertions)),
+    expect(clippy::unused_async, reason = "only the debug unix test gate awaits")
+)]
+async fn enter_preparing_step(
+    startup: Option<&intent_core::startup::StartupStatus>,
+    step: intent_core::startup::PreparingStep,
+) {
+    let Some(status) = startup else { return };
+    status.preparing_step(Some(step));
+    #[cfg(all(unix, debug_assertions))]
+    preparing_step_test_gate(step).await;
+}
+
+/// Debug-only subprocess seam: hold a named preparing step until the test
+/// releases it, so status can be observed while the step is current.
+#[cfg(all(unix, debug_assertions))]
+async fn preparing_step_test_gate(step: intent_core::startup::PreparingStep) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(path) = std::env::var_os("INTENTD_TEST_PREPARING_STEP_GATE") else {
+        return;
+    };
+    let stage = match step {
+        intent_core::startup::PreparingStep::RecoveringDatabase => b'r',
+        intent_core::startup::PreparingStep::MigratingDatabase => b'm',
+    };
+    let held = async {
+        let mut gate = tokio::net::UnixStream::connect(path).await?;
+        gate.write_u8(stage).await?;
+        gate.read_u8().await
+    };
+    if let Err(error) = held.await {
+        tracing::warn!(%error, "preparing step test gate failed");
+    }
+}
+
+async fn replay_leftover_wal_inner(
+    db_path: &Path,
+    owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
+    startup: Option<&intent_core::startup::StartupStatus>,
 ) -> Option<sqlx::SqliteConnection> {
     use sqlx::ConnectOptions;
 
@@ -1550,6 +2024,11 @@ async fn replay_leftover_wal(
         checkpoint,
         "replaying the SQLite WAL left by the previous run before startup"
     );
+    enter_preparing_step(
+        startup,
+        intent_core::startup::PreparingStep::RecoveringDatabase,
+    )
+    .await;
     let started = std::time::Instant::now();
     let opts = retain_owner(
         SqliteConnectOptions::new()
@@ -1746,7 +2225,7 @@ async fn connect_read_owned_timeout(
     // database and still succeed under `query_only`.
     let opts = opts.pragma("query_only", "ON");
 
-    retain_pool_owner(SqlitePoolOptions::new(), owner.clone())
+    retain_pool_owner(SqlitePoolOptions::new(), owner.clone(), true)
         .max_connections(32)
         .acquire_timeout(acquire_timeout)
         .connect_with(retain_owner(opts, owner))
@@ -1763,14 +2242,22 @@ async fn connect_read_owned_timeout(
 /// option PRAGMAs before this hook, so owned options contain only local settings.
 /// Internal acquisition timeouts may cancel this future; the `SQLite` destructor
 /// then retains the lease until the actual busy worker finishes and closes.
+/// `track_reads` records transaction openers ([`read_tracking`]).
 fn retain_pool_owner(
     options: SqlitePoolOptions,
     owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
+    track_reads: bool,
 ) -> SqlitePoolOptions {
-    match owner {
-        Some(owner) => options.after_connect(move |connection, _metadata| {
-            let owner = owner.clone();
-            Box::pin(async move {
+    if owner.is_none() && !track_reads {
+        return options;
+    }
+    options.after_connect(move |connection, _metadata| {
+        let owner = owner.clone();
+        Box::pin(async move {
+            if track_reads {
+                read_tracking::install(connection).await?;
+            }
+            if let Some(owner) = owner {
                 connection.lock_handle().await?.create_collation(
                     "intent_daemon_ownership",
                     move |left, right| {
@@ -1789,11 +2276,10 @@ fn retain_pool_owner(
                 ))
                 .execute(connection)
                 .await?;
-                Ok(())
-            })
-        }),
-        None => options,
-    }
+            }
+            Ok(())
+        })
+    })
 }
 
 /// Attach the lease to both future connection creation and the actual `SQLite`

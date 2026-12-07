@@ -214,8 +214,9 @@ version_group = "intentd"
 # baseline policy. Its commits are not included in intentd's changelog.
 # Like the lib crates it is never tagged, released, or given its own changelog
 # by release-plz. The Release PR advances crates/intentd-sitter/Cargo.toml when
-# sitter files change; publish through the existing
-# `sitter-v<Cargo.toml version>` tag route.
+# sitter files change; after that PR merges, the Release-plz release job runs
+# scripts/sitter-release-tag.py, which pushes `sitter-v<Cargo.toml version>`
+# and so starts release-sitter.yml.
 #
 # A sitter-only release must not bump intentd: release-plz's dependent-package
 # pass ignores version_group, so bumping intentd alone splits it from its

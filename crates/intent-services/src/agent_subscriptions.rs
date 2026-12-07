@@ -859,6 +859,62 @@ impl Services {
         Some(id)
     }
 
+    /// Move `from`'s in-memory watches to `to` (`agent.handOff`): the watches
+    /// it holds (renamed to `to_name`) and the watches on it, plus its
+    /// delegation groups and its membership in others'. Returns how many
+    /// watches moved and every group that names `to` afterwards, for the
+    /// caller to persist: a replay after a failed save finds nothing left to
+    /// rewrite but still gets the groups, so it saves them again.
+    pub(crate) fn transfer_watches_in_memory(
+        &self,
+        from: &AgentId,
+        to: &AgentId,
+        to_name: &str,
+    ) -> (usize, Vec<DelegationGroup>) {
+        let mut registry = self
+            .agent_subscriptions
+            .lock()
+            .expect("agent subscription registry poisoned");
+        let mut moved = 0;
+        for watch in &mut registry.subscriptions {
+            if &watch.parent_agent_id == from {
+                watch.parent_agent_id = to.clone();
+                to_name.clone_into(&mut watch.parent_agent_name);
+                moved += 1;
+            }
+            if &watch.child_agent_id == from {
+                watch.child_agent_id = to.clone();
+                moved += 1;
+            }
+        }
+        let mut groups = Vec::new();
+        for group in &mut registry.delegation_groups {
+            if &group.parent_agent_id == from {
+                group.parent_agent_id = to.clone();
+            }
+            for list in [
+                &mut group.expected_agent_ids,
+                &mut group.completed_agent_ids,
+                &mut group.deleted_agent_ids,
+            ] {
+                for id in list.iter_mut().filter(|id| *id == from) {
+                    *id = to.clone();
+                }
+            }
+            let names_to = &group.parent_agent_id == to
+                || group
+                    .expected_agent_ids
+                    .iter()
+                    .chain(&group.completed_agent_ids)
+                    .chain(&group.deleted_agent_ids)
+                    .any(|id| id == to);
+            if names_to {
+                groups.push(group.clone());
+            }
+        }
+        (moved, groups)
+    }
+
     /// All watches registered by `parent_agent_id`, regardless of workspace
     /// (consumed by `agent.getSubscriptions` + delivery/cleanup).
     pub(crate) fn list_watches_for_parent(
@@ -2054,9 +2110,11 @@ impl Services {
                             // disappears without a wake, then leave the watch
                             // armed.
                             if watch_ids.is_some() {
-                                self.mark_interim_skipped_idle_preserving_provenance(child_id);
+                                self.mark_interim_skipped_idle_preserving_provenance(
+                                    child_id, None,
+                                );
                             } else {
-                                self.mark_interim_skipped_idle(child_id);
+                                self.mark_interim_skipped_idle(child_id, None);
                             }
                             return;
                         } else if reasons.any_external() {
@@ -2081,7 +2139,7 @@ impl Services {
                             // (report = settlement; a missed wake must
                             // deliver at boot — e.g. SUB-1 sender-watches
                             // that get no report-time wake).
-                            self.mark_interim_skipped_idle_stale_report(child_id);
+                            self.mark_interim_skipped_idle_stale_report(child_id, None);
                             return;
                         } else {
                             true
@@ -2484,7 +2542,7 @@ impl Services {
                         if event_type == intent_core::events::AGENT_IDLE
                             && self.agent_is_waiting_on_agents_durable(&child_id).await
                         {
-                            self.mark_interim_skipped_idle_preserving_provenance(&child_id);
+                            self.mark_interim_skipped_idle_preserving_provenance(&child_id, None);
                             continue;
                         }
                         // Same emit-time `isWaitingForOtherAgents` stamp as

@@ -106,6 +106,8 @@ impl OriginalTurn {
     }
 }
 
+pub(crate) mod auto_compact;
+pub(crate) mod compaction;
 mod monitor_wake;
 mod repository_origin;
 mod steer;
@@ -738,6 +740,9 @@ pub struct TurnOptions {
     /// `Error::LeaseLost` and writes nothing. [`AgentManager::send_message`]
     /// takes it out of the options, so no worker or requeue carries it.
     pub(crate) delivery_claim: Option<DeliveryClaim>,
+    /// Set only on an `agent.compact` turn (intent-hq/intent#10787): the
+    /// bare `/compact` prompt, with no envelope, user row or completion.
+    pub(crate) compaction: Option<Arc<compaction::CompactionTurn>>,
 }
 
 /// A delivery claim shared with the wake send it guards; see
@@ -3413,6 +3418,11 @@ pub struct AgentManager {
     /// prompt). Consumed by [`AgentManager::build_turn_prompt`] so the block
     /// fires exactly once per fresh session and re-fires after a recreate.
     prepend_pending: Arc<Mutex<HashSet<AgentId>>>,
+    /// Assistant agents whose current provider session already got the app
+    /// guide's rules and section list; their later turns get a one-line
+    /// pointer (intent-hq/intent#10785). Cleared with a fresh session or a
+    /// teardown, so the next session gets the list again.
+    guide_index_sent: Arc<Mutex<HashSet<AgentId>>>,
     /// When the daemon last wrote `session/cancel` for each agent (the
     /// keep-alive interrupt and the idle-timeout settle). ACP cancels are
     /// notifications the adapter may apply late, after the NEXT prompt has
@@ -3582,7 +3592,7 @@ pub(crate) fn local_launch_profile(
 /// [`local_launch_profile`] against the daemon user's home: the overlay a
 /// probe or one-shot of a provider without an installed context runs with.
 pub(crate) fn local_launch_overlay(profile: &intent_acp::ProfileEnv) -> intent_acp::ProfileEnv {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let home = crate::provider_profiles::daemon_home();
     local_launch_overlay_in(profile, home.as_deref())
 }
 
@@ -3965,6 +3975,7 @@ impl AgentManager {
             remote_machine_sign_in: Arc::new(Mutex::new(HashMap::new())),
             setup_failure_notified: Arc::new(Mutex::new(HashSet::new())),
             prepend_pending: Arc::new(Mutex::new(HashSet::new())),
+            guide_index_sent: Arc::new(Mutex::new(HashSet::new())),
             stale_cancels: Arc::new(Mutex::new(HashMap::new())),
             interrupt_ids: Arc::new(Mutex::new(HashMap::new())),
             active_delivery_groups: Arc::new(Mutex::new(HashMap::new())),
@@ -4750,7 +4761,7 @@ impl AgentManager {
                 None
             };
             let skills_environment = self
-                .skill_environment(agent_type, &cwd, opts.profile_env.cloned())
+                .skill_environment(opts.provider.id, &cwd, opts.profile_env.cloned())
                 .await;
             if let Some(mut assembled) = crate::rules::assemble_system_prompt_sections(
                 &self.services.store,
@@ -4948,6 +4959,7 @@ impl AgentManager {
         let terminal_host: Arc<dyn intent_acp::TerminalHost> =
             self.services.ports.runtime().agent_terminal_host(
                 &self.services,
+                &agent_id,
                 opts.provider.terminal_requires_shell,
                 Some(cwd.clone()),
             );
@@ -5202,7 +5214,7 @@ impl AgentManager {
     /// skills an agent's prompt lists.
     async fn skill_environment(
         &self,
-        agent_type: &str,
+        provider_id: &str,
         cwd: &std::path::Path,
         profile_env: Option<intent_acp::ProfileEnv>,
     ) -> crate::skill_catalog::SkillEnvironment {
@@ -5213,12 +5225,13 @@ impl AgentManager {
         )
         .await;
         let mut environment = crate::skill_catalog::SkillEnvironment::new(
-            agent_type,
+            provider_id,
             Some(crate::skill_catalog::intent_mcp_servers(
                 &settings, &configs,
             )),
         );
-        if let Some(cli) = intent_providers::installed_cli::InstalledCli::for_provider(agent_type) {
+        if let Some(cli) = intent_providers::installed_cli::InstalledCli::for_provider(provider_id)
+        {
             if let Ok(context) =
                 crate::installed_cli::InstalledContext::discover_for(cli, profile_env.map(Arc::new))
                     .await
@@ -5677,10 +5690,15 @@ impl AgentManager {
                 {
                     let mut guard = notes.lock().await;
                     let (guard_mut, ws) = (&mut guard, &session_record.workspace_id);
-                    boxed_await(move || {
+                    let compact = boxed_await(move || {
                         Services::drain_replay_notifications(guard_mut, agent_id, Some(ws))
                     })
                     .await;
+                    if let Some(compactable) = compact {
+                        self.services
+                            .record_compact_command(agent_id, compactable)
+                            .await;
+                    }
                 }
                 boxed_await(|| {
                     Self::maybe_bypass_permissions(
@@ -6404,7 +6422,10 @@ impl AgentManager {
     /// for a brand-new agent, or the resume-impossible recreate) — never on a
     /// `session/load` resume, where the provider retained the prior context
     /// that already carried the prompt.
+    /// A fresh session has none of the earlier turns' context, so the
+    /// Assistant's app guide list is sent again too.
     fn arm_first_turn_prepend(&self, agent_id: &AgentId, provider: &ProviderConfig) {
+        self.guide_index_sent.lock().unwrap().remove(agent_id);
         if provider.injection_mechanism == InjectionMechanism::FirstTurnPrepend {
             self.prepend_pending
                 .lock()
@@ -6789,6 +6810,15 @@ impl AgentManager {
         content: &str,
         options: &TurnOptions,
     ) -> Result<Vec<ContentBlock>> {
+        // A compaction is the bare command (intent-hq/intent#10787): CLIs run
+        // `/compact` only when it leads the prompt, so no envelope layer
+        // (role reminder, goal, context, snapshot, setup notice, first-turn
+        // or replay prepend) is added, and none of the one-shot prepend flags
+        // is consumed — the next real turn still delivers them.
+        if options.compaction.is_some() {
+            self.active_delivery_groups.lock().unwrap().remove(agent_id);
+            return Ok(text_prompt(content));
+        }
         // Combined interrupt delivery (monorepo#1014): the preempted
         // message's text precedes the interrupt message's own content.
         // For legacy prepends when the ACP session was recreated, history
@@ -6946,7 +6976,13 @@ impl AgentManager {
         // `contextReferences` (port of the FE reference builder in
         // `agent-backend-handler.service.ts`); an explicit `stdinContext`
         // always wins.
-        let stdin_context = turn_stdin_context(workspace_id, options);
+        let with_guide_index = workspace_id.is_chief()
+            && self
+                .guide_index_sent
+                .lock()
+                .unwrap()
+                .insert(agent_id.clone());
+        let stdin_context = turn_stdin_context(workspace_id, options, with_guide_index);
         let stdin_context = stdin_context.as_deref();
         // Per-turn agent state snapshot (`current ws.agent.snapshot() =>
         // {...}`): the outermost RECURRING per-turn decoration — before
@@ -7608,6 +7644,10 @@ impl AgentManager {
         if let Some(child) = child {
             child.kill_tree().await;
         }
+        self.services
+            .pty()
+            .kill_scope(&crate::feature_ports::agent_terminal_scope(agent_id))
+            .await;
         removed
     }
 
@@ -7686,6 +7726,11 @@ impl AgentManager {
         if !children.is_empty() {
             RuntimeTeardown::kill_trees(children).await;
         }
+        let scopes: Vec<String> = agent_ids
+            .iter()
+            .map(crate::feature_ports::agent_terminal_scope)
+            .collect();
+        self.services.pty().kill_scopes(&scopes).await;
         fence
     }
 
@@ -7784,6 +7829,7 @@ impl AgentManager {
         self.recreated.lock().unwrap().remove(agent_id);
         self.active_delivery_groups.lock().unwrap().remove(agent_id);
         self.prepend_pending.lock().unwrap().remove(agent_id);
+        self.guide_index_sent.lock().unwrap().remove(agent_id);
         // A spawn attempt cancelled by this teardown never reaches the
         // spawn-failure publisher that would consume its provider record.
         self.spawn_attempt_provider.lock().unwrap().remove(agent_id);
@@ -7799,6 +7845,7 @@ impl AgentManager {
         // later unrelated truncation must start a fresh episode rather than
         // inherit the old count and hit the cap early.
         self.services.take_truncation_redrive(agent_id);
+        self.services.take_background_job_reminder(agent_id);
         self.services.clear_truncation_redrives(agent_id);
         // The aborted worker's quota failover chain (PROTOCOL §5.54) belongs
         // to the aborted turn; the next worker re-arms its own.
@@ -8024,6 +8071,7 @@ impl AgentManager {
         // later unrelated truncation must start a fresh episode rather than
         // inherit the old count and hit the cap early.
         self.services.take_truncation_redrive(agent_id);
+        self.services.take_background_job_reminder(agent_id);
         self.services.clear_truncation_redrives(agent_id);
         // Persist the streamed-so-far assistant content as an interrupted
         // assistant row, stamped with the interruption reason (+ sender
@@ -8193,7 +8241,14 @@ impl AgentManager {
         // channel lock is released when its task drops, so this cannot deadlock.
         {
             let mut guard = notes.lock().await;
-            Services::drain_replay_notifications(&mut guard, agent_id, workspace_id.as_ref()).await;
+            if let Some(compactable) =
+                Services::drain_replay_notifications(&mut guard, agent_id, workspace_id.as_ref())
+                    .await
+            {
+                self.services
+                    .record_compact_command(agent_id, compactable)
+                    .await;
+            }
         }
         // Mark the process idle (reapable) but keep its handle so it survives
         // for a follow-up resume. Flip BEFORE the slot release so the release
@@ -11944,6 +11999,14 @@ impl AgentManager {
         // context occupancy is recorded in-memory and any cost is persisted
         // cost-only (§5.23) — no turn, no busy slot, no phantom stream events
         // — instead of being dropped.
+        // The adapter's command list (intent-hq/intent#10787) opens no turn.
+        if let Some(compactable) = intent_acp::session::advertised_compact_command(&first) {
+            drop(guard);
+            self.services
+                .record_compact_command(agent_id, compactable)
+                .await;
+            return true;
+        }
         match intent_acp::session::map_notification(&first) {
             // A thought chunk materializes a `thinking` block just like a
             // message chunk materializes a `text` one, so it opens a turn on
@@ -11965,7 +12028,8 @@ impl AgentManager {
                 // Context occupancy (intent-hq/intent#3797): latest-wins
                 // in-memory record, never a token-tally input.
                 self.services
-                    .record_context_usage(agent_id, usage.used, usage.size);
+                    .record_context_usage(agent_id, usage.used, usage.size)
+                    .await;
                 if let Some(cost) = usage.cost {
                     self.services
                         .persist_cost_only_ordered(
@@ -12298,6 +12362,7 @@ impl AgentManager {
         // episode too (monorepo#2863): drop the streak and any stale arm.
         self.services.clear_truncation_redrives(agent_id);
         self.services.take_truncation_redrive(agent_id);
+        self.services.take_background_job_reminder(agent_id);
         if let Some(turn) = failed_turn {
             self.release_in_flight_slot(agent_id, turn);
         }
@@ -13699,7 +13764,7 @@ impl AgentManager {
         // command is built, so a login-shell home variable never fills in
         // over it.
         let profile_env = profile_env.map(|profile| {
-            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let home = crate::provider_profiles::daemon_home();
             local_launch_profile(&profile, home.as_deref())
         });
         let mut opts = SpawnOptions::new(&resolved.provider);
@@ -14494,6 +14559,11 @@ impl AgentManager {
             }
         }
         RuntimeTeardown::kill_trees(children).await;
+        let scopes: Vec<String> = ids
+            .iter()
+            .map(crate::feature_ports::agent_terminal_scope)
+            .collect();
+        self.services.pty().kill_scopes(&scopes).await;
         // The daemon-managed Unsloth server is not an agent child — tear it
         // down explicitly so a clean shutdown never orphans it.
         self.unsloth.shutdown().await;
@@ -14953,8 +15023,21 @@ const PROCESS_GROUP_TERM_GRACE: Duration = Duration::from_secs(2);
 /// Short bounded window after the SIGKILL sweep in [`kill_child_trees`] during
 /// which the reap tasks are awaited so killed children are actually `wait()`ed
 /// before returning (`SIGKILLed` children reap almost instantly).
-#[cfg(unix)]
 const KILL_SWEEP_REAP_GRACE: Duration = Duration::from_millis(500);
+
+#[cfg(not(test))]
+const fn kill_sweep_reap_grace() -> Duration {
+    KILL_SWEEP_REAP_GRACE
+}
+
+#[cfg(test)]
+fn kill_sweep_reap_grace() -> Duration {
+    // Under coverage or stress load, init reaping a SIGKILLed orphan or a
+    // stalled test process can exceed the 500ms production bound. Scale with
+    // `INTENTD_TEST_TIMEOUT_MULTIPLIER` so tests do not retain launch dirs on a
+    // slow runner while normal runs still return on the first poll.
+    intentd_test_support::test_timeout(KILL_SWEEP_REAP_GRACE * 4)
+}
 
 /// Spawn `cleanup` on `runtime` as a task no caller owns: it runs with
 /// [`intent_core::Caller::Daemon`] bound (like [`intent_core::spawn_daemon`])
@@ -15019,19 +15102,22 @@ async fn kill_child_tree(mut child: Child, spawn_pid: Option<u32>) -> bool {
     let Some(pid) = child.id().or(spawn_pid) else {
         let _ = child.start_kill();
         return matches!(
-            tokio::time::timeout(KILL_SWEEP_REAP_GRACE, child.wait()).await,
+            tokio::time::timeout(kill_sweep_reap_grace(), child.wait()).await,
             Ok(Ok(_))
-        );
+        ) || matches!(child.try_wait(), Ok(Some(_)));
     };
     let descendants = descendant_pids(pid).await;
     let pgid = Pid::from_raw(pid.cast_signed());
     let _ = killpg(pgid, Signal::SIGTERM);
     // Wait briefly for the group to drain, then SIGKILL the whole group so any
     // grandchild that ignored SIGTERM is still removed.
-    let _ = tokio::time::timeout(PROCESS_GROUP_TERM_GRACE, child.wait()).await;
+    tokio::select! {
+        _ = child.wait() => {}
+        () = shared_grace_window(tokio::time::Instant::now() + PROCESS_GROUP_TERM_GRACE) => {}
+    }
     let _ = killpg(pgid, Signal::SIGKILL);
     sweep_escaped_descendants(&descendants).await;
-    confirm_tree_exit(&mut child, pgid, &descendants, KILL_SWEEP_REAP_GRACE).await
+    confirm_tree_exit(&mut child, pgid, &descendants, kill_sweep_reap_grace()).await
 }
 
 /// Observe the existing sweep's completion under one fixed deadline. These
@@ -15052,7 +15138,8 @@ async fn confirm_tree_exit(
     if !matches!(
         tokio::time::timeout_at(deadline, child.wait()).await,
         Ok(Ok(_))
-    ) {
+    ) && !matches!(child.try_wait(), Ok(Some(_)))
+    {
         return false;
     }
     loop {
@@ -15079,9 +15166,9 @@ async fn confirm_tree_exit(
 async fn kill_child_tree(mut child: Child, _spawn_pid: Option<u32>) -> bool {
     let _ = child.start_kill();
     matches!(
-        tokio::time::timeout(Duration::from_millis(500), child.wait()).await,
+        tokio::time::timeout(kill_sweep_reap_grace(), child.wait()).await,
         Ok(Ok(_))
-    )
+    ) || matches!(child.try_wait(), Ok(Some(_)))
 }
 
 #[expect(clippy::similar_names)] // pid/pgid are the POSIX terms
@@ -15162,7 +15249,7 @@ async fn kill_child_trees(children: Vec<(Child, Option<u32>)>) {
     // SIGKILLed children are actually `wait()`ed before returning. Any
     // straggler past this window is still reaped by its background task; the
     // bound just keeps total shutdown within budget.
-    let reap_deadline = tokio::time::Instant::now() + KILL_SWEEP_REAP_GRACE;
+    let reap_deadline = tokio::time::Instant::now() + kill_sweep_reap_grace();
     for mut w in pending {
         let _ = tokio::time::timeout_at(reap_deadline, &mut w).await;
     }
@@ -15318,6 +15405,40 @@ mod kill_sweep_tests {
         assert!(killpg(Pid::from_raw(other_pid), None).is_ok());
         other.kill().await.unwrap();
         assert!(confirm_tree_exit(&mut leader, pgid, &[other_pid], grace).await);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn confirm_tree_exit_observes_already_exited_child_past_deadline() {
+        use nix::errno::Errno;
+        use nix::sys::wait::{waitid, Id, WaitPidFlag};
+        use nix::unistd::Pid;
+
+        let mut child = tokio::process::Command::new("true")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = Pid::from_raw(child.id().unwrap().cast_signed());
+        // Wait for `true` to exit without reaping it and without yielding to
+        // Tokio's I/O driver, so `child.wait()`'s pidfd readiness has not been
+        // polled yet when `timeout_at` hits `Duration::ZERO` (simulating a
+        // scheduler/SIGSTOP stall across the deadline before epoll runs).
+        loop {
+            match waitid(Id::Pid(pgid), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT) {
+                Ok(_) => break,
+                Err(Errno::EINTR) => {}
+                Err(e) => panic!("waitid failed: {e}"),
+            }
+        }
+        assert!(
+            child.id().is_some(),
+            "child must remain unreaped before confirm_tree_exit"
+        );
+        assert!(confirm_tree_exit(&mut child, pgid, &[], Duration::ZERO).await);
+        assert!(
+            child.id().is_none(),
+            "confirm_tree_exit's try_wait fallback must reap the exited child"
+        );
     }
 
     /// Children that survive SIGTERM, each its own process-group leader:
@@ -15494,8 +15615,13 @@ mod shutdown_writer_tests {
 /// The turn's `Context:` text: an explicit non-empty `stdinContext` wins,
 /// else one synthesised from `contextReferences` (port of the FE reference
 /// builder in `agent-backend-handler.service.ts`). An Assistant workspace
-/// adds its app knowledge, which follows the installed daemon.
-fn turn_stdin_context(workspace_id: &WorkspaceId, options: &TurnOptions) -> Option<String> {
+/// adds its app guide, which follows the installed daemon: its rules and
+/// section list when `with_guide_index`, else a one-line pointer.
+fn turn_stdin_context(
+    workspace_id: &WorkspaceId,
+    options: &TurnOptions,
+    with_guide_index: bool,
+) -> Option<String> {
     let stdin_context = match options.stdin_context.as_deref() {
         Some(ctx) if !ctx.is_empty() => Some(ctx.to_string()),
         _ => build_stdin_context_from_context_references(options.context_references.as_ref())
@@ -15504,6 +15630,7 @@ fn turn_stdin_context(workspace_id: &WorkspaceId, options: &TurnOptions) -> Opti
     if workspace_id.is_chief() {
         return Some(crate::assistant_context::turn_context(
             stdin_context.as_deref(),
+            with_guide_index,
         ));
     }
     stdin_context
@@ -16840,7 +16967,20 @@ async fn run_message_worker(
     // than starting a new one (an idle-timeout warning turn, a truncation
     // nudge, a stale or requeued redelivery): no timed return home there.
     let mut continuation_turn = false;
+    // A compaction turn (intent-hq/intent#10787) is only ever the worker's
+    // first turn. The guard settles it as cancelled if the worker is aborted
+    // before the turn ends; every other exit settles it explicitly.
+    let mut compaction_guard = options.compaction.as_ref().map(|turn| {
+        tracing::debug!(agent = %agent_id, compaction = %turn.id, "compaction turn starting");
+        compaction::CompactionGuard::new(&mgr.services, &agent_id)
+    });
+    // Whether the worker's latest turn was a compaction: a compaction-only
+    // worker (`agent.compact` with no `thenMessage`, every auto-compaction)
+    // gives the user nothing new to read, so it raises no Unread mark at the
+    // end (PROTOCOL §5.5). A later real turn from the drain clears it.
+    let mut last_turn_was_compaction: bool;
     'outer: loop {
+        last_turn_was_compaction = options.compaction.is_some();
         mgr.track_discussion_turn(&agent_id, &options);
         if crate::discussion_activity::is_discussion(options.message_metadata.as_ref()) {
             let turn = options.turn_id.as_deref().expect("discussion turn id");
@@ -17021,20 +17161,30 @@ async fn run_message_worker(
                 // automatic/system message must never dismiss a request the
                 // user has not seen. Fail closed on a session-load error
                 // (leave the request pending).
-                let clear_attention = options.origin.is_user()
-                    || match boxed_await(|| mgr.services.store.get_agent_session_summary(&agent_id))
+                // A compaction is not a delivery: it retires nothing, and
+                // shutdown does not resume it as an interrupted turn.
+                if options.compaction.is_some() {
+                    mgr.mark_turn_settled_if_slot_held(&agent_id);
+                } else {
+                    mgr.services.apply_then_hints(&agent_id, &mut options);
+                }
+                let clear_attention = options.compaction.is_none()
+                    && (options.origin.is_user()
+                        || match boxed_await(|| {
+                            mgr.services.store.get_agent_session_summary(&agent_id)
+                        })
                         .await
-                    {
-                        Ok(s) => s.parent_agent_id.is_some() || s.is_background,
-                        Err(e) => {
-                            tracing::warn!(
-                                agent = %agent_id,
-                                error = %e,
-                                "attention-clear gate: session lookup failed; leaving request pending"
-                            );
-                            false
-                        }
-                    };
+                        {
+                            Ok(s) => s.parent_agent_id.is_some() || s.is_background,
+                            Err(e) => {
+                                tracing::warn!(
+                                    agent = %agent_id,
+                                    error = %e,
+                                    "attention-clear gate: session lookup failed; leaving request pending"
+                                );
+                                false
+                            }
+                        });
                 if clear_attention {
                     boxed_await(|| {
                         mgr.clear_attention_request_if_present(&agent_id, &workspace_id)
@@ -17046,12 +17196,16 @@ async fn run_message_worker(
                 // The worker's busy slot protects the child throughout prep.
                 let prepend_pending = mgr.prepend_pending.lock().unwrap().contains(&agent_id);
                 let recreated = mgr.recreated.lock().unwrap().contains(&agent_id);
+                let guide_index_unsent = !mgr.guide_index_sent.lock().unwrap().contains(&agent_id);
                 let restore_undelivered_context = || {
                     if prepend_pending {
                         mgr.prepend_pending.lock().unwrap().insert(agent_id.clone());
                     }
                     if recreated {
                         mgr.recreated.lock().unwrap().insert(agent_id.clone());
+                    }
+                    if guide_index_unsent {
+                        mgr.guide_index_sent.lock().unwrap().remove(&agent_id);
                     }
                 };
                 let prepared = boxed_await(|| async {
@@ -17119,8 +17273,8 @@ async fn run_message_worker(
                 // be redriven. Taken before EVERY attempt, so the redrive is
                 // one-shot and an old mark cannot excuse a later
                 // provider-initiated cancel.
-                let stale_cancel = mgr.take_stale_cancel(&agent_id);
-                match boxed_await(|| {
+                let stale_cancel = mgr.take_stale_cancel(&agent_id) && options.compaction.is_none();
+                let turn_result = boxed_await(|| {
                     mgr.run_turn_owned_with(
                         &agent_id,
                         &workspace_id,
@@ -17131,9 +17285,25 @@ async fn run_message_worker(
                         stale_cancel,
                     )
                 })
-                .await
-                {
-                    Ok(stop_reason) => {
+                .await;
+                // A compaction turn settles its notice and falls through to
+                // the end-of-turn drain, which delivers its `thenMessage`
+                // (intent-hq/intent#10787): no completion, retry or requeue.
+                let turn_result = if options.compaction.take().is_some() {
+                    boxed_await(|| {
+                        compaction::finish_compaction_turn(&mgr, &agent_id, &turn_result)
+                    })
+                    .await;
+                    if let Some(mut guard) = compaction_guard.take() {
+                        guard.disarm();
+                    }
+                    None
+                } else {
+                    Some(turn_result)
+                };
+                match turn_result {
+                    None => {}
+                    Some(Ok(stop_reason)) => {
                         // The provider accepted the prompt: an imported
                         // session's one-time handoff block was delivered.
                         boxed_await(|| mgr.clear_import_handoff(&agent_id)).await;
@@ -17202,15 +17372,29 @@ async fn run_message_worker(
                         // queue drain below, so queued messages cannot jump
                         // ahead of the nudge. The nudge is a user-role row
                         // tagged `{"type": "auto_redrive"}` so the transcript
-                        // stays attributable.
-                        if mgr.services.take_truncation_redrive(&agent_id) {
+                        // stays attributable. An unwatched background job
+                        // reminder armed by `run_prompt_turn` takes the same
+                        // path, tagged `{"type": "background_job_reminder"}`.
+                        let redrive = if mgr.services.take_truncation_redrive(&agent_id) {
                             tracing::warn!(
                                 agent = %agent_id,
                                 "suspected-truncated turn — injecting the auto-redrive nudge (monorepo#2863)"
                             );
-                            let nudge = crate::harness::latest().truncation_redrive_nudge();
+                            Some((
+                                crate::harness::latest().truncation_redrive_nudge(),
+                                "auto_redrive",
+                            ))
+                        } else {
+                            mgr.services
+                                .take_background_job_reminder(&agent_id)
+                                .map(|reminder| {
+                                    mgr.services.mark_background_job_reminder_turn(&agent_id);
+                                    (reminder, "background_job_reminder")
+                                })
+                        };
+                        if let Some((nudge, nudge_type)) = redrive {
                             let nudge_turn_id = new_message_id();
-                            let nudge_metadata = json!({ "type": "auto_redrive" });
+                            let nudge_metadata = json!({ "type": nudge_type });
                             user_persisted = boxed_await(|| {
                                 persist_user(
                                     &mgr,
@@ -17254,7 +17438,7 @@ async fn run_message_worker(
                             continue 'outer;
                         }
                     }
-                    Err(e) => {
+                    Some(Err(e)) => {
                         if spurious_cancel_error(&e) {
                             // Stale daemon cancel (see
                             // `PROMPT_SPURIOUS_CANCEL_PREFIX`): the daemon
@@ -17412,7 +17596,7 @@ async fn run_message_worker(
                                         let mut guard = notes.lock().await;
                                         let (guard_mut, agent, ws) =
                                             (&mut guard, &agent_id, &workspace_id);
-                                        boxed_await(move || {
+                                        let compact = boxed_await(move || {
                                             Services::drain_replay_notifications(
                                                 guard_mut,
                                                 agent,
@@ -17420,6 +17604,11 @@ async fn run_message_worker(
                                             )
                                         })
                                         .await;
+                                        if let Some(compactable) = compact {
+                                            mgr.services
+                                                .record_compact_command(&agent_id, compactable)
+                                                .await;
+                                        }
                                     }
                                 } else {
                                     boxed_await(|| mgr.kill_child_only(&agent_id)).await;
@@ -17765,23 +17954,38 @@ async fn run_message_worker(
                         tracing::warn!(agent = %agent_id, error = %e, "agent spawn failed after all retries");
                     }
                 }
-                boxed_await(|| {
-                    handle_terminal_spawn_failure(
-                        &mgr,
-                        &agent_id,
-                        &workspace_id,
-                        &content,
-                        &options,
-                        user_persisted,
-                        &e,
-                    )
-                })
-                .await;
-                // Release the in-flight slot without overwriting the Error status
-                // that handle_terminal_spawn_failure just persisted. This allows
-                // a future message (or agent.retry) to restart the worker.
-                mgr.release_in_flight_slot(&agent_id, admission);
-                break 'outer;
+                // A compaction that cannot start fails its notice and falls
+                // through to the drain: its `thenMessage` then takes the
+                // ordinary spawn-failure path (intent-hq/intent#10787).
+                if options.compaction.take().is_some() {
+                    boxed_await(|| mgr.kill_child_only(&agent_id)).await;
+                    boxed_await(|| {
+                        mgr.services
+                            .finish_compaction(&agent_id, compaction::TurnEnd::Failed)
+                    })
+                    .await;
+                    if let Some(mut guard) = compaction_guard.take() {
+                        guard.disarm();
+                    }
+                } else {
+                    boxed_await(|| {
+                        handle_terminal_spawn_failure(
+                            &mgr,
+                            &agent_id,
+                            &workspace_id,
+                            &content,
+                            &options,
+                            user_persisted,
+                            &e,
+                        )
+                    })
+                    .await;
+                    // Release the in-flight slot without overwriting the Error status
+                    // that handle_terminal_spawn_failure just persisted. This allows
+                    // a future message (or agent.retry) to restart the worker.
+                    mgr.release_in_flight_slot(&agent_id, admission);
+                    break 'outer;
+                }
             }
         }
         // Archived-workspace gate (intent-hq/monorepo#2513): the archive
@@ -18326,7 +18530,9 @@ async fn run_message_worker(
     // but only for TOP-LEVEL FOREGROUND agents (monorepo#1781): a delegated
     // child or background agent's completion is surfaced to its
     // parent/coordinator, not the user.
-    if boxed_await(|| should_raise_turn_end_unread(&mgr.services, &agent_id)).await {
+    if !last_turn_was_compaction
+        && boxed_await(|| should_raise_turn_end_unread(&mgr.services, &agent_id)).await
+    {
         if let Err(e) = boxed_await(|| {
             mgr.services
                 .raise_attention(&workspace_id, WorkspaceAttention::Unread)
@@ -19883,6 +20089,7 @@ async fn discard_failure_for_vanished_session(
     mgr.services.clear_context_usage(agent_id);
     mgr.services.clear_truncation_redrives(agent_id);
     mgr.services.take_truncation_redrive(agent_id);
+    mgr.services.take_background_job_reminder(agent_id);
     true
 }
 
@@ -20855,6 +21062,7 @@ async fn handle_terminal_turn_failure(
     // turn ends the stall episode, same terms as the stop/interrupt/retry/
     // delete teardown sites.
     mgr.services.take_truncation_redrive(agent_id);
+    mgr.services.take_background_job_reminder(agent_id);
     mgr.services.clear_truncation_redrives(agent_id);
 
     let error_text = error.to_string();
@@ -20920,13 +21128,38 @@ mod npx_launch_dir_lifetime_tests {
     use super::dead_child_respawn_tests::{
         fake_handle_with_launch_dir, install_fake_handle_with_launch_dir,
     };
-    use super::role_reminder_tests::manager_with;
+    use super::role_reminder_tests::{session, workspace};
     use super::*;
+    use crate::events::EventBus;
+    use intent_store::Store;
+
+    /// Build an `AgentManager` over an isolated in-memory `SQLite` store so
+    /// process-tree lifetime tests do not run 200+ on-disk migrations per test
+    /// or stall on disk contention under coverage/load runners.
+    async fn in_memory_manager() -> (AgentManager, AgentId) {
+        let store = Store::open_in_memory().await.expect("open in-memory store");
+        let bus = EventBus::new(store.clone());
+        let services = Services::new_isolated(store.clone())
+            .with_event_bus(bus.clone())
+            .with_specialist_dirs(None, Some(std::env::temp_dir().join("nonexistent-bundled")));
+        let workspace_id = WorkspaceId::from("ws-1");
+        let agent_id = AgentId::from("agent-1");
+        store
+            .insert_workspace(&workspace(&workspace_id))
+            .await
+            .unwrap();
+        store
+            .insert_agent_session(&session(&agent_id, &workspace_id, None))
+            .await
+            .unwrap();
+        let sink = Arc::new(BusEventSink::new(bus));
+        (AgentManager::new(services, sink, 4), agent_id)
+    }
 
     async fn removed_cleanup_shutdown(unexpected: bool) {
         use crate::periodic_shutdown_tests::{entered, hold};
         let tmp = crate::tests::test_tempdir("intentd-6388-cleanup-");
-        let (original, agent_id, _db) = manager_with(None, None).await;
+        let (original, agent_id) = in_memory_manager().await;
         let svc = original.services.clone();
         let mgr = Arc::new(AgentManager::new(
             svc.clone(),
@@ -20987,7 +21220,7 @@ mod npx_launch_dir_lifetime_tests {
         *svc.secrets.writer_drain_pending.lock().unwrap() = Some(tx);
         let owner = mgr.clone();
         let mut shutdown = intent_core::spawn_daemon(async move { owner.shutdown().await });
-        tokio::time::timeout(intentd_test_support::test_timeout(Duration::from_secs(5)), async {
+        tokio::time::timeout(intentd_test_support::test_timeout(Duration::from_secs(10)), async {
             tokio::select! {
                 result = pending => assert_eq!(result.unwrap(), "process-registry"),
                 result = &mut shutdown => { result.unwrap(); panic!("shutdown omitted removed physical cleanup"); }
@@ -20996,7 +21229,7 @@ mod npx_launch_dir_lifetime_tests {
         assert!(pid_alive(tree.grandchild));
         commit.release();
         tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            intentd_test_support::test_timeout(Duration::from_secs(15)),
             async {
                 shutdown.await.unwrap();
                 // These are synchronous shutdown postconditions: orphan-PID
@@ -21042,18 +21275,20 @@ mod npx_launch_dir_lifetime_tests {
         removed_cleanup_shutdown(true).await;
     }
 
-    /// A child whose cwd is `dir`: on SIGTERM it writes `cwd-present` or
-    /// `cwd-gone` to `marker` (a path outside `dir`) and exits, so the kill's
-    /// `child.wait()` returns only after the verdict is on disk.
-    fn trap_reporting_child(dir: &Path, marker: &Path) -> Child {
+    /// A child whose cwd is `dir`: after installing its SIGTERM trap it creates
+    /// `ready`; on SIGTERM it atomically writes `cwd-present` or `cwd-gone` to
+    /// `marker` (a path outside `dir`) and exits, so the kill's `child.wait()`
+    /// returns only after the verdict is on disk.
+    fn trap_reporting_child(dir: &Path, marker: &Path, ready: &Path) -> Child {
         tokio::process::Command::new("sh")
             .arg("-c")
             .arg(
-                "trap 'if [ -e ./package.json ]; then echo cwd-present > \"$0\"; \
-                 else echo cwd-gone > \"$0\"; fi; exit 0' TERM; \
-                 while :; do sleep 0.05; done",
+                "trap 'if [ -e ./package.json ]; then echo cwd-present > \"$0.tmp\"; \
+                 else echo cwd-gone > \"$0.tmp\"; fi; mv -f \"$0.tmp\" \"$0\"; exit 0' TERM; \
+                 : > \"$1\"; while :; do sleep 0.05; done",
             )
             .arg(marker)
+            .arg(ready)
             .current_dir(dir)
             .process_group(0)
             .kill_on_drop(true)
@@ -21078,11 +21313,13 @@ mod npx_launch_dir_lifetime_tests {
         _ends: (tokio::io::DuplexStream, tokio::io::DuplexStream),
     }
 
-    fn install(mgr: &AgentManager, root: &Path, tag: &str) -> Installed {
+    async fn install(mgr: &AgentManager, root: &Path, tag: &str) -> Installed {
         let launch_dir = NpxLaunchDir::create(Some(root)).expect("create launch dir");
         let launch_path = launch_dir.path().to_path_buf();
         let marker = root.join(format!("{tag}.verdict"));
-        let child = trap_reporting_child(&launch_path, &marker);
+        let ready = root.join(format!("{tag}.ready"));
+        let child = trap_reporting_child(&launch_path, &marker, &ready);
+        wait_for_file(&ready, "trap-reporting child ready").await;
         let agent_id = AgentId::from(format!("agent-npx-lifetime-{tag}"));
         let ends =
             install_fake_handle_with_launch_dir(mgr, &agent_id, Some(child), Some(launch_dir));
@@ -21109,8 +21346,8 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn stop_keeps_launch_dir_until_tree_kill_completes() {
         let tmp = crate::tests::test_tempdir("intentd-npx-lifetime-stop-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
-        let a = install(&mgr, tmp.path(), "stop");
+        let (mgr, _seeded) = in_memory_manager().await;
+        let a = install(&mgr, tmp.path(), "stop").await;
         assert!(a.launch_path.join("package.json").is_file());
 
         assert!(mgr.stop(&a.agent_id).await, "handle existed");
@@ -21120,9 +21357,9 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn stop_many_keeps_launch_dirs_until_sweep_completes() {
         let tmp = crate::tests::test_tempdir("intentd-npx-lifetime-many-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
-        let a = install(&mgr, tmp.path(), "many-a");
-        let b = install(&mgr, tmp.path(), "many-b");
+        let (mgr, _seeded) = in_memory_manager().await;
+        let a = install(&mgr, tmp.path(), "many-a").await;
+        let b = install(&mgr, tmp.path(), "many-b").await;
 
         let fence = mgr
             .stop_many(&[a.agent_id.clone(), b.agent_id.clone()])
@@ -21135,8 +21372,8 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn shutdown_keeps_launch_dirs_until_sweep_completes() {
         let tmp = crate::tests::test_tempdir("intentd-npx-lifetime-shutdown-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
-        let a = install(&mgr, tmp.path(), "shutdown");
+        let (mgr, _seeded) = in_memory_manager().await;
+        let a = install(&mgr, tmp.path(), "shutdown").await;
 
         mgr.shutdown().await;
         assert_torn_down(&a, "shutdown");
@@ -21157,10 +21394,23 @@ mod npx_launch_dir_lifetime_tests {
     /// leave an empty marker (reproduced 3/40 under parallel load). The
     /// watcher is armed only once the first verdict is on disk, so the sweep
     /// provably reaches a running descendant.
+    /// SIGKILLs a process group on drop so a failed test never leaves an
+    /// orphaned background subshell behind.
+    struct KillGroupOnDrop(i32);
+
+    impl Drop for KillGroupOnDrop {
+        fn drop(&mut self) {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(self.0),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+
     #[tokio::test]
     async fn idle_exit_sweep_keeps_launch_dir_until_descendants_are_swept() {
         let tmp = crate::tests::test_tempdir("intentd-npx-lifetime-idle-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let launch_dir = NpxLaunchDir::create(Some(tmp.path())).expect("create launch dir");
         let launch_path = launch_dir.path().to_path_buf();
         let marker = tmp.path().join("idle.verdict");
@@ -21181,6 +21431,7 @@ mod npx_launch_dir_lifetime_tests {
             .spawn()
             .expect("spawn exiting leader with lingering descendant");
         let child_pid = child.id();
+        let _group_cleanup = child_pid.map(|pid| KillGroupOnDrop(pid.cast_signed()));
         let agent_id = AgentId::from("agent-npx-lifetime-idle");
         let _ends =
             install_fake_handle_with_launch_dir(&mgr, &agent_id, Some(child), Some(launch_dir));
@@ -21310,8 +21561,9 @@ mod npx_launch_dir_lifetime_tests {
         tokio::process::Command::new("sh")
             .arg("-c")
             .arg(
-                "trap ': > \"$1\"' TERM; sh -c 'trap \"\" TERM; exec sleep 300' & \
-                 echo $! > \"$0\"; while :; do sleep 0.05; done",
+                "trap ': > \"$1\"' TERM; \
+                 sh -c 'trap \"\" TERM; echo $$ > \"$0.tmp\" && mv -f \"$0.tmp\" \"$0\"; exec sleep 300' \"$0\" & \
+                 while :; do sleep 0.05; done",
             )
             .arg(pidfile)
             .arg(term_marker)
@@ -21412,12 +21664,19 @@ mod npx_launch_dir_lifetime_tests {
         let deadline = tokio::time::Instant::now()
             + intentd_test_support::test_timeout(Duration::from_secs(10));
         while pid_alive(tree.grandchild) {
-            assert!(
-                tree.launch_path.is_dir(),
-                "{what}: launch dir {} removed while grandchild {} is still alive",
-                tree.launch_path.display(),
-                tree.grandchild
-            );
+            if !tree.launch_path.is_dir() {
+                // Re-check liveness after observing dir removal: process exit
+                // is monotonic, so a preemption or stall between `pid_alive`
+                // and `is_dir` after valid kill-then-remove sees a dead pid
+                // here, whereas premature removal sees it still alive.
+                assert!(
+                    !pid_alive(tree.grandchild),
+                    "{what}: launch dir {} removed while grandchild {} is still alive",
+                    tree.launch_path.display(),
+                    tree.grandchild
+                );
+                break;
+            }
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "{what}: grandchild {} still alive after the bounded kill window",
@@ -21452,22 +21711,25 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn cancelled_stop_keeps_launch_dir_until_tree_is_swept() {
         let tmp = crate::tests::test_tempdir("intentd-npx-cancel-stop-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let mgr = Arc::new(mgr);
         let mut tree = spawn_tree(tmp.path(), "stop").await;
         let agent_id = AgentId::from("agent-npx-cancel-stop");
         let _ends = install_tree(&mgr, &mut tree, &agent_id);
 
+        let gate = term_grace_gate::TermGraceGate::new();
         let stopping = {
             let mgr = Arc::clone(&mgr);
             let agent_id = agent_id.clone();
-            intent_core::spawn_daemon(async move {
+            let gate = gate.clone();
+            intent_core::spawn_daemon(term_grace_gate::scope(gate, async move {
                 mgr.stop(&agent_id).await;
-            })
+            }))
         };
         wait_for_file(&tree.term_marker, "leader SIGTERM").await;
         assert!(tree.launch_path.is_dir());
         abort_and_settle(stopping, "stop").await;
+        gate.open();
 
         assert_dir_outlives_tree(&tree, "stop cancelled mid-kill").await;
     }
@@ -21477,7 +21739,7 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn cancelled_stop_many_keeps_launch_dirs_until_sweep_completes() {
         let tmp = crate::tests::test_tempdir("intentd-npx-cancel-many-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let mgr = Arc::new(mgr);
         let mut a = spawn_tree(tmp.path(), "many-a").await;
         let mut b = spawn_tree(tmp.path(), "many-b").await;
@@ -21486,16 +21748,19 @@ mod npx_launch_dir_lifetime_tests {
         let _ends_a = install_tree(&mgr, &mut a, &id_a);
         let _ends_b = install_tree(&mgr, &mut b, &id_b);
 
+        let gate = term_grace_gate::TermGraceGate::new();
         let sweeping = {
             let mgr = Arc::clone(&mgr);
             let ids = [id_a.clone(), id_b.clone()];
-            intent_core::spawn_daemon(async move {
+            let gate = gate.clone();
+            intent_core::spawn_daemon(term_grace_gate::scope(gate, async move {
                 let _fence = mgr.stop_many(&ids).await;
-            })
+            }))
         };
         wait_for_file(&a.term_marker, "leader a SIGTERM").await;
         wait_for_file(&b.term_marker, "leader b SIGTERM").await;
         abort_and_settle(sweeping, "stop_many").await;
+        gate.open();
 
         assert_dir_outlives_tree(&a, "stop_many cancelled mid-sweep (a)").await;
         assert_dir_outlives_tree(&b, "stop_many cancelled mid-sweep (b)").await;
@@ -21509,18 +21774,20 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn cancelled_kill_child_only_keeps_launch_dir_until_tree_is_swept() {
         let tmp = crate::tests::test_tempdir("intentd-npx-cancel-worker-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let mgr = Arc::new(mgr);
         let mut tree = spawn_tree(tmp.path(), "worker").await;
         let agent_id = AgentId::from("agent-npx-cancel-worker");
         let _ends = install_tree(&mgr, &mut tree, &agent_id);
 
+        let gate = term_grace_gate::TermGraceGate::new();
         let worker = {
             let mgr = Arc::clone(&mgr);
             let agent_id = agent_id.clone();
-            intent_core::spawn_daemon(async move {
+            let gate = gate.clone();
+            intent_core::spawn_daemon(term_grace_gate::scope(gate, async move {
                 mgr.kill_child_only(&agent_id).await;
-            })
+            }))
         };
         wait_for_file(&tree.term_marker, "leader SIGTERM").await;
         assert!(
@@ -21532,6 +21799,7 @@ mod npx_launch_dir_lifetime_tests {
             !mgr.stop(&agent_id).await,
             "an external stop after the abort finds no handle to recover"
         );
+        gate.open();
 
         assert_dir_outlives_tree(&tree, "kill_child_only cancelled mid-kill").await;
     }
@@ -21540,15 +21808,17 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn cancelled_registry_kill_keeps_launch_dir_until_tree_is_swept() {
         let tmp = crate::tests::test_tempdir("intentd-npx-cancel-registry-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let mut tree = spawn_tree(tmp.path(), "registry").await;
         let agent_id = AgentId::from("agent-npx-cancel-registry");
         let _ends = install_tree(&mgr, &mut tree, &agent_id);
 
+        let gate = term_grace_gate::TermGraceGate::new();
         let kill = mgr.make_kill(agent_id.clone());
-        let killing = intent_core::spawn_daemon(kill());
+        let killing = intent_core::spawn_daemon(term_grace_gate::scope(gate.clone(), kill()));
         wait_for_file(&tree.term_marker, "leader SIGTERM").await;
         abort_and_settle(killing, "registry kill").await;
+        gate.open();
 
         assert_dir_outlives_tree(&tree, "registry kill cancelled mid-kill").await;
     }
@@ -21559,7 +21829,7 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn dropped_detached_child_still_sweeps_tree_before_removing_launch_dir() {
         let tmp = crate::tests::test_tempdir("intentd-npx-drop-detached-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let mut tree = spawn_tree(tmp.path(), "dropped").await;
         let agent_id = AgentId::from("agent-npx-drop-detached");
         let _ends = install_tree(&mgr, &mut tree, &agent_id);
@@ -21586,12 +21856,14 @@ mod npx_launch_dir_lifetime_tests {
             fake_handle_with_launch_dir(fresh.child.take(), fresh.launch_dir.take());
         let stale_detached = detach_tree(&mut stale);
 
-        let respawning = intent_core::spawn_daemon(async move {
-            let _fresh_handle = fresh_handle;
-            let _fresh_ends = fresh_ends;
-            stale_detached.kill_tree().await;
-            unreachable!("the stale reap is cancelled before it completes");
-        });
+        let gate = term_grace_gate::TermGraceGate::new();
+        let respawning =
+            intent_core::spawn_daemon(term_grace_gate::scope(gate.clone(), async move {
+                let _fresh_handle = fresh_handle;
+                let _fresh_ends = fresh_ends;
+                stale_detached.kill_tree().await;
+                unreachable!("the stale reap is cancelled before it completes");
+            }));
         wait_for_file(&stale.term_marker, "stale leader SIGTERM").await;
         assert!(
             fresh.launch_path.is_dir(),
@@ -21602,6 +21874,7 @@ mod npx_launch_dir_lifetime_tests {
             "precondition: fresh descendant alive"
         );
         abort_and_settle(respawning, "create_agent stale reap").await;
+        gate.open();
 
         assert_dir_outlives_tree(&stale, "stale tree, reap cancelled mid-kill").await;
         assert_dir_outlives_tree(&fresh, "fresh handle dropped during the stale reap").await;
@@ -21627,13 +21900,14 @@ mod npx_launch_dir_lifetime_tests {
             .enable_all()
             .build()
             .unwrap();
-        let (tree, _killing) = rt.block_on(async {
+        let gate = term_grace_gate::TermGraceGate::new();
+        let (tree, _killing) = rt.block_on(term_grace_gate::scope(gate, async {
             let mut tree = spawn_tree(tmp.path(), "rt-shutdown").await;
             let detached = detach_tree(&mut tree);
-            let killing = intent_core::spawn_daemon(detached.kill_tree());
+            let killing = intent_core::spawn_daemon(term_grace_gate::inherit(detached.kill_tree()));
             wait_for_file(&tree.term_marker, "leader SIGTERM").await;
             (tree, killing)
-        });
+        }));
         assert!(pid_alive(tree.grandchild));
 
         drop(rt);
@@ -21659,13 +21933,14 @@ mod npx_launch_dir_lifetime_tests {
             .enable_all()
             .build()
             .unwrap();
-        let (tree, _killing) = rt.block_on(async {
+        let gate = term_grace_gate::TermGraceGate::new();
+        let (tree, _killing) = rt.block_on(term_grace_gate::scope(gate, async {
             let mut tree = spawn_tree(&root, "startup-sweep").await;
             let detached = detach_tree(&mut tree);
-            let killing = intent_core::spawn_daemon(detached.kill_tree());
+            let killing = intent_core::spawn_daemon(term_grace_gate::inherit(detached.kill_tree()));
             wait_for_file(&tree.term_marker, "leader SIGTERM").await;
             (tree, killing)
-        });
+        }));
         drop(rt);
         assert!(tree.launch_path.is_dir(), "precondition: dir retained");
         assert!(pid_alive(tree.grandchild), "precondition: descendant alive");

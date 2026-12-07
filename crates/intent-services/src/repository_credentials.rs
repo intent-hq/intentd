@@ -201,6 +201,10 @@ pub(crate) struct RepositoryConnectionDirectory {
     state: Mutex<State>,
     pub(crate) native_contexts:
         crate::repository_admission::lifecycle::native_allocation::NativeContextRetirements,
+    /// Test-only wall clock for every GitLab client this directory builds, so
+    /// quota deadlines share the scheduler's explicit time.
+    #[cfg(test)]
+    provider_clock: Mutex<Option<intent_sourcecontrol::WallClock>>,
 }
 
 pub(crate) struct RepositoryCredentialAdmission {

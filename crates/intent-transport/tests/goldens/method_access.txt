@@ -14,6 +14,7 @@ accept-changes.release guest=refused member=allowed chat=none
 agent.appendMessage guest=allowed member=allowed chat=user-write
 agent.cancelDelete guest=refused member=allowed chat=none
 agent.cancelSubscriptions guest=allowed member=allowed chat=none
+agent.compact guest=allowed member=allowed chat=user-write
 agent.completeOnce guest=refused member=allowed chat=none
 agent.create guest=allowed member=allowed chat=user-write
 agent.delegate guest=refused member=allowed chat=none
@@ -32,6 +33,7 @@ agent.getQueue guest=allowed member=allowed chat=none
 agent.getSession guest=allowed member=allowed chat=none
 agent.getSessionStats guest=allowed member=allowed chat=none
 agent.getSubscriptions guest=allowed member=allowed chat=none
+agent.handOff guest=allowed member=allowed chat=user-write
 agent.importSession guest=refused member=refused chat=none
 agent.importableSessions.list guest=refused member=refused chat=none
 agent.list guest=allowed member=allowed chat=none
@@ -357,6 +359,11 @@ primitive.addReference guest=allowed member=allowed chat=none
 principal.list guest=refused member=allowed chat=none
 principal.me guest=allowed member=allowed chat=none
 principal.revokeSelf guest=allowed member=allowed chat=none
+providers.authFlow.cancel guest=refused member=refused chat=none
+providers.authFlow.deliverCallback guest=refused member=refused chat=none
+providers.authFlow.start guest=refused member=refused chat=none
+providers.authFlow.status guest=refused member=refused chat=none
+providers.authFlow.submitCode guest=refused member=refused chat=none
 providers.catalog guest=allowed member=allowed chat=none
 providers.profiles.create guest=refused member=refused chat=none
 providers.profiles.delete guest=refused member=refused chat=none
@@ -466,6 +473,10 @@ specialist.get guest=allowed member=allowed chat=none
 specialist.list guest=allowed member=allowed chat=none
 stats.getRateHistory guest=allowed member=allowed chat=none
 stats.getUsage guest=allowed member=allowed chat=none
+storage.delete guest=refused member=refused chat=none
+storage.runCleanup guest=refused member=refused chat=none
+storage.scan guest=refused member=refused chat=none
+storage.status guest=refused member=refused chat=none
 system.capabilities guest=allowed member=allowed chat=none
 system.gitCredential guest=refused member=refused chat=none
 system.requestUpdate guest=refused member=refused chat=none
@@ -500,6 +511,9 @@ unsloth.status guest=refused member=refused chat=none
 unsloth.stop guest=refused member=refused chat=none
 voice.getWorkspaceVocabulary guest=refused member=allowed chat=none
 voice.transcribe guest=refused member=allowed chat=none
+voice.whisperModels.delete guest=refused member=allowed chat=none
+voice.whisperModels.download guest=refused member=allowed chat=none
+voice.whisperModels.list guest=refused member=allowed chat=none
 workspace.archive guest=refused member=allowed chat=none
 workspace.cancelDelete guest=refused member=allowed chat=none
 workspace.cleanup guest=refused member=allowed chat=none

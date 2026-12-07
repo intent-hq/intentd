@@ -2462,6 +2462,7 @@ const FENCE_SKIPPERS: &[&str] = &["claim_lease", "move_state"];
 /// write only the `lease` table, never the tenant fence.
 const LEASE_ONLY_USERS: &[(&str, &str)] = &[
     ("lease_acquire", "Fence::LeaseOnly"),
+    ("job_lease_acquire", "Fence::LeaseOnly"),
     ("lease_renew", "Fence::LeaseOnly"),
     ("lease_release", "Fence::LeaseRelease"),
 ];

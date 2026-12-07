@@ -190,7 +190,7 @@ const PROXY_WATCHDOG_MARGIN: Duration = Duration::from_secs(30);
 
 /// The `session/new` entry named `name` that runs `intentd mcp-bridge`
 /// against `bridge`, with the listener's secret in its environment and
-/// `GH_TOKEN` blanked.
+/// `GH_TOKEN` and `GITLAB_TOKEN` blanked.
 fn bridge_entry(name: &str, bridge: &McpBridge, bridge_exe: &Path) -> std::io::Result<McpServer> {
     let (command, path) = intent_acp::normalize_spaced_bridge_command(
         bridge_exe,
@@ -206,10 +206,11 @@ fn bridge_entry(name: &str, bridge: &McpBridge, bridge_exe: &Path) -> std::io::R
         // The provider has the backend's GitHub token (nodeProtocol 15); a
         // provider that merges its own environment into an MCP child's must
         // not hand it on.
-        .chain(std::iter::once((
-            super::runner::GH_TOKEN_ENV.to_owned(),
-            String::new(),
-        )))
+        .chain(
+            [super::runner::GH_TOKEN_ENV, super::runner::GITLAB_TOKEN_ENV]
+                .into_iter()
+                .map(|key| (key.to_owned(), String::new())),
+        )
         .collect();
     let servers = std::collections::BTreeMap::from([(
         name.to_owned(),
@@ -821,6 +822,10 @@ async fn on_blocking<T: Send + 'static>(
 }
 
 impl WorkspaceApi for NodeApi {
+    fn app_guide_help(&self, topic: &str) -> Option<std::result::Result<String, String>> {
+        intent_services::app_guide_help(topic)
+    }
+
     fn offers_setup_retry(&self) -> bool {
         self.head.head.last_protocol() >= intent_core::node_link::SETUP_RETRY_PROTOCOL
     }
@@ -1102,17 +1107,23 @@ fn commit(
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     };
-    match files {
-        Some(files) if !files.is_empty() => {
+    let named_files: Option<&[String]> = files.filter(|f| !f.is_empty());
+    match named_files {
+        Some(files) => {
             let mut args = vec!["add", "--"];
             args.extend(files.iter().map(String::as_str));
             checked(&args)?;
         }
-        _ => {
+        None => {
             checked(&["add", "-A"])?;
         }
     }
-    if git(&["diff", "--cached", "--quiet"])?.status.success() {
+    let mut diff_args = vec!["diff", "--cached", "--quiet"];
+    if let Some(files) = named_files {
+        diff_args.push("--");
+        diff_args.extend(files.iter().map(String::as_str));
+    }
+    if git(&diff_args)?.status.success() {
         return Err(Error::InvalidParams("nothing to commit".into()));
     }
     let mut args = Vec::new();
@@ -1125,6 +1136,10 @@ fn commit(
         ]);
     }
     args.extend(["commit", "--quiet", "-m", message]);
+    if let Some(files) = named_files {
+        args.push("--");
+        args.extend(files.iter().map(String::as_str));
+    }
     checked(&args)?;
     let hash = checked(&["rev-parse", "HEAD"])?;
     let changed = checked(&[

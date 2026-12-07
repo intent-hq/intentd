@@ -346,6 +346,11 @@ enum Command {
         /// The machine's per-backend helper socket, with `--node`.
         #[arg(long, value_name = "PATH")]
         socket: Option<std::path::PathBuf>,
+        /// With `--node` (nodeProtocol 24): the GitLab instance root this
+        /// helper was configured for; the machine answers only while it
+        /// holds the token for exactly that root.
+        #[arg(long, value_name = "ROOT", requires = "node")]
+        gitlab_root: Option<String>,
     },
     /// WSAPI-1 spike: evaluate an `(async () => { <code> })()` snippet in an
     /// isolated QuickJS context with a wall-clock timeout, and print the
@@ -396,6 +401,10 @@ fn main() -> ExitCode {
         std::sync::atomic::Ordering::Relaxed,
     );
     std::env::remove_var(SITTER_IDLE_RESTART_ENV);
+    // Strip macOS launchd's `XPC_FLAGS` while single-threaded so no daemon
+    // subprocess (`npx`, provider CLIs, MCP servers, scripts, git/gh helpers)
+    // inherits it and suffers `ENOTFOUND` DNS failures.
+    std::env::remove_var(intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV);
     exact_update::capture_sitter_handshake();
     // Parse the CLI here too — before the tokio runtime — so `serve
     // --specialists-dir` can fold into INTENTD_SPECIALISTS_DIR while
@@ -614,9 +623,10 @@ async fn async_main(cli: Cli, store_backend: Option<store_backend::StoreBackend>
                 operation,
                 node,
                 socket,
+                gitlab_root,
             } => match socket.filter(|_| node) {
                 Some(socket) => {
-                    git_credential::run_node(&operation, &socket).await;
+                    git_credential::run_node(&operation, &socket, gitlab_root.as_deref()).await;
                     ExitCode::SUCCESS
                 }
                 None => cmd_git_credential(&operation).await,
@@ -2443,7 +2453,7 @@ async fn cmd_serve_owned(
     #[cfg(all(unix, debug_assertions))]
     startup::preparing_test_gate().await?;
     let store = prepared
-        .open()
+        .open_observed(Some(bootstrap.dispatch.status().clone()))
         .await
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     bootstrap.cancellation.own_services();
@@ -2865,6 +2875,25 @@ async fn cmd_serve_owned(
         &startup_work,
         &orchestration,
     );
+    // Background jobs (`intent_services::jobs`), the same as an orchestrator
+    // tenant's shared jobs: the attachment idempotency-key sweep (7-day
+    // retention, intent-hq/intent#4691; daily, the first 30 s after its job
+    // row is first seeded) and the token-usage reconciliation scan
+    // (§5.23/§19.1; every 300 s, the first 300 s after its job row is first
+    // seeded). The rows keep their due times across restarts. The drain
+    // (`close_admission`) cancels a run in flight (it records nothing and is
+    // due again at its retry time) and the runner is joined before the loops
+    // stop, long before the store closes. Node mode runs only the attachment
+    // sweep.
+    let job_runner = intent_app::tenant::JobRunnerSlot::new(
+        intent_app::tenant::start_daemon_job_runner(
+            &services,
+            &startup_work,
+            &orchestration,
+            intent_services::retention::TenantSweepTiming::default(),
+        ),
+        &intent_services::jobs::JobLimits::default(),
+    );
     // Idle agent reaping (§5.6/§6.7): periodically evict agents idle past the
     // configured TTL, killing each one's whole process group — and, when an
     // aggregate memory budget is installed (monorepo#2063), drain idle agents
@@ -2920,6 +2949,7 @@ async fn cmd_serve_owned(
         use intent_app::RuntimeServicesExt as _;
         services.spawn_repo_cache_upkeep_loop()
     });
+    let storage_monitor_task = orchestration.spawn(|| services.spawn_storage_monitor_loop());
     // External MCP servers (§18.3): the health monitor (periodic ping +
     // auto-restart pushing `mcp.servers:status-changed`) starts immediately;
     // starting the enabled servers themselves is deferred to the background
@@ -3619,6 +3649,9 @@ async fn cmd_serve_owned(
     phase.complete();
     // Only stop recurrence here. Each admitted refresh, monitor publication,
     // tally write, or Git commit retains its finite service writer owner.
+    // The drain already stopped the job runner; this joins it (and frees
+    // its job leases) before the loops stop.
+    job_runner.stop(&services).await;
     tenant_background.stop_loops().await;
     if let Some(reap_task) = reap_task {
         reap_task.abort();
@@ -3632,6 +3665,8 @@ async fn cmd_serve_owned(
     let _ = idempotency_reap_task.await;
     repo_cache_upkeep_task.abort();
     let _ = repo_cache_upkeep_task.await;
+    storage_monitor_task.abort();
+    let _ = storage_monitor_task.await;
     // Stop watcher lifecycle admission and flush its finite publishers, then
     // finish any admitted git-status branch reconciliation.
     let _ = stop_watchers.send(());
@@ -3656,9 +3691,6 @@ async fn cmd_serve_owned(
     // Stop the periodic WAL checkpoint task before closing the store.
     checkpoint_handle.abort();
     let _ = checkpoint_handle.await;
-
-    // The boot sweep is finite; join its admitted database write before close.
-    settle_startup_attachment_retention(tenant_background.attachment_retention).await;
 
     let phase = shutdown::Phase::start("writer_drain");
     services.shutdown_store_writers().await;
@@ -5015,14 +5047,25 @@ impl SystemControl for DaemonControl {
     }
 
     fn request_shutdown(&self) {
-        // Decide the cause before waking the serve loop so a staged restart
-        // draining to idle in between cannot claim the exit code.
+        // Decide the cause before waking the serve loop, or before the stop
+        // travels through the sitter and back, so a staged restart draining
+        // to idle in between cannot claim the exit code.
         #[cfg(unix)]
         if self
             .idle_update_state
             .latch_shutdown_cause(ShutdownCause::Stop)
         {
             tracing::info!("shutdown cause latched: requested stop");
+        }
+        // The sitter forwards SIGTERM back to this daemon and then exits.
+        #[cfg(unix)]
+        if signal_sitter_stop_with_parent(
+            &self.sitter_pid_path,
+            std::os::unix::process::parent_id(),
+        )
+        .is_ok()
+        {
+            return;
         }
         // `notify_one` stores a permit if the serve loop is not yet awaiting, so
         // the shutdown is never lost to a race with a freshly-arrived RPC.
@@ -5799,20 +5842,44 @@ fn signal_sitter_update(pid_path: &Path) -> Result<(), String> {
 /// test harness as the actual parent.
 #[cfg(unix)]
 fn signal_sitter_update_with_parent(pid_path: &Path, expected_parent: u32) -> Result<(), String> {
+    let pid =
+        signal_supervising_sitter(pid_path, expected_parent, nix::sys::signal::Signal::SIGUSR1)?;
+    tracing::info!(
+        sitter_pid = pid,
+        "sent SIGUSR1 to intentd-sitter (update check requested)"
+    );
+    Ok(())
+}
+
+/// Send `signal` to the verified supervising sitter (see
+/// [`supervising_sitter_pid`]) and return its pid.
+#[cfg(unix)]
+fn signal_supervising_sitter(
+    pid_path: &Path,
+    expected_parent: u32,
+    signal: nix::sys::signal::Signal,
+) -> Result<u32, String> {
     let pid = supervising_sitter_pid(pid_path, expected_parent).ok_or_else(|| {
         format!(
             "daemon is not supervised by intentd-sitter (pid in {} is not the daemon's parent)",
             pid_path.display()
         )
     })?;
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(pid.cast_signed()),
-        nix::sys::signal::Signal::SIGUSR1,
-    )
-    .map_err(|e| format!("failed to signal intentd-sitter (pid {pid}): {e}"))?;
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid.cast_signed()), signal)
+        .map_err(|e| format!("failed to signal intentd-sitter (pid {pid}): {e}"))?;
+    Ok(pid)
+}
+
+/// `system.shutdown` under a sitter: the sitter respawns a daemon that exits
+/// on its own, so stop the sitter instead. It forwards SIGTERM back to this
+/// daemon and exits once the daemon has.
+#[cfg(unix)]
+fn signal_sitter_stop_with_parent(pid_path: &Path, expected_parent: u32) -> Result<(), String> {
+    let pid =
+        signal_supervising_sitter(pid_path, expected_parent, nix::sys::signal::Signal::SIGTERM)?;
     tracing::info!(
         sitter_pid = pid,
-        "sent SIGUSR1 to intentd-sitter (update check requested)"
+        "sent SIGTERM to intentd-sitter (stop requested)"
     );
     Ok(())
 }
@@ -5860,17 +5927,8 @@ fn signal_sitter_idle_update_with_parent(
     pid_path: &Path,
     expected_parent: u32,
 ) -> Result<(), String> {
-    let pid = supervising_sitter_pid(pid_path, expected_parent).ok_or_else(|| {
-        format!(
-            "daemon is not supervised by intentd-sitter (pid in {} is not the daemon's parent)",
-            pid_path.display()
-        )
-    })?;
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(pid.cast_signed()),
-        nix::sys::signal::Signal::SIGUSR2,
-    )
-    .map_err(|e| format!("failed to signal intentd-sitter (pid {pid}): {e}"))?;
+    let pid =
+        signal_supervising_sitter(pid_path, expected_parent, nix::sys::signal::Signal::SIGUSR2)?;
     tracing::info!(
         sitter_pid = pid,
         "sent SIGUSR2 to intentd-sitter (idle update check)"
@@ -8645,12 +8703,6 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn settle_startup_attachment_retention(handle: tokio::task::JoinHandle<()>) {
-    if let Err(error) = handle.await {
-        tracing::warn!(%error, "startup attachment retention worker failed");
-    }
-}
-
 /// Deliberate test composition only. Neither normal builds nor the private app
 /// profile interprets this environment input as provider authority.
 #[cfg(feature = "repository-test-fixtures")]
@@ -8799,86 +8851,6 @@ for line in sys.stdin:
             nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
             Err(nix::errno::Errno::ESRCH)
         );
-        reopened.close().await;
-    }
-
-    #[tokio::test]
-    async fn startup_attachment_retention_settles_before_store_close() {
-        use std::future::{poll_fn, Future};
-        use std::task::Poll;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.db");
-        let store = Store::open(&path).await.unwrap();
-        let record = intent_store::AttachmentRecord {
-            id: "0193e001-0000-7000-8000-000000000011".into(),
-            workspace_id: intent_core::WorkspaceId::new(),
-            file_name: "held.txt".into(),
-            mime_type: None,
-            size: 1,
-            uploaded_at: "2000-01-02T00:00:00Z".into(),
-            stored_path: ".intent/attachments/held.txt".into(),
-        };
-        store
-            .insert_attachment_with_idempotency_key(
-                &record,
-                "expired",
-                "fingerprint",
-                "2000-01-01T00:00:00Z",
-            )
-            .await
-            .unwrap();
-        let sweep_store = store.clone();
-        let connection = store.write_pool().acquire().await.unwrap();
-        let (entered, entering) = tokio::sync::oneshot::channel();
-        let sweep = intent_core::spawn_daemon(async move {
-            let mut entered = Some(entered);
-            // Exercise the same database sweep used by the startup service
-            // wrapper without constructing unrelated credential backends.
-            let mut work = Box::pin(
-                sweep_store.sweep_expired_attachment_idempotency_keys("2001-01-01T00:00:00Z"),
-            );
-            poll_fn(move |cx| {
-                let result = work.as_mut().poll(cx);
-                if result.is_pending() {
-                    if let Some(entered) = entered.take() {
-                        let _ = entered.send(());
-                    }
-                }
-                result
-            })
-            .await
-            .unwrap();
-        });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
-            entering,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let mut settlement = Box::pin(settle_startup_attachment_retention(sweep));
-        let pending = poll_fn(|cx| Poll::Ready(settlement.as_mut().poll(cx).is_pending())).await;
-        // Always release the physical writer before asserting the regression.
-        drop(connection);
-        if pending {
-            settlement.await;
-        }
-        assert!(
-            pending,
-            "shutdown discarded an admitted attachment retention writer"
-        );
-        store.close().await;
-        let reopened = Store::open(&path).await.unwrap();
-        assert!(reopened
-            .get_attachment_by_idempotency_key(
-                &record.workspace_id,
-                "expired",
-                "1999-01-01T00:00:00Z"
-            )
-            .await
-            .unwrap()
-            .is_none());
-        assert_eq!(reopened.get_attachment(&record.id).await.unwrap(), record);
         reopened.close().await;
     }
 
@@ -9501,6 +9473,32 @@ for line in sys.stdin:
                 "{name} child must be terminated by SIGUSR1"
             );
         }
+    }
+
+    /// `system.shutdown` under a sitter stops the sitter (SIGTERM), since a
+    /// daemon exiting on its own is respawned; with no verified sitter it
+    /// signals nothing and the daemon stops itself.
+    #[cfg(unix)]
+    #[test]
+    fn signal_sitter_stop_terminates_only_a_verified_sitter() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sitter.pid");
+        let mut child = spawn_stand_in_sitter(dir.path(), "intentd");
+        std::fs::write(&path, format!("{}\n", child.id())).unwrap();
+
+        let err =
+            signal_sitter_stop_with_parent(&path, std::os::unix::process::parent_id()).unwrap_err();
+        assert!(err.contains("not supervised"), "non-parent sitter: {err}");
+
+        signal_sitter_stop_with_parent(&path, child.id()).unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(nix::sys::signal::Signal::SIGTERM as i32),
+            "the supervising sitter must get SIGTERM"
+        );
     }
 
     /// Parent equality alone is not enough: a pidfile pid that matches the

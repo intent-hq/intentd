@@ -456,6 +456,7 @@ async fn multi_repo_search_drops_unreadable_repos_and_retries_once() {
         .list_prs(
             &RepoRef::new("a", "b"),
             PrQuery {
+                state: Some(intent_sourcecontrol::PrState::Open),
                 extra_repos: vec![RepoRef::new("c", "d"), RepoRef::new("e", "f")],
                 ..PrQuery::default()
             },

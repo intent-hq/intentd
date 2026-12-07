@@ -30,8 +30,26 @@ use intent_providers::ProviderConfig;
 
 use crate::session_surfaces::SessionSurfaces;
 use crate::skills::SkillMetadata;
+use crate::test_support::golden_rows::{self, Field};
 use crate::test_support::goldens::{seed_agent, setup, TempDb};
 use crate::Services;
+
+const SOURCE: &str = "src/context_budget.rs";
+const UPDATE_COMMAND: &str = "make update-surface-goldens";
+
+fn ceiling_rows<'a>(rows: impl IntoIterator<Item = (&'a str, usize, usize)>) -> String {
+    golden_rows::inline_rows_source(
+        rows.into_iter()
+            .map(|(id, top, sub)| vec![Field::Str(id), Field::Count(top), Field::Count(sub)]),
+    )
+}
+
+fn ceiling_items<'a>(rows: impl IntoIterator<Item = (&'a str, usize, usize)>) -> String {
+    golden_rows::inline_items_source(
+        rows.into_iter()
+            .map(|(id, top, sub)| vec![Field::Str(id), Field::Count(top), Field::Count(sub)]),
+    )
+}
 
 /// The release the cut is measured against.
 const BASELINE: &str = "3.9";
@@ -39,7 +57,7 @@ const BASELINE: &str = "3.9";
 const CANDIDATE: &str = intent_core::CURRENT_HARNESS_VERSION;
 /// The release the candidate replaces, reported for reference only. The gate
 /// stays on [`BASELINE`].
-const PREVIOUS: &str = "3.20";
+const PREVIOUS: &str = "3.21";
 /// The newest harness may carry at most this share of the baseline on the
 /// realistic fixture.
 const REALISTIC_MAX_RATIO: f64 = 0.5;
@@ -69,7 +87,7 @@ const REALISTIC_MAX_RATIO: f64 = 0.5;
 /// `workDone` result in the compact reference (+22 chars), and the
 /// workspace-lineage map entries and `details()` fields (+54 chars), and
 /// 3.20's "Link other agents" section in `common.md` (+373 chars), and
-/// 3.21's isolated sub-agents sentence (+144 chars). Revisit if
+/// 3.22's isolated sub-agents sentence (+144 chars). Revisit if
 /// either CLI's native load can be confirmed: add it to `native_rules` and drop
 /// its row.
 const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] =
@@ -88,22 +106,24 @@ const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] =
 /// `workDone` result (+22 chars), and the workspace-lineage map entries and
 /// `details()` fields (+54 chars; children read and message their parent),
 /// and 3.20's "Link other agents" section in `common.md` (+373 chars),
-/// and 3.21's isolated sub-agents sentence (+144 chars).
+/// and the `ws.app.question.{ask, list, dismiss}` map entry (+7 chars; agents
+/// list and withdraw their own pending questions),
+/// and 3.22's isolated sub-agents sentence (+144 chars).
 /// Lower each row again as further cuts land.
 const CLEAN_CEILING: &[(&str, usize, usize)] = &[
-    ("auggie", 28_546, 26_635),
-    ("claude-code", 28_825, 26_914),
-    ("codex", 28_546, 26_635),
-    ("cortex", 28_546, 26_635),
-    ("opencode", 28_546, 26_635),
-    ("unsloth", 28_546, 26_635),
-    ("pi", 28_546, 26_635),
-    ("droid", 28_825, 26_914),
-    ("grok", 28_825, 26_914),
-    ("antigravity", 28_546, 26_635),
-    ("cursor", 28_774, 26_863),
-    ("dsh", 28_546, 26_635),
-    ("mock", 28_546, 26_635),
+    ("auggie", 28_553, 26_635),
+    ("claude-code", 28_832, 26_914),
+    ("codex", 28_553, 26_635),
+    ("cortex", 28_553, 26_635),
+    ("opencode", 28_553, 26_635),
+    ("unsloth", 28_553, 26_635),
+    ("pi", 28_553, 26_635),
+    ("droid", 28_832, 26_914),
+    ("grok", 28_832, 26_914),
+    ("antigravity", 28_553, 26_635),
+    ("cursor", 28_781, 26_863),
+    ("dsh", 28_553, 26_635),
+    ("mock", 28_553, 26_635),
 ];
 
 /// Where the fixtures' paths appear to live, so sizes do not depend on the
@@ -295,7 +315,7 @@ fn mac_studio() -> ExposedMachine {
         platform,
         capabilities: Some(capabilities),
         observed_at: Some("2026-11-09T11:50:46.82102Z".into()),
-        state: RemoteMachineState::Disconnected,
+        state: RemoteMachineState::Standby,
         added_at: "2026-10-01T00:00:00Z".into(),
         last_connected_at: Some("2026-11-09T11:50:47.464045323Z".into()),
         node_protocol: None,
@@ -849,22 +869,35 @@ async fn context_budget_report() {
     println!("{clean_report}");
     assert_eq!(clean_fixture.skills.len(), 3);
     let mut over = Vec::new();
-    let mut actual = Vec::new();
+    let mut measured_rows = Vec::new();
+    let mut updated_rows = Vec::new();
     for provider in intent_providers::config::ACP_PROVIDERS {
         let total = |role| clean.rows[&(provider.id.to_owned(), role)].1.chars();
         let (top, sub) = (total(Role::TopLevel), total(Role::SubAgent));
-        actual.push(format!("    (\"{}\", {top}, {sub}),", provider.id));
-        match CLEAN_CEILING.iter().find(|row| row.0 == provider.id) {
-            Some(&(_, top_max, sub_max)) if top <= top_max && sub <= sub_max => {}
-            _ => over.push(provider.id),
+        measured_rows.push((provider.id, top, sub));
+        if let Some(&(_, top_max, sub_max)) = CLEAN_CEILING.iter().find(|row| row.0 == provider.id)
+        {
+            if top > top_max || sub > sub_max {
+                over.push(provider.id);
+            }
+            updated_rows.push((provider.id, top.max(top_max), sub.max(sub_max)));
+        } else {
+            over.push(provider.id);
+            updated_rows.push((provider.id, top, sub));
         }
+    }
+    if golden_rows::updating() {
+        if !over.is_empty() || updated_rows.len() != CLEAN_CEILING.len() {
+            golden_rows::rewrite_table(SOURCE, "CLEAN_CEILING", &ceiling_rows(updated_rows));
+        }
+        return;
     }
     assert!(
         over.is_empty(),
         "clean fixture over its ceiling (or missing a row) on {over:?}: Intent's own text grew \
-         on harness {CANDIDATE}. Cut it, or for a deliberate addition update CLEAN_CEILING \
-         (measured rows below).\n{}\n{clean_report}",
-        actual.join("\n")
+         on harness {CANDIDATE}. Cut it, or for an additive bound ws.* command / deliberate \
+         addition refresh with `{UPDATE_COMMAND}` (measured rows below).\n{}{clean_report}",
+        ceiling_rows(measured_rows)
     );
 }
 
@@ -893,14 +926,15 @@ async fn realistic_fixture_halves_context() {
             row.0
         );
     }
-    let mut over = Vec::new();
+    let mut hard_over = Vec::new();
+    let mut ceiling_over = Vec::new();
     for ((provider, role), (baseline, candidate)) in &measured.rows {
         let exception = REALISTIC_INJECTED_RULES_CEILING
             .iter()
             .find(|row| row.0 == provider.as_str());
         let Some(&(_, top_max, sub_max)) = exception else {
             if ratio(baseline.chars(), candidate.chars()) > REALISTIC_MAX_RATIO {
-                over.push(format!(
+                hard_over.push(format!(
                     "{provider} {}: {} > {:.0}% of {}",
                     role.label(),
                     candidate.chars(),
@@ -915,7 +949,7 @@ async fn realistic_fixture_halves_context() {
             intent_chars(candidate, measured.placement.1.as_deref()),
         );
         if ratio(old, new) > REALISTIC_MAX_RATIO {
-            over.push(format!(
+            hard_over.push(format!(
                 "{provider} {}: Intent-owned {new} > {:.0}% of {old}",
                 role.label(),
                 100.0 * REALISTIC_MAX_RATIO,
@@ -927,17 +961,73 @@ async fn realistic_fixture_halves_context() {
             top_max
         };
         if candidate.chars() > max {
-            over.push(format!(
+            ceiling_over.push(format!(
                 "{provider} {}: {} > ceiling {max} (REALISTIC_INJECTED_RULES_CEILING)",
                 role.label(),
                 candidate.chars(),
             ));
         }
     }
+    if golden_rows::updating() {
+        assert!(
+            hard_over.is_empty(),
+            "harness {CANDIDATE} failed the 50% realistic/Intent-owned gate (cannot auto-raise):\n{}\n{}",
+            hard_over.join("\n"),
+            report(&REALISTIC, &measured, fixture.skills.len())
+        );
+        if !ceiling_over.is_empty() {
+            let updated: Vec<(&str, usize, usize)> = REALISTIC_INJECTED_RULES_CEILING
+                .iter()
+                .map(|&(id, top_max, sub_max)| {
+                    let top = measured.rows[&(id.to_owned(), Role::TopLevel)].1.chars();
+                    let sub = measured.rows[&(id.to_owned(), Role::SubAgent)].1.chars();
+                    (id, top.max(top_max), sub.max(sub_max))
+                })
+                .collect();
+            golden_rows::rewrite_inline_table(
+                SOURCE,
+                "REALISTIC_INJECTED_RULES_CEILING",
+                &ceiling_items(updated),
+            );
+        }
+        return;
+    }
+    hard_over.extend(ceiling_over);
     assert!(
-        over.is_empty(),
-        "harness {CANDIDATE} is over budget on the realistic fixture:\n{}\n{}",
-        over.join("\n"),
+        hard_over.is_empty(),
+        "harness {CANDIDATE} is over budget on the realistic fixture \
+         (for an additive bound ws.* command hitting REALISTIC_INJECTED_RULES_CEILING, \
+         refresh with `{UPDATE_COMMAND}`):\n{}\n{}",
+        hard_over.join("\n"),
         report(&REALISTIC, &measured, fixture.skills.len())
+    );
+}
+
+/// The update command rewrites both ceiling tables in rustfmt's layout:
+/// rebuilding each table from its own rows leaves this file byte-identical.
+#[test]
+fn tables_regenerate_in_rustfmt_layout() {
+    if golden_rows::updating() {
+        return;
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(SOURCE);
+    let source = std::fs::read_to_string(path).expect("read this file");
+    assert_eq!(
+        golden_rows::splice_table(
+            &source,
+            "CLEAN_CEILING",
+            &ceiling_rows(CLEAN_CEILING.iter().copied())
+        ),
+        source,
+        "CLEAN_CEILING"
+    );
+    assert_eq!(
+        golden_rows::splice_inline_table(
+            &source,
+            "REALISTIC_INJECTED_RULES_CEILING",
+            &ceiling_items(REALISTIC_INJECTED_RULES_CEILING.iter().copied())
+        ),
+        source,
+        "REALISTIC_INJECTED_RULES_CEILING"
     );
 }

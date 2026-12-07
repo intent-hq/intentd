@@ -1000,8 +1000,9 @@ async fn task_block_author_list_assign_flow_over_wss() {
     assert!(evt["data"]["changedAt"].is_string(), "changedAt: {evt}");
     let changed_at = evt["data"]["changedAt"].clone();
 
-    // The transition also recomputes the ready-task set: the now-in-progress
-    // task drops out of `readyTaskIds`, and `computedAt` matches the
+    // The transition also recomputes the ready-task set: the non-terminal task
+    // (a child of plain note `parent_id`) has no incomplete children or unmet
+    // deps so it is included in `readyTaskIds`, and `computedAt` matches the
     // triggering status change's timestamp.
     let evt = next_event(&mut sub, &["task:ready-tasks-changed"], 10).await;
     assert_eq!(evt["data"]["triggeredBy"]["noteId"], json!(task_id));
@@ -1017,8 +1018,8 @@ async fn task_block_author_list_assign_flow_over_wss() {
         .as_array()
         .expect("readyTaskIds array");
     assert!(
-        !ready.iter().any(|v| v == &json!(task_id)),
-        "in-progress task still ready: {evt}"
+        ready.iter().any(|v| v == &json!(task_id)),
+        "non-terminal task under plain note should be in readyTaskIds: {evt}"
     );
     assert_eq!(evt["data"]["computedAt"], changed_at, "computedAt: {evt}");
 

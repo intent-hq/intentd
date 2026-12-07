@@ -180,6 +180,21 @@ impl PgStore {
         tx.commit().await.map_err(db)
     }
 
+    pub async fn delete_idempotent(&self, workspace_id: &str, key: &str) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "DELETE FROM idempotency_key \
+             WHERE tenant_id = $1 AND workspace_id = $2 AND idempotency_key = $3",
+        )
+        .bind(self.tenant())
+        .bind(workspace_id)
+        .bind(key)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)
+    }
+
     pub async fn get_idempotent(&self, workspace_id: &str, key: &str) -> Result<Option<String>> {
         let mut tx = self.begin().await?;
         let value = sqlx::query_scalar(

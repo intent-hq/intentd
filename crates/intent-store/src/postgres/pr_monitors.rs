@@ -859,6 +859,32 @@ impl PgStore {
         Ok(changed > 0)
     }
 
+    pub async fn transfer_active_pr_monitors(
+        &self,
+        from_agent_id: &AgentId,
+        to_agent_id: &AgentId,
+        updated_at: &str,
+    ) -> Result<Vec<PrMonitorId>> {
+        let context = "transfer pr monitors failed";
+        let mut tx = self.begin_write().await?;
+        let rows = sqlx::query(
+            "UPDATE pr_monitor SET agent_id = $2, updated_at = $3 \
+             WHERE tenant_id = $1 AND agent_id = $4 AND state = 'active' RETURNING monitor_id",
+        )
+        .bind(self.tenant())
+        .bind(&to_agent_id.0)
+        .bind(updated_at)
+        .bind(&from_agent_id.0)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| internal(context, e))?;
+        tx.commit().await.map_err(|e| internal(context, e))?;
+        Ok(rows
+            .iter()
+            .map(|row| PrMonitorId(row.get::<String, _>(0)))
+            .collect())
+    }
+
     pub async fn prepare_monitor_insert(
         &self,
         m: &PrMonitor,

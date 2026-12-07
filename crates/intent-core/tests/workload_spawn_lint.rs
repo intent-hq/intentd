@@ -77,6 +77,10 @@ const SITES: &[(&str, Class)] = &[
     ("crates/intent-services/src/agy_cli.rs", INSTALL),
     ("crates/intent-services/src/auggie_cli.rs", PROBE),
     ("crates/intent-services/src/bundled_cli.rs", INSTALL),
+    (
+        "crates/intent-services/src/claude_auth_flow.rs",
+        Internal("a provider sign-in or status CLI"),
+    ),
     ("crates/intent-services/src/clone_ops.rs", GIT),
     (
         "crates/intent-services/src/codex_diagnostics/catalog.rs",
@@ -115,6 +119,7 @@ const SITES: &[(&str, Class)] = &[
     ),
     ("crates/intent-services/src/rtk.rs", PROBE),
     ("crates/intent-services/src/session_import.rs", GIT),
+    ("crates/intent-services/src/storage_guard.rs", GIT),
     ("crates/intent-services/src/unsloth_server.rs", Workload),
     (
         "crates/intent-sourcecontrol/src/gh_sync.rs",

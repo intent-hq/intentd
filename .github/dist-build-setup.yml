@@ -187,3 +187,13 @@
     INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
     INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
   run: python3 scripts/setup-sccache.py
+# whisper.cpp (intent-voice local-whisper) builds with CMake; some runners lack it.
+- name: Ensure CMake (whisper.cpp build)
+  run: python3 scripts/ensure-cmake.py
+# x86_64 musl builds on an x86_64 glibc host, so dist runs plain `cargo build`
+# with musl-tools, which has no C++ compiler for whisper.cpp (v0.11.352 Release
+# run 47331266031). Route that leg through cargo-zigbuild like aarch64 musl.
+- name: Route x86_64 musl builds through cargo-zigbuild (whisper.cpp C++)
+  if: runner.os == 'Linux'
+  shell: bash
+  run: ./scripts/zigbuild-x86-64-musl.sh "${{ join(matrix.targets, ' ') }}"

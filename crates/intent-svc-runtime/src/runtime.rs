@@ -1695,6 +1695,8 @@ impl RuntimePort for RuntimeFeature {
                     spec.env.push(("PATH".to_string(), path));
                 }
                 spec.env.extend(extra_env);
+                spec.env_remove =
+                    intent_services::feature_api::shell::scrubbed_env_vars_except(&spec.env);
                 match pty_for_setup.spawn(spec) {
                     Ok(pty_id) => {
                         let terminal_id = pty_id.to_string();
@@ -1899,6 +1901,19 @@ impl RuntimePort for RuntimeFeature {
         })
     }
 
+    fn try_guard_workspace_no_running_scripts<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, Option<Box<dyn ScriptsClosing>>> {
+        Box::pin(async move {
+            svc.script_manager()
+                .try_guard_no_running_scripts(workspace_id)
+                .await
+                .map(|guard| Box::new(guard) as Box<dyn ScriptsClosing>)
+        })
+    }
+
     fn hydrate_scripts<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<usize>> {
         Box::pin(async move {
             svc.script_manager().recover_monitors().await?;
@@ -1944,6 +1959,11 @@ impl RuntimePort for RuntimeFeature {
         script_ops::workspace_command_running(&svc.runtime().scripts, workspace_id)
     }
 
+    fn workspace_any_script_running(&self, svc: &Services, workspace_id: &WorkspaceId) -> bool {
+        svc.script_manager()
+            .workspace_has_live_scripts(workspace_id)
+    }
+
     fn stop_all_scripts<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, (usize, usize)> {
         Box::pin(async move { svc.script_manager().stop_all().await })
     }
@@ -1986,6 +2006,7 @@ impl RuntimePort for RuntimeFeature {
     fn agent_terminal_host(
         &self,
         svc: &Services,
+        agent_id: &AgentId,
         terminal_requires_shell: bool,
         session_cwd: Option<PathBuf>,
     ) -> Arc<dyn intent_acp::TerminalHost> {
@@ -1994,6 +2015,7 @@ impl RuntimePort for RuntimeFeature {
             svc.settings_registry(),
             terminal_requires_shell,
             session_cwd,
+            Some(intent_services::agent_terminal_scope(agent_id)),
         ))
     }
 }

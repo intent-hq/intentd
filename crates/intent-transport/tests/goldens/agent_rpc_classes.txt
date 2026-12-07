@@ -13,6 +13,7 @@ mutating accept-changes.release
 mutating agent.appendMessage
 mutating agent.cancelDelete
 mutating agent.cancelSubscriptions
+forbidden-to-agent agent.compact
 mutating agent.completeOnce
 mutating agent.create
 mutating agent.delegate
@@ -31,6 +32,7 @@ read agent.getQueue
 read agent.getSession
 read agent.getSessionStats
 read agent.getSubscriptions
+forbidden-to-agent agent.handOff
 mutating agent.importSession
 mutating agent.importableSessions.list
 read agent.list
@@ -346,6 +348,11 @@ mutating primitive.addReference
 read principal.list
 read principal.me
 forbidden-to-agent principal.revokeSelf
+forbidden-to-agent providers.authFlow.cancel
+forbidden-to-agent providers.authFlow.deliverCallback
+forbidden-to-agent providers.authFlow.start
+forbidden-to-agent providers.authFlow.status
+forbidden-to-agent providers.authFlow.submitCode
 read providers.catalog
 forbidden-to-agent providers.profiles.create
 mutating providers.profiles.delete
@@ -455,6 +462,10 @@ read specialist.get
 read specialist.list
 read stats.getRateHistory
 read stats.getUsage
+mutating storage.delete
+mutating storage.runCleanup
+mutating storage.scan
+read storage.status
 read system.capabilities
 forbidden-to-agent system.gitCredential
 mutating system.requestUpdate
@@ -487,6 +498,9 @@ read unsloth.status
 mutating unsloth.stop
 read voice.getWorkspaceVocabulary
 mutating voice.transcribe
+mutating voice.whisperModels.delete
+mutating voice.whisperModels.download
+read voice.whisperModels.list
 mutating workspace.archive
 mutating workspace.cancelDelete
 mutating workspace.cleanup

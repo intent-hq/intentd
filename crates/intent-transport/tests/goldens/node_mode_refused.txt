@@ -13,6 +13,7 @@ accept-changes.release
 agent.appendMessage
 agent.cancelDelete
 agent.cancelSubscriptions
+agent.compact
 agent.completeOnce
 agent.create
 agent.delegate
@@ -31,6 +32,7 @@ agent.getQueue
 agent.getSession
 agent.getSessionStats
 agent.getSubscriptions
+agent.handOff
 agent.importSession
 agent.importableSessions.list
 agent.list
@@ -345,6 +347,11 @@ primitive.addPatch
 primitive.addReference
 principal.list
 principal.revokeSelf
+providers.authFlow.cancel
+providers.authFlow.deliverCallback
+providers.authFlow.start
+providers.authFlow.status
+providers.authFlow.submitCode
 providers.profiles.create
 providers.profiles.delete
 providers.profiles.reorder
@@ -449,6 +456,10 @@ specialist.get
 specialist.list
 stats.getRateHistory
 stats.getUsage
+storage.delete
+storage.runCleanup
+storage.scan
+storage.status
 system.capabilities
 system.gitCredential
 task.assignAgent
@@ -479,6 +490,9 @@ unsloth.status
 unsloth.stop
 voice.getWorkspaceVocabulary
 voice.transcribe
+voice.whisperModels.delete
+voice.whisperModels.download
+voice.whisperModels.list
 workspace.archive
 workspace.cancelDelete
 workspace.cleanup

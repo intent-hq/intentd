@@ -176,6 +176,13 @@ crates/intentd-test-support/src/egress.rs            intentd::suite_e2e  e2e_tes
 crates/intent-sourcecontrol/src/device_flow.rs       intentd::suite_wss_repo  e2e_wss_github_device_flow
 crates/intent-sourcecontrol/src/github_transport.rs  intentd::suite_wss_repo  e2e_wss_github_device_flow
 
+# The auto-archive job runs on both daemons' job runners: its runner tests
+# live in intent-app (desktop runner) and intentd-orchestrator (Postgres
+# tenant runner, lost job lease).
+crates/intent-services/src/auto_archive.rs            intent-app::tenant_startup
+crates/intent-services/src/auto_archive.rs            intentd-orchestrator::store_sweeps
+crates/intent-services/src/auto_archive.rs            intentd-orchestrator::job_runner
+
 # Source readers: tests that read another crate's source text (scan it or run
 # it). A change to that source selects only its own crate, so each reader is
 # mapped from the files it reads. changed-tests.sh keeps this section
@@ -187,6 +194,9 @@ crates/intent-sourcecontrol/src/github_transport.rs  intentd::suite_wss_repo  e2
 # no entry: every crate depending on intent-core runs on an intent-core change.
 crates/intent-services/src/*.rs                       intent-transport::lib          events::tests::emit_path_taxonomy
 crates/*/src/*.rs                                     intent-core::secret_store_roots
+crates/*/src/*.rs                                     intent-app::token_usage_scan_is_a_job
+crates/*/src/*.rs                                     intent-app::attachment_sweep_is_a_job
+crates/*/src/*.rs                                     intent-app::auto_archive_is_a_job
 crates/intentd/src/main.rs                            intentd-orchestrator::startup_parity
 crates/intent-app/src/lib.rs                          intentd-orchestrator::startup_parity
 crates/intent-app/src/tenant.rs                       intentd-orchestrator::startup_parity

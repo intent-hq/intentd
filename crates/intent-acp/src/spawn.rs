@@ -276,6 +276,13 @@ pub fn is_npm_workspace_selector_env(key: &str) -> bool {
     )
 }
 
+/// Inherited macOS `launchd` environment flag stripped from daemon-spawned
+/// children. When `intentd` runs under `launchd`, inheriting `XPC_FLAGS` into
+/// child processes causes macOS DNS resolution (`getaddrinfo` / Node
+/// `dns.lookup`) to return `ENOTFOUND`, stalling `npx` packument lookups for
+/// ~70s before falling back to stale cache and breaking child-process DNS.
+pub const LAUNCHD_XPC_FLAGS_ENV: &str = "XPC_FLAGS";
+
 /// The environment keys a managed npx launch removes so no workspace selector
 /// reaches npm: every [`is_npm_workspace_selector_env`] key in the daemon's own
 /// environment (the child inherits it) plus those among `explicit`, the keys
@@ -518,6 +525,15 @@ pub fn build_args(opts: &SpawnOptions) -> Vec<String> {
         },
     );
     args.extend(provider_args);
+    if opts.provider.id == intent_providers::antigravity::PROVIDER_ID {
+        if let Some(gemini_dir) = opts
+            .profile_env
+            .and_then(ProfileEnv::antigravity_gemini_dir)
+        {
+            args.push("--gemini-dir".to_owned());
+            args.push(gemini_dir.to_owned());
+        }
+    }
     args
 }
 
@@ -967,6 +983,11 @@ fn build_command_in(
         }
     }
 
+    // Strip macOS launchd's `XPC_FLAGS` after every env merge so child
+    // processes (npx, adapters, provider CLIs, and tools they spawn) never
+    // inherit it and suffer `ENOTFOUND` DNS failures.
+    cmd.env_remove(LAUNCHD_XPC_FLAGS_ENV);
+
     // Enhanced PATH must include the binary's parent dir so dependencies resolve
     // (e.g., when spawning npx, node must be findable)
     cmd.env("PATH", child_path(opts));
@@ -1411,6 +1432,26 @@ mod build_args_tests {
         assert!(args
             .windows(2)
             .any(|w| w == ["--remove-tool", "sub-agent-explore"]));
+    }
+
+    #[test]
+    fn build_args_passes_gemini_dir_for_antigravity_api_key_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let antigravity = intent_providers::find_provider("antigravity").unwrap();
+        let profile = ProfileEnv::new(
+            "antigravity@p1",
+            "f1",
+            vec![("GEMINI_API_KEY".into(), Some("AIzaTest123".into()))],
+        )
+        .with_api_key_home(Some(home.path()));
+        let expected_dir = profile.antigravity_gemini_dir().unwrap().to_owned();
+        let mut opts = SpawnOptions::new(antigravity);
+        opts.profile_env = Some(&profile);
+        let args = build_args(&opts);
+        assert_eq!(args, vec!["acp", "--gemini-dir", expected_dir.as_str()]);
+
+        let plain = build_args(&SpawnOptions::new(antigravity));
+        assert_eq!(plain, vec!["acp"]);
     }
 
     #[test]
@@ -1900,6 +1941,41 @@ mod build_command_tests {
         for (key, _) in provider.remote_launch_env {
             assert_eq!(env_value(&cmd, key), None, "{key} set on a local spawn");
         }
+    }
+
+    #[test]
+    fn build_command_scrubs_launchd_xpc_flags() {
+        let provider = intent_providers::find_provider("claude-code").unwrap();
+        let mut captured = BTreeMap::new();
+        captured.insert(LAUNCHD_XPC_FLAGS_ENV.to_string(), "0x2".to_string());
+
+        let mut npx_opts = SpawnOptions::new(provider);
+        npx_opts
+            .extra_env
+            .insert(LAUNCHD_XPC_FLAGS_ENV.to_string(), "0x2".to_string());
+        npx_opts.npx_fallback_binary = Some(Path::new("/usr/local/bin/npx"));
+        npx_opts.npx_fallback_package = Some(intent_providers::CLAUDE_AGENT_ACP_NPX_PACKAGE);
+        let npx_cmd = build_command_in(
+            &npx_opts,
+            &captured,
+            AgentPriority::from_env(),
+            None,
+            None,
+            None,
+        );
+        assert!(env_removed(&npx_cmd, LAUNCHD_XPC_FLAGS_ENV));
+
+        let mut bin_opts = SpawnOptions::new(provider);
+        bin_opts.provider_binary = Some(Path::new("/usr/local/bin/claude"));
+        let bin_cmd = build_command_in(
+            &bin_opts,
+            &captured,
+            AgentPriority::from_env(),
+            None,
+            None,
+            None,
+        );
+        assert!(env_removed(&bin_cmd, LAUNCHD_XPC_FLAGS_ENV));
     }
 
     #[test]

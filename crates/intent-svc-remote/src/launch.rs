@@ -102,13 +102,28 @@ pub(crate) async fn workspace_checkout(
 /// (nodeProtocol 15): the workspace branch and its checkout's `origin`,
 /// normalized to HTTPS GitHub; `None` when that `origin` is not on GitHub.
 /// The connector drops it unless the machine holds a token.
-async fn forge_launch(svc: &Services, workspace_id: &WorkspaceId) -> Option<Box<ForgeLaunch>> {
+async fn forge_launch(svc: &Services, workspace_id: &WorkspaceId) -> Option<ForgeLaunch> {
     let workspace = svc.store().get_workspace(workspace_id).await.ok()?;
     let checkout = checkout_path(&workspace)?;
     let origin = blocking(move || intent_git::remote::origin_url(&checkout))
         .await
         .ok()??;
-    ForgeLaunch::for_github(&origin, &workspace.branch).map(Box::new)
+    if let Some(forge) = ForgeLaunch::for_github(&origin, &workspace.branch) {
+        return Some(forge);
+    }
+    // A project on the backend's bound GitLab instance (nodeProtocol 24);
+    // the connector drops it on an older link or without a GitLab token.
+    ForgeLaunch::for_gitlab(&origin, &gitlab_root(svc), &workspace.branch)
+}
+
+/// The backend's bound GitLab instance root, as `forgeToken.host` carries
+/// it, without resolving a token.
+fn gitlab_root(svc: &Services) -> String {
+    svc.settings_registry()
+        .and_then(|r| {
+            intent_services::gitlab_machine_root(&r.snapshot().effective.source_control.gitlab)
+        })
+        .unwrap_or_else(|| intent_core::settings_file::DEFAULT_GITLAB_HOST.to_owned())
 }
 
 /// The `forgeFetch` member a sub-agent of `workspace_id` would carry
@@ -119,7 +134,7 @@ async fn forge_fetch_launch(
     svc: &Services,
     workspace_id: &WorkspaceId,
     pins: Vec<SubmodulePin>,
-) -> Option<(Box<ForgeFetchLaunch>, Vec<ForgeFetchModule>)> {
+) -> Option<(ForgeFetchLaunch, Vec<ForgeFetchModule>)> {
     let workspace = svc.store().get_workspace(workspace_id).await.ok()?;
     let checkout = checkout_path(&workspace)?;
     blocking(move || {
@@ -128,7 +143,7 @@ async fn forge_fetch_launch(
             .and_then(ForgeFetchLaunch::for_github);
         Ok(launch.map(|launch| {
             let modules = node_git::forge::modules(&checkout, &launch.remote_url, &pins);
-            (Box::new(launch), modules)
+            (launch, modules)
         }))
     })
     .await
@@ -136,12 +151,13 @@ async fn forge_fetch_launch(
 }
 
 /// The `forgeModules` of a launch whose `forge` names `remote_url`: those
-/// of `pins` whose submodule is on GitHub. Empty when none is, or when the
-/// workspace checkout cannot be read.
+/// of `pins` whose submodule is on GitHub (or, with `gitlab`, on that GitLab
+/// instance). Empty when none is, or when the workspace checkout cannot be
+/// read.
 async fn forge_modules(
     svc: &Services,
     workspace_id: &WorkspaceId,
-    remote_url: &str,
+    (remote_url, gitlab): (&str, Option<&str>),
     pins: Vec<SubmodulePin>,
 ) -> Vec<ForgeFetchModule> {
     let Ok(workspace) = svc.store().get_workspace(workspace_id).await else {
@@ -151,18 +167,26 @@ async fn forge_modules(
         return Vec::new();
     };
     let remote_url = remote_url.to_owned();
-    blocking(move || Ok(node_git::forge::modules(&checkout, &remote_url, &pins)))
-        .await
-        .unwrap_or_default()
+    let gitlab = gitlab.map(str::to_owned);
+    blocking(move || {
+        Ok(node_git::forge::modules_on(
+            &checkout,
+            &remote_url,
+            gitlab.as_deref(),
+            &pins,
+        ))
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// The `launch.gitIdentity` for a workspace whose checkout is `checkout`:
 /// the identity a local agent's spawn there would get, or `None`.
-async fn git_identity(checkout: PathBuf) -> Option<Box<GitIdentity>> {
+async fn git_identity(checkout: PathBuf) -> Option<GitIdentity> {
     let (name, email) = blocking(move || Ok(intent_git::identity::commit_identity(&checkout)))
         .await
         .ok()??;
-    Some(Box::new(GitIdentity { name, email }))
+    Some(GitIdentity { name, email })
 }
 
 /// Whether an agent with `submodules` and `setup` starts from a checkout a
@@ -1573,11 +1597,9 @@ impl RemoteLaunchPort for RemoteLaunch {
                         return Err(error);
                     }
                 }
-                (protocol >= PREPARED_CHECKOUT_PROTOCOL).then(|| {
-                    Box::new(PreparedCheckout {
-                        submodules: view.pins().to_vec(),
-                        setup,
-                    })
+                (protocol >= PREPARED_CHECKOUT_PROTOCOL).then(|| PreparedCheckout {
+                    submodules: view.pins().to_vec(),
+                    setup,
                 })
             } else {
                 None
@@ -1585,6 +1607,13 @@ impl RemoteLaunchPort for RemoteLaunch {
             if checkout.is_some() && view.setup.is_none() {
                 record_setup_pending(svc, &record.workspace_id, agent_id).await;
             }
+            // Only with a checkout of the agent's own: a home or a shared
+            // checkout is never new.
+            let warm = if checkout.is_some() {
+                svc.remote_warm_command(&record.workspace_id).await
+            } else {
+                None
+            };
             // The user's MCP servers, proxied to this daemon's hub, only on a
             // link that has them; an older machine would start without them
             // anyway (its instructions say so).
@@ -1624,7 +1653,13 @@ impl RemoteLaunchPort for RemoteLaunch {
                     };
                     match pins {
                         Ok(pins) => {
-                            forge_modules(svc, &record.workspace_id, &forge.remote_url, pins).await
+                            forge_modules(
+                                svc,
+                                &record.workspace_id,
+                                (&forge.remote_url, forge.gitlab.as_deref()),
+                                pins,
+                            )
+                            .await
                         }
                         Err(error) => {
                             tracing::warn!(agent = %agent_id, %error, "no submodule origins: the checkout's pins are unreadable");
@@ -1639,7 +1674,7 @@ impl RemoteLaunchPort for RemoteLaunch {
                 .launched_on
                 .as_deref()
                 .is_some_and(|last| last != record.node_id)
-                .then(|| Box::new(MachineName(status.node_name.clone())));
+                .then(|| MachineName(status.node_name.clone()));
             // Read before the disk-resume mark is taken: a dial that fails
             // here leaves the mark for the spawn's retry.
             let protocol = link_protocol(&node).await?;
@@ -1682,7 +1717,7 @@ impl RemoteLaunchPort for RemoteLaunch {
                     if !resumed_from_disk {
                         meta.load = None;
                     }
-                    Box::new(meta)
+                    meta
                 })
             } else {
                 None
@@ -1703,7 +1738,7 @@ impl RemoteLaunchPort for RemoteLaunch {
                     workspace_id: record.workspace_id,
                     provider: intent_providers::base_provider_id(&provider).to_owned(),
                     model: session.model.clone(),
-                    reasoning_effort: session.reasoning_effort.clone(),
+                    reasoning_effort: session.reasoning_effort.as_deref().map(Into::into),
                     base_commit: view.base_commit,
                     repo_key,
                     profile_env,
@@ -1714,8 +1749,7 @@ impl RemoteLaunchPort for RemoteLaunch {
                     compact_tool_descriptions,
                     checkout_of: home
                         .map(intent_core::node_link::CheckoutOf::Home)
-                        .or_else(|| checkout_of.map(Into::into))
-                        .map(Box::new),
+                        .or_else(|| checkout_of.map(Into::into)),
                     forge,
                     forge_modules,
                     forge_fetch,
@@ -1730,12 +1764,10 @@ impl RemoteLaunchPort for RemoteLaunch {
                         harness::launch_harness_version(session.harness_version.as_str()).into(),
                     ),
                     session_meta,
+                    warm,
                     // Every launch, so a rename shows on the machine after
                     // the next one.
-                    labels: Box::new(LaunchLabels::new(
-                        Some(&session.name),
-                        workspace_title.as_deref(),
-                    )),
+                    labels: LaunchLabels::new(Some(&session.name), workspace_title.as_deref()),
                 })
                 .await?;
             if reattach {

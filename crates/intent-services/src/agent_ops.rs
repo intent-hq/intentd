@@ -910,6 +910,12 @@ mod tests_delegate_provider_resolution;
 mod tests_settings_default_effort;
 
 #[cfg(test)]
+mod tests_compact;
+
+#[cfg(test)]
+mod tests_hand_off;
+
+#[cfg(test)]
 mod tests_catalog_default_model;
 
 #[cfg(test)]
@@ -3391,6 +3397,15 @@ where
     auggie_bin.or_else(discover)
 }
 
+/// Resolve an already-installed auggie binary (override seam, then discovery)
+/// without falling back to `npx`.
+fn resolve_installed_auggie_bin(
+    auggie_bin: Option<std::path::PathBuf>,
+) -> Option<crate::provider_cli_launch::ProviderCli> {
+    resolve_auggie_bin_with(auggie_bin, intent_context::discovery::find_auggie)
+        .map(crate::provider_cli_launch::ProviderCli::Installed)
+}
+
 /// Resolve the auggie binary for daemon-side CLI fetches: the explicit
 /// override (the [`crate::Services::with_auggie_bin`] test seam) wins, else
 /// canonical discovery ([`intent_context::discovery::find_auggie`] —
@@ -3640,12 +3655,12 @@ pub(crate) fn parse_session_stats_output(stdout: &str) -> Option<SessionStats> {
 /// [`auggie_output`] (bounded, exec PATH) so its co-located `node` resolves.
 pub(crate) async fn fetch_session_stats(
     auggie_bin: Option<std::path::PathBuf>,
-    session_id: &AgentId,
+    acp_session_id: &str,
 ) -> Option<SessionStats> {
-    let auggie = resolve_auggie_bin(auggie_bin)?;
+    let auggie = resolve_installed_auggie_bin(auggie_bin)?;
     let output = auggie_output(
         &auggie,
-        &["session", "stats", session_id.0.as_str(), "--json"],
+        &["session", "stats", acp_session_id, "--json"],
         None,
     )
     .await?;
@@ -4134,6 +4149,17 @@ pub(crate) fn question_block_count_in(blocks: &[Value]) -> usize {
                     == Some(intent_acp::mcp_server::QUESTION_RESOURCE_MIME_TYPE)
         })
         .count()
+}
+
+/// One `ws.app.question.list` entry from a question resource payload (the
+/// canonical JSON `ws.app.question.ask` stored), tagged with its `state`.
+fn question_list_entry(text: &str, state: &str) -> Value {
+    let mut entry = serde_json::from_str::<Value>(text)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    entry["state"] = json!(state);
+    entry
 }
 
 /// `true` iff a message's content-block array carries at least one pending
@@ -5259,10 +5285,17 @@ impl Services {
         // cleared when the provider process stops.
         lite.steerable = self.agent_steer().steerable(&lite.id);
         // Context-occupancy overlay (intent-hq/intent#3797): the latest ACP
-        // `usage_update` `used`/`size` for this agent, from the in-memory
-        // registry (O(1) map lookup, never persisted). Omitted when no live
-        // report exists (fresh session, daemon restart).
-        lite.context_usage = self.context_usage_for(&lite.id);
+        // `usage_update` `used`/`size` for this agent from the write-through
+        // registry (O(1) map lookup), with the provider's prompt-cache expiry
+        // and the advertised compact command (intent-hq/intent#10787).
+        lite.context_usage = self.context_usage_for(&lite.id).map(|usage| {
+            crate::agent_session::with_cache_expiry(
+                usage,
+                lite.provider.as_deref(),
+                lite.model.as_deref(),
+            )
+        });
+        lite.compactable = self.compactable_for(&lite.id);
         // Liveness overlay on `lastActivity` (monorepo#3647): the persisted
         // `updated_at` freezes at turn start (nothing persists until the turn
         // ends), so mid-turn the live-turn slot's stream stamp is the newer
@@ -9253,7 +9286,21 @@ impl Services {
     /// still traversed, so grandchildren under a deleted intermediary are
     /// found. Cycle-safe via a visited set (parent links cannot cycle in
     /// practice, but a corrupt row must not hang the retire).
-    async fn collect_retire_descendants(&self, root: &AgentId) -> Result<Vec<AgentSessionSummary>> {
+    /// Whether any non-retired descendant of `root` (transitively) is still
+    /// running a turn: the condition under which `agent.retire` refuses and
+    /// `agent.handOff` skips the retirement.
+    pub(crate) async fn has_running_descendant(&self, root: &AgentId) -> Result<bool> {
+        Ok(self
+            .collect_retire_descendants(root)
+            .await?
+            .iter()
+            .any(|c| c.retired_at.is_none() && c.status.is_running_turn()))
+    }
+
+    pub(crate) async fn collect_retire_descendants(
+        &self,
+        root: &AgentId,
+    ) -> Result<Vec<AgentSessionSummary>> {
         let mut seen: HashSet<String> = HashSet::from([root.0.clone()]);
         let mut frontier = vec![root.clone()];
         let mut out = Vec::new();
@@ -12185,6 +12232,19 @@ impl Services {
         &self,
         agent_id: &AgentId,
     ) -> Result<usize> {
+        Ok(self
+            .try_pending_question_message(agent_id)
+            .await?
+            .map_or(0, |msg| question_block_count(&msg.content)))
+    }
+
+    /// The assistant message whose shown questions are still pending — the
+    /// persisted marker (or its legacy tail derivation) minus the dismissal
+    /// marker. A marker naming a message that no longer exists is `None`.
+    async fn try_pending_question_message(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<Option<AgentMessage>> {
         let session = self.store.get_agent_session_summary(agent_id).await?;
         let pending = if session.pending_questions_marker_written() {
             session.pending_questions_message_id().map(str::to_string)
@@ -12197,19 +12257,12 @@ impl Services {
             pending
         };
         let Some(pending) = pending else {
-            return Ok(0);
+            return Ok(None);
         };
         if session.dismissed_questions_message_id() == Some(pending.as_str()) {
-            return Ok(0);
+            return Ok(None);
         }
-        let Some(msg) = self
-            .store
-            .get_agent_message_by_id(agent_id, &pending)
-            .await?
-        else {
-            return Ok(0);
-        };
-        Ok(question_block_count(&msg.content))
+        self.store.get_agent_message_by_id(agent_id, &pending).await
     }
 
     /// This agent's structured questions currently pending — the
@@ -12843,26 +12896,9 @@ impl Services {
         // ever written (the empty string is the authoritative clear),
         // omitted for legacy marker-less sessions. Unconditional: the last
         // dismissal wins, matching the single-slot marker semantics.
-        let dismissed = {
-            let lock = self.pending_question_mutation_locks.lock_for(&agent_id);
-            let _guard = lock.lock().await;
-            let dismiss = |session: &AgentSession| {
-                let mut data = json!({ "dismissedQuestionsMessageId": message_id });
-                if session.pending_questions_marker_written() {
-                    data["pendingQuestionsMessageId"] =
-                        json!(session.pending_questions_message_id().unwrap_or_default());
-                }
-                Some((
-                    MetadataKeys::default().set_metadata_key(
-                        intent_core::DISMISSED_QUESTIONS_MESSAGE_ID_KEY,
-                        json!(message_id),
-                    ),
-                    data,
-                ))
-            };
-            self.edit_agent_metadata_announced(&workspace_id, &agent_id, dismiss)
-                .await
-        };
+        let dismissed = self
+            .persist_questions_dismissal(&workspace_id, &agent_id, &message_id, false)
+            .await;
         if let Err(e) = dismissed {
             // Release the notice claim so a retried dismissal (after this
             // store failure) still delivers the notice.
@@ -12906,6 +12942,138 @@ impl Services {
             "success": true,
             "dismissedQuestionsMessageId": message_id,
         }))
+    }
+
+    /// Persist the dismissal marker for `message_id` together with its
+    /// self-contained `agent:updated` (one store transaction; see
+    /// [`Services::agent_dismiss_questions_op`]), under the per-agent
+    /// pending-question mutation lock. With `only_if_pending`, nothing is
+    /// written (`Ok(false)`) unless `message_id` is still the pending marker
+    /// at commit time, so a stale read cannot overwrite a newer set's state.
+    async fn persist_questions_dismissal(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        message_id: &str,
+        only_if_pending: bool,
+    ) -> Result<bool> {
+        let lock = self.pending_question_mutation_locks.lock_for(agent_id);
+        let _guard = lock.lock().await;
+        let dismiss = |session: &AgentSession| {
+            if only_if_pending
+                && session.pending_questions_marker_written()
+                && session.pending_questions_message_id() != Some(message_id)
+            {
+                return None;
+            }
+            let mut data = json!({ "dismissedQuestionsMessageId": message_id });
+            if session.pending_questions_marker_written() {
+                data["pendingQuestionsMessageId"] =
+                    json!(session.pending_questions_message_id().unwrap_or_default());
+            }
+            Some((
+                MetadataKeys::default().set_metadata_key(
+                    intent_core::DISMISSED_QUESTIONS_MESSAGE_ID_KEY,
+                    json!(message_id),
+                ),
+                data,
+            ))
+        };
+        self.edit_agent_metadata_announced(workspace_id, agent_id, dismiss)
+            .await
+    }
+
+    /// `ws.app.question.list` (PROTOCOL §5.5): the caller's own pending
+    /// structured questions. `queued` ones were asked earlier in this turn and
+    /// wait for the turn-end drain; `shown` ones sit on the pending question
+    /// message (`messageId`) awaiting an answer or dismissal.
+    pub(crate) async fn agent_question_list_op(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> Result<Value> {
+        self.require_own_session(&workspace_id, &agent_id).await?;
+        let shown = self.try_pending_question_message(&agent_id).await?;
+        let mut questions: Vec<Value> = shown
+            .as_ref()
+            .and_then(|msg| msg.content.as_array())
+            .into_iter()
+            .flatten()
+            .filter(|b| {
+                b.pointer("/resource/mimeType").and_then(Value::as_str)
+                    == Some(intent_acp::mcp_server::QUESTION_RESOURCE_MIME_TYPE)
+            })
+            .filter_map(|b| b.pointer("/resource/text").and_then(Value::as_str))
+            .map(|text| question_list_entry(text, "shown"))
+            .collect();
+        questions.extend(
+            self.turn_attachments
+                .pending_by_mime(
+                    &agent_id,
+                    intent_acp::mcp_server::QUESTION_RESOURCE_MIME_TYPE,
+                )
+                .iter()
+                .map(|a| question_list_entry(&a.text, "queued")),
+        );
+        let mut out = json!({ "ok": true, "questions": questions });
+        if let Some(msg) = shown {
+            out["messageId"] = json!(msg.id);
+        }
+        Ok(out)
+    }
+
+    /// `ws.app.question.dismiss` (PROTOCOL §5.5): withdraw ALL of the caller's
+    /// pending structured questions — drop the ones queued in this turn and
+    /// write the existing dismissal marker on the shown set, so clients hide
+    /// the cards on the same `agent:updated` a user Dismiss emits. The agent
+    /// withdrew them itself, so no questions-dismissed notice is delivered and
+    /// the message's secret requests stay pending; the notice claim is taken
+    /// so a later stale user Dismiss of the same set stays silent too.
+    pub(crate) async fn agent_question_dismiss_op(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> Result<Value> {
+        self.require_own_session(&workspace_id, &agent_id).await?;
+        let mut dismissed = self.turn_attachments.remove_by_mime(
+            &agent_id,
+            intent_acp::mcp_server::QUESTION_RESOURCE_MIME_TYPE,
+        );
+        let shown = self.try_pending_question_message(&agent_id).await?;
+        let mut out = json!({ "ok": true });
+        if let Some(msg) = shown {
+            self.park_pending_marker_mutation("model-dismiss", &msg.id)
+                .await;
+            if !self
+                .persist_questions_dismissal(&workspace_id, &agent_id, &msg.id, true)
+                .await?
+            {
+                out["dismissed"] = json!(dismissed);
+                return Ok(out);
+            }
+            if let Err(e) = self.store.claim_dismissal_notice(&agent_id, &msg.id).await {
+                tracing::warn!(agent_id = %agent_id, error = %e, "model question dismissal: notice claim failed");
+            }
+            self.maybe_emit_display_status_changed(&workspace_id).await;
+            dismissed += question_block_count(&msg.content);
+            out["messageId"] = json!(msg.id);
+        }
+        out["dismissed"] = json!(dismissed);
+        Ok(out)
+    }
+
+    /// The caller's session must belong to `workspace_id` (`NotFound`
+    /// otherwise — defense-in-depth against bare-id probes).
+    async fn require_own_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+    ) -> Result<()> {
+        let session = self.store.get_agent_session_summary(agent_id).await?;
+        if &session.workspace_id != workspace_id {
+            return Err(Error::NotFound(format!("agent session {agent_id}")));
+        }
+        Ok(())
     }
 
     /// `agent.markSeen` (PROTOCOL §5.5): persist the per-conversation seen
@@ -12962,7 +13130,16 @@ impl Services {
             if session.workspace_id != workspace_id {
                 return Err(Error::NotFound(format!("agent session {agent_id}")));
             }
+            let raw_marker = session
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get(intent_core::LAST_SEEN_MESSAGE_ID_KEY));
             let current = session.last_seen_message_id().map(str::to_string);
+            let expected_cas: Option<Option<&str>> = match raw_marker {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::String(s)) => Some(Some(s.as_str())),
+                Some(_) => None,
+            };
             if current.as_deref() == Some(message_id.as_str()) {
                 // Already the persisted marker: no write, no duplicate event —
                 // the FE trigger is debounced but can still repeat.
@@ -12998,23 +13175,36 @@ impl Services {
             // `dismissedQuestionsMessageId` — are preserved; only
             // `metadata` is touched so the stored `system_prompt`
             // survives), conditioned on the marker still holding the value
-            // the gate above was computed against. `updated_at` is
-            // deliberately NOT refreshed: reading a conversation is not
+            // the gate above was computed against. For a malformed non-string
+            // marker, repair conditionally on the key still being non-string
+            // so a concurrent valid advance is never overwritten. `updated_at`
+            // is deliberately NOT refreshed: reading a conversation is not
             // activity, and a bump here would move the session's served
             // `lastActivity` and the derived workspace `lastActivity`,
             // re-sorting the workspace merely for being opened
             // (intent-hq/intent#1466).
-            let wrote = self
-                .store
-                .set_agent_session_metadata_key(
-                    &workspace_id,
-                    &agent_id,
-                    intent_core::LAST_SEEN_MESSAGE_ID_KEY,
-                    &message_id,
-                    Some(current.as_deref()),
-                    None,
-                )
-                .await?;
+            let wrote = if let Some(expected) = expected_cas {
+                self.store
+                    .set_agent_session_metadata_key(
+                        &workspace_id,
+                        &agent_id,
+                        intent_core::LAST_SEEN_MESSAGE_ID_KEY,
+                        &message_id,
+                        Some(expected),
+                        None,
+                    )
+                    .await?
+            } else {
+                self.store
+                    .set_agent_session_metadata_key_if_non_string(
+                        &workspace_id,
+                        &agent_id,
+                        intent_core::LAST_SEEN_MESSAGE_ID_KEY,
+                        &message_id,
+                        None,
+                    )
+                    .await?
+            };
             if !wrote {
                 // Marker moved underneath us: re-read and re-gate.
                 continue;
@@ -13692,17 +13882,32 @@ impl Services {
                 return Err(Error::NotFound(format!("agent session {session_id}")));
             }
         }
-        let stats =
-            if let Some(cli) = fetch_session_stats(self.auggie_bin.clone(), &session_id).await {
-                cli
-            } else {
-                let (message_count, tool_count) = transcript_counts(&session.messages);
-                SessionStats {
-                    credits_used: None,
-                    message_count,
-                    tool_count,
-                }
-            };
+        let is_auggie =
+            crate::agent_session::resolve_base_provider_id(session.provider.as_deref(), None)
+                .as_deref()
+                == Some("auggie");
+        let cli_stats = if is_auggie {
+            match session
+                .acp_session_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+            {
+                Some(acp_id) => fetch_session_stats(self.auggie_bin.clone(), acp_id).await,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let stats = if let Some(cli) = cli_stats {
+            cli
+        } else {
+            let (message_count, tool_count) = transcript_counts(&session.messages);
+            SessionStats {
+                credits_used: None,
+                message_count,
+                tool_count,
+            }
+        };
         self.cache_and_emit_session_stats(&session, &stats).await;
         Ok(json!({ "stats": stats }))
     }
@@ -19496,6 +19701,73 @@ impl Services {
                 Ok(result)
             }
         }
+    }
+
+    /// Put `to` in `from`'s place in `assignedAgentIds` on every task note of
+    /// the workspace that lists `from` (`agent.handOff`), returning the notes
+    /// rewritten. Like [`Self::strip_agents_from_workspace_tasks`], each note
+    /// is re-read and rewritten under its write lane.
+    pub(crate) async fn replace_agent_in_workspace_tasks(
+        &self,
+        workspace_id: &WorkspaceId,
+        from: &AgentId,
+        to: &AgentId,
+    ) -> Result<Vec<intent_core::Note>> {
+        let lists_from = |note: &intent_core::Note| {
+            note.metadata
+                .task
+                .as_ref()
+                .is_some_and(|t| t.assigned_agent_ids.contains(from))
+        };
+        let mut updated = Vec::new();
+        for listed in self.store.list_notes(workspace_id).await? {
+            if !lists_from(&listed) {
+                continue;
+            }
+            let write_lane = self.lock_note_content(workspace_id, &listed.id).await;
+            let mut attempt = 0;
+            let note = loop {
+                attempt += 1;
+                let mut note = match self.store.get_note_metadata(workspace_id, &listed.id).await {
+                    Ok(note) => note,
+                    Err(intent_core::Error::NotFound(_)) => break None,
+                    Err(e) => return Err(e),
+                };
+                if !lists_from(&note) {
+                    break None;
+                }
+                if let Some(task) = note.metadata.task.as_mut() {
+                    let mut seen = false;
+                    task.assigned_agent_ids.retain_mut(|a| {
+                        if a == from || a == to {
+                            let keep = !seen;
+                            seen = true;
+                            *a = to.clone();
+                            keep
+                        } else {
+                            true
+                        }
+                    });
+                }
+                note.updated_at = now_iso();
+                self.park_note_metadata_write(attempt).await;
+                match self.store.update_note_metadata(&write_lane, &note).await {
+                    Ok(_) => break Some(note),
+                    Err(e)
+                        if crate::retry_metadata_conflict(
+                            &e,
+                            false,
+                            attempt,
+                            "agent.handOff",
+                            &listed.id,
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
+            };
+            drop(write_lane);
+            updated.extend(note);
+        }
+        Ok(updated)
     }
 
     /// Daemon-side equivalent of the FE `task.removeAgentFromAllTasks`: strip

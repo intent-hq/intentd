@@ -417,7 +417,7 @@ impl DetachedChild {
             drop(child);
             return None;
         };
-        Some(spawn_owned_cleanup(&runtime, async move {
+        let cleanup = async move {
             let _lease = lease;
             #[cfg(test)]
             if let Some(services) = services {
@@ -438,7 +438,10 @@ impl DetachedChild {
                     drop(std::mem::ManuallyDrop::into_inner(guard));
                 }
             }
-        }))
+        };
+        #[cfg(all(test, unix))]
+        let cleanup = super::term_grace_gate::inherit(cleanup);
+        Some(spawn_owned_cleanup(&runtime, cleanup))
     }
 
     /// [`kill_child_trees`] over the batch on ONE owned task, releasing every

@@ -1109,13 +1109,12 @@ pub struct TokenUsageTotals {
     pub cost: Option<UsageCost>,
 }
 
-/// Context-window occupancy of a live ACP session (PROTOCOL §5.5), from the
-/// latest `usage_update` notification's required `used`/`size` fields
+/// Context-window occupancy of an agent's ACP session (PROTOCOL §5.5), from
+/// the latest `usage_update` notification's required `used`/`size` fields
 /// (intent-hq/intent#3797). Point-in-time occupancy (input + cache tokens vs.
 /// the model's context window) — a UI signal, never a token-tally input.
-/// Latest-wins per live session, held in-memory only: a daemon restart or an
-/// ACP session recreate drops it and the field disappears until the next
-/// report.
+/// Latest-wins and persisted (intent-hq/intent#10787): it survives a daemon
+/// restart and is cleared on delete and on a fresh-context session recreate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextUsage {
@@ -1125,6 +1124,14 @@ pub struct ContextUsage {
     pub size: u64,
     /// RFC-3339 timestamp of the report this snapshot came from.
     pub updated_at: String,
+    /// RFC-3339 time the provider's prompt cache expires: `updated_at` plus
+    /// [`Self::cache_lifetime_ms`] (intent-hq/intent#10787). Set by the
+    /// service projection; omitted when not computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_expires_at: Option<String>,
+    /// The prompt-cache lifetime used for [`Self::cache_expires_at`], in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_lifetime_ms: Option<u64>,
 }
 
 // serde's `skip_serializing_if` requires a `fn(&T) -> bool` signature.
@@ -1341,6 +1348,9 @@ pub struct RepoScript {
     pub env: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_start: Option<bool>,
+    /// Unknown/extra keys preserved on round-trip to avoid dropping fields other tools add.
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// Per-repository configuration stored in `.intent/config.json` in a repo root.
@@ -2449,8 +2459,8 @@ pub struct NoteSetContentResult {
     pub rev: i64,
 }
 
-/// Result of `note.updateMetadata`. Either a normal title/tags update or a
-/// `skipped` response (spec title cannot be modified).
+/// Result of `note.updateMetadata`. `skipped`/`reason` are no longer set; they
+/// stay on the wire shape because older daemons skipped spec renames with them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteUpdateMetadataResult {
@@ -4282,7 +4292,7 @@ pub fn lift_from_principal_id(metadata: Option<&serde_json::Value>) -> Option<Pr
 /// doctrine text or feature defaults change materially; existing sessions keep their stamped version
 /// for life (no upgrade/migration path). Pre-feature rows backfill to "1.0"
 /// (migration 0096).
-pub const CURRENT_HARNESS_VERSION: &str = "3.21";
+pub const CURRENT_HARNESS_VERSION: &str = "3.22";
 
 /// A harness experiment while it is built: registered and admitted
 /// like a released one, but stamped only through the eval-only override
@@ -4328,6 +4338,7 @@ const fn version_is_newer(a: &str, b: &str) -> bool {
 pub const REPOSITORY_GUIDANCE_HARNESS_VERSIONS: &[&str] = &[
     "3.0", "3.1", "3.2", "3.3", "3.4", "3.5", "3.6", "3.7", "3.8", "3.9", "3.10", "3.11", "3.12",
     "3.13", "3.14", "3.15", "3.16", "3.17", "3.18", "3.19", "3.20", "3.21",
+    "3.22",
 ];
 
 /// Harness versions that receive monitor-style repository guidance and the
@@ -4335,7 +4346,7 @@ pub const REPOSITORY_GUIDANCE_HARNESS_VERSIONS: &[&str] = &[
 /// of [`REPOSITORY_GUIDANCE_HARNESS_VERSIONS`] (checked at compile time).
 pub const REPOSITORY_MONITOR_GUIDANCE_HARNESS_VERSIONS: &[&str] = &[
     "3.2", "3.3", "3.4", "3.5", "3.6", "3.7", "3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14",
-    "3.15", "3.16", "3.17", "3.18", "3.19", "3.20", "3.21",
+    "3.15", "3.16", "3.17", "3.18", "3.19", "3.20", "3.21", "3.22",
 ];
 
 const fn const_str_eq(a: &str, b: &str) -> bool {
@@ -5418,13 +5429,18 @@ pub struct AgentLite {
     #[serde(default)]
     pub steerable: bool,
     /// Context-window occupancy from the latest ACP `usage_update`
-    /// (intent-hq/intent#3797, additive): `{ used, size, updatedAt }` —
-    /// latest-wins per live session, in-memory only (a daemon restart drops
-    /// it). Omitted when no live report exists. Stays `None` in
-    /// [`AgentLite::from_session`] (no runtime context) and is overlaid by
-    /// the service projection.
+    /// (intent-hq/intent#3797, additive): `{ used, size, updatedAt,
+    /// cacheExpiresAt?, cacheLifetimeMs? }` — latest-wins, persisted
+    /// (intent-hq/intent#10787). Omitted when no report exists. Stays `None`
+    /// in [`AgentLite::from_session`] and is overlaid by the service
+    /// projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_usage: Option<ContextUsage>,
+    /// The agent's adapter advertised a `compact` command in its latest ACP
+    /// `available_commands_update` (intent-hq/intent#10787, additive).
+    /// Omitted when `false`; overlaid by the service projection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compactable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<SessionStats>,
     pub created_at: String,
@@ -5697,6 +5713,7 @@ impl AgentLite {
             steerable: false,
             last_stream_activity_at: None,
             context_usage: None,
+            compactable: false,
             stats: session.stats,
             last_activity: Some(session.updated_at.clone()),
             created_at: session.created_at,
@@ -9150,6 +9167,7 @@ mod tests {
                 Some(m)
             },
             auto_start: Some(true),
+            extra: BTreeMap::new(),
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["name"], "dev");
@@ -9171,6 +9189,7 @@ mod tests {
             cwd: None,
             env: None,
             auto_start: None,
+            extra: BTreeMap::new(),
         };
         let v = serde_json::to_value(&bare).unwrap();
         assert_eq!(v.get("category"), None);
@@ -9202,6 +9221,7 @@ mod tests {
                 cwd: None,
                 env: None,
                 auto_start: None,
+                extra: BTreeMap::new(),
             }]),
             extra: {
                 let mut m = BTreeMap::new();

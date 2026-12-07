@@ -411,7 +411,9 @@ def coverage_budget_violations(workflow):
     """Keep the combined instrumented lane finite, with post-action headroom."""
     job = workflow["jobs"]["coverage-changed"]
     limits = {
-        "Run changed tests under llvm-cov": 50,
+        # 75: a lockfile/manifest change selects the full instrumented suite
+        # (~55 minutes); 50 timed out (intentd#4046).
+        "Run changed tests under llvm-cov": 75,
         "Run callback fixture composition under llvm-cov": 8,
     }
     errors = []
@@ -831,7 +833,7 @@ class CiPolicyTests(unittest.TestCase):
         step = next(s for s in job["steps"] if s.get("name") == "Run callback fixture composition under llvm-cov")
         self.assertEqual(coverage_budget_violations(self.workflow), [])
 
-        self.assertEqual(job["timeout-minutes"], 60)
+        self.assertEqual(job["timeout-minutes"], 85)
         names = job["env"]["CALLBACK_FIXTURE_TESTS"].split()
         self.assertEqual(len(names), 6)
         for mode in ("valid", "missing", "extra", "duplicate", "env-failure", "metadata-failure", "list-failure", "run-failure"):

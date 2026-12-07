@@ -31,6 +31,7 @@ mod e2e_wss_specialist_frontmatter_model;
 mod e2e_wss_specialists_changed;
 mod e2e_wss_stall_annotation;
 mod e2e_wss_sticky_reverse;
+mod e2e_wss_storage;
 mod e2e_wss_subscribe_snapshot_warn;
 mod e2e_wss_system_prompt_fallback;
 mod e2e_wss_tcp_origin_guard;

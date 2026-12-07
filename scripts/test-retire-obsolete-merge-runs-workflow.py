@@ -201,7 +201,7 @@ print('HTTP/2.0 ' + str(response.status) + ' response\n' + headers + '\n' + json
         self.assertEqual(ci['concurrency']['group'], "${{ github.workflow }}-${{ github.ref }}"
                          "${{ github.event_name == 'push' && format('-{0}', github.run_id) || '' }}")
         self.assertEqual(set(ci['jobs']['gate']['needs']), {
-            'route', 'pr-static', 'release-fast-path', 'supersede', 'cache-smoke',
+            'route', 'pr-static', 'release-fast-path', 'supersede', 'cache-smoke', 'release-build',
             'daemon-lifecycle', 'check', 'gitlab-fixtures', 'windows-cross-lint', 'macos-cross-lint', 'build', 'windows', 'coverage-e2e', 'coverage-all',
             'coverage-changed', 'pr-title', 'docs-pr-scope', 'conflict-markers', 'monorepo-consumer-checks',
             'deb-packaging', 'release-scripts', 'install-ps1', 'pi-session-paths', 'store-postgres', 'passkey'})

@@ -335,11 +335,11 @@ pub(crate) static V3_20: InstructionSet = InstructionSet {
     ..V3_13
 };
 
-/// Harness 3.21 keeps 3.20's bodies except `common`, which adds the
+/// Harness 3.22 keeps 3.20's bodies except `common`, which adds the
 /// "Isolated sub-agents" guidance: ask for `isolated: true` instead of making
 /// worktrees when parallel sub-agents would collide.
-pub(crate) static V3_21: InstructionSet = InstructionSet {
-    common: instr!("v3.21", "common"),
+pub(crate) static V3_22: InstructionSet = InstructionSet {
+    common: instr!("v3.22", "common"),
     ..V3_20
 };
 
@@ -742,7 +742,7 @@ mod tests {
     /// The current common body: harness 3.20 keeps 3.13's trimmed doctrine
     /// (3.10's cuts plus 3.11's released inline-visuals guidance) and adds
     /// "Link other agents" beside "Link other workspaces".
-    const COMMON_LATEST: &str = V3_21.common;
+    const COMMON_LATEST: &str = V3_22.common;
 
     #[test]
     fn discussion_guidance_reaches_interactive_roles_and_respects_attention_gate() {
@@ -774,7 +774,7 @@ mod tests {
             "ws.agent.reportBlocker(reason)",
         ];
         let latest = crate::harness::latest_entry().doctrine.instructions;
-        assert!(std::ptr::eq(latest, &raw const V3_21));
+        assert!(std::ptr::eq(latest, &raw const V3_22));
         for (set, guidance_list, waiting) in [
             (&V3_8, V3_8_GUIDANCE, true),
             (latest, V3_10_GUIDANCE, false),

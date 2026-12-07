@@ -41,7 +41,7 @@ async fn cloud_row(backend: &Backend, id: &str, starter: &PrincipalId) {
             platform: None,
             capabilities: None,
             observed_at: None,
-            state: RemoteMachineState::Disconnected,
+            state: RemoteMachineState::Standby,
             added_at: intent_core::now_iso(),
             last_connected_at: None,
             node_protocol: None,

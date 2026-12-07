@@ -43,6 +43,7 @@ pub(crate) struct FakeRuntime {
     calls: Mutex<Vec<&'static str>>,
     monitor_completions: Mutex<HashSet<(AgentId, String)>>,
     monitor_workers: Mutex<HashMap<AgentId, String>>,
+    monitor_cancel_guards: Mutex<Vec<usize>>,
 }
 
 static UNAVAILABLE: UnavailableRuntime = UnavailableRuntime;
@@ -196,6 +197,11 @@ impl FakeRuntime {
     /// The port calls the fake answered, in order.
     pub(crate) fn calls(&self) -> Vec<&'static str> {
         self.calls.lock().unwrap().clone()
+    }
+
+    /// How many leases each script-monitor cancel's writes guarded, in order.
+    pub(crate) fn monitor_cancel_guards(&self) -> Vec<usize> {
+        self.monitor_cancel_guards.lock().unwrap().clone()
     }
 
     fn record(&self, call: &'static str) {
@@ -564,6 +570,10 @@ impl RuntimePort for FakeRuntime {
     ) -> BoxFuture<'a, Result<Vec<AgentId>>> {
         Box::pin(async move {
             self.record("cancel_script_monitors");
+            self.monitor_cancel_guards
+                .lock()
+                .unwrap()
+                .push(intent_store::LeaseWriteGuards::current().len());
             let store = svc.store();
             let owners = store
                 .script_notification_owners(workspace_id, agent_id)
@@ -745,15 +755,17 @@ impl RuntimePort for FakeRuntime {
         fn run_archive_script(&self, svc: &Services, run: ArchiveScriptRun) -> BoxFuture<'static, ArchiveScriptOutcome>;
         fn script_monitor_lane<'a>(&'a self, svc: &'a Services) -> &'a tokio::sync::Mutex<()>;
         fn close_workspace_scripts<'a>(&'a self, svc: &'a Services, workspace_id: &'a WorkspaceId) -> BoxFuture<'a, Box<dyn ScriptsClosing>>;
+        fn try_guard_workspace_no_running_scripts<'a>(&'a self, svc: &'a Services, workspace_id: &'a WorkspaceId) -> BoxFuture<'a, Option<Box<dyn ScriptsClosing>>>;
         fn hydrate_scripts<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<usize>>;
         fn recover_imported_scripts<'a>(&'a self, svc: &'a Services, workspace_id: &'a WorkspaceId, script_ids: &'a [String]) -> BoxFuture<'a, ()>;
         fn rehydrate_hooks<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<usize>>;
         fn command_script_activity(&self, svc: &Services) -> CommandScriptActivity;
         fn workspace_scripts_running(&self, svc: &Services, workspace_id: &WorkspaceId) -> bool;
+        fn workspace_any_script_running(&self, svc: &Services, workspace_id: &WorkspaceId) -> bool;
         fn stop_all_scripts<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, (usize, usize)>;
         fn clear_hook_tasks(&self, svc: &Services);
         fn abort_workspace_hook_tasks<'a>(&'a self, svc: &'a Services, workspace_id: &'a WorkspaceId) -> BoxFuture<'a, ()>;
         fn delete_workspace_script_output<'a>(&'a self, svc: &'a Services, workspace_id: &'a WorkspaceId) -> BoxFuture<'a, bool>;
-        fn agent_terminal_host(&self, svc: &Services, terminal_requires_shell: bool, session_cwd: Option<PathBuf>) -> Arc<dyn intent_acp::TerminalHost>;
+        fn agent_terminal_host(&self, svc: &Services, agent_id: &AgentId, terminal_requires_shell: bool, session_cwd: Option<PathBuf>) -> Arc<dyn intent_acp::TerminalHost>;
     }
 }

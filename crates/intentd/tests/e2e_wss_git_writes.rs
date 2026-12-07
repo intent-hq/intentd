@@ -1078,6 +1078,69 @@ async fn git_agent_commit_rejects_submodule_internal_file_over_wss() {
     drop(daemon);
 }
 
+/// WSS end-to-end guard for submodule gitlink paths in `git.agentCommit`:
+/// naming a submodule directory directly in `files` (`sub`, `sub/`, `./sub`, or
+/// its absolute path) is refused with `-32603` instead of committing a gitlink
+/// pointer move while edits inside the submodule remain uncommitted.
+#[tokio::test]
+async fn git_agent_commit_rejects_submodule_gitlink_path_over_wss() {
+    if !gate() {
+        return;
+    }
+    let root_guard = scratch_dir("root-submodule-gitlink");
+    let root = root_guard.path().to_path_buf();
+    let (daemon, port, cfg) = boot(&root).await;
+    let repo = SubmoduleRepo::create(&daemon.scratch).superproject;
+
+    let mut ws = connect_ws(port, cfg).await;
+    let (ws_id, wt) = create_workspace(&mut ws, &repo, "Git Write E2E — gitlink guard").await;
+
+    let head_before = run_git(&["rev-parse", "HEAD"], &wt);
+    let sub = wt.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("dirty.txt"), "uncommitted inside sub\n").unwrap();
+
+    for (id, spelling) in [
+        (50i64, "sub".to_string()),
+        (51, "sub/".to_string()),
+        (52, "./sub".to_string()),
+        (53, sub.to_string_lossy().to_string()),
+    ] {
+        let resp = wss_rpc(
+            &mut ws,
+            id,
+            "git.agentCommit",
+            json!({
+                "workspaceId": ws_id,
+                "message": "commit sub edits",
+                "files": [spelling],
+                "userRequested": true,
+            }),
+        )
+        .await;
+        assert_eq!(resp["jsonrpc"], json!("2.0"));
+        assert_eq!(resp["id"], json!(id));
+        assert!(resp.get("result").is_none(), "{spelling}: {resp}");
+        assert_eq!(resp["error"]["code"], json!(-32603), "{spelling}: {resp}");
+        let msg = resp["error"]["data"]
+            .as_str()
+            .or_else(|| resp["error"]["message"].as_str())
+            .unwrap_or_default();
+        assert!(
+            msg.contains("gitRootId"),
+            "{spelling}: advises gitRootId: {resp}"
+        );
+    }
+
+    assert_eq!(
+        run_git(&["rev-parse", "HEAD"], &wt),
+        head_before,
+        "no commit must have been made"
+    );
+
+    drop(daemon);
+}
+
 /// WSS counterpart of the discard submodule-gitlink guard (monorepo#1733):
 /// over the production TLS/WebSocket envelope, `git.discard` refuses a path
 /// strictly inside a registered submodule with the docs/protocol/09-error-codes.md §9 `-32603`

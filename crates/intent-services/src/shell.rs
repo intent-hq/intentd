@@ -8,8 +8,13 @@
 
 /// Inherited launcher environment variables removed from daemon-spawned PTY children.
 /// `npm_config_prefix` is set by the app launcher and makes nvm abort shell
-/// initialization. Explicit environment overlay keys are preserved so user input wins.
-pub(crate) const SCRUBBED_ENV_VARS: &[&str] = &["npm_config_prefix"];
+/// initialization; `XPC_FLAGS` is set by macOS `launchd` and causes child DNS
+/// lookups to fail with `ENOTFOUND`. Explicit environment overlay keys are
+/// preserved so user input wins.
+pub(crate) const SCRUBBED_ENV_VARS: &[&str] = &[
+    "npm_config_prefix",
+    intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV,
+];
 
 /// Build an environment-removal list for [`intent_pty::SpawnSpec`], excluding
 /// keys present in the explicit environment overlay.
@@ -231,14 +236,15 @@ mod tests {
     fn scrubbed_env_removes_only_inherited_launcher_values() {
         assert_eq!(
             scrubbed_env_vars_except(&[]),
-            ["npm_config_prefix"],
+            ["npm_config_prefix", "XPC_FLAGS"],
             "an omitted overlay still scrubs inherited launcher state"
         );
 
         let overlay = vec![("npm_config_prefix".to_string(), "/custom".to_string())];
-        assert!(
-            scrubbed_env_vars_except(&overlay).is_empty(),
-            "an explicit overlay value must win"
+        assert_eq!(
+            scrubbed_env_vars_except(&overlay),
+            ["XPC_FLAGS"],
+            "an explicit overlay value must win while other scrubbed vars remain"
         );
     }
 

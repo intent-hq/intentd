@@ -86,7 +86,8 @@ async fn an_unknown_host_or_unusable_token_is_refused_and_changes_nothing() {
     h.runner
         .forge_frame(forge(FORGE_HOST_GITHUB, Some(FORGE_CANARY)));
     for frame in [
-        forge("gitlab.com", Some("other")),
+        forge("https://gitlab.com", Some("other")),
+        forge("user@gitlab.com", Some("other")),
         forge(FORGE_HOST_GITHUB, Some("")),
         forge(FORGE_HOST_GITHUB, Some("two\nlines")),
         forge(FORGE_HOST_GITHUB, Some("has space")),
@@ -107,6 +108,88 @@ async fn an_unknown_host_or_unusable_token_is_refused_and_changes_nothing() {
     );
 }
 
+const GITLAB_CANARY: &str = "glpat-forgeRunnerCanary2Vb7";
+
+/// A GitLab root's token (nodeProtocol 24) is held beside the GitHub one:
+/// every agent gets it as `GITLAB_TOKEN` with `GITLAB_HOST` naming the
+/// instance, masked in its journal; a token for another root
+/// replaces it, `null` drops it, and an older link or a new head session
+/// drops it too.
+#[tokio::test]
+async fn a_gitlab_token_is_held_beside_github_and_reaches_every_agent() {
+    let Some(h) = harness(1, &["--dump-env"]) else {
+        return;
+    };
+    h.runner.adopt_head(Some("hs-1"), &[]);
+    for frame in [
+        forge(FORGE_HOST_GITHUB, Some(FORGE_CANARY)),
+        forge("gitlab.acme.test:8443/gitlab", Some(GITLAB_CANARY)),
+    ] {
+        assert_eq!(h.runner.forge_frame(frame).outcome, SecretOutcome::Ok);
+    }
+    assert!(!format!("{:?}", h.runner.head_link().forge()).contains(GITLAB_CANARY));
+    let (env, journal) = run_one(&h, "a1", &format!("say {GITLAB_CANARY}")).await;
+    assert_eq!(env["GH_TOKEN"], FORGE_CANARY);
+    assert_eq!(env["GITLAB_TOKEN"], GITLAB_CANARY);
+    assert_eq!(env["GITLAB_HOST"], "https://gitlab.acme.test:8443/gitlab");
+    assert!(!journal.contains(GITLAB_CANARY), "{journal}");
+
+    // The credential socket answers for the exact root only: the same
+    // authority under another installation path gets nothing.
+    let forge_store = h.runner.forge_token();
+    let token = |host: &str| {
+        forge_store
+            .credential(host)
+            .map(|(user, t)| (user, t.to_string()))
+    };
+    assert_eq!(
+        token("gitlab.acme.test:8443/gitlab"),
+        Some(("oauth2", GITLAB_CANARY.to_owned()))
+    );
+    assert_eq!(token("gitlab.acme.test:8443"), None);
+    assert_eq!(token("gitlab.acme.test:8443/other"), None);
+    assert_eq!(token("gitlab.acme.test"), None);
+    assert_eq!(token("gitlab.com"), None);
+    assert_eq!(
+        token("github.com"),
+        Some(("x-access-token", FORGE_CANARY.to_owned()))
+    );
+
+    // A root on the same authority replaces the old one, and the old root
+    // gets nothing from then on.
+    h.runner
+        .forge_frame(forge("gitlab.acme.test:8443/other", Some("glpat-other")));
+    assert_eq!(token("gitlab.acme.test:8443/gitlab"), None);
+    assert_eq!(
+        token("gitlab.acme.test:8443/other"),
+        Some(("oauth2", "glpat-other".to_owned()))
+    );
+
+    // gitlab.com gets its GITLAB_HOST too, so an inherited one never
+    // points glab at another instance.
+    h.runner
+        .forge_frame(forge("gitlab.com", Some("glpat-second")));
+    assert_eq!(token("gitlab.acme.test:8443/other"), None);
+    let (env, _) = run_one(&h, "a2", "hello").await;
+    assert_eq!(env["GITLAB_TOKEN"], "glpat-second");
+    assert_eq!(env["GITLAB_HOST"], "https://gitlab.com");
+
+    // `null` for any GitLab root drops it; GitHub's stays.
+    h.runner.forge_frame(forge("gitlab.example.invalid", None));
+    assert!(h.runner.head_link().forge().gitlab().is_none());
+    assert!(h.runner.head_link().forge().get().is_some());
+
+    h.runner
+        .forge_frame(forge("gitlab.com", Some(GITLAB_CANARY)));
+    h.runner.drop_gitlab();
+    assert!(h.runner.head_link().forge().gitlab().is_none());
+    assert!(h.runner.head_link().forge().get().is_some());
+    h.runner
+        .forge_frame(forge("gitlab.com", Some(GITLAB_CANARY)));
+    h.runner.adopt_head(Some("hs-2"), &[]);
+    assert!(h.runner.head_link().forge().gitlab().is_none());
+}
+
 /// Every journal masks the held token and every token a live agent was
 /// spawned with (node-link.md § Forge token on the machine, rule 10); a
 /// token leaves the mask once no live agent holds it.
@@ -118,7 +201,7 @@ fn the_redactor_masks_the_held_token_and_every_live_agents() {
     assert_eq!(line(), "a ghp_one b ghp_two");
     forge.set(Some(Zeroizing::new("ghp_one".to_owned())));
     assert_eq!(line(), "a [redacted] b ghp_two");
-    let (_, one) = forge.spawn().unwrap();
+    let one = forge.spawn().unwrap().lease;
     forge.set(Some(Zeroizing::new("ghp_two".to_owned())));
     assert_eq!(
         line(),
@@ -170,6 +253,7 @@ async fn an_unusable_forge_member_fails_the_launch() {
     let good = intent_core::node_link::ForgeLaunch {
         remote_url: "https://github.com/acme/widget.git".into(),
         branch: "main".into(),
+        gitlab: None,
     };
     let cases = [
         ("f1", true, good.clone()),
@@ -179,6 +263,7 @@ async fn an_unusable_forge_member_fails_the_launch() {
             intent_core::node_link::ForgeLaunch {
                 remote_url: "https://gitlab.com/acme/widget.git".into(),
                 branch: "main".into(),
+                gitlab: None,
             },
         ),
         (
@@ -187,13 +272,14 @@ async fn an_unusable_forge_member_fails_the_launch() {
             intent_core::node_link::ForgeLaunch {
                 remote_url: good.remote_url.clone(),
                 branch: "a..b".into(),
+                gitlab: None,
             },
         ),
     ];
     for (id, is_sub_agent, forge) in cases {
         let mut command = launch(id);
         command.is_sub_agent = is_sub_agent;
-        command.forge = Some(Box::new(forge));
+        command.forge = Some(forge);
         h.runner.launch(command).await;
         let all = wait_for(&h.runner, "exit", exited(id)).await;
         let error = exit_error(find(&all, exited(id))).unwrap();

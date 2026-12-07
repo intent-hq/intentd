@@ -1828,7 +1828,7 @@ impl Store {
     }
 
     /// Get the `agent_message` watermark for a workspace: the count of messages
-    /// across all agents. This is used by the token-usage scan loop to skip
+    /// across all agents. This is used by the token-usage scan job to skip
     /// workspaces that have not changed since the last scan (finding F2).
     /// Returns 0 for workspaces with no agents or no messages.
     ///
@@ -2645,6 +2645,26 @@ impl Store {
         updated_at: Option<&str>,
     ) -> Result<bool> {
         dispatch!(self, backend => backend.set_agent_session_metadata_key(workspace_id, id, key, value, expected, updated_at).await)
+    }
+
+    /// Conditionally overwrite `key` with string `value` only if `key` is
+    /// currently stored as a non-null, non-string JSON value (e.g. a malformed
+    /// numeric/boolean/object marker). Returns `Ok(false)` if another writer
+    /// already repaired or removed the key, so concurrent callers re-read and
+    /// apply normal guarded CAS logic instead of overwriting a valid value.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn set_agent_session_metadata_key_if_non_string(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        key: &str,
+        value: &str,
+        updated_at: Option<&str>,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.set_agent_session_metadata_key_if_non_string(workspace_id, id, key, value, updated_at).await)
     }
 
     /// Atomically read and remove one string-valued session metadata key:
@@ -5371,6 +5391,58 @@ impl crate::SqliteStore {
         Ok(true)
     }
 
+    pub async fn set_agent_session_metadata_key_if_non_string(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        key: &str,
+        value: &str,
+        updated_at: Option<&str>,
+    ) -> Result<bool> {
+        let rows = sqlx::query(
+            "UPDATE agent_session SET \
+             metadata = json_set(\
+                 CASE \
+                     WHEN metadata IS NULL THEN '{}' \
+                     WHEN json_type(metadata) = 'object' THEN metadata \
+                     ELSE json_object('priorNonObjectMetadata', json(metadata)) \
+                 END, \
+                 '$.' || ?, ?), \
+             updated_at = COALESCE(?, updated_at) \
+             WHERE id = ? AND workspace_id = ? \
+               AND json_valid(metadata) \
+               AND json_type(metadata, '$.' || ?) IS NOT NULL \
+               AND json_type(metadata, '$.' || ?) NOT IN ('text', 'null')",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(updated_at)
+        .bind(&id.0)
+        .bind(&workspace_id.0)
+        .bind(key)
+        .bind(key)
+        .execute(self.write_pool())
+        .await
+        .map_err(|e| Error::Internal(format!("repair agent session metadata key failed: {e}")))?
+        .rows_affected();
+        if rows == 0 {
+            let exists =
+                sqlx::query("SELECT 1 FROM agent_session WHERE id = ? AND workspace_id = ?")
+                    .bind(&id.0)
+                    .bind(&workspace_id.0)
+                    .fetch_optional(self.read_pool())
+                    .await
+                    .map_err(|e| {
+                        Error::Internal(format!("agent session existence check failed: {e}"))
+                    })?;
+            if exists.is_some() {
+                return Ok(false);
+            }
+            return Err(Error::NotFound(format!("agent session {id}")));
+        }
+        Ok(true)
+    }
+
     pub async fn take_agent_session_metadata_key(
         &self,
         workspace_id: &WorkspaceId,
@@ -7087,6 +7159,28 @@ impl Store {
         dispatch!(self, backend => backend.append_agent_message_prestaged(agent_id, id, role, content, metadata, created_at).await)
     }
 
+    /// [`Store::append_agent_message_prestaged`] for the closed assistant row
+    /// of a steer split (PROTOCOL §5.5 "Steered row order"). The split moved
+    /// the running tool calls out of the row, so the finished blocks after
+    /// them sit lower: each `(old, new)` in `payload_moves` re-keys the body
+    /// staged at block ordinal `old` to `new`, in the append's transaction.
+    /// A failed append (a duplicate id included) moves nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::append_agent_message_prestaged`], plus a failed move.
+    pub async fn append_split_agent_message(
+        &self,
+        agent_id: &AgentId,
+        id: &str,
+        content: &serde_json::Value,
+        metadata: Option<&serde_json::Value>,
+        created_at: &str,
+        payload_moves: &[(usize, usize)],
+    ) -> Result<AgentMessage> {
+        dispatch!(self, backend => backend.append_split_agent_message(agent_id, id, content, metadata, created_at, payload_moves).await)
+    }
+
     /// Delete `message_id`'s pre-staged `agent_message_payload` rows after an
     /// in-process turn failure (the envelope will never be appended). Guarded:
     /// a no-op returning 0 when the owning `agent_message` row exists — a
@@ -7732,7 +7826,7 @@ impl crate::SqliteStore {
             _ => UsageMessageOrigin::Excluded,
         };
         self.append_agent_message_inner(
-            agent_id, id, role, content, metadata, created_at, false, origin,
+            agent_id, id, role, content, metadata, created_at, None, origin,
         )
         .await
     }
@@ -7749,7 +7843,7 @@ impl crate::SqliteStore {
         origin: UsageMessageOrigin,
     ) -> Result<AgentMessage> {
         self.append_agent_message_inner(
-            agent_id, id, role, content, metadata, created_at, false, origin,
+            agent_id, id, role, content, metadata, created_at, None, origin,
         )
         .await
     }
@@ -7772,7 +7866,7 @@ impl crate::SqliteStore {
     ) -> Result<AgentMessage> {
         self.guard_lease(lease)?;
         self.append_agent_message_inner(
-            agent_id, id, role, content, metadata, created_at, false, origin,
+            agent_id, id, role, content, metadata, created_at, None, origin,
         )
         .await
     }
@@ -7838,7 +7932,36 @@ impl crate::SqliteStore {
             _ => UsageMessageOrigin::Excluded,
         };
         self.append_agent_message_inner(
-            agent_id, id, role, content, metadata, created_at, true, origin,
+            agent_id,
+            id,
+            role,
+            content,
+            metadata,
+            created_at,
+            Some(&[]),
+            origin,
+        )
+        .await
+    }
+
+    pub async fn append_split_agent_message(
+        &self,
+        agent_id: &AgentId,
+        id: &str,
+        content: &serde_json::Value,
+        metadata: Option<&serde_json::Value>,
+        created_at: &str,
+        payload_moves: &[(usize, usize)],
+    ) -> Result<AgentMessage> {
+        self.append_agent_message_inner(
+            agent_id,
+            id,
+            "assistant",
+            content,
+            metadata,
+            created_at,
+            Some(payload_moves),
+            UsageMessageOrigin::Agent,
         )
         .await
     }
@@ -7858,7 +7981,8 @@ impl crate::SqliteStore {
 
     /// Shared body of [`Store::append_agent_message_with_id`] (one-shot) and
     /// [`Store::append_agent_message_prestaged`] (`prestaged` — adopt rows
-    /// staged mid-turn under `id` and reconcile stale ones).
+    /// staged mid-turn under `id` and reconcile stale ones, after moving the
+    /// listed `(old, new)` ordinals in the same transaction).
     #[expect(clippy::too_many_arguments)]
     async fn append_agent_message_inner(
         &self,
@@ -7868,9 +7992,10 @@ impl crate::SqliteStore {
         content: &serde_json::Value,
         metadata: Option<&serde_json::Value>,
         created_at: &str,
-        prestaged: bool,
+        prestaged: Option<&[(usize, usize)]>,
         origin: UsageMessageOrigin,
     ) -> Result<AgentMessage> {
+        let payload_moves = crate::message_payload::ordinal_moves(prestaged.unwrap_or_default());
         // `seq` is NOT read here: the INSERT below allocates it as
         // `MAX(seq) + 1` on the single write connection, so two concurrent
         // appends for one agent (a finishing turn and an out-of-turn notice,
@@ -7921,7 +8046,7 @@ impl crate::SqliteStore {
         // staged row degrades to the stored preview; WARN (the mid-turn
         // staging writer is this same agent's serialized turn, so the gap is
         // a caller bug or a crossed reap, never a race).
-        let stale_keys: Vec<(i64, String)> = if prestaged {
+        let stale_keys: Vec<(i64, String)> = if prestaged.is_some() {
             let staged: Vec<(i64, String)> = sqlx::query(
                 "SELECT block_ordinal, kind FROM agent_message_payload WHERE message_id = ?",
             )
@@ -7930,7 +8055,12 @@ impl crate::SqliteStore {
             .await
             .map_err(|e| Error::Internal(format!("read prestaged payload keys failed: {e}")))?
             .iter()
-            .map(|r| (r.get("block_ordinal"), r.get("kind")))
+            .map(|r| {
+                (
+                    crate::message_payload::moved_ordinal(&payload_moves, r.get("block_ordinal")),
+                    r.get("kind"),
+                )
+            })
             .collect();
             let placeholders = crate::message_payload::placeholder_keys(content);
             for (ordinal, kind) in &placeholders {
@@ -7968,6 +8098,7 @@ impl crate::SqliteStore {
         let seq = if preview_update.is_none()
             && payload_rows.is_empty()
             && stale_keys.is_empty()
+            && payload_moves.is_empty()
             && origin == UsageMessageOrigin::Excluded
         {
             sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str()))
@@ -8013,6 +8144,18 @@ impl crate::SqliteStore {
                     .fetch_one(&mut *tx)
                     .await
                     .map_err(|e| Error::Internal(format!("append agent message failed: {e}")))?;
+                for (old, new) in &payload_moves {
+                    sqlx::query(
+                        "UPDATE agent_message_payload SET block_ordinal = ? \
+                         WHERE message_id = ? AND block_ordinal = ?",
+                    )
+                    .bind(new)
+                    .bind(id)
+                    .bind(old)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| Error::Internal(format!("move prestaged payload failed: {e}")))?;
+                }
                 insert_payload_rows(&mut tx, id, &agent_id.0, &payload_rows).await?;
                 for (ordinal, kind) in &stale_keys {
                     sqlx::query(

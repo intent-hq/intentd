@@ -141,6 +141,10 @@ const SITES: &[(&str, Spawn)] = &[
         "session_import.rs",
         Spawn::Other("git rev-parse of a listed session's folder"),
     ),
+    (
+        "storage_guard.rs",
+        Spawn::Other("read-only git ls-files/status/rev-list safety checks before storage cleanup"),
+    ),
     ("unsloth_server.rs", Spawn::Provider(&[SPAWN])),
 ];
 

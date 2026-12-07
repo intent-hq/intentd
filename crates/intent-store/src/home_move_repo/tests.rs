@@ -38,7 +38,7 @@ fn sandbox(id: &str, started_by: &str) -> ExposedMachine {
         platform: None,
         capabilities: None,
         observed_at: None,
-        state: RemoteMachineState::Disconnected,
+        state: RemoteMachineState::Standby,
         added_at: now_iso(),
         last_connected_at: None,
         node_protocol: Some(19),

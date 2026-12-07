@@ -36,7 +36,8 @@ pub(super) fn steer_metadata(metadata: Option<Value>) -> Value {
 }
 
 /// The steer's text: the user content inside the same `Context:` block an
-/// ordinary turn gives `stdinContext` / `contextReferences`. Per-turn
+/// ordinary turn gives `stdinContext` / `contextReferences` (the Assistant's
+/// guide pointer, not its section list: the running turn has it). Per-turn
 /// decorations (snapshot line, role reminder, goal) are not repeated: the
 /// running turn already carries them.
 pub(super) fn steer_prompt(
@@ -44,7 +45,7 @@ pub(super) fn steer_prompt(
     content: &str,
     options: &TurnOptions,
 ) -> Vec<ContentBlock> {
-    let stdin_context = turn_stdin_context(workspace_id, options);
+    let stdin_context = turn_stdin_context(workspace_id, options, false);
     let text = crate::harness::latest().compose_turn_prompt(&crate::harness::TurnEnvelopeParams {
         first_turn_prepend: None,
         snapshot_line: None,
@@ -130,6 +131,10 @@ impl AgentManager {
     fn steer_target(&self, agent_id: &AgentId) -> SteerTarget {
         if !self.is_busy(agent_id) {
             return SteerTarget::Idle;
+        }
+        // A compaction turn runs a bare `/compact`: a steer waits behind it.
+        if self.services.compaction_running(agent_id) {
+            return SteerTarget::Queue;
         }
         let Some(method) = self.services.agent_steer().method(agent_id) else {
             return SteerTarget::Unsupported;

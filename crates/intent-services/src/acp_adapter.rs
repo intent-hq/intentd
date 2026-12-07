@@ -28,7 +28,7 @@ use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use intent_acp::spawn::npm_workspace_selector_env_keys;
+use intent_acp::spawn::{npm_workspace_selector_env_keys, LAUNCHD_XPC_FLAGS_ENV};
 #[cfg(unix)]
 use intent_acp::{descendant_pids, sweep_escaped_descendants};
 use intent_acp::{
@@ -47,11 +47,8 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 const OVERALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Per-request timeout for `initialize` for resolved binaries (FE: 4s).
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(4);
-/// `initialize` budget for npx-run adapters: a cold `npx -y <pkg>@<version>`
-/// downloads and installs the package before the adapter can answer, which
-/// routinely takes tens of seconds. A pinned-version bump must not guarantee
-/// a static-fallback cycle just because the cache is cold.
-const NPX_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(45);
+/// `initialize` budget for npx-run adapters: shared with remote node npx launches.
+const NPX_INITIALIZE_TIMEOUT: Duration = intent_acp::NPX_INITIALIZE_TIMEOUT;
 /// Overall setup cap for npx-run adapters, kept bounded but sized to cover
 /// the full per-stage sum (45s initialize + 20s session/new + 2s grace) so a
 /// cold install that eats the initialize budget cannot starve `session/new`
@@ -234,7 +231,13 @@ impl AcpAdapterCommand {
         // profile in their prepared context instead.
         if self.installed_cli.is_none() {
             if let Some(profile) = &self.profile {
-                crate::agent_manager::local_launch_overlay(profile).apply_to_command(&mut command);
+                let overlay = crate::agent_manager::local_launch_overlay(profile);
+                overlay.apply_to_command(&mut command);
+                if let Some(gemini_dir) = overlay.antigravity_gemini_dir() {
+                    if !self.args.iter().any(|arg| arg == "--gemini-dir") {
+                        command.args(["--gemini-dir", gemini_dir]);
+                    }
+                }
             }
         }
         for (key, value) in &self.envs {
@@ -253,6 +256,9 @@ impl AcpAdapterCommand {
                 command.env_remove(key);
             }
         }
+        // Strip macOS launchd's `XPC_FLAGS` so ephemeral adapter/npx probes
+        // never inherit it and fail DNS lookup with `ENOTFOUND`.
+        command.env_remove(LAUNCHD_XPC_FLAGS_ENV);
         #[cfg(unix)]
         command.process_group(0);
         // An ephemeral adapter chain (npx → adapter → provider CLI) competes
@@ -388,6 +394,17 @@ impl AcpAdapterCommand {
         self.installed
             .as_ref()
             .and_then(|p| p.context.key(&p.identity))
+    }
+
+    /// A variable of the prepared installed-CLI launch environment (the
+    /// complete environment: the launch clears the inherited one).
+    pub(crate) fn installed_env_var(&self, key: &str) -> Option<OsString> {
+        let prepared = self.installed.as_ref()?;
+        prepared
+            .env
+            .iter()
+            .find(|(k, _)| k.as_os_str() == key)
+            .and_then(|(_, v)| v.clone())
     }
 
     pub(crate) async fn installed_still_current(&self) -> bool {
@@ -1357,6 +1374,27 @@ mod slot_tests {
             .as_std()
             .get_envs()
             .any(|(k, _)| k == "FACTORY_API_KEY"));
+    }
+
+    #[test]
+    fn adapter_command_scrubs_launchd_xpc_flags() {
+        let npx_cmd = AcpAdapterCommand::npx(
+            PathBuf::from("/usr/local/bin/npx"),
+            intent_providers::CLAUDE_AGENT_ACP_NPX_PACKAGE,
+        )
+        .env(LAUNCHD_XPC_FLAGS_ENV, "0x2");
+        let built = npx_cmd.command_in(&std::env::temp_dir());
+        assert!(built
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == LAUNCHD_XPC_FLAGS_ENV && v.is_none()));
+
+        let bin_cmd = AcpAdapterCommand::binary(PathBuf::from("droid"), Vec::new())
+            .command_in(&std::env::temp_dir());
+        assert!(bin_cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == LAUNCHD_XPC_FLAGS_ENV && v.is_none()));
     }
 
     /// The bound admits exactly `limit` holders at once; the next caller waits

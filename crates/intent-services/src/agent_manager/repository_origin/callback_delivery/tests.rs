@@ -5598,9 +5598,10 @@ mod live_context {
             assert_eq!(result.is_ok(), mode == "retry", "{mode}: {result:?}");
             let frames = prompts(&h).await.into_iter().skip(1).collect::<Vec<_>>();
             assert_eq!(frames.len(), if mode == "retry" { 2 } else { 1 });
+            // The warmup delivered the unchanged facts to this session (#10786).
             for frame in &frames {
                 assert_eq!(frame["params"]["sessionId"], id);
-                assert!(frame.to_string().contains(FACTS), "{mode}: {frame}");
+                assert!(!frame.to_string().contains(FACTS), "{mode}: {frame}");
             }
             if mode == "retry" {
                 assert_ne!(frames[0]["id"], frames[1]["id"]);
@@ -8762,7 +8763,10 @@ if(frame.method==='session/prompt' && promptErrors.length) {
         assert_eq!(prompts.len(), 2);
         assert!(prompts
             .iter()
-            .all(|p| p.to_string().contains(FACTS) && p["params"]["sessionId"] == s.session_id));
+            .all(|p| p["params"]["sessionId"] == s.session_id));
+        // The continuation repeats no unchanged facts (#10786).
+        assert!(prompts[0].to_string().contains(FACTS));
+        assert!(!prompts[1].to_string().contains(FACTS));
         assert_ne!(prompts[0]["id"], prompts[1]["id"]);
         assert_eq!(h.f.writes().await, 1);
         assert_eq!(
@@ -8998,7 +9002,10 @@ if(frame.method==='session/prompt' && promptErrors.length) {
         let prompts = h.prompts().await;
         assert_eq!(prompts.len(), 5);
         assert_ne!(prompts[3]["id"], prompts[4]["id"]);
-        assert!(prompts.iter().all(|p| p.to_string().contains(FACTS)));
+        // Each new provider session gets the facts once; the retry follows a
+        // delivered warmup on the same session (#10786).
+        assert!(prompts[..3].iter().all(|p| p.to_string().contains(FACTS)));
+        assert!(prompts[3..].iter().all(|p| !p.to_string().contains(FACTS)));
         h.rpc(
             "fixture/fail-load",
             json!({"error":"Authentication required: please run claude auth login"}),

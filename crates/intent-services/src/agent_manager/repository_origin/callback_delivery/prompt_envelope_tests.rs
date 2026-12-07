@@ -1097,9 +1097,14 @@ let SESSION_ID = `config-session-${process.pid}`;
             let guidance = h.guidance();
             assert_eq!(guidance.len(), 4);
             assert_eq!(root_facts(&guidance[0])["targets"], json!([]));
+            // The same-child continuation carries only the changed facts;
+            // resume and recovery are new provider sessions (#10786).
+            assert!(guidance[1].starts_with(FACTS));
             for text in &guidance[1..] {
-                assert!(text.starts_with(POLICY));
                 assert_github_facts(&root_facts(text)["targets"][0], "team/config-project");
+            }
+            for text in &guidance[2..] {
+                assert!(text.starts_with(POLICY));
             }
         }
         assert!(h
@@ -1208,4 +1213,38 @@ async fn prompt_envelope_conversation_goal_block_order() {
         );
         h.finish().await;
     }
+}
+
+/// intent-hq/intent#10786: one live provider session gets the policy once and
+/// later facts only when they change; an unchanged turn carries no envelope.
+#[intent_test_macros::daemon_test]
+async fn prompt_envelope_repeats_only_what_changed_in_the_live_session() {
+    let h = Harness::new(None, true).await;
+    h.turn("first turn").await;
+    let first = h.guidance();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].starts_with(POLICY));
+    h.turn("unchanged context").await;
+    assert_eq!(h.records("prompts.jsonl").len(), 2);
+    assert_eq!(h.guidance().len(), 1);
+    h.git.git(
+        &h.git.path,
+        &[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/team/project.git",
+        ],
+    );
+    h.turn("after a remote change").await;
+    let next = h.guidance();
+    assert_eq!(next.len(), 2);
+    assert!(next[1].starts_with(FACTS), "{}", next[1]);
+    assert!(!next[1].contains(POLICY.trim()));
+    let facts = root_facts(&next[1]);
+    assert_github_facts(&facts["targets"][0], "team/project");
+    h.turn("unchanged again").await;
+    assert_eq!(h.records("prompts.jsonl").len(), 4);
+    assert_eq!(h.guidance().len(), 2);
+    h.finish().await;
 }

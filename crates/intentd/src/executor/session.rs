@@ -161,7 +161,7 @@ async fn apply(
         return Applied::Stale;
     }
     match frame {
-        LinkFrame::Launch(command) => runner.launch(command).await,
+        LinkFrame::Launch(command) => runner.launch(*command).await,
         LinkFrame::Prompt {
             agent_id,
             turn_id,
@@ -313,6 +313,8 @@ pub(super) async fn serve_link(
             );
             if protocol < FORGE_TOKEN_PROTOCOL {
                 runner.drop_forge();
+            } else if protocol < intent_core::node_link::GITLAB_FORGE_PROTOCOL {
+                runner.drop_gitlab();
             }
             runner.head_link().set(link.clone());
             runner.resend_setup_output(&link);

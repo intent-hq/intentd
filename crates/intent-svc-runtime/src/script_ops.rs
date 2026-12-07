@@ -234,9 +234,9 @@ pub(crate) struct ScriptLocks {
     workspaces: Arc<Mutex<HashMap<WorkspaceId, Arc<AsyncMutex<()>>>>>,
     definitions: Arc<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
     publications: Arc<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
-    /// Workspaces being deleted: launch admission, service auto-restart and
-    /// output logs are refused until the deletion finishes or fails.
-    closing: Arc<Mutex<HashSet<WorkspaceId>>>,
+    /// Workspaces being deleted or cleaned: launch admission, service
+    /// auto-restart and output logs are refused while any guard holds a count.
+    closing: Arc<Mutex<HashMap<WorkspaceId, usize>>>,
     /// Per-workspace `script.create` admission: creates hold it shared from
     /// before their retired/closing check until their definition is
     /// committed; [`ScriptManager::close_workspace`] takes it exclusively
@@ -267,9 +267,15 @@ pub(crate) enum StartKind {
 }
 
 impl ScriptLocks {
-    /// Whether `workspace_id` is being deleted.
+    /// Whether `workspace_id` is currently closed to new script launches.
     pub(crate) fn is_closing(&self, workspace_id: &WorkspaceId) -> bool {
-        self.closing.lock().unwrap().contains(workspace_id)
+        self.closing
+            .lock()
+            .unwrap()
+            .get(workspace_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
     }
 
     fn create_admission(&self, workspace_id: &WorkspaceId) -> Arc<tokio::sync::RwLock<()>> {
@@ -282,11 +288,14 @@ impl ScriptLocks {
     }
 
     fn set_closing(&self, workspace_id: &WorkspaceId, closing: bool) {
-        let mut set = self.closing.lock().unwrap();
+        let mut counts = self.closing.lock().unwrap();
         if closing {
-            set.insert(workspace_id.clone());
-        } else {
-            set.remove(workspace_id);
+            *counts.entry(workspace_id.clone()).or_insert(0) += 1;
+        } else if let Some(count) = counts.get_mut(workspace_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(workspace_id);
+            }
         }
     }
 
@@ -2013,6 +2022,72 @@ impl ScriptManager {
         closing
     }
 
+    /// Whether `workspace_id` has any live or admitted script (command,
+    /// service, or remote machine run).
+    pub(crate) fn workspace_has_live_scripts(&self, workspace_id: &WorkspaceId) -> bool {
+        let local_live = self
+            .scripts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|((ws, _), m)| ws == workspace_id && self.entry_is_live_or_admitted(m));
+        if local_live {
+            return true;
+        }
+        self.machine_runs()
+            .is_some_and(|runs| !runs.live_in(workspace_id).is_empty())
+    }
+
+    /// Coordinate with script-start admission before deleting artifacts inside
+    /// `workspace_id`: sets the closing mark to block new launches, drains any
+    /// in-flight `script.create` / `script.start` admission under per-script
+    /// definition locks, and checks whether any script is live or admitted.
+    /// Returns `None` (and releases the mark without stopping anything) if any
+    /// script is live; returns `Some(guard)` otherwise so launches stay blocked
+    /// until `guard` is dropped.
+    pub(crate) async fn try_guard_no_running_scripts(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Option<WorkspaceClosing> {
+        self.locks.set_closing(workspace_id, true);
+        let closing = WorkspaceClosing {
+            locks: self.locks.clone(),
+            workspace_id: workspace_id.clone(),
+            unsettled: Vec::new(),
+        };
+        drop(self.locks.create_admission(workspace_id).write().await);
+        let ids: Vec<String> = self
+            .scripts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .filter(|(ws, _)| ws == workspace_id)
+            .map(|(_, id)| id.clone())
+            .collect();
+        for id in ids {
+            let lock = self.locks.definition_lock(&id);
+            let _guard = lock.lock().await;
+            let live = self
+                .scripts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(workspace_id.clone(), id))
+                .is_some_and(|m| self.entry_is_live_or_admitted(m));
+            if live {
+                drop(closing);
+                return None;
+            }
+        }
+        if self
+            .machine_runs()
+            .is_some_and(|runs| !runs.live_in(workspace_id).is_empty())
+        {
+            drop(closing);
+            return None;
+        }
+        Some(closing)
+    }
+
     /// The workspace was archived: stop every running script with
     /// `script.stop` semantics (scripts.md "autoStart"), so nothing keeps
     /// running and no was-running marker survives for boot to restore.
@@ -2186,7 +2261,7 @@ impl ScriptManager {
             let Some(tail) = store.tail(&ws, &id, &run, line_count)? else {
                 return Ok(Value::String("No output yet.".to_string()));
             };
-            if tail.text.trim().is_empty() {
+            if !tail.has_output {
                 return Ok(Value::String("No output yet.".to_string()));
             }
             Ok(Value::String(format_output_tail(
@@ -3508,16 +3583,16 @@ impl ScriptManager {
                 m.state.error = Some(reason.message().to_owned());
             }
             if code == EXIT_CODE_UNOBSERVABLE {
-                // A home run (nodeProtocol 19) lost with its machine says
-                // why; one the user stopped ends on the machine, which
-                // reports no status for a released run, so it has no error.
+                // A run stopped by the user (`script.stop`, restart, remove,
+                // archive) tears down its PTY directly so no exit status is
+                // observed; do not stamp an unobservable-exit error on it.
                 let remote = m
                     .pty_id
                     .filter(|id| self.home_ptys.lock().unwrap().contains(id));
                 let lost = remote.and_then(|id| self.pty.remote_lost_reason(id));
                 m.state.error = match lost {
                     Some(lost) => Some(lost),
-                    None if remote.is_some() && m.stopped_by_user => None,
+                    None if m.stopped_by_user => None,
                     None => Some(EXIT_UNOBSERVABLE_ERROR.to_string()),
                 };
             }
@@ -4515,7 +4590,7 @@ mod tests {
         let mut def_env = std::collections::BTreeMap::new();
         def_env.insert("npm_config_prefix".to_string(), "/custom".to_string());
         let explicit_env = spawn_env_overlay(None, Some(&def_env));
-        assert!(scrubbed_env_vars_except(&explicit_env).is_empty());
+        assert_eq!(scrubbed_env_vars_except(&explicit_env), ["XPC_FLAGS"]);
 
         // The enhanced PATH overlay includes the essential system dirs + homebrew.
         let path = env

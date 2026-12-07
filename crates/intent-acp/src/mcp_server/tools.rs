@@ -126,14 +126,28 @@ pub(crate) fn all_tools(is_chief: bool) -> &'static [ToolDef] {
 /// or the bindings change; `namespace_index_matches_documented_surface`
 /// keeps the index in lockstep with the API sections.
 ///
-/// Frozen text: a session keeps the help text of the harness version it was
-/// stamped with. The intent-services goldens `session_surface_goldens` and
-/// `context_budget::context_budget_report` pin the bytes this file renders,
-/// and `make test-changed` runs them first when this file changes. Put a
-/// change in a new harness version (`make new-harness-version`) whose
-/// `ContextSurfaces.workspace_api` renders it, as harness 3.10 does with
-/// `WORKSPACE_API_DOCS_V3_10` in `workspace_api_docs.rs`; refresh the goldens
-/// only for a fix meant for every version (intentd#3997 reverted its edit).
+/// Frozen text policy: a session keeps the help text of the harness version it
+/// was stamped with. The intent-services goldens (`session_surface_goldens`,
+/// `context_budget`) and the `tools.rs` budget/bound-method tests pin the bytes
+/// and bindings this file renders, and `make test-changed` runs all of them
+/// first when this file changes.
+///
+/// * **Refresh the goldens (`make update-surface-goldens`):** allowed when
+///   adding a new bound `ws.*` command — or an additive option/field every
+///   session can call on the upgraded daemon — because
+///   `every_bound_method_is_documented` and monorepo `check-mcp-bindings`
+///   require bound commands here (precedent: intentd#4010, #4106), and for a
+///   factual fix meant for every version. Run `make update-surface-goldens`
+///   (from the monorepo root or `packages/intentd`) to refresh the goldens and
+///   any exceeded ceilings/budgets, review the deltas, and record why any
+///   raised ceiling or budget grew.
+/// * **New harness version (`make new-harness-version`):** required when
+///   rewording existing guidance or rules, changing behavior/advice for
+///   existing commands, or removing/renaming a command for new sessions while
+///   older sessions keep their text. Leave these shared constants untouched and
+///   override `ContextSurfaces.workspace_api` (as harness 3.10 does with
+///   `WORKSPACE_API_DOCS_V3_10` and 3.21 does with `WORKSPACE_API_DOCS_V3_21`
+///   in `workspace_api_docs.rs`; intentd#3997 reverted its wording edit here).
 pub(crate) const WORKSPACE_API_DESCRIPTION: &str = r###"Execute JavaScript against the workspace API. Your code runs as an async function — use `return` to send results back.
 
 Rules:
@@ -190,6 +204,8 @@ API:
   ws.workspace.applyProposal(proposalIdOrIdempotencyKey, { userRequested: true, title?, initialPrompt? }) → { ok, proposalId, outcome, workspace, initialAgent?, overrides?, alreadyResolved?, resolveWarning? }  // Apply one of YOUR OWN pending sibling-workspace proposals on the user's explicit chat instruction (`userRequested: true` is a required attestation). Creates exactly the workspace the proposal card would — `workspace` is `{ id, title, branch?, path?, link, markdownLink }` (share `markdownLink` to point the user at it); the stored idempotencyKey is reused, so agent Apply, card Apply and card Retry converge on one workspace — and marks the card applied. `title` / `initialPrompt` optionally override those two proposal fields (the result's `overrides` names them); repository, baseRef and specialist stay locked to the proposal. A proposal emitted in the CURRENT turn is pending only at turn end, so end your turn and wait for the user's instruction first. An already-applied id returns `alreadyResolved: true` without creating again; a dismissed one is refused; address a resolved proposal by proposalId — the idempotencyKey only matches while pending. Foreground top-level agents only.
 
   ws.app.question.ask({ header, question, options, explanation?, multiSelect? }) → { ok, attachmentId, message }  // Ask the user ONE structured clarifying question. REQUIRED: `header` (short topic label), `question` (the prompt text), and `options` — an array of at least 2 OBJECTS [{ label, description? }] (NOT bare strings); do NOT add an "Other" option, a free-form answer is always offered automatically. Example: ws.app.question.ask({ header: "Auth method", question: "Which auth should the endpoint use?", options: [{ label: "OAuth", description: "OAuth 2.0 flow" }, { label: "API key", description: "Static key in header" }] }). Call once per question (aim for at most ~4 questions per turn); `multiSelect: true` lets the user pick several. Questions are presented when your turn ends; the answers arrive as plain-text Q:/A: pairs in the next user message ("(skipped)" for skipped questions). Ask all your questions, then finish the turn.
+  ws.app.question.list() → { ok, questions, messageId? }  // Your pending questions. Each has `state` "queued" (asked this turn) or "shown" (on message `messageId`).
+  ws.app.question.dismiss() → { ok, dismissed, messageId? }  // Withdraw all your pending questions. Their cards disappear; use it after a plain-text answer, which does not clear them.
 
   ws.note.read(id, { startLine?, maxLines? }?) → { id, title, content, rawContent, tags, totalLines, ... }  // Read a note. Use id=`spec` for the workspace spec. `content` is a DISPLAY rendering with line numbers like `   1 | text` — never write it back; `rawContent` is the editable Markdown to use for read-modify-write (the write ops reject numbered content).
     For a large note, page by line: `startLine` (default 1) and `maxLines` (default to end) are 1-based like `editLines`, and only those lines are returned. Each must be a positive safe integer or a numeric string like `'2'`; `null` / `undefined` count as omitted and any other value is an error. The result adds `startLine`, `endLine` (last line returned), `truncated` (lines before or after omitted), `rev` and `updatedAt` (compare across pages to detect edits). `startLine` past the last line is an error. A single very long line is still returned whole.
@@ -515,6 +531,8 @@ API:
   ws.app.mcp.getServerStatus(serverId) → { status }  // Assistant workspace only. Read the live MCP connection state. For auth_required, open Connections → MCP servers with ws.app.ui.navigate('/settings?tab=connections#mcp-servers') and ask the user to complete the existing sign-in flow. For an enabled server that stays stopped, check mcp.enableUserServers with ws.app.settings.get. Never request OAuth tokens in chat or report a saved definition as connected without checking status.
   ws.app.proposal.show(proposal) → ProposalCard  // Assistant workspace only. Render an app-level proposal card in chat.
   ws.app.question.ask({ header, question, options, explanation?, multiSelect? }) → { ok, attachmentId, message }  // Ask the user ONE structured clarifying question. REQUIRED: `header` (short topic label), `question` (the prompt text), and `options` — an array of at least 2 OBJECTS [{ label, description? }] (NOT bare strings); do NOT add an "Other" option, a free-form answer is always offered automatically. Example: ws.app.question.ask({ header: "Auth method", question: "Which auth should the endpoint use?", options: [{ label: "OAuth", description: "OAuth 2.0 flow" }, { label: "API key", description: "Static key in header" }] }). Call once per question (aim for at most ~4 questions per turn); `multiSelect: true` lets the user pick several. Questions are presented when your turn ends; the answers arrive as plain-text Q:/A: pairs in the next user message ("(skipped)" for skipped questions). Ask all your questions, then finish the turn.
+  ws.app.question.list() → { ok, questions, messageId? }  // Your pending questions. Each has `state` "queued" (asked this turn) or "shown" (on message `messageId`).
+  ws.app.question.dismiss() → { ok, dismissed, messageId? }  // Withdraw all your pending questions. Their cards disappear; use it after a plain-text answer, which does not clear them.
   ws.app.settings.list({ includeValues?, category? }?) → settings[]  // List schema-backed persisted user settings, optionally with current values.
   ws.app.settings.get(path) → setting  // Read a persisted user setting by schema path; sensitive values are redacted.
   ws.app.settings.propose(changes[] | { changes }) → ProposalCard  // Preview settings changes with a diff; never auto-applies. Only settings with proposable: true; values are checked against the definition.
@@ -2650,7 +2668,10 @@ mod tests {
     // Raised from 24_600 for workspace lineage: `ws.crossWorkspace.listAgents`,
     // `readConversation` and `send` (~370 bytes, one short first sentence
     // each) let a child workspace read and message its parent.
-    const CONDENSED_DESCRIPTION_BUDGET: usize = 25_000;
+    // Raised from 25_000 for `ws.app.question.list` and `dismiss` (~176
+    // bytes, first sentences cut to a few words) so an agent can see and
+    // withdraw its own pending questions.
+    const CONDENSED_DESCRIPTION_BUDGET: usize = 25_200;
 
     /// Bytes desktop-control signatures may add on top of the rest.
     const DESKTOP_SIGNATURES_ALLOWANCE: usize = 1_500;
@@ -2677,15 +2698,78 @@ mod tests {
              but long top-level field lists do not.\n  \
              3. Win back room elsewhere. Largest condensed lines:{largest}\n  \
              4. Only if 1–3 cannot work, raise CONDENSED_DESCRIPTION_BUDGET in this PR \
-             and say why in the PR body.\n\
-             Check locally before pushing (CI runs this only in coverage-changed):\n  \
+             (or run `make update-surface-goldens` for an additive bound command) and say \
+             why in the PR body.\n  \
+             Check locally before pushing:\n  \
              make test-select E='test(condensed_description_size_budget)'"
         )
     }
 
+    fn updating_goldens() -> bool {
+        std::env::var_os("INTENTD_UPDATE_GOLDENS").is_some_and(|v| v == "1")
+    }
+
+    fn grouped_usize(n: usize) -> String {
+        let digits = n.to_string();
+        let mut out = String::new();
+        for (i, digit) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                out.push('_');
+            }
+            out.push(digit);
+        }
+        out
+    }
+
+    fn round_up_budget(bytes: usize) -> usize {
+        bytes.div_ceil(100) * 100
+    }
+
+    fn splice_usize_const(source: &str, name: &str, value: usize) -> String {
+        let prefix = format!("const {name}: usize = ");
+        let start = source
+            .find(&prefix)
+            .unwrap_or_else(|| panic!("no `{prefix}` constant"))
+            + prefix.len();
+        let end = source[start..]
+            .find(';')
+            .unwrap_or_else(|| panic!("`{name}` constant has no `;`"))
+            + start;
+        format!(
+            "{}{}{}",
+            &source[..start],
+            grouped_usize(value),
+            &source[end..]
+        )
+    }
+
+    fn rewrite_usize_const(name: &str, value: usize) {
+        use std::io::{Read as _, Seek as _, Write as _};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mcp_server/tools.rs");
+        let mut handle = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+        handle.lock().expect("lock tools.rs");
+        let mut source = String::new();
+        handle.read_to_string(&mut source).expect("read tools.rs");
+        let updated = splice_usize_const(&source, name, value);
+        if updated != source {
+            handle.set_len(0).expect("truncate tools.rs");
+            handle.rewind().expect("rewind tools.rs");
+            handle
+                .write_all(updated.as_bytes())
+                .expect("write tools.rs");
+        }
+    }
+
     // Keeps the system-prompt reference a real budget: the failure message
     // reports size, budget and overrun with the options above, and a pass
-    // prints the remaining headroom (visible with `--no-capture`).
+    // prints the remaining headroom (visible with `--no-capture`). Under
+    // `INTENTD_UPDATE_GOLDENS=1` (`make update-surface-goldens`), raises an
+    // exceeded budget in place to the next 100 bytes; leaves it untouched when
+    // it already fits.
     #[test]
     fn condensed_description_size_budget() {
         let features = AgentFeaturesSettings::default();
@@ -2699,6 +2783,16 @@ mod tests {
             &[],
         );
         let desktop = condensed.len() - without_desktop.len();
+        let size = condensed.len();
+        if updating_goldens() {
+            if desktop > DESKTOP_SIGNATURES_ALLOWANCE {
+                rewrite_usize_const("DESKTOP_SIGNATURES_ALLOWANCE", round_up_budget(desktop));
+            }
+            if size > CONDENSED_DESCRIPTION_BUDGET {
+                rewrite_usize_const("CONDENSED_DESCRIPTION_BUDGET", round_up_budget(size));
+            }
+            return;
+        }
         assert!(
             desktop <= DESKTOP_SIGNATURES_ALLOWANCE,
             "desktop-control signatures add {desktop} bytes to the condensed description, \
@@ -2706,7 +2800,6 @@ mod tests {
             desktop - DESKTOP_SIGNATURES_ALLOWANCE,
             condensed_budget_options(&condensed),
         );
-        let size = condensed.len();
         assert!(
             size <= CONDENSED_DESCRIPTION_BUDGET,
             "the condensed workspace_api description (system-prompt \"Workspace API \
@@ -2720,6 +2813,38 @@ mod tests {
              bytes, {} bytes of headroom (desktop signatures {desktop} / \
              {DESKTOP_SIGNATURES_ALLOWANCE})",
             CONDENSED_DESCRIPTION_BUDGET - size,
+        );
+    }
+
+    #[test]
+    fn splice_usize_const_updates_named_budget_and_matches_source() {
+        let sample = "const OTHER: usize = 1_000;\nconst TARGET: usize = 25_200;\n";
+        assert_eq!(
+            splice_usize_const(sample, "TARGET", round_up_budget(25_201)),
+            "const OTHER: usize = 1_000;\nconst TARGET: usize = 25_300;\n"
+        );
+        if updating_goldens() {
+            return;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mcp_server/tools.rs");
+        let source = std::fs::read_to_string(path).expect("read tools.rs");
+        assert_eq!(
+            splice_usize_const(
+                &source,
+                "CONDENSED_DESCRIPTION_BUDGET",
+                CONDENSED_DESCRIPTION_BUDGET
+            ),
+            source,
+            "CONDENSED_DESCRIPTION_BUDGET"
+        );
+        assert_eq!(
+            splice_usize_const(
+                &source,
+                "DESKTOP_SIGNATURES_ALLOWANCE",
+                DESKTOP_SIGNATURES_ALLOWANCE
+            ),
+            source,
+            "DESKTOP_SIGNATURES_ALLOWANCE"
         );
     }
 

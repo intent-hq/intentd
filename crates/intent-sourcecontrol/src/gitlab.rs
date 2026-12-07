@@ -200,6 +200,11 @@ impl GitlabCredentialRequest<'_> {
     }
 }
 
+/// Wall-clock source for quota deadlines. `Retry-After` is relative, so it is
+/// resolved against this clock; a caller that drives its own explicit time
+/// injects the same time here so both sides agree on one clock.
+pub type WallClock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
 /// One injected connection scope. HTTP pools contain no persistent auth header.
 pub struct GitLabSourceControl {
     client: reqwest::Client,
@@ -208,6 +213,7 @@ pub struct GitLabSourceControl {
     credentials: Arc<dyn GitlabRequestCredentials>,
     rate_limit: RwLock<RateLimitStatus>,
     pagination_scope: String,
+    clock: WallClock,
 }
 
 impl GitLabSourceControl {
@@ -234,6 +240,7 @@ impl GitLabSourceControl {
             credentials,
             rate_limit: RwLock::default(),
             pagination_scope: String::new(),
+            clock: Arc::new(SystemTime::now),
         })
     }
 
@@ -242,6 +249,14 @@ impl GitLabSourceControl {
     #[must_use]
     pub fn with_pagination_scope(mut self, scope: String) -> Self {
         self.pagination_scope = scope;
+        self
+    }
+
+    /// Resolve quota deadlines (`Retry-After`, active-window checks) against
+    /// `clock` instead of the system wall clock.
+    #[must_use]
+    pub fn with_clock(mut self, clock: WallClock) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -344,7 +359,7 @@ impl GitLabSourceControl {
 
     fn observe_rate_limit(&self, headers: &HeaderMap, throttled: bool) {
         let header_number = |name: &str| headers.get(name)?.to_str().ok()?.parse::<u64>().ok();
-        let now = SystemTime::now()
+        let now = (self.clock)()
             .duration_since(UNIX_EPOCH)
             .ok()
             .map(|t| t.as_secs());
@@ -1523,5 +1538,23 @@ mod tests {
         assert_eq!(job_state(&job).unwrap(), CheckState::Skipped);
         let optional = json!({"name": "lint", "status": "failed", "allow_failure": true});
         assert_eq!(job_state(&optional).unwrap(), CheckState::Neutral);
+    }
+
+    #[test]
+    fn credential_backoff_resolves_quota_reset_against_the_given_clock() {
+        // Far from the real clock: a wall-clock read would give no backoff
+        // (reset long past) or a decades-long one, never exactly 30 s.
+        let fixed = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let mut headers = HeaderMap::new();
+        headers.insert("ratelimit-remaining", "0".parse().unwrap());
+        headers.insert("ratelimit-reset", "2000000030".parse().unwrap());
+        let before = std::time::Instant::now();
+        let observation = GitlabResponseObservation::from_headers(200, &headers, fixed);
+        let after = std::time::Instant::now();
+        let until = observation
+            .backoff_until
+            .expect("exhausted quota backs off");
+        let window = Duration::from_secs(30);
+        assert!(before + window <= until && until <= after + window);
     }
 }

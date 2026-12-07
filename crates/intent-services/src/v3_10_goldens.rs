@@ -1,4 +1,4 @@
-//! Harness 3.10, 3.12, 3.13, 3.20 and 3.21 doctrine goldens: the composed bundled
+//! Harness 3.10, 3.12, 3.13, 3.20 and 3.22 doctrine goldens: the composed bundled
 //! rules are pinned per agent type and feature/plain-folder variant, the cut
 //! sections stay out, and every feature gate and plain-folder rewrite still
 //! bites.
@@ -131,10 +131,10 @@ const GOLDEN_V3_20: &[(&str, usize, &str)] = &[
     ),
 ];
 
-/// 3.21's composed doctrine (3.20's with the Isolated sub-agents section in
+/// 3.22's composed doctrine (3.20's with the Isolated sub-agents section in
 /// `common.md`), in the same layout as [`GOLDEN`]. Change it only through a new
 /// harness version once released.
-const GOLDEN_V3_21: &[(&str, usize, &str)] = &[
+const GOLDEN_V3_22: &[(&str, usize, &str)] = &[
     (
         "interactive",
         42_795,
@@ -450,10 +450,10 @@ fn golden_v3_20_composed_doctrine() {
 }
 
 #[test]
-fn golden_v3_21_composed_doctrine() {
-    if let Some(diff) = check_table("GOLDEN_V3_21", GOLDEN_V3_21, &crate::instructions::V3_21) {
+fn golden_v3_22_composed_doctrine() {
+    if let Some(diff) = check_table("GOLDEN_V3_22", GOLDEN_V3_22, &crate::instructions::V3_22) {
         panic!(
-            "harness 3.21 doctrine differs ({diff}). Gate the change on a new harness \
+            "harness 3.22 doctrine differs ({diff}). Gate the change on a new harness \
              version, or for a deliberate all-session fix refresh the rows with:\n\
              {UPDATE_COMMAND}"
         );
@@ -475,7 +475,7 @@ fn tables_regenerate_in_rustfmt_layout() {
         ("GOLDEN_V3_12", GOLDEN_V3_12),
         ("GOLDEN_V3_13", GOLDEN_V3_13),
         ("GOLDEN_V3_20", GOLDEN_V3_20),
-        ("GOLDEN_V3_21", GOLDEN_V3_21),
+        ("GOLDEN_V3_22", GOLDEN_V3_22),
     ] {
         let body = table_source(table.iter().copied());
         assert_eq!(

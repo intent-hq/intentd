@@ -82,7 +82,7 @@ mod agent_subscriptions;
 mod agent_wake;
 mod agent_workers;
 mod archive_script;
-mod auto_archive;
+pub mod auto_archive;
 mod auto_retire;
 mod autocomplete_ops;
 #[cfg(test)]
@@ -91,6 +91,7 @@ mod boot_settings_migrations;
 mod conversation_goal;
 mod executor_capabilities;
 mod executor_ops;
+pub(crate) mod hand_off;
 pub mod host_resources;
 mod import_placement;
 mod link_traffic_ops;
@@ -112,6 +113,14 @@ pub use intent_acp::workers::is_wire_id;
 pub(crate) use retire::UnarchiveOutcome;
 mod agy_cli;
 mod assistant_context;
+
+/// `ws.help(topic)` for the bundled Assistant app guide (see
+/// [`intent_core::WorkspaceApi::app_guide_help`]); also served by a remote
+/// machine from its own copy.
+#[must_use]
+pub fn app_guide_help(topic: &str) -> Option<std::result::Result<String, String>> {
+    assistant_context::help(topic)
+}
 mod attachment_upload;
 mod auggie_cli;
 mod auto_commit;
@@ -120,8 +129,10 @@ mod bundled_cli;
 mod capability;
 #[doc(hidden)]
 pub mod checkout_transfer;
+mod claude_account_models;
 #[cfg(all(test, unix))]
 mod claude_adapter_contract;
+mod claude_auth_flow;
 mod clone_ops;
 pub mod codex_diagnostics;
 mod codex_session_title;
@@ -159,10 +170,12 @@ pub mod home_setup;
 pub mod host_exec;
 pub mod host_exec_stream;
 mod installed_cli;
+pub mod jobs;
 mod pending_delete_sweep;
 pub mod replica;
 pub mod self_fence;
 pub mod settings_store_follower;
+mod storage_guard;
 pub mod tx_events;
 mod workspace_mutations;
 
@@ -324,7 +337,7 @@ mod runtime_config;
 mod sender_attribution_tests;
 mod work_leases;
 pub mod worktree_presence;
-pub use feature_ports::CommandScriptActivity;
+pub use feature_ports::{agent_terminal_scope, CommandScriptActivity};
 mod search_ops;
 pub mod secret_requests;
 mod sentry_ops;
@@ -980,7 +993,12 @@ pub struct Services {
     /// re-run watch delivery so the skipped watch still gets its completion
     /// wake. Cleared by any non-interim completion delivery. In-memory only,
     /// like the other live delivery state.
-    interim_skipped_idles: ProcessLocal<Arc<Mutex<HashSet<AgentId>>>>,
+    ///
+    /// The value is the skipped idle's turn fields (its reply summary and
+    /// the other fields only a turn end knows), which the queue-retraction
+    /// rebuild stamps back. A re-mark without a live idle keeps them.
+    interim_skipped_idles:
+        ProcessLocal<Arc<Mutex<HashMap<AgentId, agent_session::IdleTurnFields>>>>,
     /// Subset of [`Self::interim_skipped_idles`] whose marker was recorded by
     /// a REGISTRATION-TIME hook/PR-monitor deferral (monorepo#2532 Gap B):
     /// the new watcher armed AFTER the child's persisted completion report,
@@ -1076,6 +1094,10 @@ pub struct Services {
     /// `voice.getWorkspaceVocabulary`. Shared across clones so repeated calls
     /// hit the same content-hash cache.
     workspace_vocabulary: ProcessLocal<Arc<workspace_vocabulary::WorkspaceVocabularyCache>>,
+    /// Local Whisper model files and in-flight downloads
+    /// (`voice.whisperModels.*`) plus the loaded model `voice.transcribe`
+    /// reuses. Shared across clones so progress and the cache are one.
+    whisper_models: ProcessLocal<Arc<intent_voice::whisper::WhisperModels>>,
     /// Per-worktree async locks (`withGitWorktreeLock` parity, §9.5) so the
     /// `accept-changes.execute` commit/push path never races concurrent agents
     /// or operations on the same worktree.
@@ -1340,6 +1362,11 @@ pub struct Services {
     /// the `run_prompt_turn` arm and the turn worker's take observe the same
     /// state.
     pending_truncation_redrive: ProcessLocal<agent_session::PendingTruncationRedrives>,
+    /// Unwatched background job reminders: see
+    /// [`agent_session::BackgroundJobReminders`]. Shared across clones so
+    /// the `run_prompt_turn` arm and the turn worker's take observe the same
+    /// state.
+    background_job_reminders: ProcessLocal<agent_session::BackgroundJobReminders>,
     /// Test-only override for [`WorkspaceApi::agent_is_busy`]: lets unit/UDS
     /// tests simulate an in-flight worker without spawning a real
     /// [`AgentManager`]. Production composition always attaches a manager and
@@ -1472,6 +1499,10 @@ pub struct Services {
     /// returns the same codes. Shared across clones so the background poll
     /// task and every RPC handle observe the same slot.
     github_auth_flow: ProcessLocal<github_auth_ops::FlowState>,
+    /// Daemon-owned guided provider CLI auth flow (`providers.authFlow.*`,
+    /// PROTOCOL §5.62). Holds its own private `PtyHost` so auth PTYs never
+    /// appear in `terminal.*`. Shared across clones.
+    provider_auth_flow: ProcessLocal<claude_auth_flow::ProviderAuthFlowState>,
     collaboration_auth: ProcessLocal<collaboration_auth_ops::AuthState>,
     /// Test-only override for the GitHub login host the device flow talks to
     /// (`None` → `$INTENTD_GITHUB_LOGIN_BASE_URI` → `https://github.com`).
@@ -1585,6 +1616,7 @@ pub struct Services {
     /// blocking pool, so serving the method never blocks a call (first
     /// compute omits and backfills). Shared across clones.
     disk_usage: ProcessLocal<Arc<disk_usage::DiskUsageCache>>,
+    storage_guard: ProcessLocal<Arc<storage_guard::StorageGuard>>,
     /// Cached agent.list message projections per workspace. Invalidated on
     /// message append / session create+delete so focus-time list bursts hit
     /// memory instead of re-running the `SQLite` JSON window.
@@ -1820,6 +1852,7 @@ pub struct Services {
     /// front door observes one set.
     pending_workspace_deletes: ProcessLocal<delete_grace::OwnedPendingDeletes>,
     workspace_mutations: workspace_mutations::WorkspaceMutations,
+    in_flight_workspace_ids: ProcessLocal<Arc<Mutex<HashSet<WorkspaceId>>>>,
     startup_resume_candidates: ProcessLocal<Arc<Mutex<HashSet<AgentId>>>>,
     #[cfg(test)]
     interrupted_list_park: Option<Arc<runtime_config::SupervisePark>>,
@@ -1872,7 +1905,7 @@ pub struct Services {
 }
 
 /// Pause inserted between per-workspace iterations of the background sweeps
-/// ([`Services::refresh_all_workspace_prs`] / [`Services::scan_all_token_usage_claimed`])
+/// ([`Services::refresh_all_workspace_prs`] / [`Services::scan_all_token_usage`])
 /// so a single sweep never monopolizes `SQLite` pool slots: a real sleep (not a
 /// bare `yield_now`) lets queued interactive acquires win the slot between
 /// workspaces (intent-hq/monorepo#703).
@@ -2198,7 +2231,7 @@ impl Services {
             ),
             interim_skipped_idles: ProcessLocal::new(
                 "interim_skipped_idles",
-                Arc::new(Mutex::new(HashSet::new())),
+                Arc::new(Mutex::new(HashMap::new())),
             ),
             advisory_wake_periods: ProcessLocal::new(
                 "advisory_wake_periods",
@@ -2230,6 +2263,12 @@ impl Services {
             workspace_vocabulary: ProcessLocal::new(
                 "workspace_vocabulary",
                 Arc::new(workspace_vocabulary::WorkspaceVocabularyCache::new()),
+            ),
+            whisper_models: ProcessLocal::new(
+                "whisper_models",
+                Arc::new(intent_voice::whisper::WhisperModels::new(
+                    voice_ops::whisper_models_dir(),
+                )),
             ),
             worktree_locks: ProcessLocal::new(
                 "worktree_locks",
@@ -2354,6 +2393,10 @@ impl Services {
                 "pending_truncation_redrive",
                 Arc::new(Mutex::new(HashSet::new())),
             ),
+            background_job_reminders: ProcessLocal::new(
+                "background_job_reminders",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
             test_busy: Arc::new(Mutex::new(HashSet::new())),
             deferred_attention: ProcessLocal::new(
                 "deferred_attention",
@@ -2408,6 +2451,10 @@ impl Services {
             github_auth_flow: ProcessLocal::new(
                 "github_auth_flow",
                 Arc::new(tokio::sync::Mutex::new(None)),
+            ),
+            provider_auth_flow: ProcessLocal::new(
+                "provider_auth_flow",
+                claude_auth_flow::ProviderAuthFlowState::new(),
             ),
             collaboration_auth: ProcessLocal::new(
                 "collaboration_auth",
@@ -2506,6 +2553,10 @@ impl Services {
             disk_usage: ProcessLocal::new(
                 "disk_usage",
                 Arc::new(disk_usage::DiskUsageCache::new()),
+            ),
+            storage_guard: ProcessLocal::new(
+                "storage_guard",
+                Arc::new(storage_guard::StorageGuard::new()),
             ),
             agent_list_cache: ProcessLocal::new(
                 "agent_list_cache",
@@ -2610,6 +2661,7 @@ impl Services {
                 pending_deletes.clone(),
             ),
             workspace_mutations: workspace_mutations::WorkspaceMutations::default(),
+            in_flight_workspace_ids: ProcessLocal::new("in_flight_workspace_ids", Arc::default()),
             startup_resume_candidates: ProcessLocal::new(
                 "startup_resume_candidates",
                 Arc::default(),
@@ -3775,6 +3827,36 @@ impl Services {
             .ok()
             .and_then(|v| v.get("value").cloned());
         workspace_vocabulary::parse_max_terms_value(value.as_ref())
+    }
+
+    /// The `voice.whisper.model` setting; an unset or unreadable value is
+    /// the catalog default.
+    async fn voice_whisper_model(&self) -> String {
+        self.settings_service()
+            .get(voice_ops::WHISPER_MODEL_SETTING_PATH)
+            .await
+            .ok()
+            .and_then(|v| v.get("value").and_then(|s| s.as_str()).map(str::to_string))
+            .unwrap_or_else(|| intent_voice::whisper::DEFAULT_MODEL.to_string())
+    }
+
+    /// Local Whisper runs only where hello advertises `localWhisper`: a node
+    /// and an orchestrator refuse (tenants never run inference or store
+    /// models on the shared host), and a build without the engine is
+    /// `-32603`.
+    fn require_local_whisper(&self) -> Result<()> {
+        self.refuse_in_node_mode("local Whisper")?;
+        if self.orchestrator_mode() {
+            return Err(Error::OrchestratorMode(
+                "local Whisper is off: this backend does not run voice models".to_string(),
+            ));
+        }
+        if !intent_voice::whisper::BUILT {
+            return Err(voice_ops::map_voice_err(intent_voice::Error::Unsupported(
+                "this daemon was built without local Whisper".to_string(),
+            )));
+        }
+        Ok(())
     }
 
     /// Borrow the shared PTY host (composition root / ACP terminal-adapter use).
@@ -5989,6 +6071,14 @@ impl Services {
     #[must_use]
     pub fn with_voice_engine(mut self, voice_engine: Arc<dyn intent_voice::VoiceEngine>) -> Self {
         self.voice_engine = Some(voice_engine);
+        self
+    }
+
+    /// Replace the local Whisper model store (tests point it at a temp dir
+    /// and a mock model host).
+    #[must_use]
+    pub fn with_whisper_models(mut self, models: intent_voice::whisper::WhisperModels) -> Self {
+        self.whisper_models = ProcessLocal::renew(&self.whisper_models, Arc::new(models));
         self
     }
 
@@ -8589,11 +8679,13 @@ impl Services {
         let workspace_id = workspace_id.clone();
         let owner = self
             .store_tasks
-            .spawn_draining(async move {
+            // The scan job's write keeps guarding its job lease on this
+            // writer task (a no-op outside a lease's write guard).
+            .spawn_draining(intent_store::inherit_lease_write_guards(async move {
                 services
                     .recompute_workspace_token_usage_owned(&workspace_id, guard_zero_regression)
                     .await
-            })
+            }))
             .ok_or_else(|| Error::Internal("token usage writers are shutting down".into()))?;
         owner
             .await
@@ -8788,19 +8880,15 @@ impl Services {
     /// is the primary writer; this sweep catches sessions it cannot see),
     /// pausing [`SWEEP_INTER_WORKSPACE_PAUSE`] between workspaces so the
     /// sweep never monopolizes `SQLite` pool slots (intent-hq/monorepo#703).
-    /// Errors are logged per workspace and never abort the sweep.
-    #[cfg(test)]
-    async fn scan_all_token_usage(&self) {
-        self.scan_all_token_usage_claimed(&mut None).await;
-    }
-
-    /// The token-usage sweep under the lease kept in `held` (see
-    /// `lease_keeper`, which renews it in the background): before each
-    /// workspace it stops the sweep once the lease's fence fired or
-    /// settings shutdown began. Returns whether the sweep ran to the end.
-    async fn scan_all_token_usage_claimed(
+    /// Errors are logged per workspace and never abort the sweep. One run of
+    /// the token-usage scan job (`token_usage_scan::TokenUsageScanJob`):
+    /// before each workspace it stops once `fence` (the job lease's) fired
+    /// or the settings drain began, and it stops when a write fails with
+    /// `LeaseLost` (the lease was lost before its keeper noticed). Returns
+    /// whether it swept to the end.
+    pub(crate) async fn scan_all_token_usage(
         &self,
-        held: &mut Option<lease_keeper::LeaseKeeper>,
+        fence: Option<&lease_keeper::LeaseFence>,
     ) -> bool {
         let workspaces = match self
             .store
@@ -8814,19 +8902,23 @@ impl Services {
             }
         };
         for ws in workspaces {
-            // A settings shutdown ends the sweep here, so the loop reaches
-            // its lease release before the drain aborts it.
+            // Under the job runner the drain drops the run at its next
+            // await instead (a tally already handed to its writer task
+            // still commits); this check covers a direct caller.
             if self.settings_tasks.is_closed() {
                 return false;
             }
-            if held
-                .as_ref()
-                .is_some_and(lease_keeper::LeaseKeeper::is_fired)
-            {
-                tracing::info!("token usage scan: lease lost mid-sweep; stopping");
+            if fence.is_some_and(lease_keeper::LeaseFence::is_fired) {
+                tracing::info!("token usage scan: job lease lost mid-sweep; stopping");
                 return false;
             }
             if let Err(e) = self.scan_workspace_token_usage(&ws.id).await {
+                if matches!(e, Error::LeaseLost(_)) {
+                    // The job lease is gone before its keeper noticed: every
+                    // later write would fail the same way.
+                    tracing::info!(error = %e, "token usage scan: job lease lost; stopping");
+                    return false;
+                }
                 tracing::warn!(
                     workspace = %ws.id.as_str(),
                     error = %e,
@@ -8838,123 +8930,6 @@ impl Services {
             tokio::time::sleep(SWEEP_INTER_WORKSPACE_PAUSE).await;
         }
         true
-    }
-
-    /// Before a sweep: keeps the `token-usage-scan` lease in `held` or
-    /// acquires a fresh one for `ttl`. `true` when this process holds it
-    /// and should sweep. A lost lease (its fence fired) is dropped and
-    /// acquired again at once; a failed acquire skips this tick.
-    pub(crate) async fn hold_token_usage_lease(
-        &self,
-        held: &mut Option<lease_keeper::LeaseKeeper>,
-        ttl: std::time::Duration,
-    ) -> bool {
-        if let Some(keeper) = held.as_ref() {
-            if !keeper.is_fired() {
-                return true;
-            }
-            tracing::info!("token usage scan: lease lost; acquiring again");
-            *held = None;
-        }
-        match lease_keeper::LeaseKeeper::acquire(
-            &self.store,
-            lease_keeper::TOKEN_USAGE_SCAN_SCOPE,
-            "",
-            ttl,
-        )
-        .await
-        {
-            Ok(Some(keeper)) => {
-                *held = Some(keeper);
-                true
-            }
-            Ok(None) => {
-                tracing::debug!("token usage scan: leased by another process; skipping");
-                false
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "token usage scan: lease acquire failed; skipping");
-                false
-            }
-        }
-    }
-
-    /// Frees the token-usage lease in `held` at a clean stop, so another
-    /// process can take the work without waiting for the TTL.
-    pub(crate) async fn release_token_usage_lease(&self, held: Option<lease_keeper::LeaseKeeper>) {
-        if let Some(keeper) = held {
-            keeper.release(&self.store).await;
-        }
-    }
-
-    /// One tick of the token-usage loop: hold the `token-usage-scan` lease
-    /// (keep it, or acquire it for `ttl`) and sweep, or skip the tick when
-    /// another process holds it. Returns whether it swept.
-    pub(crate) async fn token_usage_scan_tick(
-        &self,
-        held: &mut Option<lease_keeper::LeaseKeeper>,
-        ttl: std::time::Duration,
-    ) -> bool {
-        if !self.hold_token_usage_lease(held, ttl).await {
-            return false;
-        }
-        self.scan_all_token_usage_claimed(held).await;
-        true
-    }
-
-    /// Spawn the daemon-internal periodic token-usage **reconciliation** loop
-    /// (§5.23 / §19.1): every `interval` (300 s at the composition root) it
-    /// re-tallies each workspace's usage, persisting deltas and pushing
-    /// `workspace:tokenUsage-changed`. The end-of-turn live update in
-    /// `agent_session.rs` is the primary source of `TokenUsage` freshness;
-    /// this loop only reconciles sessions the live path cannot see (providers
-    /// without end-of-turn usage reports / legacy per-message metadata) and
-    /// never regresses a live-updated tally to zeros. Each sweep pauses
-    /// [`SWEEP_INTER_WORKSPACE_PAUSE`] between workspaces so it never
-    /// monopolizes `SQLite` pool slots. The first sweep runs after one
-    /// `interval`; missed ticks are skipped (no pile-up). Each tick runs
-    /// under the `token-usage-scan` lease (TTL two intervals, renewed in the
-    /// background at half TTL by its `LeaseKeeper`): the holder keeps it
-    /// across ticks and a process without it skips the tick, so processes
-    /// sharing a tenant sweep once per interval between them. Settings
-    /// shutdown (`begin_settings_shutdown`, which a graceful drain runs
-    /// before it aborts the loops) ends a sweep between workspaces and the
-    /// loop then releases the lease. An abort that lands first (mid
-    /// workspace, or during the release) leaves the lease to lapse after its
-    /// TTL. Returns the task handle so the
-    /// composition root can hold/abort it.
-    #[must_use]
-    pub fn spawn_token_usage_scan_loop(
-        &self,
-        interval: std::time::Duration,
-    ) -> tokio::task::JoinHandle<()> {
-        self.spawn_token_usage_scan_loop_with_ttl(interval, interval.saturating_mul(2))
-    }
-
-    /// [`Services::spawn_token_usage_scan_loop`] with the lease TTL given
-    /// apart from the interval (tests tick fast under a long claim).
-    pub(crate) fn spawn_token_usage_scan_loop_with_ttl(
-        &self,
-        interval: std::time::Duration,
-        ttl: std::time::Duration,
-    ) -> tokio::task::JoinHandle<()> {
-        let services = self.clone();
-        intent_core::spawn_daemon(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Consume the immediate first tick so the loop waits one interval.
-            ticker.tick().await;
-            let mut held = None;
-            loop {
-                tokio::select! {
-                    biased;
-                    () = services.settings_tasks.closed() => break,
-                    _ = ticker.tick() => {}
-                }
-                services.token_usage_scan_tick(&mut held, ttl).await;
-            }
-            services.release_token_usage_lease(held).await;
-        })
     }
 
     /// Spawn the AS-3 completion-delivery worker: subscribe to the AGENT
@@ -9045,6 +9020,7 @@ impl Services {
         // Device-flow cancellation is cooperative: remove the generation and
         // join any in-flight token write/reconciliation instead of aborting it.
         self.github_auth_flow.lock().await.take();
+        self.provider_auth_flow.shutdown().await;
         {
             let acquire = self.gitlab_auth.lock();
             #[cfg(test)]
@@ -9485,11 +9461,12 @@ impl Services {
     /// and sealing the agent's open `after_all` group. A busy-classified
     /// marker is superseded by the running turn's own terminal `agent:idle`
     /// (the non-interim delivery takes the marker below).
-    fn mark_interim_skipped_idle(&self, child_id: &AgentId) {
-        self.interim_skipped_idles
-            .lock()
-            .expect("interim skipped idle registry poisoned")
-            .insert(child_id.clone());
+    fn mark_interim_skipped_idle(
+        &self,
+        child_id: &AgentId,
+        turn: Option<agent_session::IdleTurnFields>,
+    ) {
+        self.insert_interim_marker(child_id, turn);
         // A live-path marker supersedes any stale-report provenance: the
         // child either ran a new turn (its session report is current again)
         // or the marker's origin is the live queue/busy/hook classification,
@@ -9514,11 +9491,12 @@ impl Services {
     /// deferring past the monorepo#1945 report bypass while hooks/monitors
     /// remain active — the watcher armed after the persisted report and must
     /// only be woken by the child's genuine settlement.
-    pub(crate) fn mark_interim_skipped_idle_stale_report(&self, child_id: &AgentId) {
-        self.interim_skipped_idles
-            .lock()
-            .expect("interim skipped idle registry poisoned")
-            .insert(child_id.clone());
+    pub(crate) fn mark_interim_skipped_idle_stale_report(
+        &self,
+        child_id: &AgentId,
+        turn: Option<agent_session::IdleTurnFields>,
+    ) {
+        self.insert_interim_marker(child_id, turn);
         self.stale_report_interim_skips
             .lock()
             .expect("stale-report interim skip registry poisoned")
@@ -9531,11 +9509,12 @@ impl Services {
 
     /// Historical scoped recovery can add a deferral, but must not erase the
     /// provenance a new watcher recorded after readiness.
-    fn mark_interim_skipped_idle_preserving_provenance(&self, child_id: &AgentId) {
-        self.interim_skipped_idles
-            .lock()
-            .expect("interim skipped idle registry poisoned")
-            .insert(child_id.clone());
+    fn mark_interim_skipped_idle_preserving_provenance(
+        &self,
+        child_id: &AgentId,
+        turn: Option<agent_session::IdleTurnFields>,
+    ) {
+        self.insert_interim_marker(child_id, turn);
     }
 
     /// [`Self::mark_interim_skipped_idle`] variant for a LIVE monitoring
@@ -9545,11 +9524,12 @@ impl Services {
     /// the queue-mutation redelivery runs the advisory-ALLOWED delivery
     /// variant and the worker-exit heal delivers the owed advisory instead
     /// of deferring silently forever.
-    fn mark_interim_skipped_idle_advisory_pending(&self, child_id: &AgentId) {
-        self.interim_skipped_idles
-            .lock()
-            .expect("interim skipped idle registry poisoned")
-            .insert(child_id.clone());
+    fn mark_interim_skipped_idle_advisory_pending(
+        &self,
+        child_id: &AgentId,
+        turn: Option<agent_session::IdleTurnFields>,
+    ) {
+        self.insert_interim_marker(child_id, turn);
         self.stale_report_interim_skips
             .lock()
             .expect("stale-report interim skip registry poisoned")
@@ -9565,7 +9545,7 @@ impl Services {
         self.interim_skipped_idles
             .lock()
             .expect("interim skipped idle registry poisoned")
-            .contains(child_id)
+            .contains_key(child_id)
     }
 
     /// Whether the recorded interim-skip marker for `child_id` carries
@@ -9587,12 +9567,43 @@ impl Services {
             .contains(child_id)
     }
 
+    /// Set `child_id`'s interim-skip marker. `Some(turn)` replaces the stored
+    /// turn fields under the same lock, so a concurrent take never sees the
+    /// marker without them; `None` keeps any stored copy.
+    fn insert_interim_marker(
+        &self,
+        child_id: &AgentId,
+        turn: Option<agent_session::IdleTurnFields>,
+    ) {
+        let mut markers = self
+            .interim_skipped_idles
+            .lock()
+            .expect("interim skipped idle registry poisoned");
+        let stored = markers.entry(child_id.clone()).or_default();
+        if let Some(turn) = turn {
+            *stored = turn;
+        }
+    }
+
+    /// Put a taken marker's turn fields back, unless a newer interim idle
+    /// marked `child_id` in the meantime (its turn is the current one).
+    fn restore_interim_marker_turn(&self, child_id: &AgentId, turn: agent_session::IdleTurnFields) {
+        self.interim_skipped_idles
+            .lock()
+            .expect("interim skipped idle registry poisoned")
+            .entry(child_id.clone())
+            .or_insert(turn);
+    }
+
     /// Take (check-and-clear) the interim-skip marker for `child_id`,
-    /// returning whether it was set. Clearing on read makes the retraction
-    /// redelivery at-most-once per skipped idle. The stale-report and
-    /// advisory-pending provenances travel with the marker (cleared on any
-    /// take).
-    fn take_interim_skipped_idle(&self, child_id: &AgentId) -> bool {
+    /// returning the skipped idle's turn fields when it was set. Clearing on
+    /// read makes the retraction redelivery at-most-once per skipped idle.
+    /// The stale-report and advisory-pending provenances travel with the
+    /// marker (cleared on any take).
+    fn take_interim_skipped_idle(
+        &self,
+        child_id: &AgentId,
+    ) -> Option<agent_session::IdleTurnFields> {
         self.stale_report_interim_skips
             .lock()
             .expect("stale-report interim skip registry poisoned")
@@ -9959,9 +9970,9 @@ impl Services {
         let had_stale_report = self.has_stale_report_interim_skip(child_id);
         // Consume the marker only after the guards pass; losing this take to
         // a concurrent mutation path means that path owns the redelivery.
-        if !self.take_interim_skipped_idle(child_id) {
+        let Some(turn) = self.take_interim_skipped_idle(child_id) else {
             return;
-        }
+        };
         let session = match self.store.get_agent_session_summary(child_id).await {
             Ok(session) => session,
             Err(e) => {
@@ -9975,56 +9986,44 @@ impl Services {
                 // transient store error must not permanently strand the
                 // watch or leave the agent's open after_all group unsealed
                 // forever (the retried redelivery seals it below).
+                self.restore_interim_marker_turn(child_id, turn);
                 if had_stale_report {
-                    self.mark_interim_skipped_idle_stale_report(child_id);
+                    self.mark_interim_skipped_idle_stale_report(child_id, None);
                 } else if advisory_pending {
-                    self.mark_interim_skipped_idle_advisory_pending(child_id);
+                    self.mark_interim_skipped_idle_advisory_pending(child_id, None);
                 } else {
-                    self.mark_interim_skipped_idle(child_id);
+                    self.mark_interim_skipped_idle(child_id, None);
                 }
                 return;
             }
         };
-        let mut data = serde_json::json!({
-            "agentId": child_id.0,
-            "reason": "queue_retraction",
-            "status": "idle",
-            "agentName": session.name,
-            "isBackground": session.is_background,
-        });
-        if session.notifications_muted {
-            data["notificationsMuted"] = serde_json::Value::Bool(true);
-        }
         // monorepo#2532 Gap B (PR #1250 review): a stale-provenance marker
         // means the persisted report predates every remaining watcher (they
         // armed AFTER the report) and no child turn ran since — dropping the
-        // report keys keeps the settlement wake's freshness independent of
-        // WHICH terminal transition settled it (a dispatch/expiry wake runs
-        // an owner turn that clears the report; an external cancel does not).
-        if !had_stale_report {
-            if let Some(report) = session.completion_report.clone() {
-                data["completionReport"] = serde_json::Value::String(report.clone());
-                data["report"] = serde_json::Value::String(report);
-            }
-        }
-        // Idle-visibility: the synthesized idle carries the same
-        // `waitingOnHooks` stamp as a real `agent:idle` emit — empty
-        // (omitted) here unless the monorepo#1945 report bypass passed the
-        // active-hooks guard above (or a hook was scheduled in the window),
-        // matching the live emit sites' shape.
-        self.ports
-            .runtime()
-            .annotate_waiting_on_hooks(self, child_id, &mut data)
-            .await;
-        // Idle-visibility (unified external-wait): same `waitingOnPrMonitors`
-        // shape-parity stamp — empty (omitted) here unless the report bypass
-        // passed the active-pr-monitors guard above.
-        self.annotate_waiting_on_pr_monitors(child_id, &mut data)
-            .await;
-        // Archived-workspace suppression hint: same `workspaceArchived`
-        // stamp as the live idle emit sites (omitted when the workspace is
-        // not archived).
-        self.annotate_workspace_archived(&session.workspace_id, &mut data)
+        // report keys (and the old turn's fields) keeps the settlement
+        // wake's freshness independent of WHICH terminal transition settled
+        // it (a dispatch/expiry wake runs an owner turn that clears the
+        // report; an external cancel does not).
+        let turn = if had_stale_report {
+            agent_session::IdleTurnFields::default()
+        } else {
+            turn
+        };
+        // This path cannot inject a reminder turn, so every unwatched
+        // background job is stamped, reminded or not.
+        let unwatched_jobs = self.unwatched_background_jobs(child_id).await;
+        let data = self
+            .idle_payload(
+                child_id,
+                &session.workspace_id,
+                agent_session::IdlePayloadInput {
+                    reason: "queue_retraction",
+                    turn: &turn,
+                    session: Some(&session),
+                    include_report: !had_stale_report,
+                    unwatched_jobs: unwatched_jobs.as_ref().map(|(_, jobs)| jobs.as_slice()),
+                },
+            )
             .await;
         let event = Event {
             id: uuid::Uuid::new_v4().to_string(),
@@ -10696,22 +10695,27 @@ impl Services {
             // Preserve the consumed marker only while the notification blocks
             // admission. Once an advisory can deliver, its pending provenance
             // must clear normally or the tail would keep admitting it again.
+            let turn = if event.event_type == AGENT_IDLE {
+                agent_session::IdleTurnFields::from_idle_payload(&event.data)
+            } else {
+                None
+            };
             if let Some(provenance) = synthetic_provenance.filter(|_| pending_script_wake) {
                 match provenance {
                     InterimIdleProvenance::StaleReport => {
-                        self.mark_interim_skipped_idle_stale_report(child_id);
+                        self.mark_interim_skipped_idle_stale_report(child_id, turn);
                     }
                     InterimIdleProvenance::AdvisoryPending => {
-                        self.mark_interim_skipped_idle_advisory_pending(child_id);
+                        self.mark_interim_skipped_idle_advisory_pending(child_id, turn);
                     }
-                    InterimIdleProvenance::Live => self.mark_interim_skipped_idle(child_id),
+                    InterimIdleProvenance::Live => self.mark_interim_skipped_idle(child_id, turn),
                 }
             } else if watch_ids.is_some() {
-                self.mark_interim_skipped_idle_preserving_provenance(child_id);
+                self.mark_interim_skipped_idle_preserving_provenance(child_id, turn);
             } else if advisory_allowed && busy_interim && advisable_wait && !agent_waiting {
-                self.mark_interim_skipped_idle_advisory_pending(child_id);
+                self.mark_interim_skipped_idle_advisory_pending(child_id, turn);
             } else {
-                self.mark_interim_skipped_idle(child_id);
+                self.mark_interim_skipped_idle(child_id, turn);
             }
         }
         // The dedup clear is completion-scoped: an interim idle is not a
@@ -12936,11 +12940,10 @@ impl Services {
                 let rev = expected_version.ok_or_else(|| {
                     Error::Internal("linked task recovery requires an observed revision".into())
                 })?;
-                if store
+                let Some(new_rev) = store
                     .update_note_metadata_if_agent_linked(&write_lane, &note, rev, agent_id)
                     .await?
-                    .is_none()
-                {
+                else {
                     drop(write_lane);
                     // A changed note or session link is an ordinary race: no task
                     // events, checkbox materialization, or side effects may fire.
@@ -12959,7 +12962,8 @@ impl Services {
                             "Task or agent link changed; recovery did not resume this task.".into(),
                         ),
                     });
-                }
+                };
+                note.rev = new_rev;
                 break (note, previous_status, now);
             }
             self.park_note_metadata_write(attempt).await;
@@ -12967,7 +12971,10 @@ impl Services {
                 .update_note_metadata_versioned(&write_lane, &note, expected_version)
                 .await
             {
-                Ok(_) => break (note, previous_status, now),
+                Ok(new_rev) => {
+                    note.rev = new_rev;
+                    break (note, previous_status, now);
+                }
                 Err(e)
                     if retry_metadata_conflict(
                         &e,
@@ -13467,6 +13474,7 @@ async fn append_primitive(
     )
     .await?;
     drop(write_lane);
+    services.schedule_line_attribution_recompute(&note.workspace_id, &note.id);
     publish_event(
         bus,
         note_change_event(
@@ -14313,23 +14321,48 @@ fn assert_hermetic_root_absent() {
 /// on disk — so ids are never recycled across delete/recreate (FE
 /// `recentlyDeletedWorkspaces` parity: reuse would collide the old
 /// workspace's agent streams and file paths with the new one's).
+struct WorkspaceIdReservation {
+    in_flight: Arc<Mutex<HashSet<WorkspaceId>>>,
+    id: WorkspaceId,
+}
+
+impl Drop for WorkspaceIdReservation {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
 async fn derive_workspace_id(
     store: &Store,
     initial_prompt: Option<&str>,
     workspaces_root: &Path,
-) -> WorkspaceId {
+    in_flight: &Arc<Mutex<HashSet<WorkspaceId>>>,
+) -> WorkspaceIdReservation {
     let base = initial_prompt
         .and_then(intent_core::slug::extract_local_slug)
         .unwrap_or_else(intent_core::slug::generate_workspace_slug);
-    let candidate = WorkspaceId::from_string(base.clone());
-    if workspace_id_available(store, workspaces_root, &candidate).await {
-        return candidate;
-    }
-    let mut n: u32 = 2;
+    let mut n: u32 = 1;
     loop {
-        let candidate = WorkspaceId::from_string(intent_core::slug::append_slug_suffix(&base, n));
-        if workspace_id_available(store, workspaces_root, &candidate).await {
-            return candidate;
+        let candidate = if n == 1 {
+            WorkspaceId::from_string(base.clone())
+        } else {
+            WorkspaceId::from_string(intent_core::slug::append_slug_suffix(&base, n))
+        };
+        let inserted = in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(candidate.clone());
+        if inserted {
+            let reservation = WorkspaceIdReservation {
+                in_flight: Arc::clone(in_flight),
+                id: candidate.clone(),
+            };
+            if workspace_id_available(store, workspaces_root, &candidate).await {
+                return reservation;
+            }
         }
         n += 1;
     }
@@ -14553,22 +14586,32 @@ fn initialize_repository_blocking(repo_path: &Path) -> Result<()> {
     let user_email = read_global("user.email").unwrap_or_else(|| "intent@local".to_string());
     run(&["config", "user.name", &user_name])?;
     run(&["config", "user.email", &user_email])?;
+    let write_if_absent = |name: &str, content: &str| -> Result<()> {
+        let target = repo_path.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut f) => std::io::Write::write_all(&mut f, content.as_bytes()).map_err(|e| {
+                Error::Internal(format!(
+                    "workspace.initializeRepository: write {name} failed: {e}"
+                ))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(Error::Internal(format!(
+                "workspace.initializeRepository: create {name} failed: {e}"
+            ))),
+        }
+    };
     let gitignore = "# Dependencies\nnode_modules/\n.pnpm-store/\n\n# Build outputs\ndist/\nbuild/\nout/\n\n# IDE\n.idea/\n.vscode/\n*.swp\n*.swo\n\n# OS\n.DS_Store\nThumbs.db\n\n# Environment\n.env\n.env.local\n.env.*.local\n\n# Logs\n*.log\nnpm-debug.log*\n";
-    std::fs::write(repo_path.join(".gitignore"), gitignore).map_err(|e| {
-        Error::Internal(format!(
-            "workspace.initializeRepository: write .gitignore failed: {e}"
-        ))
-    })?;
+    write_if_absent(".gitignore", gitignore)?;
     let repo_name = repo_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("workspace");
     let readme = format!("# {repo_name}\n\nA new project created with Intent.\n");
-    std::fs::write(repo_path.join("README.md"), readme).map_err(|e| {
-        Error::Internal(format!(
-            "workspace.initializeRepository: write README.md failed: {e}"
-        ))
-    })?;
+    write_if_absent("README.md", &readme)?;
     run(&["add", "."])?;
     // Initial commit tolerates "nothing to commit" (reruns after a manual
     // seed), matching the FE reference. Every other non-zero exit propagates.
@@ -15578,6 +15621,18 @@ fn compute_ready_task_ids(notes: &[Note]) -> Vec<String> {
         }
     }
     // flattenTaskTree: only non-terminal task notes participate, keyed by parent.
+    // A task whose parent is not itself a non-terminal task note (e.g. a child
+    // of the ordinary `spec` note) starts at the root level so it is visited.
+    let non_terminal_task_ids: HashSet<&str> = notes
+        .iter()
+        .filter(|n| {
+            n.metadata
+                .task
+                .as_ref()
+                .is_some_and(|t| !is_terminal_task_status(t.status))
+        })
+        .map(|n| n.id.as_str())
+        .collect();
     let mut children: HashMap<Option<&str>, Vec<&Note>> = HashMap::new();
     for n in notes {
         if n.metadata
@@ -15585,7 +15640,11 @@ fn compute_ready_task_ids(notes: &[Note]) -> Vec<String> {
             .as_ref()
             .is_some_and(|t| !is_terminal_task_status(t.status))
         {
-            let parent = n.parent_id.as_ref().map(intent_core::NoteId::as_str);
+            let parent = n
+                .parent_id
+                .as_ref()
+                .map(intent_core::NoteId::as_str)
+                .filter(|p| non_terminal_task_ids.contains(p));
             children.entry(parent).or_default().push(n);
         }
     }
@@ -16755,6 +16814,55 @@ pub async fn github_backend_token(
 ) -> Option<String> {
     let token = intent_sourcecontrol::token::resolve(&github_token_source(registry), secrets).await;
     intent_git::auth::usable_token(token.as_deref()).map(str::to_owned)
+}
+
+/// The bound GitLab instance root as nodeProtocol 24's `forgeToken.host`
+/// carries it: `https://` and any trailing `/` dropped, the host
+/// lowercased; `None` when the settings name no valid root.
+#[must_use]
+pub fn gitlab_machine_root(gitlab: &intent_core::settings_file::GitlabSettings) -> Option<String> {
+    let instance = source_control_auth_ops::repository_owner::logical_instance(gitlab).ok()?;
+    let root = instance.as_str().strip_prefix("https://")?;
+    let (authority, path) = root.split_once('/').unwrap_or((root, ""));
+    let root = if path.is_empty() {
+        authority.to_ascii_lowercase()
+    } else {
+        format!("{}/{path}", authority.to_ascii_lowercase())
+    };
+    intent_core::node_link::gitlab_root_valid(&root).then_some(root)
+}
+
+/// The backend's GitLab token for its remote machines (nodeProtocol 24,
+/// monorepo `docs/protocol/node-link.md` § GitLab on the machine): the bound
+/// instance root as the `forgeToken` `host` carries it (no scheme, no
+/// trailing `/`; `gitlab.com` when the settings name no valid root), and
+/// the token (`sourceControl.gitlab.token`, then `GITLAB_TOKEN` for host
+/// credentials), `None` when none resolves or the
+/// `sourceControl.gitlab.shareTokenWithRemoteMachines` gate is off.
+pub async fn gitlab_machine_token(
+    registry: Option<&SettingsRegistry>,
+    secrets: &intent_core::SharedSecretStore,
+) -> (String, Option<String>) {
+    let gitlab = registry.map(|r| r.snapshot().effective.source_control.gitlab.clone());
+    let root = gitlab.as_ref().and_then(gitlab_machine_root);
+    let Some(root) = root else {
+        return (
+            intent_core::settings_file::DEFAULT_GITLAB_HOST.to_owned(),
+            None,
+        );
+    };
+    let shared = !intent_core::process_policy::ProcessPolicy::current().private_test_profile()
+        && gitlab.is_some_and(|gitlab| gitlab.share_token_with_remote_machines);
+    if !shared {
+        return (root, None);
+    }
+    let token = intent_sourcecontrol::gitlab_token::resolve_gitlab_token(
+        intent_sourcecontrol::gitlab_token::GitlabTokenSource::Auto,
+        secrets,
+    )
+    .await;
+    let token = intent_git::auth::usable_token(token.as_deref()).map(str::to_owned);
+    (root, token)
 }
 
 /// The running daemon's own binary path, for spawn sites that configure the
@@ -18196,6 +18304,17 @@ fn child_settlement_params<'a>(
         error: data_str("error"),
         attention,
         stall: stall.map(|s| (s.task_title.as_str(), s.task_status.as_str())),
+        unwatched_background_jobs: event
+            .data
+            .get("unwatchedBackgroundJobs")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|job| {
+                let id = job.get("asyncTaskId")?.as_str()?;
+                Some((id, job.get("name").and_then(|v| v.as_str())))
+            })
+            .collect(),
         // Only the ungrouped terminal wake ever proves prior delivery
         // (monorepo#4026); every other settlement surface renders the full
         // report. [`format_completion_wake`] overrides this per call.
@@ -18934,26 +19053,16 @@ impl Services {
                     cancelled = true;
                     break;
                 }
-                if let Err(e) = bus
-                    .publish(&search_result_event(&ws, &stream_request_id, chunk))
-                    .await
-                {
-                    tracing::warn!(error = %e, "failed to publish search:result");
-                }
+                let _ = bus.publish_transient(&search_result_event(&ws, &stream_request_id, chunk));
                 emitted += chunk.len();
                 tokio::time::sleep(STREAM_BATCH_DELAY).await;
             }
-            if let Err(e) = bus
-                .publish(&search_done_event(
-                    &ws,
-                    &stream_request_id,
-                    emitted,
-                    cancelled,
-                ))
-                .await
-            {
-                tracing::warn!(error = %e, "failed to publish search:done");
-            }
+            let _ = bus.publish_transient(&search_done_event(
+                &ws,
+                &stream_request_id,
+                emitted,
+                cancelled,
+            ));
             registry.unregister(&stream_request_id);
         });
         serde_json::json!({ "requestId": request_id, "matches": [] })
@@ -20620,6 +20729,11 @@ impl WorkspaceApi for Services {
         !self.node_mode && self.ports.remote_launch().manages_machines()
     }
 
+    fn local_whisper_capability(&self) -> bool {
+        intent_voice::whisper::BUILT
+            && self.daemon_mode() == intent_core::settings_file::DaemonMode::Regular
+    }
+
     fn remote_link_traffic(
         &self,
         method: &'static str,
@@ -21029,6 +21143,16 @@ impl WorkspaceApi for Services {
             caps.insert("conversationGoal".into(), serde_json::json!(1));
             // Agent steer (§5.5 "Steering a running turn").
             caps.insert("agentSteer".into(), serde_json::json!(1));
+            // Guided provider auth flow (§5.62): regular daemons only.
+            if !self.orchestrator_mode() && !self.node_mode() {
+                caps.insert("providerAuthFlow".into(), serde_json::json!(1));
+            }
+            // Resume cost (§5.5): persisted `contextUsage` with its cache
+            // expiry, `compactable` and `agent.compact`.
+            caps.insert("agentCompact".into(), serde_json::json!(1));
+            // `agent.handOff` and retired transcript reads on the agent
+            // surface (`ws.agent.readConversation` / `getMessageBlock`).
+            caps.insert("agentHandOff".into(), serde_json::json!(1));
             Ok(serde_json::Value::Object(caps))
         })
     }
@@ -21076,6 +21200,43 @@ impl WorkspaceApi for Services {
             }
             Ok(catalog)
         })
+    }
+
+    fn provider_auth_flow_start(
+        &self,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.provider_auth_flow_start_impl(params))
+    }
+
+    fn provider_auth_flow_status(
+        &self,
+        flow_id: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.provider_auth_flow_status_impl(flow_id))
+    }
+
+    fn provider_auth_flow_submit_code(
+        &self,
+        flow_id: String,
+        code: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.provider_auth_flow_submit_code_impl(flow_id, code))
+    }
+
+    fn provider_auth_flow_deliver_callback(
+        &self,
+        flow_id: String,
+        query: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.provider_auth_flow_deliver_callback_impl(flow_id, query))
+    }
+
+    fn provider_auth_flow_cancel(
+        &self,
+        flow_id: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.provider_auth_flow_cancel_impl(flow_id))
     }
 
     fn provider_profiles_list(
@@ -21283,6 +21444,44 @@ impl WorkspaceApi for Services {
                 None => pool.stop_all().await,
             };
             Ok(serde_json::json!({ "stopped": stopped }))
+        })
+    }
+
+    fn storage_status(&self, range_hours: Option<u32>) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let res = self.storage_status_op(range_hours).await?;
+            serde_json::to_value(res)
+                .map_err(|e| Error::Internal(format!("serialize storage.status: {e}")))
+        })
+    }
+
+    fn storage_scan(&self, force: bool) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let res = self.storage_scan_op(force)?;
+            serde_json::to_value(res)
+                .map_err(|e| Error::Internal(format!("serialize storage.scan: {e}")))
+        })
+    }
+
+    fn storage_delete(&self, item_ids: Vec<String>) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let res = self.storage_delete_op(item_ids).await?;
+            serde_json::to_value(res)
+                .map_err(|e| Error::Internal(format!("serialize storage.delete: {e}")))
+        })
+    }
+
+    fn storage_run_cleanup(
+        &self,
+        dry_run: bool,
+        include_archived_workspaces: Option<bool>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let res = self
+                .storage_run_cleanup_op(dry_run, include_archived_workspaces)
+                .await?;
+            serde_json::to_value(res)
+                .map_err(|e| Error::Internal(format!("serialize storage.runCleanup: {e}")))
         })
     }
 
@@ -22428,8 +22627,18 @@ impl WorkspaceApi for Services {
             // auto-commit) never sees the agent's edit. FE/user writes (no
             // agent caller) stay unattributed.
             if let Some(agent) = caller_agent_id.as_ref() {
-                record_agent_file_mutation(&store, &workspace_id, agent, &root, &path, "modified")
-                    .await;
+                let default_provider =
+                    crate::agent_session::derived_default_provider(&self.effective_settings());
+                record_agent_file_mutation(
+                    &store,
+                    &workspace_id,
+                    agent,
+                    default_provider.as_deref(),
+                    &root,
+                    &path,
+                    "modified",
+                )
+                .await;
             }
             Ok(result)
         })
@@ -22457,8 +22666,18 @@ impl WorkspaceApi for Services {
             let result = file_ops::create_bytes(&root, &path, &content)?;
             // Attribution as for `file_write` (monorepo#939).
             if let Some(agent) = caller_agent_id.as_ref() {
-                record_agent_file_mutation(&store, &workspace_id, agent, &root, &path, "added")
-                    .await;
+                let default_provider =
+                    crate::agent_session::derived_default_provider(&self.effective_settings());
+                record_agent_file_mutation(
+                    &store,
+                    &workspace_id,
+                    agent,
+                    default_provider.as_deref(),
+                    &root,
+                    &path,
+                    "added",
+                )
+                .await;
             }
             Ok(result)
         })
@@ -22515,8 +22734,18 @@ impl WorkspaceApi for Services {
             // Attribution (monorepo#939): agent-context deletes land on
             // `tracked_changes` like the ACP `file:changed` delete action does.
             if let Some(agent) = caller_agent_id.as_ref() {
-                record_agent_file_mutation(&store, &workspace_id, agent, &root, &path, "deleted")
-                    .await;
+                let default_provider =
+                    crate::agent_session::derived_default_provider(&self.effective_settings());
+                record_agent_file_mutation(
+                    &store,
+                    &workspace_id,
+                    agent,
+                    default_provider.as_deref(),
+                    &root,
+                    &path,
+                    "deleted",
+                )
+                .await;
             }
             Ok(result)
         })
@@ -22591,11 +22820,14 @@ impl WorkspaceApi for Services {
                             "file.rename: attributing a large directory move"
                         );
                     }
+                    let default_provider =
+                        crate::agent_session::derived_default_provider(&self.effective_settings());
                     for rel in moved {
                         record_agent_file_mutation(
                             &store,
                             &workspace_id,
                             agent,
+                            default_provider.as_deref(),
                             &root,
                             &format!("{old_path}/{rel}"),
                             "deleted",
@@ -22605,6 +22837,7 @@ impl WorkspaceApi for Services {
                             &store,
                             &workspace_id,
                             agent,
+                            default_provider.as_deref(),
                             &root,
                             &format!("{new_path}/{rel}"),
                             "added",
@@ -22612,10 +22845,13 @@ impl WorkspaceApi for Services {
                         .await;
                     }
                 } else {
+                    let default_provider =
+                        crate::agent_session::derived_default_provider(&self.effective_settings());
                     record_agent_file_mutation(
                         &store,
                         &workspace_id,
                         agent,
+                        default_provider.as_deref(),
                         &root,
                         &old_path,
                         "deleted",
@@ -22625,6 +22861,7 @@ impl WorkspaceApi for Services {
                         &store,
                         &workspace_id,
                         agent,
+                        default_provider.as_deref(),
                         &root,
                         &new_path,
                         "added",
@@ -24063,16 +24300,18 @@ impl WorkspaceApi for Services {
                     // tombstone, or leftover directory) so the on-disk
                     // directory reflects intent and deleted ids are never
                     // recycled.
-                    let id = boxed_await(|| {
+                    let id_reservation = boxed_await(|| {
                         derive_workspace_id(
                             &store,
                             planned_initial_agent
                                 .as_ref()
                                 .and_then(|(_, prompt, _)| prompt.as_deref()),
                             &workspaces_root,
+                            &services.in_flight_workspace_ids,
                         )
                     })
                     .await;
+                    let id = id_reservation.id.clone();
                     if let Some(checkout) = &native_checkout {
                         boxed_await(|| checkout.current()).await?;
                         checkout.configure(&mut input, &workspaces_root, &id)?;
@@ -26692,6 +26931,11 @@ impl WorkspaceApi for Services {
             self.require_host_execution("workspace.initializeRepository")
                 .await?;
             let repo_path = PathBuf::from(&path);
+            if !repo_path.is_absolute() {
+                return Err(Error::InvalidParams(format!(
+                    "path must be absolute: {path}"
+                )));
+            }
             tokio::task::spawn_blocking(move || initialize_repository_blocking(&repo_path))
                 .await
                 .map_err(|e| Error::Internal(format!("initialize_repository task failed: {e}")))?
@@ -27476,6 +27720,17 @@ impl WorkspaceApi for Services {
                         &note.workspace_id.clone(),
                         &note.id.clone(),
                     );
+                    publish_event(
+                        bus.as_ref(),
+                        note_change_event(
+                            &note.workspace_id,
+                            &note.id,
+                            &note.title,
+                            NOTE_CREATED,
+                            "create",
+                        ),
+                    )
+                    .await;
                     let mut note = note;
                     let outcome = services
                         .auto_convert_task_blocks_after_write(
@@ -27488,17 +27743,6 @@ impl WorkspaceApi for Services {
                     if let Some(refetched) = outcome.refetched_note {
                         note = refetched;
                     }
-                    publish_event(
-                        bus.as_ref(),
-                        note_change_event(
-                            &note.workspace_id,
-                            &note.id,
-                            &note.title,
-                            NOTE_CREATED,
-                            "create",
-                        ),
-                    )
-                    .await;
                     Ok(NoteCreateResult {
                         note,
                         converted_count: outcome.converted_count,
@@ -28055,27 +28299,12 @@ impl WorkspaceApi for Services {
             }
             // The lane covers this read through the write (see `note.update`).
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
-            let is_spec = note_id.as_str() == "spec";
-            // Spec title cannot be modified (matches the TS peer).
-            let title = title.filter(|_| !is_spec);
-            let changed = title.is_some() || tags.is_some();
+            // The spec may be renamed: callers find it by its fixed id.
             let mut attempt = 0;
             loop {
                 attempt += 1;
                 let mut note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
                 apply_title_and_tags(&mut note, title.as_ref(), tags.as_ref());
-                if !changed {
-                    return Ok(NoteUpdateMetadataResult {
-                        ok: true,
-                        note_id,
-                        title: None,
-                        tags: None,
-                        updated_at: None,
-                        skipped: Some(true),
-                        reason: Some("spec title cannot be modified".to_string()),
-                        rev: None,
-                    });
-                }
                 note.updated_at = now_iso();
                 self.park_note_metadata_write(attempt).await;
                 match store
@@ -28269,7 +28498,7 @@ impl WorkspaceApi for Services {
             let asset_id = note_ops::parse_asset_id(&asset)?;
             let root = assets_root
                 .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
-            let path = root.join(&workspace_id.0).join(&asset_id);
+            let path = note_ops::resolve_asset_path(&root, &workspace_id.0, &asset_id)?;
             let bytes = std::fs::read(&path)
                 .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
             let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
@@ -28301,7 +28530,7 @@ impl WorkspaceApi for Services {
             let asset_id = note_ops::parse_asset_id(&asset)?;
             let root = assets_root
                 .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
-            let path = root.join(&workspace_id.0).join(&asset_id);
+            let path = note_ops::resolve_asset_path(&root, &workspace_id.0, &asset_id)?;
             let mime_type = note_ops::mime_from_extension(&asset_id);
             let mut window = tokio::task::spawn_blocking(move || {
                 let bytes = std::fs::read(&path)
@@ -28337,29 +28566,17 @@ impl WorkspaceApi for Services {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(base64_data.as_bytes())
                 .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
-            let asset_id = note_ops::new_asset_id(base64_data, &mime_type);
-
-            let dir = root.join(&workspace_id.0);
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
-            let path = dir.join(&asset_id);
-            std::fs::write(&path, &bytes)
-                .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
-
-            // Metadata sidecar, TS-peer parity (`<assetId>.meta.json`).
-            let metadata = serde_json::json!({
-                "id": asset_id,
-                "originalName": original_name.unwrap_or_else(|| asset_id.clone()),
-                "mimeType": mime_type,
-                "size": bytes.len(),
-                "createdAt": now_iso(),
-            });
-            let meta_path = dir.join(format!("{asset_id}.meta.json"));
-            std::fs::write(
-                &meta_path,
-                serde_json::to_string_pretty(&metadata).unwrap_or_default(),
-            )
-            .map_err(|e| Error::Internal(format!("Failed to save asset metadata: {e}")))?;
+            let base_asset_id = note_ops::new_asset_id(base64_data, &mime_type);
+            let dir = note_ops::resolve_asset_dir(&root, &workspace_id.0)?;
+            let created_at = now_iso();
+            let (asset_id, path) = note_ops::write_asset_and_metadata(
+                &dir,
+                &base_asset_id,
+                &bytes,
+                original_name.as_deref(),
+                &mime_type,
+                &created_at,
+            )?;
 
             Ok(SaveAssetResult {
                 url: format!("workspace-asset://{}/{}", workspace_id.0, asset_id),
@@ -29071,43 +29288,40 @@ impl WorkspaceApi for Services {
                     (Some(existing), Some(deps)) => existing.depends_on != *deps,
                     _ => false,
                 };
-                match note.metadata.task.clone() {
-                    // Already a task with a changing status → preserve other fields.
-                    Some(mut existing) if existing.status != new_status => {
+                // Already a task → preserve existing metadata fields whether or
+                // not the status changes; apply explicitly supplied params.
+                if let Some(mut existing) = note.metadata.task.clone() {
+                    if existing.status == new_status {
+                        if !acceptance_criteria.is_empty() {
+                            existing
+                                .acceptance_criteria
+                                .clone_from(&acceptance_criteria);
+                        }
+                        if let Some(est) = &effort {
+                            existing.estimated_effort = Some(est.clone());
+                        }
+                    } else {
                         apply_status_transition(&mut existing, new_status, &now);
-                        if let Some(deps) = depends_on {
-                            existing.depends_on = deps;
-                        }
-                        if let Some(conflicts) = conflicts_with {
-                            existing.conflicts_with = conflicts;
-                        }
-                        note.metadata.task = Some(existing);
                     }
-                    // Fresh task (or same status) → set the markAsTask metadata.
-                    // Omitted relation params keep an existing task's relations
-                    // (same contract as the changing-status arm above).
-                    existing => {
-                        let mut task = TaskMetadata {
-                            status: new_status,
-                            acceptance_criteria: acceptance_criteria.clone(),
-                            estimated_effort: effort.clone(),
-                            depends_on: depends_on.unwrap_or_else(|| {
-                                existing
-                                    .as_ref()
-                                    .map(|t| t.depends_on.clone())
-                                    .unwrap_or_default()
-                            }),
-                            conflicts_with: conflicts_with.unwrap_or_else(|| {
-                                existing
-                                    .as_ref()
-                                    .map(|t| t.conflicts_with.clone())
-                                    .unwrap_or_default()
-                            }),
-                            ..Default::default()
-                        };
-                        apply_status_transition(&mut task, new_status, &now);
-                        note.metadata.task = Some(task);
+                    if let Some(deps) = depends_on {
+                        existing.depends_on = deps;
                     }
+                    if let Some(conflicts) = conflicts_with {
+                        existing.conflicts_with = conflicts;
+                    }
+                    note.metadata.task = Some(existing);
+                } else {
+                    // Fresh task → initialize TaskMetadata from params.
+                    let mut task = TaskMetadata {
+                        status: new_status,
+                        acceptance_criteria: acceptance_criteria.clone(),
+                        estimated_effort: effort.clone(),
+                        depends_on: depends_on.unwrap_or_default(),
+                        conflicts_with: conflicts_with.unwrap_or_default(),
+                        ..Default::default()
+                    };
+                    apply_status_transition(&mut task, new_status, &now);
+                    note.metadata.task = Some(task);
                 }
                 note.updated_at = now.clone();
                 self.park_note_metadata_write(attempt).await;
@@ -30089,7 +30303,9 @@ impl WorkspaceApi for Services {
                 ));
             }
             fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let all = store.list_comments(&note_id).await?;
+            let all = store
+                .list_comments_in_workspace(&workspace_id, &note_id)
+                .await?;
             let target = if let Some(t) = thread_id {
                 t
             } else {
@@ -30342,7 +30558,9 @@ impl WorkspaceApi for Services {
                 ));
             }
             fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let all = store.list_comments(&note_id).await?;
+            let all = store
+                .list_comments_in_workspace(&workspace_id, &note_id)
+                .await?;
             let target = if let Some(t) = thread_id {
                 t
             } else {
@@ -31969,7 +32187,16 @@ impl WorkspaceApi for Services {
                 let explicit_files = files.as_deref().is_some_and(|f| !f.is_empty());
                 let (to_commit, needs_stage, attribution_filtered) = match files {
                     Some(f) if !f.is_empty() => {
-                        git_ops::reject_submodule_internal_files(&worktree, &f)?;
+                        let registered_roots = store
+                            .list_workspace_git_roots(&workspace_id)
+                            .await
+                            .unwrap_or_default();
+                        git_ops::reject_submodule_or_git_root_files(
+                            &worktree,
+                            &f,
+                            &registered_roots,
+                            git_root_id.as_ref(),
+                        )?;
                         (f, true, false)
                     }
                     _ if user_requested => {
@@ -33047,6 +33274,31 @@ impl WorkspaceApi for Services {
         }))
     }
 
+    fn agent_compact(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        agent_id: AgentId,
+        then_message: Option<serde_json::Value>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        self.execution_call(self.instruction_admission(async move {
+            let then = then_message
+                .as_ref()
+                .map(crate::agent_manager::compaction::ThenMessage::from_wire)
+                .transpose()?;
+            self.agent_compact_op(workspace_id, agent_id, then).await
+        }))
+    }
+
+    fn agent_hand_off(
+        &self,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        self.execution_call(self.instruction_admission(async move {
+            let params = hand_off::HandOffParams::from_wire(&params)?;
+            self.agent_hand_off_op(params).await
+        }))
+    }
+
     fn agent_goal_command(
         &self,
         workspace_id: Option<WorkspaceId>,
@@ -33223,6 +33475,10 @@ impl WorkspaceApi for Services {
                 }),
             }
         })
+    }
+
+    fn app_guide_help(&self, topic: &str) -> Option<std::result::Result<String, String>> {
+        app_guide_help(topic)
     }
 
     fn agent_placement_help(&self, workspace_id: WorkspaceId) -> BoxFuture<'_, Option<String>> {
@@ -34054,7 +34310,23 @@ impl WorkspaceApi for Services {
             // terminal `agent:stream:end`; falls back to a hard kill only when no
             // live session can be interrupted. `{ success: true }` either way (§5.5).
             if let Some(manager) = self.agent_manager() {
-                manager.interrupt(&agent_id).await;
+                // A running compaction (§5.5 "Resume cost") is only
+                // cancelled: its turn ends as cancelled and the worker then
+                // delivers the queued `thenMessage`. A second stop takes the
+                // full interrupt, which aborts the worker, so the drain is
+                // kicked for that `thenMessage` afterwards.
+                if !manager.cancel_compaction(&agent_id).await {
+                    let compacting = self.compaction_running(&agent_id);
+                    manager.interrupt(&agent_id).await;
+                    if compacting {
+                        if let Ok(session) = self.store.get_agent_session_summary(&agent_id).await {
+                            manager
+                                .clone()
+                                .try_drain_queue(agent_id.clone(), session.workspace_id.clone())
+                                .await;
+                        }
+                    }
+                }
             }
             Ok(serde_json::json!({ "success": true }))
         })
@@ -34754,6 +35026,28 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             self.require_agent_member(&agent_id).await?;
             self.agent_snapshot_op(workspace_id, agent_id).await
+        })
+    }
+
+    fn agent_question_list(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_agent_member(&agent_id).await?;
+            self.agent_question_list_op(workspace_id, agent_id).await
+        })
+    }
+
+    fn agent_question_dismiss(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_agent_member(&agent_id).await?;
+            self.agent_question_dismiss_op(workspace_id, agent_id).await
         })
     }
 
@@ -37848,14 +38142,22 @@ impl WorkspaceApi for Services {
                 .ok()
                 .and_then(|v| v.get("value").cloned());
             let vocabulary = voice_ops::parse_vocabulary_setting(vocabulary_value.as_ref());
-            // OpenAI model: the `voice.openai.model` setting (catalog default
-            // applies when unset). Ignored by other providers.
-            let openai_model = self
-                .settings_service()
-                .get("voice.openai.model")
-                .await
-                .ok()
-                .and_then(|v| v.get("value").and_then(|s| s.as_str()).map(str::to_string));
+            let model_path = match provider {
+                intent_voice::VoiceProvider::OpenAi => Some("voice.openai.model"),
+                intent_voice::VoiceProvider::Fal => Some("voice.fal.model"),
+                intent_voice::VoiceProvider::ElevenLabs | intent_voice::VoiceProvider::Whisper => {
+                    None
+                }
+            };
+            let model = match model_path {
+                Some(path) => self
+                    .settings_service()
+                    .get(path)
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("value").and_then(|s| s.as_str()).map(str::to_string)),
+                None => None,
+            };
             // Language: per-call hint, else the `voice.language` setting,
             // else none (provider auto-detection).
             let language_setting = self
@@ -37885,9 +38187,13 @@ impl WorkspaceApi for Services {
                 }
                 None => Vec::new(),
             };
-            let engine =
-                voice_ops::resolve_engine(injected, provider, openai_model, &self.secret_source())
-                    .await?;
+            let engine = if injected.is_none() && provider == intent_voice::VoiceProvider::Whisper {
+                self.require_local_whisper()?;
+                let whisper_model = self.voice_whisper_model().await;
+                voice_ops::whisper_engine(&self.whisper_models, &whisper_model)?
+            } else {
+                voice_ops::resolve_engine(injected, provider, model, &self.secret_source()).await?
+            };
             let request =
                 voice_ops::build_engine_request(&parsed, &vocabulary, &workspace_terms, language);
             let transcript = engine
@@ -37899,6 +38205,51 @@ impl WorkspaceApi for Services {
                 "provider": engine.provider_name(),
                 "durationMs": transcript.duration_ms,
             }))
+        })
+    }
+
+    fn voice_whisper_models_list(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            // Model files live on the daemon host: owner only.
+            Self::require_administrator("voice.whisperModels.list")?;
+            self.require_local_whisper()?;
+            let selected = self.voice_whisper_model().await;
+            Ok(serde_json::json!({
+                "models": self.whisper_models.list(),
+                "selected": selected,
+            }))
+        })
+    }
+
+    fn voice_whisper_models_download(
+        &self,
+        model: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            // Model files live on the daemon host: owner only.
+            Self::require_administrator("voice.whisperModels.download")?;
+            self.require_local_whisper()?;
+            let spec = voice_ops::whisper_spec(&self.whisper_models, &model)?;
+            let state = self.whisper_models.start_download(spec);
+            Ok(serde_json::json!({ "state": state }))
+        })
+    }
+
+    fn voice_whisper_models_delete(
+        &self,
+        model: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            // Model files live on the daemon host: owner only.
+            Self::require_administrator("voice.whisperModels.delete")?;
+            self.require_local_whisper()?;
+            let spec = voice_ops::whisper_spec(&self.whisper_models, &model)?;
+            let deleted = self
+                .whisper_models
+                .delete(spec)
+                .await
+                .map_err(voice_ops::map_voice_err)?;
+            Ok(serde_json::json!({ "deleted": deleted }))
         })
     }
 
@@ -39684,24 +40035,45 @@ impl Services {
         };
         match sc.merge_pr(&repo_ref, pr_number, method, options).await {
             Ok(outcome) => {
-                ws.pr_status = Some(intent_core::PullRequestStatus::Merged);
-                if let Some(info) = ws.active_pull_request.as_mut() {
-                    info.status = intent_core::PullRequestStatus::Merged;
-                    info.is_in_merge_queue = None;
+                let is_active = ws
+                    .active_pull_request
+                    .as_ref()
+                    .is_some_and(|p| p.number == pr_number)
+                    || (ws.active_pull_request.is_none() && ws.pr_number == Some(pr_number));
+                let mut changed = false;
+                if is_active {
+                    ws.pr_status = Some(intent_core::PullRequestStatus::Merged);
+                    if let Some(info) = ws.active_pull_request.as_mut() {
+                        info.status = intent_core::PullRequestStatus::Merged;
+                        info.is_in_merge_queue = None;
+                    }
+                    // Mirror the merged status into the daemon-owned list so the
+                    // pr:updated payload below is internally consistent.
+                    if let Some(mut info) = ws.active_pull_request.clone() {
+                        pr_ops::upsert_pr_info(&mut ws.pull_requests, &mut info);
+                    }
+                    changed = true;
+                } else if let Some(entry) = ws
+                    .pull_requests
+                    .as_mut()
+                    .and_then(|prs| prs.iter_mut().find(|p| p.number == pr_number))
+                {
+                    entry.status = intent_core::PullRequestStatus::Merged;
+                    entry.is_in_merge_queue = None;
+                    changed = true;
                 }
-                // Mirror the merged status into the daemon-owned list so the
-                // pr:updated payload below is internally consistent.
-                if let Some(mut info) = ws.active_pull_request.clone() {
-                    pr_ops::upsert_pr_info(&mut ws.pull_requests, &mut info);
+                if changed {
+                    ws.updated_at = now_iso();
+                    if let Ok(branch) = self.store.update_workspace(&ws).await {
+                        ws.branch = branch;
+                    }
+                    publish_event(self.event_bus.as_ref(), pr_updated_event(&ws)).await;
+                    self.maybe_emit_display_status_changed(&workspace_id).await;
                 }
-                ws.updated_at = now_iso();
-                if let Ok(branch) = self.store.update_workspace(&ws).await {
-                    ws.branch = branch;
+                if is_active {
+                    self.ac_move_stage(&workspace_id, "pull_request", "merged")
+                        .await;
                 }
-                publish_event(self.event_bus.as_ref(), pr_updated_event(&ws)).await;
-                self.maybe_emit_display_status_changed(&workspace_id).await;
-                self.ac_move_stage(&workspace_id, "pull_request", "merged")
-                    .await;
                 let step = accept_changes::step(
                     "merge",
                     "Merge PR",
@@ -40678,6 +41050,7 @@ async fn record_agent_file_mutation(
     store: &Store,
     workspace_id: &WorkspaceId,
     agent: &AgentId,
+    configured_default: Option<&str>,
     root: &str,
     path: &str,
     fallback_status: &str,
@@ -40767,6 +41140,7 @@ async fn record_agent_file_mutation(
         store,
         workspace_id,
         Some(agent.as_str()),
+        configured_default,
         lines_added,
         lines_deleted,
     )
@@ -40863,7 +41237,9 @@ mod settings_store_tests;
 mod tracked_changes_sweep;
 
 // Integrations & Ops modules (§19).
+pub mod attachment_idempotency_sweep;
 pub mod token_usage;
+pub mod token_usage_scan;
 pub(crate) mod usage_rate;
 pub(crate) mod usage_semantics;
 pub(crate) mod usage_stats;
@@ -42307,20 +42683,27 @@ impl Services {
             // The archive retired the workspace's home: its machine gets
             // the stop now (or after its next bind).
             this.home_setups.forget(&id);
-            fence
-                .guard_writes(this.ports.remote_launch().send_home_stops(&this, &id))
+            // From here on the archive is committed: its cleanup guards the
+            // archive fence only, not the caller's leases (the auto-archive
+            // job's lease), so a caller that loses its lease now cannot
+            // leave the archive half-finished. The detached tail below
+            // likewise inherits none.
+            intent_store::LeaseWriteGuards::default()
+                .scope(fence.guard_writes(this.ports.remote_launch().send_home_stops(&this, &id)))
                 .await;
             if automatic {
-                match fence
-                    .guard_writes(
-                        this.ports
-                            .runtime()
-                            .cancel_script_monitors_deferring_redelivery(
-                                &this,
-                                &id,
-                                None,
-                                "workspace-archived",
-                            ),
+                match intent_store::LeaseWriteGuards::default()
+                    .scope(
+                        fence.guard_writes(
+                            this.ports
+                                .runtime()
+                                .cancel_script_monitors_deferring_redelivery(
+                                    &this,
+                                    &id,
+                                    None,
+                                    "workspace-archived",
+                                ),
+                        ),
                     )
                     .await
                 {

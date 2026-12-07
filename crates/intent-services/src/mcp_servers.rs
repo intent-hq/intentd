@@ -1034,6 +1034,7 @@ async fn spawn_stdio(config: &Value) -> Result<(Child, Option<u32>, Connection, 
         .unwrap_or_default();
     let mut cmd = Command::new(command);
     cmd.args(&args);
+    cmd.env_remove(intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV);
     if let Some(env) = config.get("env").and_then(Value::as_object) {
         for (k, v) in env {
             let val = match v {

@@ -14,7 +14,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use intent_core::tenant_fence::SelfFence;
-use intent_services::retention::TenantSweepTiming;
+use intent_services::attachment_idempotency_sweep::AttachmentIdempotencySweepJob;
+use intent_services::auto_archive::AutoArchiveJob;
+use intent_services::jobs::JobHandler;
+use intent_services::retention::{EventRetentionJob, IdempotencyReapJob, TenantSweepTiming};
+use intent_services::token_usage_scan::TokenUsageScanJob;
 use intent_services::Services;
 use tokio::task::{AbortHandle, JoinHandle};
 
@@ -40,19 +44,22 @@ pub trait Admission {
 
 /// How many loops [`start_background`] keeps in [`Background`] when both
 /// admissions allow them.
-pub const LOOPS: usize = 13;
+pub const LOOPS: usize = 12;
 
 /// How many of them are the backend's own upkeep (`startup_work`), started
 /// in node mode too.
 pub const UPKEEP_LOOPS: usize = 1;
 
-/// The store sweeps a [`TenantRuntime`] adds to [`start_background`]'s
-/// loops ([`start_store_sweeps`]): event retention and the idempotency
-/// reaper. The desktop daemon starts its own from `intentd` main.
-pub const STORE_SWEEP_LOOPS: usize = 2;
+/// The job runner a [`TenantRuntime`] adds to [`start_background`]'s loops
+/// ([`start_job_runner`]). It runs the tenant's store sweeps (event
+/// retention and the idempotency reaper) and the [`shared_jobs`] as jobs.
+/// The desktop daemon runs the shared jobs on a runner of its own
+/// ([`start_daemon_job_runner`]) and its own sweep loops from `intentd`
+/// main.
+pub const JOB_RUNNER_LOOPS: usize = 1;
 
 /// How many loops a [`TenantRuntime`] keeps when both admissions allow them.
-pub const TENANT_LOOPS: usize = LOOPS + STORE_SWEEP_LOOPS;
+pub const TENANT_LOOPS: usize = LOOPS + JOB_RUNNER_LOOPS;
 
 /// Restore the registries a restart left in the store, before any listener
 /// serves: event subscriptions, scripts, background hooks and PR monitors
@@ -90,6 +97,17 @@ pub async fn restore_registries(
             Ok(0) => {}
             Ok(loaded) => tracing::info!(loaded, "hydrated persisted script definitions"),
             Err(e) => tracing::warn!(error = %e, "script registry hydration failed"),
+        }
+    }
+
+    // Load persisted per-agent context usage (intent-hq/intent#10787) so
+    // `contextUsage`, its cache expiry and `compactable` survive a restart.
+    // Best-effort: the next provider report refills an agent's entry.
+    if orchestration.allowed() {
+        match services.hydrate_context_usages().await {
+            Ok(0) => {}
+            Ok(loaded) => tracing::info!(loaded, "hydrated persisted agent context usage"),
+            Err(e) => tracing::warn!(error = %e, "agent context usage hydration failed"),
         }
     }
 
@@ -141,7 +159,6 @@ pub fn start_background(
     // A replica starts no sweep or loop: the lease holder runs them.
     if services.refuse_owner_start("start_background") {
         return Background {
-            attachment_retention: intent_core::spawn_daemon(async {}),
             sweeps: Vec::new(),
             loops: Vec::new(),
         };
@@ -206,16 +223,6 @@ pub fn start_background(
             services_remote_resume.resume_exposed_machines().await;
         })
     }));
-    // Sweep expired attachment idempotency-key bindings (7-day retention,
-    // intent-hq/intent#4691); also swept lazily by keyed placements/begins.
-    let services_idempotency_sweep = services.clone();
-    let attachment_retention = startup_work.spawn(|| {
-        intent_core::spawn_daemon(async move {
-            services_idempotency_sweep
-                .sweep_expired_attachment_idempotency_keys()
-                .await;
-        })
-    });
     // Background PR refresh (§7.6): periodically re-fetch linked PRs (and
     // discover/link PRs for workspaces without one), persist any change, and
     // emit `pr:*` events so clients update without polling.
@@ -238,12 +245,6 @@ pub fn start_background(
     // the PR has been quiet for the debounce window. Safe when source control
     // is unconfigured (the tick logs and returns). Aborted on clean shutdown.
     let pr_monitor_loop = orchestration.spawn(|| services.spawn_pr_monitor_loop());
-    // Daemon-internal token-usage scan (§5.23/§19.1): every 300s, re-tally each
-    // workspace's per-agent/per-model token usage, persist the durable
-    // `tokenUsage` field, and emit `workspace:tokenUsage-changed` on deltas.
-    // There is no scan RPC. Aborted on clean shutdown.
-    let token_usage_scan = orchestration
-        .spawn(|| services.spawn_token_usage_scan_loop(std::time::Duration::from_secs(300)));
     // Completion-delivery worker (AS-3): wake parents holding a
     // completion watch when their delegated child finishes. No-op-safe without
     // an event bus. Held for the process lifetime and aborted on clean shutdown.
@@ -281,19 +282,19 @@ pub fn start_background(
     // `workspace.purgeArchivedAfterDays` (read live; absent = off).
     // Aborted on clean shutdown.
     let auto_retire_loop = orchestration.spawn(|| services.spawn_auto_retire_loop());
-    // Automatic archive (PROTOCOL §5.1): shortly after startup and then
-    // hourly, archive workspaces idle longer than
-    // `workspace.autoArchiveIdleAfterDays` (read live; default 0 = off).
-    // Aborted on clean shutdown.
-    let auto_archive_loop = orchestration.spawn(|| services.spawn_auto_archive_loop());
+    // Automatic archive (PROTOCOL §5.1) runs as a job: see `shared_jobs`.
+    // Idle auto-compaction (PROTOCOL §5.5): every 30 s, compact a large idle
+    // agent shortly before its prompt cache expires when
+    // `agents.autoCompactEnabled` is on (read live). Started after the
+    // context-usage hydration, so agents already in their window are
+    // considered. Aborted on clean shutdown.
+    let auto_compact_loop = orchestration.spawn(|| services.spawn_auto_compact_loop());
     let execution_context_loop = startup_work.spawn(|| services.spawn_execution_context_loop());
     Background {
-        attachment_retention,
         sweeps,
         loops: vec![
             pr_refresh,
             pr_monitor_loop,
-            token_usage_scan,
             completion_delivery,
             auto_commit_loop,
             push_publisher,
@@ -302,49 +303,106 @@ pub fn start_background(
             tracked_changes_sweep,
             script_output_sweep,
             auto_retire_loop,
-            auto_archive_loop,
+            auto_compact_loop,
             execution_context_loop,
         ],
     }
 }
 
-/// Start the tenant's store sweeps under `startup_work` (backend upkeep):
-/// the event retention loop and the idempotency reaper loop
-/// (`intent_services::retention`), on `services`' store and settings.
-/// Only a [`TenantRuntime`] starts them; the desktop daemon runs its own
-/// from `intentd` main (with `SQLite` pool maintenance), so
-/// [`start_background`] leaves them out.
+/// The jobs both daemons run, the desktop daemon on its own runner
+/// ([`start_daemon_job_runner`]) and each orchestrator tenant on its tenant
+/// runner ([`start_job_runner`]), on `timing`. Both runners start only
+/// when `startup_work` admits.
+/// - The attachment idempotency sweep ([`AttachmentIdempotencySweepJob`],
+///   daily by default): backend upkeep, as the boot sweep it replaces was,
+///   so node mode runs it too.
+/// - The token-usage scan ([`TokenUsageScanJob`], every 300 s by default;
+///   there is no scan RPC) and the auto-archive sweep ([`AutoArchiveJob`],
+///   hourly by default, reading `workspace.autoArchiveIdleAfterDays` live):
+///   orchestration work, as their loops were, so none when `orchestration`
+///   refuses (node mode).
 #[must_use]
-pub fn start_store_sweeps(
+pub fn shared_jobs(
+    orchestration: &impl Admission,
+    timing: &TenantSweepTiming,
+) -> Vec<Arc<dyn JobHandler>> {
+    let mut jobs: Vec<Arc<dyn JobHandler>> = vec![Arc::new(AttachmentIdempotencySweepJob::new(
+        timing.attachment_sweep_interval,
+        timing.attachment_sweep_start_delay,
+    ))];
+    if orchestration.allowed() {
+        jobs.push(Arc::new(TokenUsageScanJob::new(
+            timing.token_usage_scan_interval,
+        )));
+        jobs.push(Arc::new(AutoArchiveJob::new(
+            timing.auto_archive_interval,
+            timing.auto_archive_start_delay,
+        )));
+    }
+    jobs
+}
+
+/// Start the tenant's job runner under `startup_work` (backend upkeep),
+/// with the store sweeps as its jobs: event retention
+/// ([`intent_services::retention::EventRetentionJob`]) and the idempotency
+/// reaper ([`intent_services::retention::IdempotencyReapJob`]), plus the
+/// [`shared_jobs`] that `orchestration` admits, on `timing`. Only a
+/// [`TenantRuntime`] starts it; the desktop daemon runs the shared jobs on
+/// [`start_daemon_job_runner`] and its own sweep loops from `intentd` main
+/// (with `SQLite` pool maintenance). `None` when `startup_work` refuses
+/// (nothing is counted), and on a replica, which runs no jobs
+/// ([`Services::spawn_job_runner`] refuses there and counts the refusal).
+///
+/// Five periodic jobs share the tenant's job cap
+/// ([`JobLimits::tenant_cap`](intent_services::jobs::JobLimits), 2): each
+/// job is single-flight under its own lease, so no job can hold both
+/// places, and the earliest due job takes the next free place: a long run
+/// delays the others, it cannot starve them. The long ones are the scan
+/// and the auto-archive sweep (a git check per idle workspace); while both
+/// run, the three short sweeps wait for the first to end.
+#[must_use]
+pub fn start_job_runner(
     services: &Services,
     startup_work: &impl Admission,
+    orchestration: &impl Admission,
     timing: TenantSweepTiming,
-) -> Vec<JoinHandle<()>> {
-    // The lease holder runs the tenant's store sweeps, never a replica.
-    if services.refuse_owner_start("start_store_sweeps") {
-        return Vec::new();
+) -> Option<JoinHandle<()>> {
+    if !startup_work.allowed() {
+        return None;
     }
-    let retention_store = services.store().clone();
-    let settings = services.settings_registry();
-    let reap_store = services.store().clone();
-    vec![
-        startup_work.spawn(|| {
-            intent_services::retention::spawn_tenant_retention_loop(
-                retention_store,
-                settings,
-                timing,
-            )
-        }),
-        startup_work
-            .spawn(|| intent_services::retention::spawn_tenant_reap_loop(reap_store, timing)),
-    ]
+    let mut handlers: Vec<Arc<dyn JobHandler>> = vec![
+        Arc::new(EventRetentionJob::new(timing)),
+        Arc::new(IdempotencyReapJob::new(timing)),
+    ];
+    handlers.extend(shared_jobs(orchestration, &timing));
+    // The two-process job tests' `test.block` kind; none in a production
+    // build (intent-services without `test-hooks`).
+    handlers.extend(intent_services::jobs::test_handlers_from_env());
+    services.spawn_job_runner(handlers, timing.limits)
+}
+
+/// Start the desktop daemon's job runner with the [`shared_jobs`], on
+/// `timing`'s job timings and limits, as an orchestrator tenant runs them
+/// (one code path; the daemon reads no switch for it). The runner ends when
+/// the daemon's drain closes the settings task group; hold it in a
+/// [`JobRunnerSlot`] and stop it ([`JobRunnerSlot::stop`]) before the
+/// loops. `None` when `startup_work` refuses. In node mode
+/// (`orchestration` refused) it runs only the attachment sweep.
+#[must_use]
+pub fn start_daemon_job_runner(
+    services: &Services,
+    startup_work: &impl Admission,
+    orchestration: &impl Admission,
+    timing: TenantSweepTiming,
+) -> Option<JoinHandle<()>> {
+    if !startup_work.allowed() {
+        return None;
+    }
+    services.spawn_job_runner(shared_jobs(orchestration, &timing), timing.limits)
 }
 
 /// The handles of what [`start_background`] started.
 pub struct Background {
-    /// The boot sweep of expired attachment idempotency keys: finite, and
-    /// joined before the store closes.
-    pub attachment_retention: JoinHandle<()>,
     /// The other startup sweeps (finite, except the hourly agent temp
     /// sweep): the daemon lets them run until the process ends; a tenant's
     /// self-fence cancels them.
@@ -363,11 +421,10 @@ impl Background {
             .count()
     }
 
-    /// Every handle: the sweeps, the attachment sweep and the loops.
+    /// Every handle: the sweeps and the loops.
     #[must_use]
     pub fn into_tasks(self) -> Vec<JoinHandle<()>> {
         let mut tasks = self.sweeps;
-        tasks.push(self.attachment_retention);
         tasks.extend(self.loops);
         tasks
     }
@@ -477,6 +534,10 @@ pub struct TenantRuntime {
 #[derive(Clone, Default)]
 struct Loops {
     running: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    /// The job runner ([`start_job_runner`]), kept apart from the other
+    /// loops so a graceful stop can let it end on its own
+    /// ([`JobRunnerSlot::stop`]) before anything aborts it.
+    job_runner: JobRunnerSlot,
     /// Held while a stop joins the loops: a stop that overlaps it waits
     /// for the same joins.
     joining: Arc<tokio::sync::Mutex<()>>,
@@ -485,9 +546,116 @@ struct Loops {
 impl Loops {
     async fn stop(&self) {
         let _joining = self.joining.lock().await;
+        self.job_runner.abort().await;
         let loops = std::mem::take(&mut *lock(&self.running));
         for handle in loops {
             handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+/// The margin [`JobRunnerSlot`] adds to the runner's worst-case stop, for
+/// its own scheduling.
+const JOB_RUNNER_STOP_MARGIN: Duration = Duration::from_secs(1);
+
+/// How long [`JobRunnerSlot::stop`] waits for a runner on `limits`: its
+/// worst-case stop (the release of a lease a cut-short pass held, then its
+/// runs, each within [`JobLimits::stop_grace`]), plus a margin.
+///
+/// [`JobLimits::stop_grace`]: intent_services::jobs::JobLimits::stop_grace
+#[must_use]
+pub fn job_runner_stop_budget(limits: &intent_services::jobs::JobLimits) -> Duration {
+    limits
+        .stop_grace
+        .saturating_mul(2)
+        .saturating_add(JOB_RUNNER_STOP_MARGIN)
+}
+
+/// [`job_runner_stop_budget`] on the default limits, for budgets fixed at
+/// compile time (the orchestrator's drain budget).
+pub const DEFAULT_JOB_RUNNER_STOP_BUDGET: Duration = Duration::from_secs(
+    2 * intent_services::jobs::DEFAULT_STOP_GRACE.as_secs() + JOB_RUNNER_STOP_MARGIN.as_secs(),
+);
+
+/// A tenant's job runner ([`Services::spawn_job_runner`]) and its two
+/// stops: a graceful stop lets it end on its own ([`Self::stop`]), the
+/// self-fence aborts it ([`Self::abort`]). Neither waits on the other: an
+/// abort during a graceful stop's wait takes effect at once.
+#[derive(Clone, Default)]
+pub struct JobRunnerSlot {
+    handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+    abort: Arc<Mutex<Option<AbortHandle>>>,
+    budget: Duration,
+}
+
+impl JobRunnerSlot {
+    /// Hold `runner`, started on `limits` (`None`: no runner, both stops
+    /// do nothing).
+    #[must_use]
+    pub fn new(runner: Option<JoinHandle<()>>, limits: &intent_services::jobs::JobLimits) -> Self {
+        Self {
+            abort: Arc::new(Mutex::new(runner.as_ref().map(JoinHandle::abort_handle))),
+            handle: Arc::new(Mutex::new(runner)),
+            budget: job_runner_stop_budget(limits),
+        }
+    }
+
+    /// The runner's abort handle, while it has not been stopped.
+    #[must_use]
+    pub fn abort_handle(&self) -> Option<AbortHandle> {
+        lock(&self.abort).clone()
+    }
+
+    /// Stop the runner cooperatively: close `services`' settings task
+    /// group (the drain), then wait for the runner to end. It takes no more
+    /// jobs, tells its runs to stop and waits for them to release their job
+    /// leases, so the next owner (a replica that claims the tenant, or the
+    /// next start) takes those jobs at once. Past [`job_runner_stop_budget`]
+    /// the runner is aborted and its leases lapse after their TTL. A no-op
+    /// once it stopped.
+    pub fn stop(
+        &self,
+        services: &Services,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let services = services.clone();
+        let slot = self.clone();
+        async move {
+            services.begin_settings_shutdown();
+            slot.join().await;
+        }
+    }
+
+    /// Wait for the runner to end within the budget, then abort it.
+    async fn join(&self) {
+        // Taken out of the slot, so an abort meanwhile never waits on this
+        // join: it uses the abort handle.
+        let Some(mut handle) = lock(&self.handle).take() else {
+            return;
+        };
+        if tokio::time::timeout(self.budget, &mut handle)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                budget_ms = self.budget.as_millis(),
+                "the job runner did not stop in time; aborting it (its job leases lapse)"
+            );
+            handle.abort();
+            let _ = handle.await;
+        }
+        lock(&self.abort).take();
+    }
+
+    /// Abort the runner (the self-fence: the fence refuses its releases
+    /// anyway) and join it unless a graceful stop holds the join; a no-op
+    /// once it stopped.
+    pub async fn abort(&self) {
+        if let Some(abort) = lock(&self.abort).take() {
+            abort.abort();
+        }
+        let handle = lock(&self.handle).take();
+        if let Some(handle) = handle {
             let _ = handle.await;
         }
     }
@@ -577,8 +745,9 @@ impl TenantRuntime {
     /// and loop started here is cancelled, then the PTYs, the host
     /// commands and the agent manager are shut down).
     ///
-    /// Beyond [`start_background`] it runs the tenant's store sweeps
-    /// ([`start_store_sweeps`]) on their default timing.
+    /// Beyond [`start_background`] it runs the tenant's job runner, with
+    /// the store sweeps and the shared jobs ([`start_job_runner`]), on their
+    /// default timing.
     pub async fn start(
         services: &Services,
         data_dir: &Path,
@@ -597,7 +766,7 @@ impl TenantRuntime {
         .await
     }
 
-    /// [`Self::start`], with the store sweeps on `sweeps`' timing.
+    /// [`Self::start`], with the store sweep jobs on `sweeps`' timing.
     pub async fn start_with_sweeps(
         services: &Services,
         data_dir: &Path,
@@ -633,23 +802,27 @@ impl TenantRuntime {
         });
         restore_registries(services, startup_work, orchestration).await;
         let mut background = start_background(services, data_dir, startup_work, orchestration);
-        background
-            .loops
-            .extend(start_store_sweeps(services, startup_work, sweeps));
+        let job_runner = JobRunnerSlot::new(
+            start_job_runner(services, startup_work, orchestration, sweeps),
+            &sweeps.limits,
+        );
         let loops = background
             .loops
             .iter()
             .map(JoinHandle::abort_handle)
+            .chain(job_runner.abort_handle())
             .collect();
         // The loops stay with the runtime, so a graceful stop can end them
         // before it drains the store writers (`Self::stop_loops`).
         let running = Loops {
             running: Arc::new(Mutex::new(std::mem::take(&mut background.loops))),
+            job_runner,
             joining: Arc::default(),
         };
         let mut tasks: Vec<AbortHandle> = lock(&running.running)
             .iter()
             .map(JoinHandle::abort_handle)
+            .chain(running.job_runner.abort_handle())
             .collect();
         for task in background.into_tasks() {
             tasks.push(task.abort_handle());
@@ -687,6 +860,15 @@ impl TenantRuntime {
     pub fn stop_loops(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let running = self.running.clone();
         async move { running.stop().await }
+    }
+
+    /// Stop the job runner cooperatively ([`JobRunnerSlot::stop`]), as a
+    /// graceful stop does before [`Self::stop_loops`].
+    pub fn stop_job_runner(
+        &self,
+        services: &Services,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.running.job_runner.stop(services)
     }
 
     /// Reconcile the completion bookkeeping restored at start
@@ -763,6 +945,72 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    fn slot(runner: JoinHandle<()>, budget: Duration) -> JobRunnerSlot {
+        JobRunnerSlot {
+            abort: Arc::new(Mutex::new(Some(runner.abort_handle()))),
+            handle: Arc::new(Mutex::new(Some(runner))),
+            budget,
+        }
+    }
+
+    /// The self-fence's abort never waits behind a graceful stop's join:
+    /// while the stop waits on a runner that does not end, the loops' stop
+    /// aborts it at once, and the graceful stop then returns too.
+    #[tokio::test]
+    async fn the_fences_abort_does_not_wait_for_a_graceful_stop() {
+        let runner = tokio::spawn(std::future::pending::<()>());
+        let probe = runner.abort_handle();
+        let loops = Loops {
+            job_runner: slot(runner, Duration::from_secs(3600)),
+            ..Loops::default()
+        };
+        let graceful = tokio::spawn({
+            let slot = loops.job_runner.clone();
+            async move { slot.join().await }
+        });
+        // The graceful stop holds the join (taken out of the slot).
+        while lock(&loops.job_runner.handle).is_some() {
+            tokio::task::yield_now().await;
+        }
+        // Returns without waiting for the graceful stop's hour-long budget:
+        // a regression fails here instead of hanging.
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            loops.stop(),
+        )
+        .await
+        .expect("the fence's stop does not wait for the graceful join");
+        graceful
+            .await
+            .expect("the graceful stop returns once aborted");
+        assert!(probe.is_finished(), "the fence aborted the runner");
+    }
+
+    /// Past its budget the runner is aborted (its job leases lapse), so a
+    /// stuck runner cannot hold up the drain.
+    #[tokio::test]
+    async fn a_job_runner_past_its_budget_is_aborted() {
+        let runner = tokio::spawn(std::future::pending::<()>());
+        let probe = runner.abort_handle();
+        slot(runner, Duration::from_millis(10)).join().await;
+        assert!(probe.is_finished(), "the runner was aborted");
+    }
+
+    /// The budget covers the runner's worst case: a pending lease release
+    /// and its runs, each within the stop grace.
+    #[test]
+    fn the_stop_budget_covers_two_stop_graces() {
+        let limits = intent_services::jobs::JobLimits::default();
+        assert_eq!(
+            job_runner_stop_budget(&limits),
+            limits.stop_grace * 2 + JOB_RUNNER_STOP_MARGIN
+        );
+        assert_eq!(
+            job_runner_stop_budget(&limits),
+            DEFAULT_JOB_RUNNER_STOP_BUDGET
+        );
+    }
 
     /// The fence's drain tells the reconcile to stop and waits until it
     /// has: an operation it already admitted finishes first.

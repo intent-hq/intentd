@@ -66,6 +66,7 @@ pub(crate) mod v3_18;
 pub(crate) mod v3_19;
 pub(crate) mod v3_20;
 pub(crate) mod v3_21;
+pub(crate) mod v3_22;
 pub(crate) mod v3_3;
 pub(crate) mod v3_4;
 pub(crate) mod v3_5;
@@ -163,6 +164,10 @@ pub(crate) struct ChildSettlementParams<'a> {
     pub attention: Option<(&'a str, &'a str)>,
     /// Suspected stall (monorepo#1016): `(task_title, task_status)`.
     pub stall: Option<(&'a str, &'a str)>,
+    /// Background jobs `(asyncTaskId, name)` the child left running with
+    /// nothing set to wake it, even after a reminder (the idle's
+    /// `unwatchedBackgroundJobs`). Empty on every other settlement.
+    pub unwatched_background_jobs: Vec<(&'a str, Option<&'a str>)>,
     /// intent-hq/monorepo#4026: the settling report was already delivered to
     /// this recipient by a report-time wake (same report identity, wake left
     /// the queue). The terminal completion wake then renders a short
@@ -237,6 +242,14 @@ pub(crate) trait Harness: Send + Sync {
     /// [`latest`], so pinned sessions still receive it.
     fn lineage_note(&self, parent_id: &str, parent_title: &str) -> Option<String> {
         let _ = (parent_id, parent_title);
+        None
+    }
+    /// Reminder turn for a delegated agent that ended its turn while
+    /// background jobs `(asyncTaskId, name)` still run and nothing is set to
+    /// wake it. `None` on harnesses older than 3.17; the daemon renders it
+    /// with [`latest`].
+    fn background_job_reminder(&self, jobs: &[(&str, Option<&str>)]) -> Option<String> {
+        let _ = jobs;
         None
     }
     /// `[System: workspace setup is still running …]` notice for a turn that
@@ -751,6 +764,7 @@ static REGISTRY: &[&HarnessEntry] = &[
     &v3_19::ENTRY,
     &v3_20::ENTRY,
     &v3_21::ENTRY,
+    &v3_22::ENTRY,
 ];
 
 /// The registry row for [`LATEST_VERSION`]. A unit test pins that the row

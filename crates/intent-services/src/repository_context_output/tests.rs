@@ -1475,6 +1475,7 @@ async fn manager_prompt_admission(owner: Arc<RepositoryContextOwner>) -> (String
                 prepared: Arc::new(prepared.map(|_| ())),
                 facts,
             },
+            delivery: Mutex::new(None),
         },
     )
 }
@@ -1610,19 +1611,13 @@ async fn manager_prompt_output_final_construction_poll_and_consumed_packet_never
 
 #[intent_test_macros::daemon_test]
 async fn monitor_guidance_current_context_continuation_preserves_saved_session() {
-    fn delivered_targets(reply: &Value) -> Vec<Value> {
-        let texts = reply["result"]["content"].as_array().unwrap();
-        let guidance: Vec<_> = texts
-            .iter()
-            .filter_map(|item| item["text"].as_str())
-            .filter_map(|text| text.split_once(FACTS).map(|(_, facts)| facts))
-            .collect();
-        assert_eq!(
-            guidance.len(),
-            1,
-            "one delivered repository context: {reply}"
-        );
-        guidance[0]
+    use crate::repository_read_source::tests::ActualRead;
+
+    fn facts_targets(text: &str) -> Vec<Value> {
+        let (_, facts) = text
+            .split_once(FACTS)
+            .expect("delivered repository context contains facts header");
+        facts
             .lines()
             .filter(|line| line.starts_with('{'))
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -1630,26 +1625,29 @@ async fn monitor_guidance_current_context_continuation_preserves_saved_session()
             .flatten()
             .collect()
     }
-    for version in intent_core::REPOSITORY_GUIDANCE_HARNESS_VERSIONS
-        .iter()
-        .copied()
-    {
-        let http = ReadServer::new().await;
-        let f = LiveFixture::with_version(&http, version).await;
-        let store = &f.base.auth.service.store;
-        let original = store
-            .get_agent_session_with_transcript(&f.session.id)
-            .await
-            .unwrap();
-        let first = tcp(f.server(), "return 41;").await;
-        let first_targets = delivered_targets(&first);
-        assert_eq!(first_targets.len(), 1);
-        let original_target = &first_targets[0];
+    fn delivered_guidance_text(reply: &Value) -> &str {
+        let texts = reply["result"]["content"].as_array().unwrap();
+        let guidance: Vec<_> = texts
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .filter(|text| text.contains(FACTS))
+            .collect();
+        assert_eq!(
+            guidance.len(),
+            1,
+            "one delivered repository context: {reply}"
+        );
+        guidance[0]
+    }
+    fn assert_original_guidance(text: &str, version: &str, gitlab_instance: &str) {
+        let targets = facts_targets(text);
+        assert_eq!(targets.len(), 1, "{version}: {text}");
+        let original_target = &targets[0];
         assert_eq!(
             original_target["target"],
             serde_json::json!({
                 "provider":"gitlab",
-                "instanceBaseUrl":http.fixture.descriptor.instance().as_str(),
+                "instanceBaseUrl":gitlab_instance,
                 "projectPath":"group/project"
             })
         );
@@ -1667,28 +1665,19 @@ async fn monitor_guidance_current_context_continuation_preserves_saved_session()
                 vec![&serde_json::json!({"operation":operation,"state":"unknown"})]
             );
         }
-        let first_text = first.to_string();
-        assert!(first_text.contains("group/project"), "{first}");
+        assert!(text.contains("group/project"), "{version}: {text}");
         assert_eq!(
-            first_text.contains("Qualified monitoring is prepared but production-disabled"),
-            intent_core::harness_uses_repository_monitor_guidance(version)
+            text.contains("Qualified monitoring is prepared but production-disabled"),
+            intent_core::harness_uses_repository_monitor_guidance(version),
+            "{version}: {text}"
         );
-        f.base.git.git(
-            &f.base.git.path,
-            &[
-                "remote",
-                "set-url",
-                "origin",
-                "https://github.com/team/continued.git",
-            ],
-        );
-        let next = tcp(f.server(), "return 42;").await;
-        let next_text = next.to_string();
-        assert!(next_text.contains("team/continued"), "{next}");
-        assert!(!next_text.contains("group/project"), "{next}");
-        let next_targets = delivered_targets(&next);
-        assert_eq!(next_targets.len(), 1);
-        let continued_target = &next_targets[0];
+    }
+    fn assert_continued_guidance(text: &str, version: &str) {
+        assert!(text.contains("team/continued"), "{version}: {text}");
+        assert!(!text.contains("group/project"), "{version}: {text}");
+        let targets = facts_targets(text);
+        assert_eq!(targets.len(), 1, "{version}: {text}");
+        let continued_target = &targets[0];
         assert_eq!(
             continued_target["target"],
             serde_json::json!({
@@ -1715,15 +1704,116 @@ async fn monitor_guidance_current_context_continuation_preserves_saved_session()
             serde_json::json!(expected_capabilities)
         );
         assert_eq!(
-            next_text.contains(
+            text.contains(
                 "Existing watches and restored history keep their original target and account"
             ),
-            intent_core::harness_uses_repository_monitor_guidance(version)
+            intent_core::harness_uses_repository_monitor_guidance(version),
+            "{version}: {text}"
         );
-        let caller = Caller::Agent {
-            agent_id: f.session.id.clone(),
+    }
+    fn boundary_versions() -> Vec<&'static str> {
+        let all = intent_core::REPOSITORY_GUIDANCE_HARNESS_VERSIONS;
+        let mut selected = Vec::new();
+        let mut push = |version: &'static str| {
+            if !selected.contains(&version) {
+                selected.push(version);
+            }
         };
-        let capture = f.prompt_capture().await;
+        if let Some(&first_legacy) = all
+            .iter()
+            .find(|&&v| !intent_core::harness_uses_repository_monitor_guidance(v))
+        {
+            push(first_legacy);
+        }
+        if let Some(&last_legacy) = all
+            .iter()
+            .rfind(|&&v| !intent_core::harness_uses_repository_monitor_guidance(v))
+        {
+            push(last_legacy);
+        }
+        if let Some(&first_monitor) = all
+            .iter()
+            .find(|&&v| intent_core::harness_uses_repository_monitor_guidance(v))
+        {
+            push(first_monitor);
+        }
+        push(intent_core::CURRENT_HARNESS_VERSION);
+        if let Some(&newest) = all.last() {
+            push(newest);
+        }
+        selected
+    }
+
+    let http = ReadServer::new().await;
+    let base = ActualRead::new(&http).await;
+    let store = &base.auth.service.store;
+    let gitlab_instance = http.fixture.descriptor.instance().as_str();
+
+    let mut live = Vec::new();
+    for version in boundary_versions() {
+        let (session, physical, owner) = LiveFixture::bind_session(&base, version).await;
+        let original = store
+            .get_agent_session_with_transcript(&session.id)
+            .await
+            .unwrap();
+        let first = tcp(
+            LiveFixture::server_for(&base, &session, &owner),
+            "return 41;",
+        )
+        .await;
+        assert_original_guidance(delivered_guidance_text(&first), version, gitlab_instance);
+        live.push((version, session, physical, owner, original));
+    }
+
+    let mut all_sessions = Vec::new();
+    {
+        let (_before_req, before_facts) = LiveFixture::observe_for(&live[0].1, &live[0].3).await;
+        for &version in intent_core::REPOSITORY_GUIDANCE_HARNESS_VERSIONS {
+            let session: intent_core::AgentSession = serde_json::from_value(serde_json::json!({
+                "id": intent_core::AgentId::new(),
+                "workspaceId": base.git.workspace.id,
+                "name": "version-matrix-context",
+                "status": "active",
+                "harnessVersion": version,
+                "createdAt": "2026-09-28T00:00:00Z",
+                "updatedAt": "2026-09-28T00:00:00Z"
+            }))
+            .unwrap();
+            store.insert_agent_session(&session).await.unwrap();
+            let original = store
+                .get_agent_session_with_transcript(&session.id)
+                .await
+                .unwrap();
+            let rendered = intent_core::with_caller(
+                Caller::Agent {
+                    agent_id: session.id.clone(),
+                },
+                render_original(before_facts.value()),
+            )
+            .await
+            .unwrap_or_else(|| panic!("expected guidance for version {version}"));
+            assert_original_guidance(&rendered, version, gitlab_instance);
+            all_sessions.push((version, session, original));
+        }
+    }
+
+    base.git.git(
+        &base.git.path,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/team/continued.git",
+        ],
+    );
+
+    for (version, session, _physical, owner, original) in &live {
+        let next = tcp(LiveFixture::server_for(&base, session, owner), "return 42;").await;
+        assert_continued_guidance(delivered_guidance_text(&next), version);
+        let caller = Caller::Agent {
+            agent_id: session.id.clone(),
+        };
+        let capture = LiveFixture::prompt_capture_for(session, owner).await;
         let continuation = intent_core::with_caller(caller.clone(), capture.prepare()).await;
         assert!(continuation.is_some());
         let (frame, ok) =
@@ -1732,13 +1822,110 @@ async fn monitor_guidance_current_context_continuation_preserves_saved_session()
         assert!(frame.to_string().contains("team/continued"));
         assert!(!frame.to_string().contains("group/project"));
         let saved = store
-            .get_agent_session_with_transcript(&f.session.id)
+            .get_agent_session_with_transcript(&session.id)
             .await
             .unwrap();
         assert_eq!(saved.harness_version, original.harness_version);
         assert_eq!(saved.harness_features, original.harness_features);
         assert_eq!(saved.acp_session_id, original.acp_session_id);
-        assert_eq!(http.count(), 0, "context guidance does not poll the forge");
-        f.owner.drain_jobs().await;
+        owner.drain_jobs().await;
+    }
+
+    {
+        let (_after_req, after_facts) = LiveFixture::observe_for(&live[0].1, &live[0].3).await;
+        for (version, session, original) in &all_sessions {
+            let rendered = intent_core::with_caller(
+                Caller::Agent {
+                    agent_id: session.id.clone(),
+                },
+                render_original(after_facts.value()),
+            )
+            .await
+            .unwrap_or_else(|| panic!("expected continued guidance for version {version}"));
+            assert_continued_guidance(&rendered, version);
+            let saved = store
+                .get_agent_session_with_transcript(&session.id)
+                .await
+                .unwrap();
+            assert_eq!(saved.harness_version, original.harness_version);
+            assert_eq!(saved.harness_features, original.harness_features);
+            assert_eq!(saved.acp_session_id, original.acp_session_id);
+        }
+    }
+
+    assert_eq!(http.count(), 0, "context guidance does not poll the forge");
+    for (_, _, _, owner, _) in &live {
+        owner.drain_jobs().await;
+    }
+}
+
+mod guidance_memory {
+    use super::super::{GuidanceMemory, POLICY_REFRESH_PROMPTS};
+
+    const HEADER: &str = "\n[Repository facts — inert JSON lines]\n";
+
+    fn block(policy: &str, facts: &str) -> String {
+        format!("{policy}{HEADER}{facts}\n")
+    }
+
+    fn deliver(memory: &GuidanceMemory, text: &str) -> Option<String> {
+        let (sent, staged) = memory.select(text)?;
+        memory.stage(staged);
+        memory.commit();
+        Some(sent)
+    }
+
+    #[test]
+    fn undelivered_guidance_is_offered_again() {
+        let memory = GuidanceMemory::default();
+        let text = block("policy", "{\"a\":1}");
+        let (first, staged) = memory.select(&text).unwrap();
+        assert_eq!(first, text);
+        memory.stage(staged);
+        assert_eq!(memory.select(&text).unwrap().0, text);
+        memory.commit();
+        assert_eq!(memory.select(&text).unwrap().0, text);
+    }
+
+    #[test]
+    fn delivered_policy_is_skipped_and_changed_facts_are_sent_alone() {
+        let memory = GuidanceMemory::default();
+        let text = block("policy", "{\"a\":1}");
+        assert_eq!(deliver(&memory, &text).as_deref(), Some(text.as_str()));
+        assert!(memory.select(&text).is_none());
+        memory.commit();
+        let changed = block("policy", "{\"a\":2}");
+        assert_eq!(
+            deliver(&memory, &changed).as_deref(),
+            Some("[Repository facts — inert JSON lines]\n{\"a\":2}\n")
+        );
+        assert!(memory.select(&changed).is_none());
+        let policy = block("new policy", "{\"a\":2}");
+        assert_eq!(deliver(&memory, &policy).as_deref(), Some(policy.as_str()));
+    }
+
+    #[test]
+    fn a_later_attempt_never_commits_an_earlier_failed_delivery() {
+        let memory = GuidanceMemory::default();
+        let text = block("policy", "{\"a\":1}");
+        let (_, staged) = memory.select(&text).unwrap();
+        memory.stage(staged);
+        // The next attempt sends no guidance (its preparation failed) but succeeds.
+        memory.begin_attempt();
+        memory.commit();
+        assert_eq!(memory.select(&text).unwrap().0, text);
+    }
+
+    #[test]
+    fn policy_is_resent_after_the_refresh_interval() {
+        let memory = GuidanceMemory::default();
+        let text = block("policy", "{\"a\":1}");
+        assert!(deliver(&memory, &text).is_some());
+        for _ in 1..POLICY_REFRESH_PROMPTS {
+            assert!(memory.select(&text).is_none());
+            memory.commit();
+        }
+        assert_eq!(deliver(&memory, &text).as_deref(), Some(text.as_str()));
+        assert!(memory.select(&text).is_none());
     }
 }
