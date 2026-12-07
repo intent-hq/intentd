@@ -208,6 +208,7 @@ impl Services {
             .walk_machine_order(
                 &provider,
                 &intent_core::placement::AgentPlacement::default(),
+                false,
                 |placement| {
                     let provider = provider.clone();
                     let model = model.clone();

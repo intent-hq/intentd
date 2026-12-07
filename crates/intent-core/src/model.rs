@@ -4292,7 +4292,7 @@ pub fn lift_from_principal_id(metadata: Option<&serde_json::Value>) -> Option<Pr
 /// doctrine text or feature defaults change materially; existing sessions keep their stamped version
 /// for life (no upgrade/migration path). Pre-feature rows backfill to "1.0"
 /// (migration 0096).
-pub const CURRENT_HARNESS_VERSION: &str = "3.21";
+pub const CURRENT_HARNESS_VERSION: &str = "3.22";
 
 /// A harness experiment while it is built: registered and admitted
 /// like a released one, but stamped only through the eval-only override
@@ -4337,7 +4337,7 @@ const fn version_is_newer(a: &str, b: &str) -> bool {
 /// malformed or unknown stamps are never admitted.
 pub const REPOSITORY_GUIDANCE_HARNESS_VERSIONS: &[&str] = &[
     "3.0", "3.1", "3.2", "3.3", "3.4", "3.5", "3.6", "3.7", "3.8", "3.9", "3.10", "3.11", "3.12",
-    "3.13", "3.14", "3.15", "3.16", "3.17", "3.18", "3.19", "3.20", "3.21",
+    "3.13", "3.14", "3.15", "3.16", "3.17", "3.18", "3.19", "3.20", "3.21", "3.22",
 ];
 
 /// Harness versions that receive monitor-style repository guidance and the
@@ -4345,7 +4345,7 @@ pub const REPOSITORY_GUIDANCE_HARNESS_VERSIONS: &[&str] = &[
 /// of [`REPOSITORY_GUIDANCE_HARNESS_VERSIONS`] (checked at compile time).
 pub const REPOSITORY_MONITOR_GUIDANCE_HARNESS_VERSIONS: &[&str] = &[
     "3.2", "3.3", "3.4", "3.5", "3.6", "3.7", "3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14",
-    "3.15", "3.16", "3.17", "3.18", "3.19", "3.20", "3.21",
+    "3.15", "3.16", "3.17", "3.18", "3.19", "3.20", "3.21", "3.22",
 ];
 
 const fn const_str_eq(a: &str, b: &str) -> bool {
@@ -6012,6 +6012,9 @@ pub struct AgentCreateExtra {
     /// today's local launch. `null` is rejected rather than read as omitted.
     #[serde(deserialize_with = "crate::placement::present")]
     pub placement: Option<crate::placement::AgentPlacement>,
+    /// `isolated: true` (nodes.md "Isolated sub-agents"): the agent gets its
+    /// own checkout and is never placed in a shared one.
+    pub isolated: Option<bool>,
     /// Internal override for the created session's `nameExplicitlySet` flag.
     /// Not accepted from the wire (`#[serde(skip)]`): `agent_delegate_op`
     /// sets `Some(false)` so a delegated child keeps its task-derived name
@@ -6067,6 +6070,10 @@ pub struct AgentDelegateInput {
     /// rejected rather than read as omitted.
     #[serde(deserialize_with = "crate::placement::present")]
     pub placement: Option<crate::placement::AgentPlacement>,
+    /// `isolated: true` (nodes.md "Isolated sub-agents"): the delegated child gets its
+    /// own checkout and is never placed in a shared one. The
+    /// default of every batch task (an entry's own wins).
+    pub isolated: Option<bool>,
     /// Batch form (PROTOCOL §5.5): a list of tasks to classify and start
     /// together — each entry either a bare task-note id or a
     /// [`BatchTaskEntry::Options`] object carrying per-task
@@ -6142,6 +6149,9 @@ pub struct BatchTaskOptions {
     /// is rejected rather than read as omitted.
     #[serde(default, deserialize_with = "crate::placement::present")]
     pub placement: Option<crate::placement::AgentPlacement>,
+    /// This task's `isolated`, replacing the call's default.
+    #[serde(default)]
+    pub isolated: Option<bool>,
 }
 
 /// Optional `create.*` payload on [`AgentWakeOrCreateInput`] — the fields the
@@ -6173,6 +6183,8 @@ pub struct AgentWakeCreateOptions {
     /// created; an existing assigned agent keeps where it runs.
     #[serde(deserialize_with = "crate::placement::present")]
     pub placement: Option<crate::placement::AgentPlacement>,
+    /// `isolated`, used only when a new agent is created.
+    pub isolated: Option<bool>,
 }
 
 /// Wire input for `agent.wakeOrCreate` (PROTOCOL §5.5, widened by C1d-10a).

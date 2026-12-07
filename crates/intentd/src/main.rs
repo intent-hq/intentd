@@ -2738,6 +2738,12 @@ async fn cmd_serve_owned(
     // Node mode never starts a connector. Set before the pending-delete
     // sweep below, whose deletes send home and remote-agent final stops.
     services.configure_remote_machines(Some(tunnel::resolve_tailcat_bin()));
+    // A regular daemon gives isolated agents their own checkout on this
+    // computer through a local runner under its data dir (nodes.md "Local
+    // runners"); an orchestrator runs nothing here and a node has no machines.
+    if !services.node_mode() && !services.orchestrator_mode() {
+        services.configure_local_runner(&config.data_dir);
+    }
     // The hook that checks machines' git pushes into agent refs, installed
     // fresh under the data dir; without it every such push is refused.
     if let Err(error) = intent_git::node_git::configure_receive_hooks(&config.data_dir) {
@@ -3569,6 +3575,10 @@ async fn cmd_serve_owned(
     // candidates, then let manager.shutdown capture any admitted turns.
     let _ = startup_stop.send(true);
     mcp_hub.begin_background_shutdown();
+    {
+        use intent_app::remote::RemoteServicesExt as _;
+        services.stop_local_runner();
+    }
     // A config reload can restart a listener. Finish its admitted hook before
     // the final listener teardown, while request admission is already fenced.
     let _ = stop_config.send(());

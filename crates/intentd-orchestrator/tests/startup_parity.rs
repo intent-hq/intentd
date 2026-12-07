@@ -107,6 +107,16 @@ const STEPS: &[(&str, Step)] = &[
         Wired("configure_remote_machines"),
     ),
     ("tunnel::resolve_tailcat_bin", Wired("resolve_tailcat_bin")),
+    ("services.node_mode", Plumbing),
+    ("services.orchestrator_mode", Plumbing),
+    (
+        "services.configure_local_runner",
+        Refused("a local runner is a second intentd on a desktop's computer; an orchestrator runs no agents itself"),
+    ),
+    (
+        "services.stop_local_runner",
+        Refused("an orchestrator never configures a local runner, so it has none to stop"),
+    ),
     (
         "intent_git::node_git::configure_receive_hooks",
         Wired("configure_receive_hooks"),

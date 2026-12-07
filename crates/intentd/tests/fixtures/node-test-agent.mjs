@@ -244,6 +244,8 @@ function promptText(params) {
     .map((block) => block?.text ?? '')
     .join('')
     .replace(/<system>[\s\S]*?<\/system>/g, '')
+    // A local agent's first turn ends with the repository guidance block.
+    .replace(/\[Repository guidance — harness [^\]]*\][\s\S]*$/, '')
     .trim()
     // A message from another agent (a sub-agent's first prompt) carries a
     // header naming the sender; the behavior is the text after it.

@@ -459,6 +459,10 @@ fn sorted_platforms(platforms: impl IntoIterator<Item = AgentPlatform>) -> Vec<A
 pub const NO_AGENT_MACHINE_MESSAGE: &str =
     "Add a machine under Settings → Machines; agents on this backend only run on other machines.";
 
+/// The `no-isolated-place` message: no place gives an own checkout.
+pub const NO_ISOLATED_PLACE_MESSAGE: &str =
+    "No place can give this agent its own checkout. Add a machine or a cloud machine entry under Settings → Machines, or create it without isolated.";
+
 /// `placement-unavailable` `reason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -474,6 +478,9 @@ pub enum PlacementUnavailableReason {
     /// The ordered machine list has no row: an orchestrator with no
     /// machine or cloud entry added.
     NoAgentMachine,
+    /// An `isolated: true` create found no place that gives the agent its
+    /// own checkout (nodes.md "Isolated sub-agents").
+    NoIsolatedPlace,
 }
 
 impl PlacementUnavailableReason {
@@ -620,6 +627,7 @@ impl PlacementUnavailable {
                     format!("{name} revoked this backend's access")
                 }
                 PlacementUnavailableReason::NoAgentMachine => NO_AGENT_MACHINE_MESSAGE.to_owned(),
+                PlacementUnavailableReason::NoIsolatedPlace => NO_ISOLATED_PLACE_MESSAGE.to_owned(),
             };
         }
         let lead = match self.reason {
@@ -630,6 +638,9 @@ impl PlacementUnavailable {
             PlacementUnavailableReason::MachineRevoked => "No machine accepts this backend for",
             PlacementUnavailableReason::NoAgentMachine => {
                 return NO_AGENT_MACHINE_MESSAGE.to_owned()
+            }
+            PlacementUnavailableReason::NoIsolatedPlace => {
+                return NO_ISOLATED_PLACE_MESSAGE.to_owned()
             }
         };
         format!(
