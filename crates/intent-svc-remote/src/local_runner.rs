@@ -43,6 +43,10 @@ const START_WAIT: Duration = Duration::from_secs(60);
 const START_WAIT_ENV: &str = "INTENTD_LOCAL_RUNNER_WAIT_SECS";
 /// Longest wait for a runner asked to shut down before it is killed.
 const STOP_WAIT: Duration = Duration::from_secs(20);
+/// Longest wait of one create for a starting runner's report of its
+/// provider, so a create from an agent's script stays inside its 30 s call
+/// budget.
+const REPORT_WAIT: Duration = Duration::from_secs(20);
 /// How long a failed start is reported again instead of retried.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// The runner's socket in its folder.
@@ -78,9 +82,9 @@ pub(crate) struct LocalRunner {
     failed: std::sync::Mutex<Option<(Instant, String)>>,
     /// Set by [`LocalRunner::stop`]: no runner starts after it.
     stopping: std::sync::atomic::AtomicBool,
-    /// Whether the runner's first full report was waited for since this
-    /// backend started or last started it.
-    reported: std::sync::atomic::AtomicBool,
+    /// When this backend started the runner, or first found it starting:
+    /// for [`START_WAIT`] after, a create waits for its report.
+    started: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -151,6 +155,18 @@ impl LocalRunner {
         self.stopping.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn mark_started(&self) {
+        crate::lock(&self.started).get_or_insert_with(tokio::time::Instant::now);
+    }
+
+    /// Until when a create waits for the runner's report: within
+    /// [`START_WAIT`] of its start, at most [`REPORT_WAIT`] from now.
+    fn report_deadline(&self) -> Option<tokio::time::Instant> {
+        let started = (*crate::lock(&self.started))?;
+        let deadline = (started + start_wait()).min(tokio::time::Instant::now() + REPORT_WAIT);
+        (tokio::time::Instant::now() < deadline).then_some(deadline)
+    }
+
     fn recent_failure(&self) -> Option<String> {
         let failed = crate::lock(&self.failed);
         failed
@@ -161,14 +177,20 @@ impl LocalRunner {
 }
 
 /// Start the runner unless it answers, and pair it unless it is already one
-/// of this backend's machines (on its current port). Returns its machine
-/// id, or `None` where this backend has no runner (an orchestrator, a node).
+/// of this backend's machines (on its current port). For an agent of
+/// `provider` (a base id), a runner still starting is waited for until it
+/// reports that provider (see [`await_report`]). Returns its machine id, or
+/// `None` where this backend has no runner (an orchestrator, a node).
 ///
 /// # Errors
 ///
 /// `placement-unavailable` `machine-unreachable` naming the runner when it
 /// does not start or pair, so a walk tries the next row.
-pub(crate) async fn ensure(feature: &RemoteFeature, svc: &Services) -> Result<Option<String>> {
+pub(crate) async fn ensure(
+    feature: &RemoteFeature,
+    svc: &Services,
+    provider: Option<&str>,
+) -> Result<Option<String>> {
     let runner = &feature.local_runner;
     let Some(dir) = runner.dir() else {
         return Ok(None);
@@ -195,8 +217,14 @@ pub(crate) async fn ensure(feature: &RemoteFeature, svc: &Services) -> Result<Op
             // A runner that answers without a port is still starting, and
             // one whose socket accepts but did not answer is busy: a second
             // runner in its folder would only fight it.
-            Ok(_) => wait_listening(runner, &dir, deadline).await?,
-            Err(_) if socket_accepts(&dir) => wait_listening(runner, &dir, deadline).await?,
+            Ok(_) => {
+                runner.mark_started();
+                wait_listening(runner, &dir, deadline).await?
+            }
+            Err(_) if socket_accepts(&dir) => {
+                runner.mark_started();
+                wait_listening(runner, &dir, deadline).await?
+            }
             Err(_) => {
                 if feature.links_closed() || runner.stopping() {
                     return Err(Error::Internal("this backend is shutting down".into()));
@@ -210,9 +238,7 @@ pub(crate) async fn ensure(feature: &RemoteFeature, svc: &Services) -> Result<Op
                 }
                 prepare(&dir)?;
                 let spawned = spawn(&dir)?;
-                runner
-                    .reported
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                *crate::lock(&runner.started) = Some(tokio::time::Instant::now());
                 *crate::lock(&runner.child) = Some(spawned);
                 // A stop that ran meanwhile did not see this child.
                 if runner.stopping() {
@@ -225,11 +251,8 @@ pub(crate) async fn ensure(feature: &RemoteFeature, svc: &Services) -> Result<Op
             }
         };
         let node_id = pair(feature, svc, &dir, &status).await?;
-        if !runner.reported.load(std::sync::atomic::Ordering::SeqCst) {
-            await_full_report(feature, svc, &node_id, deadline).await;
-            runner
-                .reported
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let (Some(provider), Some(until)) = (provider, runner.report_deadline()) {
+            await_report(feature, svc, &node_id, provider, until.min(deadline)).await;
         }
         Ok(node_id)
     };
@@ -347,49 +370,52 @@ async fn wait_listening(
     }
 }
 
-/// Wait, until `deadline`, for the runner's first full report: until then it
-/// lists its providers without models (a real provider's sign-in probe and
-/// model listing can outlast a capabilities request), and placement would
-/// pass it over for the next row. One request starts that report; it is
-/// recorded when it lands, even after the request timed out. A report that
-/// does not settle in time is left to admission.
-async fn await_full_report(
+/// Wait, until `deadline`, for a starting runner to report `provider`:
+/// until its first full report it lists its providers without models (a
+/// real provider's sign-in probe and model listing can outlast a
+/// capabilities request), and placement would pass it over for the next
+/// row. One request starts that report; it is recorded when it lands, even
+/// after the request timed out. A report not in by then is left to
+/// admission.
+async fn await_report(
     feature: &RemoteFeature,
     svc: &Services,
     node_id: &str,
+    provider: &str,
     deadline: tokio::time::Instant,
 ) {
-    let Ok(node) = feature.node(svc, node_id).await else {
-        return;
-    };
-    // Its welcome report is recorded by the bind.
-    if !matches!(
-        tokio::time::timeout_at(deadline, node.connect()).await,
-        Ok(Ok(()))
-    ) {
-        return;
-    }
-    let settled = || async {
+    let reported = || async {
         svc.store()
             .get_exposed_machine(node_id)
             .await
             .ok()
             .flatten()
             .and_then(|row| row.capabilities)
-            .is_some_and(|report| full_report(&report))
+            .is_some_and(|report| reports(&report, provider))
     };
-    if settled().await {
+    if reported().await {
+        return;
+    }
+    let Ok(node) = feature.node(svc, node_id).await else {
+        return;
+    };
+    // The bind records the runner's welcome report.
+    if !matches!(
+        tokio::time::timeout_at(deadline, node.connect()).await,
+        Ok(Ok(()))
+    ) || reported().await
+    {
         return;
     }
     let _ = tokio::time::timeout_at(deadline, node.refresh_capabilities()).await;
     loop {
-        if settled().await {
+        if reported().await {
             return;
         }
         if tokio::time::Instant::now() >= deadline {
-            tracing::warn!(
-                "local runner: its providers' models were not reported within {}s",
-                start_wait().as_secs()
+            tracing::info!(
+                provider,
+                "local runner: still starting; its report of the provider is not in yet"
             );
             return;
         }
@@ -399,11 +425,13 @@ async fn await_full_report(
     }
 }
 
-/// A report past the runner's first look at its providers: it names them,
-/// and none waits for its model list.
-fn full_report(report: &intent_core::node_link::MachineCapabilities) -> bool {
-    !(report.providers.is_empty() && report.disabled_providers.is_empty())
-        && report.providers.iter().all(|provider| !provider.models_stale)
+/// Whether `report` says what the runner offers of `provider`: its model
+/// list, or (past the runner's first look at its providers) that it lacks it.
+fn reports(report: &intent_core::node_link::MachineCapabilities, provider: &str) -> bool {
+    match report.providers.iter().find(|listed| listed.id == provider) {
+        Some(listed) => !listed.models_stale,
+        None => !(report.providers.is_empty() && report.disabled_providers.is_empty()),
+    }
 }
 
 /// Make the runner one of this backend's machines, on the port it listens

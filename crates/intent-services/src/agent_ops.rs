@@ -7046,7 +7046,12 @@ impl Services {
             }
             // The backend's own place is the shared workspace checkout: an
             // isolated child runs on this computer's local runner instead.
-            return Ok(match self.ports.remote_launch().local_runner(self).await {
+            let runner = self
+                .ports
+                .remote_launch()
+                .local_runner(self, Self::base_provider(provider))
+                .await;
+            return Ok(match runner {
                 Ok(Some(node_id)) => ParentPlace::Machine {
                     placement: AgentPlacement {
                         target: Some(PlacementTarget::Remote),
@@ -7066,11 +7071,15 @@ impl Services {
         Ok(ParentPlace::None)
     }
 
+    /// The base id of `provider` (a base id or profile reference).
+    fn base_provider(provider: &str) -> &str {
+        crate::provider_profiles::parse_profile_ref(provider).map_or(provider, |(base, _)| base)
+    }
+
     /// Whether `provider` (a base id or profile reference) is switched off
     /// in this backend's own `providers.enabled`.
     fn local_provider_disabled(&self, provider: &str) -> bool {
-        let base = crate::provider_profiles::parse_profile_ref(provider)
-            .map_or(provider, |(base, _)| base);
+        let base = Self::base_provider(provider);
         let settings = self.effective_settings();
         provider_is_disabled(
             base,
@@ -7130,7 +7139,12 @@ impl Services {
                     if !host_matches || self.local_provider_disabled(provider) {
                         continue;
                     }
-                    match self.ports.remote_launch().local_runner(self).await {
+                    match self
+                        .ports
+                        .remote_launch()
+                        .local_runner(self, Self::base_provider(provider))
+                        .await
+                    {
                         Ok(Some(node_id)) => AgentPlacement {
                             target: Some(PlacementTarget::Remote),
                             node_id: Some(node_id),

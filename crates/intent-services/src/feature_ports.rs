@@ -1774,8 +1774,12 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
     /// # Errors
     ///
     /// A placement refusal when the runner does not start or pair.
-    fn local_runner<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<Option<String>>> {
-        let _ = svc;
+    fn local_runner<'a>(
+        &'a self,
+        svc: &'a Services,
+        provider: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        let _ = (svc, provider);
         Box::pin(async { Ok(None) })
     }
 

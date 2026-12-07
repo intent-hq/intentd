@@ -1060,12 +1060,19 @@ async fn an_isolated_create_waits_for_a_starting_runners_report() {
     let scratch = common::test_tempdir_in("/tmp", "itd-runwarm-");
     let repo = repo_with_commit(scratch.path());
     let head_dir = scratch.path().join("head");
-    // Longer than the backend's 10 s capabilities request; the runner
-    // inherits it.
+    let fixture = format!(
+        "{}/tests/fixtures/node-test-agent.mjs",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    // The delay is longer than the backend's 10 s capabilities request; the
+    // runner inherits it.
     let (_head, port, cfg, ws_id) = start_backend_with(
         &head_dir,
         &repo,
-        &[("INTENTD_TEST_REPORT_DELAY_SECS", "12")],
+        &[
+            ("MOCK_AGENT_SCRIPT_PATH", fixture.as_str()),
+            ("INTENTD_TEST_REPORT_DELAY_SECS", "12"),
+        ],
     )
     .await;
     let mut rpc_ws = connect(port, cfg.clone()).await;

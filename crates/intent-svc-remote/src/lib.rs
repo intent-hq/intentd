@@ -636,7 +636,7 @@ impl RemoteServicesExt for Services {
             let svc = self.clone();
             spawn_until_closed(self.clone(), async move {
                 if let Some(feature) = svc.remote_feature() {
-                    let _ = local_runner::ensure(feature, &svc).await;
+                    let _ = local_runner::ensure(feature, &svc, None).await;
                 }
             });
         }
