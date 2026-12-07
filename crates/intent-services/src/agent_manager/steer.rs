@@ -353,10 +353,14 @@ impl AgentManager {
         );
         match live.method {
             SteerMethod::Steering => {
+                // Take the baseline BEFORE the request: the adapter may
+                // background the command as it takes the steer, and worker
+                // reports reach the projection on their own path, so a task
+                // reported before the reply resolves is still steer-caused.
+                let running = self.services.agent_workers().running_worker_ids(agent_id);
                 match intent_acp::steering::steer(&live.connection, &live.session_id, &prompt).await
                 {
                     Ok(SteerOutcome::Injected) => {
-                        let running = self.services.agent_workers().running_worker_ids(agent_id);
                         self.services.agent_steer().mark_steered(agent_id, running);
                         Ok(Steered::Delivered)
                     }

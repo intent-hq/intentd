@@ -59,7 +59,8 @@ const pendingPromptIds = [];
 // - `_session/steering` (advertised): answers `{ outcome: "injected" }`,
 //   streams `STEERED:<text>` and resolves the parked prompt `end_turn`. With
 //   no parked prompt it answers `{ outcome: "promptRequired" }`. With
-//   `backgroundOnSteer` it also backgrounds a task (see `spawnAsyncTask`).
+//   `backgroundOnSteer` it also backgrounds a task (see `spawnAsyncTask`);
+//   `backgroundBeforeAckMs` reports that task before the steer reply.
 // - a second `session/prompt` (not advertised; the agy shape): the parked
 //   prompt resolves `end_turn` at once, then the second streams
 //   `STEERED:<text>` and resolves `end_turn`.
@@ -587,6 +588,7 @@ async function handlePrompt(id, params) {
   }
   if (behavior.steering && typeof behavior.steering.holdOn === 'string'
     && extractPromptText(params).includes(behavior.steering.holdOn)) {
+    maybeSpawnAsyncTask(behavior, params);
     steerChunk(params && params.sessionId, 'working-before-steer\n');
     steerParkedPromptId = id;
     return;
@@ -1809,19 +1811,34 @@ async function dispatch(msg) {
       if (steerParkedPromptId === null) {
         return result(msg.id, { outcome: 'promptRequired', reason: 'noRunningTurn' });
       }
-      result(msg.id, { outcome: 'injected' });
       const parked = steerParkedPromptId;
       steerParkedPromptId = null;
       // `backgroundOnSteer` (an `asyncTasks`-shaped config): like Claude,
       // move the running command to the background and end the prompt early;
-      // the tails carry the rest of the work.
-      if (behavior.steering.backgroundOnSteer) {
-        spawnAsyncTask(behavior.steering.backgroundOnSteer, p.sessionId || SESSION_ID, true);
-      }
-      setTimeout(() => {
+      // the tails carry the rest of the work. `backgroundBeforeAckMs` reports
+      // the backgrounded task first and answers the steer that many ms later
+      // (the order the reader may deliver them in when they race).
+      const background = () => {
+        if (behavior.steering.backgroundOnSteer) {
+          spawnAsyncTask(behavior.steering.backgroundOnSteer, p.sessionId || SESSION_ID, true);
+        }
+      };
+      const ackDelay = behavior.steering.backgroundBeforeAckMs;
+      const finish = () => setTimeout(() => {
         steerChunk(p.sessionId, `STEERED:${text}\n`);
         result(parked, { stopReason: 'end_turn' });
       }, 300);
+      if (Number.isFinite(ackDelay)) {
+        background();
+        setTimeout(() => {
+          result(msg.id, { outcome: 'injected' });
+          finish();
+        }, ackDelay);
+        return;
+      }
+      result(msg.id, { outcome: 'injected' });
+      background();
+      finish();
       return;
     }
     case '_session/async_task/stop': {
