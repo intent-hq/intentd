@@ -18,6 +18,7 @@ use intent_services::attachment_idempotency_sweep::AttachmentIdempotencySweepJob
 use intent_services::auto_archive::AutoArchiveJob;
 use intent_services::auto_retire::AutoRetireJob;
 use intent_services::jobs::JobHandler;
+use intent_services::primary_identity_refresh::PrimaryIdentityRefreshJob;
 use intent_services::retention::{EventRetentionJob, IdempotencyReapJob, TenantSweepTiming};
 use intent_services::token_usage_scan::TokenUsageScanJob;
 use intent_services::Services;
@@ -240,13 +241,8 @@ pub const TENANT_LOOPS: usize = LOOPS + JOB_RUNNER_LOOPS;
 
 /// Restore the registries a restart left in the store, before any listener
 /// serves: event subscriptions, scripts, background hooks and PR monitors
-/// (orchestration), then the primary principal's GitHub identity refresh
-/// (upkeep). Each is best-effort: a failure is logged, never fatal.
-pub async fn restore_registries(
-    services: &Services,
-    startup_work: &impl Admission,
-    orchestration: &impl Admission,
-) {
+/// (orchestration). Each is best-effort: a failure is logged, never fatal.
+pub async fn restore_registries(services: &Services, orchestration: &impl Admission) {
     // A replica restores nothing: the lease holder owns these registries.
     if services.refuse_owner_start("restore_registries") {
         return;
@@ -313,15 +309,9 @@ pub async fn restore_registries(
         }
     }
 
-    // Populate the primary principal's GitHub identity once at boot when the
-    // row still predates the GitHub connection (`login: null`), so roster
-    // reads do not wait for a `principal.me` (intent-hq/intent#5534).
-    // Fire-and-forget: only spawns the bounded off-path refresh (one refresh
-    // per IDENTITY_REFRESH_INTERVAL across all trigger sites); a no-op
-    // without GitHub auth and never a startup failure.
-    if startup_work.allowed() {
-        services.refresh_primary_identity_at_startup().await;
-    }
+    // The primary principal's GitHub identity refresh at boot
+    // (intent-hq/intent#5534) runs as the one-shot job
+    // `identity.primary-refresh`: see `shared_jobs`.
 }
 
 /// The backend's startup sweeps and background loops, started under their
@@ -413,6 +403,10 @@ pub fn start_background(
 /// - The attachment idempotency sweep ([`AttachmentIdempotencySweepJob`],
 ///   daily by default): backend upkeep, as the boot sweep it replaces was,
 ///   so node mode runs it too.
+/// - The primary identity refresh ([`PrimaryIdentityRefreshJob`], one-shot,
+///   seeded at each start when a GitHub credential resolves, revived when
+///   dead): backend upkeep, as the startup call it replaces was, so node
+///   mode runs it too.
 /// - The token-usage scan ([`TokenUsageScanJob`], every 300 s by default;
 ///   there is no scan RPC), the auto-archive sweep ([`AutoArchiveJob`],
 ///   hourly by default, reading `workspace.autoArchiveIdleAfterDays` live)
@@ -424,10 +418,13 @@ pub fn shared_jobs(
     orchestration: &impl Admission,
     timing: &TenantSweepTiming,
 ) -> Vec<Arc<dyn JobHandler>> {
-    let mut jobs: Vec<Arc<dyn JobHandler>> = vec![Arc::new(AttachmentIdempotencySweepJob::new(
-        timing.attachment_sweep_interval,
-        timing.attachment_sweep_start_delay,
-    ))];
+    let mut jobs: Vec<Arc<dyn JobHandler>> = vec![
+        Arc::new(AttachmentIdempotencySweepJob::new(
+            timing.attachment_sweep_interval,
+            timing.attachment_sweep_start_delay,
+        )),
+        Arc::new(PrimaryIdentityRefreshJob),
+    ];
     if orchestration.allowed() {
         jobs.push(Arc::new(TokenUsageScanJob::new(
             timing.token_usage_scan_interval,
@@ -490,7 +487,8 @@ pub fn start_job_runner(
 /// the daemon's drain closes the settings task group; hold it in a
 /// [`JobRunnerSlot`] and stop it ([`JobRunnerSlot::stop`]) before the
 /// loops. `None` when `startup_work` refuses. In node mode
-/// (`orchestration` refused) it runs only the attachment sweep.
+/// (`orchestration` refused) it runs only the attachment sweep and the
+/// identity refresh.
 #[must_use]
 pub fn start_daemon_job_runner(
     services: &Services,
@@ -903,7 +901,7 @@ impl TenantRuntime {
                 feature.background_stopped().await;
             }
         });
-        restore_registries(services, startup_work, orchestration).await;
+        restore_registries(services, orchestration).await;
         let mut background = start_background(services, data_dir, startup_work, orchestration);
         let job_runner = JobRunnerSlot::new(
             start_job_runner(services, startup_work, orchestration, sweeps),

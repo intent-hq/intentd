@@ -1,8 +1,9 @@
 //! WSS end-to-end for the primary principal's GitHub identity refresh at
 //! daemon startup (intent-hq/intent#5534): a primary row that predates the
 //! GitHub connection is served with `login: null` by `workspace.members.list`
-//! until something calls `principal.me`. The daemon now refreshes the
-//! identity once at boot when the row is still unlinked.
+//! until something calls `principal.me`. The daemon refreshes the identity
+//! at each start, as the one-shot job `identity.primary-refresh` its job
+//! runner seeds when a GitHub credential resolves.
 //!
 //! Boots a real `intentd serve` whose GitHub API host is pointed at a local
 //! mock (`INTENTD_GITHUB_API_BASE_URI`) that counts `GET /user` hits and the
@@ -18,8 +19,8 @@
 //!    the refresh window leave the total unchanged.
 //! 2. Without any token (env removed, empty secrets file, `GH_CONFIG_DIR`
 //!    pointed at an empty dir so the `gh` CLI fallback finds no login): the
-//!    mock is never hit and `workspace.members.list` serves `login: null`
-//!    without error.
+//!    mock is never hit, `workspace.members.list` serves `login: null`
+//!    without error, and no job row is seeded.
 //!
 //! The `workspace.members.list` / `principal.list` triggers cannot be told
 //! apart from the startup one here — there is one refresh per
@@ -658,11 +659,10 @@ async fn startup_refresh_links_primary_identity_over_wss() {
     );
 }
 
-/// Boot 2 (see the module docs): with GitHub auth not configured the startup
-/// refresh is a no-op — the mock is never hit and `workspace.members.list`
-/// serves `login: null` without error. The negative is bounded by the RPC
-/// round-trips made after boot; the deterministic proof of the auth gate is
-/// `principal_ops::tests::startup_leaves_primary_unlinked_without_github_auth`.
+/// Boot 2 (see the module docs): with GitHub auth not configured the daemon
+/// seeds no `identity.primary-refresh` job — the mock is never hit,
+/// `workspace.members.list` serves `login: null` without error, and the
+/// store holds no job row once the daemon stopped.
 #[tokio::test]
 async fn startup_refresh_is_a_no_op_without_github_auth_over_wss() {
     let mock = spawn_mock_github().await;
@@ -675,7 +675,7 @@ async fn startup_refresh_is_a_no_op_without_github_auth_over_wss() {
         ("INTENTD_SECRETS_FILE", &secrets_s),
         ("INTENTD_GITHUB_API_BASE_URI", &mock.base_uri),
     ];
-    let (_daemon, port, cfg) = boot(&data_dir, &env).await;
+    let (daemon, port, cfg) = boot(&data_dir, &env).await;
 
     let mut owner = connect_ws(port, cfg.clone(), TOKEN).await;
     let v = wss_rpc(
@@ -717,6 +717,41 @@ async fn startup_refresh_is_a_no_op_without_github_auth_over_wss() {
         0,
         "GET /user never attempted without GitHub auth: {:?}",
         mock.user_reads.lock().expect("user reads")
+    );
+
+    drop(owner);
+    stop(daemon, &data_dir).await;
+    let store = intent_store::Store::open(&data_dir.join("intentd.db"))
+        .await
+        .expect("reopen the store");
+    let job = store
+        // live-store-write: allow — a read, after the daemon exited (`stop` waited)
+        .job_status(IDENTITY_REFRESH_JOB, "")
+        .await
+        .expect("read the identity refresh job");
+    assert!(
+        job.is_none(),
+        "a daemon without a GitHub connection seeds no identity refresh: {job:?}"
+    );
+    store.close().await;
+}
+
+/// The job the daemon seeds at each start when its GitHub credential
+/// resolves.
+const IDENTITY_REFRESH_JOB: &str = "identity.primary-refresh";
+
+/// Stops the daemon with `system.shutdown` and waits for it to exit.
+async fn stop(mut daemon: Daemon, data_dir: &Path) {
+    let socket = data_dir.join("intentd.sock");
+    let reply = common::uds_exchange::uds_rpc(&socket, 9_000, "system.shutdown", json!({})).await;
+    assert!(reply.get("error").is_none(), "system.shutdown: {reply}");
+    let exited = daemon
+        .child
+        .wait_with_timeout(common::daemon_startup_timeout())
+        .expect("wait for daemon exit");
+    assert!(
+        exited.is_some(),
+        "daemon did not exit after system.shutdown"
     );
 }
 

@@ -9,7 +9,7 @@
 //! The forge identity of the primary principal is attached lazily and off
 //! the read path (stale-while-revalidate): a `principal.me` read for the
 //! primary user (or a `workspace.members.list` / `principal.list` by the
-//! primary user, or daemon startup, while the row has no login yet) serves
+//! primary user, while the row has no login yet) serves
 //! the cached `principal` row and, at most once per
 //! [`IDENTITY_REFRESH_INTERVAL`] per process, spawns a bounded background
 //! refresh from the forge the `identity.provider` setting selects (github
@@ -17,7 +17,9 @@
 //! [`Services::resolve_identity_forge`]) when that forge's auth is
 //! configured. An offline daemon keeps serving the cache, and a roster that
 //! predates the forge connection does not stay nameless until the next
-//! `principal.me` (intent-hq/intent#5534).
+//! `principal.me` (intent-hq/intent#5534). At startup the one-shot job
+//! [`crate::primary_identity_refresh`] does the same refresh, awaited and
+//! retried by the job runner.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -1177,9 +1179,11 @@ impl Services {
     /// `workspace.members.list` applies), spawn the same off-path refresh
     /// `principal.me` does — one refresh per [`IDENTITY_REFRESH_INTERVAL`]
     /// across all trigger sites, bounded; a linked row costs nothing
-    /// (intent-hq/intent#5534). Callers: `principal.list` and startup (each
-    /// one primary-row SELECT); `workspace.members.list` has the primary row
-    /// in hand and spawns directly.
+    /// (intent-hq/intent#5534). Caller: `principal.list` (one primary-row
+    /// SELECT); `workspace.members.list` has the primary row in hand and
+    /// spawns directly. At startup the one-shot job
+    /// [`crate::primary_identity_refresh::PrimaryIdentityRefreshJob`]
+    /// refreshes instead, awaited and retried.
     pub(crate) async fn refresh_primary_identity_if_unlinked(&self, primary: &Principal) {
         if !primary.is_primary || primary.login.is_some() {
             return;
@@ -1194,31 +1198,20 @@ impl Services {
         }
     }
 
-    /// Daemon boot: when the primary row is still unlinked (`login: None`),
-    /// spawn the same off-path refresh the roster reads use so the identity
-    /// is populated without waiting for a client to call `principal.me`
-    /// (intent-hq/intent#5534). Runs under the composition root's
-    /// `Caller::Daemon` binding. Foreground cost is exactly one primary-row
-    /// SELECT; never blocks on the network and never fails startup: a store
-    /// error is logged at debug, and without GitHub auth the spawned refresh
-    /// is a no-op (its own auth gate).
-    pub async fn refresh_primary_identity_at_startup(&self) {
-        match self.store.get_primary_principal().await {
-            Ok(primary) => self.refresh_primary_identity_if_unlinked(&primary).await,
-            Err(e) => tracing::debug!(
-                error = %e,
-                "startup primary identity refresh skipped: primary row unavailable"
-            ),
-        }
-    }
-
     /// Spawn a bounded background refresh of the primary principal's GitHub
     /// identity from `GET /user` — one refresh per
     /// [`IDENTITY_REFRESH_INTERVAL`] across all trigger sites (`principal.me`,
-    /// the roster reads, startup). Detached: the read that triggered it never
+    /// the roster reads; the startup job stamps the same instant). Detached:
+    /// the read that triggered it never
     /// waits, and any failure (not configured, offline, timeout) leaves the
     /// cached row untouched. A refresh is one `GET /user` on the real forge
     /// (`get_user` via [`Self::github_link`]; no `check_auth` probe).
+    /// Records a refresh starting now, so the triggers above wait out
+    /// [`IDENTITY_REFRESH_INTERVAL`] from it.
+    pub(crate) async fn stamp_primary_identity_refresh(&self) {
+        *self.principal_identity_refreshed_at.lock().await = Some(Instant::now());
+    }
+
     pub(crate) async fn spawn_primary_identity_refresh(&self, principal: Principal) {
         {
             let mut last = self.principal_identity_refreshed_at.lock().await;
@@ -2375,33 +2368,29 @@ mod tests {
         assert!(primary.github_user_id.is_none());
     }
 
-    // --- primary identity refresh at daemon startup (intent-hq/intent#5534) --
+    // --- the startup identity refresh job's run (intent-hq/intent#5534) ----
 
-    /// The composition root runs startup work under `Caller::Daemon`.
-    async fn boot(services: &Services) {
-        with_caller(
-            Caller::Daemon,
-            services.refresh_primary_identity_at_startup(),
-        )
-        .await;
+    /// One run of the `identity.primary-refresh` job, under the
+    /// `Caller::Daemon` binding the job runs with.
+    async fn boot(services: &Services) -> Result<()> {
+        with_caller(Caller::Daemon, services.refresh_unlinked_primary_identity()).await
     }
 
-    /// Boot with an unlinked primary: the startup entry point spawns the
-    /// refresh and the row is persisted with the `GET /user` profile without
-    /// any RPC op being called.
+    /// A run with an unlinked primary refreshes it and the row is persisted
+    /// with the `GET /user` profile without any RPC op being called.
     #[intent_test_macros::daemon_test]
-    async fn startup_refreshes_unlinked_primary_identity_off_path() {
+    async fn the_refresh_job_links_an_unlinked_primary_identity() {
         let sc = Arc::new(StubForge::default());
         let (_tmp, services, _ws) = unlinked_primary_fixture(sc.clone()).await;
 
-        boot(&services).await;
+        boot(&services).await.expect("the refresh succeeds");
         assert!(
             services
                 .principal_identity_refreshed_at
                 .lock()
                 .await
                 .is_some(),
-            "startup trigger stamps the refresh instant"
+            "the job stamps the refresh instant"
         );
 
         let linked = wait_until_linked(&services.store).await;
@@ -2409,16 +2398,22 @@ mod tests {
         assert_eq!(sc.get_user_calls.load(Ordering::SeqCst), 1);
     }
 
-    /// GitHub auth not configured at boot: the typed `GET /user` probe is
-    /// rejected as `NotConnected` (`check_auth` is not consulted) and the
-    /// row stays unlinked; startup itself is unaffected.
+    /// A rejected credential: the typed `GET /user` probe is rejected as
+    /// `NotConnected` (`check_auth` is not consulted), the run fails (the
+    /// runner retries it) and the row stays unlinked.
     #[intent_test_macros::daemon_test]
-    async fn startup_leaves_primary_unlinked_without_github_auth() {
+    async fn the_refresh_job_fails_and_leaves_primary_unlinked_without_github_auth() {
         let sc = Arc::new(StubForge::unauthenticated());
         let (_tmp, services, _ws) = unlinked_primary_fixture(sc.clone()).await;
 
-        boot(&services).await;
-        wait_until(|| sc.get_user_calls.load(Ordering::SeqCst) >= 1).await;
+        let failed = boot(&services).await.expect_err("the run fails");
+        assert!(
+            failed
+                .to_string()
+                .contains("no forge identity is connected"),
+            "{failed}"
+        );
+        assert_eq!(sc.get_user_calls.load(Ordering::SeqCst), 1);
         assert_eq!(sc.check_auth_calls.load(Ordering::SeqCst), 0);
         let primary = services
             .store
@@ -2429,9 +2424,9 @@ mod tests {
         assert!(primary.github_user_id.is_none());
     }
 
-    /// An already-linked primary spawns nothing at boot.
+    /// An already-linked primary: the run succeeds with no forge call.
     #[intent_test_macros::daemon_test]
-    async fn startup_skips_refresh_for_linked_primary() {
+    async fn the_refresh_job_skips_a_linked_primary() {
         let sc = Arc::new(StubForge::default());
         let (_tmp, services, _ws) = unlinked_primary_fixture(sc.clone()).await;
         let mut primary = services
@@ -2446,8 +2441,9 @@ mod tests {
             .await
             .expect("link");
 
-        boot(&services).await;
-        tokio::task::yield_now().await;
+        boot(&services)
+            .await
+            .expect("a linked primary needs nothing");
 
         assert!(services
             .principal_identity_refreshed_at
@@ -2468,16 +2464,16 @@ mod tests {
         );
     }
 
-    /// The startup trigger and the roster reads share the one refresh per
+    /// The startup job and the roster reads share the one refresh per
     /// [`IDENTITY_REFRESH_INTERVAL`]: a `workspace.members.list` inside the
     /// window refreshes nothing more — exactly one refresh (one stub
     /// `get_user`) in total.
     #[intent_test_macros::daemon_test]
-    async fn startup_and_members_list_share_one_refresh_per_interval() {
+    async fn the_refresh_job_and_members_list_share_one_refresh_per_interval() {
         let sc = Arc::new(StubForge::default());
         let (_tmp, services, ws) = unlinked_primary_fixture(sc.clone()).await;
 
-        boot(&services).await;
+        boot(&services).await.expect("the refresh succeeds");
         let stamped_at = *services.principal_identity_refreshed_at.lock().await;
         assert!(stamped_at.is_some());
         let mut linked = wait_until_linked(&services.store).await;
@@ -2499,7 +2495,7 @@ mod tests {
         assert_eq!(
             sc.get_user_calls.load(Ordering::SeqCst),
             1,
-            "members.list inside the startup refresh window does not fetch again"
+            "members.list inside the job's refresh window does not fetch again"
         );
         assert_eq!(
             *services.principal_identity_refreshed_at.lock().await,

@@ -45,6 +45,9 @@ fn expected(error: &Error) -> bool {
 struct Kind {
     handler: Arc<dyn JobHandler>,
     spec: JobSpec,
+    /// Whether the handler was asked [`JobHandler::wanted`] (once per
+    /// runner).
+    asked: bool,
     seeded: bool,
 }
 
@@ -124,6 +127,7 @@ impl JobRunner {
                 Kind {
                     handler,
                     spec,
+                    asked: false,
                     seeded: false,
                 },
             );
@@ -332,13 +336,39 @@ impl JobRunner {
         }
     }
 
-    /// Seeds every job not seeded yet. A refused seed (a job that changed
-    /// shape) drops its kind and the runner runs the others.
+    /// Seeds every job not seeded yet. A job its handler does not want
+    /// ([`JobHandler::wanted`], asked once) or a refused seed (a job that
+    /// changed shape) drops its kind and the runner runs the others. A job
+    /// that revives ([`JobSpec::revive_dead`]) is revived before its seed.
     async fn seed(&mut self) -> Option<Pass> {
         let mut refused = Vec::new();
         for (name, kind) in &mut self.kinds {
             if kind.seeded {
                 continue;
+            }
+            if !kind.asked {
+                if !kind.handler.wanted(&self.services).await {
+                    tracing::info!(
+                        kind = name,
+                        "job runner: the job is not wanted here; not seeding it"
+                    );
+                    refused.push(name.clone());
+                    continue;
+                }
+                kind.asked = true;
+            }
+            if kind.spec.revive_dead {
+                match self.store.revive_dead_job(&kind.spec.seed()).await {
+                    Ok(true) => tracing::info!(kind = name, "job runner: revived the dead job"),
+                    Ok(false) => {}
+                    Err(e) => {
+                        if let Some(stop) = classify(&e) {
+                            return Some(stop);
+                        }
+                        tracing::warn!(kind = name, error = %e, "job runner: reviving the job failed; retrying next pass");
+                        continue;
+                    }
+                }
             }
             match self.store.ensure_job(&kind.spec.seed()).await {
                 Ok(()) => kind.seeded = true,
