@@ -88,6 +88,13 @@ pub(super) struct JobRunner {
     pending: Option<LeaseKeeper>,
     /// Whether the last pass found the tenant not open (logged once).
     closed: bool,
+    /// Whether this pass failed to take a due job for a reason other than
+    /// a held lease (a store error, or a job no longer due at its start):
+    /// the runner then looks again after `poll_max`, not at a lease's
+    /// expiry.
+    take_failed: bool,
+    /// When the pass in flight began.
+    pass_started: tokio::time::Instant,
 }
 
 impl JobRunner {
@@ -133,6 +140,8 @@ impl JobRunner {
             stop: watch::channel(false).0,
             pending: None,
             closed: false,
+            take_failed: false,
+            pass_started: tokio::time::Instant::now(),
         }
     }
 
@@ -237,6 +246,8 @@ impl JobRunner {
     }
 
     async fn pass_inner(&mut self) -> Pass {
+        self.take_failed = false;
+        self.pass_started = tokio::time::Instant::now();
         if let Some(stop) = self.seed().await {
             return stop;
         }
@@ -260,9 +271,9 @@ impl JobRunner {
         }
         match self.store.next_job_due_in(&kinds).await {
             // A job is due that this pass could not take (another runner
-            // holds it, or no slot was free): look again later; a run that
-            // ends here wakes the runner sooner.
-            Ok(Some(due_in)) if due_in.is_zero() => Pass::Sleep(self.limits.poll_max),
+            // holds it, no slot was free, or taking it failed): see
+            // `untaken_wait`; a run that ends here wakes the runner sooner.
+            Ok(Some(due_in)) if due_in.is_zero() => Pass::Sleep(self.untaken_wait().await),
             Ok(Some(due_in)) => {
                 Pass::Sleep(due_in.clamp(self.limits.poll_min, self.limits.poll_max))
             }
@@ -270,6 +281,53 @@ impl JobRunner {
             Err(e) => {
                 tracing::warn!(error = %e, "job runner: reading the next due time failed");
                 Pass::Sleep(self.limits.poll_max)
+            }
+        }
+    }
+
+    /// How long to sleep while a due job is left untaken. After a failed
+    /// take (a store error, or a job no longer due at its start), as
+    /// after any store error, `poll_max`: a write that keeps failing is
+    /// not retried every `poll_min` (a job held by a dead runner then waits
+    /// that long too, as before this wait existed, while another take in
+    /// the same pass keeps failing). Otherwise every untaken job was held
+    /// (by a lease, or the cap): [`Self::held_lease_wait`], counting a
+    /// lease that lapsed since the pass began, which may have been the
+    /// blocker.
+    pub(super) async fn untaken_wait(&self) -> Duration {
+        if self.take_failed {
+            return self.limits.poll_max;
+        }
+        // A `poll_min` before the pass, so the read's own round trip cannot
+        // leave out a blocker that lapsed at its start (at worst one more
+        // `poll_min` wake for a lease that lapsed just before the pass).
+        let since = self
+            .pass_started
+            .checked_sub(self.limits.poll_min)
+            .unwrap_or(self.pass_started);
+        self.held_lease_wait(since).await
+    }
+
+    /// Marks this pass's take as failed, as a store error in `take` does.
+    #[cfg(test)]
+    pub(super) fn fail_take_for_tests(&mut self) {
+        self.take_failed = true;
+    }
+
+    /// How long to sleep while a due job is held: until the tenant's
+    /// earliest job lease lapses (a dead runner's lease lapses then and
+    /// frees its job or a place under the cap; a live one is renewed
+    /// before it), between `poll_min` and `poll_max`. A lease that lapsed
+    /// at or after `lapsed_since` (the blocker may have lapsed during the
+    /// pass), or no job lease at all, means the job may be free now:
+    /// `poll_min`.
+    pub(super) async fn held_lease_wait(&self, lapsed_since: tokio::time::Instant) -> Duration {
+        match self.store.next_job_lease_expiry_in(lapsed_since).await {
+            Ok(Some(expiry_in)) => expiry_in.clamp(self.limits.poll_min, self.limits.poll_max),
+            Ok(None) => self.limits.poll_min,
+            Err(e) => {
+                tracing::warn!(error = %e, "job runner: reading the next job lease expiry failed");
+                self.limits.poll_max
             }
         }
     }
@@ -309,7 +367,12 @@ impl JobRunner {
         if self.services.settings_tasks.is_closed() {
             return Some(Pass::Draining);
         }
-        let kind = self.kinds.get(&job.kind)?;
+        // Unreachable while `due_jobs` reads only runnable kinds; counted as
+        // a failed take so it could never retry every `poll_min` unlogged.
+        let Some(kind) = self.kinds.get(&job.kind) else {
+            self.take_failed = true;
+            return None;
+        };
         let spec = kind.spec.clone();
         let handler = Arc::clone(&kind.handler);
         let lease = match self
@@ -324,6 +387,7 @@ impl JobRunner {
                     return Some(stop);
                 }
                 tracing::warn!(kind = job.kind, key = job.key, error = %e, "job runner: acquiring the job lease failed");
+                self.take_failed = true;
                 return None;
             }
         };
@@ -343,6 +407,7 @@ impl JobRunner {
             Ok(Some(run)) => run,
             Ok(None) => {
                 keeper.release(&self.store).await;
+                self.take_failed = true;
                 return None;
             }
             Err(e) => {
@@ -353,6 +418,7 @@ impl JobRunner {
                 if !expected(&e) {
                     tracing::warn!(kind = job.kind, key = job.key, error = %e, "job runner: starting the job failed");
                 }
+                self.take_failed = true;
                 return None;
             }
         };

@@ -1035,3 +1035,141 @@ parity_test!(due_jobs_lists_only_the_given_kinds, |store| {
     assert!(store.due_jobs(&[], 2).await.unwrap().is_empty());
     assert_eq!(store.next_job_due_in(&[]).await.unwrap(), None);
 });
+
+parity_test!(
+    next_job_lease_expiry_in_reads_the_earliest_live_job_lease,
+    |store| {
+        // Every lease in this test lapses after this.
+        let window = tokio::time::Instant::now();
+        assert_eq!(
+            store
+                .next_job_lease_expiry_in(tokio::time::Instant::now())
+                .await
+                .unwrap(),
+            None
+        );
+
+        // A lease of another scope is not a job lease.
+        let plain = store
+            .acquire_lease("test.short", "", SHORT_TTL)
+            .await
+            .unwrap()
+            .expect("free");
+        assert_eq!(
+            store
+                .next_job_lease_expiry_in(tokio::time::Instant::now())
+                .await
+                .unwrap(),
+            None,
+            "only job leases count"
+        );
+        store.release_lease(plain).await.unwrap();
+
+        let long = store
+            .acquire_job_lease("test.long", "", TTL, 4)
+            .await
+            .unwrap()
+            .expect("free");
+        let expiry = store
+            .next_job_lease_expiry_in(tokio::time::Instant::now())
+            .await
+            .unwrap()
+            .expect("a live job lease");
+        assert_about(expiry, TTL, "the long lease's expiry");
+
+        // Leases of every kind count: any lapse may free a place under the cap.
+        let short = store
+            .acquire_job_lease("test.short", "k", SHORT_TTL, 4)
+            .await
+            .unwrap()
+            .expect("free");
+        let expiry = store
+            .next_job_lease_expiry_in(tokio::time::Instant::now())
+            .await
+            .unwrap()
+            .expect("live job leases");
+        assert!(
+            expiry <= SHORT_TTL,
+            "the earliest expiry: {expiry:?} > {SHORT_TTL:?}"
+        );
+
+        // A released lease no longer counts, even within a lapse window.
+        store.release_lease(short).await.unwrap();
+        assert_about(
+            store
+                .next_job_lease_expiry_in(window)
+                .await
+                .unwrap()
+                .expect("the long lease"),
+            TTL,
+            "a released lease is not a lapsed one",
+        );
+        assert_about(
+            store
+                .next_job_lease_expiry_in(tokio::time::Instant::now())
+                .await
+                .unwrap()
+                .expect("the long lease"),
+            TTL,
+            "a released lease does not count",
+        );
+
+        // Nor does a lapsed one.
+        store.release_lease(long).await.unwrap();
+        let _lapsing = store
+            .acquire_job_lease("test.short", "k", SHORT_TTL, 4)
+            .await
+            .unwrap()
+            .expect("released");
+        // timing-guard: the lease must lapse by the store clock; nothing to observe before it
+        tokio::time::sleep(SHORT_TTL + PAST).await;
+        assert_eq!(
+            store
+                .next_job_lease_expiry_in(tokio::time::Instant::now())
+                .await
+                .unwrap(),
+            None,
+            "a lapsed lease does not count"
+        );
+        // Unless it lapsed within the window the caller asks about: then it
+        // lapsed just now (its job may be free).
+        assert_eq!(
+            store.next_job_lease_expiry_in(window).await.unwrap(),
+            Some(Duration::ZERO),
+            "a lease that lapsed within the window counts as zero"
+        );
+    }
+);
+
+/// The read is the tenant's own: another tenant's live job lease, in
+/// another process, does not count.
+#[tokio::test]
+async fn next_job_lease_expiry_in_reads_only_the_tenants_leases() {
+    let Some(db) = crate::harness::test_db(false).await else {
+        return;
+    };
+    let mine = open_as_process(&db, "jobs", "process-a").await;
+    let other = open_as_process(&db, "jobs-other", "process-b").await;
+    let held = other
+        .acquire_job_lease("test.other", "", TTL, 4)
+        .await
+        .unwrap()
+        .expect("free");
+    assert_about(
+        other
+            .next_job_lease_expiry_in(tokio::time::Instant::now())
+            .await
+            .unwrap()
+            .expect("its own lease"),
+        TTL,
+        "the holder's tenant sees it",
+    );
+    assert_eq!(
+        mine.next_job_lease_expiry_in(tokio::time::Instant::now())
+            .await
+            .unwrap(),
+        None,
+        "another tenant's lease does not count"
+    );
+    other.release_lease(held).await.unwrap();
+}

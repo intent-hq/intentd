@@ -26,8 +26,9 @@
 //!    lease expired: two runs in all, the second as attempt 2 (the crash
 //!    counted) under a higher lease token, and one finished result with
 //!    its next run an hour away. B's first passes find `test.block`'s lease
-//!    still live and look again after its runner's `poll_max` (30 s), so
-//!    this step takes about that long.
+//!    still live and sleep until it expires, so B starts the job within
+//!    [`failover_slack`] of that expiry (by the database clock), not a
+//!    `poll_max` (30 s) later.
 //!
 //! A second test hands the tenant off instead
 //! (`INTENTD_ORCHESTRATOR_HANDOFF`): A stops gracefully mid-run, its run is
@@ -44,7 +45,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use intent_services::jobs::JobLimits;
 use intent_store::postgres::{self, PgPool, PostgresOptions, TenantId, WriterLimits};
 use intent_store::{JobSeed, OrchestratorOnly, Store};
 use intentd_orchestrator::serve::REPLICA_TOTALS_TARGET;
@@ -67,6 +67,15 @@ const JOBS_TARGET: &str = "intent_services::jobs";
 /// The setting `kind`'s runs append themselves to.
 fn runs_setting(kind: &str) -> String {
     format!("{kind}.runs")
+}
+
+/// How soon after A's job lease expired B starts the job, by the
+/// database clock: B's runner sleeps until that expiry (at least its
+/// `poll_min`, 1 s), then takes the job; the rest is slack for a loaded
+/// runner, scaled as other budgets are. It stays under the 30 s `poll_max`
+/// that B waited before.
+fn failover_slack() -> Duration {
+    intentd_test_support::test_timeout(Duration::from_secs(5)).min(Duration::from_secs(20))
 }
 
 /// One step's budget.
@@ -588,10 +597,13 @@ async fn a_killed_owners_job_runs_again_on_the_next_owner_after_its_lease_lapses
     // records itself, so wait for the line).
     b.logged(JOBS_TARGET).await;
     // B's first passes find `test.block` due but its lease still A's, so B
-    // looks again after its runner's `poll_max`: the failover bound is the
-    // lease TTL plus `poll_max`.
+    // sleeps until that lease expires: the failover bound is the lease TTL
+    // plus about one `poll_min`, checked below by the database clock. (A
+    // pass of B's that sleeps `poll_max` instead, after a store error or
+    // with the tenant not open, runs out this step's budget.)
     let claimed_at = Instant::now();
-    let both = until_runs(&pool, KIND, 2, wait() + JobLimits::default().poll_max).await;
+    let slack = failover_slack();
+    let both = until_runs(&pool, KIND, 2, wait()).await;
     eprintln!(
         "B ran the job {} ms after its claim",
         claimed_at.elapsed().as_millis()
@@ -616,19 +628,25 @@ async fn a_killed_owners_job_runs_again_on_the_next_owner_after_its_lease_lapses
     let b_token = finished.0.expect("B's run recorded its lease token");
     assert!(b_token > a_token, "B's run has a higher token");
     assert_eq!(finished.1, 0, "a success resets the attempt count");
-    let after_lapse: bool = sqlx::query_scalar(
-        "SELECT last_started_at >= $3::timestamptz FROM job \
+    let (after_lapse, soon_after): (bool, bool) = sqlx::query_as(
+        "SELECT last_started_at >= $3::timestamptz, \
+         last_started_at < $3::timestamptz + $4::bigint * interval '1 millisecond' FROM job \
          WHERE tenant_id = $1 AND kind = $2 AND job_key = ''",
     )
     .bind(DEFAULT_TENANT)
     .bind(KIND)
     .bind(&a_expires)
+    .bind(i64::try_from(slack.as_millis()).expect("a few seconds"))
     .fetch_one(&pool)
     .await
     .expect("read the start time");
     assert!(
         after_lapse,
         "B started the job only after A's lease expired"
+    );
+    assert!(
+        soon_after,
+        "B started the job within {slack:?} of A's lease expiry, not a poll_max later"
     );
     step(started, &mut last, "B runs the job after the lapse");
 
