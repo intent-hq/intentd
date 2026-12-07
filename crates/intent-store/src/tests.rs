@@ -7169,6 +7169,26 @@ async fn periodic_wal_checkpoint_bounds_wal_under_overlapping_readers() {
 
 /// Store with a `wal_load` table and `frames` WAL frames past the last
 /// checkpoint, for the pinned-reader checkpoint tests.
+/// intent-hq/intent#10613: `std::fs::canonicalize` returns a `\\?\C:\...`
+/// path on Windows, and `SQLite` 3.51.3 treats any path starting with `\\` as
+/// a network share: every connection then shares one `-shm` lock handle, whose
+/// read locks can leak and pin the WAL. The daemon must open `SQLite` on a
+/// plain path, on every pool.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_daemon_opens_sqlite_on_a_plain_windows_path() {
+    let tmp = TempDb::new();
+    let store = Store::open_for_daemon(&tmp.path).await.unwrap();
+    for pool in [store.write_pool(), store.read_pool()] {
+        let file: String =
+            sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert!(!file.starts_with(r"\\"), "SQLite opened {file}");
+    }
+}
+
 async fn store_with_wal_frames(tmp: &TempDb) -> Store {
     let store = Store::open(&tmp.path).await.unwrap();
     sqlx::query("CREATE TABLE wal_load (id INTEGER PRIMARY KEY, body BLOB NOT NULL)")

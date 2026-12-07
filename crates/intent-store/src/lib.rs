@@ -1900,6 +1900,16 @@ impl Drop for ShortBusyTimeoutGuard {
     }
 }
 
+/// The path to hand `SQLite` for `db_path`. On Windows, `canonicalize` returns
+/// a `\\?\C:\...` path, and `SQLite` treats any path starting with `\\` as a
+/// network share: all connections then take their `-shm` locks through one
+/// shared handle, where a read lock can leak and pin the WAL for good
+/// (intent-hq/intent#10613). Elsewhere, and for paths with no plain form,
+/// the path is unchanged.
+pub(crate) fn sqlite_file(db_path: &Path) -> &Path {
+    dunce::simplified(db_path)
+}
+
 /// How long a writer waits at `pool.acquire()` / `pool.begin()` for the
 /// single write connection before sqlx reports `PoolTimedOut`.
 const WRITE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1926,7 +1936,7 @@ async fn connect_write_owned(
     // Nor `create_if_missing`: a file missing here was removed after
     // `create_database_file`, and recreating it would skip `auto_vacuum`.
     let opts = SqliteConnectOptions::new()
-        .filename(db_path)
+        .filename(sqlite_file(db_path))
         .create_if_missing(false)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5));
@@ -2105,7 +2115,7 @@ async fn replay_leftover_wal_inner(
     let started = std::time::Instant::now();
     let opts = retain_owner(
         SqliteConnectOptions::new()
-            .filename(db_path)
+            .filename(sqlite_file(db_path))
             .create_if_missing(false)
             .busy_timeout(Duration::from_secs(5)),
         owner,
@@ -2210,7 +2220,7 @@ async fn create_database_file(
     }
     let opts = retain_owner(
         SqliteConnectOptions::new()
-            .filename(db_path)
+            .filename(sqlite_file(db_path))
             .create_if_missing(true)
             .busy_timeout(Duration::from_secs(5)),
         owner,
@@ -2277,7 +2287,7 @@ async fn connect_read_owned_timeout(
     acquire_timeout: Duration,
 ) -> Result<SqlitePool> {
     let opts = SqliteConnectOptions::new()
-        .filename(db_path)
+        .filename(sqlite_file(db_path))
         .create_if_missing(false)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5));
