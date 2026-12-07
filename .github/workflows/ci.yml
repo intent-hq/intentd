@@ -1661,6 +1661,7 @@ jobs:
       - name: SQLite opens on a plain path (Windows runtime)
         shell: bash
         env:
+          INTENTD_ASSERT_BOUND_CALLER: "1"
           INTENTD_STORE_TOOLCHAIN: ${{ steps.toolchain.outputs.channel }}
         run: |
           set -euo pipefail
