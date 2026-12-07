@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.366] - 2026-12-07
+
+### 🚀 Features
+
+- Run the auto-archive sweep as an hourly job ([#4159](https://github.com/intent-hq/intentd/pull/4159))
+
+### 📚 Documentation
+
+- *(app-guide)* Document inline-code file paths and loading indicator for file links ([#4150](https://github.com/intent-hq/intentd/pull/4150))
+
+### 🧪 Testing
+
+- *(intent-services)* Eliminate load and stall flakes in npx launch-dir lifetime tests ([#4149](https://github.com/intent-hq/intentd/pull/4149))
+- Isolate host git config in hermetic runs and seed submodule identity ([#4148](https://github.com/intent-hq/intentd/pull/4148))
+
+
 ## [0.11.365] - 2026-12-06
 
 ### 🚀 Features
