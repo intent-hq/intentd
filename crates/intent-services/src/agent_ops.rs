@@ -882,6 +882,9 @@ mod shutdown_queue_tests;
 mod tests_stab28;
 
 #[cfg(test)]
+mod tests_lagged_completion;
+
+#[cfg(test)]
 mod tests_remote_launch;
 
 #[cfg(test)]

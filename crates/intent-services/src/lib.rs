@@ -138,6 +138,7 @@ mod clone_ops;
 pub mod codex_diagnostics;
 mod codex_session_title;
 mod complete_ops;
+mod completion_lag;
 #[cfg(test)]
 mod conditional_write_precedence_tests;
 mod config_watcher;
@@ -8952,7 +8953,9 @@ impl Services {
     /// a completion watch for that child (the same `agent_send_message_op`
     /// path reportToParent uses), removing the watch after delivery.
     /// `after_all` delegation-group watches (`group_id` = Some) are left in place for
-    /// AS-4. No-op-safe when no event bus is wired. Returns the task handle so the
+    /// AS-4. When the broadcast ring drops events under this loop, the dropped
+    /// completions are replayed from the event log ([`completion_lag`]).
+    /// No-op-safe when no event bus is wired. Returns the task handle so the
     /// composition root can hold it for the process lifetime.
     pub fn spawn_completion_delivery_loop(&self) -> tokio::task::JoinHandle<()> {
         let Some(bus) = self.event_bus.clone() else {
@@ -8965,18 +8968,42 @@ impl Services {
                 // Span every workspace (workspace_id = None) and deliver each matched
                 // event immediately (batch_window = None) so wakes are never coalesced.
                 let filter = SubscriptionFilter {
-                    event_types: vec![
-                        AGENT_IDLE.to_string(),
-                        AGENT_FAILED.to_string(),
-                        AGENT_DELETED.to_string(),
-                        AGENT_RETIRED.to_string(),
-                    ],
+                    event_types: completion_lag::COMPLETION_EVENT_TYPES
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
                     ..Default::default()
                 };
                 let mut sub = bus.subscribe(filter);
-                while let Some(events) = sub.recv().await {
-                    for event in events {
-                        services.handle_completion_event(&event).await;
+                // Stamped after subscribing: a completion published before
+                // this point never reaches the subscription and belongs to
+                // startup recovery, so the replay window must not reach it.
+                let mut lag = completion_lag::CompletionLagState::new(now_iso());
+                while let Some(delivery) = sub.recv_delivery().await {
+                    match delivery {
+                        Delivery::Batch(events) => {
+                            for event in events {
+                                if lag.first_sighting(&event) {
+                                    services.handle_completion_event(&event).await;
+                                }
+                            }
+                        }
+                        // The ring dropped events at this point. Completions
+                        // are logged before broadcast: replay the ones this
+                        // loop has not handled. The lag state also skips the
+                        // live copies of replayed rows still queued behind
+                        // this marker.
+                        Delivery::Lagged(skipped) => {
+                            tracing::warn!(skipped, "completion delivery loop lagged; replaying completions from the event log");
+                            let events = services.completion_events_for_replay(&lag).await;
+                            lag.replay_read_at(now_iso());
+                            for event in events {
+                                if lag.first_replay_sighting(&event) {
+                                    services.handle_completion_event(&event).await;
+                                }
+                            }
+                        }
+                        Delivery::Fence(_) | Delivery::Monitor(_) | Delivery::HistoryChanged => {}
                     }
                 }
             })
