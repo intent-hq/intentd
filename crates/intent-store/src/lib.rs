@@ -1008,6 +1008,19 @@ impl crate::SqliteStore {
         owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
         startup: Option<intent_core::startup::StartupStatus>,
     ) -> Result<Self> {
+        #[cfg(windows)]
+        if sqlite_file(db_path)
+            .as_os_str()
+            .to_string_lossy()
+            .starts_with(r"\\")
+        {
+            tracing::warn!(
+                path = %db_path.display(),
+                "SQLite opens the database on a path starting with \\\\, so it uses its \
+                 network-share locking, which can leave WAL read locks behind and pin the WAL \
+                 (intent-hq/intent#10613); a shorter plain data directory path avoids this"
+            );
+        }
         let wal_replay = replay_leftover_wal(db_path, owner.clone(), startup.as_ref()).await;
         let write_pool = match &owner {
             Some(_) => connect_write_owned(db_path, WRITE_ACQUIRE_TIMEOUT, owner.clone()).await?,

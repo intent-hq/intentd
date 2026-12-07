@@ -1656,6 +1656,22 @@ jobs:
             exit 1
           fi
           rustup run "$INTENTD_DIAGNOSTIC_TOOLCHAIN" cargo test -p intent-services --lib --target ${{ matrix.target }} "$filter" -- --nocapture
+      # intent-hq/intent#10613: SQLite must never see a `\\?\` path, which it
+      # treats as a network share (shared -shm lock handle, leaked read locks).
+      - name: SQLite opens on a plain path (Windows runtime)
+        shell: bash
+        env:
+          INTENTD_STORE_TOOLCHAIN: ${{ steps.toolchain.outputs.channel }}
+        run: |
+          set -euo pipefail
+          test_name='tests::the_daemon_opens_sqlite_on_a_plain_windows_path'
+          listed=$(rustup run "$INTENTD_STORE_TOOLCHAIN" cargo test -p intent-store --lib --target ${{ matrix.target }} "$test_name" -- --list)
+          printf '%s\n' "$listed"
+          if ! grep -F "${test_name}: test" <<< "$listed" > /dev/null; then
+            echo '::error::The Windows plain-path SQLite test was not selected.'
+            exit 1
+          fi
+          rustup run "$INTENTD_STORE_TOOLCHAIN" cargo test -p intent-store --lib --target ${{ matrix.target }} "$test_name" -- --exact --nocapture
       # The Windows leg of the lifecycle proof (Linux runs in the queue's
       # `daemon-lifecycle` job, macOS in `build`). Its Windows Clippy is the
       # GNU-target `windows-cross-lint` on PRs and in the queue.
