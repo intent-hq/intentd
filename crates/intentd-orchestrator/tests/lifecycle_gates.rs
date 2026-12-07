@@ -423,6 +423,75 @@ async fn an_archive_that_lost_its_lease_writes_nothing_and_another_process_finis
     assert!(store_b.get_workspace(&ws).await.unwrap().archived);
 }
 
+/// A workspace retire (the purge) whose archive-fence lease is lost right
+/// before its Retired flip flips nothing and removes no folder: the
+/// workspace stays archived while another process holds the key, and that
+/// process then retires it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_purge_that_lost_its_archive_fence_flips_nothing_and_another_process_finishes_it() {
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("lifecycle-purge-fence");
+    let store_a = open(&pool, &tenant, "process-a").await;
+    let store_b = open(&pool, &tenant, "process-b").await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = services(store_a, &dir);
+    let b = services(store_b.clone(), &dir);
+    // An archived linked worktree whose checkout is already gone; its
+    // `<root>/<id>` folder holds a leftover file.
+    let ws = WorkspaceId::new();
+    let parent = dir.path().join("workspaces").join(ws.as_str());
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::write(parent.join("leftover.txt"), "purged with the folder").unwrap();
+    let now = intent_core::now_iso();
+    store_b
+        .insert_workspace(&Workspace {
+            id: ws.clone(),
+            title: "lifecycle fence".into(),
+            branch: "main".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            repository_path: Some(dir.path().join("repo").to_string_lossy().to_string()),
+            worktree_path: Some(parent.join("repo").to_string_lossy().to_string()),
+            checkout_mode: Some(intent_core::CheckoutMode::Worktree),
+            archived: true,
+            archived_at: Some(now),
+            ..Workspace::default()
+        })
+        .await
+        .expect("seed the archived workspace");
+
+    let park = park_lifecycle_step_for_test(steps::RETIRE_WORKSPACE_BEFORE_FLIP, ws.as_str());
+    let mut stale = tokio::spawn({
+        let (a, ws) = (a.clone(), ws.clone());
+        with_caller(
+            Caller::Daemon,
+            async move { a.retire_workspace(ws, None).await },
+        )
+    });
+    wait_parked(&park, &mut stale).await;
+    expire_lease(&pool, &tenant, ARCHIVE_FENCE_SCOPE, ws.as_str()).await;
+    let taken = tokio::time::timeout(
+        test_timeout(Duration::from_secs(30)),
+        store_b.hold_lifecycle_lease(ARCHIVE_FENCE_SCOPE, ws.as_str()),
+    )
+    .await
+    .expect("the lapsed lease is free")
+    .unwrap();
+
+    park.release();
+    let late = finish(stale).await;
+    assert!(is_lease_lost(&late), "the stale purge stops: {late:?}");
+    let row = store_b.get_workspace(&ws).await.unwrap();
+    assert!(row.archived && !row.is_retired(), "no Retired flip landed");
+    assert!(parent.join("leftover.txt").is_file(), "no folder removed");
+
+    taken.release().await;
+    let retired = with_caller(Caller::Daemon, b.retire_workspace(ws.clone(), None))
+        .await
+        .expect("another process retires it");
+    assert!(retired.is_retired());
+}
+
 /// An idempotent retire retry of a retired agent re-runs its resource
 /// release under the same hold that read the retired mark, so a restore in
 /// another process waits for it and the retry never sweeps a restored

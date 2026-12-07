@@ -255,6 +255,14 @@ pub struct TenantSweepTiming {
     /// ([`crate::auto_archive::DEFAULT_AUTO_ARCHIVE_START_DELAY`] by
     /// default).
     pub auto_archive_start_delay: StdDuration,
+    /// The auto-retire sweep's period
+    /// ([`crate::auto_retire::DEFAULT_AUTO_RETIRE_INTERVAL`], hourly, by
+    /// default).
+    pub auto_retire_interval: StdDuration,
+    /// The delay before the auto-retire sweep's first run once its row is
+    /// first seeded ([`crate::auto_retire::DEFAULT_AUTO_RETIRE_START_DELAY`]
+    /// by default).
+    pub auto_retire_start_delay: StdDuration,
     /// The tenant's job runner limits. A handler's next delay is at least
     /// [`crate::jobs::JobLimits::poll_min`].
     pub limits: crate::jobs::JobLimits,
@@ -272,6 +280,8 @@ impl Default for TenantSweepTiming {
                 crate::attachment_idempotency_sweep::DEFAULT_SWEEP_START_DELAY,
             auto_archive_interval: crate::auto_archive::DEFAULT_AUTO_ARCHIVE_INTERVAL,
             auto_archive_start_delay: crate::auto_archive::DEFAULT_AUTO_ARCHIVE_START_DELAY,
+            auto_retire_interval: crate::auto_retire::DEFAULT_AUTO_RETIRE_INTERVAL,
+            auto_retire_start_delay: crate::auto_retire::DEFAULT_AUTO_RETIRE_START_DELAY,
             limits: crate::jobs::JobLimits::default(),
         }
     }

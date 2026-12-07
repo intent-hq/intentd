@@ -570,3 +570,106 @@ async fn an_auto_archive_that_lost_its_job_lease_archives_nothing() {
     );
     runner.abort();
 }
+
+/// The automatic purge's flip runs inside the job lease's write guard,
+/// though on a writer task of its own: a sweep whose job lease another
+/// process took retires nothing (`LeaseLost`), leaves every folder in
+/// place, stops at the first workspace, and its run records no result.
+// Current thread: the purge task runs on this thread, under the
+// thread-local subscriber that captures its logs.
+#[tokio::test]
+async fn an_auto_retire_that_lost_its_job_lease_purges_nothing() {
+    let captured = Captured::under("intent_services::auto_retire");
+    let _logs =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+    let Some(pool) = pool().await else { return };
+    let tenant = format!("job-runner-retire-guard-{}", run_id());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspaces");
+    let registry = Arc::new(
+        intent_services::SettingsRegistry::load(dir.path().join("config.toml")).expect("registry"),
+    );
+    registry
+        .apply(&[(
+            "workspace.purgeArchivedAfterDays".to_string(),
+            serde_json::json!(7),
+        )])
+        .expect("turn the automatic purge on");
+    let services = Services::new_isolated(open_as_process(&pool, &tenant, "process-a").await)
+        .with_workspaces_root(root.clone())
+        .with_settings_registry(registry);
+    let other = open_as_process(&pool, &tenant, "process-b").await;
+    let mut due = Vec::new();
+    for _ in 0..2 {
+        let id = intent_core::WorkspaceId::new();
+        let parent = root.join(id.as_str());
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::write(parent.join("leftover.txt"), "kept").unwrap();
+        let mut ws = intent_services::test_support::fixtures::workspace(&id);
+        ws.repository_path = Some(root.join("repo").to_string_lossy().to_string());
+        ws.worktree_path = Some(parent.join("repo").to_string_lossy().to_string());
+        ws.checkout_mode = Some(intent_core::CheckoutMode::Worktree);
+        ws.archived = true;
+        ws.archived_at = Some("2020-01-01T00:00:00Z".into());
+        services
+            .store()
+            .insert_workspace(&ws)
+            .await
+            .expect("insert an overdue archived workspace");
+        due.push(id);
+    }
+    let taken = Arc::new(AtomicU32::new(0));
+    let ended = Arc::new(AtomicU32::new(0));
+    let runner = services
+        .spawn_job_runner(
+            vec![Arc::new(AfterLosingTheLease {
+                job: Arc::new(intent_services::auto_retire::AutoRetireJob::new(
+                    HOUR,
+                    Duration::ZERO,
+                )),
+                pool: pool.clone(),
+                tenant: tenant.clone(),
+                other: other.clone(),
+                taken: Arc::clone(&taken),
+                ended: Arc::clone(&ended),
+            })],
+            fast(),
+        )
+        .unwrap();
+    until("the sweep to lose its lease", || {
+        taken.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    until("the sweep to end", || ended.load(Ordering::SeqCst) == 1).await;
+    for id in &due {
+        let ws = services.store().get_workspace(id).await.unwrap();
+        assert!(
+            ws.archived && !ws.is_retired(),
+            "a sweep that lost its job lease retires nothing"
+        );
+        assert!(
+            root.join(id.as_str()).join("leftover.txt").is_file(),
+            "and removes no folder"
+        );
+    }
+    let status = other
+        .job_status(intent_services::auto_retire::AUTO_RETIRE_JOB, "")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!status.finished, "the lost run records no result");
+    let lost: Vec<_> = captured
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, fields)| fields.contains("lease lost; stopping"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        lost.len(),
+        1,
+        "the purge failed with LeaseLost and the sweep stopped there: {lost:?}"
+    );
+    runner.abort();
+}

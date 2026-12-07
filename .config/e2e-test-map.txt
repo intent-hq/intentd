@@ -176,12 +176,19 @@ crates/intentd-test-support/src/egress.rs            intentd::suite_e2e  e2e_tes
 crates/intent-sourcecontrol/src/device_flow.rs       intentd::suite_wss_repo  e2e_wss_github_device_flow
 crates/intent-sourcecontrol/src/github_transport.rs  intentd::suite_wss_repo  e2e_wss_github_device_flow
 
-# The auto-archive job runs on both daemons' job runners: its runner tests
-# live in intent-app (desktop runner) and intentd-orchestrator (Postgres
-# tenant runner, lost job lease).
+# The auto-archive and auto-retire jobs run on both daemons' job runners:
+# their runner tests live in intent-app (desktop runner) and
+# intentd-orchestrator (Postgres tenant runner, lost job lease).
 crates/intent-services/src/auto_archive.rs            intent-app::tenant_startup
 crates/intent-services/src/auto_archive.rs            intentd-orchestrator::store_sweeps
 crates/intent-services/src/auto_archive.rs            intentd-orchestrator::job_runner
+crates/intent-services/src/auto_retire.rs             intent-app::tenant_startup
+crates/intent-services/src/auto_retire.rs             intentd-orchestrator::store_sweeps
+crates/intent-services/src/auto_retire.rs             intentd-orchestrator::job_runner
+
+# The purge's lost-lease test (Postgres, two processes) lives in
+# intentd-orchestrator.
+crates/intent-services/src/retire.rs                  intentd-orchestrator::lifecycle_gates
 
 # Source readers: tests that read another crate's source text (scan it or run
 # it). A change to that source selects only its own crate, so each reader is
@@ -197,6 +204,7 @@ crates/*/src/*.rs                                     intent-core::secret_store_
 crates/*/src/*.rs                                     intent-app::token_usage_scan_is_a_job
 crates/*/src/*.rs                                     intent-app::attachment_sweep_is_a_job
 crates/*/src/*.rs                                     intent-app::auto_archive_is_a_job
+crates/*/src/*.rs                                     intent-app::auto_retire_is_a_job
 crates/intentd/src/main.rs                            intentd-orchestrator::startup_parity
 crates/intent-app/src/lib.rs                          intentd-orchestrator::startup_parity
 crates/intent-app/src/tenant.rs                       intentd-orchestrator::startup_parity

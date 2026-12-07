@@ -29,6 +29,13 @@ pub mod steps {
     /// `workspace.archive`, under the archive-fence lease, right before the
     /// Archived flip commits (key: workspace id).
     pub const ARCHIVE_BEFORE_COMMIT: &str = "workspace-archive/before-commit";
+    /// `workspace.retire` (and the automatic purge), under the archive-fence
+    /// lease, right before the Retired flip commits (key: workspace id).
+    pub const RETIRE_WORKSPACE_BEFORE_FLIP: &str = "workspace-retire/before-flip";
+    /// `workspace.retire` (and the automatic purge), right after the Retired
+    /// flip committed, before the folder and the agents go (key: workspace
+    /// id).
+    pub const RETIRE_WORKSPACE_AFTER_FLIP: &str = "workspace-retire/after-flip";
 }
 
 /// Holds the operation at `step` of `key` while a test parks it there; a
@@ -40,6 +47,7 @@ pub mod steps {
 pub(crate) async fn park(step: &'static str, key: &str) {
     #[cfg(any(test, feature = "test-hooks"))]
     if let Some(park) = parks::take(step, key) {
+        parks::record_guards(step, key, intent_store::LeaseWriteGuards::current().len());
         park.pause().await;
     }
     #[cfg(not(any(test, feature = "test-hooks")))]
@@ -57,6 +65,15 @@ pub fn park_lifecycle_step_for_test(
     key: &str,
 ) -> std::sync::Arc<LifecyclePark> {
     parks::add(step, key)
+}
+
+/// Test seam: how many leases the writes of the parked run of `step` for
+/// `key` guarded when it reached the park (`None` before it did).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+#[must_use]
+pub fn lifecycle_step_guards_for_test(step: &'static str, key: &str) -> Option<usize> {
+    parks::guards(step, key)
 }
 
 /// A parked lifecycle step: the test waits with `reached` until the
@@ -86,6 +103,28 @@ mod parks {
             .unwrap_or_else(PoisonError::into_inner)
             .insert((step, key.to_owned()), Arc::clone(&park));
         park
+    }
+
+    type Guards = Mutex<HashMap<(&'static str, String), usize>>;
+
+    fn guards_at() -> &'static Guards {
+        static GUARDS: OnceLock<Guards> = OnceLock::new();
+        GUARDS.get_or_init(Guards::default)
+    }
+
+    pub(super) fn record_guards(step: &'static str, key: &str, guards: usize) {
+        guards_at()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((step, key.to_owned()), guards);
+    }
+
+    pub(super) fn guards(step: &'static str, key: &str) -> Option<usize> {
+        guards_at()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(step, key.to_owned()))
+            .copied()
     }
 
     pub(super) fn take(step: &'static str, key: &str) -> Option<Arc<SupervisePark>> {
