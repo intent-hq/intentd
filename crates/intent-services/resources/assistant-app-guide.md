@@ -705,6 +705,14 @@ installed or it is already enabled. An enabled but missing installation stays
 visible so you can disable it; it disappears afterward. Sign-in is not required
 for an installed Auggie to appear.
 
+<!-- Unsloth model download progress: packages/intentd/crates/intent-services/src/unsloth_server.rs. -->
+When an Unsloth agent downloads a model on first use, the chat startup status shows the
+download percentage, total size, and transfer rate (once measured), then switches to
+loading while the model initializes in memory. Already-cached models skip the download
+progress line. Older Unsloth CLI versions that do not expose the progress API fall back
+to coarser CLI output when available or to a generic preparation message; older versions
+may differ and show only the generic preparation message.
+
 **Provider profiles.** A profile runs the installed
 CLI with its own environment variables, for example a work and a personal account
 or a different endpoint. In **Settings → Providers**, open the ⋯ menu on Codex or

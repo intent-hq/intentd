@@ -989,6 +989,10 @@ impl DownloadProgressTracker {
         self.saw_download
     }
 
+    fn note_external_download(&mut self) {
+        self.saw_download = true;
+    }
+
     fn record(&mut self, reading: &DownloadProgressReading, now: Instant) -> Option<String> {
         let downloaded = reading.downloaded_bytes;
         let completed = reading.completed_bytes;
@@ -1162,6 +1166,13 @@ fn parse_start_api_key_line(line: &str) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliFallbackState {
+    None,
+    Downloading,
+    LoadingAnnounced,
+}
+
 /// Best-effort poller for Unsloth Studio's model-download progress endpoints
 /// (`/api/hub/…` with `/api/models/…` fallback on 404). Never fails startup.
 struct DownloadProgressPoller {
@@ -1170,7 +1181,10 @@ struct DownloadProgressPoller {
     expected_bytes: u64,
     prefix: &'static str,
     http_disabled: bool,
+    rejected_api_key: Option<String>,
     tracker: DownloadProgressTracker,
+    cli_state: CliFallbackState,
+    mint_completed: bool,
     last_emitted: Option<String>,
 }
 
@@ -1182,9 +1196,16 @@ impl DownloadProgressPoller {
             expected_bytes: expected_bytes.unwrap_or(0),
             prefix: "/api/hub",
             http_disabled: false,
+            rejected_api_key: None,
             tracker: DownloadProgressTracker::new(repo_id.to_string(), expected_bytes),
+            cli_state: CliFallbackState::None,
+            mint_completed: false,
             last_emitted: None,
         }
+    }
+
+    fn on_mint_complete(&mut self) {
+        self.mint_completed = true;
     }
 
     fn has_progress(&self) -> bool {
@@ -1206,6 +1227,9 @@ impl DownloadProgressPoller {
         port: u16,
         api_key: &str,
     ) -> Option<DownloadProgressReading> {
+        if self.rejected_api_key.as_deref() == Some(api_key) {
+            return None;
+        }
         // repo-slug-fold: allow — checking Hugging Face model name for GGUF endpoint routing, not forge slug identity
         let is_gguf = !self.quant.is_empty() || self.repo_id.to_ascii_lowercase().contains("gguf");
         loop {
@@ -1236,8 +1260,12 @@ impl DownloadProgressPoller {
                 404 if self.prefix == "/api/hub" => {
                     self.prefix = "/api/models";
                 }
-                401 | 403 | 404 => {
+                404 => {
                     self.http_disabled = true;
+                    return None;
+                }
+                401 | 403 => {
+                    self.rejected_api_key = Some(api_key.to_string());
                     return None;
                 }
                 _ => return None,
@@ -1256,8 +1284,22 @@ impl DownloadProgressPoller {
         if !self.http_disabled {
             if let Some(key) = api_key {
                 if let Some(reading) = self.fetch_reading(client, port, key).await {
+                    if self.mint_completed
+                        && self.cli_state != CliFallbackState::None
+                        && !self.tracker.saw_download()
+                    {
+                        self.tracker.note_external_download();
+                    }
                     if let Some(msg) = self.tracker.record(&reading, Instant::now()) {
                         return self.emit_if_changed(msg, status);
+                    }
+                    if self.mint_completed
+                        && self.cli_state == CliFallbackState::Downloading
+                        && reading.downloaded_bytes == 0
+                    {
+                        self.cli_state = CliFallbackState::LoadingAnnounced;
+                        return self
+                            .emit_if_changed(format!("Loading model {}…", self.repo_id), status);
                     }
                     return false;
                 }
@@ -1265,6 +1307,7 @@ impl DownloadProgressPoller {
         }
         if !self.tracker.saw_download() {
             if let Some(cli) = cli_fallback {
+                self.cli_state = CliFallbackState::Downloading;
                 let msg = format_download_status(
                     &self.repo_id,
                     cli.percent,
@@ -1272,6 +1315,10 @@ impl DownloadProgressPoller {
                     cli.rate.as_deref(),
                 );
                 return self.emit_if_changed(msg, status);
+            }
+            if self.mint_completed && self.cli_state == CliFallbackState::Downloading {
+                self.cli_state = CliFallbackState::LoadingAnnounced;
+                return self.emit_if_changed(format!("Loading model {}…", self.repo_id), status);
             }
         }
         false
@@ -1868,7 +1915,7 @@ impl UnslothServerManager {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     async fn resolve_quant_variant(&self, repo_id: &str) -> String {
         self.resolve_quant_and_size(repo_id).await.0
     }
@@ -2118,6 +2165,7 @@ impl UnslothServerManager {
                 self.config.mint_timeout,
             )
             .await?;
+        progress_poller.on_mint_complete();
         self.set_phase(Some("loading"));
 
         // Phase 3: model ready — authed probe answers 200. First use can mean
@@ -5659,6 +5707,190 @@ esac
                 msgs.iter()
                     .any(|m| m == &format!("Downloading model {REPO}… 73% of 20.0 GB")),
                 "expected phase-3 HTTP progress message, got: {msgs:?}"
+            );
+
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn cli_fallback_transitions_to_loading_in_phase_3_when_progress_api_is_absent() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let release_mint = dir.path().join("release-mint");
+            let ready_flag = dir.path().join("model-ready");
+            let ready_flag_http = ready_flag.clone();
+
+            // Progress endpoints return 404 (older server without progress API),
+            // and /v1/models stays 401 until the test observes the Loading transition.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let ready = ready_flag_http.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let first_line = req.lines().next().unwrap_or("");
+                        let resp = if first_line.contains("download-progress") {
+                            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"
+                        } else if req.contains("Bearer sk-unsloth-test-key") && ready.exists() {
+                            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}"
+                        } else {
+                            "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n"
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let cfg_dir = dir.path().join(".unsloth/studio/auth/agents/opencode");
+            let config_body = GENERATED_CONFIG_FIXTURE
+                .replace("127.0.0.1:8888", &format!("127.0.0.1:{port}"))
+                .replace('\'', "");
+            let binary_path = dir.path().join("unsloth");
+            let script = format!(
+                "#!/bin/sh\ncase \"$1\" in\n  run) sleep 300 ;;\n  start)\n    echo 'Downloading model [=========>..............]  40% 8.0 GiB / 20.0 GiB | 50.0 MiB/s'\n    while [ ! -e '{release}' ]; do sleep 0.02; done\n    mkdir -p '{cfg}' && cat > '{cfg}/opencode.json' <<'EOF'\n{config_body}\nEOF\n    ;;\nesac\n",
+                release = release_mint.display(),
+                cfg = cfg_dir.display(),
+            );
+            std::fs::write(&binary_path, script).expect("write stub");
+            std::fs::set_permissions(&binary_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+
+            let mgr = UnslothServerManager::with_config(test_config(
+                binary_path,
+                dir.path().to_path_buf(),
+                port,
+            ));
+
+            let dl_msg = format!("Downloading model {REPO}… 40% of 20.0 GB (50.0 MB/s)");
+            let loading_msg = format!("Loading model {REPO}…");
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let m2 = messages.clone();
+            let release_cb = release_mint.clone();
+            let ready_cb = ready_flag.clone();
+            let dl_cb = dl_msg.clone();
+            let loading_cb = loading_msg.clone();
+            mgr.ensure_endpoint(REPO, None, 0, &move |_, m| {
+                if m == dl_cb {
+                    let _ = std::fs::write(&release_cb, b"done");
+                } else if m == loading_cb {
+                    let _ = std::fs::write(&ready_cb, b"ready");
+                }
+                m2.lock().unwrap().push(m);
+            })
+            .await
+            .expect("startup completes");
+
+            let msgs = messages.lock().unwrap().clone();
+            let dl_idx = msgs
+                .iter()
+                .position(|m| m == &dl_msg)
+                .expect("CLI download progress emitted");
+            let load_idx = msgs
+                .iter()
+                .position(|m| m == &loading_msg)
+                .expect("loading transition emitted in phase 3");
+            assert!(
+                load_idx > dl_idx,
+                "loading transition must follow CLI download progress: {msgs:?}"
+            );
+
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn early_key_401_does_not_disable_phase_3_http_progress_with_minted_key() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let release_mint = dir.path().join("release-mint");
+            let release_mint_http = release_mint.clone();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().unwrap().port();
+            let phase3_progress_seen = Arc::new(AtomicUsize::new(0));
+            let phase3_progress_http = phase3_progress_seen.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let release = release_mint_http.clone();
+                    let p3 = phase3_progress_http.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let first_line = req.lines().next().unwrap_or("");
+                        let resp = if first_line.contains("/api/hub/gguf-download-progress") {
+                            if req.contains("Bearer sk-rejected-early-key") {
+                                let _ = std::fs::write(&release, b"done");
+                                "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n".to_string()
+                            } else if req.contains("Bearer sk-unsloth-test-key") {
+                                p3.fetch_add(1, Ordering::SeqCst);
+                                let body = format!(
+                                    r#"{{"downloaded_bytes":{},"completed_bytes":0,"expected_bytes":{},"progress":0.61,"complete_on_disk":false}}"#,
+                                    12 * GIB,
+                                    20 * GIB,
+                                );
+                                format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            } else {
+                                "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n".to_string()
+                            }
+                        } else if req.contains("Bearer sk-unsloth-test-key")
+                            && p3.load(Ordering::SeqCst) > 0
+                        {
+                            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}".to_string()
+                        } else {
+                            "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n".to_string()
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let cfg_dir = dir.path().join(".unsloth/studio/auth/agents/opencode");
+            let config_body = GENERATED_CONFIG_FIXTURE
+                .replace("127.0.0.1:8888", &format!("127.0.0.1:{port}"))
+                .replace('\'', "");
+            let binary_path = dir.path().join("unsloth");
+            let script = format!(
+                "#!/bin/sh\ncase \"$1\" in\n  run)\n    echo \"{START_API_KEY_PREFIX}sk-rejected-early-key\"\n    sleep 300\n    ;;\n  start)\n    while [ ! -e '{release}' ]; do sleep 0.02; done\n    mkdir -p '{cfg}' && cat > '{cfg}/opencode.json' <<'EOF'\n{config_body}\nEOF\n    ;;\nesac\n",
+                release = release_mint.display(),
+                cfg = cfg_dir.display(),
+            );
+            std::fs::write(&binary_path, script).expect("write stub");
+            std::fs::set_permissions(&binary_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+
+            let mgr = UnslothServerManager::with_config(test_config(
+                binary_path,
+                dir.path().to_path_buf(),
+                port,
+            ));
+
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let m2 = messages.clone();
+            mgr.ensure_endpoint(REPO, None, 0, &move |_, m| {
+                m2.lock().unwrap().push(m);
+            })
+            .await
+            .expect("startup completes");
+
+            let msgs = messages.lock().unwrap().clone();
+            assert!(
+                msgs.iter()
+                    .any(|m| m == &format!("Downloading model {REPO}… 61% of 20.0 GB")),
+                "expected phase-3 HTTP progress after early-key 401, got: {msgs:?}"
             );
 
             mgr.shutdown().await;
