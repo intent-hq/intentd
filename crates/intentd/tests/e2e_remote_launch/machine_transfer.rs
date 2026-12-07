@@ -53,6 +53,15 @@ async fn cli_transfers_invite_only_runner_cloud_order_and_saved_hosts_copy_only(
     std::fs::create_dir_all(&target_dir).unwrap();
     std::fs::create_dir_all(&runner_dir).unwrap();
 
+    // Give Runner R a routable listener bind so its delegated `nodeProtocol 25`
+    // invite advertises a non-loopback address (fresh configs default to
+    // loopback-only, which `pairing_hosts` intentionally refuses to advertise).
+    std::fs::write(
+        runner_dir.join("config.toml"),
+        "[server]\nbindAddress = \"0.0.0.0\"\n",
+    )
+    .expect("seed runner config.toml with wide bindAddress");
+
     let (_source, source_port, source_fp) = spawn_machine(&source_dir, &[]).await;
     let (_target, target_port, target_fp) = spawn_machine(&target_dir, &[]).await;
     let (_runner, runner_port, runner_fp) = spawn_machine(&runner_dir, &[]).await;
