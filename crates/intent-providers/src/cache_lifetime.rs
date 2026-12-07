@@ -1,33 +1,30 @@
 //! Prompt-cache lifetime per provider and model family
 //! (intent-hq/intent#10787). The daemon serves
-//! `contextUsage.cacheExpiresAt = updatedAt + lifetime`; clients warn before a
-//! user send re-sends a large context whose cache has expired, and
-//! auto-compaction only runs where the lifetime is at least
-//! [`AUTO_COMPACT_MIN_LIFETIME`]. The values are estimates from the provider
-//! audit in the intent-hq/intent#10787 workspace notes.
+//! `contextUsage.cacheExpiresAt = updatedAt + lifetime` only when a provider's
+//! exact cache TTL is known; providers with best-effort, undocumented, local,
+//! or routed caches omit `cacheExpiresAt` / `cacheLifetimeMs` so clients show
+//! no warm/countdown/expired state. Auto-compaction only runs where the known
+//! lifetime is at least [`AUTO_COMPACT_MIN_LIFETIME`].
 
 use std::time::Duration;
 
 use crate::config::base_provider_id;
 
-/// Lifetime for a provider or model with no table entry.
-pub const DEFAULT_CACHE_LIFETIME: Duration = Duration::from_secs(5 * 60);
-
 /// A model id for the E2E-only `mock` provider that gets a 60-minute cache,
-/// so end-to-end tests cover auto-compaction; every other mock model keeps
-/// the 5-minute default.
+/// so end-to-end tests cover auto-compaction; every other mock model gets a
+/// 5-minute test cache.
 pub const MOCK_LONG_CACHE_MODEL: &str = "long-cache";
 
-/// Auto-compaction runs only for lifetimes of at least this long: with a
+/// Auto-compaction runs only for known lifetimes of at least this long: with a
 /// short cache, "shortly before expiry" means right after every turn.
 pub const AUTO_COMPACT_MIN_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 /// One table row: a base provider id and a model-id prefix (`""` matches
-/// any model).
+/// any model). `None` means the provider has no guaranteed/known exact TTL.
 struct Entry {
     provider: &'static str,
     model_prefix: &'static str,
-    lifetime: Duration,
+    lifetime: Option<Duration>,
 }
 
 const fn minutes(m: u64) -> Duration {
@@ -35,99 +32,109 @@ const fn minutes(m: u64) -> Duration {
 }
 
 /// The first matching row wins, so list specific prefixes before `""`.
-/// Rows at the default value are kept so a measured value replaces one row.
+/// Providers without a known exact TTL resolve to `None` so the daemon omits
+/// `cacheExpiresAt` / `cacheLifetimeMs` on the wire.
 const TABLE: &[Entry] = &[
     // Claude Code writes 1-hour cache entries (API-key users can get 5 min).
     Entry {
         provider: "claude-code",
         model_prefix: "",
-        lifetime: minutes(60),
+        lifetime: Some(minutes(60)),
     },
-    // OpenAI in-memory retention is minutes; codex does not report 24 h use.
+    // OpenAI in-memory retention is best-effort (5-10 min, up to 1 h off-peak);
+    // Codex CLI does not report whether 30m/12h/24h extended retention applies.
     Entry {
         provider: "codex",
         model_prefix: "gpt-",
-        lifetime: minutes(5),
+        lifetime: None,
     },
-    // Gemini implicit caching has no guaranteed lifetime.
+    // Gemini implicit caching is best-effort (RAM + up to 12h SSD / 24h cap)
+    // with no guaranteed countdown.
     Entry {
         provider: "antigravity",
         model_prefix: "gemini-",
-        lifetime: minutes(5),
+        lifetime: None,
     },
-    // xAI documents no lifetime.
+    // xAI documents no fixed TTL (automatic best-effort in memory).
     Entry {
         provider: "grok",
         model_prefix: "grok-",
-        lifetime: minutes(5),
+        lifetime: None,
     },
-    // DeepSeek's disk cache has no documented lifetime.
+    // DeepSeek's distributed disk cache is best-effort ("hours to days").
     Entry {
         provider: "dsh",
         model_prefix: "deepseek-",
-        lifetime: minutes(5),
+        lifetime: None,
     },
-    // Routers do not report which vendor rule applied.
+    // Local KV cache is memory-evicted, not time-based.
+    Entry {
+        provider: "unsloth",
+        model_prefix: "",
+        lifetime: None,
+    },
+    // Routers do not report which upstream vendor rule applied.
     Entry {
         provider: "pi",
         model_prefix: "",
-        lifetime: minutes(5),
+        lifetime: None,
     },
     Entry {
         provider: "opencode",
         model_prefix: "",
-        lifetime: minutes(5),
-    },
-    Entry {
-        provider: "unsloth",
-        model_prefix: "",
-        lifetime: minutes(5),
+        lifetime: None,
     },
     Entry {
         provider: "droid",
         model_prefix: "",
-        lifetime: minutes(5),
+        lifetime: None,
     },
     Entry {
         provider: "cursor",
         model_prefix: "",
-        lifetime: minutes(5),
+        lifetime: None,
     },
     Entry {
         provider: "auggie",
         model_prefix: "",
-        lifetime: minutes(5),
+        lifetime: None,
     },
     // The E2E-only mock provider (needs MOCK_AGENT_SCRIPT_PATH).
     Entry {
         provider: "mock",
         model_prefix: MOCK_LONG_CACHE_MODEL,
-        lifetime: minutes(60),
+        lifetime: Some(minutes(60)),
+    },
+    Entry {
+        provider: "mock",
+        model_prefix: "",
+        lifetime: Some(minutes(5)),
     },
     // Hidden provider; its adapter was not available to audit.
     Entry {
         provider: "cortex",
         model_prefix: "",
-        lifetime: minutes(5),
+        lifetime: None,
     },
 ];
 
-/// The prompt-cache lifetime for `provider` (a registered id or a profile
-/// reference) running `model` (the effective model id, if known).
+/// The known prompt-cache lifetime for `provider` (a registered id or a profile
+/// reference) running `model` (the effective model id, if known), or `None`
+/// when the provider's exact TTL is unknown or best-effort.
 #[must_use]
-pub fn cache_lifetime(provider: &str, model: Option<&str>) -> Duration {
+pub fn cache_lifetime(provider: &str, model: Option<&str>) -> Option<Duration> {
     let base = base_provider_id(provider);
     let model = model.unwrap_or("").to_ascii_lowercase();
     TABLE
         .iter()
         .find(|e| e.provider == base && model.starts_with(e.model_prefix))
-        .map_or(DEFAULT_CACHE_LIFETIME, |e| e.lifetime)
+        .and_then(|e| e.lifetime)
 }
 
 /// Whether auto-compaction may run for this provider and model.
 #[must_use]
 pub fn auto_compact_eligible(provider: &str, model: Option<&str>) -> bool {
-    cache_lifetime(provider, model) >= AUTO_COMPACT_MIN_LIFETIME
+    cache_lifetime(provider, model).is_some_and(|lifetime| lifetime >= AUTO_COMPACT_MIN_LIFETIME)
 }
 
 #[cfg(test)]
@@ -136,26 +143,27 @@ mod tests {
 
     #[test]
     fn every_table_entry_resolves() {
-        let cases: &[(&str, Option<&str>, u64)] = &[
-            ("claude-code", Some("claude-opus-5-5[1m]"), 60),
-            ("claude-code", None, 60),
-            ("codex", Some("gpt-5.5"), 5),
-            ("antigravity", Some("gemini-3.8-flash"), 5),
-            ("grok", Some("grok-code-2"), 5),
-            ("dsh", Some("deepseek-v4"), 5),
-            ("pi", Some("claude-sonnet-5"), 5),
-            ("opencode", Some("anthropic/claude-sonnet-5"), 5),
-            ("unsloth", Some("qwen3"), 5),
-            ("droid", Some("claude-opus-5"), 5),
-            ("cursor", Some("auto"), 5),
-            ("auggie", Some("sonnet5"), 5),
-            ("cortex", Some("claude-sonnet-5"), 5),
-            ("mock", Some(MOCK_LONG_CACHE_MODEL), 60),
+        let cases: &[(&str, Option<&str>, Option<u64>)] = &[
+            ("claude-code", Some("claude-opus-5-5[1m]"), Some(60)),
+            ("claude-code", None, Some(60)),
+            ("codex", Some("gpt-5.5"), None),
+            ("antigravity", Some("gemini-3.8-flash"), None),
+            ("grok", Some("grok-code-2"), None),
+            ("dsh", Some("deepseek-v4"), None),
+            ("unsloth", Some("qwen3"), None),
+            ("pi", Some("claude-sonnet-5"), None),
+            ("opencode", Some("anthropic/claude-sonnet-5"), None),
+            ("droid", Some("claude-opus-5"), None),
+            ("cursor", Some("auto"), None),
+            ("auggie", Some("sonnet5"), None),
+            ("cortex", Some("claude-sonnet-5"), None),
+            ("mock", Some(MOCK_LONG_CACHE_MODEL), Some(60)),
+            ("mock", Some("default"), Some(5)),
         ];
         for (provider, model, want) in cases {
             assert_eq!(
                 cache_lifetime(provider, *model),
-                minutes(*want),
+                want.map(minutes),
                 "{provider} {model:?}"
             );
         }
@@ -163,27 +171,28 @@ mod tests {
     }
 
     #[test]
-    fn unknown_provider_or_model_family_uses_the_default() {
-        assert_eq!(cache_lifetime("mock", Some("x")), DEFAULT_CACHE_LIFETIME);
-        assert_eq!(
-            cache_lifetime("future-provider", None),
-            DEFAULT_CACHE_LIFETIME
-        );
-        assert_eq!(cache_lifetime("codex", Some("o9")), DEFAULT_CACHE_LIFETIME);
+    fn unknown_provider_or_model_family_returns_none() {
+        assert_eq!(cache_lifetime("future-provider", None), None);
+        assert_eq!(cache_lifetime("codex", Some("o9")), None);
+        assert_eq!(cache_lifetime("antigravity", None), None);
     }
 
     #[test]
     fn profile_references_use_the_base_provider_row() {
-        assert_eq!(cache_lifetime("claude-code@work", None), minutes(60));
+        assert_eq!(cache_lifetime("claude-code@work", None), Some(minutes(60)));
+        assert_eq!(
+            cache_lifetime("antigravity@work", Some("gemini-4-neon")),
+            None
+        );
     }
 
     #[test]
-    fn only_claude_code_is_auto_compact_eligible() {
+    fn only_known_long_caches_are_auto_compact_eligible() {
         assert!(auto_compact_eligible(
             "claude-code",
             Some("claude-opus-5-5")
         ));
-        for p in ["codex", "antigravity", "pi", "opencode", "droid", "mock"] {
+        for p in ["codex", "antigravity", "pi", "opencode", "droid", "unsloth"] {
             assert!(!auto_compact_eligible(p, None), "{p}");
         }
         assert!(!auto_compact_eligible("mock", Some("default")));

@@ -43,8 +43,7 @@ pub use args::{
     build_provider_env_with_unsloth, enhanced_path, ArgInputs, UnslothEndpoint, UnslothModelLimit,
 };
 pub use cache_lifetime::{
-    auto_compact_eligible, cache_lifetime, AUTO_COMPACT_MIN_LIFETIME, DEFAULT_CACHE_LIFETIME,
-    MOCK_LONG_CACHE_MODEL,
+    auto_compact_eligible, cache_lifetime, AUTO_COMPACT_MIN_LIFETIME, MOCK_LONG_CACHE_MODEL,
 };
 pub use config::npx_install_args;
 pub use config::{
