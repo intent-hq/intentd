@@ -330,10 +330,14 @@ pub(crate) mod rules {
     ///
     /// While a list take waits (its live mark, see
     /// [`ForgeBudgetPolicy::hold_min_cost`]), a smaller take must also
-    /// leave the list's cost in the bucket (capped at capacity), and its
-    /// wait ends no later than the mark's expiry. A denied list take sets
-    /// or renews the mark until its wait plus `hold_ttl`; a granted take at
-    /// least as large clears it, and an expired mark is cleared.
+    /// leave the list's cost in the bucket: one that cannot even from a
+    /// full bucket waits for the list. A held take's wait ends no later
+    /// than the mark's expiry. A list denied for tokens sets or renews the
+    /// mark until its wait plus `hold_ttl`, one denied by a pause until the
+    /// pause's end plus `hold_ttl`; a granted take at least as large clears
+    /// it (one mark per bucket: another list's grant clears it too, and the
+    /// waiting list re-marks at its next retry), and an expired mark is
+    /// cleared.
     pub(crate) fn take(
         row: &mut BudgetRow,
         policy: &ForgeBudgetPolicy,
@@ -341,18 +345,25 @@ pub(crate) mod rules {
         cost: u64,
     ) -> ForgeGrant {
         refill(row, policy, now);
-        if let Some(until) = row.paused_until_ms.filter(|until| *until > now) {
-            return ForgeGrant::Paused(ms_duration(until - now));
-        }
         let mark = row.waiting(now);
         if mark.is_none() {
             clear_waiting(row);
         }
-        let capacity = as_f64(policy.capacity);
-        let need = as_f64(cost).min(capacity);
         // A smaller take leaves the waiting list's cost behind.
         let held_by = mark.filter(|mark| cost < mark.cost);
-        let need = held_by.map_or(need, |mark| (need + as_f64(mark.cost)).min(capacity));
+        let marks = cost >= policy.hold_min_cost && held_by.is_none();
+        if let Some(until) = row.paused_until_ms.filter(|until| *until > now) {
+            // The list keeps its place through the pause.
+            if marks {
+                set_waiting(row, policy, now, cost, mark, until);
+            }
+            return ForgeGrant::Paused(ms_duration(until - now));
+        }
+        let capacity = as_f64(policy.capacity);
+        let need = as_f64(cost).min(capacity);
+        // Uncapped: a held take that cannot leave the list's cost even
+        // from a full bucket waits for the list (or its mark's expiry).
+        let need = held_by.map_or(need, |mark| need + as_f64(mark.cost));
         if row.tokens >= need {
             row.tokens = (row.tokens - as_f64(cost)).max(-capacity);
             if mark.is_some_and(|mark| cost >= mark.cost) {
@@ -361,7 +372,7 @@ pub(crate) mod rules {
             return ForgeGrant::Granted { tokens: row.tokens };
         }
         let (rate, lowered_until) = refill_rate(row, policy, now);
-        let mut wait_ms = if rate > 0.0 {
+        let mut wait_ms = if rate > 0.0 && need <= capacity {
             (need - row.tokens) / rate
         } else {
             f64::INFINITY
@@ -380,15 +391,33 @@ pub(crate) mod rules {
             wait_ms = wait_ms.min(expires_in);
         }
         let wait = wait(wait_ms);
-        if cost >= policy.hold_min_cost && held_by.is_none() {
-            row.waiting_cost = Some(i64::try_from(cost).unwrap_or(i64::MAX));
-            row.waiting_since_ms = Some(mark.map_or(now, |mark| mark.since_ms));
-            row.waiting_until_ms = Some(
-                now.saturating_add(duration_ms(wait))
-                    .saturating_add(duration_ms(policy.hold_ttl)),
+        if marks {
+            set_waiting(
+                row,
+                policy,
+                now,
+                cost,
+                mark,
+                now.saturating_add(duration_ms(wait)),
             );
         }
         ForgeGrant::Wait(wait)
+    }
+
+    /// Sets or renews the waiting mark of a denied list take of `cost`,
+    /// expected back at `retry_at`: it lives `hold_ttl` past that, and keeps
+    /// the first denial's time.
+    fn set_waiting(
+        row: &mut BudgetRow,
+        policy: &ForgeBudgetPolicy,
+        now: i64,
+        cost: u64,
+        mark: Option<super::ForgeWaitingTake>,
+        retry_at: i64,
+    ) {
+        row.waiting_cost = Some(i64::try_from(cost).unwrap_or(i64::MAX));
+        row.waiting_since_ms = Some(mark.map_or(now, |mark| mark.since_ms));
+        row.waiting_until_ms = Some(retry_at.saturating_add(duration_ms(policy.hold_ttl)));
     }
 
     fn clear_waiting(row: &mut BudgetRow) {
@@ -678,6 +707,11 @@ fn validate_policy(policy: &ForgeBudgetPolicy) -> Result<()> {
     if !(1..=100).contains(&policy.share_percent) {
         return Err(Error::InvalidParams(
             "a forge budget's quota share is a percentage from 1 to 100".into(),
+        ));
+    }
+    if policy.hold_min_cost == 0 {
+        return Err(Error::InvalidParams(
+            "a forge budget's list cost is at least 1".into(),
         ));
     }
     Ok(())
@@ -1480,5 +1514,67 @@ mod tests {
         assert_eq!(grants, 3);
         assert_eq!(row.waiting(until), None);
         assert_eq!(row.waiting_cost, None, "an expired mark is cleared");
+    }
+
+    // A held take larger than the bucket's room beside the list (50 - 40)
+    // is never granted while the list waits: it would leave less than the
+    // list's cost. It comes back when the mark expires.
+    #[test]
+    fn a_held_take_never_leaves_less_than_the_list_cost() {
+        let small = ForgeBudgetPolicy {
+            capacity: 50,
+            ..policy()
+        };
+        let now = HOUR_MS;
+        let mut row = full(now);
+        row.tokens = 0.0;
+        assert!(matches!(
+            take(&mut row, &small, now, 40),
+            ForgeGrant::Wait(_)
+        ));
+        let until = row.waiting(now).expect("marked").until_ms;
+        let later = now + 60_000;
+        assert!((row.tokens - 0.0).abs() < f64::EPSILON);
+        refill(&mut row, &small, later);
+        assert!((row.tokens - 50.0).abs() < f64::EPSILON, "a full bucket");
+        assert_eq!(
+            take(&mut row, &small, later, 12),
+            ForgeGrant::Wait(Duration::from_millis(u64::try_from(until - later).unwrap())),
+            "12 would leave 38 of the list's 40"
+        );
+        assert!(granted(take(&mut row, &small, later, 10)), "10 leaves 40");
+        assert!(granted(take(&mut row, &small, later, 40)));
+    }
+
+    // A list refused by a pause keeps (or sets) its mark past the pause, so
+    // the small takes that retry first after the lift leave its cost.
+    #[test]
+    fn a_paused_list_keeps_its_mark_through_the_pause() {
+        let now = HOUR_MS;
+        let mut row = full(now);
+        row.tokens = 0.0;
+        pause(&mut row, now, Duration::from_secs(3600), true);
+        assert!(matches!(
+            take(&mut row, &policy(), now, 40),
+            ForgeGrant::Paused(_)
+        ));
+        let mark = row.waiting(now).expect("a paused list is marked");
+        assert_eq!(mark.until_ms, now + 3_600_000 + 360_000);
+        let lifted = now + 3_600_000;
+        row.tokens = 10.0;
+        row.refilled_at_ms = lifted;
+        assert!(matches!(
+            take(&mut row, &policy(), lifted, 3),
+            ForgeGrant::Wait(_)
+        ));
+        assert!(matches!(
+            take(&mut row, &policy(), now + 1000, 3),
+            ForgeGrant::Paused(_)
+        ));
+        assert_eq!(
+            row.waiting(now + 1000),
+            Some(mark),
+            "a small take marks nothing"
+        );
     }
 }

@@ -299,6 +299,10 @@ parity_test!(a_budget_refuses_bad_arguments, |store| {
             share_percent: 101,
             ..policy
         },
+        ForgeBudgetPolicy {
+            hold_min_cost: 0,
+            ..policy
+        },
     ] {
         assert!(matches!(
             store.take_forge_budget(KEY, 1, &bad).await,
@@ -655,7 +659,7 @@ parity_test!(
             hold_ttl: Duration::from_secs(60),
             ..list_policy()
         };
-        take_until_denied(&store, 1, &policy).await;
+        take_until_denied(&store, 1, &crate::forge_budget::policy()).await;
         let ForgeGrant::Wait(_) = store.take_forge_budget(KEY, 5, &policy).await.unwrap() else {
             panic!("an empty bucket makes the list wait");
         };
@@ -709,7 +713,7 @@ parity_test!(
 // its mark expires; after that they drain the bucket below its cost.
 parity_test!(an_abandoned_list_mark_expires, |store| {
     let policy = list_policy();
-    take_until_denied(&store, 1, &policy).await;
+    take_until_denied(&store, 1, &crate::forge_budget::policy()).await;
     let ForgeGrant::Wait(wait) = store.take_forge_budget(KEY, 5, &policy).await.unwrap() else {
         panic!("an empty bucket makes the list wait");
     };
@@ -721,7 +725,7 @@ parity_test!(an_abandoned_list_mark_expires, |store| {
         .unwrap()
         .expect("a row");
     assert_eq!(status.waiting, None, "the mark expired");
-    take_until_denied(&store, 1, &policy).await;
+    take_until_denied(&store, 1, &crate::forge_budget::policy()).await;
     let status = store
         .forge_budget_status(KEY)
         .await
