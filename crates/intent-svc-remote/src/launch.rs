@@ -1642,6 +1642,22 @@ impl RemoteLaunchPort for RemoteLaunch {
             // launched with: only a fresh launch records this one's.
             let reattach = node.reattaches(agent_id);
             let workspace_id = record.workspace_id.clone();
+            if !reattach && view.placement_error.is_some() {
+                match crate::view::update(svc.store(), &workspace_id, agent_id, |current| {
+                    current.placement_error = None;
+                })
+                .await
+                {
+                    Ok(true) => {
+                        svc.publish_agent_placement_changed(&workspace_id, agent_id)
+                            .await;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(agent = %agent_id, %error, "remote launch: could not clear the prior placement error");
+                    }
+                }
+            }
             let runtime = node
                 .launch(LaunchCommand {
                     agent_id: agent_id.clone(),
