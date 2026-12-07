@@ -748,6 +748,7 @@ impl WorkspaceApi for FakeApi {
                 mime_type: "image/png".to_string(),
                 data,
                 size_kb: 1,
+                original_name: None,
             })
         })
     }

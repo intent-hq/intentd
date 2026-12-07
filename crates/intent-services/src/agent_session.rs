@@ -3645,6 +3645,16 @@ impl Services {
                 metadata["interruptedBy"] = by.to_json();
             }
         }
+        if !live.blocks.is_empty() && reason != InterruptReason::DaemonShutdown {
+            if let Ok(session) = self.store.get_agent_session_summary(agent_id).await {
+                self.rewrite_remote_artifact_links_in_blocks(
+                    &session.workspace_id,
+                    agent_id,
+                    &mut live.blocks,
+                )
+                .await;
+            }
+        }
         // Prestaged variant (0109, intent-hq/intent#3884 part 2): a flushed
         // partial turn can already carry mid-turn placeholder blocks whose
         // heavy bodies sit staged in `agent_message_payload` under this
@@ -5658,6 +5668,11 @@ impl Services {
             && !spurious_cancel
             && (!blocks.is_empty() || abnormal_finish_reason.is_some())
         {
+            let mut blocks = blocks;
+            if !blocks.is_empty() {
+                self.rewrite_remote_artifact_links_in_blocks(workspace_id, agent_id, &mut blocks)
+                    .await;
+            }
             let ended_at = now_iso();
             let mut row_metadata = turn_timing_metadata(&turn_started_at, &ended_at);
             if let Some(reason) = &abnormal_finish_reason {
@@ -6792,6 +6807,9 @@ impl Services {
         let empty_response = harness_wake_response_is_empty(&blocks);
         let mut message_persisted = false;
         if !blocks.is_empty() {
+            let mut blocks = blocks;
+            self.rewrite_remote_artifact_links_in_blocks(workspace_id, agent_id, &mut blocks)
+                .await;
             // Prestaged variant (0109, intent-hq/intent#3884 part 2): wake
             // turns route through the same `route_notification` prestage as
             // prompt turns, so the append adopts any mid-turn staged rows.

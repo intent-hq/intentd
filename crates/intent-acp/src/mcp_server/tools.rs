@@ -390,6 +390,7 @@ API:
   ws.file.mkdir(path) → { ok, path, created?|existed? }  // Creates a directory inside the workspace.
   ws.file.rename(oldPath, newPath) → { ok, oldPath, newPath }  // Renames/moves a file or directory inside the workspace.
   ws.file.getAttachment(attachmentId, destDir?) → { path, fileName, mimeType?, size, uploadedAt }  // Copies a user-uploaded attachment into your working directory and returns the relative `path` to read it from. The attachment is referenced by an attachment notice in a message; the default destination is `.intent/attachments/` (git-ignored). Skips the copy when an identical file is already present. If the attachment's file was deleted by the user, the error says so — continue without the file instead of retrying. Attachments over 200 MiB (209715200 bytes) fail with `attachment-exceeds-cap` and nothing is copied.
+  ws.file.publish({ path, originalName?, mimeType? }) → { assetId, url, originalName, mimeType, size, markdownLink }  // Publish a checkout file to workspace assets. Accepts images, videos, PDFs, reports, archives, and binaries up to 100 MiB without base64 encoding; embed or link the returned `markdownLink` or `url` so it stays viewable after a remote sandbox stops.
   ws.file.pull({ fromAgentId, path, to? }) → { path, kind, size, sha256, files, skipped }  // Copies another agent's file or folder into your checkout. `to` defaults to `path`; use it for a log or result bundle that agent of this workspace staged in its checkout. Works between local and remote agents. Both paths must stay inside their checkout (no `..`, absolute paths, `.git`, or links that lead outside). At most 200 MiB and 100000 entries per pull; a folder merges into an existing folder, and `skipped` counts folder entries left out (`.git`, links that lead outside). Errors start with a `file-pull-*` code. The copy is neither committed nor git-ignored.
 
   ws.appLibrary.scaffold({ path, id, name, template? }) → { ok, path, template, files, nextStep }  // Labs: write a new app bundle from a bundled template. `template` is `quick-call` (default; level 2, model calls) or `repo-glance` (level 3, folder picker and `git`). `path` is the new bundle folder relative to the workspace root and must be missing or empty; `id` and `name` go into its `intent-app.json`. To build a bundle, read the intent-app skill. Errors: `invalid-manifest` (bad `id` or `name`), `unknown-template`, `path-not-empty`.
@@ -724,6 +725,7 @@ API:
   ws.file.mkdir(path) → { ok, path, created?|existed? }  // Creates a directory inside the workspace.
   ws.file.rename(oldPath, newPath) → { ok, oldPath, newPath }  // Renames/moves a file or directory inside the workspace.
   ws.file.getAttachment(attachmentId, destDir?) → { path, fileName, mimeType?, size, uploadedAt }  // Copies a user-uploaded attachment into your working directory and returns the relative `path` to read it from. The attachment is referenced by an attachment notice in a message; the default destination is `.intent/attachments/` (git-ignored). Skips the copy when an identical file is already present. If the attachment's file was deleted by the user, the error says so — continue without the file instead of retrying. Attachments over 200 MiB (209715200 bytes) fail with `attachment-exceeds-cap` and nothing is copied.
+  ws.file.publish({ path, originalName?, mimeType? }) → { assetId, url, originalName, mimeType, size, markdownLink }  // Publish a checkout file to workspace assets. Accepts images, videos, PDFs, reports, archives, and binaries up to 100 MiB without base64 encoding; embed or link the returned `markdownLink` or `url` so it stays viewable after a remote sandbox stops.
   ws.file.pull({ fromAgentId, path, to? }) → { path, kind, size, sha256, files, skipped }  // Copies another agent's file or folder into your checkout. `to` defaults to `path`; use it for a log or result bundle that agent of this workspace staged in its checkout. Works between local and remote agents. Both paths must stay inside their checkout (no `..`, absolute paths, `.git`, or links that lead outside). At most 200 MiB and 100000 entries per pull; a folder merges into an existing folder, and `skipped` counts folder entries left out (`.git`, links that lead outside). Errors start with a `file-pull-*` code. The copy is neither committed nor git-ignored.
 
   ws.appLibrary.scaffold({ path, id, name, template? }) → { ok, path, template, files, nextStep }  // Labs: write a new app bundle from a bundled template. `template` is `quick-call` (default; level 2, model calls) or `repo-glance` (level 3, folder picker and `git`). `path` is the new bundle folder relative to the workspace root and must be missing or empty; `id` and `name` go into its `intent-app.json`. To build a bundle, read the intent-app skill. Errors: `invalid-manifest` (bad `id` or `name`), `unknown-template`, `path-not-empty`.
@@ -2671,7 +2673,10 @@ mod tests {
     // Raised from 25_000 for `ws.app.question.list` and `dismiss` (~176
     // bytes, first sentences cut to a few words) so an agent can see and
     // withdraw its own pending questions.
-    const CONDENSED_DESCRIPTION_BUDGET: usize = 25_200;
+    // Raised from 25_200 for `ws.file.publish` (~160 bytes, one short first
+    // sentence) so remote agents can publish checkout files to durable
+    // workspace assets.
+    const CONDENSED_DESCRIPTION_BUDGET: usize = 25_400;
 
     /// Bytes desktop-control signatures may add on top of the rest.
     const DESKTOP_SIGNATURES_ALLOWANCE: usize = 1_500;

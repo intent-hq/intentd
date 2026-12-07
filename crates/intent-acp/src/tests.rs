@@ -9276,6 +9276,7 @@ mod wsapi3_bindings_tests {
                     mime_type: mime_type.to_string(),
                     data: "AAAA".to_string(),
                     size_kb: 1,
+                    original_name: None,
                 })
             })
         }

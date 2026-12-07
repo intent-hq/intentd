@@ -1187,6 +1187,8 @@ mod emit_path_taxonomy {
         "agent:reportToParent",
         // model_catalog.rs — models-cache version key.
         "antigravity-agy-v1:missing",
+        // remote_artifacts.rs — Markdown fenced rich-block language tag, never an event type.
+        "ws-block:video",
     ];
 
     /// `ns:name`, `ns:name:sub`, … — segments of `[A-Za-z0-9._-]`, each

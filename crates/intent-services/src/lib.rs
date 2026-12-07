@@ -70,6 +70,7 @@ mod agent_locks;
 mod agent_rpc;
 mod agent_rpc_backends;
 pub(crate) mod app_ops;
+mod remote_artifacts;
 #[cfg(windows)]
 mod win_thread;
 pub use agent_rpc::RPC_CALL_PROPOSAL_KIND;
@@ -23228,6 +23229,23 @@ impl WorkspaceApi for Services {
         Box::pin(self.file_pull_here(workspace_id, caller_agent_id, from_agent_id, path, to))
     }
 
+    fn file_publish(
+        &self,
+        workspace_id: WorkspaceId,
+        caller_agent_id: Option<AgentId>,
+        path: String,
+        original_name: Option<String>,
+        mime_type: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.file_publish_here(
+            workspace_id,
+            caller_agent_id,
+            path,
+            original_name,
+            mime_type,
+        ))
+    }
+
     fn primitive_add_reference(
         &self,
         workspace_id: WorkspaceId,
@@ -27692,6 +27710,18 @@ impl WorkspaceApi for Services {
             if let Some(content) = input.content.as_deref() {
                 note_ops::reject_numbered_read_presentation(content)?;
             }
+            let rewritten_content = match input.content {
+                Some(content) => Some(
+                    services
+                        .rewrite_remote_artifact_links_in_text(
+                            &workspace_id,
+                            caller_agent_id.as_ref(),
+                            content,
+                        )
+                        .await,
+                ),
+                None => None,
+            };
             let ws_scope = workspace_id.0.clone();
             let op_store = store.clone();
             let inflight = Arc::clone(&services.idempotency_inflight);
@@ -27708,7 +27738,7 @@ impl WorkspaceApi for Services {
                         id: NoteId::new(),
                         workspace_id,
                         title: input.title,
-                        content: new_note_content(input.content),
+                        content: new_note_content(rewritten_content),
                         content_type: ContentType::Markdown,
                         tags: input.tags.unwrap_or_default(),
                         is_pinned: false,
@@ -27977,16 +28007,68 @@ impl WorkspaceApi for Services {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
             note_ops::reject_numbered_read_presentation(&input.content)?;
+            let remote_agent = services
+                .auto_transfer_remote_agent(&workspace_id, caller_agent_id.as_ref())
+                .await;
+            let mut transfer_session = remote_agent.as_ref().map(|agent_id| {
+                crate::remote_artifacts::TransferSession::new(&services, &workspace_id, agent_id)
+            });
+            let precomputed = if let Some(session) = transfer_session.as_mut() {
+                if let Ok(snapshot) = fetch_note_peer(&store, &workspace_id, &note_id).await {
+                    if let Ok((raw_incoming, position)) = note_ops::apply_add(
+                        &snapshot.content,
+                        &input.content,
+                        input.heading.as_deref(),
+                        input.position.as_deref(),
+                    ) {
+                        let rewritten = session
+                            .rewrite_note_edit(&snapshot.content, &raw_incoming)
+                            .await;
+                        let added_length = crate::remote_artifacts::adjusted_char_len(
+                            input.content.chars().count(),
+                            raw_incoming.chars().count(),
+                            rewritten.chars().count(),
+                        );
+                        Some((snapshot.rev, rewritten, position, added_length))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // Resolved before taking the lane: it does not depend on the note.
             let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let (incoming, position) = note_ops::apply_add(
-                &note.content,
-                &input.content,
-                input.heading.as_deref(),
-                input.position.as_deref(),
-            )?;
+            let (incoming, position, added_length) = match precomputed {
+                Some((rev, rewritten, position, added_length)) if rev == note.rev => {
+                    (rewritten, position, added_length)
+                }
+                _ => {
+                    let (raw_incoming, position) = note_ops::apply_add(
+                        &note.content,
+                        &input.content,
+                        input.heading.as_deref(),
+                        input.position.as_deref(),
+                    )?;
+                    if let Some(session) = transfer_session.as_mut() {
+                        let rewritten = session
+                            .rewrite_note_edit(&note.content, &raw_incoming)
+                            .await;
+                        let added_length = crate::remote_artifacts::adjusted_char_len(
+                            input.content.chars().count(),
+                            raw_incoming.chars().count(),
+                            rewritten.chars().count(),
+                        );
+                        (rewritten, position, added_length)
+                    } else {
+                        (raw_incoming, position, input.content.chars().count())
+                    }
+                }
+            };
             let read_rev = note.rev;
             let MergedContentWrite {
                 note,
@@ -28042,7 +28124,7 @@ impl WorkspaceApi for Services {
             Ok(NoteAddResult {
                 ok: true,
                 note_id: note.id,
-                added_length: input.content.chars().count(),
+                added_length,
                 total_length,
                 position,
                 old_content,
@@ -28074,12 +28156,74 @@ impl WorkspaceApi for Services {
                 ));
             }
             note_ops::reject_numbered_read_presentation(&input.new)?;
+            let remote_agent = services
+                .auto_transfer_remote_agent(&workspace_id, caller_agent_id.as_ref())
+                .await;
+            let mut transfer_session = remote_agent.as_ref().map(|agent_id| {
+                crate::remote_artifacts::TransferSession::new(&services, &workspace_id, agent_id)
+            });
+            let precomputed = if let Some(session) = transfer_session.as_mut() {
+                if let Ok(snapshot) = fetch_note_peer(&store, &workspace_id, &note_id).await {
+                    if let Ok((raw_incoming, match_position, was_empty)) =
+                        note_ops::apply_edit(&snapshot.content, &input.old, &input.new)
+                    {
+                        let rewritten = session
+                            .rewrite_note_edit(&snapshot.content, &raw_incoming)
+                            .await;
+                        let new_text_length = crate::remote_artifacts::adjusted_char_len(
+                            input.new.chars().count(),
+                            raw_incoming.chars().count(),
+                            rewritten.chars().count(),
+                        );
+                        Some((
+                            snapshot.rev,
+                            rewritten,
+                            match_position,
+                            was_empty,
+                            new_text_length,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // Resolved before taking the lane: it does not depend on the note.
             let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let (incoming, match_position, was_empty) =
-                note_ops::apply_edit(&note.content, &input.old, &input.new)?;
+            let (incoming, match_position, was_empty, new_text_length) = match precomputed {
+                Some((rev, rewritten, match_position, was_empty, new_text_length))
+                    if rev == note.rev =>
+                {
+                    (rewritten, match_position, was_empty, new_text_length)
+                }
+                _ => {
+                    let (raw_incoming, match_position, was_empty) =
+                        note_ops::apply_edit(&note.content, &input.old, &input.new)?;
+                    if let Some(session) = transfer_session.as_mut() {
+                        let rewritten = session
+                            .rewrite_note_edit(&note.content, &raw_incoming)
+                            .await;
+                        let new_text_length = crate::remote_artifacts::adjusted_char_len(
+                            input.new.chars().count(),
+                            raw_incoming.chars().count(),
+                            rewritten.chars().count(),
+                        );
+                        (rewritten, match_position, was_empty, new_text_length)
+                    } else {
+                        (
+                            raw_incoming,
+                            match_position,
+                            was_empty,
+                            input.new.chars().count(),
+                        )
+                    }
+                }
+            };
             let read_rev = note.rev;
             let MergedContentWrite {
                 note,
@@ -28139,7 +28283,7 @@ impl WorkspaceApi for Services {
                 } else {
                     input.old.chars().count()
                 },
-                new_text_length: input.new.chars().count(),
+                new_text_length,
                 match_position,
                 old_content,
                 new_content: final_content,
@@ -28165,12 +28309,55 @@ impl WorkspaceApi for Services {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
             note_ops::reject_numbered_read_presentation(&input.content)?;
+            let remote_agent = services
+                .auto_transfer_remote_agent(&workspace_id, caller_agent_id.as_ref())
+                .await;
+            let mut transfer_session = remote_agent.as_ref().map(|agent_id| {
+                crate::remote_artifacts::TransferSession::new(&services, &workspace_id, agent_id)
+            });
+            let precomputed = if let Some(session) = transfer_session.as_mut() {
+                if let Ok(snapshot) = fetch_note_peer(&store, &workspace_id, &note_id).await {
+                    if let Ok(raw_incoming) = note_ops::apply_edit_lines(
+                        &snapshot.content,
+                        input.start,
+                        input.end,
+                        &input.content,
+                    ) {
+                        let rewritten = session
+                            .rewrite_note_edit(&snapshot.content, &raw_incoming)
+                            .await;
+                        Some((snapshot.rev, rewritten))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // Resolved before taking the lane: it does not depend on the note.
             let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let incoming =
-                note_ops::apply_edit_lines(&note.content, input.start, input.end, &input.content)?;
+            let incoming = match precomputed {
+                Some((rev, rewritten)) if rev == note.rev => rewritten,
+                _ => {
+                    let raw_incoming = note_ops::apply_edit_lines(
+                        &note.content,
+                        input.start,
+                        input.end,
+                        &input.content,
+                    )?;
+                    if let Some(session) = transfer_session.as_mut() {
+                        session
+                            .rewrite_note_edit(&note.content, &raw_incoming)
+                            .await
+                    } else {
+                        raw_incoming
+                    }
+                }
+            };
             let read_rev = note.rev;
             let MergedContentWrite {
                 note,
@@ -28506,21 +28693,30 @@ impl WorkspaceApi for Services {
             let asset_id = note_ops::parse_asset_id(&asset)?;
             let root = assets_root
                 .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
-            let path = note_ops::resolve_asset_path(&root, &workspace_id.0, &asset_id)?;
-            let bytes = std::fs::read(&path)
-                .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-            let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            // Asset sizes are far below 2^53 (loss-free in f64); the rounded
-            // KiB count fits i64, and the float→int cast saturates anyway.
-            #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-            let size_kb = ((data.len() as f64) / 1024.0).round() as i64;
-            let mime_type = note_ops::mime_from_extension(&asset_id);
-            Ok(ReadAssetResult {
-                asset_id,
-                mime_type,
-                data,
-                size_kb,
+            let ws_id = workspace_id.0;
+            tokio::task::spawn_blocking(move || -> Result<ReadAssetResult> {
+                let path = note_ops::resolve_asset_path(&root, &ws_id, &asset_id)?;
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                // Asset sizes are far below 2^53 (loss-free in f64); the rounded
+                // KiB count fits i64, and the float→int cast saturates anyway.
+                #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                let size_kb = ((data.len() as f64) / 1024.0).round() as i64;
+                let meta = note_ops::read_asset_metadata(&path, &asset_id);
+                let mime_type = meta
+                    .mime_type
+                    .unwrap_or_else(|| note_ops::mime_from_extension(&asset_id));
+                Ok(ReadAssetResult {
+                    asset_id,
+                    mime_type,
+                    data,
+                    size_kb,
+                    original_name: meta.original_name,
+                })
             })
+            .await
+            .map_err(|e| Error::Internal(format!("note.readAsset task failed: {e}")))?
         })
     }
 
@@ -28538,18 +28734,52 @@ impl WorkspaceApi for Services {
             let asset_id = note_ops::parse_asset_id(&asset)?;
             let root = assets_root
                 .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
-            let path = note_ops::resolve_asset_path(&root, &workspace_id.0, &asset_id)?;
-            let mime_type = note_ops::mime_from_extension(&asset_id);
-            let mut window = tokio::task::spawn_blocking(move || {
-                let bytes = std::fs::read(&path)
+            let ws_id = workspace_id.0;
+            tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
+                use std::io::{Read as _, Seek as _};
+
+                let path = note_ops::resolve_asset_path(&root, &ws_id, &asset_id)?;
+                let meta = note_ops::read_asset_metadata(&path, &asset_id);
+                let mime_type = meta
+                    .mime_type
+                    .unwrap_or_else(|| note_ops::mime_from_extension(&asset_id));
+                let md = std::fs::metadata(&path)
                     .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-                file_ops::window_bytes(&bytes, offset, length)
+                if md.is_dir() {
+                    return Err(Error::InvalidParams(format!(
+                        "asset is a directory: {asset_id}"
+                    )));
+                }
+                let size = md.len();
+                let len = if offset >= size {
+                    0
+                } else {
+                    usize::try_from((size - offset).min(length)).expect("value fits in usize")
+                };
+                let mut buf = vec![0u8; len];
+                if len > 0 {
+                    let mut file = std::fs::File::open(&path)
+                        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                    file.seek(std::io::SeekFrom::Start(offset))
+                        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                    file.read_exact(&mut buf)
+                        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                }
+                let content = base64::engine::general_purpose::STANDARD.encode(&buf);
+                let mut window = serde_json::json!({
+                    "content": content,
+                    "bytesRead": len,
+                    "size": size,
+                    "assetId": asset_id,
+                    "mimeType": mime_type,
+                });
+                if let Some(name) = meta.original_name {
+                    window["originalName"] = serde_json::Value::String(name);
+                }
+                Ok(window)
             })
             .await
-            .map_err(|e| Error::Internal(format!("note.readAssetChunk task failed: {e}")))??;
-            window["assetId"] = serde_json::Value::String(asset_id);
-            window["mimeType"] = serde_json::Value::String(mime_type);
-            Ok(window)
+            .map_err(|e| Error::Internal(format!("note.readAssetChunk task failed: {e}")))?
         })
     }
 
