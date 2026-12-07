@@ -119,6 +119,13 @@ const HF_FILES_TIMEOUT: Duration = Duration::from_secs(8);
 const UNSLOTH_INSTALL_HINT: &str =
     "install the Unsloth CLI and ensure `unsloth` is on PATH (https://docs.unsloth.ai/)";
 
+/// Update hint surfaced when `llama-server` rejects a GGUF model because the
+/// installed Unsloth / `llama.cpp` runtime predates support for it.
+const UNSLOTH_UPDATE_HINT: &str = "update Unsloth Studio and its bundled llama.cpp (`curl -fsSL https://unsloth.ai/install.sh | sh`, or `brew upgrade --cask unsloth` on macOS if installed via Homebrew) and retry";
+
+/// Prefix `llama.cpp` logs on model-load failures.
+const LLAMA_MODEL_LOAD_PREFIX: &str = "llama_model_load: error loading model:";
+
 /// Severity of a [`StatusCallback`] message, mapping onto the
 /// `agent:stream:status` event's `level` field (`"info"` / `"warning"`).
 /// Progress updates are `Info`; `Warning` is reserved for disruptive
@@ -164,8 +171,7 @@ fn shutting_down_error() -> Error {
 }
 
 /// Whether `err` is a start aborted by the shutdown latch. The teardown path
-/// wraps the error's display text (`internal error: …`) before the server
-/// output tail.
+/// appends any server output tail onto the error message.
 pub(crate) fn is_shutting_down_abort(err: &Error) -> bool {
     let Error::Internal(message) = err else {
         return false;
@@ -174,11 +180,17 @@ pub(crate) fn is_shutting_down_abort(err: &Error) -> bool {
         || message.starts_with(&shutting_down_error().to_string())
 }
 
+const STOP_REQUESTED_ABORT: &str = "unsloth server startup aborted: unsloth.stop was called";
+
 /// The error an in-flight `ensure_endpoint` gets when `unsloth.stop` aborted
 /// it mid-startup (not terminal — a later `ensure_endpoint` call may start a
 /// new server).
 fn stop_requested_error() -> Error {
-    Error::Internal("unsloth server startup aborted: unsloth.stop was called".to_string())
+    Error::Internal(STOP_REQUESTED_ABORT.to_string())
+}
+
+fn is_stop_requested_abort(err: &Error) -> bool {
+    matches!(err, Error::Internal(message) if message.starts_with(STOP_REQUESTED_ABORT))
 }
 
 /// The error a start gets when the pool stopped its server (a per-model
@@ -605,18 +617,29 @@ impl ManagedServer {
         self.child.as_ref().and_then(tokio::process::Child::id)
     }
 
-    /// Snapshot the root-cause exception line ([`OutputCapture::cause`]) and
-    /// the retained output tail (newline-joined). Waits (bounded) for the
-    /// drain tasks first so a fast-exiting child's final lines are captured
-    /// — call only after the child is dead.
-    async fn tail(&mut self) -> (Option<String>, String) {
+    /// Snapshot the captured diagnostics and retained output tail
+    /// (newline-joined). Waits (bounded) for the drain tasks first so a
+    /// fast-exiting child's final lines are captured — call only after the
+    /// child is dead.
+    async fn tail(&mut self) -> TailSnapshot {
         for task in self.drain_tasks.drain(..) {
             let _ = tokio::time::timeout(DRAIN_SETTLE_TIMEOUT, task).await;
         }
         let capture = self.output_tail.lock().unwrap();
         let tail = capture.tail.iter().cloned().collect::<Vec<_>>().join("\n");
-        (capture.cause.clone(), tail)
+        TailSnapshot {
+            cause: capture.cause.clone(),
+            llama_load_error: capture.llama_load_error.clone(),
+            tail,
+        }
     }
+}
+
+/// Captured server diagnostics snapshotted on startup teardown.
+struct TailSnapshot {
+    cause: Option<String>,
+    llama_load_error: Option<String>,
+    tail: String,
 }
 
 /// Longest root-cause line kept, in chars (an `…` marks a cut).
@@ -635,6 +658,9 @@ struct OutputCapture {
     /// box headers never reset it: rich re-prints the same crash with extra
     /// wrapper exceptions (`SystemExit: 3`) that are not the cause.
     cause: Option<String>,
+    /// Most recent `llama_model_load: error loading model: <detail>` line seen
+    /// in server output (raw, prefixed, or inside an HTTP 500 JSON payload).
+    llama_load_error: Option<String>,
     /// A chain marker was seen; the next header continues that traceback.
     chained: bool,
     /// An unchained header was seen; its first exception replaces `cause`.
@@ -645,6 +671,9 @@ impl OutputCapture {
     fn push(&mut self, line: String) {
         let plain = strip_ansi(&line);
         let trimmed = plain.trim_end();
+        if let Some(detail) = extract_llama_model_load_detail_from_plain(trimmed) {
+            self.llama_load_error = Some(detail);
+        }
         if trimmed == "The above exception was the direct cause of the following exception:"
             || trimmed == "During handling of the above exception, another exception occurred:"
         {
@@ -664,6 +693,135 @@ impl OutputCapture {
             self.tail.pop_front();
         }
         self.tail.push_back(line);
+    }
+}
+
+/// Extract the `<detail>` from a `llama_model_load: error loading model: <detail>`
+/// log line (raw, `| `/timestamp-prefixed, ANSI-coloured, or embedded in an
+/// Unsloth Studio HTTP 500 JSON `{"detail":"..."}` payload).
+fn extract_llama_model_load_detail(line: &str) -> Option<String> {
+    let plain = strip_ansi(line);
+    extract_llama_model_load_detail_from_plain(plain.trim_end())
+}
+
+fn extract_llama_model_load_detail_from_plain(plain: &str) -> Option<String> {
+    let prefix_idx = plain.rfind(LLAMA_MODEL_LOAD_PREFIX)?;
+    for (brace_idx, _) in plain[..prefix_idx].match_indices('{') {
+        let mut de = serde_json::Deserializer::from_str(&plain[brace_idx..]).into_iter::<Value>();
+        if let Some(Ok(value)) = de.next() {
+            if let Some(detail) = value.get("detail").and_then(Value::as_str) {
+                if detail.contains(LLAMA_MODEL_LOAD_PREFIX) {
+                    return detail
+                        .lines()
+                        .filter_map(extract_llama_model_load_detail_inline)
+                        .next_back();
+                }
+            }
+        }
+    }
+    let after = &plain[prefix_idx + LLAMA_MODEL_LOAD_PREFIX.len()..];
+    let raw = if plain[..prefix_idx].contains("{\"") {
+        let cut = after
+            .find("\\n")
+            .into_iter()
+            .chain(after.find("\\r"))
+            .min()
+            .unwrap_or(after.len());
+        &after[..cut]
+    } else {
+        after
+    };
+    let detail = raw.trim();
+    if detail.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(detail, CAUSE_MAX_CHARS))
+    }
+}
+
+fn extract_llama_model_load_detail_inline(line: &str) -> Option<String> {
+    let plain = strip_ansi(line);
+    let idx = plain.rfind(LLAMA_MODEL_LOAD_PREFIX)?;
+    let detail = plain[idx + LLAMA_MODEL_LOAD_PREFIX.len()..].trim();
+    if detail.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(detail, CAUSE_MAX_CHARS))
+    }
+}
+
+fn extract_llama_model_load_detail_from_text(text: &str) -> Option<String> {
+    text.lines()
+        .filter_map(extract_llama_model_load_detail)
+        .next_back()
+}
+
+/// Whether a `llama_model_load` detail indicates the installed `llama-server`
+/// predates support for this model's GGUF architecture, tokenizer, or version.
+fn is_outdated_llama_cpp_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("unknown pre-tokenizer type")
+        || lower.contains("unknown model architecture")
+        || lower.contains("unknown tokenizer type")
+        || lower.contains("unknown model type")
+        || lower.contains("unsupported gguf version")
+}
+
+/// Format a terminal startup failure with captured diagnostics: upgrade
+/// outdated-`llama.cpp` rejections to an actionable [`Error::InvalidInput`],
+/// surface other `llama_model_load` errors as `cause:`, and append the tail
+/// without double-wrapping [`Error::Internal`].
+fn format_startup_failure(
+    repo_id: &str,
+    err: Error,
+    snapshot: TailSnapshot,
+    shutting_down: bool,
+) -> Error {
+    let tail = redact_key_material(&snapshot.tail);
+    let is_abort = shutting_down || is_shutting_down_abort(&err) || is_stop_requested_abort(&err);
+    let llama_detail = snapshot.llama_load_error.or_else(|| {
+        let msg = match &err {
+            Error::Internal(m) | Error::InvalidInput(m) => m.as_str(),
+            _ => return None,
+        };
+        extract_llama_model_load_detail_from_text(msg)
+    });
+    if !is_abort {
+        if let Some(detail) = llama_detail.as_deref() {
+            if is_outdated_llama_cpp_error(detail) {
+                let detail = redact_key_material(detail);
+                let headline = format!(
+                    "Unsloth's llama-server does not support model {repo_id} ({detail}) — {UNSLOTH_UPDATE_HINT}"
+                );
+                return if tail.is_empty() {
+                    Error::InvalidInput(headline)
+                } else {
+                    Error::InvalidInput(format!("{headline}\nserver output tail:\n{tail}"))
+                };
+            }
+        }
+    }
+    if tail.is_empty() {
+        return err;
+    }
+    let cause = if is_abort {
+        snapshot.cause
+    } else {
+        llama_detail
+            .map(|detail| format!("{LLAMA_MODEL_LOAD_PREFIX} {detail}"))
+            .or(snapshot.cause)
+    };
+    let cause = cause
+        .map(|c| format!("\ncause: {}", redact_key_material(&c)))
+        .unwrap_or_default();
+    match err {
+        Error::Internal(msg) => {
+            Error::Internal(format!("{msg}{cause}\nserver output tail:\n{tail}"))
+        }
+        Error::InvalidInput(msg) => {
+            Error::InvalidInput(format!("{msg}{cause}\nserver output tail:\n{tail}"))
+        }
+        other => Error::Internal(format!("{other}{cause}\nserver output tail:\n{tail}")),
     }
 }
 
@@ -1247,19 +1405,13 @@ impl UnslothServerManager {
                 if let Some(child) = failed.child.as_mut() {
                     kill_server_child(child).await;
                 }
-                let (cause, tail) = failed.tail().await;
-                let tail = redact_key_material(&tail);
-                if tail.is_empty() {
-                    Err(failure.error)
-                } else {
-                    let cause = cause
-                        .map(|c| format!("\ncause: {}", redact_key_material(&c)))
-                        .unwrap_or_default();
-                    Err(Error::Internal(format!(
-                        "{}{cause}\nserver output tail:\n{tail}",
-                        failure.error
-                    )))
-                }
+                let snapshot = failed.tail().await;
+                Err(format_startup_failure(
+                    repo_id,
+                    failure.error,
+                    snapshot,
+                    self.is_shutting_down(),
+                ))
             }
         }
     }
@@ -2169,6 +2321,272 @@ mod tests {
         let cause = capture_cause(&[long.as_str()]).expect("cause");
         assert_eq!(cause.chars().count(), CAUSE_MAX_CHARS + 1);
         assert!(cause.ends_with('…'));
+    }
+
+    #[test]
+    fn extract_llama_model_load_detail_handles_raw_prefixed_ansi_and_json_lines() {
+        assert_eq!(
+            extract_llama_model_load_detail(
+                "| 0.00.197.534 E llama_model_load: error loading model: error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'"
+            )
+            .as_deref(),
+            Some("error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'")
+        );
+        assert_eq!(
+            extract_llama_model_load_detail(
+                "llama_model_load: error loading model: unknown model architecture: 'qwen4exp'"
+            )
+            .as_deref(),
+            Some("unknown model architecture: 'qwen4exp'")
+        );
+        assert_eq!(
+            extract_llama_model_load_detail(
+                "\u{1b}[31m0.00.197.534 E llama_model_load: error loading model: unknown pre-tokenizer type: 'qwen4'\u{1b}[0m"
+            )
+            .as_deref(),
+            Some("unknown pre-tokenizer type: 'qwen4'")
+        );
+        assert_eq!(
+            extract_llama_model_load_detail(
+                r#"Error: Model load failed (HTTP 500): {"detail":"Failed to load model\n0.00.197.534 E llama_model_load: error loading model: error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'\n0.00.197.538 E llama_model_load_from_file_impl: failed to load model"}"#
+            )
+            .as_deref(),
+            Some("error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'")
+        );
+        assert_eq!(
+            extract_llama_model_load_detail(
+                r#"{"detail":"truncated\n0.00.197.534 E llama_model_load: error loading model: unknown model architecture: 'qwen4exp'\nnext"#
+            )
+            .as_deref(),
+            Some("unknown model architecture: 'qwen4exp'")
+        );
+        // Truncated JSON with multiple occurrences takes the latest.
+        assert_eq!(
+            extract_llama_model_load_detail(
+                r#"{"detail":"llama_model_load: error loading model: first\nllama_model_load: error loading model: second\nnext"#
+            )
+            .as_deref(),
+            Some("second")
+        );
+        // JSON-escaped ANSI sequences inside `"detail"` are stripped.
+        assert_eq!(
+            extract_llama_model_load_detail(
+                r#"{"detail":"x\n\u001b[31m0.00.197.534 E llama_model_load: error loading model: unknown pre-tokenizer type: 'qwen4'\u001b[0m\ny"}"#
+            )
+            .as_deref(),
+            Some("unknown pre-tokenizer type: 'qwen4'")
+        );
+        // Log prefix containing `{` and trailing text after `}` still parse JSON cleanly.
+        assert_eq!(
+            extract_llama_model_load_detail(
+                r#"{worker=1} Error (HTTP 500): {"detail":"0.00.197.534 E llama_model_load: error loading model: unknown model architecture: 'qwen4exp'"} trailing"#
+            )
+            .as_deref(),
+            Some("unknown model architecture: 'qwen4exp'")
+        );
+        // Plain Windows paths containing `\n` / `\r` are not truncated.
+        assert_eq!(
+            extract_llama_model_load_detail(
+                r"llama_model_load: error loading model: failed to open GGUF file 'C:\Users\nick\repos\model.gguf'"
+            )
+            .as_deref(),
+            Some(r"failed to open GGUF file 'C:\Users\nick\repos\model.gguf'")
+        );
+        for non_match in [
+            "| 0.00.197.538 E llama_model_load_from_file_impl: failed to load model",
+            "| 0.00.171.499 I llama_model_loader: - type q8_0: 235 tensors",
+            "llama_model_load: error loading model:   ",
+            r#"{"detail":"llama_model_load: error loading model:   "}"#,
+            "INFO: ready",
+        ] {
+            assert_eq!(
+                extract_llama_model_load_detail(non_match),
+                None,
+                "should not match: {non_match}"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_records_llama_model_load_despite_earlier_python_traceback() {
+        let mut capture = OutputCapture::default();
+        for line in [
+            "Traceback (most recent call last):",
+            "ModuleNotFoundError: No module named 'flash_attn'",
+            "| RuntimeError: llama-server failed to start.",
+            "| 0.00.197.534 E llama_model_load: error loading model: error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'",
+            "| 0.00.197.538 E llama_model_load_from_file_impl: failed to load model",
+        ] {
+            capture.push(line.to_string());
+        }
+        assert_eq!(
+            capture.llama_load_error.as_deref(),
+            Some("error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'")
+        );
+    }
+
+    #[test]
+    fn is_outdated_llama_cpp_error_matches_compatibility_failures_only() {
+        for detail in [
+            "error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'",
+            "unknown model architecture: 'qwen4exp'",
+            "error loading model vocabulary: unknown tokenizer type: 'foo'",
+            "unknown model type: 'bar'",
+            "unsupported gguf version: 4",
+        ] {
+            assert!(
+                is_outdated_llama_cpp_error(detail),
+                "expected compatibility error: {detail}"
+            );
+        }
+        for detail in [
+            "done_getting_tensors: wrong number of tensors",
+            "failed to open GGUF file '/tmp/missing.gguf'",
+            "failed to allocate Metal buffer",
+        ] {
+            assert!(
+                !is_outdated_llama_cpp_error(detail),
+                "unexpected compatibility match: {detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_startup_failure_avoids_double_wrap_and_preserves_aborts() {
+        let err = format_startup_failure(
+            REPO,
+            Error::Internal("unsloth server exited during startup".into()),
+            TailSnapshot {
+                cause: None,
+                llama_load_error: None,
+                tail: "boom".into(),
+            },
+            false,
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("internal error: unsloth server exited"),
+            "got: {msg}"
+        );
+        assert!(
+            !msg.contains("internal error: internal error:"),
+            "must not double-wrap internal error: {msg}"
+        );
+
+        let inv = format_startup_failure(
+            REPO,
+            Error::InvalidInput("cannot resolve home directory".into()),
+            TailSnapshot {
+                cause: None,
+                llama_load_error: None,
+                tail: "some output".into(),
+            },
+            false,
+        );
+        assert!(matches!(inv, Error::InvalidInput(_)), "got: {inv:?}");
+
+        let shutdown = format_startup_failure(
+            REPO,
+            shutting_down_error(),
+            TailSnapshot {
+                cause: None,
+                llama_load_error: Some("unknown pre-tokenizer type: 'qwen4'".into()),
+                tail: "bye".into(),
+            },
+            true,
+        );
+        assert!(
+            is_shutting_down_abort(&shutdown),
+            "shutdown abort must remain recognizable: {shutdown:?}"
+        );
+
+        let stopped = format_startup_failure(
+            REPO,
+            stop_requested_error(),
+            TailSnapshot {
+                cause: None,
+                llama_load_error: Some("unknown pre-tokenizer type: 'qwen4'".into()),
+                tail: "bye".into(),
+            },
+            false,
+        );
+        assert!(
+            matches!(stopped, Error::Internal(_)),
+            "explicit stop must not be rewritten into InvalidInput: {stopped:?}"
+        );
+
+        let other_llama = format_startup_failure(
+            REPO,
+            Error::Internal(
+                "unsloth start opencode --no-launch failed (exit status: 1): Model load cancelled"
+                    .into(),
+            ),
+            TailSnapshot {
+                cause: Some("ModuleNotFoundError: No module named 'flash_attn'".into()),
+                llama_load_error: Some("done_getting_tensors: wrong number of tensors".into()),
+                tail: "tail line".into(),
+            },
+            false,
+        );
+        assert!(matches!(other_llama, Error::Internal(_)));
+        let other_msg = other_llama.to_string();
+        assert!(
+            other_msg.contains(
+                "cause: llama_model_load: error loading model: done_getting_tensors: wrong number of tensors"
+            ),
+            "llama_model_load cause must win over earlier Python traceback: {other_msg}"
+        );
+        assert!(
+            !other_msg.contains("internal error: internal error:"),
+            "must not double-wrap: {other_msg}"
+        );
+
+        // Fallback scanning `err` text when server output captured nothing (empty tail).
+        let from_err_empty_tail = format_startup_failure(
+            REPO,
+            Error::Internal(
+                r#"unsloth start failed: {"detail":"0.00.197.534 E llama_model_load: error loading model: unknown pre-tokenizer type: 'qwen4' (token sk-secret123)"}"#
+                    .into(),
+            ),
+            TailSnapshot {
+                cause: None,
+                llama_load_error: None,
+                tail: String::new(),
+            },
+            false,
+        );
+        assert!(matches!(from_err_empty_tail, Error::InvalidInput(_)));
+        let err_msg = from_err_empty_tail.to_string();
+        assert!(
+            err_msg.contains("unknown pre-tokenizer type: 'qwen4'")
+                && err_msg.contains("https://unsloth.ai/install.sh")
+                && !err_msg.contains("server output tail:")
+                && !err_msg.contains("sk-secret123")
+                && err_msg.contains("sk-[redacted]"),
+            "fallback must extract, hint, and redact key material: {err_msg}"
+        );
+
+        // Fallback scanning `err` text with non-empty tail attaches tail too.
+        let from_err_with_tail = format_startup_failure(
+            REPO,
+            Error::Internal(
+                "unsloth start failed: llama_model_load: error loading model: unknown model architecture: 'qwen4exp'"
+                    .into(),
+            ),
+            TailSnapshot {
+                cause: None,
+                llama_load_error: None,
+                tail: "some server line".into(),
+            },
+            false,
+        );
+        assert!(matches!(from_err_with_tail, Error::InvalidInput(_)));
+        let err_tail_msg = from_err_with_tail.to_string();
+        assert!(
+            err_tail_msg.contains("unknown model architecture: 'qwen4exp'")
+                && err_tail_msg.contains("server output tail:\nsome server line"),
+            "got: {err_tail_msg}"
+        );
     }
 
     #[test]
@@ -3233,6 +3651,117 @@ mod tests {
             assert!(
                 !tail.contains("PermissionError"),
                 "the root cause really fell out of the tail: {msg}"
+            );
+            assert!(
+                !msg.contains("internal error: internal error:"),
+                "must not double-wrap internal error: {msg}"
+            );
+        }
+
+        #[tokio::test]
+        async fn outdated_llama_server_surfaces_invalid_input_with_update_hint() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let port = spawn_stub_http("unused").await;
+            let ready = dir.path().join("logged");
+            let script_path = dir.path().join("unsloth");
+            let script = format!(
+                r#"#!/bin/sh
+case "$1" in
+  run)
+    echo "| RuntimeError: llama-server failed to start. Check that the GGUF file is valid and you have enough memory." >&2
+    echo "| 0.00.197.534 E llama_model_load: error loading model: error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'" >&2
+    echo "| 0.00.197.538 E llama_model_load_from_file_impl: failed to load model" >&2
+    touch '{ready}'
+    exec sleep 300
+    ;;
+  start)
+    while [ ! -f '{ready}' ]; do sleep 0.01; done
+    echo "Model load failed: Model load cancelled" >&2
+    exit 1
+    ;;
+esac
+"#,
+                ready = ready.display()
+            );
+            std::fs::write(&script_path, script).expect("write stub");
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub");
+
+            let mgr = UnslothServerManager::with_config(test_config(
+                script_path,
+                dir.path().to_path_buf(),
+                port,
+            ));
+            let err = mgr
+                .ensure_endpoint("unsloth/Qwen4-35B-A3B-GGUF", None, 0, &|_, _| {})
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput(_)),
+                "outdated llama-server must surface as InvalidInput so it survives domain_to_rpc, got: {err:?}"
+            );
+            let msg = err.to_string();
+            let (headline, _) = msg
+                .split_once("server output tail:")
+                .expect("tail attached");
+            assert!(
+                headline.contains("unsloth/Qwen4-35B-A3B-GGUF")
+                    && headline.contains("unknown pre-tokenizer type: 'qwen4'")
+                    && headline.contains("https://unsloth.ai/install.sh"),
+                "headline must name model, llama_model_load detail, and update command: {msg}"
+            );
+            assert!(
+                !headline.contains("Model load cancelled"),
+                "secondary cancellation must not headline the error: {msg}"
+            );
+            assert!(
+                !msg.contains("internal error: internal error:"),
+                "must not double-wrap internal error: {msg}"
+            );
+        }
+
+        #[tokio::test]
+        async fn non_compatibility_llama_model_load_error_surfaces_as_cause_without_double_wrap() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let binary = write_stub_binary(
+                dir.path(),
+                dir.path(),
+                1,
+                Some(
+                    r#"echo "| 0.00.197.534 E llama_model_load: error loading model: done_getting_tensors: wrong number of tensors" >&2; i=0; while [ $i -lt 50 ]; do echo "noise $i" >&2; i=$((i+1)); done; exit 1"#,
+                ),
+            );
+            let mgr =
+                UnslothServerManager::with_config(test_config(binary, dir.path().to_path_buf(), 1));
+            let err = mgr
+                .ensure_endpoint(REPO, None, 0, &|_, _| {})
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Internal(_)),
+                "non-compatibility load error stays Internal, got: {err:?}"
+            );
+            let msg = err.to_string();
+            let (headline, tail) = msg
+                .split_once("server output tail:")
+                .expect("tail attached");
+            assert!(
+                headline.contains(
+                    "cause: llama_model_load: error loading model: done_getting_tensors: wrong number of tensors"
+                ),
+                "llama_model_load cause must be in headline: {msg}"
+            );
+            assert!(
+                !tail.contains("wrong number of tensors"),
+                "cause fell out of the retained tail: {msg}"
+            );
+            assert!(
+                !headline.contains("https://unsloth.ai/install.sh"),
+                "non-compatibility error must not suggest updating Unsloth: {msg}"
+            );
+            assert!(
+                !msg.contains("internal error: internal error:"),
+                "must not double-wrap internal error: {msg}"
             );
         }
 
