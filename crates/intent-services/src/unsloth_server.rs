@@ -705,28 +705,33 @@ fn extract_llama_model_load_detail(line: &str) -> Option<String> {
 }
 
 fn extract_llama_model_load_detail_from_plain(plain: &str) -> Option<String> {
-    let prefix_idx = plain.find(LLAMA_MODEL_LOAD_PREFIX)?;
-    if let Some(brace_idx) = plain[..prefix_idx].find('{') {
-        if let Ok(value) = serde_json::from_str::<Value>(&plain[brace_idx..]) {
+    let prefix_idx = plain.rfind(LLAMA_MODEL_LOAD_PREFIX)?;
+    for (brace_idx, _) in plain[..prefix_idx].match_indices('{') {
+        let mut de = serde_json::Deserializer::from_str(&plain[brace_idx..]).into_iter::<Value>();
+        if let Some(Ok(value)) = de.next() {
             if let Some(detail) = value.get("detail").and_then(Value::as_str) {
-                let matched = detail
-                    .lines()
-                    .filter_map(extract_llama_model_load_detail_inline)
-                    .next_back();
-                if matched.is_some() {
-                    return matched;
+                if detail.contains(LLAMA_MODEL_LOAD_PREFIX) {
+                    return detail
+                        .lines()
+                        .filter_map(extract_llama_model_load_detail_inline)
+                        .next_back();
                 }
             }
         }
     }
     let after = &plain[prefix_idx + LLAMA_MODEL_LOAD_PREFIX.len()..];
-    let cut = after
-        .find("\\n")
-        .into_iter()
-        .chain(after.find("\\r"))
-        .min()
-        .unwrap_or(after.len());
-    let detail = after[..cut].trim();
+    let raw = if plain[..prefix_idx].contains("{\"") {
+        let cut = after
+            .find("\\n")
+            .into_iter()
+            .chain(after.find("\\r"))
+            .min()
+            .unwrap_or(after.len());
+        &after[..cut]
+    } else {
+        after
+    };
+    let detail = raw.trim();
     if detail.is_empty() {
         None
     } else {
@@ -735,8 +740,9 @@ fn extract_llama_model_load_detail_from_plain(plain: &str) -> Option<String> {
 }
 
 fn extract_llama_model_load_detail_inline(line: &str) -> Option<String> {
-    let idx = line.find(LLAMA_MODEL_LOAD_PREFIX)?;
-    let detail = line[idx + LLAMA_MODEL_LOAD_PREFIX.len()..].trim();
+    let plain = strip_ansi(line);
+    let idx = plain.rfind(LLAMA_MODEL_LOAD_PREFIX)?;
+    let detail = plain[idx + LLAMA_MODEL_LOAD_PREFIX.len()..].trim();
     if detail.is_empty() {
         None
     } else {
@@ -781,7 +787,7 @@ fn format_startup_failure(
         extract_llama_model_load_detail_from_text(msg)
     });
     if !is_abort {
-        if let Some(ref detail) = llama_detail {
+        if let Some(detail) = llama_detail.as_deref() {
             if is_outdated_llama_cpp_error(detail) {
                 let detail = redact_key_material(detail);
                 let headline = format!(
@@ -2354,10 +2360,43 @@ mod tests {
             .as_deref(),
             Some("unknown model architecture: 'qwen4exp'")
         );
+        // Truncated JSON with multiple occurrences takes the latest.
+        assert_eq!(
+            extract_llama_model_load_detail(
+                r#"{"detail":"llama_model_load: error loading model: first\nllama_model_load: error loading model: second\nnext"#
+            )
+            .as_deref(),
+            Some("second")
+        );
+        // JSON-escaped ANSI sequences inside `"detail"` are stripped.
+        assert_eq!(
+            extract_llama_model_load_detail(
+                r#"{"detail":"x\n\u001b[31m0.00.197.534 E llama_model_load: error loading model: unknown pre-tokenizer type: 'qwen4'\u001b[0m\ny"}"#
+            )
+            .as_deref(),
+            Some("unknown pre-tokenizer type: 'qwen4'")
+        );
+        // Log prefix containing `{` and trailing text after `}` still parse JSON cleanly.
+        assert_eq!(
+            extract_llama_model_load_detail(
+                r#"{worker=1} Error (HTTP 500): {"detail":"0.00.197.534 E llama_model_load: error loading model: unknown model architecture: 'qwen4exp'"} trailing"#
+            )
+            .as_deref(),
+            Some("unknown model architecture: 'qwen4exp'")
+        );
+        // Plain Windows paths containing `\n` / `\r` are not truncated.
+        assert_eq!(
+            extract_llama_model_load_detail(
+                r"llama_model_load: error loading model: failed to open GGUF file 'C:\Users\nick\repos\model.gguf'"
+            )
+            .as_deref(),
+            Some(r"failed to open GGUF file 'C:\Users\nick\repos\model.gguf'")
+        );
         for non_match in [
             "| 0.00.197.538 E llama_model_load_from_file_impl: failed to load model",
             "| 0.00.171.499 I llama_model_loader: - type q8_0: 235 tensors",
             "llama_model_load: error loading model:   ",
+            r#"{"detail":"llama_model_load: error loading model:   "}"#,
             "INFO: ready",
         ] {
             assert_eq!(
@@ -2500,6 +2539,53 @@ mod tests {
         assert!(
             !other_msg.contains("internal error: internal error:"),
             "must not double-wrap: {other_msg}"
+        );
+
+        // Fallback scanning `err` text when server output captured nothing (empty tail).
+        let from_err_empty_tail = format_startup_failure(
+            REPO,
+            Error::Internal(
+                r#"unsloth start failed: {"detail":"0.00.197.534 E llama_model_load: error loading model: unknown pre-tokenizer type: 'qwen4' (token sk-secret123)"}"#
+                    .into(),
+            ),
+            TailSnapshot {
+                cause: None,
+                llama_load_error: None,
+                tail: String::new(),
+            },
+            false,
+        );
+        assert!(matches!(from_err_empty_tail, Error::InvalidInput(_)));
+        let err_msg = from_err_empty_tail.to_string();
+        assert!(
+            err_msg.contains("unknown pre-tokenizer type: 'qwen4'")
+                && err_msg.contains("https://unsloth.ai/install.sh")
+                && !err_msg.contains("server output tail:")
+                && !err_msg.contains("sk-secret123")
+                && err_msg.contains("sk-[redacted]"),
+            "fallback must extract, hint, and redact key material: {err_msg}"
+        );
+
+        // Fallback scanning `err` text with non-empty tail attaches tail too.
+        let from_err_with_tail = format_startup_failure(
+            REPO,
+            Error::Internal(
+                "unsloth start failed: llama_model_load: error loading model: unknown model architecture: 'qwen4exp'"
+                    .into(),
+            ),
+            TailSnapshot {
+                cause: None,
+                llama_load_error: None,
+                tail: "some server line".into(),
+            },
+            false,
+        );
+        assert!(matches!(from_err_with_tail, Error::InvalidInput(_)));
+        let err_tail_msg = from_err_with_tail.to_string();
+        assert!(
+            err_tail_msg.contains("unknown model architecture: 'qwen4exp'")
+                && err_tail_msg.contains("server output tail:\nsome server line"),
+            "got: {err_tail_msg}"
         );
     }
 
@@ -3586,7 +3672,7 @@ case "$1" in
     echo "| 0.00.197.534 E llama_model_load: error loading model: error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'" >&2
     echo "| 0.00.197.538 E llama_model_load_from_file_impl: failed to load model" >&2
     touch '{ready}'
-    sleep 30
+    exec sleep 300
     ;;
   start)
     while [ ! -f '{ready}' ]; do sleep 0.01; done
