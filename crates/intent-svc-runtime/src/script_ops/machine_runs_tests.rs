@@ -1821,3 +1821,68 @@ async fn a_monitor_end_rechecks_its_owner_after_the_wake() {
         "a run with no monitor re-checks nothing"
     );
 }
+
+/// intent-hq/intent#10942: `command_activity` counts live command-mode machine
+/// runs (never services) and stamps `last_settled_at` when a live command run
+/// exits, is stopped, loses its link, or is cancelled.
+#[tokio::test]
+async fn command_activity_counts_live_commands_and_stamps_settlement() {
+    let rec = Arc::new(Recorded::default());
+    let runs = MachineRuns::new(hooks(&rec));
+    assert_eq!(runs.command_activity().in_flight, 0);
+    assert_eq!(runs.command_activity().last_settled_at, None);
+
+    // A service run never counts as command activity.
+    let svc_agent = AgentId::new();
+    runs.start(
+        &place(&svc_agent),
+        &script(ScriptMode::Service, "dev"),
+        None,
+    )
+    .await
+    .unwrap();
+    let svc_start = last_start(&rec);
+    frame(&runs, started(&svc_start)).await;
+    assert_eq!(runs.command_activity().in_flight, 0);
+
+    // A live command run counts until it settles.
+    let cmd_agent = AgentId::new();
+    let cmd_place = place(&cmd_agent);
+    runs.start(&cmd_place, &script(ScriptMode::Command, "test"), None)
+        .await
+        .unwrap();
+    let cmd_start = last_start(&rec);
+    assert_eq!(
+        runs.command_activity().in_flight,
+        1,
+        "starting command counts"
+    );
+    frame(&runs, started(&cmd_start)).await;
+    assert_eq!(
+        runs.command_activity().in_flight,
+        1,
+        "running command counts"
+    );
+
+    let before_exit = std::time::Instant::now();
+    frame(&runs, exited(&cmd_start, Some(0), None)).await;
+    let after_exit = runs.command_activity();
+    assert_eq!(after_exit.in_flight, 0);
+    assert!(
+        after_exit
+            .last_settled_at
+            .is_some_and(|at| at >= before_exit),
+        "exit must stamp command_settled_at: {after_exit:?}"
+    );
+
+    // Link loss also settles command activity and advances the timestamp.
+    runs.start(&cmd_place, &script(ScriptMode::Command, "test"), None)
+        .await
+        .unwrap();
+    assert_eq!(runs.command_activity().in_flight, 1);
+    runs.link_lost("mac", "remote-script-lost: disconnected")
+        .await;
+    let after_lost = runs.command_activity();
+    assert_eq!(after_lost.in_flight, 0);
+    assert!(after_lost.last_settled_at >= after_exit.last_settled_at);
+}

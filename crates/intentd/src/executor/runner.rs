@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -30,7 +30,7 @@ use intent_core::node_link::{
     CheckoutOf, CheckoutRead, CheckoutReadOutcome, CheckoutReadReply, ExitFailure, FinalPush,
     ForgeFetchLaunch, ForgeLaunch, GitIdentity, JournalBody, JournalRecord, LaunchCommand,
     LeaseBinding, MachineCapacity, SetupRetry, SetupRetryOutcome, SetupRetryReply, StopOutcome,
-    SETUP_RETRY_PROTOCOL, SKILLS_PROTOCOL,
+    WorkerStop, WorkerStopReply, AGENT_WORKERS_PROTOCOL, SETUP_RETRY_PROTOCOL, SKILLS_PROTOCOL,
 };
 use intent_core::nodes::NodeCounter;
 use intent_core::placement::CapacityRefusal;
@@ -760,9 +760,72 @@ struct Agent {
     /// The forge token value its current process was spawned with
     /// (nodeProtocol 15), masked machine-wide while held.
     forge_lease: Mutex<Option<super::forge::SpawnLease>>,
+    /// Live §5.5b worker connection state on this node (nodeProtocol 25):
+    /// answers `workerStop` and counts running background workers for
+    /// `Runner::work()`.
+    workers: Arc<Mutex<AgentWorkerState>>,
+}
+
+#[derive(Default)]
+struct AgentWorkerState {
+    generation: Option<String>,
+    connection: Weak<Connection>,
+    fence: Option<Arc<std::sync::atomic::AtomicBool>>,
+    running: HashSet<String>,
+}
+
+impl AgentWorkerState {
+    fn clear(&mut self) {
+        if let Some(fence) = self.fence.take() {
+            fence.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.generation = None;
+        self.connection = Weak::new();
+        self.running.clear();
+    }
+
+    fn note_frame(&mut self, update: &Value) {
+        let Some(task_id) = update.get("asyncTaskId").and_then(Value::as_str) else {
+            return;
+        };
+        match update.get("sessionUpdate").and_then(Value::as_str) {
+            Some("async_task_spawned") => {
+                let task_type = update.get("taskType").and_then(Value::as_str).unwrap_or("");
+                if !task_type.is_empty() && task_type != "agent" && task_type != "local_agent" {
+                    self.running.insert(task_id.to_owned());
+                }
+            }
+            Some("async_task_state_update") => {
+                if matches!(
+                    update.get("state").and_then(Value::as_str),
+                    Some("completed" | "failed" | "stopped")
+                ) {
+                    self.running.remove(task_id);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct WorkerSessionGuard {
+    workers: Arc<Mutex<AgentWorkerState>>,
+    pump: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for WorkerSessionGuard {
+    fn drop(&mut self) {
+        if let Some(pump) = self.pump.take() {
+            pump.abort();
+        }
+        lock(&self.workers).clear();
+    }
 }
 
 impl Agent {
+    fn has_running_workers(&self) -> bool {
+        !lock(&self.workers).running.is_empty()
+    }
     /// The agent whose refs this agent's pushes update.
     fn checkout_owner(&self) -> &AgentId {
         self.checkout_of.as_ref().unwrap_or(&self.id)
@@ -1141,6 +1204,21 @@ enum Mark {
     /// The load answered: drop what it still replays until the provider
     /// is quiet, then acknowledge.
     Replayed { ack: Option<oneshot::Sender<()>> },
+    /// nodeProtocol 25: provider session initialized for §5.5b workers.
+    WorkerSession {
+        connection_generation: String,
+        acp_session_id: String,
+        adapter_name: Option<String>,
+        adapter_version: Option<String>,
+        negotiated: bool,
+    },
+    /// nodeProtocol 25: one diverted §5.5b worker frame.
+    WorkerEvent {
+        connection_generation: String,
+        session_id: Option<String>,
+        update: Value,
+        received_at_ms: u64,
+    },
     Exited {
         exit_code: Option<i32>,
         error: Option<String>,
@@ -1558,9 +1636,57 @@ impl Runner {
             .values()
             .filter(|agent| *agent.busy.borrow())
             .count();
+        let workers = lock(&self.inner.state)
+            .agents
+            .values()
+            .filter(|agent| agent.has_running_workers())
+            .count();
         super::RemoteWork {
             turns,
             scripts: self.inner.scripts.commands_running(),
+            workers,
+        }
+    }
+
+    /// Answer a backend's `workerStop` frame (nodeProtocol 25,
+    /// intent-hq/intent#10944) by forwarding `_session/async_task/stop` to
+    /// the agent's live provider connection when the generation still matches.
+    pub(super) async fn stop_worker(&self, stop: WorkerStop) -> WorkerStopReply {
+        let request_id = stop.request_id;
+        let err = |msg: String| WorkerStopReply {
+            request_id,
+            stopped: false,
+            error: Some(msg),
+        };
+        let target = {
+            let state = lock(&self.inner.state);
+            state.agents.get(&stop.agent_id).and_then(|agent| {
+                let workers = lock(&agent.workers);
+                if workers.generation.as_deref() != Some(stop.connection_generation.as_str()) {
+                    return None;
+                }
+                let connection = workers.connection.upgrade()?;
+                let fence = workers.fence.clone()?;
+                Some((connection, fence))
+            })
+        };
+        let Some((connection, fence)) = target else {
+            return err("the worker's provider connection ended or was replaced".into());
+        };
+        match intent_acp::workers::request_stop(
+            &connection,
+            &stop.session_id,
+            &stop.async_task_id,
+            fence,
+        )
+        .await
+        {
+            Ok(answer) => WorkerStopReply {
+                request_id,
+                stopped: answer.get("stopped") == Some(&Value::Bool(true)),
+                error: None,
+            },
+            Err(error) => err(error.to_string()),
         }
     }
 
@@ -1893,6 +2019,7 @@ impl Runner {
                 Some(self.inner.head.forge().clone()),
             )),
             forge_lease: Mutex::new(None),
+            workers: Arc::new(Mutex::new(AgentWorkerState::default())),
             forge_setup: Mutex::new(ForgeSetup::default()),
             forge,
             forge_fetch,
@@ -1996,6 +2123,39 @@ impl Runner {
                         turn = None;
                         let error = error.map(|error| redactor.text(error));
                         (Some(turn_id), JournalBody::TurnEnded { stop_reason, error })
+                    }
+                    Mark::WorkerSession {
+                        connection_generation,
+                        acp_session_id,
+                        adapter_name,
+                        adapter_version,
+                        negotiated,
+                    } => (
+                        None,
+                        JournalBody::WorkerSession {
+                            connection_generation,
+                            acp_session_id,
+                            adapter_name,
+                            adapter_version,
+                            negotiated,
+                        },
+                    ),
+                    Mark::WorkerEvent {
+                        connection_generation,
+                        session_id,
+                        mut update,
+                        received_at_ms,
+                    } => {
+                        redactor.notification(&mut update);
+                        (
+                            None,
+                            JournalBody::WorkerEvent {
+                                connection_generation,
+                                session_id,
+                                update,
+                                received_at_ms,
+                            },
+                        )
                     }
                     Mark::Exited { exit_code, error } => {
                         let error = error.map(|error| redactor.text(error));
@@ -2368,11 +2528,20 @@ impl Runner {
                 let result = loop {
                     let attempt_num: u8 = if retried { 2 } else { 1 };
                     let spawn_started = tokio::time::Instant::now();
+                    let forward_workers = self.inner.head.last_protocol() >= AGENT_WORKERS_PROTOCOL
+                        && launch.config.requests_agent_workers;
+                    let (workers_tx, workers_rx) = if forward_workers {
+                        let (tx, rx) = mpsc::unbounded_channel();
+                        (Some(tx), Some(rx))
+                    } else {
+                        (None, None)
+                    };
                     let spawned = self.start(
                         &agent,
                         (&launch, profile.as_ref()),
                         model.as_deref(),
                         notes.clone(),
+                        workers_tx,
                         (cwd.clone(), &tmp, helper_env.clone()),
                     );
                     let (child, connection, serve, cwd) = match spawned {
@@ -2400,6 +2569,7 @@ impl Runner {
                             &ready,
                             (&cwd, mcp.clone()),
                             (launch_started, attempt_num),
+                            workers_rx,
                         )
                         .await;
                     serve.abort();
@@ -3008,12 +3178,14 @@ impl Runner {
         (launch, profile): (&ProviderLaunch, Option<&ProfileEnv>),
         model: Option<&str>,
         notes: mpsc::UnboundedSender<IncomingNotification>,
+        workers: Option<mpsc::UnboundedSender<intent_acp::workers::WorkerFrame>>,
         (cwd, tmp, helper_env): (PathBuf, &Path, Vec<(String, String)>),
     ) -> anyhow::Result<(Child, Arc<Connection>, tokio::task::JoinHandle<()>, PathBuf)> {
         let (requests_tx, mut requests) = mpsc::unbounded_channel::<IncomingRequest>();
         let hooks = ConnectionHooks {
             requests: Some(requests_tx),
             notifications: Some(notes),
+            workers,
             agent_id: Some(agent.id.0.clone()),
             ..ConnectionHooks::default()
         };
@@ -3128,6 +3300,7 @@ impl Runner {
         ready: &watch::Sender<Option<Arc<Ready>>>,
         (cwd, mcp): (&std::path::Path, Vec<intent_acp::session::McpServer>),
         timing: (tokio::time::Instant, u8),
+        workers_rx: Option<mpsc::UnboundedReceiver<intent_acp::workers::WorkerFrame>>,
     ) -> Outcome {
         // Read before waiting: a reaped child no longer reports it, and its
         // process group can outlive it.
@@ -3158,6 +3331,7 @@ impl Runner {
                 (cwd, mcp),
                 (pid, &agent.descendants),
                 timing,
+                workers_rx,
             )
             .await;
         if let Some(tracker) = tracker {
@@ -3189,7 +3363,10 @@ impl Runner {
         (cwd, mcp): (&std::path::Path, Vec<intent_acp::session::McpServer>),
         (pid, descendants): (Option<u32>, &Descendants),
         (launch_started, attempt_num): (tokio::time::Instant, u8),
+        workers_rx: Option<mpsc::UnboundedReceiver<intent_acp::workers::WorkerFrame>>,
     ) -> Outcome {
+        let forward_workers = workers_rx.is_some();
+        let request_workers = forward_workers && launch.config.requests_agent_workers;
         // The agent's workspace MCP server and its proxied user servers ride
         // `session/new`, which every ACP agent accepts stdio servers on.
         // After a disk resume the provider's transcript is still on the
@@ -3214,44 +3391,59 @@ impl Runner {
                 elapsed_ms = elapsed_ms(launch_started),
                 "node: agent start step initialize sent"
             );
-            let handshake =
-                match intent_acp::handshake_within(connection, &launch.config, initialize_timeout)
-                    .await
-                {
-                    Ok(handshake) => {
-                        tracing::info!(
-                            agent = %agent.id,
-                            provider = %agent.provider,
-                            attempt = attempt_num,
-                            pid,
-                            elapsed_ms = elapsed_ms(launch_started),
-                            step_ms = elapsed_ms(init_started),
-                            "node: agent start step initialize answered"
-                        );
-                        handshake
-                    }
-                    Err(error) => {
-                        let stderr = redacted_recent_stderr(connection, &agent.redactor);
-                        let timed_out = matches!(&error, intent_acp::AcpError::Timeout(_));
-                        let error_summary = intent_git::redact::redact_credentials(
-                            &agent.redactor.text(error.to_string()),
-                        );
-                        tracing::warn!(
-                            agent = %agent.id,
-                            provider = %agent.provider,
-                            attempt = attempt_num,
-                            pid,
-                            timed_out,
-                            error = %error_summary,
-                            elapsed_ms = elapsed_ms(launch_started),
-                            step_ms = elapsed_ms(init_started),
-                            stderr_lines = stderr.len(),
-                            stderr = ?stderr,
-                            "node: agent start step handshake failed"
-                        );
-                        return Err(error);
-                    }
-                };
+            let handshake = match intent_acp::handshake_within_with_workers(
+                connection,
+                &launch.config,
+                request_workers,
+                initialize_timeout,
+            )
+            .await
+            {
+                Ok(handshake) => {
+                    tracing::info!(
+                        agent = %agent.id,
+                        provider = %agent.provider,
+                        attempt = attempt_num,
+                        pid,
+                        elapsed_ms = elapsed_ms(launch_started),
+                        step_ms = elapsed_ms(init_started),
+                        "node: agent start step initialize answered"
+                    );
+                    handshake
+                }
+                Err(error) => {
+                    let stderr = redacted_recent_stderr(connection, &agent.redactor);
+                    let timed_out = matches!(&error, intent_acp::AcpError::Timeout(_));
+                    let error_summary = intent_git::redact::redact_credentials(
+                        &agent.redactor.text(error.to_string()),
+                    );
+                    tracing::warn!(
+                        agent = %agent.id,
+                        provider = %agent.provider,
+                        attempt = attempt_num,
+                        pid,
+                        timed_out,
+                        error = %error_summary,
+                        elapsed_ms = elapsed_ms(launch_started),
+                        step_ms = elapsed_ms(init_started),
+                        stderr_lines = stderr.len(),
+                        stderr = ?stderr,
+                        "node: agent start step handshake failed"
+                    );
+                    return Err(error);
+                }
+            };
+            let adapter_info = serde_json::to_value(&handshake.initialize.agent_info).ok();
+            let adapter_name = adapter_info
+                .as_ref()
+                .and_then(|v| v.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let adapter_version = adapter_info
+                .as_ref()
+                .and_then(|v| v.get("version"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let session_started = tokio::time::Instant::now();
             if let Some(recorded) = recorded
                 .filter(|_| intent_acp::session::supports_load_session(&handshake.initialize))
@@ -3268,7 +3460,13 @@ impl Runner {
                             step_ms = elapsed_ms(session_started),
                             "node: agent start step session/load done"
                         );
-                        return Ok((recorded.session_id, options, Some(recorded.effort_default)));
+                        return Ok((
+                            recorded.session_id,
+                            options,
+                            Some(recorded.effort_default),
+                            adapter_name,
+                            adapter_version,
+                        ));
                     }
                     Err(error) => {
                         tracing::warn!(agent = %agent.id, %error, "node: could not load the agent's provider session; starting a new one");
@@ -3295,10 +3493,16 @@ impl Runner {
             let options = session
                 .config_options
                 .map(|options| serde_json::json!(options));
-            Ok::<_, intent_acp::AcpError>((session.session_id.to_string(), options, None))
+            Ok::<_, intent_acp::AcpError>((
+                session.session_id.to_string(),
+                options,
+                None,
+                adapter_name,
+                adapter_version,
+            ))
         };
         // `loaded` holds a loaded session's recorded default effort.
-        let (session, options, loaded) = tokio::select! {
+        let (session, options, loaded, adapter_name, adapter_version) = tokio::select! {
             result = setup => match result {
                 Ok(opened) => opened,
                 Err(error) => {
@@ -3408,6 +3612,43 @@ impl Runner {
         }
         let _ = agent.marks.send(Mark::Started {
             base_commit: agent.base_commit.clone(),
+        });
+        let _worker_guard = workers_rx.map(|mut rx| {
+            let generation = intent_core::node_link::LinkId::new_v4().to_string();
+            let fence = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            {
+                let mut state = lock(&agent.workers);
+                state.clear();
+                state.generation = Some(generation.clone());
+                state.connection = Arc::downgrade(connection);
+                state.fence = Some(fence);
+            }
+            let _ = agent.marks.send(Mark::WorkerSession {
+                connection_generation: generation.clone(),
+                acp_session_id: session.clone(),
+                adapter_name,
+                adapter_version,
+                negotiated: request_workers,
+            });
+            let workers = agent.workers.clone();
+            let marks = agent.marks.clone();
+            // caller-binding: allow — forwards diverted ACP worker frames to this agent's journal
+            let pump = tokio::spawn(async move {
+                while let Some(frame) = rx.recv().await {
+                    lock(&workers).note_frame(&frame.update);
+                    let _ = marks.send(Mark::WorkerEvent {
+                        connection_generation: generation.clone(),
+                        session_id: frame.session_id,
+                        update: frame.update,
+                        received_at_ms: frame.received_at_ms,
+                    });
+                }
+                lock(&workers).clear();
+            });
+            WorkerSessionGuard {
+                workers: agent.workers.clone(),
+                pump: Some(pump),
+            }
         });
         let recorded = ProviderSession {
             session_id: session.clone(),

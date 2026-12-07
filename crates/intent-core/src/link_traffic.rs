@@ -819,6 +819,19 @@ fn light_frame(frame: &LinkFrame) -> Value {
             "outcome": reply.outcome,
             "error": reply.error.as_deref().map(field),
         }),
+        LinkFrame::WorkerStop(stop) => json!({
+            "type": "workerStop",
+            "requestId": stop.request_id,
+            "agentId": agent(&stop.agent_id),
+            "connectionGeneration": field(&stop.connection_generation),
+            "asyncTaskId": field(&stop.async_task_id),
+        }),
+        LinkFrame::WorkerStopReply(reply) => json!({
+            "type": "workerStopReply",
+            "requestId": reply.request_id,
+            "stopped": reply.stopped,
+            "error": reply.error.as_deref().map(field),
+        }),
         LinkFrame::PushWip(request) => json!({
             "type": "pushWip",
             "requestId": request.request_id,
@@ -1024,6 +1037,8 @@ fn journal_kind(body: &JournalBody) -> &'static str {
         JournalBody::SetupFinished { .. } => "setupFinished",
         JournalBody::Skills { .. } => "skills",
         JournalBody::HomePushed { .. } => "homePushed",
+        JournalBody::WorkerSession { .. } => "workerSession",
+        JournalBody::WorkerEvent { .. } => "workerEvent",
     }
 }
 

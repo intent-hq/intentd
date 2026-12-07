@@ -2021,6 +2021,13 @@ const STAGED_RESTART_SCRIPT_WAIT_CAP: Duration = Duration::from_secs(90 * 60);
 /// stays testable without a script registry.
 type CommandScriptsProbe = Arc<dyn Fn() -> intent_services::CommandScriptActivity + Send + Sync>;
 
+/// Probe for provider background-worker activity
+/// (`Services::background_worker_activity`); injected like
+/// [`CommandScriptsProbe`].
+#[cfg(unix)]
+type BackgroundWorkersProbe =
+    Arc<dyn Fn() -> intent_services::BackgroundWorkerActivity + Send + Sync>;
+
 /// Probe for other backends' work on this machine
 /// (`executor::ExecutorSlot::work`); injected like [`CommandScriptsProbe`].
 #[cfg(unix)]
@@ -3109,9 +3116,15 @@ async fn cmd_serve_owned(
         Arc::new(move || services.command_script_activity())
     };
     #[cfg(unix)]
+    let background_workers: BackgroundWorkersProbe = {
+        let services = services.clone();
+        Arc::new(move || services.background_worker_activity())
+    };
+    #[cfg(unix)]
     let idle_update_state = Arc::new(IdleUpdateState::with_probes(
         SITTER_IDLE_RESTART.load(std::sync::atomic::Ordering::Relaxed),
         command_scripts.clone(),
+        background_workers,
         {
             let slot = executor_slot.clone();
             Arc::new(move || slot.work())
@@ -5982,8 +5995,11 @@ struct IdleUpdateState {
     restart_pending: std::sync::atomic::AtomicBool,
     /// Running command-mode scripts count as busy for the handshake.
     command_scripts: CommandScriptsProbe,
-    /// Other backends' remote turns and machine script runs count as busy
-    /// too (intent-hq/intent#10372).
+    /// Running provider background workers count as busy for the handshake
+    /// (intent-hq/intent#10942).
+    background_workers: BackgroundWorkersProbe,
+    /// Other backends' remote turns, machine script runs and background
+    /// workers count as busy too (intent-hq/intent#10372, #10942).
     remote_work: RemoteWorkProbe,
     /// When remote work was last seen running. The probe is sampled, so this
     /// stands in for the settle edge local runs record.
@@ -6055,15 +6071,21 @@ impl IdleUpdateState {
         Self::with_command_scripts(advertised, Arc::new(Default::default))
     }
 
-    /// Test constructor: no remote work.
+    /// Test constructor: no remote work or background workers.
     #[cfg(test)]
     fn with_command_scripts(advertised: bool, command_scripts: CommandScriptsProbe) -> Self {
-        Self::with_probes(advertised, command_scripts, Arc::new(Default::default))
+        Self::with_probes(
+            advertised,
+            command_scripts,
+            Arc::new(Default::default),
+            Arc::new(Default::default),
+        )
     }
 
     fn with_probes(
         advertised: bool,
         command_scripts: CommandScriptsProbe,
+        background_workers: BackgroundWorkersProbe,
         remote_work: RemoteWorkProbe,
     ) -> Self {
         Self {
@@ -6071,6 +6093,7 @@ impl IdleUpdateState {
             boot_at: std::time::Instant::now(),
             restart_pending: std::sync::atomic::AtomicBool::new(false),
             command_scripts,
+            background_workers,
             remote_work,
             remote_busy_at: std::sync::Mutex::new(None),
             script_wait_deadline: std::sync::Mutex::new(None),
@@ -6125,6 +6148,17 @@ impl IdleUpdateState {
         }
     }
 
+    /// Provider background workers in flight: this daemon's (local and remote
+    /// agents) plus other backends' remote agents running on this machine.
+    fn background_workers(&self) -> intent_services::BackgroundWorkerActivity {
+        let local = (self.background_workers)();
+        let remote = self.remote_work();
+        intent_services::BackgroundWorkerActivity {
+            in_flight: local.in_flight + remote.workers,
+            last_settled_at: local.last_settled_at.max(self.remote_busy_at()),
+        }
+    }
+
     /// Turns in flight: `local` plus other backends' remote turns.
     fn busy_turns(&self, local: usize) -> usize {
         local + self.remote_work().turns
@@ -6138,7 +6172,7 @@ impl IdleUpdateState {
 
     fn remote_work(&self) -> executor::RemoteWork {
         let work = (self.remote_work)();
-        if work.turns > 0 || work.scripts > 0 {
+        if work.turns > 0 || work.scripts > 0 || work.workers > 0 {
             *self
                 .remote_busy_at
                 .lock()
@@ -6197,11 +6231,12 @@ impl IdleUpdateState {
         let now = std::time::Instant::now();
         let now_sys = std::time::SystemTime::now();
         let running_scripts = self.command_scripts().in_flight;
+        let running_workers = self.background_workers().in_flight;
         let restart_pending = self.is_restart_pending();
         let restart_deferred_until = restart_deferred_until(
             restart_pending,
             busy_turns,
-            running_scripts,
+            running_scripts + running_workers,
             self.script_wait_deadline(),
             now,
         )
@@ -6385,6 +6420,17 @@ fn scripts_idle_since(
     (activity.in_flight == 0).then(|| activity.last_settled_at.map_or(boot_at, |t| t.max(boot_at)))
 }
 
+/// Start of the current stretch with no provider background worker in flight:
+/// `None` while one is, otherwise the later of boot and the last worker's
+/// settlement.
+#[cfg(unix)]
+fn workers_idle_since(
+    activity: intent_services::BackgroundWorkerActivity,
+    boot_at: std::time::Instant,
+) -> Option<std::time::Instant> {
+    (activity.in_flight == 0).then(|| activity.last_settled_at.map_or(boot_at, |t| t.max(boot_at)))
+}
+
 /// The daemon's continuous-idle start for the requester: idle only while
 /// both no turn is in flight and no command script runs, from the later of
 /// the two stretches.
@@ -6464,8 +6510,11 @@ fn spawn_idle_update_requester(
             let now = std::time::Instant::now();
             let mut timing = state.timing();
             timing.idle_since = combined_idle_since(
-                state.turns_idle_since(manager.idle_since()),
-                scripts_idle_since(state.command_scripts(), state.boot_at),
+                combined_idle_since(
+                    state.turns_idle_since(manager.idle_since()),
+                    scripts_idle_since(state.command_scripts(), state.boot_at),
+                ),
+                workers_idle_since(state.background_workers(), state.boot_at),
             );
             let policy = IdleUpdatePolicy::from_settings(
                 state.advertised,
@@ -6594,18 +6643,21 @@ fn spawn_staged_restart_watcher(
                 }
                 let busy = state.busy_turns(manager.list_busy().len());
                 let scripts = state.command_scripts().in_flight;
+                let workers = state.background_workers().in_flight;
+                let background = scripts + workers;
                 let now = std::time::Instant::now();
-                if busy == 0 && scripts > 0 && script_deadline.is_none() {
+                if busy == 0 && background > 0 && script_deadline.is_none() {
                     script_deadline = Some(now + STAGED_RESTART_SCRIPT_WAIT_CAP);
                     state.set_script_wait_deadline(script_deadline);
                 }
-                match staged_restart_wait(busy, scripts, now, script_deadline) {
+                match staged_restart_wait(busy, background, now, script_deadline) {
                     StagedRestartWait::Proceed => break,
                     StagedRestartWait::ScriptCapReached => {
                         tracing::warn!(
                             scripts,
+                            workers,
                             cap_minutes = STAGED_RESTART_SCRIPT_WAIT_CAP.as_secs() / 60,
-                            "staged update restart stopped waiting for running scripts; restarting anyway"
+                            "staged update restart stopped waiting for running scripts/workers; restarting anyway"
                         );
                         break;
                     }
@@ -6616,14 +6668,16 @@ fn spawn_staged_restart_watcher(
                         announced_script_wait = true;
                         tracing::info!(
                             scripts,
+                            workers,
                             cap_minutes = STAGED_RESTART_SCRIPT_WAIT_CAP.as_secs() / 60,
-                            "staged update restart waiting for running scripts"
+                            "staged update restart waiting for running scripts/workers"
                         );
                     }
                     StagedRestartWait::Scripts => {
                         tracing::debug!(
                             scripts,
-                            "staged update restart waiting for running scripts"
+                            workers,
+                            "staged update restart waiting for running scripts/workers"
                         );
                     }
                 }
@@ -9877,6 +9931,7 @@ for line in sys.stdin:
         let state = IdleUpdateState::with_probes(
             true,
             Arc::new(Default::default),
+            Arc::new(Default::default),
             Arc::new(move || *probe.lock().unwrap()),
         );
         assert_eq!(state.busy_turns(0), 0);
@@ -9884,10 +9939,15 @@ for line in sys.stdin:
             state.command_scripts(),
             intent_services::CommandScriptActivity::default()
         );
+        assert_eq!(
+            state.background_workers(),
+            intent_services::BackgroundWorkerActivity::default()
+        );
 
         *remote.lock().unwrap() = executor::RemoteWork {
             turns: 1,
             scripts: 2,
+            workers: 1,
         };
         let seen = std::time::Instant::now();
         assert_eq!(state.busy_turns(3), 4, "remote turns add to local ones");
@@ -9897,15 +9957,22 @@ for line in sys.stdin:
             "a remote turn holds the requester"
         );
         assert_eq!(state.command_scripts().in_flight, 2);
+        assert_eq!(state.background_workers().in_flight, 1);
         assert_eq!(state.status(true, true, 0).running_scripts, 2);
         assert_eq!(
             scripts_idle_since(state.command_scripts(), state.boot_at),
             None
         );
+        assert_eq!(
+            workers_idle_since(state.background_workers(), state.boot_at),
+            None
+        );
 
         *remote.lock().unwrap() = executor::RemoteWork::default();
         let after = state.command_scripts();
+        let after_workers = state.background_workers();
         assert_eq!(after.in_flight, 0);
+        assert_eq!(after_workers.in_flight, 0);
         assert_eq!(
             state.turns_idle_since(Some(state.boot_at)),
             Some(state.boot_at)
@@ -9918,6 +9985,64 @@ for line in sys.stdin:
             scripts_idle_since(after, state.boot_at),
             after.last_settled_at
         );
+        assert_eq!(
+            workers_idle_since(after_workers, state.boot_at),
+            after_workers.last_settled_at
+        );
+    }
+
+    /// intent-hq/intent#10942: running provider background workers hold off
+    /// idle-update requests and staged restarts (up to the script wait cap)
+    /// and restart the idle grace when they settle.
+    #[cfg(unix)]
+    #[test]
+    fn background_workers_count_as_busy_for_the_idle_update() {
+        let activity = Arc::new(std::sync::Mutex::new(
+            intent_services::BackgroundWorkerActivity::default(),
+        ));
+        let probe = activity.clone();
+        let state = IdleUpdateState::with_probes(
+            true,
+            Arc::new(Default::default),
+            Arc::new(move || *probe.lock().unwrap()),
+            Arc::new(Default::default),
+        );
+        assert_eq!(
+            workers_idle_since(state.background_workers(), state.boot_at),
+            Some(state.boot_at)
+        );
+
+        *activity.lock().unwrap() = intent_services::BackgroundWorkerActivity {
+            in_flight: 1,
+            last_settled_at: None,
+        };
+        assert_eq!(
+            workers_idle_since(state.background_workers(), state.boot_at),
+            None,
+            "running background workers hold off the idle update requester"
+        );
+        state.set_script_wait_deadline(Some(
+            std::time::Instant::now() + STAGED_RESTART_SCRIPT_WAIT_CAP,
+        ));
+        state
+            .restart_pending
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            state.status(true, true, 0).restart_deferred_until.is_some(),
+            "pending restart held by background workers reports its deferral deadline"
+        );
+
+        let settled = state.boot_at + STAGED_RESTART_SCRIPT_WAIT_CAP;
+        *activity.lock().unwrap() = intent_services::BackgroundWorkerActivity {
+            in_flight: 0,
+            last_settled_at: Some(settled),
+        };
+        assert_eq!(
+            workers_idle_since(state.background_workers(), state.boot_at),
+            Some(settled),
+            "settling background workers restarts the idle grace"
+        );
+        assert_eq!(state.status(true, true, 0).restart_deferred_until, None);
     }
 
     /// `system.status` reports the in-flight command runs, and the script

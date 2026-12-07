@@ -1736,6 +1736,32 @@ impl intent_node_connections::NodeInbound for Recording {
         Box::pin(async {})
     }
 
+    fn agent_worker_session<'a>(
+        &'a self,
+        _: Arc<dyn intent_node_connections::LinkView>,
+        _: &'a AgentId,
+        _: String,
+        _: String,
+        _: Option<String>,
+        _: Option<String>,
+        _: bool,
+    ) -> intent_core::BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn agent_worker_event<'a>(
+        &'a self,
+        _: &'a AgentId,
+        _: &'a str,
+        _: Option<String>,
+        _: serde_json::Value,
+        _: u64,
+    ) -> intent_core::BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn agent_worker_exited(&self, _: &AgentId) {}
+
     fn machine_became_orchestrator(&self, _: String, _: String) {}
 
     fn homes_enabled(&self) -> bool {

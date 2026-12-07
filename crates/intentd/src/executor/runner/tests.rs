@@ -4126,3 +4126,59 @@ async fn quick_actions_end_on_cancel_and_on_link_loss() {
     assert_eq!(third.await.unwrap().outcome, OneShotOutcome::Cancelled);
     assert!(lock(&runner.inner.one_shots).is_empty());
 }
+
+/// intent-hq/intent#10942 + #10944: node-side worker state tracks running
+/// non-subagent tasks for `Runner::work()` and clears on terminal updates or
+/// session teardown; `stop_worker` rejects unknown agents or stale generations.
+#[tokio::test]
+async fn node_runner_worker_state_tracks_running_tasks_and_rejects_stale_stop() {
+    let mut state = AgentWorkerState::default();
+    assert!(state.running.is_empty());
+
+    // Subagent tasks never count as background workers.
+    state.note_frame(&serde_json::json!({
+        "sessionUpdate": "async_task_spawned",
+        "asyncTaskId": "sub-1",
+        "taskType": "agent",
+    }));
+    assert!(state.running.is_empty());
+
+    state.note_frame(&serde_json::json!({
+        "sessionUpdate": "async_task_spawned",
+        "asyncTaskId": "bg-1",
+        "taskType": "shell",
+    }));
+    assert!(state.running.contains("bg-1"));
+
+    state.note_frame(&serde_json::json!({
+        "sessionUpdate": "async_task_state_update",
+        "asyncTaskId": "bg-1",
+        "state": "completed",
+    }));
+    assert!(state.running.is_empty());
+
+    state.note_frame(&serde_json::json!({
+        "sessionUpdate": "async_task_spawned",
+        "asyncTaskId": "bg-2",
+        "taskType": "monitor",
+    }));
+    assert!(state.running.contains("bg-2"));
+    state.clear();
+    assert!(state.running.is_empty());
+
+    let Some(h) = harness(1, &[]) else { return };
+    let request_id = intent_core::node_link::LinkId::new_v4();
+    let reply = h
+        .runner
+        .stop_worker(WorkerStop {
+            request_id,
+            agent_id: AgentId::from("missing"),
+            connection_generation: "gen-1".into(),
+            session_id: "sess-1".into(),
+            async_task_id: "bg-1".into(),
+        })
+        .await;
+    assert_eq!(reply.request_id, request_id);
+    assert!(!reply.stopped);
+    assert!(reply.error.is_some());
+}

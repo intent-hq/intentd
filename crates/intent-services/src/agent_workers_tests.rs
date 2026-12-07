@@ -888,3 +888,137 @@ fn workspace_has_running_workers_rolls_up_agents_per_workspace() {
     workers.release(&AgentId::from("agent-c"));
     assert!(!workers.workspace_has_running_workers(&ws2), "released");
 }
+
+/// intent-hq/intent#10942: `AgentWorkers::activity` counts agents vouching for
+/// running workers and stamps `last_settled_at` when a running worker ends,
+/// disconnects, is replaced, or is released.
+#[test]
+fn activity_counts_running_workers_and_stamps_settlement() {
+    let workers = AgentWorkers::default();
+    assert_eq!(workers.activity().in_flight, 0);
+    assert_eq!(workers.activity().last_settled_at, None);
+
+    let mut s = scope("claude-code");
+    s.agent_id = AgentId::from("agent-a");
+    workers.begin(s.clone(), &identity("claude-code"), true, Weak::new());
+    assert_eq!(workers.activity().in_flight, 0);
+
+    workers.ingest(
+        &AgentId::from("agent-a"),
+        "generation-A",
+        &frame(spawn("w1"), 1000),
+    );
+    assert_eq!(workers.activity().in_flight, 1);
+    assert_eq!(workers.activity().last_settled_at, None);
+
+    let before_end = std::time::Instant::now();
+    workers.ingest(
+        &AgentId::from("agent-a"),
+        "generation-A",
+        &frame(state("w1", "completed"), 2000),
+    );
+    let after_end = workers.activity();
+    assert_eq!(after_end.in_flight, 0);
+    assert!(
+        after_end.last_settled_at.is_some_and(|at| at >= before_end),
+        "worker completion must stamp settlement: {after_end:?}"
+    );
+
+    // Disconnect while running also stamps settlement.
+    workers.ingest(
+        &AgentId::from("agent-a"),
+        "generation-A",
+        &frame(spawn("w2"), 3000),
+    );
+    assert_eq!(workers.activity().in_flight, 1);
+    workers.disconnect(&AgentId::from("agent-a"), "generation-A");
+    let after_dc = workers.activity();
+    assert_eq!(after_dc.in_flight, 0);
+    assert!(after_dc.last_settled_at >= after_end.last_settled_at);
+
+    // Release while running also stamps settlement.
+    let mut s2 = scope("claude-code");
+    s2.agent_id = AgentId::from("agent-b");
+    workers.begin(s2, &identity("claude-code"), true, Weak::new());
+    workers.ingest(
+        &AgentId::from("agent-b"),
+        "generation-A",
+        &frame(spawn("w3"), 4000),
+    );
+    assert_eq!(workers.activity().in_flight, 1);
+    workers.release(&AgentId::from("agent-b"));
+    let after_rel = workers.activity();
+    assert_eq!(after_rel.in_flight, 0);
+    assert!(after_rel.last_settled_at >= after_dc.last_settled_at);
+}
+
+/// intent-hq/intent#10944: remote agent worker sessions register with
+/// `begin_remote`, ingest worker frames, resolve `StopTarget::ForwardRemote`
+/// for `agent.workers.stop`, and settle on `disconnect_current`.
+#[tokio::test]
+async fn remote_worker_session_forwards_stop_and_disconnects_cleanly() {
+    let workers = AgentWorkers::default();
+    let agent = AgentId::from("agent-remote");
+    let mut s = scope("claude-code");
+    s.agent_id = agent.clone();
+
+    let called = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let called_clone = Arc::clone(&called);
+    let stopper: RemoteWorkerStopper = Arc::new(move |generation, session_id, task_id| {
+        let called = Arc::clone(&called_clone);
+        Box::pin(async move {
+            called
+                .lock()
+                .unwrap()
+                .push((generation, session_id, task_id));
+            Ok(true)
+        })
+    });
+    let snap = workers.begin_remote(s, &identity("claude-code"), true, stopper);
+    assert_eq!(snap["support"]["status"], "supported");
+    assert_eq!(snap["continuity"], "continuous");
+
+    let mut spawn_frame = spawn("w-remote");
+    spawn_frame["canStop"] = json!(true);
+    let after_spawn = workers
+        .ingest(&agent, "generation-A", &frame(spawn_frame, 1000))
+        .expect("spawn snapshot");
+    assert_eq!(after_spawn["workers"].as_array().unwrap().len(), 1);
+    assert_eq!(workers.activity().in_flight, 1);
+
+    match workers.stop_target(&agent, "generation-A", "w-remote") {
+        Some(StopTarget::ForwardRemote {
+            stopper,
+            session_id,
+            fence,
+        }) => {
+            assert!(!fence.load(Ordering::SeqCst));
+            let did_stop = stopper("generation-A".into(), session_id, "w-remote".into())
+                .await
+                .expect("remote stop");
+            assert!(did_stop);
+        }
+        other => panic!("expected ForwardRemote, got {}", other.is_some()),
+    }
+    assert_eq!(
+        *called.lock().unwrap(),
+        vec![(
+            "generation-A".to_string(),
+            "session-A".to_string(),
+            "w-remote".to_string()
+        )]
+    );
+
+    let before_dc = std::time::Instant::now();
+    let dc = workers
+        .disconnect_current(&agent)
+        .expect("disconnect snapshot");
+    assert_eq!(dc["continuity"], "disconnected");
+    let after_dc = workers.activity();
+    assert_eq!(after_dc.in_flight, 0);
+    assert!(after_dc.last_settled_at.is_some_and(|at| at >= before_dc));
+    assert!(matches!(
+        workers.stop_target(&agent, "generation-A", "w-remote"),
+        Some(StopTarget::Decline)
+    ));
+}

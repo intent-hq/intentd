@@ -338,7 +338,7 @@ mod runtime_config;
 mod sender_attribution_tests;
 mod work_leases;
 pub mod worktree_presence;
-pub use feature_ports::{agent_terminal_scope, CommandScriptActivity};
+pub use feature_ports::{agent_terminal_scope, BackgroundWorkerActivity, CommandScriptActivity};
 mod search_ops;
 pub mod secret_requests;
 mod sentry_ops;
@@ -4490,6 +4490,14 @@ impl Services {
     #[must_use]
     pub fn command_script_activity(&self) -> CommandScriptActivity {
         self.ports.runtime().command_script_activity(self)
+    }
+
+    /// Live provider background-worker activity (§5.5b) for the idle update
+    /// handshake: how many agents currently vouch for a running background
+    /// worker and when the most recent one settled. One leaf lock, no I/O.
+    #[must_use]
+    pub fn background_worker_activity(&self) -> BackgroundWorkerActivity {
+        self.agent_workers.activity()
     }
 
     /// Whether `workspace_id` has a command-mode script run in flight — the
@@ -17207,6 +17215,78 @@ impl Services {
     /// The §5.5b worker projections.
     pub(crate) fn agent_workers(&self) -> &agent_workers::AgentWorkers {
         &self.agent_workers
+    }
+
+    /// Record a remote agent's initialized §5.5b worker session (nodeProtocol 25,
+    /// intent-hq/intent#10944) and broadcast the updated snapshot.
+    #[doc(hidden)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors JournalBody::WorkerSession fields directly"
+    )]
+    pub async fn remote_worker_session(
+        &self,
+        agent_id: &AgentId,
+        connection_generation: String,
+        acp_session_id: String,
+        adapter_name: Option<String>,
+        adapter_version: Option<String>,
+        negotiated: bool,
+        stopper: agent_workers::RemoteWorkerStopper,
+    ) {
+        let Ok(session) = self.store.get_agent_session_summary(agent_id).await else {
+            return;
+        };
+        let provider = session.provider.clone().unwrap_or_default();
+        let snapshot = self.agent_workers.begin_remote(
+            agent_workers::Scope {
+                workspace_id: session.workspace_id.clone(),
+                agent_id: agent_id.clone(),
+                provider,
+                acp_session_id: Some(acp_session_id),
+                connection_generation: Some(connection_generation),
+            },
+            &agent_workers::AdapterIdentity {
+                name: adapter_name,
+                version: adapter_version,
+            },
+            negotiated,
+            stopper,
+        );
+        self.publish_workers_snapshot(snapshot);
+    }
+
+    /// Ingest one remote agent's §5.5b worker event (nodeProtocol 25,
+    /// intent-hq/intent#10944) and broadcast if state changed.
+    #[doc(hidden)]
+    pub fn remote_worker_event(
+        &self,
+        agent_id: &AgentId,
+        connection_generation: &str,
+        session_id: Option<String>,
+        update: serde_json::Value,
+        received_at_ms: u64,
+    ) {
+        let frame = intent_acp::workers::WorkerFrame {
+            session_id,
+            update,
+            received_at_ms,
+        };
+        if let Some(snapshot) = self
+            .agent_workers
+            .ingest(agent_id, connection_generation, &frame)
+        {
+            self.publish_workers_snapshot(snapshot);
+        }
+    }
+
+    /// Mark a remote agent's current §5.5b worker generation disconnected
+    /// (called when the remote provider exits) and broadcast if state changed.
+    #[doc(hidden)]
+    pub fn remote_worker_disconnect(&self, agent_id: &AgentId) {
+        if let Some(snapshot) = self.agent_workers.disconnect_current(agent_id) {
+            self.publish_workers_snapshot(snapshot);
+        }
     }
 
     /// Broadcast a changed `WorkerSnapshot` as the transient
@@ -34264,41 +34344,63 @@ impl WorkspaceApi for Services {
                 .agent_workers
                 .stop_target(&agent_id, &connection_generation, &async_task_id)
                 .ok_or_else(not_found)?;
-            let (connection, session_id, fence) = match target {
-                agent_workers::StopTarget::Decline => return Ok(declined),
-                agent_workers::StopTarget::ConnectionGone => {
-                    return Err(Error::ProviderRequest(
-                        "the provider connection ended before the stop was sent".into(),
-                    ))
+            match target {
+                agent_workers::StopTarget::Decline => Ok(declined),
+                agent_workers::StopTarget::ConnectionGone => Err(Error::ProviderRequest(
+                    "the provider connection ended before the stop was sent".into(),
+                )),
+                agent_workers::StopTarget::ForwardRemote {
+                    stopper,
+                    session_id,
+                    fence,
+                } => {
+                    if fence.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(Error::ProviderRequest(
+                            "the provider connection ended before the stop was sent".into(),
+                        ));
+                    }
+                    let stopped = stopper(connection_generation, session_id, async_task_id.clone())
+                        .await
+                        .map_err(|e| Error::ProviderRequest(e.to_string()))?;
+                    Ok(serde_json::json!({
+                        "asyncTaskId": async_task_id,
+                        "stopped": stopped,
+                    }))
                 }
                 agent_workers::StopTarget::Forward {
                     connection,
                     session_id,
                     fence,
-                } => (connection, session_id, fence),
-            };
-            // Last check before the write: the deciding generation must still
-            // be this agent's current one. A retired generation's connection is
-            // its own provider process's pipe, so a request already admitted
-            // can never reach a newer process (§5.5b).
-            if self
-                .agent_workers
-                .generation_for(&agent_id, &connection)
-                .as_deref()
-                != Some(connection_generation.as_str())
-            {
-                return Err(Error::ProviderRequest(
-                    "the worker's provider connection was replaced before the stop was sent".into(),
-                ));
-            }
-            let answer =
-                intent_acp::workers::request_stop(&connection, &session_id, &async_task_id, fence)
+                } => {
+                    // Last check before the write: the deciding generation must still
+                    // be this agent's current one. A retired generation's connection is
+                    // its own provider process's pipe, so a request already admitted
+                    // can never reach a newer process (§5.5b).
+                    if self
+                        .agent_workers
+                        .generation_for(&agent_id, &connection)
+                        .as_deref()
+                        != Some(connection_generation.as_str())
+                    {
+                        return Err(Error::ProviderRequest(
+                            "the worker's provider connection was replaced before the stop was sent"
+                                .into(),
+                        ));
+                    }
+                    let answer = intent_acp::workers::request_stop(
+                        &connection,
+                        &session_id,
+                        &async_task_id,
+                        fence,
+                    )
                     .await
                     .map_err(|e| Error::ProviderRequest(e.to_string()))?;
-            Ok(serde_json::json!({
-                "asyncTaskId": async_task_id,
-                "stopped": answer.get("stopped") == Some(&serde_json::Value::Bool(true)),
-            }))
+                    Ok(serde_json::json!({
+                        "asyncTaskId": async_task_id,
+                        "stopped": answer.get("stopped") == Some(&serde_json::Value::Bool(true)),
+                    }))
+                }
+            }
         })
     }
 

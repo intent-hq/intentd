@@ -1207,6 +1207,19 @@ pub struct CommandScriptActivity {
     pub last_settled_at: Option<std::time::Instant>,
 }
 
+/// Provider background-worker activity for the idle update handshake (see
+/// `Services::background_worker_activity`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackgroundWorkerActivity {
+    /// Agents whose current provider connection vouches for at least one
+    /// running background worker (§5.5b).
+    pub in_flight: usize,
+    /// When the most recent running background worker settled (ended,
+    /// disconnected, replaced, or released), so short-lived background work
+    /// between two samples still restarts an idle grace.
+    pub last_settled_at: Option<std::time::Instant>,
+}
+
 /// The queued-message id of a script-monitor wake (`script-monitor:<id>`),
 /// if `metadata` describes one. Shared by runtime and agents.
 #[expect(
