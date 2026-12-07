@@ -1144,6 +1144,7 @@ async fn backend_with_slow_runner(
 /// script's own result.
 const STILL_STARTING_SCRIPT: &str = r#"wsapi const make = (name) => ws.agent.create(name, "hello", { provider: "mock", model: "long-cache", isolated: true }).then((r) => JSON.stringify(r), (e) => String(e)); const out = await Promise.all(MAKES); return JSON.stringify({ marker: "budget-1", out });"#;
 
+#[track_caller]
 fn assert_still_starting(reply: &str, creates: usize) {
     let made = wsapi_value(reply);
     let out = made["out"].as_array().cloned().unwrap_or_default();
