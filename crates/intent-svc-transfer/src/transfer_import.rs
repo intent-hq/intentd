@@ -832,10 +832,10 @@ impl TransferImportExt for Services {
             });
         let hooks = self
             .feature_runtime()
-            .rehydrate_hooks(self)
+            .reconcile_hook_jobs(self)
             .await
             .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "post-import hook rehydration failed");
+                tracing::warn!(error = %e, "post-import hook job reconcile failed");
                 0
             });
         let pr_monitors = self.rehydrate_pr_monitors().await.unwrap_or_else(|e| {

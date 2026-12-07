@@ -1026,9 +1026,9 @@ pub trait RuntimePort: Send + Sync + 'static {
         script_ids: &'a [String],
     ) -> BoxFuture<'a, ()>;
 
-    /// Re-arm the active hooks from the store; resolves to the number of
-    /// hooks resumed.
-    fn rehydrate_hooks<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<usize>>;
+    /// Write the missing job rows of active hooks (imported ones), so the
+    /// job runner runs them; resolves to the rows written.
+    fn reconcile_hook_jobs<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<usize>>;
 
     /// Command-mode script runs in flight and the last settlement time.
     fn command_script_activity(&self, svc: &Services) -> CommandScriptActivity;
@@ -1044,10 +1044,12 @@ pub trait RuntimePort: Send + Sync + 'static {
     /// shutdown; resolves to `(scripts_stopped, ptys_killed)`.
     fn stop_all_scripts<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, (usize, usize)>;
 
-    /// Drop every live hook scheduler task handle (agent-delivery shutdown).
+    /// Stop every hook run in flight in this process (agent-delivery
+    /// shutdown).
     fn clear_hook_tasks(&self, svc: &Services);
 
-    /// Abort `workspace_id`'s live hook scheduler tasks (workspace delete).
+    /// Stop `workspace_id`'s hook runs in flight in this process (workspace
+    /// delete).
     fn abort_workspace_hook_tasks<'a>(
         &'a self,
         svc: &'a Services,
@@ -1207,8 +1209,9 @@ pub struct CommandScriptActivity {
     pub last_settled_at: Option<std::time::Instant>,
 }
 
-/// The queued-message id of a script-monitor wake (`script-monitor:<id>`),
-/// if `metadata` describes one. Shared by runtime and agents.
+/// The queued-message id of a durable wake, if `metadata` describes one: a
+/// script-monitor wake (`script-monitor:<id>`) or a hook wake
+/// ([`hook_wake_id`]). Shared by runtime and agents.
 #[expect(
     clippy::must_use_candidate,
     reason = "internal doc-hidden feature API, not a public library API"
@@ -1221,6 +1224,21 @@ pub fn wake_id(metadata: Option<&serde_json::Value>) -> Option<String> {
                 .as_str()
                 .map(|id| format!("script-monitor:{id}"))
         })
+        .flatten()
+        .or_else(|| hook_wake_id(metadata))
+}
+
+/// The deterministic id of a hook wake (`hook-wake:<hook>:<n>`, the hook's
+/// outbox entry), if `metadata` describes one: its queue entry and message
+/// row take this id, so a redelivered wake is a no-op.
+#[expect(
+    clippy::must_use_candidate,
+    reason = "internal doc-hidden feature API, not a public library API"
+)]
+pub fn hook_wake_id(metadata: Option<&serde_json::Value>) -> Option<String> {
+    let md = metadata?;
+    (md["type"] == "hook_wake")
+        .then(|| md["wakeId"].as_str().map(str::to_owned))
         .flatten()
 }
 
@@ -2792,7 +2810,7 @@ impl RuntimePort for UnavailableRuntime {
         Box::pin(async {})
     }
 
-    fn rehydrate_hooks<'a>(&'a self, _svc: &'a Services) -> BoxFuture<'a, Result<usize>> {
+    fn reconcile_hook_jobs<'a>(&'a self, _svc: &'a Services) -> BoxFuture<'a, Result<usize>> {
         Box::pin(async { Ok(0) })
     }
 
@@ -3722,9 +3740,9 @@ mod tests {
             "an unregistered runtime runs no setup script"
         );
         assert_eq!(
-            format!("{:?}", port.rehydrate_hooks(&svc).await),
+            format!("{:?}", port.reconcile_hook_jobs(&svc).await),
             "Ok(0)",
-            "an unregistered runtime resumes no hooks"
+            "an unregistered runtime reconciles no hooks"
         );
         // Best-effort and infallible: an unregistered runtime has no
         // imported scripts to recover.

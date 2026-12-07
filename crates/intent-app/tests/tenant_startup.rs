@@ -150,6 +150,8 @@ fn the_shared_jobs_are_upkeep_and_orchestration_work() {
             intent_services::auto_archive::AUTO_ARCHIVE_JOB,
             intent_services::auto_retire::AUTO_RETIRE_JOB,
             intent_services::jobs::RECONCILE_KEYED_JOB,
+            intent_store::HOOK_JOB_KIND,
+            intent_svc_runtime::hook_jobs::HOOK_WAKE_OUTBOX_JOB,
         ]
     );
     assert_eq!(
@@ -175,6 +177,8 @@ fn the_shared_jobs_are_upkeep_and_orchestration_work() {
     assert_eq!(specs[4].first_delay, std::time::Duration::from_secs(120));
     assert_eq!(specs[5].period, Some(std::time::Duration::from_secs(3600)));
     assert_eq!(specs[5].first_delay, std::time::Duration::ZERO);
+    assert_eq!(specs[6].period, None, "a hook run is keyed, not periodic");
+    assert_eq!(specs[7].period, Some(std::time::Duration::from_secs(300)));
 }
 
 /// The desktop daemon's job runner runs the token-usage scan: a scan job

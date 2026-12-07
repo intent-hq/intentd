@@ -224,8 +224,9 @@ struct Hooks;
 
 impl AgentResource for Hooks {
     async fn agent_deleted(&self, _svc: &Services, _agent: DeletedAgent<'_>) {
-        // The hook rows cascade with the session row (FK); each scheduler
-        // task sees its row gone on its next tick.
+        // The hook rows cascade with the session row (FK); each hook's job
+        // row goes at its next run (the run finds the hook gone) or at the
+        // next keyed-job reconcile, which prunes orphans.
     }
 
     async fn agent_retired(&self, svc: &Services, agent_id: &AgentId) {
@@ -255,8 +256,8 @@ impl AgentResource for Hooks {
     }
 
     async fn workspace_deleted(&self, svc: &Services, workspace: DeletedWorkspace<'_>) {
-        // Abort the live scheduler tasks before the row cascade, so none
-        // lingers until its next tick.
+        // Drop the hooks' job rows and stop their runs in flight before the
+        // row cascade, so no run stays due for a deleted hook.
         svc.ports
             .runtime()
             .abort_workspace_hook_tasks(svc, workspace.workspace_id)

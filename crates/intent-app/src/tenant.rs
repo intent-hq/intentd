@@ -24,7 +24,7 @@ use intent_services::token_usage_scan::TokenUsageScanJob;
 use intent_services::Services;
 use tokio::task::{AbortHandle, JoinHandle};
 
-use crate::{RuntimeServicesExt as _, StartupExt as _};
+use crate::StartupExt as _;
 
 /// Whether a class of startup work may start, and the spawn it gates.
 pub trait Admission {
@@ -284,17 +284,8 @@ pub async fn restore_registries(services: &Services, orchestration: &impl Admiss
         }
     }
 
-    // Rehydrate active background hooks (`scheduled`/`running` rows) so their
-    // schedules resume after a restart; hooks whose owning agent is gone are
-    // cancelled instead. Best-effort: a failure is logged but never aborts
-    // startup (agents can re-schedule).
-    if orchestration.allowed() {
-        match services.rehydrate_hooks().await {
-            Ok(0) => {}
-            Ok(resumed) => tracing::info!(resumed, "rehydrated active background hooks on startup"),
-            Err(e) => tracing::warn!(error = %e, "background hook rehydration failed"),
-        }
-    }
+    // Background hooks need no restore: each active hook is a `hook` job row
+    // the job runner runs (`intent_svc_runtime::hook_jobs`).
 
     // Rehydrate active PR monitors (`ws.pr.monitor`) so watches resume after a
     // restart; monitors whose owning agent is gone are cancelled. Each resumed
@@ -417,6 +408,10 @@ pub fn start_background(
 ///   ([`ReconcileKeyedJobsJob`](intent_services::jobs::reconcile::ReconcileKeyedJobsJob),
 ///   hourly, first at once): repairs the rows of the keyed kinds, which are
 ///   all orchestration work, so none in node mode either.
+/// - Background hooks ([`intent_svc_runtime::hook_jobs`]): the keyed `hook`
+///   kind (class hook, one row per active hook) and the five-minute wake
+///   outbox redelivery (`hook.wake-outbox`, upkeep, first at once):
+///   orchestration work, as the rehydrate step they replace was.
 #[must_use]
 pub fn shared_jobs(
     orchestration: &impl Admission,
@@ -446,6 +441,7 @@ pub fn shared_jobs(
                 intent_services::jobs::reconcile::RECONCILE_KEYED_PERIOD,
             ),
         ));
+        jobs.extend(intent_svc_runtime::hook_job_handlers());
     }
     jobs
 }

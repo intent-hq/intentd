@@ -758,7 +758,7 @@ impl RuntimePort for FakeRuntime {
         fn try_guard_workspace_no_running_scripts<'a>(&'a self, svc: &'a Services, workspace_id: &'a WorkspaceId) -> BoxFuture<'a, Option<Box<dyn ScriptsClosing>>>;
         fn hydrate_scripts<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<usize>>;
         fn recover_imported_scripts<'a>(&'a self, svc: &'a Services, workspace_id: &'a WorkspaceId, script_ids: &'a [String]) -> BoxFuture<'a, ()>;
-        fn rehydrate_hooks<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<usize>>;
+        fn reconcile_hook_jobs<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<usize>>;
         fn command_script_activity(&self, svc: &Services) -> CommandScriptActivity;
         fn workspace_scripts_running(&self, svc: &Services, workspace_id: &WorkspaceId) -> bool;
         fn workspace_any_script_running(&self, svc: &Services, workspace_id: &WorkspaceId) -> bool;

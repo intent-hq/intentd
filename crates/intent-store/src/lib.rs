@@ -138,6 +138,7 @@ mod event_repo;
 mod event_subscription_repo;
 mod executor_repo;
 mod forge_budget_repo;
+mod hook_job_repo;
 mod hook_repo;
 mod host_membership_repo;
 mod idempotency_repo;
@@ -264,6 +265,9 @@ pub use discussion_agent_repo::DiscussionDelivery;
 pub use event_repo::{CommittedEvents, EventQuery, EventSeq, NewEvent, NoHandOff, TxEvents};
 pub use event_subscription_repo::PersistedEventSubscription;
 pub use executor_repo::ExecutorRevocation;
+pub use hook_job_repo::{
+    hook_job_schedule, HookPendingWakes, HOOK_JOB_FALLBACK_PERIOD, HOOK_JOB_KIND, HOOK_KEYED_KIND,
+};
 pub use hook_repo::ActiveHookMetadata;
 pub use host_membership_repo::{
     HostInviteJoinOutcome, HostJoinCredential, HostMemberRemoval, HostMembersSnapshot,
