@@ -104,6 +104,8 @@ app.storage.get
 app.storage.list
 app.storage.set
 app.uninstall
+app.workspaces.get
+app.workspaces.list
 backends.report
 browser.closeTab
 browser.exec

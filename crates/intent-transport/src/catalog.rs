@@ -144,6 +144,8 @@ pub const ROUTER_METHODS: &[&str] = &[
     "app.storage.list",
     "app.storage.set",
     "app.uninstall",
+    "app.workspaces.get",
+    "app.workspaces.list",
     "client.list",
     "cloudMachines.configure",
     "cloudMachines.kill",
@@ -977,8 +979,9 @@ pub const APP_LEVEL1_METHODS: &[&str] = &[
     "principal.me",
 ];
 
-/// Level 2 ("App features"): level 1 plus notifications and model calls.
-/// The service layer checks the `notifications` / `models` feature grants.
+/// Level 2 ("App features"): level 1 plus notifications, model calls and
+/// workspace read. The service layer checks the `notifications` / `models` /
+/// `workspaceRead` feature grants.
 pub const APP_LEVEL2_METHODS: &[&str] = &[
     "app.complete",
     "app.models.list",
@@ -987,6 +990,8 @@ pub const APP_LEVEL2_METHODS: &[&str] = &[
     "app.storage.get",
     "app.storage.list",
     "app.storage.set",
+    "app.workspaces.get",
+    "app.workspaces.list",
     "principal.me",
 ];
 
@@ -1010,6 +1015,8 @@ pub const APP_LEVEL3_METHODS: &[&str] = &[
     "app.storage.get",
     "app.storage.list",
     "app.storage.set",
+    "app.workspaces.get",
+    "app.workspaces.list",
     "principal.me",
 ];
 
@@ -1795,6 +1802,8 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     bounded("app.storage.list", "One page of app storage keys (at most 1000 of 256 bytes)."),
     mutation("app.storage.set", "Writes one app storage key."),
     mutation("app.uninstall", "Removes an app, its files and its storage."),
+    bounded("app.workspaces.get", "Read-only metadata of one workspace, for an app."),
+    bounded("app.workspaces.list", "One page of read-only workspace metadata, for an app (at most 200)."),
     mutation("backends.report", "An owner app reports the backends it holds credentials for (no tokens)."),
     mutation("browser.closeTab", "Closes a tab."),
     mutation("browser.exec", "Reverse RPC that drives the client browser."),

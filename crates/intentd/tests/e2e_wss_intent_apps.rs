@@ -202,6 +202,10 @@ async fn app_library_session_allowlist_and_reapproval_over_wss() {
     .await;
     assert_eq!(hello["server"]["capabilities"]["intentApps"], 1, "{hello}");
     assert_eq!(
+        hello["server"]["capabilities"]["intentAppsWorkspaceRead"], 1,
+        "{hello}"
+    );
+    assert_eq!(
         hello["server"]["capabilities"]["intentAppsPrivileged"], 1,
         "{hello}"
     );
@@ -488,4 +492,239 @@ async fn app_library_session_allowlist_and_reapproval_over_wss() {
     for (ty, n) in expected {
         assert_eq!(count(&events, ty), n, "{ty} count in {events:?}");
     }
+}
+
+#[intent_test_macros::daemon_test]
+async fn workspace_read_allowlist_feature_denial_and_live_state_over_wss() {
+    let fx = boot().await;
+
+    // Level 1 bundle: app.workspaces.* must fail at the transport allowlist (-32003 without data).
+    write_bundle(&fx.checkout, "v1");
+    // Level 2 bundle requesting workspaceRead.
+    let l2_dir = fx.checkout.join("apps/ws-reader");
+    std::fs::create_dir_all(&l2_dir).unwrap();
+    std::fs::write(
+        l2_dir.join("intent-app.json"),
+        json!({
+            "manifestVersion": 1,
+            "id": "ws-reader",
+            "name": "Workspace Reader",
+            "version": "1.0.0",
+            "permissions": { "level": 2, "features": ["workspaceRead"] },
+            "window": { "width": 800, "height": 600 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(l2_dir.join("index.html"), "<!doctype html>").unwrap();
+
+    let mut admin = connect(fx.port).await;
+    let hello = ok(
+        &mut admin,
+        1,
+        "client.hello",
+        json!({ "clientId": "apps-wsr-e2e", "clientName": "e2e" }),
+    )
+    .await;
+    assert_eq!(
+        hello["server"]["capabilities"]["intentAppsWorkspaceRead"], 1,
+        "{hello}"
+    );
+
+    // 1. Level 1 app: connection-level refusal for app.workspaces.*
+    let l1 = ok(
+        &mut admin,
+        2,
+        "app.install",
+        json!({ "workspaceId": WS_ID, "path": "apps/notes" }),
+    )
+    .await;
+    let l1_hash = l1["app"]["bundleHash"].as_str().unwrap().to_owned();
+    ok(
+        &mut admin,
+        3,
+        "app.approve",
+        json!({ "appId": "quick-notes", "bundleHash": l1_hash, "level": 1, "features": [] }),
+    )
+    .await;
+    let l1_sess = ok(
+        &mut admin,
+        4,
+        "app.session.open",
+        json!({ "appId": "quick-notes" }),
+    )
+    .await;
+    let mut l1_conn = connect(fx.port).await;
+    ok(
+        &mut l1_conn,
+        1,
+        "app.session.attach",
+        json!({ "token": l1_sess["token"] }),
+    )
+    .await;
+    let refused_list = rpc(&mut l1_conn, 2, "app.workspaces.list", json!({})).await;
+    assert_forbidden_without_data(&refused_list, "level 1 app.workspaces.list");
+    let refused_get = rpc(
+        &mut l1_conn,
+        3,
+        "app.workspaces.get",
+        json!({ "workspaceId": WS_ID }),
+    )
+    .await;
+    assert_forbidden_without_data(&refused_get, "level 1 app.workspaces.get");
+
+    // 2. Level 2 app with workspaceRead declined: service-level forbidden with data.
+    let l2 = ok(
+        &mut admin,
+        5,
+        "app.install",
+        json!({ "workspaceId": WS_ID, "path": "apps/ws-reader" }),
+    )
+    .await;
+    let l2_hash = l2["app"]["bundleHash"].as_str().unwrap().to_owned();
+    ok(
+        &mut admin,
+        6,
+        "app.approve",
+        json!({ "appId": "ws-reader", "bundleHash": l2_hash, "level": 2, "features": [] }),
+    )
+    .await;
+    let l2_denied_sess = ok(
+        &mut admin,
+        7,
+        "app.session.open",
+        json!({ "appId": "ws-reader" }),
+    )
+    .await;
+    let mut l2_denied = connect(fx.port).await;
+    ok(
+        &mut l2_denied,
+        1,
+        "app.session.attach",
+        json!({ "token": l2_denied_sess["token"] }),
+    )
+    .await;
+    let denied = rpc(&mut l2_denied, 2, "app.workspaces.list", json!({})).await;
+    assert_eq!(denied["error"]["code"], -32003, "{denied}");
+    assert_eq!(denied["error"]["data"]["code"], "forbidden", "{denied}");
+
+    // 3. Approve workspaceRead and verify live title + archive state over WSS.
+    ok(
+        &mut admin,
+        8,
+        "app.approve",
+        json!({ "appId": "ws-reader", "bundleHash": l2_hash, "level": 2, "features": ["workspaceRead"] }),
+    )
+    .await;
+    let l2_sess = ok(
+        &mut admin,
+        9,
+        "app.session.open",
+        json!({ "appId": "ws-reader" }),
+    )
+    .await;
+    let mut l2_conn = connect(fx.port).await;
+    ok(
+        &mut l2_conn,
+        1,
+        "app.session.attach",
+        json!({ "token": l2_sess["token"] }),
+    )
+    .await;
+
+    let initial = ok(&mut l2_conn, 2, "app.workspaces.list", json!({})).await;
+    let ws_row = initial["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == WS_ID)
+        .expect("seeded workspace listed");
+    assert_eq!(ws_row["archived"], false, "{ws_row}");
+    assert!(ws_row["worktreePath"].is_string(), "{ws_row}");
+
+    // Mutate title and archive on the admin connection; app sees live SQLite state.
+    ok(
+        &mut admin,
+        10,
+        "workspace.update",
+        json!({ "workspaceId": WS_ID, "title": "Live Renamed Workspace" }),
+    )
+    .await;
+    ok(
+        &mut admin,
+        11,
+        "workspace.archive",
+        json!({ "workspaceId": WS_ID }),
+    )
+    .await;
+
+    let after_archive = ok(&mut l2_conn, 3, "app.workspaces.list", json!({})).await;
+    assert!(
+        after_archive["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["id"] != WS_ID),
+        "archived workspace excluded by default: {after_archive}"
+    );
+    let with_archived = ok(
+        &mut l2_conn,
+        4,
+        "app.workspaces.list",
+        json!({ "includeArchived": true }),
+    )
+    .await;
+    let archived_row = with_archived["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == WS_ID)
+        .expect("archived workspace included when opted in");
+    assert_eq!(archived_row["title"], "Live Renamed Workspace");
+    assert_eq!(archived_row["hasTitle"], true);
+    assert_eq!(archived_row["archived"], true);
+    assert_eq!(archived_row["status"], "Archived");
+
+    let fetched = ok(
+        &mut l2_conn,
+        5,
+        "app.workspaces.get",
+        json!({ "workspaceId": WS_ID }),
+    )
+    .await;
+    assert_eq!(fetched["workspace"]["title"], "Live Renamed Workspace");
+    assert_eq!(fetched["workspace"]["archived"], true);
+
+    // Chief workspace is hidden with not-found.
+    let chief = rpc(
+        &mut l2_conn,
+        6,
+        "app.workspaces.get",
+        json!({ "workspaceId": "__chief__" }),
+    )
+    .await;
+    assert_eq!(chief["error"]["code"], -32602, "{chief}");
+    assert_eq!(chief["error"]["data"]["code"], "not-found", "{chief}");
+
+    // Audit log records workspaceRead calls.
+    let audit = ok(
+        &mut admin,
+        12,
+        "app.audit.list",
+        json!({ "appId": "ws-reader" }),
+    )
+    .await;
+    let entries = audit["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["action"] == "app.workspaces.list" && e["outcome"] == "ok"),
+        "{audit}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["action"] == "app.workspaces.get" && e["code"] == "not-found"),
+        "{audit}"
+    );
 }

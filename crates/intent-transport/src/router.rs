@@ -5552,6 +5552,8 @@ async fn app_methods(
         "app.storage.list" => true,
         "app.storage.set" => true,
         "app.uninstall" => true,
+        "app.workspaces.get" => true,
+        "app.workspaces.list" => true,
         _ => false,
     };
     if !known {

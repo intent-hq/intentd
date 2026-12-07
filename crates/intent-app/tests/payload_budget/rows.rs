@@ -174,6 +174,16 @@ pub const CANNOT_EXERCISE: &[(&str, &str, &str)] = &[
         "App-principal method (§5.60): an administrator connection is refused (`app principal required`). At most 1000 keys of at most 256 bytes.",
     ),
     (
+        "app.workspaces.get",
+        "-32003",
+        "App-principal method (§5.60 M2): an administrator connection is refused (`app principal required`). One workspace's fixed metadata fields.",
+    ),
+    (
+        "app.workspaces.list",
+        "-32003",
+        "App-principal method (§5.60 M2): an administrator connection is refused (`app principal required`). One page of at most 200 workspace metadata rows.",
+    ),
+    (
         "server.pairingInfo",
         "-32601",
         "Answered from the ServerPairingInfo the intentd composition root passes to its listeners; intent-app cannot build one. One fixed pairing record.",

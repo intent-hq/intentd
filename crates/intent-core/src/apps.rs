@@ -27,6 +27,7 @@ pub const APP_FEATURES: &[&str] = &[
     "openExternal",
     "secrets",
     "tray",
+    "workspaceRead",
 ];
 
 /// The level 3 features (§5.60 "Features"): only a level 3 manifest may
@@ -61,7 +62,7 @@ pub const APPS_PRIVILEGED: bool = cfg!(any(unix, windows));
 
 /// Feature names reserved for M2: `invalid-manifest` until a docs change
 /// defines them.
-pub const APP_RESERVED_FEATURES: &[&str] = &["agentTasks", "mcp", "workspaceRead"];
+pub const APP_RESERVED_FEATURES: &[&str] = &["agentTasks", "mcp"];
 
 /// Feature that grants `app.network.fetch`.
 pub const APP_FEATURE_NETWORK: &str = "network";
@@ -79,6 +80,9 @@ pub const APP_FEATURE_NOTIFICATIONS: &str = "notifications";
 
 /// Feature that grants `app.models.list` and `app.complete`.
 pub const APP_FEATURE_MODELS: &str = "models";
+
+/// Feature that grants `app.workspaces.list` and `app.workspaces.get` (M2).
+pub const APP_FEATURE_WORKSPACE_READ: &str = "workspaceRead";
 
 /// Why an app session ended. The host maps these to the bridge
 /// `session-ended` reasons; the daemon only closes the connections.

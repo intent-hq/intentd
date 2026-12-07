@@ -1370,9 +1370,11 @@ const APP_LEVEL2_GOLDEN: &[&str] = &[
     "app.storage.get",
     "app.storage.list",
     "app.storage.set",
+    "app.workspaces.get",
+    "app.workspaces.list",
     "principal.me",
 ];
-/// Level 3 (M3): level 2 plus 10 privileged methods, 18 in all.
+/// Level 3 (M3): level 2 plus 10 privileged methods, 20 in all.
 const APP_LEVEL3_GOLDEN: &[&str] = &[
     "app.complete",
     "app.exec.run",
@@ -1391,6 +1393,8 @@ const APP_LEVEL3_GOLDEN: &[&str] = &[
     "app.storage.get",
     "app.storage.list",
     "app.storage.set",
+    "app.workspaces.get",
+    "app.workspaces.list",
     "principal.me",
 ];
 
@@ -1401,8 +1405,8 @@ fn app_allowlists_are_frozen() {
     assert_eq!(APP_LEVEL2_METHODS, APP_LEVEL2_GOLDEN);
     assert_eq!(APP_LEVEL3_METHODS, APP_LEVEL3_GOLDEN);
     assert_eq!(APP_LEVEL1_METHODS.len(), 5);
-    assert_eq!(APP_LEVEL2_METHODS.len(), 8);
-    assert_eq!(APP_LEVEL3_METHODS.len(), 18);
+    assert_eq!(APP_LEVEL2_METHODS.len(), 10);
+    assert_eq!(APP_LEVEL3_METHODS.len(), 20);
     for list in [APP_LEVEL1_METHODS, APP_LEVEL2_METHODS, APP_LEVEL3_METHODS] {
         let mut sorted = list.to_vec();
         sorted.sort_unstable();
