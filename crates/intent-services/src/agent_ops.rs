@@ -3871,7 +3871,9 @@ fn is_placement_refusal(error: &Error) -> bool {
 
 /// Refuse `isolated: true` with a placement that asks for a shared
 /// checkout (nodes.md "Isolated sub-agents"), before any effect.
-fn check_isolated_placement(placement: Option<&intent_core::placement::AgentPlacement>) -> Result<()> {
+fn check_isolated_placement(
+    placement: Option<&intent_core::placement::AgentPlacement>,
+) -> Result<()> {
     use intent_core::placement::{PlacementCheckout, PlacementTarget};
     let Some(placement) = placement else {
         return Ok(());
@@ -3911,9 +3913,6 @@ fn no_isolated_place() -> Error {
     }))
 }
 
-/// The sentence a sub-agent's inherited-placement failure ends with: why
-/// it went to `node_name` and, where this backend runs agents, how to run
-/// it here instead.
 /// Where an open sub-agent tries first ([`Services::parent_place`]).
 enum ParentPlace {
     /// No parent place applies: the ordered list decides.
@@ -3924,12 +3923,18 @@ enum ParentPlace {
     Machine {
         placement: intent_core::placement::AgentPlacement,
         node_name: String,
+        /// This computer's local runner, standing in for a local parent's
+        /// place in an isolated create.
+        local_runner: bool,
     },
     /// The parent's place refused before admission: the local runner of an
     /// isolated create did not start. The ordered list decides.
     Refused(Error),
 }
 
+/// The sentence a sub-agent's inherited-placement failure ends with: why
+/// it went to `node_name` and, where this backend runs agents, how to run
+/// it here instead.
 fn inherited_placement_hint(node_name: &str, backend_runs_agents: bool) -> String {
     if !backend_runs_agents {
         return format!("The sub-agent defaults to \"{node_name}\" because its parent runs there.");
@@ -6797,6 +6802,7 @@ impl Services {
                 ParentPlace::Machine {
                     mut placement,
                     node_name,
+                    local_runner,
                 } => {
                     isolate_placement(&mut placement, plan.isolated);
                     match self
@@ -6811,10 +6817,17 @@ impl Services {
                     {
                         Ok(placed) => admitted = Some(placed),
                         Err(error) if is_placement_refusal(&error) => {
-                            first_refusal = Some(error.with_hint(&inherited_placement_hint(
-                                &node_name,
-                                self.may_run_agents_locally() && !plan.isolated,
-                            )));
+                            let hint = if local_runner {
+                                format!(
+                                    "An isolated sub-agent of an agent on this computer runs on \"{LOCAL_RUNNER_NAME}\", in its own checkout."
+                                )
+                            } else {
+                                inherited_placement_hint(
+                                    &node_name,
+                                    self.may_run_agents_locally() && !plan.isolated,
+                                )
+                            };
+                            first_refusal = Some(error.with_hint(&hint));
                         }
                         Err(error) => return Err(error),
                     }
@@ -6905,6 +6918,7 @@ impl Services {
                     agent_id: parent.clone(),
                     copied: None,
                     workspace: true,
+                    home: None,
                 });
             }
             plan.remote = Some(view);
@@ -7003,6 +7017,7 @@ impl Services {
                         ..Default::default()
                     },
                     node_name: view.node_name,
+                    local_runner: false,
                 });
             }
             return Ok(ParentPlace::Machine {
@@ -7014,6 +7029,7 @@ impl Services {
                     ..Default::default()
                 },
                 node_name: view.node_name,
+                local_runner: false,
             });
         }
         let host_matches = AgentPlatform::host()
@@ -7040,6 +7056,7 @@ impl Services {
                         ..Default::default()
                     },
                     node_name: LOCAL_RUNNER_NAME.to_owned(),
+                    local_runner: true,
                 },
                 Ok(None) => ParentPlace::None,
                 Err(error) if is_placement_refusal(&error) => ParentPlace::Refused(error),

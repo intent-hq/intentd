@@ -627,9 +627,7 @@ impl PlacementUnavailable {
                     format!("{name} revoked this backend's access")
                 }
                 PlacementUnavailableReason::NoAgentMachine => NO_AGENT_MACHINE_MESSAGE.to_owned(),
-                PlacementUnavailableReason::NoIsolatedPlace => {
-                    NO_ISOLATED_PLACE_MESSAGE.to_owned()
-                }
+                PlacementUnavailableReason::NoIsolatedPlace => NO_ISOLATED_PLACE_MESSAGE.to_owned(),
             };
         }
         let lead = match self.reason {

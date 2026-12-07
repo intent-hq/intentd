@@ -706,6 +706,141 @@ async fn a_remote_agents_isolated_sub_agent_gets_its_own_checkout_on_its_machine
     shows(&repo, &format!("{child_refs}/wip:child.txt"), "from child").await;
 }
 
+/// An isolated sub-agent of a parent in the workspace's home checkout gets
+/// its own checkout on the home's machine, started from the home's work as
+/// it is when the sub-agent starts (the home pushes it first), not only the
+/// home's last backed-up commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_home_agents_isolated_sub_agent_starts_from_the_homes_work() {
+    if intent_providers::resolve_on_path("node").is_none()
+        || intent_providers::resolve_on_path("git").is_none()
+    {
+        eprintln!("skipping home isolated sub-agent e2e: node or git not on PATH");
+        return;
+    }
+    let scratch = common::test_tempdir_in("/tmp", "itd-isohome-");
+    let repo = repo_with_commit(scratch.path());
+    let branch = git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let head_dir = scratch.path().join("head");
+    let (head, _, _, _) = start_backend(&head_dir, &repo).await;
+    drop(head);
+    super::orchestrator::orchestrator_config(&head_dir);
+    let (_head, port, cfg) = serve_backend(&head_dir, &[]).await;
+    let mut rpc_ws = connect(port, cfg.clone()).await;
+    let backend = ok(&mut rpc_ws, 1, "remoteMachines.backendInfo", json!({})).await;
+    let backend_id = backend["backendId"].as_str().unwrap().to_owned();
+    let node_dir = scratch.path().join("node");
+    std::fs::create_dir_all(&node_dir).unwrap();
+    let machine = start_machine(&node_dir, &backend_id).await;
+    ok(
+        &mut rpc_ws,
+        2,
+        "remoteMachines.add",
+        add_params(&machine, "Home machine"),
+    )
+    .await;
+
+    let deadline = tokio::time::Instant::now() + wait();
+    let mut id = 10;
+    let created = loop {
+        id += 1;
+        let response = rpc(
+            &mut rpc_ws,
+            id,
+            "workspace.create",
+            json!({ "repositoryPath": repo.to_string_lossy(), "baseRef": branch }),
+        )
+        .await;
+        if response.get("error").is_none() {
+            break response["result"]["workspace"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the machine never became a home: {response}"
+        );
+        // timing-guard: retry while the new machine finishes its first bind
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let ws_id = created["id"].as_str().unwrap().to_owned();
+    let home_id = created["home"]["homeId"].as_str().unwrap().to_owned();
+    let mirror = PathBuf::from(created["worktreePath"].as_str().unwrap());
+    let home_work =
+        super::homes::opened_home(&mut rpc_ws, &mut id, &ws_id, &node_dir, &home_id).await;
+
+    let mut events = connect(port, cfg.clone()).await;
+    ok(
+        &mut events,
+        100,
+        "events.subscribe",
+        json!({ "eventTypes": ["agent:*"], "workspaceId": ws_id }),
+    )
+    .await;
+    // With no placement, the agent works in the home checkout.
+    let parent = ok(
+        &mut rpc_ws,
+        101,
+        "agent.create",
+        json!({ "workspaceId": ws_id, "name": "Home parent", "model": "default", "provider": "mock" }),
+    )
+    .await;
+    let parent_id = parent["agent"]["id"].as_str().unwrap().to_owned();
+
+    let child_prompt = r#"wsapi const p = await ws.file.read("parent.txt"); const i = await ws.workspace.info(); return JSON.stringify({ marker: "home-iso-1", p, path: i.path });"#;
+    let code = format!(
+        r#"wsapi await ws.file.write("parent.txt", "from home parent"); const i = await ws.workspace.info(); const c = await ws.agent.create("Child", {child_prompt:?}, {{ provider: "mock", model: "default", isolated: true }}); return JSON.stringify({{ marker: "home-parent-1", path: i.path, c }});"#
+    );
+    let reply = wsapi_turn(
+        &mut rpc_ws,
+        &mut events,
+        (&ws_id, &parent_id),
+        &code,
+        "home-parent-1",
+        200,
+    )
+    .await;
+    let made = wsapi_value(&reply);
+    assert_eq!(
+        Path::new(made["path"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        home_work.canonicalize().unwrap(),
+        "the parent works in the home checkout: {made}"
+    );
+    let child_id = agent_named(&mut rpc_ws, &ws_id, "Child", 300).await;
+    let seen = reply_containing(&mut rpc_ws, (&ws_id, &child_id), "home-iso-1", 400).await;
+    let seen: Value = serde_json::from_str(&seen).unwrap();
+    assert!(
+        seen["p"].to_string().contains("from home parent"),
+        "the child starts with the home's uncommitted edit: {seen}"
+    );
+    let child_path = Path::new(seen["path"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    assert_ne!(
+        child_path,
+        home_work.canonicalize().unwrap(),
+        "the child works in its own checkout"
+    );
+    let child = ok(
+        &mut rpc_ws,
+        500,
+        "agent.get",
+        json!({ "workspaceId": ws_id, "agentId": child_id }),
+    )
+    .await;
+    assert_eq!(
+        child["agent"]["nodeId"],
+        machine.daemon_id.as_str(),
+        "the child runs on the home's machine: {child}"
+    );
+    let child_refs = format!("refs/intent/ws/{ws_id}/agents/{child_id}");
+    assert_eq!(
+        try_rev(&mirror, &format!("{child_refs}/base")),
+        try_rev(&mirror, &format!("refs/intent/ws/{ws_id}/home/head")),
+        "the child's base is the home's head"
+    );
+}
+
 /// A local parent's isolated sub-agents run on this computer's local
 /// runner, a second intentd the backend starts and pairs on first use: each
 /// in its own checkout there, started from the workspace's commit and
@@ -805,7 +940,10 @@ async fn a_local_agents_isolated_sub_agents_run_on_the_local_runner() {
             "{name} runs on the local runner: {child}"
         );
         nodes.push(child["agent"]["nodeId"].as_str().unwrap().to_owned());
-        assert!(!text.contains(&parent_path), "{name} has its own checkout: {text}");
+        assert!(
+            !text.contains(&parent_path),
+            "{name} has its own checkout: {text}"
+        );
         children.push((child_id, text));
     }
     assert_eq!(nodes[0], nodes[1], "both children use the same runner");
@@ -829,7 +967,8 @@ async fn a_local_agents_isolated_sub_agents_run_on_the_local_runner() {
             // (`INTENTD_EXECUTOR_WORK_DIR`, `<home>/.intentd/w` outside
             // tests), under its own credential's folder.
             let record = agent_record(&runner_dir, &credentials[0], child_id);
-            let home = std::path::PathBuf::from(std::fs::read_to_string(record.join("home")).unwrap());
+            let home =
+                std::path::PathBuf::from(std::fs::read_to_string(record.join("home")).unwrap());
             assert!(home.starts_with(head_dir.join("w")), "{}", home.display());
             assert!(
                 text.contains(&*home.to_string_lossy()),
@@ -839,7 +978,10 @@ async fn a_local_agents_isolated_sub_agents_run_on_the_local_runner() {
             home
         })
         .collect();
-    assert_ne!(homes[0], homes[1], "each child has its own checkout on the runner");
+    assert_ne!(
+        homes[0], homes[1],
+        "each child has its own checkout on the runner"
+    );
 
     let machines = ok(&mut rpc_ws, 600, "remoteMachines.list", json!({})).await;
     let runners: Vec<&Value> = machines["machines"]
@@ -870,6 +1012,76 @@ async fn a_local_agents_isolated_sub_agents_run_on_the_local_runner() {
         !branch.lines().any(|subject| subject.starts_with("WIP")),
         "the snapshot stays off the branch: {branch}"
     );
+
+    // A backend that shuts down asks its runner to shut down too.
+    let shutdown = tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(30)),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_intentd"))
+            .args(["call", "system.shutdown"])
+            .env("INTENTD_DATA_DIR", &head_dir)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("the backend's shutdown call timed out")
+    .unwrap();
+    assert!(shutdown.status.success(), "{shutdown:?}");
+    let runner_socket = runner_dir.join("intentd.sock");
+    let deadline = tokio::time::Instant::now()
+        + intentd_test_support::test_timeout(std::time::Duration::from_secs(30));
+    while std::os::unix::net::UnixStream::connect(&runner_socket).is_ok() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the runner still answers after its backend shut down"
+        );
+        // timing-guard: the runner reports its exit only by closing its socket.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// A local runner that cannot start refuses an isolated create, naming the
+/// runner, and later creates get that refusal without another start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_runner_that_cannot_start_is_not_retried_at_once() {
+    if intent_providers::resolve_on_path("git").is_none() {
+        eprintln!("skipping local runner failure e2e: git not on PATH");
+        return;
+    }
+    let scratch = common::test_tempdir_in("/tmp", "itd-runfail-");
+    let repo = repo_with_commit(scratch.path());
+    let head_dir = scratch.path().join("head");
+    let (_head, port, cfg, ws_id) = start_backend(&head_dir, &repo).await;
+    // A file where the runner's folder goes: the runner cannot start.
+    let runner_dir = head_dir.join("local-runner");
+    std::fs::write(&runner_dir, "not a folder").unwrap();
+    let mut rpc_ws = connect(port, cfg.clone()).await;
+    let create = json!({ "workspaceId": ws_id, "name": "Iso", "model": "default", "provider": "mock", "isolated": true });
+
+    let refused = rpc(&mut rpc_ws, 2, "agent.create", create.clone()).await;
+    assert_eq!(
+        refused["error"]["data"]["code"], "placement-unavailable",
+        "{refused}"
+    );
+    assert_eq!(
+        refused["error"]["data"]["reason"], "machine-unreachable",
+        "{refused}"
+    );
+    assert!(
+        refused.to_string().contains("This computer (isolated)"),
+        "the refusal names the runner: {refused}"
+    );
+
+    // The cause is gone, but the next create is refused without a start.
+    std::fs::remove_file(&runner_dir).unwrap();
+    let again = rpc(&mut rpc_ws, 3, "agent.create", create).await;
+    assert_eq!(
+        again["error"]["data"]["reason"], "machine-unreachable",
+        "{again}"
+    );
+    assert!(
+        !runner_dir.exists(),
+        "no runner start while its failure is recent"
+    );
 }
 
 /// With nowhere to give an agent its own checkout (a platform neither this
@@ -899,9 +1111,21 @@ async fn an_isolated_create_never_falls_back_to_a_shared_checkout() {
     assert_eq!(capabilities["isolatedPlacement"], 1, "{hello}");
     assert_eq!(capabilities["localRunners"], 1, "{hello}");
     let count = |listed: &Value| listed["agents"].as_array().map_or(0, Vec::len);
-    let before = count(&ok(&mut rpc_ws, 90, "agent.list", json!({ "workspaceId": ws_id })).await);
+    let before = count(
+        &ok(
+            &mut rpc_ws,
+            90,
+            "agent.list",
+            json!({ "workspaceId": ws_id }),
+        )
+        .await,
+    );
 
-    let elsewhere = if cfg!(target_os = "linux") { "macos" } else { "linux" };
+    let elsewhere = if cfg!(target_os = "linux") {
+        "macos"
+    } else {
+        "linux"
+    };
     let refused = rpc(
         &mut rpc_ws,
         2,
@@ -911,13 +1135,11 @@ async fn an_isolated_create_never_falls_back_to_a_shared_checkout() {
     .await;
     assert_eq!(refused["error"]["code"], -32602, "{refused}");
     assert_eq!(
-        refused["error"]["data"]["code"],
-        "placement-unavailable",
+        refused["error"]["data"]["code"], "placement-unavailable",
         "{refused}"
     );
     assert_eq!(
-        refused["error"]["data"]["reason"],
-        "no-isolated-place",
+        refused["error"]["data"]["reason"], "no-isolated-place",
         "{refused}"
     );
 
@@ -944,13 +1166,18 @@ async fn an_isolated_create_never_falls_back_to_a_shared_checkout() {
         let refused = rpc(&mut rpc_ws, id, method, params).await;
         assert_eq!(refused["error"]["code"], -32602, "{what}: {refused}");
         assert_eq!(
-            refused["error"]["data"]["code"],
-            "isolated-conflict",
+            refused["error"]["data"]["code"], "isolated-conflict",
             "{what}: {refused}"
         );
     }
 
-    let listed = ok(&mut rpc_ws, 6, "agent.list", json!({ "workspaceId": ws_id })).await;
+    let listed = ok(
+        &mut rpc_ws,
+        6,
+        "agent.list",
+        json!({ "workspaceId": ws_id }),
+    )
+    .await;
     assert_eq!(
         count(&listed),
         before,

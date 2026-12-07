@@ -1,18 +1,22 @@
 //! The local runner (nodes.md "Local runners"): a second intentd on this
-//! computer, with its own data folder under the backend's, listening on
+//! computer in node mode, with its own data folder under the backend's, listening on
 //! loopback only and paired once as an ordinary exposed machine. An agent
 //! that asks for its own checkout (`isolated: true`) where it would run on
 //! "This computer" runs there: as on any machine, each agent gets its own
-//! checkout. It runs as this computer's user, so the providers' sign-ins
-//! work there too.
+//! checkout. It runs as this computer's user, so sign-ins kept in the
+//! user's home work there too; a provider profile's credentials travel with
+//! each launch, as on any machine.
 //!
 //! The backend starts it on first use and at its own start when one is
-//! paired, and stops it when it closes its links. A runner that still
-//! answers (left by a backend that did not stop cleanly) is reused.
+//! paired, each time on a free port, and asks it to shut down when it closes
+//! its links (killing it only if it has not stopped after [`STOP_WAIT`]). A
+//! runner that still answers (left by a backend that did not stop cleanly)
+//! is reused. A start that fails is not retried for [`RETRY_AFTER`], so the
+//! creates in that time are refused at once.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,24 +41,40 @@ const SAVED: &str = "runner.json";
 const START_WAIT: Duration = Duration::from_secs(60);
 /// Test seam: a shorter start wait, in seconds.
 const START_WAIT_ENV: &str = "INTENTD_LOCAL_RUNNER_WAIT_SECS";
-/// This daemon's own files, port and credentials: the runner must not
-/// inherit them.
+/// Longest wait for a runner asked to shut down before it is killed.
+const STOP_WAIT: Duration = Duration::from_secs(20);
+/// How long a failed start is reported again instead of retried.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
+/// The runner's socket in its folder.
+const SOCKET: &str = "intentd.sock";
+/// This daemon's own files, socket, port, credentials and supervisor: the
+/// runner must not inherit them.
 const OWN_ENV: &[&str] = &[
     "INTENTD_CONFIG",
+    "INTENTD_SOCKET",
     "INTENTD_TCP_PORT",
     "INTENTD_SECRETS_FILE",
     "INTENTD_UPDATE_RESTART",
     "INTENTD_SITTER_IDLE_RESTART",
+    "INTENTD_SHUTDOWN_EXPECTED_PID",
     "INTENTD_AUTH_TOKEN",
+    "INTENTD_MCP_BRIDGE_TOKEN",
+    "INTENTD_POSTGRES_URL",
     "INTENTD_SPECIALISTS_DIR",
+    "INTENTD_TEST_PANIC_METHOD",
 ];
 
 /// The runner of one backend: its folder (set at daemon start, regular
-/// mode only) and its process, when this backend started it.
+/// mode only), its process when this backend started it, and its last
+/// failed start.
 #[derive(Default)]
 pub(crate) struct LocalRunner {
     dir: std::sync::Mutex<Option<PathBuf>>,
-    process: tokio::sync::Mutex<Option<tokio::process::Child>>,
+    /// Held while a start is checked or made, so one runs at a time.
+    starting: tokio::sync::Mutex<()>,
+    /// Kept apart from `starting`, so [`LocalRunner::stop`] never waits.
+    child: std::sync::Mutex<Option<tokio::process::Child>>,
+    failed: std::sync::Mutex<Option<(Instant, String)>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -77,14 +97,50 @@ impl LocalRunner {
         read_saved(&self.dir()?).map(|saved| saved.node_id)
     }
 
-    /// Stop the runner this backend started, without waiting.
+    /// Ask the runner to shut down, without waiting: its agents stop as on
+    /// any daemon shutdown. One this backend started is killed if it is
+    /// still running after [`STOP_WAIT`].
     pub(crate) fn stop(&self) {
-        if let Ok(mut process) = self.process.try_lock() {
-            if let Some(child) = process.as_mut() {
-                let _ = child.start_kill();
-            }
-            *process = None;
+        let Some(dir) = self.dir() else {
+            return;
+        };
+        let child = crate::lock(&self.child).take();
+        if child.is_none() && !dir.join(SOCKET).exists() {
+            return;
         }
+        let asked = call_command(&dir, "system.shutdown", None)
+            .and_then(|mut command| command.spawn().map_err(io("ask it to shut down")));
+        if let Err(error) = &asked {
+            tracing::warn!(%error, "local runner: could not ask it to shut down");
+        }
+        let Some(mut child) = child else {
+            return;
+        };
+        let watch = std::thread::Builder::new()
+            .name("local-runner-stop".into())
+            .spawn(move || {
+                let deadline = Instant::now() + STOP_WAIT;
+                while Instant::now() < deadline {
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        return;
+                    }
+                    // timing-guard: polls a child with no async runtime.
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                tracing::warn!("local runner: still running after a shutdown request; killing it");
+                let _ = child.start_kill();
+            });
+        if watch.is_err() {
+            tracing::warn!("local runner: could not watch its shutdown");
+        }
+    }
+
+    fn recent_failure(&self) -> Option<String> {
+        let failed = crate::lock(&self.failed);
+        failed
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < RETRY_AFTER)
+            .map(|(_, error)| error.clone())
     }
 }
 
@@ -97,15 +153,22 @@ impl LocalRunner {
 /// `placement-unavailable` `machine-unreachable` naming the runner when it
 /// does not start or pair, so a walk tries the next row.
 pub(crate) async fn ensure(feature: &RemoteFeature, svc: &Services) -> Result<Option<String>> {
-    let Some(dir) = feature.local_runner.dir() else {
+    let runner = &feature.local_runner;
+    let Some(dir) = runner.dir() else {
         return Ok(None);
     };
-    let mut process = feature.local_runner.process.lock().await;
+    if let Some(error) = runner.recent_failure() {
+        return Err(unavailable(runner, &error));
+    }
+    let _starting = runner.starting.lock().await;
+    if let Some(error) = runner.recent_failure() {
+        return Err(unavailable(runner, &error));
+    }
     let ready = async {
         // `intentd call` on a folder with no runner writes default settings
         // (listener off), which `prepare` would then keep: ask only a runner
         // that has a socket.
-        let running = if dir.join("intentd.sock").exists() {
+        let running = if dir.join(SOCKET).exists() {
             call(&dir, "system.status", None).await
         } else {
             Err(Error::Internal("the runner is not running".into()))
@@ -113,83 +176,114 @@ pub(crate) async fn ensure(feature: &RemoteFeature, svc: &Services) -> Result<Op
         let status = match running {
             Ok(status) if port_of(&status).is_some() => status,
             _ => {
+                if feature.links_closed() {
+                    return Err(Error::Internal("this backend is shutting down".into()));
+                }
                 prepare(&dir)?;
-                *process = Some(spawn(&dir)?);
-                wait_listening(&dir, process.as_mut()).await?
+                let spawned = spawn(&dir)?;
+                // A runner this backend started that no longer answers.
+                if let Some(mut stale) = crate::lock(&runner.child).replace(spawned) {
+                    let _ = stale.start_kill();
+                }
+                wait_listening(runner, &dir).await?
             }
         };
         pair(feature, svc, &dir, &status).await
     };
-    ready.await.map(Some).map_err(|error| {
-        tracing::warn!(%error, "local runner: could not start or pair it");
-        unavailable(&error)
-    })
+    match ready.await {
+        Ok(node_id) => {
+            *crate::lock(&runner.failed) = None;
+            Ok(Some(node_id))
+        }
+        Err(error) => {
+            tracing::warn!(%error, "local runner: could not start or pair it");
+            let error = error.to_string();
+            *crate::lock(&runner.failed) = Some((Instant::now(), error.clone()));
+            Err(unavailable(runner, &error))
+        }
+    }
 }
 
 /// The runner's folder, workspaces folder and first settings: a loopback
-/// listener on a free port. Existing settings are kept.
+/// listener. Existing settings are kept; the port is chosen at each start.
 fn prepare(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir.join("workspaces")).map_err(io("create its folder"))?;
     let config = dir.join("config.toml");
     if config.exists() {
         return Ok(());
     }
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|listener| listener.local_addr())
-        .map_err(io("choose a port"))?
-        .port();
     std::fs::write(
         &config,
-        format!(
-            "[server]\nbindAddress = \"127.0.0.1\"\n\n[server.wsApi]\nenabled = true\nport = {port}\n"
-        ),
+        "[server]\nbindAddress = \"127.0.0.1\"\n\n[server.wsApi]\nenabled = true\n",
     )
     .map_err(io("write its settings"))
 }
 
+/// Start the runner on a port free now, so one taken since its last start
+/// never blocks it.
 fn spawn(dir: &Path) -> Result<tokio::process::Child> {
     let exe = std::env::current_exe().map_err(io("find intentd"))?;
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .map_err(io("choose a port"))?
+        .port();
     let log = std::fs::File::create(dir.join("serve.log")).map_err(io("open its log"))?;
     let mut command = tokio::process::Command::new(exe);
+    own_env_removed(&mut command);
     command
         .arg("serve")
+        .arg("--node")
         .env("INTENTD_DATA_DIR", dir)
         .env("INTENTD_WORKSPACES_DIR", dir.join("workspaces"))
+        .env("INTENTD_TCP_PORT", port.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(log)
-        .kill_on_drop(true);
-    for name in OWN_ENV {
-        command.env_remove(name);
-    }
+        .stderr(log);
     command.spawn().map_err(io("start intentd serve"))
 }
 
+/// Remove [`OWN_ENV`] and the test-only gates, which would hold the runner's
+/// start where they hold this daemon's.
+fn own_env_removed(command: &mut tokio::process::Command) {
+    for name in OWN_ENV {
+        command.env_remove(name);
+    }
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if name.starts_with("INTENTD_TEST_") && name.ends_with("_GATE") {
+            command.env_remove(name.as_ref());
+        }
+    }
+}
+
 /// Poll the runner's `system.status` until its listener has a port.
-async fn wait_listening(
-    dir: &Path,
-    mut process: Option<&mut tokio::process::Child>,
-) -> Result<Value> {
+async fn wait_listening(runner: &LocalRunner, dir: &Path) -> Result<Value> {
     let wait = std::env::var(START_WAIT_ENV)
         .ok()
         .and_then(|secs| secs.parse::<u64>().ok())
         .map_or(START_WAIT, Duration::from_secs);
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        if dir.join("intentd.sock").exists() {
+        if dir.join(SOCKET).exists() {
             if let Ok(status) = call(dir, "system.status", None).await {
                 if port_of(&status).is_some() {
                     return Ok(status);
                 }
             }
         }
-        if let Some(Ok(Some(exit))) = process.as_mut().map(|child| child.try_wait()) {
+        let exited = crate::lock(&runner.child)
+            .as_mut()
+            .and_then(|child| child.try_wait().ok().flatten());
+        if let Some(exit) = exited {
             return Err(Error::Internal(format!(
                 "the runner's intentd exited ({exit}): {}",
                 log_tail(dir)
             )));
         }
         if tokio::time::Instant::now() >= deadline {
+            if let Some(child) = crate::lock(&runner.child).as_mut() {
+                let _ = child.start_kill();
+            }
             return Err(Error::Internal(format!(
                 "the runner's intentd did not listen within {}s: {}",
                 wait.as_secs(),
@@ -211,9 +305,12 @@ async fn pair(
     dir: &Path,
     status: &Value,
 ) -> Result<String> {
-    let port = port_of(status)
-        .ok_or_else(|| Error::Internal("the runner reports no port".into()))?;
-    let fingerprint = status["fingerprint"].as_str().unwrap_or_default().to_owned();
+    let port =
+        port_of(status).ok_or_else(|| Error::Internal("the runner reports no port".into()))?;
+    let fingerprint = status["fingerprint"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
     if let Some(saved) = read_saved(dir) {
         if let Some(row) = svc.store().get_exposed_machine(&saved.node_id).await? {
             if row.port == port && row.fingerprint == fingerprint {
@@ -254,7 +351,9 @@ async fn pair(
         text(&minted["credentialId"]),
         text(&minted["token"]),
     ) else {
-        return Err(Error::Internal("the runner's mint result is incomplete".into()));
+        return Err(Error::Internal(
+            "the runner's mint result is incomplete".into(),
+        ));
     };
     let fingerprint = text(&minted["machine"]["fingerprint"]).unwrap_or(fingerprint);
     crate::methods::add_machine(
@@ -284,20 +383,8 @@ async fn pair(
 /// `intentd call <method>` on the runner's own socket (its owner seat):
 /// the result, or the error it printed.
 async fn call(dir: &Path, method: &str, params: Option<Value>) -> Result<Value> {
-    let exe = std::env::current_exe().map_err(io("find intentd"))?;
-    let mut command = tokio::process::Command::new(exe);
-    command
-        .arg("call")
-        .arg(method)
-        .env("INTENTD_DATA_DIR", dir)
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    for name in OWN_ENV {
-        command.env_remove(name);
-    }
-    if let Some(params) = params {
-        command.arg("--params").arg(params.to_string());
-    }
+    let mut command = call_command(dir, method, params)?;
+    command.kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(30), command.output())
         .await
         .map_err(|_| Error::Internal(format!("the runner's {method} timed out")))?
@@ -310,6 +397,27 @@ async fn call(dir: &Path, method: &str, params: Option<Value>) -> Result<Value> 
     }
     serde_json::from_slice(&output.stdout)
         .map_err(|_| Error::Internal(format!("the runner's {method} printed no JSON")))
+}
+
+fn call_command(
+    dir: &Path,
+    method: &str,
+    params: Option<Value>,
+) -> Result<tokio::process::Command> {
+    let exe = std::env::current_exe().map_err(io("find intentd"))?;
+    let mut command = tokio::process::Command::new(exe);
+    own_env_removed(&mut command);
+    command
+        .arg("call")
+        .arg(method)
+        .env("INTENTD_DATA_DIR", dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(params) = params {
+        command.arg("--params").arg(params.to_string());
+    }
+    Ok(command)
 }
 
 fn port_of(status: &Value) -> Option<u16> {
@@ -343,13 +451,14 @@ fn io(what: &'static str) -> impl Fn(std::io::Error) -> Error {
 }
 
 /// The refusal of the "This computer" row of an isolated walk whose runner
-/// could not start: a walk tries the next row.
-fn unavailable(error: &Error) -> Error {
+/// could not start: a walk tries the next row. It names the runner's
+/// machine once paired; before that it has no machine id.
+fn unavailable(runner: &LocalRunner, error: &str) -> Error {
     let failure = PlatformAvailability::none(intent_core::now_iso()).machine_unavailable(
         AgentPlacement::default(),
         PlacementUnavailableReason::MachineUnreachable,
         MachineRef {
-            node_id: DIR.into(),
+            node_id: runner.paired().unwrap_or_default(),
             name: NAME.into(),
         },
         None,

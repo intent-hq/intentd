@@ -607,6 +607,10 @@ pub trait RemoteServicesExt {
     /// only), and start the one already paired in the background.
     fn configure_local_runner(&self, data_dir: &Path);
 
+    /// At daemon shutdown: ask the local runner to shut down too, so its
+    /// agents stop as this computer's own do.
+    fn stop_local_runner(&self);
+
     /// At daemon start: start the connector to every exposed machine that
     /// may still run this backend's agents, so it reconnects in the
     /// background and claims them. Returns the machines started.
@@ -635,6 +639,12 @@ impl RemoteServicesExt for Services {
                     let _ = local_runner::ensure(feature, &svc).await;
                 }
             });
+        }
+    }
+
+    fn stop_local_runner(&self) {
+        if let Some(feature) = self.remote_feature() {
+            feature.local_runner.stop();
         }
     }
 

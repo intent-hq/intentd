@@ -376,6 +376,11 @@ pub struct ParentWork {
     /// refs (an isolated sub-agent of a local parent).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workspace: bool,
+    /// The parent works in this workspace home's checkout: the copy is the
+    /// home's `home/head` and `home/wip`, pushed when the sub-agent starts
+    /// (an isolated sub-agent of a parent in the home checkout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<crate::HomeId>,
 }
 
 /// How a sub-agent got its parent's work.
