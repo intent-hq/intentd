@@ -2761,6 +2761,7 @@ dependencies = [
  "async-stream",
  "base64 0.23.1",
  "chacha20poly1305",
+ "dunce",
  "flate2",
  "futures-util",
  "image",

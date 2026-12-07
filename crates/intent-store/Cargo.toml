@@ -63,6 +63,9 @@ sha2 = "0.10"
 # tests/store_open_fsync_stall.rs wraps its VFS and tests/sqlite_version.rs
 # asserts the >= 3.51.3 floor.
 libsqlite3-sys = { workspace = true }
+# Strips the `\\?\` prefix `canonicalize` adds on Windows before a path reaches
+# SQLite, which would treat it as a network share (intent-hq/intent#10613).
+dunce = "1.0.5"
 chacha20poly1305 = { version = "0.10", optional = true }
 # Only for test-support (see [features]); a dev-dependency below as well.
 intentd-test-support = { path = "../intentd-test-support", version = "0.0.0", optional = true }
