@@ -12,7 +12,7 @@ impl Services {
     /// entry point the root sweep tests share.
     pub(crate) async fn sweep_workspace_git_roots(
         &self,
-        ws: &Workspace,
+        ws: &intent_core::Workspace,
         sc: Option<&Arc<dyn intent_sourcecontrol::SourceControl>>,
         interval_secs: u64,
         maintain: bool,
