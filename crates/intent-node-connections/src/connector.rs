@@ -393,6 +393,8 @@ pub struct Shared {
     /// lease: the link is wanted, and redialed with backoff, until a bind
     /// claims them.
     survivors_unclaimed: std::sync::atomic::AtomicBool,
+    /// Callers of [`Shared::link_within`] waiting for a link now.
+    link_callers: std::sync::atomic::AtomicUsize,
     /// Waiting for the machine's next capabilities report.
     capability_waiters: Mutex<Vec<oneshot::Sender<MachineCapabilities>>>,
     /// Waiting for a `skillsReply` (nodeProtocol 12), by query id.
@@ -575,6 +577,15 @@ impl Shared {
 
     /// The current link, asking for one and waiting up to `grace` for it.
     pub async fn link_within(&self, grace: Duration) -> Option<NodeLink> {
+        struct Waiting<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        self.link_callers
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _waiting = Waiting(&self.link_callers);
         let mut rx = self.link.subscribe();
         if self.current_link().is_none() {
             self.wake();
@@ -625,6 +636,7 @@ impl Shared {
             || self.holds_homes.load(std::sync::atomic::Ordering::SeqCst)
             || !self.terminals.is_empty()
             || !self.home_scripts.is_empty()
+            || self.link_callers.load(std::sync::atomic::Ordering::SeqCst) > 0
             || (self
                 .survivors_unclaimed
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -1918,6 +1930,7 @@ impl RemoteNode {
             claimed: std::sync::atomic::AtomicBool::new(false),
             claim_lock: tokio::sync::Mutex::new(()),
             survivors_unclaimed: std::sync::atomic::AtomicBool::new(false),
+            link_callers: std::sync::atomic::AtomicUsize::new(0),
             capability_waiters: Mutex::new(Vec::new()),
             skills_waiters: Mutex::new(HashMap::new()),
             push_waiters: Mutex::new(HashMap::new()),
@@ -2985,6 +2998,10 @@ async fn run(
                 pauses = seen.map(|seen| seen.pauses);
                 // The gate may have moved the sandbox to a new address.
                 let target = shared.target();
+                // A wake-up is only a nudge: what it was for shows in
+                // `wants_link`. A caller waiting for this dial's answer is
+                // in `waiters`.
+                let answering = !waiters.is_empty();
                 let next_hello = || {
                     let lease = lease.clone();
                     let shared = shared.clone();
@@ -2992,7 +3009,7 @@ async fn run(
                         // A route can answer long after the dial began (a
                         // machine that drops connects instead of refusing
                         // them): bind only if the link is still wanted.
-                        if !asked && !shared.wants_link() {
+                        if !answering && !shared.wants_link() {
                             return Err(crate::connect::unwanted_hello());
                         }
                         lease.next_hello(ingested).await
