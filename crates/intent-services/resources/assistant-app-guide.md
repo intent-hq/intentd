@@ -2740,6 +2740,18 @@ Line-change totals appear at the right of each row. **Workspace start**
 marks the boundary; select it to show or hide earlier commits. For a secondary Git
 root, **Root registered** marks that root's boundary.
 
+## Daemon Status
+
+The **Daemon Status** menu shows live health and resource telemetry for the connected host
+(such as agent slots, daemon **CPU** and **Memory**, **Agent memory**, and **Workspace disk**).
+On macOS and Linux hosts, **Load average** appears directly below **CPU** and displays the
+host's 1-, 5-, and 15-minute load averages (average runnable tasks over those intervals, matching
+`uptime`). The row is hidden on Windows (which does not report Unix load averages), for guest
+collaborator connections, and when either the connected daemon or the desktop app does not
+support it (older versions may omit the row).
+
+<!-- Sources: packages/cloudlands-fe/src/lib/components/layout/DaemonStatusIndicator.svelte; packages/cloudlands-fe/src/lib/utils/daemon-status-format.ts; packages/cloudlands-fe/src/store/renderer/slices/daemon-health/daemon-health-slice.ts; packages/intentd/crates/intent-transport/src/control.rs (LoadAverage, status_json); packages/intentd/crates/intent-services/src/host_resources.rs (sample_load_average); packages/intentd/crates/intentd/src/main.rs (spawn_proc_usage_sampler); packages/intentd/crates/intentd-orchestrator/src/listen.rs (sample_usage). -->
+
 ## Daemon lifecycle from the terminal
 
 For a separately installed `intentd` launcher on Windows, macOS, or Linux, use

@@ -78,6 +78,22 @@ impl HostSampler {
     }
 }
 
+/// The host's 1-, 5-, and 15-minute load averages; `None` on Windows, which
+/// has no load average, or when the OS returns invalid readings.
+#[must_use]
+pub fn sample_load_average() -> Option<(f64, f64, f64)> {
+    if cfg!(windows) {
+        return None;
+    }
+    let load = sysinfo::System::load_average().ok()?;
+    validate_load_average(load.one, load.five, load.fifteen)
+}
+
+fn validate_load_average(one: f64, five: f64, fifteen: f64) -> Option<(f64, f64, f64)> {
+    let valid = |v: f64| v.is_finite() && v >= 0.0;
+    (valid(one) && valid(five) && valid(fifteen)).then_some((one, five, fifteen))
+}
+
 /// The 1-minute load average per logical CPU, × 100; `None` on Windows,
 /// which has no load average.
 fn load_average_percent(cpus: usize) -> Option<u16> {
@@ -230,6 +246,18 @@ mod tests {
         assert_eq!(per_cpu_percent(f64::NAN, 4), None);
         assert_eq!(per_cpu_percent(-1.0, 4), None);
         assert_eq!(per_cpu_percent(1.0, 0), None);
+    }
+
+    #[test]
+    fn load_average_triple_rejects_non_finite_and_negative_values() {
+        assert_eq!(
+            validate_load_average(1.42, 1.18, 0.95),
+            Some((1.42, 1.18, 0.95))
+        );
+        assert_eq!(validate_load_average(0.0, 0.0, 0.0), Some((0.0, 0.0, 0.0)));
+        assert_eq!(validate_load_average(-0.1, 1.0, 1.0), None);
+        assert_eq!(validate_load_average(1.0, f64::NAN, 1.0), None);
+        assert_eq!(validate_load_average(1.0, 1.0, f64::INFINITY), None);
     }
 
     /// A refresh long ago would average CPU over the whole idle gap, so the
