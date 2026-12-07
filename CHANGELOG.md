@@ -2,6 +2,36 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.369] - 2026-12-07
+
+### 🚀 Features
+
+- *(unsloth)* Show live model download progress ([#4175](https://github.com/intent-hq/intentd/pull/4175))
+- *(agents)* Isolated sub-agents with their own checkout, including on this computer ([#4165](https://github.com/intent-hq/intentd/pull/4165))
+- *(status)* Report host load averages in system.status ([#4179](https://github.com/intent-hq/intentd/pull/4179))
+- *(storage)* Include workspace title and targeted git repository on cleanup items ([#4168](https://github.com/intent-hq/intentd/pull/4168))
+- *(jobs)* Run the startup identity refresh as a one-shot job ([#4171](https://github.com/intent-hq/intentd/pull/4171))
+
+### 🐛 Bug Fixes
+
+- *(remote)* Clear prior placement_error when retrying a peer-machine launch ([#4176](https://github.com/intent-hq/intentd/pull/4176))
+- *(store)* Report every intentd SQLite connection when the WAL stays pinned outside the read pool ([#4167](https://github.com/intent-hq/intentd/pull/4167))
+- *(jobs)* Wake the runner when a held job lease expires ([#4156](https://github.com/intent-hq/intentd/pull/4156))
+- *(unsloth)* Extract llama_model_load errors and suggest updating Unsloth ([#4173](https://github.com/intent-hq/intentd/pull/4173))
+
+### 🔧 Refactor
+
+- *(app)* Derive tenant background loop counts from loop list ([#4177](https://github.com/intent-hq/intentd/pull/4177))
+
+### 📚 Documentation
+
+- Clarify Home workspace click shortcuts ([#4127](https://github.com/intent-hq/intentd/pull/4127))
+- *(guide)* Document Remove from iCloud Keychain under Mobile Advanced ([#4170](https://github.com/intent-hq/intentd/pull/4170))
+- *(guide)* Describe the agent status bar at the top of the chat ([#4180](https://github.com/intent-hq/intentd/pull/4180))
+- Document downloading specs and notes as Markdown in assistant app guide ([#4182](https://github.com/intent-hq/intentd/pull/4182))
+- *(guide)* Describe composer context usage ring and popover ([#4183](https://github.com/intent-hq/intentd/pull/4183))
+
+
 ## [0.11.368] - 2026-12-07
 
 ### 🚀 Features

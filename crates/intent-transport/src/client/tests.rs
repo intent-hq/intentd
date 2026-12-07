@@ -1017,6 +1017,8 @@ fn runtime_capabilities_are_added_only_when_on() {
             "remoteMachineClaim": 1,
             "machineOrder": 1,
             "machineStrategy": 1,
+            "isolatedPlacement": 1,
+            "localRunners": 1,
             "remoteSetupRetry": 1,
         })
     );
@@ -1041,6 +1043,8 @@ fn runtime_capabilities_are_added_only_when_on() {
             "remoteMachineClaim": 1,
             "machineOrder": 1,
             "machineStrategy": 1,
+            "isolatedPlacement": 1,
+            "localRunners": 1,
             "remoteSetupRetry": 1,
             "startupStatus": 1,
         })
@@ -1078,6 +1082,14 @@ fn runtime_capabilities_are_added_only_when_on() {
     assert_eq!(homes(DaemonMode::Orchestrator, true), Some(json!(1)));
     assert_eq!(homes(DaemonMode::Orchestrator, false), Some(json!(1)));
     assert_eq!(homes(DaemonMode::Regular, true), None);
+    let orchestrator = caps(with_runtime_capabilities(
+        Some(ok.clone()),
+        DaemonMode::Orchestrator,
+        false,
+        true,
+    ));
+    assert_eq!(orchestrator["isolatedPlacement"], json!(1));
+    assert_eq!(orchestrator.get("localRunners"), None);
     assert_eq!(homes(DaemonMode::Node, false), None);
     let error = json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32602 } }).to_string();
     let patched =

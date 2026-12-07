@@ -115,9 +115,27 @@ const HF_API_BASE: &str = "https://huggingface.co";
 /// selection falls back to the CLI-default quant instead.
 const HF_FILES_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Prefix `unsloth run` prints to stdout before loading the model when
+/// `_UNSLOTH_START_API_KEY_MARKER=1` is set in its environment.
+const START_API_KEY_MARKER_ENV: &str = "_UNSLOTH_START_API_KEY_MARKER";
+const START_API_KEY_PREFIX: &str = "UNSLOTH_START_API_KEY: ";
+
+/// Sliding window for download-rate estimation (matches Unsloth CLI).
+const DOWNLOAD_RATE_WINDOW: Duration = Duration::from_secs(15);
+
+/// Minimum elapsed time between samples before surfacing a transfer rate.
+const DOWNLOAD_RATE_MIN_ELAPSED: Duration = Duration::from_secs(1);
+
 /// Install hint appended to "binary not found" errors.
 const UNSLOTH_INSTALL_HINT: &str =
     "install the Unsloth CLI and ensure `unsloth` is on PATH (https://docs.unsloth.ai/)";
+
+/// Update hint surfaced when `llama-server` rejects a GGUF model because the
+/// installed Unsloth / `llama.cpp` runtime predates support for it.
+const UNSLOTH_UPDATE_HINT: &str = "update Unsloth Studio and its bundled llama.cpp (`curl -fsSL https://unsloth.ai/install.sh | sh`, or `brew upgrade --cask unsloth` on macOS if installed via Homebrew) and retry";
+
+/// Prefix `llama.cpp` logs on model-load failures.
+const LLAMA_MODEL_LOAD_PREFIX: &str = "llama_model_load: error loading model:";
 
 /// Severity of a [`StatusCallback`] message, mapping onto the
 /// `agent:stream:status` event's `level` field (`"info"` / `"warning"`).
@@ -164,8 +182,7 @@ fn shutting_down_error() -> Error {
 }
 
 /// Whether `err` is a start aborted by the shutdown latch. The teardown path
-/// wraps the error's display text (`internal error: …`) before the server
-/// output tail.
+/// appends any server output tail onto the error message.
 pub(crate) fn is_shutting_down_abort(err: &Error) -> bool {
     let Error::Internal(message) = err else {
         return false;
@@ -174,11 +191,17 @@ pub(crate) fn is_shutting_down_abort(err: &Error) -> bool {
         || message.starts_with(&shutting_down_error().to_string())
 }
 
+const STOP_REQUESTED_ABORT: &str = "unsloth server startup aborted: unsloth.stop was called";
+
 /// The error an in-flight `ensure_endpoint` gets when `unsloth.stop` aborted
 /// it mid-startup (not terminal — a later `ensure_endpoint` call may start a
 /// new server).
 fn stop_requested_error() -> Error {
-    Error::Internal("unsloth server startup aborted: unsloth.stop was called".to_string())
+    Error::Internal(STOP_REQUESTED_ABORT.to_string())
+}
+
+fn is_stop_requested_abort(err: &Error) -> bool {
+    matches!(err, Error::Internal(message) if message.starts_with(STOP_REQUESTED_ABORT))
 }
 
 /// The error a start gets when the pool stopped its server (a per-model
@@ -568,6 +591,14 @@ struct ManagedServer {
     child: Option<Child>,
     /// Full HF repo id the server was started with (no quant suffix).
     repo_id: String,
+    /// Selected GGUF quant variant passed to `unsloth run` (empty for adopted
+    /// servers whose variant is unknown).
+    quant: String,
+    /// Expected download size in bytes from the HF listing, when known.
+    expected_bytes: Option<u64>,
+    /// API key emitted early by `unsloth run` (before model load) so the
+    /// daemon can poll download progress while `unsloth start` is blocked.
+    early_api_key: Arc<Mutex<Option<String>>>,
     /// The resolved endpoint, once minted+ready. `None` while starting.
     endpoint: Option<UnslothEndpoint>,
     /// The child's combined stdout/stderr, kept for diagnostics.
@@ -605,18 +636,33 @@ impl ManagedServer {
         self.child.as_ref().and_then(tokio::process::Child::id)
     }
 
-    /// Snapshot the root-cause exception line ([`OutputCapture::cause`]) and
-    /// the retained output tail (newline-joined). Waits (bounded) for the
-    /// drain tasks first so a fast-exiting child's final lines are captured
-    /// — call only after the child is dead.
-    async fn tail(&mut self) -> (Option<String>, String) {
+    fn early_api_key(&self) -> Option<String> {
+        lock_ignore_poison(&self.early_api_key).clone()
+    }
+
+    /// Snapshot the captured diagnostics and retained output tail
+    /// (newline-joined). Waits (bounded) for the drain tasks first so a
+    /// fast-exiting child's final lines are captured — call only after the
+    /// child is dead.
+    async fn tail(&mut self) -> TailSnapshot {
         for task in self.drain_tasks.drain(..) {
             let _ = tokio::time::timeout(DRAIN_SETTLE_TIMEOUT, task).await;
         }
         let capture = self.output_tail.lock().unwrap();
         let tail = capture.tail.iter().cloned().collect::<Vec<_>>().join("\n");
-        (capture.cause.clone(), tail)
+        TailSnapshot {
+            cause: capture.cause.clone(),
+            llama_load_error: capture.llama_load_error.clone(),
+            tail,
+        }
     }
+}
+
+/// Captured server diagnostics snapshotted on startup teardown.
+struct TailSnapshot {
+    cause: Option<String>,
+    llama_load_error: Option<String>,
+    tail: String,
 }
 
 /// Longest root-cause line kept, in chars (an `…` marks a cut).
@@ -635,6 +681,9 @@ struct OutputCapture {
     /// box headers never reset it: rich re-prints the same crash with extra
     /// wrapper exceptions (`SystemExit: 3`) that are not the cause.
     cause: Option<String>,
+    /// Most recent `llama_model_load: error loading model: <detail>` line seen
+    /// in server output (raw, prefixed, or inside an HTTP 500 JSON payload).
+    llama_load_error: Option<String>,
     /// A chain marker was seen; the next header continues that traceback.
     chained: bool,
     /// An unchained header was seen; its first exception replaces `cause`.
@@ -645,6 +694,9 @@ impl OutputCapture {
     fn push(&mut self, line: String) {
         let plain = strip_ansi(&line);
         let trimmed = plain.trim_end();
+        if let Some(detail) = extract_llama_model_load_detail_from_plain(trimmed) {
+            self.llama_load_error = Some(detail);
+        }
         if trimmed == "The above exception was the direct cause of the following exception:"
             || trimmed == "During handling of the above exception, another exception occurred:"
         {
@@ -664,6 +716,135 @@ impl OutputCapture {
             self.tail.pop_front();
         }
         self.tail.push_back(line);
+    }
+}
+
+/// Extract the `<detail>` from a `llama_model_load: error loading model: <detail>`
+/// log line (raw, `| `/timestamp-prefixed, ANSI-coloured, or embedded in an
+/// Unsloth Studio HTTP 500 JSON `{"detail":"..."}` payload).
+fn extract_llama_model_load_detail(line: &str) -> Option<String> {
+    let plain = strip_ansi(line);
+    extract_llama_model_load_detail_from_plain(plain.trim_end())
+}
+
+fn extract_llama_model_load_detail_from_plain(plain: &str) -> Option<String> {
+    let prefix_idx = plain.rfind(LLAMA_MODEL_LOAD_PREFIX)?;
+    for (brace_idx, _) in plain[..prefix_idx].match_indices('{') {
+        let mut de = serde_json::Deserializer::from_str(&plain[brace_idx..]).into_iter::<Value>();
+        if let Some(Ok(value)) = de.next() {
+            if let Some(detail) = value.get("detail").and_then(Value::as_str) {
+                if detail.contains(LLAMA_MODEL_LOAD_PREFIX) {
+                    return detail
+                        .lines()
+                        .filter_map(extract_llama_model_load_detail_inline)
+                        .next_back();
+                }
+            }
+        }
+    }
+    let after = &plain[prefix_idx + LLAMA_MODEL_LOAD_PREFIX.len()..];
+    let raw = if plain[..prefix_idx].contains("{\"") {
+        let cut = after
+            .find("\\n")
+            .into_iter()
+            .chain(after.find("\\r"))
+            .min()
+            .unwrap_or(after.len());
+        &after[..cut]
+    } else {
+        after
+    };
+    let detail = raw.trim();
+    if detail.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(detail, CAUSE_MAX_CHARS))
+    }
+}
+
+fn extract_llama_model_load_detail_inline(line: &str) -> Option<String> {
+    let plain = strip_ansi(line);
+    let idx = plain.rfind(LLAMA_MODEL_LOAD_PREFIX)?;
+    let detail = plain[idx + LLAMA_MODEL_LOAD_PREFIX.len()..].trim();
+    if detail.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(detail, CAUSE_MAX_CHARS))
+    }
+}
+
+fn extract_llama_model_load_detail_from_text(text: &str) -> Option<String> {
+    text.lines()
+        .filter_map(extract_llama_model_load_detail)
+        .next_back()
+}
+
+/// Whether a `llama_model_load` detail indicates the installed `llama-server`
+/// predates support for this model's GGUF architecture, tokenizer, or version.
+fn is_outdated_llama_cpp_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("unknown pre-tokenizer type")
+        || lower.contains("unknown model architecture")
+        || lower.contains("unknown tokenizer type")
+        || lower.contains("unknown model type")
+        || lower.contains("unsupported gguf version")
+}
+
+/// Format a terminal startup failure with captured diagnostics: upgrade
+/// outdated-`llama.cpp` rejections to an actionable [`Error::InvalidInput`],
+/// surface other `llama_model_load` errors as `cause:`, and append the tail
+/// without double-wrapping [`Error::Internal`].
+fn format_startup_failure(
+    repo_id: &str,
+    err: Error,
+    snapshot: TailSnapshot,
+    shutting_down: bool,
+) -> Error {
+    let tail = redact_key_material(&snapshot.tail);
+    let is_abort = shutting_down || is_shutting_down_abort(&err) || is_stop_requested_abort(&err);
+    let llama_detail = snapshot.llama_load_error.or_else(|| {
+        let msg = match &err {
+            Error::Internal(m) | Error::InvalidInput(m) => m.as_str(),
+            _ => return None,
+        };
+        extract_llama_model_load_detail_from_text(msg)
+    });
+    if !is_abort {
+        if let Some(detail) = llama_detail.as_deref() {
+            if is_outdated_llama_cpp_error(detail) {
+                let detail = redact_key_material(detail);
+                let headline = format!(
+                    "Unsloth's llama-server does not support model {repo_id} ({detail}) — {UNSLOTH_UPDATE_HINT}"
+                );
+                return if tail.is_empty() {
+                    Error::InvalidInput(headline)
+                } else {
+                    Error::InvalidInput(format!("{headline}\nserver output tail:\n{tail}"))
+                };
+            }
+        }
+    }
+    if tail.is_empty() {
+        return err;
+    }
+    let cause = if is_abort {
+        snapshot.cause
+    } else {
+        llama_detail
+            .map(|detail| format!("{LLAMA_MODEL_LOAD_PREFIX} {detail}"))
+            .or(snapshot.cause)
+    };
+    let cause = cause
+        .map(|c| format!("\ncause: {}", redact_key_material(&c)))
+        .unwrap_or_default();
+    match err {
+        Error::Internal(msg) => {
+            Error::Internal(format!("{msg}{cause}\nserver output tail:\n{tail}"))
+        }
+        Error::InvalidInput(msg) => {
+            Error::InvalidInput(format!("{msg}{cause}\nserver output tail:\n{tail}"))
+        }
+        other => Error::Internal(format!("{other}{cause}\nserver output tail:\n{tail}")),
     }
 }
 
@@ -709,6 +890,438 @@ fn truncate_chars(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((cut, _)) => format!("{}…", &text[..cut]),
         None => text.to_string(),
+    }
+}
+
+/// Format a byte count with binary units (`B`, `KB`, `MB`, `GB`, `TB`).
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "display only; at most one decimal is shown"
+    )]
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit <= 1 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn format_rate(bytes_per_sec: f64) -> Option<String> {
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
+        return None;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to positive u64 range for human-readable rate display"
+    )]
+    let rounded = bytes_per_sec.round().clamp(1.0, u64::MAX as f64) as u64;
+    Some(format!("{}/s", format_bytes(rounded)))
+}
+
+fn format_download_status(
+    repo_id: &str,
+    percent: Option<u8>,
+    total_size: Option<&str>,
+    rate: Option<&str>,
+) -> String {
+    match (percent, total_size, rate) {
+        (Some(pct), Some(total), Some(rate)) => {
+            format!("Downloading model {repo_id}… {pct}% of {total} ({rate})")
+        }
+        (Some(pct), Some(total), None) => {
+            format!("Downloading model {repo_id}… {pct}% of {total}")
+        }
+        (_, _, Some(rate)) => format!("Downloading model {repo_id}… ({rate})"),
+        _ => format!("Downloading model {repo_id}…"),
+    }
+}
+
+/// Subset of Unsloth Studio's `/api/hub/gguf-download-progress` and
+/// `/api/hub/download-progress` JSON responses.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct DownloadProgressReading {
+    #[serde(default)]
+    downloaded_bytes: u64,
+    #[serde(default)]
+    completed_bytes: u64,
+    #[serde(default)]
+    expected_bytes: u64,
+    #[serde(default)]
+    progress: f64,
+    #[serde(default)]
+    complete_on_disk: bool,
+}
+
+/// Tracks Unsloth download readings over a sliding window and formats concise
+/// status messages (percentage, total size, transfer rate).
+struct DownloadProgressTracker {
+    repo_id: String,
+    samples: std::collections::VecDeque<(Instant, u64)>,
+    last_expected: u64,
+    saw_download: bool,
+    announced_loading: bool,
+}
+
+impl DownloadProgressTracker {
+    fn new(repo_id: String, expected_bytes: Option<u64>) -> Self {
+        Self {
+            repo_id,
+            samples: std::collections::VecDeque::new(),
+            last_expected: expected_bytes.unwrap_or(0),
+            saw_download: false,
+            announced_loading: false,
+        }
+    }
+
+    fn saw_download(&self) -> bool {
+        self.saw_download
+    }
+
+    fn note_external_download(&mut self) {
+        self.saw_download = true;
+    }
+
+    fn record(&mut self, reading: &DownloadProgressReading, now: Instant) -> Option<String> {
+        let downloaded = reading.downloaded_bytes;
+        let completed = reading.completed_bytes;
+        let expected = reading.expected_bytes.max(self.last_expected);
+        self.last_expected = expected;
+
+        let actively_downloading =
+            downloaded > 0 && !reading.complete_on_disk && downloaded > completed;
+        if !actively_downloading {
+            if !self.saw_download {
+                return None;
+            }
+            let finished = reading.complete_on_disk
+                || (downloaded > 0
+                    && completed >= downloaded
+                    && (expected == 0 || downloaded >= expected));
+            if finished && !self.announced_loading {
+                self.announced_loading = true;
+                return Some(format!("Loading model {}…", self.repo_id));
+            }
+            return None;
+        }
+
+        self.saw_download = true;
+        self.announced_loading = false;
+
+        if self
+            .samples
+            .back()
+            .is_some_and(|&(_, prev)| downloaded < prev)
+        {
+            self.samples.clear();
+        }
+        if let Some(last) = self.samples.back_mut() {
+            if last.0 == now {
+                last.1 = downloaded;
+            } else {
+                self.samples.push_back((now, downloaded));
+            }
+        } else {
+            self.samples.push_back((now, downloaded));
+        }
+        while self.samples.len() > 2
+            && now.saturating_duration_since(self.samples[0].0) > DOWNLOAD_RATE_WINDOW
+        {
+            self.samples.pop_front();
+        }
+
+        let rate = if self.samples.len() >= 2 {
+            let first = self.samples[0];
+            let last = *self.samples.back().expect("len >= 2");
+            let elapsed = last.0.saturating_duration_since(first.0);
+            let delta = last.1.saturating_sub(first.1);
+            if elapsed >= DOWNLOAD_RATE_MIN_ELAPSED && delta > 0 {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "byte delta over a 15s window for display-only transfer rate"
+                )]
+                let rate_bps = delta as f64 / elapsed.as_secs_f64();
+                format_rate(rate_bps)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (percent, total_size) = if expected > 0 {
+            let fraction = if reading.progress.is_finite() && reading.progress > 0.0 {
+                reading.progress.clamp(0.0, 1.0)
+            } else {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "display-only percentage calculation"
+                )]
+                let ratio = downloaded as f64 / expected as f64;
+                ratio.clamp(0.0, 0.99)
+            };
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped to 0.0..=100.0"
+            )]
+            let pct = (fraction * 100.0).floor().clamp(0.0, 100.0) as u8;
+            (Some(pct), Some(format_bytes(expected)))
+        } else {
+            (None, None)
+        };
+
+        Some(format_download_status(
+            &self.repo_id,
+            percent,
+            total_size.as_deref(),
+            rate.as_deref(),
+        ))
+    }
+}
+
+/// Fallback progress parsed from `unsloth start`'s stdout when the server did
+/// not emit `UNSLOTH_START_API_KEY:` (older `unsloth run` binary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliDownloadProgress {
+    percent: Option<u8>,
+    total_size: Option<String>,
+    rate: Option<String>,
+}
+
+fn normalize_cli_size_unit(token: &str) -> String {
+    token
+        .replace("TiB", "TB")
+        .replace("GiB", "GB")
+        .replace("MiB", "MB")
+        .replace("KiB", "KB")
+}
+
+/// Parse a `Downloading model [...] 42% 7.1 GiB / 16.7 GiB | 48.2 MiB/s | ETA …`
+/// or `Downloading model: 4.2 GiB | 48.2 MiB/s` line from `unsloth start`.
+fn parse_cli_download_progress_line(line: &str) -> Option<CliDownloadProgress> {
+    let plain = strip_ansi(line);
+    let trimmed = plain.trim();
+    let rest = trimmed.strip_prefix("Downloading model")?;
+    let mut percent = None;
+    let mut total_size = None;
+    let mut rate = None;
+
+    let mut segments = rest.split('|');
+    let head = segments.next()?.trim();
+    if let Some((_, after_bar)) = head.split_once(']') {
+        let after_bar = after_bar.trim();
+        if let Some((pct_str, sizes)) = after_bar.split_once('%') {
+            if let Ok(pct) = pct_str.trim().parse::<u8>() {
+                percent = Some(pct.min(100));
+            }
+            if let Some((_, total)) = sizes.split_once('/') {
+                let total = total.trim();
+                if !total.is_empty() {
+                    total_size = Some(normalize_cli_size_unit(total));
+                }
+            }
+        }
+    } else if !head.starts_with(':') {
+        return None;
+    }
+
+    for seg in segments {
+        let seg = seg.trim();
+        if seg.ends_with("/s") {
+            rate = Some(normalize_cli_size_unit(seg));
+            break;
+        }
+    }
+
+    if percent.is_none() && total_size.is_none() && rate.is_none() {
+        return None;
+    }
+    Some(CliDownloadProgress {
+        percent,
+        total_size,
+        rate,
+    })
+}
+
+/// Extracts `UNSLOTH_START_API_KEY: sk-…` from a `unsloth run` stdout line.
+fn parse_start_api_key_line(line: &str) -> Option<String> {
+    let plain = strip_ansi(line);
+    let key = plain.trim().strip_prefix(START_API_KEY_PREFIX)?.trim();
+    if key.starts_with("sk-") && !key.chars().any(char::is_whitespace) {
+        Some(key.to_string())
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliFallbackState {
+    None,
+    Downloading,
+    LoadingAnnounced,
+}
+
+/// Best-effort poller for Unsloth Studio's model-download progress endpoints
+/// (`/api/hub/…` with `/api/models/…` fallback on 404). Never fails startup.
+struct DownloadProgressPoller {
+    repo_id: String,
+    quant: String,
+    expected_bytes: u64,
+    prefix: &'static str,
+    http_disabled: bool,
+    rejected_api_key: Option<String>,
+    tracker: DownloadProgressTracker,
+    cli_state: CliFallbackState,
+    mint_completed: bool,
+    last_emitted: Option<String>,
+}
+
+impl DownloadProgressPoller {
+    fn new(repo_id: &str, quant: &str, expected_bytes: Option<u64>) -> Self {
+        Self {
+            repo_id: repo_id.to_string(),
+            quant: quant.to_string(),
+            expected_bytes: expected_bytes.unwrap_or(0),
+            prefix: "/api/hub",
+            http_disabled: false,
+            rejected_api_key: None,
+            tracker: DownloadProgressTracker::new(repo_id.to_string(), expected_bytes),
+            cli_state: CliFallbackState::None,
+            mint_completed: false,
+            last_emitted: None,
+        }
+    }
+
+    fn on_mint_complete(&mut self) {
+        self.mint_completed = true;
+    }
+
+    fn has_progress(&self) -> bool {
+        self.tracker.saw_download() || self.last_emitted.is_some()
+    }
+
+    fn emit_if_changed(&mut self, message: String, status: &StatusCallback) -> bool {
+        if self.last_emitted.as_deref() == Some(message.as_str()) {
+            return false;
+        }
+        status(StatusLevel::Info, message.clone());
+        self.last_emitted = Some(message);
+        true
+    }
+
+    async fn fetch_reading(
+        &mut self,
+        client: &reqwest::Client,
+        port: u16,
+        api_key: &str,
+    ) -> Option<DownloadProgressReading> {
+        if self.rejected_api_key.as_deref() == Some(api_key) {
+            return None;
+        }
+        // repo-slug-fold: allow — checking Hugging Face model name for GGUF endpoint routing, not forge slug identity
+        let is_gguf = !self.quant.is_empty() || self.repo_id.to_ascii_lowercase().contains("gguf");
+        loop {
+            let req = if is_gguf {
+                client
+                    .get(format!(
+                        "http://127.0.0.1:{port}{}/gguf-download-progress",
+                        self.prefix
+                    ))
+                    .query(&[
+                        ("repo_id", self.repo_id.as_str()),
+                        ("variant", self.quant.as_str()),
+                        ("expected_bytes", &self.expected_bytes.to_string()),
+                    ])
+            } else {
+                client
+                    .get(format!(
+                        "http://127.0.0.1:{port}{}/download-progress",
+                        self.prefix
+                    ))
+                    .query(&[("repo_id", self.repo_id.as_str())])
+            };
+            let Ok(resp) = req.bearer_auth(api_key).send().await else {
+                return None;
+            };
+            match resp.status().as_u16() {
+                200 => return resp.json::<DownloadProgressReading>().await.ok(),
+                404 if self.prefix == "/api/hub" => {
+                    self.prefix = "/api/models";
+                }
+                404 => {
+                    self.http_disabled = true;
+                    return None;
+                }
+                401 | 403 => {
+                    self.rejected_api_key = Some(api_key.to_string());
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    async fn poll_and_report(
+        &mut self,
+        client: &reqwest::Client,
+        port: u16,
+        api_key: Option<&str>,
+        cli_fallback: Option<&CliDownloadProgress>,
+        status: &StatusCallback,
+    ) -> bool {
+        if !self.http_disabled {
+            if let Some(key) = api_key {
+                if let Some(reading) = self.fetch_reading(client, port, key).await {
+                    if self.mint_completed
+                        && self.cli_state != CliFallbackState::None
+                        && !self.tracker.saw_download()
+                    {
+                        self.tracker.note_external_download();
+                    }
+                    if let Some(msg) = self.tracker.record(&reading, Instant::now()) {
+                        return self.emit_if_changed(msg, status);
+                    }
+                    if self.mint_completed
+                        && self.cli_state == CliFallbackState::Downloading
+                        && reading.downloaded_bytes == 0
+                    {
+                        self.cli_state = CliFallbackState::LoadingAnnounced;
+                        return self
+                            .emit_if_changed(format!("Loading model {}…", self.repo_id), status);
+                    }
+                    return false;
+                }
+            }
+        }
+        if !self.tracker.saw_download() {
+            if let Some(cli) = cli_fallback {
+                self.cli_state = CliFallbackState::Downloading;
+                let msg = format_download_status(
+                    &self.repo_id,
+                    cli.percent,
+                    cli.total_size.as_deref(),
+                    cli.rate.as_deref(),
+                );
+                return self.emit_if_changed(msg, status);
+            }
+            if self.mint_completed && self.cli_state == CliFallbackState::Downloading {
+                self.cli_state = CliFallbackState::LoadingAnnounced;
+                return self.emit_if_changed(format!("Loading model {}…", self.repo_id), status);
+            }
+        }
+        false
     }
 }
 
@@ -816,12 +1429,13 @@ async fn fetch_repo_file_listing(
 pub(crate) struct UnslothServerManager {
     state: TokioMutex<Option<ManagedServer>>,
     config: UnslothConfig,
-    /// Quant variants already selected this daemon lifetime, keyed by repo
-    /// id. File sizes and total RAM don't change while the daemon runs, so
-    /// a successful selection is worth exactly one HF round-trip per repo;
-    /// default fallbacks (failed fetch, malformed listing, no usable size
-    /// data) are NOT cached, so transient HF issues retry on the next spawn.
-    quant_cache: Mutex<HashMap<String, String>>,
+    /// Quant variants (and expected download size in bytes, when known) already
+    /// selected this daemon lifetime, keyed by repo id. File sizes and total
+    /// RAM don't change while the daemon runs, so a successful selection is
+    /// worth exactly one HF round-trip per repo; default fallbacks (failed
+    /// fetch, malformed listing, no usable size data) are NOT cached, so
+    /// transient HF issues retry on the next spawn.
+    quant_cache: Mutex<HashMap<String, (String, Option<u64>)>>,
     /// Terminal shutdown latch. [`Self::shutdown`] sets it BEFORE taking the
     /// state lock so an in-flight startup (which can legitimately sit in its
     /// probe loop for many minutes during a first-use model download) notices
@@ -1133,7 +1747,7 @@ impl UnslothServerManager {
             // to [`UnslothConfig::hf_files_timeout`], and a port picked
             // ahead of it would sit unclaimed for that long — widening the
             // window for another process to grab it before the spawn binds.
-            let quant = self.resolve_quant_variant(repo_id).await;
+            let (quant, expected_bytes) = self.resolve_quant_and_size(repo_id).await;
             // Resolve the listen port BEFORE any spawn: the configured
             // port may be held by a user-run unsloth studio (adoptable) or
             // an unrelated process (re-port around it) — either way the
@@ -1199,7 +1813,7 @@ impl UnslothServerManager {
                 return Err(stop_requested_error());
             }
             let cwd = child_working_dir(self.config.home_dir.as_deref());
-            let server = Self::start_server(&binary, repo_id, &quant, port, &cwd)?;
+            let server = Self::start_server(&binary, repo_id, &quant, expected_bytes, port, &cwd)?;
             self.set_identity(Some(ServerIdentity {
                 repo_id: server.repo_id.clone(),
                 pid: server.pid(),
@@ -1247,41 +1861,39 @@ impl UnslothServerManager {
                 if let Some(child) = failed.child.as_mut() {
                     kill_server_child(child).await;
                 }
-                let (cause, tail) = failed.tail().await;
-                let tail = redact_key_material(&tail);
-                if tail.is_empty() {
-                    Err(failure.error)
-                } else {
-                    let cause = cause
-                        .map(|c| format!("\ncause: {}", redact_key_material(&c)))
-                        .unwrap_or_default();
-                    Err(Error::Internal(format!(
-                        "{}{cause}\nserver output tail:\n{tail}",
-                        failure.error
-                    )))
-                }
+                let snapshot = failed.tail().await;
+                Err(format_startup_failure(
+                    repo_id,
+                    failure.error,
+                    snapshot,
+                    self.is_shutting_down(),
+                ))
             }
         }
     }
 
-    /// Resolve the quant variant to serve for `repo_id`: the best-fitting
-    /// one from the repo's actual GGUF file sizes when the HF listing is
-    /// reachable ([`best_fitting_quant`]), the CLI-default variant
-    /// otherwise. A slow or failing HF fetch degrades to the default within
-    /// [`UnslothConfig::hf_files_timeout`] — it never fails the spawn. Only
-    /// real selections are cached: default fallbacks (fetch failure, no
-    /// usable size data, unknown RAM) retry the lookup on the next spawn.
-    async fn resolve_quant_variant(&self, repo_id: &str) -> String {
+    /// Resolve the quant variant (and expected byte size, when known) to serve
+    /// for `repo_id`: the best-fitting one from the repo's actual GGUF file
+    /// sizes when the HF listing is reachable ([`best_fitting_quant`]), the
+    /// CLI-default variant otherwise. A slow or failing HF fetch degrades to
+    /// the default within [`UnslothConfig::hf_files_timeout`] — it never fails
+    /// the spawn. Only real selections are cached: default fallbacks (fetch
+    /// failure, no usable size data, unknown RAM) retry the lookup on the next
+    /// spawn.
+    async fn resolve_quant_and_size(&self, repo_id: &str) -> (String, Option<u64>) {
         // The cache mutex guards a plain HashMap (no invariants can be
         // violated mid-panic), so a poisoned lock is safe to keep using —
         // never crash an agent spawn over it.
-        if let Some(quant) = lock_ignore_poison(&self.quant_cache).get(repo_id) {
-            return quant.clone();
+        if let Some(cached) = lock_ignore_poison(&self.quant_cache).get(repo_id) {
+            return cached.clone();
         }
         let selected = match fetch_repo_file_listing(&self.config, repo_id).await {
             Ok(body) => {
                 let sizes = parse_repo_quant_sizes(&body);
-                best_fitting_quant(&sizes, (self.config.total_memory_bytes)())
+                best_fitting_quant(&sizes, (self.config.total_memory_bytes)()).map(|quant| {
+                    let expected = sizes.get(&quant).copied();
+                    (quant, expected)
+                })
             }
             Err(reason) => {
                 tracing::warn!(
@@ -1293,13 +1905,19 @@ impl UnslothServerManager {
             }
         };
         match selected {
-            Some(quant) => {
+            Some((quant, expected)) => {
                 tracing::info!(repo = %repo_id, quant = %quant, "selected unsloth quant variant");
-                lock_ignore_poison(&self.quant_cache).insert(repo_id.to_string(), quant.clone());
-                quant
+                lock_ignore_poison(&self.quant_cache)
+                    .insert(repo_id.to_string(), (quant.clone(), expected));
+                (quant, expected)
             }
-            None => default_quant_variant(repo_id).to_string(),
+            None => (default_quant_variant(repo_id).to_string(), None),
         }
+    }
+
+    #[cfg(all(test, unix))]
+    async fn resolve_quant_variant(&self, repo_id: &str) -> String {
+        self.resolve_quant_and_size(repo_id).await.0
     }
 
     /// Spawn `unsloth run --model <repo>:<quant> --disable-tools -p <port>`
@@ -1310,6 +1928,7 @@ impl UnslothServerManager {
         binary: &Path,
         repo_id: &str,
         quant: &str,
+        expected_bytes: Option<u64>,
         port: u16,
         cwd: &Path,
     ) -> Result<ManagedServer> {
@@ -1321,6 +1940,8 @@ impl UnslothServerManager {
             .arg("--disable-tools")
             .arg("-p")
             .arg(port.to_string())
+            .env(START_API_KEY_MARKER_ENV, "1")
+            .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1339,17 +1960,20 @@ impl UnslothServerManager {
         // Drain stdout/stderr into a rolling tail so a startup failure has a
         // diagnosable trace (and the pipes never fill up and stall the child).
         let output_tail = Arc::new(Mutex::new(OutputCapture::default()));
+        let early_api_key = Arc::new(Mutex::new(None));
         let mut drain_tasks = Vec::new();
         if let Some(stdout) = child.stdout.take() {
             drain_tasks.push(intent_core::spawn_daemon(drain_into_tail(
                 stdout,
                 output_tail.clone(),
+                Some(early_api_key.clone()),
             )));
         }
         if let Some(stderr) = child.stderr.take() {
             drain_tasks.push(intent_core::spawn_daemon(drain_into_tail(
                 stderr,
                 output_tail.clone(),
+                None,
             )));
         }
 
@@ -1357,6 +1981,9 @@ impl UnslothServerManager {
         Ok(ManagedServer {
             child: Some(child),
             repo_id: repo_id.to_string(),
+            quant: quant.to_string(),
+            expected_bytes,
+            early_api_key,
             endpoint: None,
             output_tail,
             drain_tasks,
@@ -1416,6 +2043,9 @@ impl UnslothServerManager {
         let mut server = ManagedServer {
             child: None,
             repo_id: repo_id.to_string(),
+            quant: String::new(),
+            expected_bytes: None,
+            early_api_key: Arc::new(Mutex::new(None)),
             endpoint: None,
             output_tail: Arc::new(Mutex::new(OutputCapture::default())),
             drain_tasks: Vec::new(),
@@ -1425,8 +2055,9 @@ impl UnslothServerManager {
         let endpoint = self
             .mint_endpoint(
                 binary,
-                repo_id,
                 &mut server,
+                &client,
+                None,
                 status,
                 self.config.adopt_mint_timeout,
             )
@@ -1522,36 +2153,62 @@ impl UnslothServerManager {
             format!("Unsloth server up; preparing model {repo_id}…"),
         );
         self.set_phase(Some("minting"));
+        let mut progress_poller =
+            DownloadProgressPoller::new(repo_id, &server.quant, server.expected_bytes);
         let endpoint = self
-            .mint_endpoint(binary, repo_id, server, status, self.config.mint_timeout)
+            .mint_endpoint(
+                binary,
+                server,
+                &client,
+                Some(&mut progress_poller),
+                status,
+                self.config.mint_timeout,
+            )
             .await?;
+        progress_poller.on_mint_complete();
         self.set_phase(Some("loading"));
 
         // Phase 3: model ready — authed probe answers 200. First use can mean
         // a multi-GB download, so this window is generous and progress status
         // is refreshed periodically.
+        let deadline = tokio::time::Instant::now() + self.config.model_ready_timeout;
         let mut last_status = tokio::time::Instant::now();
-        let result = self
-            .wait_until(self.config.model_ready_timeout, server, || {
-                let refresh = last_status.elapsed() >= STATUS_UPDATE_INTERVAL;
-                if refresh {
-                    last_status = tokio::time::Instant::now();
-                    status(
-                        StatusLevel::Info,
-                        format!(
-                            "Downloading/loading model {repo_id}… (first use may take several minutes)"
-                        ),
-                    );
-                }
-                let client = &client;
-                let url = &probe_url;
-                let key = endpoint.api_key.clone();
-                async move {
-                    classify_probe(probe_status(client, url, Some(&key)).await)
-                        == ProbeOutcome::Ready
-                }
-            })
-            .await;
+        let result = loop {
+            if self.is_shutting_down() {
+                break Err(WaitError::ShuttingDown);
+            }
+            if self.is_stop_requested() {
+                break Err(WaitError::StopRequested);
+            }
+            if !server.is_alive() {
+                break Err(WaitError::ChildExited);
+            }
+            if classify_probe(probe_status(&client, &probe_url, Some(&endpoint.api_key)).await)
+                == ProbeOutcome::Ready
+            {
+                break Ok(());
+            }
+            if progress_poller
+                .poll_and_report(&client, server.port, Some(&endpoint.api_key), None, status)
+                .await
+            {
+                last_status = tokio::time::Instant::now();
+            } else if !progress_poller.has_progress()
+                && last_status.elapsed() >= STATUS_UPDATE_INTERVAL
+            {
+                last_status = tokio::time::Instant::now();
+                status(
+                    StatusLevel::Info,
+                    format!(
+                        "Downloading/loading model {repo_id}… (first use may take several minutes)"
+                    ),
+                );
+            }
+            if tokio::time::Instant::now() + self.config.probe_interval > deadline {
+                break Err(WaitError::TimedOut);
+            }
+            tokio::time::sleep(self.config.probe_interval).await;
+        };
         result.map_err(|e| match e {
             WaitError::ChildExited => StartupFailure::terminal(Error::Internal(format!(
                 "unsloth server exited while loading model {repo_id}"
@@ -1585,22 +2242,25 @@ impl UnslothServerManager {
     async fn mint_endpoint(
         &self,
         binary: &Path,
-        repo_id: &str,
         server: &mut ManagedServer,
+        client: &reqwest::Client,
+        mut progress_poller: Option<&mut DownloadProgressPoller>,
         status: &StatusCallback,
         timeout: Duration,
     ) -> std::result::Result<UnslothEndpoint, StartupFailure> {
+        let repo_id = server.repo_id.clone();
         let mut cmd = Command::new(binary);
         cmd.current_dir(child_working_dir(self.config.home_dir.as_deref()));
         cmd.arg("start")
             .arg("opencode")
             .arg("--no-launch")
             .arg("--model")
-            .arg(repo_id)
+            .arg(&repo_id)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
+            .env("PYTHONUNBUFFERED", "1")
             .env(
                 "UNSLOTH_STUDIO_URL",
                 format!("http://127.0.0.1:{}", server.port),
@@ -1623,6 +2283,12 @@ impl UnslothServerManager {
                     "unsloth server exited while waiting to mint opencode auth for model {repo_id}"
                 ))));
             }
+            if let Some(poller) = progress_poller.as_deref_mut() {
+                let early_key = server.early_api_key();
+                let _ = poller
+                    .poll_and_report(client, server.port, early_key.as_deref(), None, status)
+                    .await;
+            }
             tokio::time::sleep(self.config.probe_interval).await;
         };
         intent_core::workload::Workload::new(
@@ -1644,10 +2310,26 @@ impl UnslothServerManager {
         // does not, so the drain has to be made explicit.
         let stdout_pipe = mint_child.stdout.take();
         let stderr_pipe = mint_child.stderr.take();
+        let cli_progress: Arc<Mutex<Option<CliDownloadProgress>>> = Arc::new(Mutex::new(None));
+        let cli_progress_drain = cli_progress.clone();
         let stdout_task = intent_core::spawn_daemon(async move {
             let mut buf = Vec::new();
-            if let Some(mut out) = stdout_pipe {
-                let _ = out.read_to_end(&mut buf).await;
+            if let Some(out) = stdout_pipe {
+                let mut reader = BufReader::new(out);
+                let mut line = Vec::new();
+                while let Ok(n) = reader.read_until(b'\n', &mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&line);
+                    let text = String::from_utf8_lossy(&line);
+                    for part in text.split('\r') {
+                        if let Some(parsed) = parse_cli_download_progress_line(part) {
+                            *lock_ignore_poison(&cli_progress_drain) = Some(parsed);
+                        }
+                    }
+                    line.clear();
+                }
             }
             buf
         });
@@ -1710,7 +2392,27 @@ impl UnslothServerManager {
                     timeout.as_secs()
                 ))));
             }
-            if last_status.elapsed() >= STATUS_UPDATE_INTERVAL {
+            let emitted_progress = if let Some(poller) = progress_poller.as_deref_mut() {
+                let early_key = server.early_api_key();
+                let cli_snapshot = lock_ignore_poison(&cli_progress).clone();
+                poller
+                    .poll_and_report(
+                        client,
+                        server.port,
+                        early_key.as_deref(),
+                        cli_snapshot.as_ref(),
+                        status,
+                    )
+                    .await
+            } else {
+                false
+            };
+            let has_progress = progress_poller
+                .as_deref()
+                .is_some_and(DownloadProgressPoller::has_progress);
+            if emitted_progress {
+                last_status = tokio::time::Instant::now();
+            } else if !has_progress && last_status.elapsed() >= STATUS_UPDATE_INTERVAL {
                 last_status = tokio::time::Instant::now();
                 status(
                     StatusLevel::Info,
@@ -1750,7 +2452,7 @@ impl UnslothServerManager {
                 path.display()
             )))
         })?;
-        parse_generated_config(&body, repo_id).map_err(StartupFailure::terminal)
+        parse_generated_config(&body, &repo_id).map_err(StartupFailure::terminal)
     }
 
     /// Poll `check` every [`UnslothConfig::probe_interval`] until it returns
@@ -1954,13 +2656,27 @@ async fn probe_status(client: &reqwest::Client, url: &str, api_key: Option<&str>
     req.send().await.ok().map(|r| r.status().as_u16())
 }
 
-/// Drain an async reader line-by-line into a bounded rolling tail.
-async fn drain_into_tail<R>(reader: R, tail: Arc<Mutex<OutputCapture>>)
-where
+/// Drain an async reader line-by-line into a bounded rolling tail, optionally
+/// capturing an early `UNSLOTH_START_API_KEY:` marker without storing the raw
+/// secret in the diagnostic tail.
+async fn drain_into_tail<R>(
+    reader: R,
+    tail: Arc<Mutex<OutputCapture>>,
+    early_api_key: Option<Arc<Mutex<Option<String>>>>,
+) where
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
+        if let Some(key) = parse_start_api_key_line(&line) {
+            if let Some(slot) = &early_api_key {
+                *lock_ignore_poison(slot) = Some(key);
+            }
+            tail.lock()
+                .unwrap()
+                .push(format!("{START_API_KEY_PREFIX}sk-[redacted]"));
+            continue;
+        }
         tail.lock().unwrap().push(line);
     }
 }
@@ -2169,6 +2885,272 @@ mod tests {
         let cause = capture_cause(&[long.as_str()]).expect("cause");
         assert_eq!(cause.chars().count(), CAUSE_MAX_CHARS + 1);
         assert!(cause.ends_with('…'));
+    }
+
+    #[test]
+    fn extract_llama_model_load_detail_handles_raw_prefixed_ansi_and_json_lines() {
+        assert_eq!(
+            extract_llama_model_load_detail(
+                "| 0.00.197.534 E llama_model_load: error loading model: error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'"
+            )
+            .as_deref(),
+            Some("error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'")
+        );
+        assert_eq!(
+            extract_llama_model_load_detail(
+                "llama_model_load: error loading model: unknown model architecture: 'qwen4exp'"
+            )
+            .as_deref(),
+            Some("unknown model architecture: 'qwen4exp'")
+        );
+        assert_eq!(
+            extract_llama_model_load_detail(
+                "\u{1b}[31m0.00.197.534 E llama_model_load: error loading model: unknown pre-tokenizer type: 'qwen4'\u{1b}[0m"
+            )
+            .as_deref(),
+            Some("unknown pre-tokenizer type: 'qwen4'")
+        );
+        assert_eq!(
+            extract_llama_model_load_detail(
+                r#"Error: Model load failed (HTTP 500): {"detail":"Failed to load model\n0.00.197.534 E llama_model_load: error loading model: error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'\n0.00.197.538 E llama_model_load_from_file_impl: failed to load model"}"#
+            )
+            .as_deref(),
+            Some("error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'")
+        );
+        assert_eq!(
+            extract_llama_model_load_detail(
+                r#"{"detail":"truncated\n0.00.197.534 E llama_model_load: error loading model: unknown model architecture: 'qwen4exp'\nnext"#
+            )
+            .as_deref(),
+            Some("unknown model architecture: 'qwen4exp'")
+        );
+        // Truncated JSON with multiple occurrences takes the latest.
+        assert_eq!(
+            extract_llama_model_load_detail(
+                r#"{"detail":"llama_model_load: error loading model: first\nllama_model_load: error loading model: second\nnext"#
+            )
+            .as_deref(),
+            Some("second")
+        );
+        // JSON-escaped ANSI sequences inside `"detail"` are stripped.
+        assert_eq!(
+            extract_llama_model_load_detail(
+                r#"{"detail":"x\n\u001b[31m0.00.197.534 E llama_model_load: error loading model: unknown pre-tokenizer type: 'qwen4'\u001b[0m\ny"}"#
+            )
+            .as_deref(),
+            Some("unknown pre-tokenizer type: 'qwen4'")
+        );
+        // Log prefix containing `{` and trailing text after `}` still parse JSON cleanly.
+        assert_eq!(
+            extract_llama_model_load_detail(
+                r#"{worker=1} Error (HTTP 500): {"detail":"0.00.197.534 E llama_model_load: error loading model: unknown model architecture: 'qwen4exp'"} trailing"#
+            )
+            .as_deref(),
+            Some("unknown model architecture: 'qwen4exp'")
+        );
+        // Plain Windows paths containing `\n` / `\r` are not truncated.
+        assert_eq!(
+            extract_llama_model_load_detail(
+                r"llama_model_load: error loading model: failed to open GGUF file 'C:\Users\nick\repos\model.gguf'"
+            )
+            .as_deref(),
+            Some(r"failed to open GGUF file 'C:\Users\nick\repos\model.gguf'")
+        );
+        for non_match in [
+            "| 0.00.197.538 E llama_model_load_from_file_impl: failed to load model",
+            "| 0.00.171.499 I llama_model_loader: - type q8_0: 235 tensors",
+            "llama_model_load: error loading model:   ",
+            r#"{"detail":"llama_model_load: error loading model:   "}"#,
+            "INFO: ready",
+        ] {
+            assert_eq!(
+                extract_llama_model_load_detail(non_match),
+                None,
+                "should not match: {non_match}"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_records_llama_model_load_despite_earlier_python_traceback() {
+        let mut capture = OutputCapture::default();
+        for line in [
+            "Traceback (most recent call last):",
+            "ModuleNotFoundError: No module named 'flash_attn'",
+            "| RuntimeError: llama-server failed to start.",
+            "| 0.00.197.534 E llama_model_load: error loading model: error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'",
+            "| 0.00.197.538 E llama_model_load_from_file_impl: failed to load model",
+        ] {
+            capture.push(line.to_string());
+        }
+        assert_eq!(
+            capture.llama_load_error.as_deref(),
+            Some("error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'")
+        );
+    }
+
+    #[test]
+    fn is_outdated_llama_cpp_error_matches_compatibility_failures_only() {
+        for detail in [
+            "error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'",
+            "unknown model architecture: 'qwen4exp'",
+            "error loading model vocabulary: unknown tokenizer type: 'foo'",
+            "unknown model type: 'bar'",
+            "unsupported gguf version: 4",
+        ] {
+            assert!(
+                is_outdated_llama_cpp_error(detail),
+                "expected compatibility error: {detail}"
+            );
+        }
+        for detail in [
+            "done_getting_tensors: wrong number of tensors",
+            "failed to open GGUF file '/tmp/missing.gguf'",
+            "failed to allocate Metal buffer",
+        ] {
+            assert!(
+                !is_outdated_llama_cpp_error(detail),
+                "unexpected compatibility match: {detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_startup_failure_avoids_double_wrap_and_preserves_aborts() {
+        let err = format_startup_failure(
+            REPO,
+            Error::Internal("unsloth server exited during startup".into()),
+            TailSnapshot {
+                cause: None,
+                llama_load_error: None,
+                tail: "boom".into(),
+            },
+            false,
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("internal error: unsloth server exited"),
+            "got: {msg}"
+        );
+        assert!(
+            !msg.contains("internal error: internal error:"),
+            "must not double-wrap internal error: {msg}"
+        );
+
+        let inv = format_startup_failure(
+            REPO,
+            Error::InvalidInput("cannot resolve home directory".into()),
+            TailSnapshot {
+                cause: None,
+                llama_load_error: None,
+                tail: "some output".into(),
+            },
+            false,
+        );
+        assert!(matches!(inv, Error::InvalidInput(_)), "got: {inv:?}");
+
+        let shutdown = format_startup_failure(
+            REPO,
+            shutting_down_error(),
+            TailSnapshot {
+                cause: None,
+                llama_load_error: Some("unknown pre-tokenizer type: 'qwen4'".into()),
+                tail: "bye".into(),
+            },
+            true,
+        );
+        assert!(
+            is_shutting_down_abort(&shutdown),
+            "shutdown abort must remain recognizable: {shutdown:?}"
+        );
+
+        let stopped = format_startup_failure(
+            REPO,
+            stop_requested_error(),
+            TailSnapshot {
+                cause: None,
+                llama_load_error: Some("unknown pre-tokenizer type: 'qwen4'".into()),
+                tail: "bye".into(),
+            },
+            false,
+        );
+        assert!(
+            matches!(stopped, Error::Internal(_)),
+            "explicit stop must not be rewritten into InvalidInput: {stopped:?}"
+        );
+
+        let other_llama = format_startup_failure(
+            REPO,
+            Error::Internal(
+                "unsloth start opencode --no-launch failed (exit status: 1): Model load cancelled"
+                    .into(),
+            ),
+            TailSnapshot {
+                cause: Some("ModuleNotFoundError: No module named 'flash_attn'".into()),
+                llama_load_error: Some("done_getting_tensors: wrong number of tensors".into()),
+                tail: "tail line".into(),
+            },
+            false,
+        );
+        assert!(matches!(other_llama, Error::Internal(_)));
+        let other_msg = other_llama.to_string();
+        assert!(
+            other_msg.contains(
+                "cause: llama_model_load: error loading model: done_getting_tensors: wrong number of tensors"
+            ),
+            "llama_model_load cause must win over earlier Python traceback: {other_msg}"
+        );
+        assert!(
+            !other_msg.contains("internal error: internal error:"),
+            "must not double-wrap: {other_msg}"
+        );
+
+        // Fallback scanning `err` text when server output captured nothing (empty tail).
+        let from_err_empty_tail = format_startup_failure(
+            REPO,
+            Error::Internal(
+                r#"unsloth start failed: {"detail":"0.00.197.534 E llama_model_load: error loading model: unknown pre-tokenizer type: 'qwen4' (token sk-secret123)"}"#
+                    .into(),
+            ),
+            TailSnapshot {
+                cause: None,
+                llama_load_error: None,
+                tail: String::new(),
+            },
+            false,
+        );
+        assert!(matches!(from_err_empty_tail, Error::InvalidInput(_)));
+        let err_msg = from_err_empty_tail.to_string();
+        assert!(
+            err_msg.contains("unknown pre-tokenizer type: 'qwen4'")
+                && err_msg.contains("https://unsloth.ai/install.sh")
+                && !err_msg.contains("server output tail:")
+                && !err_msg.contains("sk-secret123")
+                && err_msg.contains("sk-[redacted]"),
+            "fallback must extract, hint, and redact key material: {err_msg}"
+        );
+
+        // Fallback scanning `err` text with non-empty tail attaches tail too.
+        let from_err_with_tail = format_startup_failure(
+            REPO,
+            Error::Internal(
+                "unsloth start failed: llama_model_load: error loading model: unknown model architecture: 'qwen4exp'"
+                    .into(),
+            ),
+            TailSnapshot {
+                cause: None,
+                llama_load_error: None,
+                tail: "some server line".into(),
+            },
+            false,
+        );
+        assert!(matches!(from_err_with_tail, Error::InvalidInput(_)));
+        let err_tail_msg = from_err_with_tail.to_string();
+        assert!(
+            err_tail_msg.contains("unknown model architecture: 'qwen4exp'")
+                && err_tail_msg.contains("server output tail:\nsome server line"),
+            "got: {err_tail_msg}"
+        );
     }
 
     #[test]
@@ -2442,6 +3424,274 @@ mod tests {
             p,
             PathBuf::from("/home/u/.unsloth/studio/auth/agents/opencode/opencode.json")
         );
+    }
+
+    #[test]
+    fn format_bytes_and_rate_units() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1024), "1 KB");
+        assert_eq!(format_bytes(50 * 1024 * 1024), "50.0 MB");
+        assert_eq!(format_bytes(21 * GIB + 400 * 1024 * 1024), "21.4 GB");
+        assert_eq!(
+            format_rate(48.2 * 1024.0 * 1024.0).as_deref(),
+            Some("48.2 MB/s")
+        );
+        assert_eq!(format_rate(0.0), None);
+        assert_eq!(format_rate(-1.0), None);
+        assert_eq!(format_rate(f64::NAN), None);
+        assert_eq!(format_rate(f64::INFINITY), None);
+    }
+
+    #[test]
+    fn download_progress_tracker_ignores_already_cached_models() {
+        let mut tracker = DownloadProgressTracker::new(REPO.to_string(), Some(16 * GIB));
+        let t0 = Instant::now();
+        assert_eq!(
+            tracker.record(
+                &DownloadProgressReading {
+                    downloaded_bytes: 0,
+                    completed_bytes: 0,
+                    expected_bytes: 16 * GIB,
+                    progress: 0.0,
+                    complete_on_disk: false,
+                },
+                t0,
+            ),
+            None
+        );
+        // Cached snapshot with no incomplete bytes must not show as a download.
+        assert_eq!(
+            tracker.record(
+                &DownloadProgressReading {
+                    downloaded_bytes: 16 * GIB,
+                    completed_bytes: 16 * GIB,
+                    expected_bytes: 16 * GIB,
+                    progress: 0.99,
+                    complete_on_disk: false,
+                },
+                t0 + Duration::from_secs(2),
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.record(
+                &DownloadProgressReading {
+                    downloaded_bytes: 16 * GIB,
+                    completed_bytes: 16 * GIB,
+                    expected_bytes: 16 * GIB,
+                    progress: 1.0,
+                    complete_on_disk: true,
+                },
+                t0 + Duration::from_secs(4),
+            ),
+            None
+        );
+        assert!(!tracker.saw_download());
+    }
+
+    #[test]
+    fn download_progress_tracker_reports_percent_total_rate_and_loading_transition() {
+        let total = 20 * GIB;
+        let mib = 1024 * 1024;
+        let mut tracker = DownloadProgressTracker::new(REPO.to_string(), Some(total));
+        let t0 = Instant::now();
+
+        // First active sample: percent + total size, no rate yet.
+        let m1 = tracker
+            .record(
+                &DownloadProgressReading {
+                    downloaded_bytes: 2 * GIB,
+                    completed_bytes: 0,
+                    expected_bytes: total,
+                    progress: 0.10,
+                    complete_on_disk: false,
+                },
+                t0,
+            )
+            .expect("first active reading emits");
+        assert_eq!(m1, format!("Downloading model {REPO}… 10% of 20.0 GB"));
+
+        // 2s later, +100 MiB -> 50.0 MB/s.
+        let m2 = tracker
+            .record(
+                &DownloadProgressReading {
+                    downloaded_bytes: 2 * GIB + 100 * mib,
+                    completed_bytes: 0,
+                    expected_bytes: total,
+                    progress: 0.105,
+                    complete_on_disk: false,
+                },
+                t0 + Duration::from_secs(2),
+            )
+            .expect("second active reading emits with rate");
+        assert_eq!(
+            m2,
+            format!("Downloading model {REPO}… 10% of 20.0 GB (50.0 MB/s)")
+        );
+
+        // Brief gap between multi-part shards (completed == downloaded < expected)
+        // must not prematurely announce "Loading model…".
+        assert_eq!(
+            tracker.record(
+                &DownloadProgressReading {
+                    downloaded_bytes: 10 * GIB,
+                    completed_bytes: 10 * GIB,
+                    expected_bytes: total,
+                    progress: 0.50,
+                    complete_on_disk: false,
+                },
+                t0 + Duration::from_secs(4),
+            ),
+            None
+        );
+
+        // Download restart resets rate window instead of underflowing.
+        let m_restart = tracker
+            .record(
+                &DownloadProgressReading {
+                    downloaded_bytes: GIB,
+                    completed_bytes: 0,
+                    expected_bytes: total,
+                    progress: 0.05,
+                    complete_on_disk: false,
+                },
+                t0 + Duration::from_secs(6),
+            )
+            .expect("restarted download emits without rate");
+        assert_eq!(
+            m_restart,
+            format!("Downloading model {REPO}… 5% of 20.0 GB")
+        );
+
+        // Download finishes: transitions once to "Loading model…".
+        let m_done = tracker
+            .record(
+                &DownloadProgressReading {
+                    downloaded_bytes: total,
+                    completed_bytes: total,
+                    expected_bytes: total,
+                    progress: 1.0,
+                    complete_on_disk: true,
+                },
+                t0 + Duration::from_secs(10),
+            )
+            .expect("completion emits loading");
+        assert_eq!(m_done, format!("Loading model {REPO}…"));
+        assert_eq!(
+            tracker.record(
+                &DownloadProgressReading {
+                    downloaded_bytes: total,
+                    completed_bytes: total,
+                    expected_bytes: total,
+                    progress: 1.0,
+                    complete_on_disk: true,
+                },
+                t0 + Duration::from_secs(12),
+            ),
+            None,
+            "loading transition only announced once"
+        );
+    }
+
+    #[test]
+    fn download_progress_tracker_handles_unknown_total_size() {
+        let mib = 1024 * 1024;
+        let mut tracker = DownloadProgressTracker::new(REPO.to_string(), None);
+        let t0 = Instant::now();
+        let m1 = tracker
+            .record(
+                &DownloadProgressReading {
+                    downloaded_bytes: 50 * mib,
+                    completed_bytes: 0,
+                    expected_bytes: 0,
+                    progress: 0.0,
+                    complete_on_disk: false,
+                },
+                t0,
+            )
+            .expect("first sample");
+        assert_eq!(m1, format!("Downloading model {REPO}…"));
+
+        let m2 = tracker
+            .record(
+                &DownloadProgressReading {
+                    downloaded_bytes: 150 * mib,
+                    completed_bytes: 0,
+                    expected_bytes: 0,
+                    progress: 0.0,
+                    complete_on_disk: false,
+                },
+                t0 + Duration::from_secs(2),
+            )
+            .expect("second sample with rate");
+        assert_eq!(m2, format!("Downloading model {REPO}… (50.0 MB/s)"));
+    }
+
+    #[test]
+    fn parse_cli_download_progress_line_parses_unsloth_formats() {
+        let parsed = parse_cli_download_progress_line(
+            "\u{1b}[32mDownloading model [=====>..................]  25% 4.2 GiB / 16.7 GiB | 42.1 MiB/s | ETA 5m 02s\u{1b}[0m",
+        )
+        .expect("bar line parses");
+        assert_eq!(
+            parsed,
+            CliDownloadProgress {
+                percent: Some(25),
+                total_size: Some("16.7 GB".to_string()),
+                rate: Some("42.1 MB/s".to_string()),
+            }
+        );
+
+        let no_rate = parse_cli_download_progress_line(
+            "Downloading model [========================] 100% 16.7 GiB / 16.7 GiB",
+        )
+        .expect("bar line without rate parses");
+        assert_eq!(
+            no_rate,
+            CliDownloadProgress {
+                percent: Some(100),
+                total_size: Some("16.7 GB".to_string()),
+                rate: None,
+            }
+        );
+
+        let unknown_total =
+            parse_cli_download_progress_line("Downloading model: 4.2 GiB | 42.1 MiB/s")
+                .expect("colon line parses");
+        assert_eq!(
+            unknown_total,
+            CliDownloadProgress {
+                percent: None,
+                total_size: None,
+                rate: Some("42.1 MB/s".to_string()),
+            }
+        );
+
+        assert_eq!(parse_cli_download_progress_line("Loading model: foo"), None);
+        assert_eq!(parse_cli_download_progress_line("Downloading model"), None);
+    }
+
+    #[test]
+    fn parse_start_api_key_line_extracts_valid_keys_only() {
+        assert_eq!(
+            parse_start_api_key_line("UNSLOTH_START_API_KEY: sk-unsloth-abc123").as_deref(),
+            Some("sk-unsloth-abc123")
+        );
+        assert_eq!(
+            parse_start_api_key_line("\u{1b}[0mUNSLOTH_START_API_KEY: sk-unsloth-xyz\r\n")
+                .as_deref(),
+            Some("sk-unsloth-xyz")
+        );
+        assert_eq!(
+            parse_start_api_key_line("UNSLOTH_START_API_KEY: not-a-key"),
+            None
+        );
+        assert_eq!(
+            parse_start_api_key_line("UNSLOTH_START_API_KEY: sk-a sk-b"),
+            None
+        );
+        assert_eq!(parse_start_api_key_line("API Key: sk-unsloth-abc"), None);
     }
 
     // --- lifecycle (stub binary + loopback stub server; unix-only: the stub
@@ -3233,6 +4483,117 @@ mod tests {
             assert!(
                 !tail.contains("PermissionError"),
                 "the root cause really fell out of the tail: {msg}"
+            );
+            assert!(
+                !msg.contains("internal error: internal error:"),
+                "must not double-wrap internal error: {msg}"
+            );
+        }
+
+        #[tokio::test]
+        async fn outdated_llama_server_surfaces_invalid_input_with_update_hint() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let port = spawn_stub_http("unused").await;
+            let ready = dir.path().join("logged");
+            let script_path = dir.path().join("unsloth");
+            let script = format!(
+                r#"#!/bin/sh
+case "$1" in
+  run)
+    echo "| RuntimeError: llama-server failed to start. Check that the GGUF file is valid and you have enough memory." >&2
+    echo "| 0.00.197.534 E llama_model_load: error loading model: error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'" >&2
+    echo "| 0.00.197.538 E llama_model_load_from_file_impl: failed to load model" >&2
+    touch '{ready}'
+    exec sleep 300
+    ;;
+  start)
+    while [ ! -f '{ready}' ]; do sleep 0.01; done
+    echo "Model load failed: Model load cancelled" >&2
+    exit 1
+    ;;
+esac
+"#,
+                ready = ready.display()
+            );
+            std::fs::write(&script_path, script).expect("write stub");
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub");
+
+            let mgr = UnslothServerManager::with_config(test_config(
+                script_path,
+                dir.path().to_path_buf(),
+                port,
+            ));
+            let err = mgr
+                .ensure_endpoint("unsloth/Qwen4-35B-A3B-GGUF", None, 0, &|_, _| {})
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput(_)),
+                "outdated llama-server must surface as InvalidInput so it survives domain_to_rpc, got: {err:?}"
+            );
+            let msg = err.to_string();
+            let (headline, _) = msg
+                .split_once("server output tail:")
+                .expect("tail attached");
+            assert!(
+                headline.contains("unsloth/Qwen4-35B-A3B-GGUF")
+                    && headline.contains("unknown pre-tokenizer type: 'qwen4'")
+                    && headline.contains("https://unsloth.ai/install.sh"),
+                "headline must name model, llama_model_load detail, and update command: {msg}"
+            );
+            assert!(
+                !headline.contains("Model load cancelled"),
+                "secondary cancellation must not headline the error: {msg}"
+            );
+            assert!(
+                !msg.contains("internal error: internal error:"),
+                "must not double-wrap internal error: {msg}"
+            );
+        }
+
+        #[tokio::test]
+        async fn non_compatibility_llama_model_load_error_surfaces_as_cause_without_double_wrap() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let binary = write_stub_binary(
+                dir.path(),
+                dir.path(),
+                1,
+                Some(
+                    r#"echo "| 0.00.197.534 E llama_model_load: error loading model: done_getting_tensors: wrong number of tensors" >&2; i=0; while [ $i -lt 50 ]; do echo "noise $i" >&2; i=$((i+1)); done; exit 1"#,
+                ),
+            );
+            let mgr =
+                UnslothServerManager::with_config(test_config(binary, dir.path().to_path_buf(), 1));
+            let err = mgr
+                .ensure_endpoint(REPO, None, 0, &|_, _| {})
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Internal(_)),
+                "non-compatibility load error stays Internal, got: {err:?}"
+            );
+            let msg = err.to_string();
+            let (headline, tail) = msg
+                .split_once("server output tail:")
+                .expect("tail attached");
+            assert!(
+                headline.contains(
+                    "cause: llama_model_load: error loading model: done_getting_tensors: wrong number of tensors"
+                ),
+                "llama_model_load cause must be in headline: {msg}"
+            );
+            assert!(
+                !tail.contains("wrong number of tensors"),
+                "cause fell out of the retained tail: {msg}"
+            );
+            assert!(
+                !headline.contains("https://unsloth.ai/install.sh"),
+                "non-compatibility error must not suggest updating Unsloth: {msg}"
+            );
+            assert!(
+                !msg.contains("internal error: internal error:"),
+                "must not double-wrap internal error: {msg}"
             );
         }
 
@@ -4098,6 +5459,441 @@ mod tests {
                 Some(200),
                 "occupant must survive daemon shutdown"
             );
+        }
+
+        // --- live download progress polling ---
+
+        #[tokio::test]
+        async fn download_progress_polled_over_http_during_mint_with_fallback_and_key_redaction() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let release_mint = dir.path().join("release-mint");
+            let release_mint_http = release_mint.clone();
+
+            // Loopback Studio stub:
+            // - /v1/models: 401 unauth, 200 with minted key
+            // - /api/hub/gguf-download-progress: 404 (forces fallback to /api/models)
+            // - /api/models/gguf-download-progress: requires early key; serves active
+            //   download readings, then completion, and releases the mint stub.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().unwrap().port();
+            let poll_count = Arc::new(AtomicUsize::new(0));
+            let poll_count_http = poll_count.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let polls = poll_count_http.clone();
+                    let release = release_mint_http.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let first_line = req.lines().next().unwrap_or("");
+                        let resp = if first_line.contains("/api/hub/gguf-download-progress") {
+                            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".to_string()
+                        } else if first_line.contains("/api/models/gguf-download-progress") {
+                            if req.contains("Bearer sk-early-secret-key") {
+                                let step = polls.fetch_add(1, Ordering::SeqCst);
+                                let body = if step == 0 {
+                                    format!(
+                                        r#"{{"downloaded_bytes":{},"completed_bytes":0,"expected_bytes":{},"progress":0.42,"complete_on_disk":false}}"#,
+                                        8 * GIB,
+                                        20 * GIB,
+                                    )
+                                } else {
+                                    let _ = std::fs::write(&release, b"done");
+                                    format!(
+                                        r#"{{"downloaded_bytes":{},"completed_bytes":{},"expected_bytes":{},"progress":1.0,"complete_on_disk":true}}"#,
+                                        20 * GIB,
+                                        20 * GIB,
+                                        20 * GIB,
+                                    )
+                                };
+                                format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            } else {
+                                "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n".to_string()
+                            }
+                        } else if req.contains("Bearer sk-unsloth-test-key") {
+                            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}".to_string()
+                        } else {
+                            "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n".to_string()
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let cfg_dir = dir.path().join(".unsloth/studio/auth/agents/opencode");
+            let config_body = GENERATED_CONFIG_FIXTURE
+                .replace("127.0.0.1:8888", &format!("127.0.0.1:{port}"))
+                .replace('\'', "");
+            let binary_path = dir.path().join("unsloth");
+            let script = format!(
+                "#!/bin/sh\ncase \"$1\" in\n  run)\n    if [ \"${START_API_KEY_MARKER_ENV}\" = \"1\" ]; then\n      echo \"{START_API_KEY_PREFIX}sk-early-secret-key\"\n    fi\n    sleep 300\n    ;;\n  start)\n    while [ ! -e '{release}' ]; do sleep 0.02; done\n    mkdir -p '{cfg}' && cat > '{cfg}/opencode.json' <<'EOF'\n{config_body}\nEOF\n    ;;\nesac\n",
+                release = release_mint.display(),
+                cfg = cfg_dir.display(),
+            );
+            std::fs::write(&binary_path, script).expect("write stub");
+            std::fs::set_permissions(&binary_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+
+            let mgr = UnslothServerManager::with_config(test_config(
+                binary_path,
+                dir.path().to_path_buf(),
+                port,
+            ));
+
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let m2 = messages.clone();
+            mgr.ensure_endpoint(REPO, None, 0, &move |_, m| {
+                m2.lock().unwrap().push(m);
+            })
+            .await
+            .expect("startup completes");
+
+            let msgs = messages.lock().unwrap().clone();
+            assert!(
+                msgs.iter()
+                    .any(|m| m == &format!("Downloading model {REPO}… 42% of 20.0 GB")),
+                "expected HTTP download progress message, got: {msgs:?}"
+            );
+            assert!(
+                msgs.iter().any(|m| m == &format!("Loading model {REPO}…")),
+                "expected loading transition after download completed, got: {msgs:?}"
+            );
+
+            // Early API key must never be retained unredacted in OutputCapture.
+            let tail_snapshot: Vec<String> = {
+                let state = mgr.state.lock().await;
+                let server = state.as_ref().expect("server live");
+                let lines = server
+                    .output_tail
+                    .lock()
+                    .unwrap()
+                    .tail
+                    .iter()
+                    .cloned()
+                    .collect();
+                lines
+            };
+            assert!(
+                tail_snapshot
+                    .iter()
+                    .all(|line| !line.contains("sk-early-secret-key")),
+                "early API key must be redacted before entering OutputCapture: {tail_snapshot:?}"
+            );
+
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn download_progress_falls_back_to_mint_stdout_without_early_api_key() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let release_mint = dir.path().join("release-mint");
+            let port = spawn_stub_http("sk-unsloth-test-key").await;
+            let cfg_dir = dir.path().join(".unsloth/studio/auth/agents/opencode");
+            let config_body = GENERATED_CONFIG_FIXTURE
+                .replace("127.0.0.1:8888", &format!("127.0.0.1:{port}"))
+                .replace('\'', "");
+            let binary_path = dir.path().join("unsloth");
+            // `run` emits no early key (older CLI); `start` prints a CLI progress
+            // line and waits for the test callback to observe it before finishing.
+            let script = format!(
+                "#!/bin/sh\ncase \"$1\" in\n  run) sleep 300 ;;\n  start)\n    echo 'Downloading model [=====>..................]  25% 4.2 GiB / 16.7 GiB | 42.1 MiB/s | ETA 5m 02s'\n    while [ ! -e '{release}' ]; do sleep 0.02; done\n    mkdir -p '{cfg}' && cat > '{cfg}/opencode.json' <<'EOF'\n{config_body}\nEOF\n    ;;\nesac\n",
+                release = release_mint.display(),
+                cfg = cfg_dir.display(),
+            );
+            std::fs::write(&binary_path, script).expect("write stub");
+            std::fs::set_permissions(&binary_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+
+            let mgr = UnslothServerManager::with_config(test_config(
+                binary_path,
+                dir.path().to_path_buf(),
+                port,
+            ));
+
+            let expected_msg = format!("Downloading model {REPO}… 25% of 16.7 GB (42.1 MB/s)");
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let m2 = messages.clone();
+            let release_on_msg = release_mint.clone();
+            let expected_on_msg = expected_msg.clone();
+            mgr.ensure_endpoint(REPO, None, 0, &move |_, m| {
+                if m == expected_on_msg {
+                    let _ = std::fs::write(&release_on_msg, b"done");
+                }
+                m2.lock().unwrap().push(m);
+            })
+            .await
+            .expect("startup completes");
+
+            let msgs = messages.lock().unwrap().clone();
+            assert!(
+                msgs.iter().any(|m| m == &expected_msg),
+                "expected stdout fallback progress message, got: {msgs:?}"
+            );
+
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn download_progress_polled_during_phase_3_loading_with_minted_key() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().unwrap().port();
+            let progress_seen = Arc::new(AtomicUsize::new(0));
+            let progress_seen_http = progress_seen.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let seen = progress_seen_http.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let first_line = req.lines().next().unwrap_or("");
+                        let resp = if first_line.contains("/api/hub/gguf-download-progress")
+                            && req.contains("Bearer sk-unsloth-test-key")
+                        {
+                            seen.fetch_add(1, Ordering::SeqCst);
+                            let body = format!(
+                                r#"{{"downloaded_bytes":{},"completed_bytes":0,"expected_bytes":{},"progress":0.73,"complete_on_disk":false}}"#,
+                                14 * GIB,
+                                20 * GIB,
+                            );
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else if req.contains("Bearer sk-unsloth-test-key")
+                            && seen.load(Ordering::SeqCst) > 0
+                        {
+                            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}".to_string()
+                        } else {
+                            "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n".to_string()
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let binary = write_stub_binary(dir.path(), dir.path(), port, None);
+            let mgr = UnslothServerManager::with_config(test_config(
+                binary,
+                dir.path().to_path_buf(),
+                port,
+            ));
+
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let m2 = messages.clone();
+            mgr.ensure_endpoint(REPO, None, 0, &move |_, m| {
+                m2.lock().unwrap().push(m);
+            })
+            .await
+            .expect("startup completes");
+
+            let msgs = messages.lock().unwrap().clone();
+            assert!(
+                msgs.iter()
+                    .any(|m| m == &format!("Downloading model {REPO}… 73% of 20.0 GB")),
+                "expected phase-3 HTTP progress message, got: {msgs:?}"
+            );
+
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn cli_fallback_transitions_to_loading_in_phase_3_when_progress_api_is_absent() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let release_mint = dir.path().join("release-mint");
+            let ready_flag = dir.path().join("model-ready");
+            let ready_flag_http = ready_flag.clone();
+
+            // Progress endpoints return 404 (older server without progress API),
+            // and /v1/models stays 401 until the test observes the Loading transition.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let ready = ready_flag_http.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let first_line = req.lines().next().unwrap_or("");
+                        let resp = if first_line.contains("download-progress") {
+                            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"
+                        } else if req.contains("Bearer sk-unsloth-test-key") && ready.exists() {
+                            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}"
+                        } else {
+                            "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n"
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let cfg_dir = dir.path().join(".unsloth/studio/auth/agents/opencode");
+            let config_body = GENERATED_CONFIG_FIXTURE
+                .replace("127.0.0.1:8888", &format!("127.0.0.1:{port}"))
+                .replace('\'', "");
+            let binary_path = dir.path().join("unsloth");
+            let script = format!(
+                "#!/bin/sh\ncase \"$1\" in\n  run) sleep 300 ;;\n  start)\n    echo 'Downloading model [=========>..............]  40% 8.0 GiB / 20.0 GiB | 50.0 MiB/s'\n    while [ ! -e '{release}' ]; do sleep 0.02; done\n    mkdir -p '{cfg}' && cat > '{cfg}/opencode.json' <<'EOF'\n{config_body}\nEOF\n    ;;\nesac\n",
+                release = release_mint.display(),
+                cfg = cfg_dir.display(),
+            );
+            std::fs::write(&binary_path, script).expect("write stub");
+            std::fs::set_permissions(&binary_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+
+            let mgr = UnslothServerManager::with_config(test_config(
+                binary_path,
+                dir.path().to_path_buf(),
+                port,
+            ));
+
+            let dl_msg = format!("Downloading model {REPO}… 40% of 20.0 GB (50.0 MB/s)");
+            let loading_msg = format!("Loading model {REPO}…");
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let m2 = messages.clone();
+            let release_cb = release_mint.clone();
+            let ready_cb = ready_flag.clone();
+            let dl_cb = dl_msg.clone();
+            let loading_cb = loading_msg.clone();
+            mgr.ensure_endpoint(REPO, None, 0, &move |_, m| {
+                if m == dl_cb {
+                    let _ = std::fs::write(&release_cb, b"done");
+                } else if m == loading_cb {
+                    let _ = std::fs::write(&ready_cb, b"ready");
+                }
+                m2.lock().unwrap().push(m);
+            })
+            .await
+            .expect("startup completes");
+
+            let msgs = messages.lock().unwrap().clone();
+            let dl_idx = msgs
+                .iter()
+                .position(|m| m == &dl_msg)
+                .expect("CLI download progress emitted");
+            let load_idx = msgs
+                .iter()
+                .position(|m| m == &loading_msg)
+                .expect("loading transition emitted in phase 3");
+            assert!(
+                load_idx > dl_idx,
+                "loading transition must follow CLI download progress: {msgs:?}"
+            );
+
+            mgr.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn early_key_401_does_not_disable_phase_3_http_progress_with_minted_key() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let release_mint = dir.path().join("release-mint");
+            let release_mint_http = release_mint.clone();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().unwrap().port();
+            let phase3_progress_seen = Arc::new(AtomicUsize::new(0));
+            let phase3_progress_http = phase3_progress_seen.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let release = release_mint_http.clone();
+                    let p3 = phase3_progress_http.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let first_line = req.lines().next().unwrap_or("");
+                        let resp = if first_line.contains("/api/hub/gguf-download-progress") {
+                            if req.contains("Bearer sk-rejected-early-key") {
+                                let _ = std::fs::write(&release, b"done");
+                                "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n".to_string()
+                            } else if req.contains("Bearer sk-unsloth-test-key") {
+                                p3.fetch_add(1, Ordering::SeqCst);
+                                let body = format!(
+                                    r#"{{"downloaded_bytes":{},"completed_bytes":0,"expected_bytes":{},"progress":0.61,"complete_on_disk":false}}"#,
+                                    12 * GIB,
+                                    20 * GIB,
+                                );
+                                format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            } else {
+                                "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n".to_string()
+                            }
+                        } else if req.contains("Bearer sk-unsloth-test-key")
+                            && p3.load(Ordering::SeqCst) > 0
+                        {
+                            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}".to_string()
+                        } else {
+                            "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n".to_string()
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let cfg_dir = dir.path().join(".unsloth/studio/auth/agents/opencode");
+            let config_body = GENERATED_CONFIG_FIXTURE
+                .replace("127.0.0.1:8888", &format!("127.0.0.1:{port}"))
+                .replace('\'', "");
+            let binary_path = dir.path().join("unsloth");
+            let script = format!(
+                "#!/bin/sh\ncase \"$1\" in\n  run)\n    echo \"{START_API_KEY_PREFIX}sk-rejected-early-key\"\n    sleep 300\n    ;;\n  start)\n    while [ ! -e '{release}' ]; do sleep 0.02; done\n    mkdir -p '{cfg}' && cat > '{cfg}/opencode.json' <<'EOF'\n{config_body}\nEOF\n    ;;\nesac\n",
+                release = release_mint.display(),
+                cfg = cfg_dir.display(),
+            );
+            std::fs::write(&binary_path, script).expect("write stub");
+            std::fs::set_permissions(&binary_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+
+            let mgr = UnslothServerManager::with_config(test_config(
+                binary_path,
+                dir.path().to_path_buf(),
+                port,
+            ));
+
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let m2 = messages.clone();
+            mgr.ensure_endpoint(REPO, None, 0, &move |_, m| {
+                m2.lock().unwrap().push(m);
+            })
+            .await
+            .expect("startup completes");
+
+            let msgs = messages.lock().unwrap().clone();
+            assert!(
+                msgs.iter()
+                    .any(|m| m == &format!("Downloading model {REPO}… 61% of 20.0 GB")),
+                "expected phase-3 HTTP progress after early-key 401, got: {msgs:?}"
+            );
+
+            mgr.shutdown().await;
         }
     }
 }

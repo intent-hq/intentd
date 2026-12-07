@@ -148,6 +148,10 @@ pub struct StubForge {
     /// before [`Self::get_user_gate`] is awaited, so a held call is
     /// still visible.
     pub get_user_calls: std::sync::atomic::AtomicU64,
+    /// While true, `get_user` fails as an unreachable forge (`Api`), which
+    /// the identity probe reads as an outage, not a missing connection.
+    /// Settable between calls.
+    pub get_user_unreachable: std::sync::atomic::AtomicBool,
     /// How many times `check_auth` was called (the unauthenticated
     /// refresh tests wait on the auth-gate probe, then assert no
     /// `get_user` followed).
@@ -288,6 +292,12 @@ impl SourceControl for StubForge {
         }
         if self.unauthenticated {
             return Err(ScError::Auth("Bad credentials".into()));
+        }
+        if self
+            .get_user_unreachable
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(ScError::Api("connection refused".into()));
         }
         Ok(UserIdentity {
             login: "octocat".into(),

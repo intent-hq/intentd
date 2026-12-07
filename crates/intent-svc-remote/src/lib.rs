@@ -32,7 +32,7 @@
 //! the model is told about remote placement only while a machine is
 //! exposed to this backend. In node mode no connector ever starts.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use intent_core::{Error, Result};
@@ -62,6 +62,7 @@ mod home_state;
 mod homes;
 mod inbound;
 mod launch;
+mod local_runner;
 mod lease {
     pub(crate) use intent_node_connections::lease::*;
 }
@@ -126,6 +127,9 @@ pub struct RemoteFeature {
     background: Background,
     /// The workspaces whose home move runs on this backend.
     pub(crate) home_moves: home_move::Running,
+    /// The second intentd on this computer that gives isolated agents their
+    /// own checkout (nodes.md "Local runners").
+    pub(crate) local_runner: local_runner::LocalRunner,
 }
 
 /// [`RemoteFeature::background_tasks`]: how many tasks
@@ -343,6 +347,7 @@ impl RemoteFeature {
     /// down instead of kept. Returns how many were shut down.
     pub fn close_links(&self) -> usize {
         self.closed.0.send_replace(true);
+        self.local_runner.stop();
         let mut closed = 0;
         for node in self.connections.0.all() {
             if let Some(node) = self.connections.0.take(&node.machine_id()) {
@@ -598,6 +603,14 @@ pub trait RemoteServicesExt {
     /// a running connector keeps the ownership it started with.
     fn use_leased_link_ownership(&self);
 
+    /// Keep this backend's local runner under `data_dir` (a regular daemon
+    /// only), and start the one already paired in the background.
+    fn configure_local_runner(&self, data_dir: &Path);
+
+    /// At daemon shutdown: ask the local runner to shut down too, so its
+    /// agents stop as this computer's own do.
+    fn stop_local_runner(&self);
+
     /// At daemon start: start the connector to every exposed machine that
     /// may still run this backend's agents, so it reconnects in the
     /// background and claims them. Returns the machines started.
@@ -611,6 +624,27 @@ impl RemoteServicesExt for Services {
     fn configure_remote_machines(&self, tailcat_bin: Option<PathBuf>) {
         if let Some(feature) = self.remote_feature() {
             *lock(&feature.tailcat_bin) = tailcat_bin;
+        }
+    }
+
+    fn configure_local_runner(&self, data_dir: &Path) {
+        let Some(feature) = self.remote_feature() else {
+            return;
+        };
+        feature.local_runner.configure(data_dir);
+        if feature.local_runner.paired().is_some() {
+            let svc = self.clone();
+            spawn_until_closed(self.clone(), async move {
+                if let Some(feature) = svc.remote_feature() {
+                    let _ = local_runner::ensure(feature, &svc).await;
+                }
+            });
+        }
+    }
+
+    fn stop_local_runner(&self) {
+        if let Some(feature) = self.remote_feature() {
+            feature.local_runner.stop();
         }
     }
 

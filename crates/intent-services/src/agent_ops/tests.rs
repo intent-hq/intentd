@@ -48367,6 +48367,7 @@ async fn batch_delegate_rejects_empty_and_mixed_addressing() {
                     reasoning_effort: None,
                     agent_instructions: Some("do it my way".into()),
                     placement: None,
+                    isolated: None,
                 })]),
                 ..Default::default()
             },
@@ -48433,6 +48434,7 @@ async fn batch_delegate_rejects_unknown_specialist_default_fast() {
                         reasoning_effort: None,
                         agent_instructions: None,
                         placement: None,
+                        isolated: None,
                     }),
                     BatchTaskEntry::Id(t2.clone()),
                 ]),
@@ -48886,6 +48888,7 @@ async fn batch_delegate_per_task_options_override_top_level_defaults() {
                         reasoning_effort: Some("high".into()),
                         agent_instructions: None,
                         placement: None,
+                        isolated: None,
                     }),
                 ]),
                 specialist: Some("developer".into()),
@@ -50722,6 +50725,7 @@ async fn wire_agent_delegate_rejects_compound_model_in_batch_tasks() {
                 reasoning_effort: None,
                 agent_instructions: None,
                 placement: None,
+                isolated: None,
             })]),
             ..Default::default()
         },

@@ -392,6 +392,15 @@ fn placement_arg(args: &Value) -> Result<Option<AgentPlacement>, String> {
     }
 }
 
+/// The optional `isolated` argument: a boolean; `null` reads as omitted.
+fn isolated_arg(args: &Value) -> Result<Option<bool>, String> {
+    match args.get("isolated") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(isolated)) => Ok(Some(*isolated)),
+        Some(other) => Err(format!("isolated must be true or false, got: {other}")),
+    }
+}
+
 /// `ws.agent.create` options (beside `name` and `message`).
 const CREATE_OPTIONS: &[&str] = &[
     "name",
@@ -407,6 +416,7 @@ const CREATE_OPTIONS: &[&str] = &[
     "messageMetadata",
     "topLevel",
     "placement",
+    "isolated",
 ];
 
 /// `ws.agent.delegate` options.
@@ -425,6 +435,7 @@ const DELEGATE_OPTIONS: &[&str] = &[
     "isolation",
     "force",
     "placement",
+    "isolated",
     "tasks",
     "greedy",
 ];
@@ -441,6 +452,7 @@ const WAKE_CREATE_OPTIONS: &[&str] = &[
     "metadata",
     "skipAutoCommit",
     "placement",
+    "isolated",
 ];
 
 /// Refuse a misplaced `placement` member or an unknown option, so a typo
@@ -573,6 +585,7 @@ async fn create(
         provider: opt_str(args, "provider"),
         reasoning_effort: opt_str(args, "reasoningEffort"),
         placement: placement_arg(args)?,
+        isolated: isolated_arg(args)?,
         ..AgentCreateExtra::default()
     };
     let created = api
@@ -815,6 +828,7 @@ async fn create_top_level(
         provider: opt_str(args, "provider"),
         reasoning_effort: opt_str(args, "reasoningEffort"),
         placement: placement_arg(args)?,
+        isolated: isolated_arg(args)?,
         ..AgentCreateExtra::default()
     };
     // `parent_agent_id: None` is the independence seam: the new agent is
@@ -901,7 +915,7 @@ async fn delegate(
                     Ok(entry) => entries.push(entry),
                     Err(_) => {
                         return Err(format!(
-                            "tasks entries must be task note id strings or {{ taskNoteId, specialist?, model?, provider?, reasoningEffort?, placement? }} objects, got: {v}"
+                            "tasks entries must be task note id strings or {{ taskNoteId, specialist?, model?, provider?, reasoningEffort?, placement?, isolated? }} objects, got: {v}"
                         ));
                     }
                 }
@@ -925,6 +939,7 @@ async fn delegate(
         isolation: opt_str(args, "isolation"),
         force: opt_bool(args, "force"),
         placement: placement_arg(args)?,
+        isolated: isolated_arg(args)?,
         tasks,
         // Presence-sensitive: `greedy` is REMOVED and any supplied value
         // (even `null`) must reach the service layer for its rejection.

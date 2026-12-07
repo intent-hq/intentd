@@ -130,6 +130,21 @@ async fn status_then_stop_shuts_down_and_restarts_cleanly() {
         r["memoryBytes"].as_u64().unwrap() > 0,
         "memoryBytes > 0: {resp}"
     );
+    if matches!(std::env::consts::OS, "linux" | "macos") {
+        let load = r["loadAverage"]
+            .as_object()
+            .unwrap_or_else(|| panic!("loadAverage is object: {resp}"));
+        for field in ["one", "five", "fifteen"] {
+            let value = load
+                .get(field)
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| panic!("loadAverage.{field} is f64: {resp}"));
+            assert!(
+                value.is_finite() && value >= 0.0,
+                "loadAverage.{field} = {value}: {resp}"
+            );
+        }
+    }
     // Supervision probe (intent-hq/intent#3875): always present, and false
     // here — the daemon was spawned by the test harness, not a sitter.
     assert_eq!(r["updateSupported"], false, "updateSupported: {resp}");

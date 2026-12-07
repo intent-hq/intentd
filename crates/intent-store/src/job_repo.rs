@@ -290,6 +290,25 @@ impl Store {
         dispatch!(self, backend => backend.ensure_job(seed).await)
     }
 
+    /// Schedules the dead one-shot job of `seed`'s (`kind`, `key`) again:
+    /// its state goes back to scheduled, its attempt count to 0, and it is
+    /// due after `seed.first_delay`; its last error stays until the next
+    /// run records one. Any other row (scheduled, periodic) and a missing
+    /// row are left alone. Returns whether a dead row was revived. A runner
+    /// calls it before [`Store::ensure_job`] for a job that should get
+    /// fresh attempts on every start (`JobSpec::revive_dead`).
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidParams` for an empty kind or a delay over
+    /// [`JOB_DELAY_MAX`]; `Error::NotOwner` on a request handle or once
+    /// this process lost the tenant; `Error::TenantClosed`;
+    /// `Error::Internal` if the write fails.
+    pub async fn revive_dead_job(&self, seed: &JobSeed<'_>) -> Result<bool> {
+        validate_seed(seed)?;
+        dispatch!(self, backend => backend.revive_dead_job(seed).await)
+    }
+
     /// Up to `limit` scheduled jobs of `kinds` whose due time passed, the
     /// oldest due first. A read. A runner passes the kinds it has handlers
     /// for, so due rows nobody here runs (a retired kind, a newer release's
@@ -461,6 +480,25 @@ impl crate::SqliteStore {
                 return Err(shape_changed(seed));
             }
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn revive_dead_job(&self, seed: &JobSeed<'_>) -> Result<bool> {
+        let pool = self.write_pool().clone();
+        crate::with_write_txn_retry(|| async {
+            let revived = sqlx::query(
+                "UPDATE job SET state = 'scheduled', attempt = 0, due_at = ? \
+                 WHERE kind = ? AND job_key = ? AND state = 'dead' AND period_ms IS NULL",
+            )
+            .bind(now_ms().saturating_add(millis(seed.first_delay)))
+            .bind(seed.kind)
+            .bind(seed.key)
+            .execute(&pool)
+            .await
+            .map_err(internal("revive job"))?
+            .rows_affected();
+            Ok(revived > 0)
         })
         .await
     }

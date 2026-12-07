@@ -87,6 +87,14 @@ pub enum Error {
     #[error("invalid params: isolation \"cow\" was removed; per-agent copy-on-write sandboxes are retired and agents that are not placed on a remote machine work in the workspace checkout")]
     IsolationRemoved,
 
+    /// `isolated: true` came with an option that asks for a shared checkout
+    /// (`isolation`, `placement.target: "local"`, a shared
+    /// `placement.checkout`; nodes.md "Isolated sub-agents"). Raised before
+    /// any side effect. Surfaces as `-32602` with `error.data = { code:
+    /// "isolated-conflict" }`.
+    #[error("invalid params: isolated: true cannot be combined with {0}: an isolated agent always gets its own checkout")]
+    IsolatedConflict(&'static str),
+
     /// A `workspace.create { plainFolder: true }` request-shape rejection
     /// (§5.1 "Plain-folder workspaces"): a git-only option, a pr-kind
     /// context link, or a missing `repositoryPath`. Same `-32602` and message
@@ -1007,6 +1015,7 @@ impl Error {
             | Error::PlainFolderUnsupported { .. }
             | Error::ParentWorkspaceNotFound { .. }
             | Error::IsolationRemoved
+            | Error::IsolatedConflict(_)
             | Error::PlainFolderInvalidParams(_)
             | Error::PlainFolderPathRejected(_)
             | Error::SecretRequest { .. }

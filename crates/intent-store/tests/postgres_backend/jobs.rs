@@ -404,6 +404,134 @@ parity_test!(a_one_shot_job_is_deleted_or_dead, |store| {
     );
 });
 
+/// Runs one-shot job (`test.once`, `key`) once and records it dead.
+async fn kill_once(store: &Store, key: &str) {
+    let lease = store
+        .acquire_job_lease("test.once", key, TTL, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    store.start_job(&lease, HOUR).await.unwrap().unwrap();
+    store
+        .finish_job(
+            &lease,
+            JobResult::Dead {
+                error: "gave up".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    store.release_lease(lease).await.unwrap();
+}
+
+parity_test!(
+    a_reviving_seed_schedules_a_dead_one_shot_job_again,
+    |store| {
+        let seed = one_shot("test.once", "r", "{}");
+        assert!(
+            !store.revive_dead_job(&seed).await.unwrap(),
+            "no row: nothing to revive"
+        );
+        assert!(
+            store.job_status("test.once", "r").await.unwrap().is_none(),
+            "reviving creates no row"
+        );
+
+        store.ensure_job(&seed).await.unwrap();
+        let lease = store
+            .acquire_job_lease("test.once", "r", TTL, 2)
+            .await
+            .unwrap()
+            .unwrap();
+        store.start_job(&lease, HOUR).await.unwrap().unwrap();
+        assert!(
+            !store.revive_dead_job(&seed).await.unwrap(),
+            "a scheduled row is not revived"
+        );
+        let pending = store.job_status("test.once", "r").await.unwrap().unwrap();
+        assert_eq!(pending.state, JobState::Scheduled);
+        assert_eq!(pending.attempt, 1, "a pending row keeps its attempts");
+        assert_about(pending.due_in, HOUR, "a pending row keeps its due time");
+        store
+            .finish_job(
+                &lease,
+                JobResult::Dead {
+                    error: "gave up".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        store.release_lease(lease).await.unwrap();
+
+        assert!(store.revive_dead_job(&seed).await.unwrap());
+        let revived = store.job_status("test.once", "r").await.unwrap().unwrap();
+        assert_eq!(revived.state, JobState::Scheduled);
+        assert_eq!(revived.attempt, 0, "a revived job gets its attempts again");
+        assert_eq!(revived.due_in, Duration::ZERO, "due after the first delay");
+        assert_eq!(
+            revived.last_error.as_deref(),
+            Some("gave up"),
+            "the last error stays until the next run"
+        );
+        assert!(due_kinds(&store).await.contains(&"test.once".to_owned()));
+        let lease = store
+            .acquire_job_lease("test.once", "r", TTL, 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store
+                .start_job(&lease, HOUR)
+                .await
+                .unwrap()
+                .unwrap()
+                .attempt,
+            1,
+            "the revived run is its first attempt"
+        );
+        store
+            .finish_job(&lease, JobResult::Done { next: None })
+            .await
+            .unwrap();
+        store.release_lease(lease).await.unwrap();
+        assert!(store.job_status("test.once", "r").await.unwrap().is_none());
+
+        // The first delay applies to a revive as to a new row.
+        store
+            .ensure_job(&one_shot("test.once", "s", "{}"))
+            .await
+            .unwrap();
+        kill_once(&store, "s").await;
+        let delayed = JobSeed {
+            first_delay: HOUR,
+            ..one_shot("test.once", "s", "{}")
+        };
+        assert!(store.revive_dead_job(&delayed).await.unwrap());
+        assert_about(
+            store
+                .job_status("test.once", "s")
+                .await
+                .unwrap()
+                .unwrap()
+                .due_in,
+            HOUR,
+            "a revived job is due after its first delay",
+        );
+
+        store
+            .ensure_job(&periodic("test.a", Duration::ZERO))
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .revive_dead_job(&periodic("test.a", Duration::ZERO))
+                .await
+                .unwrap(),
+            "a periodic job is never dead"
+        );
+    }
+);
+
 parity_test!(the_tenant_cap_limits_live_job_leases, |store| {
     for kind in ["test.a", "test.b", "test.c"] {
         store
@@ -971,6 +1099,12 @@ async fn a_request_handle_writes_no_job_row() {
     ));
     assert!(matches!(
         request.acquire_job_lease("test.req", "", TTL, 2).await,
+        Err(Error::NotOwner(_))
+    ));
+    assert!(matches!(
+        request
+            .revive_dead_job(&one_shot("test.req", "", "{}"))
+            .await,
         Err(Error::NotOwner(_))
     ));
     let lease = owner

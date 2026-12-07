@@ -57,7 +57,7 @@ const BASELINE: &str = "3.9";
 const CANDIDATE: &str = intent_core::CURRENT_HARNESS_VERSION;
 /// The release the candidate replaces, reported for reference only. The gate
 /// stays on [`BASELINE`].
-const PREVIOUS: &str = "3.20";
+const PREVIOUS: &str = "3.21";
 /// The newest harness may carry at most this share of the baseline on the
 /// realistic fixture.
 const REALISTIC_MAX_RATIO: f64 = 0.5;
@@ -86,11 +86,12 @@ const REALISTIC_MAX_RATIO: f64 = 0.5;
 /// chars; intentd#3949), and the `setStatusMessage` `{ done? }` option and
 /// `workDone` result in the compact reference (+22 chars), and the
 /// workspace-lineage map entries and `details()` fields (+54 chars), and
-/// 3.20's "Link other agents" section in `common.md` (+373 chars). Revisit if
+/// 3.20's "Link other agents" section in `common.md` (+373 chars), and
+/// 3.22's isolated sub-agents sentence (+109 chars). Revisit if
 /// either CLI's native load can be confirmed: add it to `native_rules` and drop
 /// its row.
 const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] =
-    &[("droid", 59_183, 57_272), ("grok", 59_183, 57_272)];
+    &[("droid", 59_264, 57_338), ("grok", 59_264, 57_338)];
 
 /// Clean-fixture ceiling per provider: `(provider, top-level chars,
 /// sub-agent chars)`. Measured on harness 3.12: the 3.10 compact ws.*
@@ -106,22 +107,23 @@ const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] =
 /// `details()` fields (+54 chars; children read and message their parent),
 /// and 3.20's "Link other agents" section in `common.md` (+373 chars),
 /// and the `ws.app.question.{ask, list, dismiss}` map entry (+7 chars; agents
-/// list and withdraw their own pending questions).
+/// list and withdraw their own pending questions),
+/// and 3.22's isolated sub-agents sentence (+109 chars).
 /// Lower each row again as further cuts land.
 const CLEAN_CEILING: &[(&str, usize, usize)] = &[
-    ("auggie", 28_418, 26_492),
-    ("claude-code", 28_697, 26_771),
-    ("codex", 28_418, 26_492),
-    ("cortex", 28_418, 26_492),
-    ("opencode", 28_418, 26_492),
-    ("unsloth", 28_418, 26_492),
-    ("pi", 28_418, 26_492),
-    ("droid", 28_697, 26_771),
-    ("grok", 28_697, 26_771),
-    ("antigravity", 28_418, 26_492),
-    ("cursor", 28_646, 26_720),
-    ("dsh", 28_418, 26_492),
-    ("mock", 28_418, 26_492),
+    ("auggie", 28_527, 26_601),
+    ("claude-code", 28_806, 26_880),
+    ("codex", 28_527, 26_601),
+    ("cortex", 28_527, 26_601),
+    ("opencode", 28_527, 26_601),
+    ("unsloth", 28_527, 26_601),
+    ("pi", 28_527, 26_601),
+    ("droid", 28_806, 26_880),
+    ("grok", 28_806, 26_880),
+    ("antigravity", 28_527, 26_601),
+    ("cursor", 28_755, 26_829),
+    ("dsh", 28_527, 26_601),
+    ("mock", 28_527, 26_601),
 ];
 
 /// Where the fixtures' paths appear to live, so sizes do not depend on the

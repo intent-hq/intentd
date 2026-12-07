@@ -226,6 +226,14 @@ pub(crate) fn with_runtime_capabilities(
                 // `remoteMachines.setStrategy`: the walk may rank the
                 // list by load (`leastBusy`).
                 capabilities["machineStrategy"] = json!(1);
+                // `isolated: true` on create routes: never a shared
+                // checkout (nodes.md "Isolated sub-agents").
+                capabilities["isolatedPlacement"] = json!(1);
+                // A regular daemon gives "This computer" isolated
+                // checkouts through its local runner.
+                if daemon_mode == intent_core::settings_file::DaemonMode::Regular {
+                    capabilities["localRunners"] = json!(1);
+                }
                 // `agent.retrySetup`: a remote agent's failed setup runs
                 // again in its kept checkout (nodeProtocol 22).
                 capabilities["remoteSetupRetry"] = json!(1);

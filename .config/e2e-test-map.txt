@@ -205,6 +205,7 @@ crates/*/src/*.rs                                     intent-app::token_usage_sc
 crates/*/src/*.rs                                     intent-app::attachment_sweep_is_a_job
 crates/*/src/*.rs                                     intent-app::auto_archive_is_a_job
 crates/*/src/*.rs                                     intent-app::auto_retire_is_a_job
+crates/*/src/*.rs                                     intent-app::primary_identity_refresh_is_a_job
 crates/intentd/src/main.rs                            intentd-orchestrator::startup_parity
 crates/intent-app/src/lib.rs                          intentd-orchestrator::startup_parity
 crates/intent-app/src/tenant.rs                       intentd-orchestrator::startup_parity

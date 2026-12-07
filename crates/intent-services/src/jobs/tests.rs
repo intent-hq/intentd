@@ -12,7 +12,7 @@ use tokio::sync::{watch, Notify};
 
 use super::{
     jittered, job_retry_after, JobContext, JobFuture, JobHandler, JobLimits, JobNext, JobSpec,
-    DEFAULT_MAX_ATTEMPTS,
+    WantedFuture, DEFAULT_MAX_ATTEMPTS,
 };
 use crate::replica::ReplicaState;
 use crate::Services;
@@ -61,6 +61,8 @@ struct Probe {
     behavior: Behavior,
     /// The attempt each run saw.
     attempts: Arc<std::sync::Mutex<Vec<u32>>>,
+    /// What [`JobHandler::wanted`] answers.
+    wanted: bool,
 }
 
 impl Probe {
@@ -70,6 +72,17 @@ impl Probe {
             runs: Arc::default(),
             behavior,
             attempts: Arc::default(),
+            wanted: true,
+        })
+    }
+
+    fn unwanted(spec: JobSpec) -> Arc<Self> {
+        Arc::new(Self {
+            spec,
+            runs: Arc::default(),
+            behavior: Behavior::Succeed(JobNext::Period),
+            attempts: Arc::default(),
+            wanted: false,
         })
     }
 
@@ -89,6 +102,11 @@ impl Drop for DropFlag {
 impl JobHandler for Probe {
     fn spec(&self) -> JobSpec {
         self.spec.clone()
+    }
+
+    fn wanted(&self, _services: &Services) -> WantedFuture {
+        let wanted = self.wanted;
+        Box::pin(async move { wanted })
     }
 
     fn run(&self, ctx: JobContext) -> JobFuture {
@@ -855,4 +873,100 @@ async fn a_blocker_that_lapsed_during_the_pass_is_not_masked_by_a_longer_lease()
         ttl,
         "a lapse before the pass does not count",
     );
+}
+
+/// A handler that is not wanted when the runner starts gets no row and no
+/// run; the runner runs its other handlers.
+#[tokio::test]
+async fn a_handler_that_is_not_wanted_seeds_nothing() {
+    let (_dir, services) = services().await;
+    let skipped = Probe::unwanted(JobSpec::one_shot("test.unwanted", ""));
+    let other = Probe::new(
+        JobSpec::one_shot("test.wanted", ""),
+        Behavior::Succeed(JobNext::Period),
+    );
+    let runner = services
+        .spawn_job_runner(handlers(&[&skipped, &other]), fast())
+        .unwrap();
+    until("the wanted job's run", || other.runs() == 1).await;
+    // A few more passes: the unwanted kind is not seeded later either.
+    // timing-guard: several poll_max passes of the fast runner
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        services
+            .store()
+            .job_status("test.unwanted", "")
+            .await
+            .unwrap()
+            .is_none(),
+        "an unwanted job is not seeded"
+    );
+    assert_eq!(skipped.runs(), 0);
+    runner.abort();
+}
+
+/// A dead one-shot job whose spec revives it is scheduled again, with its
+/// attempts reset, when a runner starts again; without the revive it stays
+/// dead.
+#[tokio::test]
+async fn a_reviving_one_shot_job_runs_again_after_a_restart_while_dead() {
+    let (_dir, services) = services().await;
+    let reviving = Probe::new(
+        JobSpec::one_shot("test.revived", "")
+            .with_max_attempts(1)
+            .with_revive_dead(),
+        Behavior::Fail,
+    );
+    let staying = Probe::new(
+        JobSpec::one_shot("test.stays-dead", "").with_max_attempts(1),
+        Behavior::Fail,
+    );
+    let runner = services
+        .spawn_job_runner(handlers(&[&reviving, &staying]), fast())
+        .unwrap();
+    for kind in ["test.revived", "test.stays-dead"] {
+        until_status(services.store(), kind, "the job to die", |s| {
+            s.state == JobState::Dead
+        })
+        .await;
+    }
+    runner.abort();
+    let _ = runner.await;
+    assert_eq!((reviving.runs(), staying.runs()), (1, 1));
+
+    let runner = services
+        .spawn_job_runner(handlers(&[&reviving, &staying]), fast())
+        .unwrap();
+    until("the revived run", || reviving.runs() == 2).await;
+    let status = until_status(
+        services.store(),
+        "test.revived",
+        "the revived job to die again",
+        |s| s.state == JobState::Dead,
+    )
+    .await;
+    assert_eq!(status.attempt, 1, "the revive reset its attempts");
+    assert_eq!(
+        reviving.attempts.lock().unwrap().as_slice(),
+        [1, 1],
+        "each start's run is its first attempt"
+    );
+    // timing-guard: several poll_max passes of the fast runner
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        staying.runs(),
+        1,
+        "a dead job without the revive stays dead"
+    );
+    assert_eq!(
+        services
+            .store()
+            .job_status("test.stays-dead", "")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::Dead
+    );
+    runner.abort();
 }

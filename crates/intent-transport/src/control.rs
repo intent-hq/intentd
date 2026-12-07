@@ -82,6 +82,11 @@ pub struct SystemStatus {
     /// full core, so values may exceed 100 on multi-core hosts. The first
     /// sample after startup may legitimately read 0.
     pub cpu_percent: f32,
+    /// Host 1-, 5-, and 15-minute load averages from the background sampler.
+    /// `None` on platforms without load averages (Windows) or when the OS
+    /// returns invalid readings; presence-detected on the wire (omitted when
+    /// `None`, never null). Administrator-only.
+    pub load_average: Option<LoadAverage>,
     /// Resident memory of the daemon process, in bytes.
     pub memory_bytes: u64,
     /// Number of OS processes in the daemon's descendant tree — every agent
@@ -180,6 +185,24 @@ pub struct SystemStatus {
     /// when the cgroup box is not active, and the box's limit, usage and OOM
     /// kills. Presence-detected on the wire; administrator-only.
     pub workload_containment: Option<intent_core::workload::ContainmentStatus>,
+}
+
+/// Host 1-, 5-, and 15-minute load averages (`system.status.loadAverage`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoadAverage {
+    pub one: f64,
+    pub five: f64,
+    pub fifteen: f64,
+}
+
+impl LoadAverage {
+    /// Construct a validated load-average reading. Rejects non-finite or
+    /// negative components so malformed OS readings stay omitted on the wire.
+    #[must_use]
+    pub fn new(one: f64, five: f64, fifteen: f64) -> Option<Self> {
+        let valid = |v: f64| v.is_finite() && v >= 0.0;
+        (valid(one) && valid(five) && valid(fifteen)).then_some(Self { one, five, fifteen })
+    }
 }
 
 /// `system.status.remoteLinks`: the daemons linked to this one right now.
@@ -546,6 +569,19 @@ pub(crate) fn status_json(status: &SystemStatus, is_local: bool) -> Value {
     }
     if let Some(hardware_model) = &status.hardware_model {
         host.insert("hardwareModel".into(), hardware_model.clone().into());
+    }
+    if let Some(load) = status
+        .load_average
+        .and_then(|l| LoadAverage::new(l.one, l.five, l.fifteen))
+    {
+        obj.insert(
+            "loadAverage".into(),
+            json!({
+                "one": load.one,
+                "five": load.five,
+                "fifteen": load.fifteen,
+            }),
+        );
     }
     if let Some(tc) = &status.tc_address {
         obj.insert("tcAddress".into(), tc.clone().into());

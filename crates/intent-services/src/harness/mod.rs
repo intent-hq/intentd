@@ -66,6 +66,7 @@ pub(crate) mod v3_18;
 pub(crate) mod v3_19;
 pub(crate) mod v3_20;
 pub(crate) mod v3_21;
+pub(crate) mod v3_22;
 pub(crate) mod v3_3;
 pub(crate) mod v3_4;
 pub(crate) mod v3_5;
@@ -763,6 +764,7 @@ static REGISTRY: &[&HarnessEntry] = &[
     &v3_19::ENTRY,
     &v3_20::ENTRY,
     &v3_21::ENTRY,
+    &v3_22::ENTRY,
 ];
 
 /// The registry row for [`LATEST_VERSION`]. A unit test pins that the row

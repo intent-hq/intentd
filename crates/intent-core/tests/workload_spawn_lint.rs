@@ -129,6 +129,11 @@ const SITES: &[(&str, Class)] = &[
         "crates/intent-sourcecontrol/src/token.rs",
         Internal("the gh CLI"),
     ),
+    ("crates/intent-svc-remote/src/launch.rs", GIT),
+    (
+        "crates/intent-svc-remote/src/local_runner.rs",
+        Internal("the local runner intentd and its CLI calls"),
+    ),
     ("crates/intent-svc-runtime/src/archive_runner.rs", Workload),
     (
         "crates/intent-svc-runtime/src/repo_cache_upkeep.rs",
