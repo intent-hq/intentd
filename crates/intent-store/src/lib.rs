@@ -1456,9 +1456,13 @@ pub(crate) enum WalTickOutcome {
     /// the drain. A long-lived intentd read transaction would do this, but
     /// so would a connection whose setup outlasts the drain: inconclusive.
     DrainTimedOut { connections_busy: u32 },
-    /// No read-pool connection was left from before the drain, yet the
-    /// checkpoint still stopped at the pinned frame: the reader is another
-    /// process, or a connection outside the read pool.
+    /// No read-pool connection held the pin, but closing the pooled write
+    /// connection freed it, and a retry rewound the WAL. On Windows the
+    /// writer can keep a WAL read lock after its transactions end.
+    TruncatedAfterWriterClose,
+    /// No read-pool connection was left from before the drain, and closing
+    /// the pooled write connection did not free the pinned frame: the
+    /// reader is another process, or a connection outside both pools.
     PinnedOutside,
     /// A checkpoint or pool acquire failed.
     Failed,
@@ -1587,6 +1591,9 @@ thread_local! {
     /// The connection report the last `PinnedOutside` tick logged.
     pub(crate) static LAST_PIN_REPORT: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// Runs once, right after a pinned tick closes the write connection.
+    pub(crate) static AFTER_WRITER_CLOSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// A forced checkpoint that stayed busy at frame `at` of `frames`, first seen
@@ -1610,7 +1617,7 @@ async fn force_after_draining(
         frames,
         at: pinned_at,
         seen_for,
-        writer,
+        mut writer,
     } = pin;
     let started = std::time::Instant::now();
     let (held, drained) = drain_read_pool(read_pool, drain_wait).await;
@@ -1649,6 +1656,32 @@ async fn force_after_draining(
     // rewound the WAL meanwhile.
     let (log, checkpointed) = copied;
     if log >= frames && checkpointed < log && checkpointed <= pinned_at {
+        // On Windows the pooled write connection can keep a WAL read lock
+        // after its transactions end: `SQLite` reports no transaction, yet
+        // closing the connection frees the WAL (intent-hq/intent#10613).
+        if close_write_connection(write_pool).await {
+            match force_wal_checkpoint(write_pool).await {
+                Ok(((0, frames, checkpointed), _)) => {
+                    tracing::warn!(
+                        frames,
+                        checkpointed,
+                        pinned_secs = seen_for.as_secs(),
+                        "closing the write connection freed a pinned WAL, and the checkpoint \
+                         truncated it; the connection held a WAL read lock after its \
+                         transactions ended"
+                    );
+                    return WalTickOutcome::TruncatedAfterWriterClose;
+                }
+                Ok((_, new_writer)) => writer = new_writer,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "forced WAL checkpoint after closing the write connection failed"
+                    );
+                    return WalTickOutcome::Failed;
+                }
+            }
+        }
         // Every connection intentd opened, pooled or not: a count above the
         // pool sizes, or a transaction opened about when the pin began,
         // names the holder.
@@ -1667,8 +1700,9 @@ async fn force_after_draining(
             write_pool_size = write_pool.size(),
             idle_since_pin = %connections.oldest_text(),
             "WAL checkpoint stayed pinned with no intentd read-pool connection holding a read \
-             from before (idle ones included); another process, or an intentd connection \
-             outside the read pool, holds a read transaction on the database. \
+             from before (idle ones included), and closing the write connection did not free \
+             it; another process, or an intentd connection outside both pools, holds a read \
+             transaction on the database. \
              intentd_connections counts every open intentd connection; more than the pool \
              sizes means one left its pool still open. idle_since_pin lists connections with \
              no transaction started since the pin was first seen (pinned_secs ago), oldest \
@@ -1705,6 +1739,28 @@ async fn force_after_draining(
             WalTickOutcome::Failed
         }
     }
+}
+
+/// Close the pooled write connection; the pool opens a new one on the next
+/// acquire. False when the writer could not be acquired.
+async fn close_write_connection(write_pool: &StorePool) -> bool {
+    let conn = match write_pool.acquire().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not take the write connection to close it");
+            return false;
+        }
+    };
+    if let Err(e) = sqlx::Connection::close(conn.detach()).await {
+        tracing::warn!(error = %e, "closing the write connection to free the WAL failed");
+    }
+    #[cfg(test)]
+    AFTER_WRITER_CLOSE.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+    true
 }
 
 /// Wait until every read-pool connection is idle or held here: then no read

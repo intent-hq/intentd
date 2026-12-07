@@ -300,13 +300,18 @@ impl Writer {
             file,
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn db(&self) -> usize {
+        self.db
+    }
 }
 
 /// Every tracked connection to the writer's database. Names those that
 /// could hold a read: idle for at least `idle_for`, and neither listed in
-/// `without_read` (raw addresses checked to hold none) nor the pooled write
-/// connection (a checkpoint on a connection holding a read fails instead of
-/// waiting). Without a writer, connections to every database are counted.
+/// `without_read` (raw addresses checked to hold none) nor `writer`, the
+/// write connection opened after the pinned one was closed. Without a
+/// writer, connections to every database are counted.
 pub(crate) fn report(
     writer: Option<&Writer>,
     idle_for: Duration,
