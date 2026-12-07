@@ -1755,10 +1755,14 @@ pub(crate) fn with_cache_expiry(
     provider: Option<&str>,
     model: Option<&str>,
 ) -> ContextUsage {
-    let lifetime = intent_providers::cache_lifetime(provider.unwrap_or_default(), model);
-    let lifetime_ms = u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX);
-    usage.cache_expires_at = intent_core::iso_plus_ms(&usage.updated_at, lifetime_ms);
-    usage.cache_lifetime_ms = Some(lifetime_ms);
+    if let Some(lifetime) = intent_providers::cache_lifetime(provider.unwrap_or_default(), model) {
+        let lifetime_ms = u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX);
+        usage.cache_expires_at = intent_core::iso_plus_ms(&usage.updated_at, lifetime_ms);
+        usage.cache_lifetime_ms = Some(lifetime_ms);
+    } else {
+        usage.cache_expires_at = None;
+        usage.cache_lifetime_ms = None;
+    }
     usage
 }
 

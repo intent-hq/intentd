@@ -1427,12 +1427,13 @@ and then retire. Older versions may differ.
 
 **Large idle agents.** An agent's composer shows a circular context usage ring beside
 the Send button once the provider reports context usage (older versions showed the size
-in the tab header). The ring shifts to amber as the window fills or when the provider's
-prompt cache expires for a large context, where it expands to an **Expired** pill
-because the next message re-sends the whole context at full price. Clicking the ring
-opens a popover with token usage, remaining capacity, prompt cache status, and direct
-**Compact** (disabled while a turn is running) and **Hand off** actions. When you send
-to a large agent whose prompt cache has expired, Intent also asks first:
+in the tab header). The ring shifts to amber as the window fills, and gets an amber
+border and tint when a provider with a known cache lifetime has an expired prompt cache
+for a large context (the next message then re-sends the whole context at full price).
+Clicking the ring opens a popover with token usage, remaining capacity, prompt cache
+status (when the provider's cache lifetime is known), and direct **Compact** (disabled
+while a turn is running) and **Hand off** actions. When you send to a large agent whose
+prompt cache has expired, Intent also asks first:
 
 - **Hand off** opens a dialog with a first message for a fresh agent (a summary of the
   conversation, its task, PR monitors and watches, then your draft) that you can edit,

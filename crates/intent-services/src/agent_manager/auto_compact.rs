@@ -139,7 +139,10 @@ pub(crate) fn auto_compact_due(
     if !facts.idle {
         return Err(NotDue::Busy);
     }
-    let lifetime = intent_providers::cache_lifetime(&facts.provider, facts.model.as_deref());
+    let Some(lifetime) = intent_providers::cache_lifetime(&facts.provider, facts.model.as_deref())
+    else {
+        return Err(NotDue::ShortCache);
+    };
     let expires = facts.usage_updated_at + lifetime;
     if now > expires {
         return Err(NotDue::Expired);
