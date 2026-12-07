@@ -7243,7 +7243,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::InvalidParams(_)), "{err}");
-        let stopped = tokio::time::timeout(Duration::from_millis(100), stop.notified()).await;
+        let stopped = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(100)),
+            stop.notified(),
+        )
+        .await;
         assert!(stopped.is_err(), "the run was not stopped");
     }
 
