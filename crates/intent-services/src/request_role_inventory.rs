@@ -262,6 +262,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("pr_monitor_catch_up", Local),
     ("pr_monitor_feed", Local),
     ("pr_monitor_kick", Local),
+    ("job_wake", Local),
     ("pr_cache", Local),
     ("automatic_pr_refresh", Local),
     ("pr_discovery", Local),

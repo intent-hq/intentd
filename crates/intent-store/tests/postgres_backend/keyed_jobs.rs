@@ -1,0 +1,413 @@
+//! Keyed jobs on both backends (`keyed_job_repo.rs`): rows a resource's
+//! write keeps, wakes that a run in flight cannot lose, the due page read per
+//! kind, the class caps, `JobResult::Remove` and the reconcile.
+//!
+//! The parity tests run on `SQLite` and on Postgres (decoy, then subject).
+
+use std::time::Duration;
+
+use intent_store::{
+    Error, JobCap, JobResult, JobSeed, KeyedKind, KeyedKindSql, KeyedReconcile, Store,
+};
+
+use crate::harness::{parity_test, TestDb};
+
+const TTL: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(3600);
+/// Slack for the time between a store call and the read that checks it.
+const SLACK: Duration = Duration::from_secs(30);
+
+fn periodic(kind: &str) -> JobSeed<'_> {
+    JobSeed {
+        kind,
+        key: "",
+        period: Some(HOUR),
+        first_delay: Duration::ZERO,
+        payload: None,
+    }
+}
+
+#[track_caller]
+fn assert_about(actual: Duration, expected: Duration, what: &str) {
+    assert!(
+        actual <= expected && actual + SLACK >= expected,
+        "{what}: {actual:?} is not about {expected:?}"
+    );
+}
+
+async fn due_in(store: &Store, kind: &str, key: &str) -> Duration {
+    store
+        .job_status(kind, key)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("job {kind}/{key} has a row"))
+        .due_in
+}
+
+/// A second handle of the same tenant: another leak-trapped Postgres
+/// handle, a clone on `SQLite` (one process per database file).
+async fn second_handle(store: &Store, tenant: &str, db: Option<&TestDb>) -> Store {
+    match db {
+        Some(db) => crate::harness::open_trapped(db, tenant).await,
+        None => store.clone(),
+    }
+}
+
+// A wake between `start_job` and `finish_job` is not lost: the finish makes
+// the row due now, not after the period. Without a wake it is due after
+// the period.
+parity_test!(a_wake_during_a_run_is_not_lost, |store| {
+    for kind in ["test.woken", "test.quiet"] {
+        store.ensure_job(&periodic(kind)).await.unwrap();
+    }
+    for kind in ["test.woken", "test.quiet"] {
+        let lease = store
+            .acquire_job_lease(kind, "", TTL, 8)
+            .await
+            .unwrap()
+            .unwrap();
+        store.start_job(&lease, HOUR).await.unwrap().unwrap();
+        if kind == "test.woken" {
+            assert!(store.wake_job(kind, "").await.unwrap(), "the row exists");
+        }
+        store
+            .finish_job(&lease, JobResult::Done { next: None })
+            .await
+            .unwrap();
+        store.release_lease(lease).await.unwrap();
+    }
+    assert_eq!(
+        due_in(&store, "test.woken", "").await,
+        Duration::ZERO,
+        "the wake during the run makes the row due at once"
+    );
+    assert_about(
+        due_in(&store, "test.quiet", "").await,
+        HOUR,
+        "no wake: due after the period",
+    );
+    // The next run is a plain one: the wake it already served does not
+    // carry over.
+    let lease = store
+        .acquire_job_lease("test.woken", "", TTL, 8)
+        .await
+        .unwrap()
+        .unwrap();
+    store.start_job(&lease, HOUR).await.unwrap().unwrap();
+    store
+        .finish_job(&lease, JobResult::Done { next: None })
+        .await
+        .unwrap();
+    store.release_lease(lease).await.unwrap();
+    assert_about(
+        due_in(&store, "test.woken", "").await,
+        HOUR,
+        "a served wake is spent",
+    );
+    // A failed run woken during the run is due now too, not at its retry.
+    let lease = store
+        .acquire_job_lease("test.quiet", "", TTL, 8)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .pull_job_due("test.quiet", "", Duration::ZERO)
+        .await
+        .unwrap();
+    store.start_job(&lease, HOUR).await.unwrap().unwrap();
+    store.wake_job("test.quiet", "").await.unwrap();
+    store
+        .finish_job(
+            &lease,
+            JobResult::Failed {
+                error: "boom".into(),
+                retry_after: HOUR,
+            },
+        )
+        .await
+        .unwrap();
+    store.release_lease(lease).await.unwrap();
+    assert_eq!(due_in(&store, "test.quiet", "").await, Duration::ZERO);
+});
+
+parity_test!(wake_and_pull_only_move_a_row_earlier, |store| {
+    assert!(
+        !store.wake_job("test.none", "k").await.unwrap(),
+        "no row: nothing to wake"
+    );
+    assert!(!store
+        .pull_job_due("test.none", "k", Duration::ZERO)
+        .await
+        .unwrap());
+    store
+        .ensure_keyed_job("test.keyed", "k", HOUR, Some(HOUR))
+        .await
+        .unwrap();
+    assert_about(due_in(&store, "test.keyed", "k").await, HOUR, "created");
+    assert!(store
+        .pull_job_due("test.keyed", "k", Duration::from_secs(600))
+        .await
+        .unwrap());
+    assert_about(
+        due_in(&store, "test.keyed", "k").await,
+        Duration::from_secs(600),
+        "pulled earlier",
+    );
+    store
+        .pull_job_due("test.keyed", "k", HOUR * 2)
+        .await
+        .unwrap();
+    assert_about(
+        due_in(&store, "test.keyed", "k").await,
+        Duration::from_secs(600),
+        "a pull never moves a row later",
+    );
+    assert!(store.wake_job("test.keyed", "k").await.unwrap());
+    assert_eq!(due_in(&store, "test.keyed", "k").await, Duration::ZERO);
+});
+
+parity_test!(a_keyed_row_is_created_moved_earlier_and_deleted, |store| {
+    store
+        .ensure_keyed_job("test.keyed", "a", HOUR, Some(HOUR))
+        .await
+        .unwrap();
+    store
+        .ensure_keyed_job("test.keyed", "a", HOUR * 3, Some(HOUR * 2))
+        .await
+        .unwrap();
+    let status = store.job_status("test.keyed", "a").await.unwrap().unwrap();
+    assert_about(status.due_in, HOUR, "an ensure never moves a row later");
+    assert_eq!(status.period, Some(HOUR * 2), "the period follows");
+    store
+        .ensure_keyed_job("test.keyed", "a", Duration::ZERO, Some(HOUR))
+        .await
+        .unwrap();
+    assert_eq!(due_in(&store, "test.keyed", "a").await, Duration::ZERO);
+    assert!(store.delete_keyed_job("test.keyed", "a").await.unwrap());
+    assert!(!store.delete_keyed_job("test.keyed", "a").await.unwrap());
+    assert!(store.job_status("test.keyed", "a").await.unwrap().is_none());
+});
+
+// `Remove` deletes the run's row, periodic or not, and only for the run
+// that started it.
+parity_test!(remove_deletes_the_runs_row, |store| {
+    store
+        .ensure_keyed_job("test.keyed", "gone", Duration::ZERO, Some(HOUR))
+        .await
+        .unwrap();
+    let lease = store
+        .acquire_job_lease("test.keyed", "gone", TTL, 8)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            store.finish_job(&lease, JobResult::Remove).await,
+            Err(Error::InvalidParams(_))
+        ),
+        "no run started under the lease"
+    );
+    store.start_job(&lease, HOUR).await.unwrap().unwrap();
+    store.wake_job("test.keyed", "gone").await.unwrap();
+    store.finish_job(&lease, JobResult::Remove).await.unwrap();
+    store.release_lease(lease).await.unwrap();
+    assert!(
+        store
+            .job_status("test.keyed", "gone")
+            .await
+            .unwrap()
+            .is_none(),
+        "the row goes, a wake during the run notwithstanding"
+    );
+});
+
+// The due page is read per kind: a kind with many overdue rows takes at
+// most `per_kind` places, and the kinds come in turn.
+parity_test!(the_fair_due_page_takes_each_kind_in_turn, |store| {
+    for n in 0..20 {
+        store
+            .ensure_keyed_job(
+                "test.backlog",
+                &format!("k{n:02}"),
+                Duration::ZERO,
+                Some(HOUR),
+            )
+            .await
+            .unwrap();
+    }
+    // timing-guard: the backlog must be due before the other kinds (SQLite due times are in ms)
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    store
+        .ensure_keyed_job("test.hook", "h", Duration::ZERO, Some(HOUR))
+        .await
+        .unwrap();
+    store.ensure_job(&periodic("test.upkeep")).await.unwrap();
+    store
+        .ensure_keyed_job("test.later", "l", HOUR, Some(HOUR))
+        .await
+        .unwrap();
+    let kinds = ["test.backlog", "test.hook", "test.upkeep", "test.later"];
+    let page = store.due_jobs_fair(&kinds, 2).await.unwrap();
+    let got: Vec<(&str, &str)> = page
+        .iter()
+        .map(|j| (j.kind.as_str(), j.key.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("test.backlog", "k00"),
+            ("test.hook", "h"),
+            ("test.upkeep", ""),
+            ("test.backlog", "k01"),
+        ],
+        "round robin over the kinds, oldest first in each"
+    );
+    assert!(store.due_jobs_fair(&[], 2).await.unwrap().is_empty());
+    assert!(store.due_jobs_fair(&kinds, 0).await.unwrap().is_empty());
+});
+
+// A class cap counts the live leases of the class's kinds only, across
+// handles: forge 2 and hook 4 are separate places.
+parity_test!(class_caps_hold_across_handles, |store, tenant, db| {
+    let forge: &[&str] = &["test.forge-a", "test.forge-b"];
+    let hook: &[&str] = &["test.hook"];
+    let forge_cap = JobCap {
+        kinds: forge,
+        cap: 2,
+    };
+    let hook_cap = JobCap {
+        kinds: hook,
+        cap: 4,
+    };
+    let other = second_handle(&store, tenant, db).await;
+    let handles = [&store, &other];
+    let mut held = Vec::new();
+    for (n, kind) in ["test.forge-a", "test.forge-b"].iter().enumerate() {
+        let s = handles[n % 2];
+        let lease = s
+            .acquire_class_job_lease(kind, "k", TTL, forge_cap)
+            .await
+            .unwrap()
+            .expect("under the forge cap");
+        held.push((s, lease));
+    }
+    for n in 0..3 {
+        let s = handles[n % 2];
+        let lease = s
+            .acquire_class_job_lease("test.hook", &format!("h{n}"), TTL, hook_cap)
+            .await
+            .unwrap()
+            .expect("under the hook cap");
+        held.push((s, lease));
+    }
+    for s in handles {
+        assert!(
+            s.acquire_class_job_lease("test.forge-a", "other", TTL, forge_cap)
+                .await
+                .unwrap()
+                .is_none(),
+            "the forge class is full on every handle"
+        );
+    }
+    let fourth = other
+        .acquire_class_job_lease("test.hook", "h3", TTL, hook_cap)
+        .await
+        .unwrap()
+        .expect("a full forge class does not block a hook");
+    assert!(
+        store
+            .acquire_class_job_lease("test.hook", "h4", TTL, hook_cap)
+            .await
+            .unwrap()
+            .is_none(),
+        "four live hook leases fill the hook class"
+    );
+    assert!(
+        matches!(
+            store
+                .acquire_class_job_lease("test.other", "k", TTL, hook_cap)
+                .await,
+            Err(Error::InvalidParams(_))
+        ),
+        "a kind outside its class's list is refused"
+    );
+    other.release_lease(fourth).await.unwrap();
+    for (s, lease) in held {
+        s.release_lease(lease).await.unwrap();
+    }
+    assert!(store
+        .acquire_class_job_lease("test.forge-a", "other", TTL, forge_cap)
+        .await
+        .unwrap()
+        .is_some());
+});
+
+/// A keyed kind over test resources: each `test.resource` row (an ordinary
+/// job row, standing in for a resource table) keeps a `test.keyed` row of
+/// the same key.
+const TEST_KEYED: KeyedKind = KeyedKind {
+    kind: "test.keyed",
+    sqlite: KeyedKindSql {
+        insert_missing: "INSERT INTO job (kind, job_key, period_ms, due_at, created_at) \
+             SELECT 'test.keyed', r.job_key, 3600000, ?1, ?1 FROM job r \
+             WHERE r.kind = 'test.resource' \
+             ON CONFLICT (kind, job_key) DO NOTHING",
+        delete_orphans: "DELETE FROM job WHERE kind = 'test.keyed' AND NOT EXISTS \
+             (SELECT 1 FROM job r WHERE r.kind = 'test.resource' AND r.job_key = job.job_key)",
+    },
+    postgres: KeyedKindSql {
+        insert_missing: "INSERT INTO job (tenant_id, kind, job_key, period_ms, due_at) \
+             SELECT $1, 'test.keyed', r.job_key, 3600000, clock_timestamp() FROM job r \
+             WHERE r.tenant_id = $1 AND r.kind = 'test.resource' \
+             ON CONFLICT (tenant_id, kind, job_key) DO NOTHING",
+        delete_orphans: "DELETE FROM job WHERE tenant_id = $1 AND kind = 'test.keyed' \
+             AND NOT EXISTS (SELECT 1 FROM job r WHERE r.tenant_id = $1 \
+             AND r.kind = 'test.resource' AND r.job_key = job.job_key)",
+    },
+};
+
+parity_test!(
+    reconcile_creates_missing_rows_and_deletes_orphans,
+    |store| {
+        for key in ["a", "b"] {
+            store
+                .ensure_job(&JobSeed {
+                    key,
+                    ..periodic("test.resource")
+                })
+                .await
+                .unwrap();
+        }
+        store
+            .ensure_keyed_job("test.keyed", "a", HOUR, Some(HOUR))
+            .await
+            .unwrap();
+        store
+            .ensure_keyed_job("test.keyed", "orphan", HOUR, Some(HOUR))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.reconcile_keyed_jobs(&TEST_KEYED).await.unwrap(),
+            KeyedReconcile {
+                inserted: 1,
+                deleted: 1
+            }
+        );
+        assert_about(
+            due_in(&store, "test.keyed", "a").await,
+            HOUR,
+            "an existing row keeps its due time",
+        );
+        assert_eq!(due_in(&store, "test.keyed", "b").await, Duration::ZERO);
+        assert!(store
+            .job_status("test.keyed", "orphan")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.reconcile_keyed_jobs(&TEST_KEYED).await.unwrap(),
+            KeyedReconcile::default(),
+            "a second reconcile finds nothing to do"
+        );
+    }
+);

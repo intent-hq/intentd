@@ -141,10 +141,12 @@ mod hook_repo;
 mod host_membership_repo;
 mod idempotency_repo;
 mod job_repo;
+mod keyed_job_repo;
 pub use job_repo::{
     job_retry_delay, DueJob, JobResult, JobRun, JobSeed, JobState, JobStatus, JOB_DELAY_MAX,
     JOB_ERROR_MAX_BYTES, JOB_LEASE_SCOPE_PREFIX,
 };
+pub use keyed_job_repo::{JobCap, KeyedKind, KeyedKindSql, KeyedReconcile, KEYED_KINDS};
 mod identity_transition_repo;
 pub use idempotency_repo::{IdempotencyClaim, IdempotencyReservation, IDEMPOTENCY_CLAIM_TTL};
 mod known_repo_repo;

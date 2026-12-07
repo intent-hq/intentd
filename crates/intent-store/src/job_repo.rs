@@ -14,7 +14,12 @@
 //!    due (another runner may have just finished it), counts the attempt
 //!    and moves the due time to the retry time: a run that never finishes
 //!    (a crash, a lost lease) is due again then, as its next attempt.
-//! 4. [`Store::finish_job`] records the result and the next due time.
+//! 4. [`Store::finish_job`] records the result and the next due time. A
+//!    wake ([`Store::wake_job`]) that came after the start makes the row
+//!    due at once instead, so a wake during a run is not lost.
+//!
+//! Keyed kinds (one row per resource, written in the resource's own write)
+//! are in `keyed_job_repo`.
 //!
 //! The job row has no lease columns: the `lease` row is the lease
 //! (`lease_repo`). Every job write guards it (`guard_lease`), so a runner
@@ -120,6 +125,10 @@ pub enum JobResult {
     /// A one-shot job that gave up: it stays as `dead`, never due, for
     /// diagnostics. A periodic job never goes dead (`InvalidParams`).
     Dead { error: String },
+    /// The job's resource is gone: the row is deleted, periodic or not, and
+    /// a wake during the run is dropped with it. For keyed jobs (the runner
+    /// refuses it for a job it seeds).
+    Remove,
 }
 
 /// Whether a job row is scheduled.
@@ -236,7 +245,7 @@ fn validate_result(result: &JobResult) -> Result<()> {
     match result {
         JobResult::Done { next: Some(next) } => bounded(*next, "next delay"),
         JobResult::Failed { retry_after, .. } => bounded(*retry_after, "retry delay"),
-        JobResult::Done { next: None } | JobResult::Dead { .. } => Ok(()),
+        JobResult::Done { next: None } | JobResult::Dead { .. } | JobResult::Remove => Ok(()),
     }
 }
 
@@ -440,14 +449,14 @@ impl Store {
 }
 
 /// This process's wall clock in Unix milliseconds (`SQLite` due times).
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, millis)
 }
 
 /// `kinds` as a JSON array, for `SQLite`'s `json_each`.
-fn kinds_json(kinds: &[&str]) -> String {
+pub(crate) fn kinds_json(kinds: &[&str]) -> String {
     serde_json::to_string(kinds).unwrap_or_else(|_| "[]".to_owned())
 }
 
@@ -563,7 +572,7 @@ impl crate::SqliteStore {
             let now = now_ms();
             let row = sqlx::query(
                 "UPDATE job SET attempt = attempt + 1, last_started_at = ?, last_token = ?, \
-                 last_lease_id = ?, last_finished_at = NULL, due_at = ? \
+                 last_lease_id = ?, last_finished_at = NULL, woken_at = NULL, due_at = ? \
                  WHERE kind = ? AND job_key = ? AND state = 'scheduled' AND due_at <= ? \
                  RETURNING period_ms, attempt, payload",
             )
@@ -600,11 +609,13 @@ impl crate::SqliteStore {
             let matched = match result {
                 JobResult::Done { next } => {
                     let periodic = sqlx::query(
-                        "UPDATE job SET due_at = ? + COALESCE(?, period_ms), attempt = 0, \
+                        "UPDATE job SET due_at = CASE WHEN woken_at IS NOT NULL THEN ? \
+                         ELSE ? + COALESCE(?, period_ms) END, attempt = 0, \
                          last_error = NULL, last_finished_at = ? \
                          WHERE kind = ? AND job_key = ? AND last_token = ? AND last_lease_id = ? \
                          AND last_finished_at IS NULL AND state = 'scheduled' AND period_ms IS NOT NULL",
                     )
+                    .bind(now)
                     .bind(now)
                     .bind(next.map(millis))
                     .bind(now)
@@ -635,10 +646,12 @@ impl crate::SqliteStore {
                     }
                 }
                 JobResult::Failed { error, retry_after } => sqlx::query(
-                    "UPDATE job SET due_at = ?, last_error = ?, last_finished_at = ? \
+                    "UPDATE job SET due_at = CASE WHEN woken_at IS NOT NULL THEN ? ELSE ? END, \
+                     last_error = ?, last_finished_at = ? \
                      WHERE kind = ? AND job_key = ? AND last_token = ? AND last_lease_id = ? \
                          AND last_finished_at IS NULL AND state = 'scheduled'",
                 )
+                .bind(now)
                 .bind(now.saturating_add(millis(*retry_after)))
                 .bind(truncate_error(error))
                 .bind(now)
@@ -664,6 +677,18 @@ impl crate::SqliteStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(internal("record dead job"))?
+                .rows_affected(),
+                JobResult::Remove => sqlx::query(
+                    "DELETE FROM job WHERE kind = ? AND job_key = ? AND last_token = ? \
+                     AND last_lease_id = ? AND last_finished_at IS NULL AND state = 'scheduled'",
+                )
+                .bind(kind)
+                .bind(key)
+                .bind(token)
+                .bind(lease.lease_id())
+                .execute(&mut *tx)
+                .await
+                .map_err(internal("remove job"))?
                 .rows_affected(),
             };
             if matched == 0 {

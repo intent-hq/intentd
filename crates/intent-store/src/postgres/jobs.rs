@@ -70,7 +70,7 @@ const NEXT_LEASE_EXPIRY_SQL: &str = "SELECT GREATEST(0, CEIL(EXTRACT(EPOCH FROM 
 /// (this run has none yet), and makes it due again $5 ms from now.
 const START_SQL: &str = "UPDATE job SET attempt = attempt + 1, \
      last_started_at = clock_timestamp(), last_token = $4, last_lease_id = $6, \
-     last_finished_at = NULL, \
+     last_finished_at = NULL, woken_at = NULL, \
      due_at = clock_timestamp() + $5::bigint * interval '1 millisecond' \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND state = 'scheduled' \
      AND due_at <= clock_timestamp() \
@@ -81,9 +81,11 @@ const START_SQL: &str = "UPDATE job SET attempt = attempt + 1, \
 /// that started no run (or another process's lease with the same token)
 /// records none.
 ///
-/// A periodic job's success: due $6 ms from now (its period when NULL).
+/// A periodic job's success: due $6 ms from now (its period when NULL), or
+/// at once when a wake came during the run (`woken_at`, cleared at start).
 const DONE_SQL: &str = "UPDATE job SET \
-     due_at = clock_timestamp() + COALESCE($6::bigint, period_ms) * interval '1 millisecond', \
+     due_at = CASE WHEN woken_at IS NOT NULL THEN clock_timestamp() \
+       ELSE clock_timestamp() + COALESCE($6::bigint, period_ms) * interval '1 millisecond' END, \
      attempt = 0, last_error = NULL, last_finished_at = clock_timestamp() \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND last_token = $4 \
      AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled' \
@@ -95,9 +97,11 @@ const DONE_ONCE_SQL: &str = "DELETE FROM job \
      AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled' \
      AND period_ms IS NULL";
 
-/// A failure: error $6, due again $7 ms from now.
+/// A failure: error $6, due again $7 ms from now (at once after a wake
+/// during the run).
 const FAILED_SQL: &str = "UPDATE job SET last_error = $6, last_finished_at = clock_timestamp(), \
-     due_at = clock_timestamp() + $7::bigint * interval '1 millisecond' \
+     due_at = CASE WHEN woken_at IS NOT NULL THEN clock_timestamp() \
+       ELSE clock_timestamp() + $7::bigint * interval '1 millisecond' END \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND last_token = $4 \
      AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled'";
 
@@ -107,6 +111,11 @@ const DEAD_SQL: &str = "UPDATE job SET state = 'dead', last_error = $6, \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND last_token = $4 \
      AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled' \
      AND period_ms IS NULL";
+
+/// The run's resource is gone: its row goes, periodic or not.
+const REMOVE_SQL: &str = "DELETE FROM job \
+     WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND last_token = $4 \
+     AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled'";
 
 /// Job ($2 kind, $3 key) of tenant $1, with the milliseconds until due.
 const STATUS_SQL: &str = "SELECT state, period_ms, attempt, last_error, last_token, \
@@ -272,6 +281,11 @@ impl PgStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(internal("record dead job"))?
+                .rows_affected(),
+            JobResult::Remove => base(REMOVE_SQL)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal("remove job"))?
                 .rows_affected(),
         };
         if matched == 0 {
