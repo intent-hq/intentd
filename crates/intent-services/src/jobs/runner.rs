@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use intent_core::Error;
-use intent_store::{DueJob, JobResult, LeaseKeeper, Store, JOB_DELAY_MAX};
+use intent_store::{DueJob, JobCap, JobResult, LeaseKeeper, Store, JOB_DELAY_MAX};
 use tokio::sync::{oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
-use super::{job_retry_after, JobContext, JobHandler, JobLimits, JobNext, JobSpec};
+use super::{job_retry_after, JobClass, JobContext, JobHandler, JobLimits, JobNext, JobSpec};
 use crate::Services;
 
 /// What a pass found.
@@ -48,7 +48,19 @@ struct Kind {
     /// Whether the handler was asked [`JobHandler::wanted`] (once per
     /// runner).
     asked: bool,
+    /// Seeded, or keyed and wanted (a keyed kind has nothing to seed).
     seeded: bool,
+}
+
+/// One job class in this runner: its local slots and the kinds whose live
+/// leases its store cap counts. The kinds are this runner's handlers of the
+/// class, so during a rolling upgrade a newer process's extra kind of the
+/// class is not counted here (the class may briefly exceed its cap by that
+/// kind's runs).
+struct Class {
+    slots: Arc<Semaphore>,
+    cap: u32,
+    kinds: Vec<String>,
 }
 
 /// The runs this runner started (on the settings task group, so the drain
@@ -82,7 +94,7 @@ pub(super) struct JobRunner {
     store: Store,
     kinds: HashMap<String, Kind>,
     limits: JobLimits,
-    slots: Arc<Semaphore>,
+    classes: HashMap<JobClass, Class>,
     runs: Runs,
     ended: Arc<Notify>,
     stop: watch::Sender<bool>,
@@ -107,7 +119,6 @@ impl JobRunner {
         limits: JobLimits,
     ) -> Self {
         let limits = JobLimits {
-            tenant_cap: limits.tenant_cap.max(1),
             poll_max: limits.poll_max.max(limits.poll_min),
             ..limits
         };
@@ -132,13 +143,33 @@ impl JobRunner {
                 },
             );
         }
-        let slots = usize::try_from(limits.tenant_cap).unwrap_or(usize::MAX);
+        let classes = JobClass::ALL
+            .into_iter()
+            .map(|class| {
+                let cap = limits.caps.get(class).max(1);
+                let mut members: Vec<String> = kinds
+                    .values()
+                    .filter(|kind| kind.spec.class == class)
+                    .map(|kind| kind.spec.kind.clone())
+                    .collect();
+                members.sort();
+                let slots = Arc::new(Semaphore::new(usize::try_from(cap).unwrap_or(usize::MAX)));
+                (
+                    class,
+                    Class {
+                        slots,
+                        cap,
+                        kinds: members,
+                    },
+                )
+            })
+            .collect();
         Self {
             store: services.store().clone(),
             services,
             kinds,
             limits,
-            slots: Arc::new(Semaphore::new(slots)),
+            classes,
             runs: Runs::default(),
             ended: Arc::new(Notify::new()),
             stop: watch::channel(false).0,
@@ -160,6 +191,7 @@ impl JobRunner {
         tokio::pin!(fenced);
         let services = self.services.clone();
         let ended = Arc::clone(&self.ended);
+        let woken = services.job_wake();
         let mut sleep = Duration::ZERO;
         loop {
             // Every wait and every pass races the drain and the fence, so a
@@ -172,6 +204,7 @@ impl JobRunner {
                     break;
                 }
                 () = ended.notified() => {}
+                () = woken.notified() => {}
                 () = tokio::time::sleep(sleep) => {}
             }
             let pass = tokio::select! {
@@ -257,8 +290,16 @@ impl JobRunner {
         }
         let runnable = self.runnable();
         let kinds: Vec<&str> = runnable.iter().map(String::as_str).collect();
-        let limit = self.limits.tenant_cap.saturating_mul(4);
-        let due = match self.store.due_jobs(&kinds, limit).await {
+        // A page per kind: twice the largest class cap, so each kind has
+        // more due rows than its class has places (some may be held).
+        let per_kind = JobClass::ALL
+            .into_iter()
+            .map(|class| self.limits.caps.get(class))
+            .max()
+            .unwrap_or(1)
+            .max(1)
+            .saturating_mul(2);
+        let due = match self.store.due_jobs_fair(&kinds, per_kind).await {
             Ok(due) => due,
             Err(e) => {
                 tracing::warn!(error = %e, "job runner: reading the due jobs failed");
@@ -266,8 +307,15 @@ impl JobRunner {
             }
         };
         for job in due {
-            let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else {
-                break;
+            let Some(class) = self.kinds.get(&job.kind).map(|kind| kind.spec.class) else {
+                continue;
+            };
+            let Some(slots) = self.classes.get(&class).map(|c| Arc::clone(&c.slots)) else {
+                continue;
+            };
+            // A full class skips its jobs; other classes still take theirs.
+            let Ok(slot) = slots.try_acquire_owned() else {
+                continue;
             };
             if let Some(stop) = self.take(&job, slot).await {
                 return stop;
@@ -275,8 +323,9 @@ impl JobRunner {
         }
         match self.store.next_job_due_in(&kinds).await {
             // A job is due that this pass could not take (another runner
-            // holds it, no slot was free, or taking it failed): see
-            // `untaken_wait`; a run that ends here wakes the runner sooner.
+            // holds it, its class had no free place, or taking it failed):
+            // see `untaken_wait`; a run that ends here, or a wake, wakes the
+            // runner sooner.
             Ok(Some(due_in)) if due_in.is_zero() => Pass::Sleep(self.untaken_wait().await),
             Ok(Some(due_in)) => {
                 Pass::Sleep(due_in.clamp(self.limits.poll_min, self.limits.poll_max))
@@ -357,6 +406,11 @@ impl JobRunner {
                 }
                 kind.asked = true;
             }
+            // A keyed kind's rows are its resources' own: nothing to seed.
+            if kind.spec.keyed {
+                kind.seeded = true;
+                continue;
+            }
             if kind.spec.revive_dead {
                 match self.store.revive_dead_job(&kind.spec.seed()).await {
                     Ok(true) => tracing::info!(kind = name, "job runner: revived the dead job"),
@@ -405,9 +459,15 @@ impl JobRunner {
         };
         let spec = kind.spec.clone();
         let handler = Arc::clone(&kind.handler);
+        let class = self.classes.get(&spec.class)?;
+        let class_kinds: Vec<&str> = class.kinds.iter().map(String::as_str).collect();
+        let cap = JobCap {
+            kinds: &class_kinds,
+            cap: class.cap,
+        };
         let lease = match self
             .store
-            .acquire_job_lease(&job.kind, &job.key, spec.lease_ttl, self.limits.tenant_cap)
+            .acquire_class_job_lease(&job.kind, &job.key, spec.lease_ttl, cap)
             .await
         {
             Ok(Some(lease)) => lease,
@@ -476,6 +536,7 @@ impl JobRunner {
         let stop = self.stop.subscribe();
         let next_min = self.limits.poll_min;
         let max_attempts = spec.max_attempts;
+        let keyed = spec.keyed;
         let ended = Ended(Arc::clone(&self.ended));
         // Relies on every settings drain closing the group before it waits
         // (`Services::shutdown_settings`): a run waits on `closed()`.
@@ -483,7 +544,12 @@ impl JobRunner {
             let _slot = slot;
             let _ended = ended;
             let Ok(keeper) = receive.await else { return };
-            run_one(services, handler, max_attempts, keeper, ctx, stop, next_min).await;
+            let rules = RunRules {
+                max_attempts,
+                keyed,
+                next_min,
+            };
+            run_one(services, handler, rules, keeper, ctx, stop).await;
         });
         let Some(run) = spawned else {
             keeper.release(&self.store).await;
@@ -497,17 +563,68 @@ impl JobRunner {
     }
 }
 
+/// The rules a run's result follows.
+#[derive(Clone, Copy)]
+struct RunRules {
+    /// A one-shot job goes dead after this many attempts.
+    max_attempts: u32,
+    /// Whether the job is keyed: only then may a run remove its row.
+    keyed: bool,
+    /// The floor on a handler's next delay.
+    next_min: Duration,
+}
+
+/// The result `ran` records for `run` under `rules`.
+fn result_of(
+    ran: Result<JobNext, Error>,
+    run: &intent_store::JobRun,
+    rules: RunRules,
+) -> JobResult {
+    let failed = |error: String| {
+        if run.period.is_none() && run.attempt >= rules.max_attempts {
+            JobResult::Dead { error }
+        } else {
+            JobResult::Failed {
+                error,
+                retry_after: job_retry_after(run.attempt, run.period),
+            }
+        }
+    };
+    match ran {
+        Ok(JobNext::Period) => JobResult::Done { next: None },
+        Ok(JobNext::After(after)) => JobResult::Done {
+            next: Some(after.max(rules.next_min).min(JOB_DELAY_MAX)),
+        },
+        Ok(JobNext::Remove) if rules.keyed => JobResult::Remove,
+        Ok(JobNext::Remove) => {
+            tracing::warn!(
+                kind = run.kind,
+                key = run.key,
+                "job run asked to remove the row of a job the runner seeds; recorded as a failure"
+            );
+            failed("a job the runner seeds cannot remove its row".to_owned())
+        }
+        Err(e) => {
+            if expected(&e) {
+                tracing::info!(kind = run.kind, key = run.key, attempt = run.attempt, error = %e, "job run stopped");
+            } else {
+                tracing::warn!(kind = run.kind, key = run.key, attempt = run.attempt, error = %e, "job run failed");
+            }
+            failed(e.to_string())
+        }
+    }
+}
+
 /// One run: the handler under the lease's write guard, until it ends, the
 /// lease is lost, or the runner or the drain stops it; then its result and
 /// the release.
 async fn run_one(
     services: Services,
     handler: Arc<dyn JobHandler>,
-    max_attempts: u32,
+    rules: RunRules,
     keeper: LeaseKeeper,
     ctx: JobContext,
     mut stop: watch::Receiver<bool>,
-    next_min: Duration,
 ) {
     let store = services.store().clone();
     let run = ctx.run().clone();
@@ -525,30 +642,7 @@ async fn run_one(
         keeper.release(&store).await;
         return;
     };
-    let result = match ran {
-        Ok(next) => JobResult::Done {
-            next: match next {
-                JobNext::Period => None,
-                JobNext::After(after) => Some(after.max(next_min).min(JOB_DELAY_MAX)),
-            },
-        },
-        Err(e) => {
-            if expected(&e) {
-                tracing::info!(kind = run.kind, key = run.key, attempt = run.attempt, error = %e, "job run stopped");
-            } else {
-                tracing::warn!(kind = run.kind, key = run.key, attempt = run.attempt, error = %e, "job run failed");
-            }
-            let error = e.to_string();
-            if run.period.is_none() && run.attempt >= max_attempts {
-                JobResult::Dead { error }
-            } else {
-                JobResult::Failed {
-                    error,
-                    retry_after: job_retry_after(run.attempt, run.period),
-                }
-            }
-        }
-    };
+    let result = result_of(ran, &run, rules);
     finish(&store, &keeper, &run.kind, result).await;
     keeper.release(&store).await;
 }
@@ -563,6 +657,11 @@ async fn finish(store: &Store, keeper: &LeaseKeeper, kind: &str, result: JobResu
     };
     match finished {
         Ok(()) => {}
+        // A keyed job's resource deleted its row during the run: nothing to
+        // record.
+        Err(Error::NotFound(e)) => {
+            tracing::debug!(kind, error = %e, "job runner: the run's row is gone");
+        }
         Err(e) if expected(&e) => {
             tracing::info!(kind, error = %e, "job runner: the run's result was not recorded");
         }

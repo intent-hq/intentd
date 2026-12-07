@@ -28,7 +28,7 @@ fn wait() -> Duration {
 /// Polls fast, so a test waits on the runner, not its sleep.
 fn fast() -> JobLimits {
     JobLimits {
-        tenant_cap: 2,
+        caps: crate::jobs::JobCaps::all(2),
         poll_min: Duration::from_millis(10),
         poll_max: Duration::from_millis(50),
         stop_grace: Duration::from_secs(5),
@@ -471,7 +471,7 @@ async fn the_local_cap_limits_concurrent_runs() {
     let a = Probe::new(periodic("test.cap-a"), first);
     let b = Probe::new(periodic("test.cap-b"), second);
     let limits = JobLimits {
-        tenant_cap: 1,
+        caps: crate::jobs::JobCaps::all(1),
         ..fast()
     };
     let runner = services
@@ -574,7 +574,16 @@ fn spec_defaults() {
     assert_eq!(spec.max_attempts, DEFAULT_MAX_ATTEMPTS);
     assert_eq!(spec.first_delay, Duration::ZERO);
     assert_eq!(spec.period, Some(HOUR));
-    assert_eq!(JobLimits::default().tenant_cap, 2);
+    assert_eq!(
+        JobLimits::default().caps,
+        super::JobCaps {
+            upkeep: 2,
+            forge: 2,
+            hook: 4
+        }
+    );
+    assert_eq!(spec.class, super::JobClass::Upkeep);
+    assert!(!spec.keyed);
     assert_eq!(JobLimits::default().poll_max, Duration::from_secs(30));
     assert_eq!(JobLimits::default().poll_min, Duration::from_secs(1));
 }
@@ -586,7 +595,7 @@ fn spec_defaults() {
 async fn due_rows_of_other_kinds_do_not_hide_this_runners_jobs() {
     let (_dir, services) = services().await;
     let limits = fast();
-    let rows = limits.tenant_cap * 4 + 1;
+    let rows = limits.caps.upkeep * 4 + 1;
     for n in 0..rows {
         let key = format!("k{n}");
         services
@@ -731,9 +740,9 @@ async fn a_job_held_by_a_dead_runner_runs_soon_after_its_lease_lapses() {
     runner.abort();
 }
 
-/// A due job left untaken because the tenant cap is full of another
-/// kind's leases (a killed runner with other handlers held them) runs
-/// once that lease lapses, not a `poll_max` later. (That the wait follows
+/// A due job left untaken because its class's cap is full of another
+/// kind's leases of the class (a killed runner held them) runs once that
+/// lease lapses, not a `poll_max` later. (That the wait follows
 /// any kind's lease is `with_no_live_job_lease_the_held_wait_is_poll_min`.)
 #[tokio::test]
 async fn a_job_blocked_by_the_cap_runs_soon_after_another_kinds_lease_lapses() {
@@ -748,13 +757,19 @@ async fn a_job_blocked_by_the_cap_runs_soon_after_another_kinds_lease_lapses() {
         .unwrap()
         .expect("no other holder");
     let probe = Probe::new(periodic("test.capped"), Behavior::Succeed(JobNext::Period));
+    // The held kind is in the runner's (upkeep) class, so its lease counts
+    // against the class cap of 1.
+    let other = Probe::new(
+        periodic("test.unhandled"),
+        Behavior::Succeed(JobNext::Period),
+    );
     let limits = JobLimits {
-        tenant_cap: 1,
+        caps: super::JobCaps::all(1),
         poll_max: HOUR,
         ..fast()
     };
     let runner = services
-        .spawn_job_runner(handlers(&[&probe]), limits)
+        .spawn_job_runner(handlers(&[&probe, &other]), limits)
         .unwrap();
     let bound = ttl + intentd_test_support::test_timeout(Duration::from_secs(5));
     tokio::time::timeout(bound, async {

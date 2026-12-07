@@ -413,6 +413,10 @@ pub fn start_background(
 ///   and the auto-retire sweep ([`AutoRetireJob`], hourly by default,
 ///   reading `workspace.purgeArchivedAfterDays` live): orchestration work,
 ///   as their loops were, so none when `orchestration` refuses (node mode).
+/// - The keyed-job reconcile
+///   ([`ReconcileKeyedJobsJob`](intent_services::jobs::reconcile::ReconcileKeyedJobsJob),
+///   hourly, first at once): repairs the rows of the keyed kinds, which are
+///   all orchestration work, so none in node mode either.
 #[must_use]
 pub fn shared_jobs(
     orchestration: &impl Admission,
@@ -437,6 +441,11 @@ pub fn shared_jobs(
             timing.auto_retire_interval,
             timing.auto_retire_start_delay,
         )));
+        jobs.push(Arc::new(
+            intent_services::jobs::reconcile::ReconcileKeyedJobsJob::new(
+                intent_services::jobs::reconcile::RECONCILE_KEYED_PERIOD,
+            ),
+        ));
     }
     jobs
 }
@@ -452,11 +461,11 @@ pub fn shared_jobs(
 /// (nothing is counted), and on a replica, which runs no jobs
 /// ([`Services::spawn_job_runner`] refuses there and counts the refusal).
 ///
-/// Six periodic jobs share the tenant's job cap
-/// ([`JobLimits::tenant_cap`](intent_services::jobs::JobLimits), 2): each
-/// job is single-flight under its own lease, so no job can hold both
-/// places, and the earliest due job takes the next free place: a long run
-/// delays the others, it cannot starve them. The long ones are the scan,
+/// Seven periodic jobs, all of the upkeep class, share its cap
+/// ([`JobCaps::upkeep`](intent_services::jobs::JobCaps), 2): each job is
+/// single-flight under its own lease, so no job can hold both places, and
+/// the earliest due job takes the next free place: a long run delays the
+/// others, it cannot starve them. The long ones are the scan,
 /// the auto-archive sweep (a git check per idle workspace) and the
 /// auto-retire sweep (a work scan and a folder removal per due workspace);
 /// while two of them run, the others wait for the first to end.

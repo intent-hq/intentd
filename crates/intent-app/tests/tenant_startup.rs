@@ -130,10 +130,10 @@ fn fast_jobs() -> intent_services::retention::TenantSweepTiming {
 /// Both daemons run the same shared jobs: the attachment idempotency
 /// sweep and the primary identity refresh (backend upkeep, so node mode
 /// runs them too), the token-usage scan, the auto-archive and the
-/// auto-retire sweeps (orchestration work, which node mode does not run).
+/// auto-retire sweeps and the keyed-job reconcile (orchestration work,
+/// which node mode does not run).
 #[test]
-fn the_shared_jobs_are_the_attachment_sweep_the_identity_refresh_the_scan_auto_archive_and_auto_retire(
-) {
+fn the_shared_jobs_are_upkeep_and_orchestration_work() {
     let timing = intent_services::retention::TenantSweepTiming::default();
     let kinds = |orchestration: bool| -> Vec<String> {
         tenant::shared_jobs(&Fixed(orchestration), &timing)
@@ -149,6 +149,7 @@ fn the_shared_jobs_are_the_attachment_sweep_the_identity_refresh_the_scan_auto_a
             intent_services::token_usage_scan::TOKEN_USAGE_SCAN_JOB,
             intent_services::auto_archive::AUTO_ARCHIVE_JOB,
             intent_services::auto_retire::AUTO_RETIRE_JOB,
+            intent_services::jobs::RECONCILE_KEYED_JOB,
         ]
     );
     assert_eq!(
@@ -172,6 +173,8 @@ fn the_shared_jobs_are_the_attachment_sweep_the_identity_refresh_the_scan_auto_a
     assert_eq!(specs[3].first_delay, std::time::Duration::from_secs(180));
     assert_eq!(specs[4].period, Some(std::time::Duration::from_secs(3600)));
     assert_eq!(specs[4].first_delay, std::time::Duration::from_secs(120));
+    assert_eq!(specs[5].period, Some(std::time::Duration::from_secs(3600)));
+    assert_eq!(specs[5].first_delay, std::time::Duration::ZERO);
 }
 
 /// The desktop daemon's job runner runs the token-usage scan: a scan job

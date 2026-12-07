@@ -6,26 +6,37 @@
 //! A [`JobHandler`] names its job ([`JobSpec`]) and does one run. The
 //! runner ([`Services::spawn_job_runner`]) seeds every handler's job that
 //! the handler wants on this start ([`JobHandler::wanted`]), first reviving
-//! a dead one-shot job whose spec asks for it ([`JobSpec::revive_dead`]),
-//! then in each pass:
+//! a dead one-shot job whose spec asks for it ([`JobSpec::revive_dead`]); a
+//! keyed kind ([`JobSpec::keyed`]) has one row per resource that the
+//! resource's own write keeps, so the runner seeds nothing for it. Then in
+//! each pass:
 //!
-//! 1. reads the due jobs of its kinds, the oldest due first (due rows of
-//!    other kinds, such as a retired kind, never fill the list);
-//! 2. for each job it has a free local slot for, acquires the job lease
-//!    (`None` while another run holds it, or while the tenant holds
-//!    [`JobLimits::tenant_cap`] job leases in any process) and keeps it
-//!    renewed ([`LeaseKeeper`]);
+//! 1. reads the due jobs of its kinds, at most a page of each kind, the
+//!    kinds in turn and the oldest due first within a kind
+//!    ([`intent_store::Store::due_jobs_fair`]), so neither a kind with a
+//!    long backlog nor due rows of other kinds (a retired kind) hide a
+//!    kind's jobs;
+//! 2. for each job whose class ([`JobClass`]) has a free local slot,
+//!    acquires the job lease (`None` while another run holds it, or while
+//!    the tenant holds its class's cap, [`JobCaps`], of live leases of the
+//!    class's kinds in any process) and keeps it renewed ([`LeaseKeeper`]);
 //! 3. starts the run under the lease, which makes the job due again at its
 //!    retry time should the run never finish (a crash, a lost lease, a
 //!    stop);
 //! 4. runs the handler on the settings task group, inside the lease's write
 //!    guard, and records the result and the next due time;
 //! 5. sleeps until the next job is due, between [`JobLimits::poll_min`] and
-//!    [`JobLimits::poll_max`] (another process may add or move jobs), or
-//!    until a run ends. While a due job is left untaken (its lease held,
-//!    or the tenant cap full), it sleeps until the tenant's earliest live
-//!    job lease lapses instead, in the same bounds, so a killed runner's
-//!    job is taken soon after its lease lapses.
+//!    [`JobLimits::poll_max`] (another process may add or move jobs), until
+//!    a run ends, or until this process makes a job due
+//!    ([`Services::wake_job`], [`Services::pull_job_due`]). While a due job
+//!    is left untaken (its lease held, or its class's cap full), it sleeps
+//!    until the tenant's earliest live job lease lapses instead, in the same
+//!    bounds, so a killed runner's job is taken soon after its lease lapses.
+//!
+//! A run ends in a result: success with the next delay ([`JobNext`]), a
+//! failure, or, for a keyed job whose resource is gone, [`JobNext::Remove`],
+//! which deletes the row. A wake that came during the run makes the row due
+//! at once whatever the next delay.
 //!
 //! Policy lives here, not in the store: the retry delay (the store's
 //! [`job_retry_delay`], capped at the period or an hour, ±10 % jitter),
@@ -56,8 +67,7 @@
 //!   only past its own worst case (twice [`JobLimits::stop_grace`], plus a
 //!   margin), so the next owner takes its jobs at once. The fence's stop aborts the runner
 //!   (the fence refuses the releases anyway), so a run in flight then
-//!   holds its job lease, and one of the tenant's [`JobLimits::tenant_cap`]
-//!   places, until its TTL.
+//!   holds its job lease, and one of its class's places, until its TTL.
 //! - A tenant that is not open (`TenantClosed`): the runner takes no job,
 //!   logs that at INFO once, and polls every [`JobLimits::poll_max`] until
 //!   the tenant opens again.
@@ -76,6 +86,9 @@ use intent_store::{job_retry_delay, JobRun, JobSeed, LeaseFence, JOB_DELAY_MAX};
 
 use crate::Services;
 
+#[cfg(test)]
+mod keyed_tests;
+pub mod reconcile;
 mod runner;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod test_block;
@@ -96,11 +109,75 @@ const ONE_SHOT_RETRY_CAP: Duration = Duration::from_secs(3600);
 /// The default [`JobLimits::stop_grace`].
 pub const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(5);
 
+/// The unkeyed job that repairs keyed jobs' rows
+/// ([`reconcile::ReconcileKeyedJobsJob`]).
+pub const RECONCILE_KEYED_JOB: &str = reconcile::RECONCILE_KEYED_JOB;
+
 /// One run of a job: its result is the next delay.
 pub type JobFuture = Pin<Box<dyn Future<Output = Result<JobNext>> + Send>>;
 
 /// Whether a runner seeds and runs a handler's job ([`JobHandler::wanted`]).
 pub type WantedFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+
+/// What a job's runs share a cap with ([`JobCaps`]): one class's runs never
+/// take another class's places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JobClass {
+    /// Store and workspace upkeep (the periodic sweeps).
+    Upkeep,
+    /// Background forge work (PR refresh, PR monitors).
+    Forge,
+    /// Background hook runs (`QuickJS` evals of up to a minute).
+    Hook,
+}
+
+impl JobClass {
+    pub const ALL: [Self; 3] = [Self::Upkeep, Self::Forge, Self::Hook];
+}
+
+/// Concurrent job runs per [`JobClass`], across every process of a tenant
+/// (the store counts the class's live job leases) and in one runner. The
+/// tenant's total is their sum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobCaps {
+    pub upkeep: u32,
+    pub forge: u32,
+    pub hook: u32,
+}
+
+impl JobCaps {
+    /// Every class capped at `cap`.
+    #[must_use]
+    pub const fn all(cap: u32) -> Self {
+        Self {
+            upkeep: cap,
+            forge: cap,
+            hook: cap,
+        }
+    }
+
+    #[must_use]
+    pub const fn get(&self, class: JobClass) -> u32 {
+        match class {
+            JobClass::Upkeep => self.upkeep,
+            JobClass::Forge => self.forge,
+            JobClass::Hook => self.hook,
+        }
+    }
+}
+
+impl Default for JobCaps {
+    /// Upkeep 2 (the periodic sweeps), forge 2 (open forge connections; the
+    /// forge budget bounds the calls), hook 4 (a slow script must not hold
+    /// up the others).
+    fn default() -> Self {
+        Self {
+            upkeep: 2,
+            forge: 2,
+            hook: 4,
+        }
+    }
+}
 
 /// The job a handler runs. A (`kind`, `key`) keeps its one-shot or periodic
 /// shape for good; a job whose shape changes takes a new kind.
@@ -108,8 +185,15 @@ pub type WantedFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 pub struct JobSpec {
     /// What the work is, for example `store.event-retention`.
     pub kind: String,
-    /// Which unit of `kind`; `""` for one-per-tenant work.
+    /// Which unit of `kind`; `""` for one-per-tenant work, and unused for a
+    /// keyed kind.
     pub key: String,
+    /// Whether `kind` is keyed ([`Self::keyed`]): one row per resource,
+    /// written by the resource's own write, so the runner seeds none. Only a
+    /// keyed job's run may end in [`JobNext::Remove`].
+    pub keyed: bool,
+    /// The cap its runs share ([`JobCaps`]).
+    pub class: JobClass,
     /// The default time from a success to the next run; `None` for a
     /// one-shot job, whose row goes on success.
     pub period: Option<Duration>,
@@ -152,6 +236,8 @@ impl JobSpec {
         Self {
             kind: kind.to_owned(),
             key: key.to_owned(),
+            keyed: false,
+            class: JobClass::Upkeep,
             period: None,
             first_delay: Duration::ZERO,
             lease_ttl: DEFAULT_LEASE_TTL,
@@ -159,6 +245,27 @@ impl JobSpec {
             payload: None,
             revive_dead: false,
         }
+    }
+
+    /// A keyed kind of `class`: one row per resource, which the resource's
+    /// write creates, moves and deletes (`intent_store`'s keyed job
+    /// writes), and `jobs.reconcile-keyed` repairs. The runner registers
+    /// its handler and seeds nothing; a row's period and due time are the
+    /// row's. Its run first re-reads its resource and returns
+    /// [`JobNext::Remove`] when it is gone.
+    #[must_use]
+    pub fn keyed(kind: &str, class: JobClass) -> Self {
+        Self {
+            keyed: true,
+            class,
+            ..Self::one_shot(kind, "")
+        }
+    }
+
+    #[must_use]
+    pub fn with_class(mut self, class: JobClass) -> Self {
+        self.class = class;
+        self
     }
 
     #[must_use]
@@ -211,6 +318,9 @@ pub enum JobNext {
     Period,
     /// After this delay, capped at [`JOB_DELAY_MAX`].
     After(Duration),
+    /// The keyed job's resource is gone: its row is deleted. A job the
+    /// runner seeds (not keyed) records a failure instead.
+    Remove,
 }
 
 /// What a run gets: the services, the run the store started, and the job
@@ -266,9 +376,9 @@ pub trait JobHandler: Send + Sync + 'static {
 /// How much a tenant's runner does at once, and how often it looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobLimits {
-    /// Concurrent job runs of the tenant across every process (the store
-    /// counts live job leases) and in this runner.
-    pub tenant_cap: u32,
+    /// Concurrent job runs per class, across every process of the tenant
+    /// (the store counts the class's live job leases) and in this runner.
+    pub caps: JobCaps,
     /// The shortest sleep between two passes, and the shortest next delay
     /// a handler gets.
     pub poll_min: Duration,
@@ -283,7 +393,7 @@ pub struct JobLimits {
 impl Default for JobLimits {
     fn default() -> Self {
         Self {
-            tenant_cap: 2,
+            caps: JobCaps::default(),
             poll_min: Duration::from_secs(1),
             poll_max: Duration::from_secs(30),
             stop_grace: DEFAULT_STOP_GRACE,
@@ -333,6 +443,42 @@ pub fn test_handlers_from_env() -> Vec<Arc<dyn JobHandler>> {
 }
 
 impl Services {
+    /// "Run this job now": makes keyed or unkeyed job (`kind`, `key`) due
+    /// now, so a run in flight that finishes after this leaves it due now
+    /// too ([`intent_store::Store::wake_job`]), and wakes this process's
+    /// runner. `false` when the job has no scheduled row.
+    ///
+    /// # Errors
+    ///
+    /// As [`intent_store::Store::wake_job`].
+    pub async fn wake_job(&self, kind: &str, key: &str) -> Result<bool> {
+        let woken = self.store().wake_job(kind, key).await?;
+        if woken {
+            self.job_wake.notify_one();
+        }
+        Ok(woken)
+    }
+
+    /// Makes job (`kind`, `key`) due within `within` (never later), and
+    /// wakes this process's runner ([`intent_store::Store::pull_job_due`]).
+    /// `false` when the job has no scheduled row.
+    ///
+    /// # Errors
+    ///
+    /// As [`intent_store::Store::pull_job_due`].
+    pub async fn pull_job_due(&self, kind: &str, key: &str, within: Duration) -> Result<bool> {
+        let pulled = self.store().pull_job_due(kind, key, within).await?;
+        if pulled {
+            self.job_wake.notify_one();
+        }
+        Ok(pulled)
+    }
+
+    /// The notify [`Self::wake_job`] fires, which the runner waits on.
+    pub(crate) fn job_wake(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&*self.job_wake)
+    }
+
     /// Starts this tenant's job runner with `handlers` (one per kind; a
     /// second handler of a kind is ignored) under `limits`; see the
     /// [module docs](self). `None` on a replica, which runs no jobs

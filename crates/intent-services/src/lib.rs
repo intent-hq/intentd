@@ -1733,6 +1733,11 @@ pub struct Services {
     /// Wakes the monitor loop for an immediate due-sweep when the feed marks
     /// a PR changed. Shared across clones.
     pr_monitor_kick: ProcessLocal<Arc<tokio::sync::Notify>>,
+    /// Wakes this process's job runner for a pass now, after a write made a
+    /// job due ([`Services::wake_job`], [`Services::pull_job_due`]). Another
+    /// process's runner sees the row within its `poll_max`. Shared across
+    /// clones.
+    job_wake: ProcessLocal<Arc<tokio::sync::Notify>>,
     /// The shared PR cache: every PR read's memory of its last full forge
     /// read (PR record, shared snapshot, change fingerprint), so the
     /// monitor sweep reuses the previous sub-fetches while the fingerprint
@@ -2613,6 +2618,7 @@ impl Services {
                 "pr_monitor_kick",
                 Arc::new(tokio::sync::Notify::new()),
             ),
+            job_wake: ProcessLocal::new("job_wake", Arc::new(tokio::sync::Notify::new())),
             pr_cache: ProcessLocal::new("pr_cache", Arc::new(Mutex::new(HashMap::new()))),
             automatic_pr_refresh: ProcessLocal::new(
                 "automatic_pr_refresh",
