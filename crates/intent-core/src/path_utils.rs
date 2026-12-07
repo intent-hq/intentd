@@ -1334,7 +1334,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    // APFS rejects file names that are not UTF-8.
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn compatibility_regression_empty_or_non_unicode_home_uses_default() {
         use std::os::unix::ffi::OsStrExt;
         let root = unique_temp_dir("effective-codex-home");
