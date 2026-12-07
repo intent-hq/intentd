@@ -182,6 +182,11 @@ pub(crate) const TRANSFER_EXCLUDED_TABLES: &[(&str, &str)] = &[
          the target seeds its own jobs",
     ),
     (
+        "forge_budget",
+        "the source daemon's forge-call budget, rate-limit pause and quota probe; \
+         the target keeps its own",
+    ),
+    (
         "mcp_oauth_tokens",
         "per-daemon OAuth secrets; credentials never leave the source machine",
     ),

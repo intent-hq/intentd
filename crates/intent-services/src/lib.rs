@@ -162,6 +162,7 @@ mod executor_link;
 pub mod feature_api;
 mod feature_ports;
 mod file_ops;
+mod forge_budget;
 mod git_diff_singleflight;
 mod git_ops;
 mod git_status_cache;

@@ -80,6 +80,7 @@ mod desktop;
 mod discussions;
 mod dismissal_notice;
 mod events;
+mod forge_budget;
 #[cfg(test)]
 mod future_size_tests;
 mod homes;

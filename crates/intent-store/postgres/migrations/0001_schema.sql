@@ -740,6 +740,28 @@ CREATE TABLE IF NOT EXISTS job (
 CREATE INDEX IF NOT EXISTS idx_job_due ON job (tenant_id, due_at) WHERE state = 'scheduled';
 CREATE INDEX IF NOT EXISTS idx_job_kind_due ON job (tenant_id, kind, due_at) WHERE state = 'scheduled';
 
+-- The shared forge-call budget (`forge_budget_repo.rs`,
+-- `postgres/forge_budget.rs`): one row per (tenant, forge instance), a
+-- token bucket every background forge job of every process draws from, the
+-- rate-limit pause and the last quota probe. Each write locks the row.
+-- tokens may go negative after an overrun.
+-- sqlite: 0216_forge_budget.sql
+CREATE TABLE IF NOT EXISTS forge_budget (
+    tenant_id text NOT NULL,
+    forge_key text NOT NULL,
+    tokens double precision NOT NULL,
+    refilled_at timestamptz NOT NULL,
+    paused_until timestamptz,
+    pause_early_lift boolean NOT NULL DEFAULT true,
+    probed_at timestamptz,
+    probe_claimed_at timestamptz,
+    probe_remaining bigint,
+    probe_limit bigint,
+    probe_reset_at timestamptz,
+    updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (tenant_id, forge_key)
+);
+
 -- Postgres only (orchestrator mode): quota lock rows. A write that counts
 -- rows and then inserts (a quota) locks its (scope, lock_key) row first, in
 -- its writer transaction, so two processes of a tenant never both count
