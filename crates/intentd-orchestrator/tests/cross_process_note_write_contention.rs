@@ -13,6 +13,7 @@
 //! `INTENT_STORE_REQUIRE_PG=1`.
 #![cfg(feature = "postgres")]
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use intent_core::{
@@ -96,9 +97,9 @@ async fn setup_processes(
 /// retries and fail with `Error::Conflict`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cross_process_note_add_never_exhausts_cas_retries() {
-    let Some(pool) = pool().await else { return };
     const PROCESSES: usize = 10;
     const ROUNDS: usize = 3;
+    let Some(pool) = pool().await else { return };
     let (services, store, ws, note_id) = setup_processes(&pool, "note-add-race", PROCESSES).await;
     let barrier = Arc::new(Barrier::new(PROCESSES));
 
@@ -166,9 +167,9 @@ async fn cross_process_note_add_never_exhausts_cas_retries() {
 /// rounds in a row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cross_process_note_metadata_never_exhausts_cas_retries() {
-    let Some(pool) = pool().await else { return };
     const PROCESSES: usize = 12;
     const ROUNDS: usize = 3;
+    let Some(pool) = pool().await else { return };
     let (services, store, ws, note_id) = setup_processes(&pool, "note-meta-race", PROCESSES).await;
     let barrier = Arc::new(Barrier::new(PROCESSES));
 
@@ -225,8 +226,8 @@ async fn cross_process_note_metadata_never_exhausts_cas_retries() {
 /// lock timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn large_note_merge_under_contention_keeps_writer_hold_bounded() {
-    let Some(pool) = pool().await else { return };
     const PROCESSES: usize = 6;
+    let Some(pool) = pool().await else { return };
     let tenant = format!(
         "large-note-race-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..12]
@@ -249,7 +250,6 @@ async fn large_note_merge_under_contention_keeps_writer_hold_bounded() {
 
     let mut body = String::with_capacity(110_000);
     for i in 0..2000 {
-        use std::fmt::Write as _;
         writeln!(
             body,
             "line-{i:04}: the quick brown fox jumps over the lazy dog"
