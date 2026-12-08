@@ -152,7 +152,11 @@ fn run_owner_check_with(
     let script_path = dir.path().join("driver.ps1");
     fs::write(&script_path, script).unwrap();
     let xdg_cache_home = dir.path().join("xdg-cache");
-    fs::create_dir_all(&xdg_cache_home).unwrap();
+    let xdg_config_home = dir.path().join("xdg-config");
+    let xdg_data_home = dir.path().join("xdg-data");
+    for path in [&xdg_cache_home, &xdg_config_home, &xdg_data_home] {
+        fs::create_dir_all(path).unwrap();
+    }
 
     let mut command = Command::new(pwsh);
     command
@@ -164,7 +168,12 @@ fn run_owner_check_with(
         .env_remove("INTENTD_SERVICE_NAME")
         .env_remove("INTENTD_INSTALL_DIR")
         .env("INTENTD_DATA_DIR", data_dir)
-        .env("XDG_CACHE_HOME", &xdg_cache_home);
+        .env("XDG_CACHE_HOME", &xdg_cache_home)
+        .env("XDG_CONFIG_HOME", &xdg_config_home)
+        .env("XDG_DATA_HOME", &xdg_data_home)
+        .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
+        .env("POWERSHELL_UPDATECHECK", "Off")
+        .env("DOTNET_EnableDiagnostics", "0");
     for (key, value) in envs {
         command.env(key, value);
     }

@@ -94,25 +94,38 @@ fn run(pwsh: &Path, body: &str, envs: &[(&str, &str)], mode: Option<&str>) -> Ou
     );
     let script = dir.path().join("driver.ps1");
     fs::write(&script, driver).unwrap();
+    let home = dir.path().join("home");
     let cache = dir.path().join("xdg-cache");
-    fs::create_dir_all(&cache).unwrap();
+    let config = dir.path().join("xdg-config");
+    let data = dir.path().join("xdg-data");
+    for path in [&home, &cache, &config, &data] {
+        fs::create_dir_all(path).unwrap();
+    }
     let mut command = Command::new(pwsh);
     command
         .args(["-NoProfile", "-NonInteractive", "-File"])
         .arg(&script)
         .env_remove("INTENTD_DAEMON_MODE")
+        .env("HOME", &home)
         .env("XDG_CACHE_HOME", &cache)
+        .env("XDG_CONFIG_HOME", &config)
+        .env("XDG_DATA_HOME", &data)
+        .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
+        .env("POWERSHELL_UPDATECHECK", "Off")
+        .env("DOTNET_EnableDiagnostics", "0")
         .env("FAKE_STATE", &state);
     for (key, value) in envs {
         command.env(key, value);
     }
     let output = command.output().unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-    .replace('\r', "");
+    let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+    let stderr = String::from_utf8_lossy(&output.stderr).replace('\r', "");
+    assert!(
+        output.status.success(),
+        "pwsh driver failed ({})\nstdout: {stdout}\nstderr: {stderr}",
+        output.status
+    );
+    let text = format!("{stdout}{stderr}");
     Outcome {
         output: text,
         calls: fs::read_to_string(state.join("calls"))
