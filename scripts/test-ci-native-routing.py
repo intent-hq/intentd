@@ -36,10 +36,12 @@ RUNTIME = {"deb-packaging", "release-scripts", "pi-session-paths"}
 # requested on pull_request or merge_group.
 WINDOWS_JOBS = {"windows", "install-ps1"}
 WINDOWS_LINT_JOBS = {"windows-cross-lint"}
-# PRs also lint the macOS target on Linux (a stub C compiler stands in for
-# the darwin SDK), so a macOS-only Clippy error fails the PR instead of
-# ejecting it from the queue (intentd#3002). PR-only: the queue's native
-# `Clippy (target-gated code)` step in `build` stays the final authority.
+# PRs and the merge queue also lint the macOS target on Linux (a stub C
+# compiler stands in for the darwin SDK), so a macOS-only Clippy error fails
+# the PR and the queue without spending paid macOS runner minutes (intentd#3002).
+# The queue's native macOS `build` leg runs the runtime proofs against the real
+# SDK (and `macos-preflight.yml` remains available via `ci:macos` for native
+# C/-sys checks).
 MACOS_LINT_JOBS = {"macos-cross-lint"}
 # actionlint + shellcheck over .github/workflows run in release-scripts, which
 # CI Gate requires on PRs and in the merge queue: the queue lints the merged
@@ -53,7 +55,7 @@ WORKFLOW_LINT_STEPS = (
 )
 REQUIRED = {
     "pull_request": ALWAYS_REQUIRED | WINDOWS_LINT_JOBS | MACOS_LINT_JOBS | {"pr-static", "monorepo-consumer-checks", "check", "coverage-changed", "release-scripts", "store-postgres", "passkey", "release-build"},
-    "merge_group": ALWAYS_REQUIRED | RUNTIME | WINDOWS_LINT_JOBS | {"cache-smoke", "daemon-lifecycle", "check", "gitlab-fixtures", "build", "coverage-e2e", "coverage-all", "coverage-changed", "monorepo-consumer-checks", "store-postgres", "passkey"},
+    "merge_group": ALWAYS_REQUIRED | RUNTIME | WINDOWS_LINT_JOBS | MACOS_LINT_JOBS | {"cache-smoke", "daemon-lifecycle", "check", "gitlab-fixtures", "build", "coverage-e2e", "coverage-all", "monorepo-consumer-checks", "store-postgres", "passkey"},
     "push": ALWAYS_REQUIRED | RUNTIME | WINDOWS_JOBS | {"build"},
 }
 PR_METADATA = {"pr-title", "docs-pr-scope", "conflict-markers"}
@@ -80,11 +82,10 @@ ADVISORY = {"release-fast-path", "supersede"}
 # and never decides the gate (scripts/test-merge-queue-fail-fast.py).
 QUEUE_WATCHERS = {"fail-fast"}
 RELEASE_BRANCH = "release-plz-2026-10-19T04-14-25Z"
-# macOS proofs that run once in the merge queue, all in the `build` job so
-# the paid macOS runner sets up and compiles once per entry.
+# macOS runtime proofs that run once in the merge queue, all in the `build` job
+# so the paid macOS runner sets up and compiles once per entry. Production check
+# and Clippy run in `macos-cross-lint` on Linux instead.
 NATIVE_STEPS = (
-    "Check (native production configuration)",
-    "Clippy (target-gated code)",
     "Tunnel deadline and TLS controls (macOS runtime)",
     "Codex focused diagnostics (macOS runtime)",
     "Retained capability gate fixture (macOS runtime)",
@@ -96,11 +97,12 @@ WINDOWS_LINT_STEPS = {
     "Check (Windows GNU production configuration)": "cargo check --workspace --target x86_64-pc-windows-gnu",
     "Clippy (Windows GNU target)": "cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings",
 }
-# The macOS lint, in order, in the PR-only `macos-cross-lint` job.
+# The macOS lint, in order, in the PR and queue `macos-cross-lint` job.
 MACOS_LINT_STEPS = {
     "Check (macOS production configuration)": "cargo check --workspace --target aarch64-apple-darwin",
     "Clippy (macOS target)": "cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings",
 }
+CROSS_LINT_GATE_IF = "steps.rust-changes.outputs.needed == 'true'"
 MACOS_LINT_STUB = "${{ github.workspace }}/scripts/macos-lint-cc.sh"
 # Every Windows runtime proof, in order, in the push-only `windows` job.
 WINDOWS_STEPS = {
@@ -500,6 +502,11 @@ def matrix_values(value, event):
     return json.loads(match[2] if event == match[1] else match[3])
 
 
+def strip_slot_key(text):
+    """Remove the job's own slot lookup key so a key name never masquerades as a runner OS."""
+    return re.sub(r"outputs\.slots \|\| '\{\}'\)\['[^']+'\]", "outputs.slots || '{}')['<slot>']", text)
+
+
 def windows_legs(workflow, event):
     """Jobs (and matrix legs) that would request a Windows runner on `event`."""
     legs = set()
@@ -508,12 +515,12 @@ def windows_legs(workflow, event):
         if jobs[name] != "success":
             continue
         matrix = job.get("strategy", {}).get("matrix", {})
-        candidates = [str(job.get("runs-on", ""))]
+        candidates = [strip_slot_key(str(job.get("runs-on", "")))]
         for row in matrix.get("include", []):
-            candidates.extend(str(value) for value in row.values())
+            candidates.extend(strip_slot_key(str(value)) for value in row.values())
         for key, value in matrix.items():
             if key not in ("include", "exclude"):
-                candidates.extend(str(item) for item in matrix_values(value, event))
+                candidates.extend(strip_slot_key(str(item)) for item in matrix_values(value, event))
         if any("windows" in candidate.lower() for candidate in candidates):
             legs.add(name)
     return legs
@@ -545,7 +552,7 @@ def windows_errors(workflow):
 
 
 def cross_lint_errors(workflow):
-    """The Windows GNU lint: required on PRs and in the queue, on Linux, every step in order."""
+    """The Windows GNU lint: required on PRs and in the queue, on routed Linux slots, every step in order."""
     name = "windows-cross-lint"
     job = workflow["jobs"].get(name)
     if not job:
@@ -553,8 +560,9 @@ def cross_lint_errors(workflow):
     errors = []
     if job.get("continue-on-error") or "strategy" in job:
         errors.append(f"{name}: job must stay required")
-    if "windows" in str(job.get("runs-on", "")).lower() or "needs.route.outputs.cloud" not in str(job.get("runs-on", "")):
-        errors.append(f"{name}: must run on route's cloud Linux runner")
+    runs_on = str(job.get("runs-on", ""))
+    if "windows" in strip_slot_key(runs_on).lower() or f"needs.route.outputs.slots || '{{}}')['{name}']" not in runs_on:
+        errors.append(f"{name}: must run on route's self-hosted Linux slot")
     for event in REQUIRED:
         for fork in (False, True):
             # Fork PRs are excluded through `route`, which skips them.
@@ -564,28 +572,31 @@ def cross_lint_errors(workflow):
             if runs != (event in ("pull_request", "merge_group") and not (fork and event == "pull_request")):
                 errors.append(f"{name}: wrong selection for {event}/fork={fork}")
     steps = job["steps"]
+    gate_step = next((s for s in steps if s.get("id") == "rust-changes"), None)
+    if not gate_step or gate_step.get("continue-on-error") or "if" in gate_step:
+        errors.append(f"{name}: missing unconditional rust-changes diff gate")
     found = [step.get("name") for step in steps if step.get("name") in WINDOWS_LINT_STEPS]
     if found != list(WINDOWS_LINT_STEPS):
         errors.append(f"{name}: lint steps missing or reordered {found}")
     for lint, command in WINDOWS_LINT_STEPS.items():
         step = next((s for s in steps if s.get("name") == lint), None)
-        if not step or step.get("run") != command or step.get("continue-on-error") or "if" in step:
+        if not step or step.get("run") != command or step.get("continue-on-error") or step.get("if") != CROSS_LINT_GATE_IF:
             errors.append(f"{lint}: missing required Windows lint in {name}")
     return errors
 
 
 def macos_cross_lint_errors(workflow):
-    """The macOS lint: required on PRs only, on Linux, through the stub compiler, every step in order."""
+    """The macOS lint: required on PRs and in the queue, on routed Linux slots, through the stub compiler, every step in order."""
     name = "macos-cross-lint"
     job = workflow["jobs"].get(name)
     if not job:
-        return [f"{name}: missing PR job"]
+        return [f"{name}: missing PR and merge_group job"]
     errors = []
     if job.get("continue-on-error") or "strategy" in job:
         errors.append(f"{name}: job must stay required")
     runs_on = str(job.get("runs-on", ""))
-    if "macos" in runs_on.lower() or "needs.route.outputs.cloud" not in runs_on:
-        errors.append(f"{name}: must run on route's cloud Linux runner")
+    if "macos" in strip_slot_key(runs_on).lower() or f"needs.route.outputs.slots || '{{}}')['{name}']" not in runs_on:
+        errors.append(f"{name}: must run on route's self-hosted Linux slot")
     env = job.get("env", {})
     for var in ("CC_aarch64_apple_darwin", "CXX_aarch64_apple_darwin"):
         if env.get(var) != MACOS_LINT_STUB:
@@ -595,15 +606,18 @@ def macos_cross_lint_errors(workflow):
             route = scheduled(workflow, event, fork=fork)["route"]
             runs = condition(job["if"], {**context(event, fork=fork), "needs.route.result": route},
                              success=route == "success")
-            if runs != (event == "pull_request" and not fork):
+            if runs != (event in ("pull_request", "merge_group") and not (fork and event == "pull_request")):
                 errors.append(f"{name}: wrong selection for {event}/fork={fork}")
     steps = job["steps"]
+    gate_step = next((s for s in steps if s.get("id") == "rust-changes"), None)
+    if not gate_step or gate_step.get("continue-on-error") or "if" in gate_step:
+        errors.append(f"{name}: missing unconditional rust-changes diff gate")
     found = [step.get("name") for step in steps if step.get("name") in MACOS_LINT_STEPS]
     if found != list(MACOS_LINT_STEPS):
         errors.append(f"{name}: lint steps missing or reordered {found}")
     for lint, command in MACOS_LINT_STEPS.items():
         step = next((s for s in steps if s.get("name") == lint), None)
-        if not step or step.get("run") != command or step.get("continue-on-error") or "if" in step or step.get("env"):
+        if not step or step.get("run") != command or step.get("continue-on-error") or step.get("if") != CROSS_LINT_GATE_IF or step.get("env"):
             errors.append(f"{lint}: missing required macOS lint in {name}")
     toolchain = next((s for s in steps if str(s.get("uses", "")).startswith("dtolnay/rust-toolchain@")), {})
     if toolchain.get("with", {}).get("targets") != "aarch64-apple-darwin" or "clippy" not in str(
@@ -653,7 +667,7 @@ def macos_legs(workflow, event):
     for name, job in workflow["jobs"].items():
         if jobs[name] != "success":
             continue
-        candidates = [str(job.get("runs-on", "")), str(job.get("strategy", {}).get("matrix", {}))]
+        candidates = [strip_slot_key(str(job.get("runs-on", ""))), strip_slot_key(str(job.get("strategy", {}).get("matrix", {})))]
         if any("macos" in candidate.lower() for candidate in candidates):
             legs.add(name)
     return legs
@@ -687,15 +701,21 @@ def native_errors(workflow):
     lifecycle = steps.get(MACOS_LIFECYCLE_STEP, {})
     if lifecycle.get("run") != "python3 -I -B scripts/test-daemon-lifecycle.py":
         errors.append(f"{MACOS_LIFECYCLE_STEP}: must run the real lifecycle proof")
-    # Same target dir as Check/Clippy/tests: the script's plain `cargo` calls
+    # Same target dir as the runtime proofs: the script's plain `cargo` calls
     # build for the matrix target only through CARGO_BUILD_TARGET.
     if lifecycle.get("env") != {"CARGO_BUILD_TARGET": "${{ matrix.target }}"} or lifecycle.get("working-directory"):
         errors.append(f"{MACOS_LIFECYCLE_STEP}: must share the job's target dir")
-    clippy = steps.get("Clippy (target-gated code)", {})
-    if clippy.get("run") != "cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings":
-        errors.append("native Clippy must lint all workspace targets")
-    if clippy.get("env") or clippy.get("working-directory"):
-        errors.append("native Clippy must inherit the job compilation configuration")
+    # macOS production check and Clippy belong in `macos-cross-lint` on Linux,
+    # never duplicated on the paid macOS runner in the merge queue.
+    for step in build["steps"]:
+        step_name = step.get("name", "")
+        if step_name == "Warm merge queue check cache":
+            continue
+        run = str(step.get("run", ""))
+        if step_name in ("Check (native production configuration)", "Clippy (target-gated code)") or re.search(
+                r"\bcargo\s+(?:\+\S+\s+)?(?:check|clippy)\b", run):
+            errors.append("build: macOS lint steps belong to the macos-cross-lint job")
+            break
     for name, command in (("Build (release)", "cargo build --workspace --release --target ${{ matrix.target }}"),
                           ("Warm merge queue check cache", "cargo check --workspace --target ${{ matrix.target }}")):
         step = steps.get(name)
@@ -709,13 +729,6 @@ def native_errors(workflow):
         elif condition(step.get("if", True), {**context("push"), "matrix.os": ["warp-macos-26-arm64-6x"]}) != (
                 name == "Build (release)"):
             errors.append(f"{name}: wrong selection for an ephemeral push runner")
-    # --all-targets unifies dev-dependency fixture features into intent-services
-    # and omits some feature-off production arms. Keep the non-test check too.
-    check = steps.get("Check (native production configuration)", {})
-    if check.get("run") != "cargo check --workspace --target ${{ matrix.target }}":
-        errors.append("native check must compile the non-test production configuration")
-    if check.get("env") or check.get("working-directory"):
-        errors.append("native check must inherit the job compilation configuration")
     tests = workflow["jobs"]["release-scripts"]
     if tests.get("continue-on-error") or not any(
         re.search(r"^python3 (?:-[IB] )*scripts/test-ci-native-routing.py$", step.get("run", ""), re.M)
@@ -836,7 +849,7 @@ const github = {
 };
 const core = { info: message => logs.push(message), setOutput: (name, value) => { outputs[name] = value; } };
 const context = { repo: { owner: 'intent-hq', repo: 'intentd' }, runId: 99, eventName: fixture.eventName || 'push', payload: fixture.payload || {} };
-process.env.THRESHOLD = '2';
+process.env.THRESHOLD = fixture.threshold ?? '2';
 process.env.XL_THRESHOLD = fixture.xlThreshold || '';
 // The fleet's configured bigmem limit; pass '' for the unset default (0).
 process.env.BIGMEM_THRESHOLD = fixture.bigmemThreshold ?? '2';
@@ -1058,7 +1071,9 @@ class RunnerAvailabilityTests(unittest.TestCase):
         # slot hosts raise the inotify limit to 32768).
         # Their fallback, if the route job failed, is the listed size's WarpBuild runner.
         for job_id, label in {"check": "warp-ubuntu-2404-x64-16x", "coverage-changed": "warp-ubuntu-2404-x64-16x",
-                              "coverage-e2e": "warp-ubuntu-2404-x64-16x", "coverage-all": "warp-ubuntu-2404-x64-16x"}.items():
+                              "coverage-e2e": "warp-ubuntu-2404-x64-16x", "coverage-all": "warp-ubuntu-2404-x64-16x",
+                              "windows-cross-lint": "warp-ubuntu-2404-x64-8x",
+                              "macos-cross-lint": "warp-ubuntu-2404-x64-8x"}.items():
             with self.subTest(job=job_id):
                 self.assertEqual(self.workflow["jobs"][job_id]["runs-on"],
                                  "${{ fromJSON(needs.route.outputs.slots || '{}')['%s'] || fromJSON('[\"%s\"]') }}" % (job_id, label))
@@ -1099,6 +1114,8 @@ class RunnerAvailabilityTests(unittest.TestCase):
                 slots = json.loads(outputs["slots"])
                 self.assertEqual(slots["check"], ["warp-ubuntu-2404-x64-16x"])
                 self.assertEqual(slots["coverage-changed"], ["warp-ubuntu-2404-x64-16x"])
+                self.assertEqual(slots["windows-cross-lint"], ["warp-ubuntu-2404-x64-8x"])
+                self.assertEqual(slots["macos-cross-lint"], ["warp-ubuntu-2404-x64-8x"])
                 self.assertEqual(slots["release-scripts"], ["ubuntu-24.04"])
                 cloud = json.loads(outputs["cloud"])
                 self.assertEqual(cloud["gh-linux-16x"], ["warp-ubuntu-2404-x64-16x"])
@@ -1197,11 +1214,17 @@ class RunnerAvailabilityTests(unittest.TestCase):
                 slots = json.loads(result["outputs"]["slots"])
                 self.assertEqual({key: slots[key] for key in expected}, expected)
                 self.assertEqual(slots["coverage-changed"], warp16)
-        # With a fifth slot free, the GitLab suite takes it last.
+        # With a fifth slot free, the GitLab suite takes it last among 16x jobs,
+        # and extra heavy slots go to windows-cross-lint and macos-cross-lint.
         result = run_route(self.workflow, org=[xl_slot()] + fleet, eventName="merge_group", xlThreshold="3")
         slots = json.loads(result["outputs"]["slots"])
         self.assertEqual([slots[key] for key in ("coverage-all", "coverage-e2e", "check", "daemon-lifecycle-linux", "gitlab-fixtures")],
                          [XL, XL, XL, BIG, BIG])
+        self.assertEqual((slots["windows-cross-lint"], slots["macos-cross-lint"]), (["warp-ubuntu-2404-x64-8x"],) * 2)
+        result = run_route(self.workflow, org=[xl_slot()] * 3 + [slot()] * 4, eventName="merge_group",
+                           xlThreshold="3", threshold="4", bigmemThreshold="4")
+        slots = json.loads(result["outputs"]["slots"])
+        self.assertEqual((slots["windows-cross-lint"], slots["macos-cross-lint"]), (CACHE, CACHE))
         # A queue run with only 12 GB heavy slots free never puts check there.
         result = run_route(self.workflow, org=[small_heavy_slot(), small_heavy_slot()], eventName="merge_group")
         self.assertEqual(json.loads(result["outputs"]["slots"])["check"], warp16)
@@ -1223,8 +1246,12 @@ class RunnerAvailabilityTests(unittest.TestCase):
                 for key in ("check", "coverage-changed", "coverage-all", "coverage-e2e", "daemon-lifecycle-linux", "gitlab-fixtures"):
                     self.assertEqual(slots[key], ["warp-ubuntu-2404-x64-16x"], key)
                 self.assertEqual(json.loads(result["outputs"]["linux_labels"]), ["warp-ubuntu-2404-x64-16x"])
-                # 8-core work still uses the small heavy slots.
-                self.assertEqual(json.loads(result["outputs"]["check_labels"]), CACHE)
+                # 8-core cross-lint jobs still use the small heavy slots.
+                self.assertEqual((slots["windows-cross-lint"], slots["macos-cross-lint"]), (CACHE, CACHE))
+                # With more heavy slots than the two cross-lint jobs, check_labels stays on CACHE too.
+                extra = run_route(self.workflow, org=fleet, eventName=event, payload=same_repo if event == "pull_request" else {},
+                                  jobs=[busy_xl] * 2, xlThreshold="2", threshold="4")
+                self.assertEqual(json.loads(extra["outputs"]["check_labels"]), CACHE)
         # With CI_LINUX_BIGMEM_SLOTS unset, 16-core overflow bursts even with bigmem slots online.
         result = run_route(self.workflow, org=[xl_slot(), slot(), slot()], eventName="pull_request", payload=same_repo,
                            jobs=[busy_xl], xlThreshold="1", bigmemThreshold="")
@@ -1703,18 +1730,20 @@ class NativeRoutingTests(unittest.TestCase):
                 self.assertTrue(any("wrong jobs" in error for error in routing_errors(workflow)))
 
     def test_mutations_cannot_replace_production_check_with_fixture_configuration(self):
-        for arguments in ("--all-targets", "--tests", "--features intent-services/repository-test-fixtures"):
-            with self.subTest(arguments=arguments):
-                workflow = copy.deepcopy(self.workflow)
-                step = next(s for s in workflow["jobs"]["build"]["steps"]
-                            if s.get("name") == "Check (native production configuration)")
-                step["run"] += " " + arguments
-                self.assertIn("native check must compile the non-test production configuration", native_errors(workflow))
+        for job_id, step_name in (("windows-cross-lint", "Check (Windows GNU production configuration)"),
+                                  ("macos-cross-lint", "Check (macOS production configuration)")):
+            for arguments in ("--all-targets", "--tests", "--features intent-services/repository-test-fixtures"):
+                with self.subTest(job=job_id, arguments=arguments):
+                    workflow = copy.deepcopy(self.workflow)
+                    step = next(s for s in workflow["jobs"][job_id]["steps"] if s.get("name") == step_name)
+                    step["run"] += " " + arguments
+                    errors = cross_lint_errors(workflow) if job_id == "windows-cross-lint" else macos_cross_lint_errors(workflow)
+                    self.assertTrue(any(step_name in e for e in errors))
 
     def test_macos_queue_proofs_share_one_budgeted_job(self):
-        # Check, Clippy, tunnel, Services runtime and lifecycle proofs share
-        # one macOS runner and target dir per queue entry; the budget covers a
-        # cold compile of all of them.
+        # Tunnel, Services runtime and lifecycle proofs share one macOS runner
+        # and target dir per queue entry; production check and Clippy run in
+        # macos-cross-lint on Linux instead.
         job = self.workflow["jobs"]["build"]
         self.assertGreaterEqual(job["timeout-minutes"], 90)
         self.assertFalse(job.get("continue-on-error", False))
@@ -1842,12 +1871,13 @@ class NativeRoutingTests(unittest.TestCase):
                     workflow["jobs"][job]["if"] = workflow["jobs"][job]["if"].replace(clause, "")
                     self.assertTrue(routing_errors(workflow))
 
-    def test_windows_cross_lint_runs_on_prs_and_queue_on_a_cloud_linux_runner(self):
+    def test_windows_cross_lint_runs_on_prs_and_queue_on_a_routed_linux_slot(self):
         # The Windows lint for PRs and the merge queue: the production check
-        # and Clippy for the Windows GNU target, denying warnings, on a Linux
-        # runner that can apt-install MinGW (route's `cloud` map never returns
-        # a self-hosted slot). Main pushes skip it; the push-only `windows` job
-        # compiles natively for MSVC.
+        # and Clippy for the Windows GNU target, denying warnings, on a routed
+        # self-hosted 8-core Linux slot (the image preinstalls MinGW-w64 and
+        # libssl-dev), bursting to WarpBuild 8x when the heavy pool is full.
+        # Main pushes skip it; the push-only `windows` job compiles natively
+        # for MSVC.
         job = self.workflow["jobs"]["windows-cross-lint"]
         commands = [str(step.get("run", "")) for step in job["steps"]]
         # The native job's production check, then Clippy, in that order.
@@ -1858,9 +1888,9 @@ class NativeRoutingTests(unittest.TestCase):
         toolchain = next(step for step in job["steps"] if str(step.get("uses", "")).startswith("dtolnay/rust-toolchain@"))
         self.assertEqual(toolchain["with"]["targets"], "x86_64-pc-windows-gnu")
         self.assertIn("clippy", toolchain["with"]["components"])
-        self.assertIn("needs.route.outputs.cloud", job["runs-on"])
-        self.assertIn("['gh-linux-8x']", job["runs-on"])
-        self.assertNotIn("windows", job["runs-on"].lower())
+        self.assertIn("needs.route.outputs.slots", job["runs-on"])
+        self.assertIn("['windows-cross-lint']", job["runs-on"])
+        self.assertNotIn("windows", job["runs-on"].replace("windows-cross-lint", "").lower())
         self.assertNotIn("strategy", job)
         self.assertFalse(job.get("continue-on-error"))
         for event in REQUIRED:
@@ -1868,34 +1898,90 @@ class NativeRoutingTests(unittest.TestCase):
             self.assertEqual(scheduled(self.workflow, event)["windows-cross-lint"], expected, event)
         self.assertEqual(scheduled(self.workflow, "pull_request", fork=True)["windows-cross-lint"], "skipped")
 
-    def test_macos_cross_lint_runs_on_prs_on_a_cloud_linux_runner(self):
-        # The macOS lint for PRs: the production check and Clippy for
-        # aarch64-apple-darwin, denying warnings, on a Linux runner, with
-        # scripts/macos-lint-cc.sh as the target C compiler. The queue and
-        # main skip it: the queue's native macOS `build` leg lints for real.
+    def test_macos_cross_lint_runs_on_prs_and_queue_on_a_routed_linux_slot(self):
+        # The macOS lint for PRs and the merge queue: the production check and
+        # Clippy for aarch64-apple-darwin, denying warnings, on a routed
+        # self-hosted 8-core Linux slot with scripts/macos-lint-cc.sh as the
+        # target C compiler. Main pushes skip it; the queue's native macOS
+        # `build` job runs only the runtime proofs against the real SDK.
         self.assertEqual(macos_cross_lint_errors(self.workflow), [])
         job = self.workflow["jobs"]["macos-cross-lint"]
         commands = [str(step.get("run", "")) for step in job["steps"]]
         self.assertEqual([run for run in commands if "cargo " in run], list(MACOS_LINT_STEPS.values()))
-        self.assertIn("['gh-linux-8x']", job["runs-on"])
+        self.assertIn("needs.route.outputs.slots", job["runs-on"])
+        self.assertIn("['macos-cross-lint']", job["runs-on"])
         self.assertEqual(job["env"]["AR_aarch64_apple_darwin"], "ar")
         for event in REQUIRED:
-            expected = "success" if event == "pull_request" else "skipped"
+            expected = "skipped" if event == "push" else "success"
             self.assertEqual(scheduled(self.workflow, event)["macos-cross-lint"], expected, event)
         self.assertEqual(scheduled(self.workflow, "pull_request", fork=True)["macos-cross-lint"], "skipped")
         self.assertTrue((ROOT / "scripts/macos-lint-cc.sh").stat().st_mode & 0o111)
-        # The native queue step stays the final authority.
-        build = {step.get("name"): step for step in self.workflow["jobs"]["build"]["steps"]}
-        self.assertTrue(condition(build["Clippy (target-gated code)"]["if"], context("merge_group")))
+        # Paid macOS build no longer duplicates Check or Clippy.
+        build_names = [step.get("name") for step in self.workflow["jobs"]["build"]["steps"]]
+        self.assertNotIn("Check (native production configuration)", build_names)
+        self.assertNotIn("Clippy (target-gated code)", build_names)
+
+    def test_cross_lint_diff_gate_skips_only_non_rust_prs_and_fails_safe(self):
+        for job_id in ("windows-cross-lint", "macos-cross-lint"):
+            step = next(s for s in self.workflow["jobs"][job_id]["steps"] if s.get("id") == "rust-changes")
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                       "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+                git = lambda *args: subprocess.run(["git", "-C", str(root), *args], env=env, check=True,
+                                                   capture_output=True, text=True).stdout.strip()
+                subprocess.run(["git", "init", "-q", "-b", "main", str(root)], env=env, check=True)
+                (root / "README.md").write_text("base\n")
+                git("add", "README.md")
+                git("commit", "-q", "-m", "base")
+                base = git("rev-parse", "HEAD")
+
+                def check_diff(relpath, event="pull_request", bad_head=False):
+                    git("checkout", "-q", "-B", "pr", base)
+                    target = root / relpath
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text("change\n")
+                    git("add", relpath)
+                    git("commit", "-q", "-m", "pr change")
+                    pr_head = git("rev-parse", "HEAD")
+                    git("checkout", "-q", "--detach", base)
+                    git("merge", "-q", "--no-ff", "-m", "synthetic", pr_head)
+                    out = root / "gh_output"
+                    out.unlink(missing_ok=True)
+                    res = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]], cwd=root,
+                                         env={**env, "EVENT_NAME": event,
+                                              "PR_HEAD_SHA": "0" * 40 if bad_head else pr_head,
+                                              "GITHUB_OUTPUT": str(out)},
+                                         capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    return out.read_text().strip()
+
+                with self.subTest(job=job_id):
+                    self.assertEqual(check_diff("docs/notes.md"), "needed=false")
+                    self.assertEqual(check_diff("scripts/test-foo.py"), "needed=false")
+                    self.assertEqual(check_diff("docs/notes.md", event="merge_group"), "needed=true")
+                    self.assertEqual(check_diff("docs/notes.md", bad_head=True), "needed=true")
+                    self.assertEqual(check_diff("crates/intent-services/src/lib.rs"), "needed=true")
+                    self.assertEqual(check_diff("crates/intent-services/resources/assistant-app-guide.md"), "needed=true")
+                    self.assertEqual(check_diff("Cargo.lock"), "needed=true")
+                    self.assertEqual(check_diff("clippy.toml"), "needed=true")
+                    self.assertEqual(check_diff("scripts/download_retry.py"), "needed=true")
+                    self.assertEqual(check_diff(".github/workflows/ci.yml"), "needed=true")
+                    expected_stub = "needed=true" if job_id == "macos-cross-lint" else "needed=false"
+                    self.assertEqual(check_diff("scripts/macos-lint-cc.sh"), expected_stub)
 
     def test_mutations_cannot_weaken_the_macos_cross_lint(self):
         def step(w, name):
             return next(s for s in w["jobs"]["macos-cross-lint"]["steps"] if s.get("name") == name)
         cases = {
-            "queue-too": lambda w: w["jobs"]["macos-cross-lint"].__setitem__("if", w["jobs"]["macos-cross-lint"]["if"].replace(
-                "github.event_name == 'pull_request'", "(github.event_name == 'pull_request' || github.event_name == 'merge_group')")),
+            "pr-only": lambda w: w["jobs"]["macos-cross-lint"].__setitem__(
+                "if", w["jobs"]["macos-cross-lint"]["if"].replace(
+                    "github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')",
+                    "github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true'")),
             "push": lambda w: w["jobs"]["macos-cross-lint"].__setitem__("if", "github.event_name == 'push'"),
             "on-macos": lambda w: w["jobs"]["macos-cross-lint"].__setitem__("runs-on", "macos-15"),
+            "on-cloud": lambda w: w["jobs"]["macos-cross-lint"].__setitem__(
+                "runs-on", "${{ fromJSON(needs.route.outputs.cloud || '{}')['gh-linux-8x'] || fromJSON('[\"warp-ubuntu-2404-x64-8x\"]') }}"),
             "optional": lambda w: w["jobs"]["macos-cross-lint"].__setitem__("continue-on-error", True),
             "real-cc": lambda w: w["jobs"]["macos-cross-lint"]["env"].__setitem__("CC_aarch64_apple_darwin", "clang"),
             "no-cxx": lambda w: w["jobs"]["macos-cross-lint"]["env"].pop("CXX_aarch64_apple_darwin"),
@@ -1917,11 +2003,13 @@ class NativeRoutingTests(unittest.TestCase):
                 mutate(workflow)
                 self.assertTrue(macos_cross_lint_errors(workflow))
 
-    def test_gate_requires_macos_cross_lint_on_prs(self):
+    def test_gate_requires_macos_cross_lint_on_prs_and_queue(self):
         workflow = copy.deepcopy(self.workflow)
         step = next(s for s in workflow["jobs"]["gate"]["steps"] if s.get("name") == "Check results")
         step["run"] = step["run"].replace("${{ needs.macos-cross-lint.result }}", "success")
-        self.assertIn("pull_request: macos-cross-lint=skipped", gate_errors(workflow))
+        errors = gate_errors(workflow)
+        self.assertIn("pull_request: macos-cross-lint=skipped", errors)
+        self.assertIn("merge_group: macos-cross-lint=skipped", errors)
         workflow["jobs"]["gate"]["needs"].remove("macos-cross-lint")
         self.assertIn("gate dependencies changed", gate_errors(workflow))
 
