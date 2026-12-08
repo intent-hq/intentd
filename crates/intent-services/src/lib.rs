@@ -16764,6 +16764,51 @@ impl Services {
         }
     }
 
+    /// Record whether a remote agent's provider session takes a steer
+    /// (nodeProtocol 27), from its machine's `steering` report, or clear it
+    /// when the provider exited.
+    #[doc(hidden)]
+    /// A remote agent's provider ended with no exit record coming: clear the
+    /// steer route it has now. The route is captured at once, so a later
+    /// relaunch's route survives the returned clean-up, however late it runs.
+    pub fn remote_agent_steering_lost(
+        &self,
+        agent_id: &AgentId,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let generation = self.agent_steer.generation(agent_id);
+        let services = self.clone();
+        let agent_id = agent_id.clone();
+        async move {
+            let Some(generation) = generation else {
+                return;
+            };
+            if !services.agent_steer.clear(&agent_id, generation) {
+                return;
+            }
+            let Ok(session) = services.store.get_agent_session_summary(&agent_id).await else {
+                return;
+            };
+            services
+                .publish_steerable_changed(&session.workspace_id, &agent_id)
+                .await;
+        }
+    }
+
+    pub async fn remote_agent_steering(&self, agent_id: &AgentId, supported: bool) {
+        let Some(manager) = self.agent_manager() else {
+            return;
+        };
+        if !supported && !self.agent_steer.steerable(agent_id) {
+            return;
+        }
+        let Ok(session) = self.store.get_agent_session_summary(agent_id).await else {
+            return;
+        };
+        manager
+            .set_remote_steer_route(agent_id, &session.workspace_id, supported)
+            .await;
+    }
+
     /// Broadcast a changed `WorkerSnapshot` as the transient
     /// `agent:workers-changed` event (§5.5b): never persisted, never a wake.
     pub(crate) fn publish_workers_snapshot(&self, snapshot: serde_json::Value) {

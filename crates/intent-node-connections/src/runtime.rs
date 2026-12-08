@@ -28,6 +28,9 @@ use crate::connector::Shared;
 /// JSON-RPC "internal error", for turns the node reports as failed.
 const TURN_FAILED_CODE: i64 = -32603;
 
+/// How much longer than the adapter's own steer bound a remote steer waits.
+const STEER_LINK_MARGIN: Duration = Duration::from_secs(5);
+
 /// An agent on an exposed machine, as the agent manager drives it.
 pub struct RemoteAgentRuntime {
     agent_id: AgentId,
@@ -353,6 +356,35 @@ impl AgentRuntime for RemoteAgentRuntime {
                 .map_err(|_| {
                     transport("node-link-unavailable: the cancel was not delivered to the node")
                 })
+        })
+    }
+
+    fn steer<'a>(
+        &'a self,
+        _session_id: &'a str,
+        prompt: Self::Prompt,
+    ) -> BoxFuture<'a, Result<bool, AcpError>> {
+        Box::pin(async move {
+            if let Some(error) = self.not_running() {
+                return Err(error);
+            }
+            let prompt = prompt
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| AcpError::Serde(e.to_string()))?;
+            // The machine answers once its adapter does; the margin covers
+            // the link round trip.
+            let wait = intent_acp::steering::STEERING_TIMEOUT + STEER_LINK_MARGIN;
+            let reply = self
+                .shared
+                .steer(&self.agent_id, prompt, wait)
+                .await
+                .map_err(|error| transport(&error.to_string()))?;
+            if let Some(error) = reply.error {
+                tracing::debug!(agent = %self.agent_id, %error, "remote steer not injected");
+            }
+            Ok(reply.injected)
         })
     }
 

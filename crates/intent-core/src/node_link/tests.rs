@@ -96,9 +96,10 @@ fn the_daemon_to_daemon_link_speaks_protocols_7_to_16() {
     // 18 an orchestrator's quick actions on the machine, 19 workspace
     // homes, 20 run exit reasons, 21 the provider session `_meta`, 22 the
     // setup retry, 23 `forge` in a home, 24 the GitLab token and forge, 25
-    // delegated node invites, 26 agent background workers; a protocol-7 peer
-    // still binds and runs agents.
-    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 26 });
+    // delegated node invites, 26 agent background workers, 27 steering a
+    // running turn; a protocol-7 peer still binds and runs agents.
+    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 27 });
+    assert_eq!(STEERING_PROTOCOL, 27);
     assert_eq!(SETUP_RETRY_PROTOCOL, 22);
     assert_eq!(HOME_FORGE_PROTOCOL, 23);
     assert_eq!(GITLAB_FORGE_PROTOCOL, 24);
@@ -393,6 +394,7 @@ fn executor_link_requests_golden() {
             "secretPut",
             "setupRetry",
             "skills",
+            "steer",
             "stop",
             "workerStop",
         ]
@@ -455,6 +457,7 @@ fn every_frame_is_classified_for_executors_consistently_with_the_list() {
             "setupOutput",
             "setupRetryReply",
             "skillsReply",
+            "steerReply",
             "stopAck",
             "welcome",
             "workerStopReply",
@@ -557,6 +560,8 @@ link_frame_variants! {
     NodeInviteReply(_),
     WorkerStop(_),
     WorkerStopReply(_),
+    Steer(_),
+    SteerReply(_),
 }
 
 fn sample_frame(variant: LinkFrameVariant, agent_id: &AgentId, request_id: LinkId) -> LinkFrame {
@@ -915,6 +920,16 @@ fn sample_frame(variant: LinkFrameVariant, agent_id: &AgentId, request_id: LinkI
             stopped: true,
             error: None,
         }),
+        LinkFrameVariant::Steer => LinkFrame::Steer(SteerRequest {
+            request_id,
+            agent_id: AgentId::from("a1"),
+            prompt: vec![serde_json::json!({ "type": "text", "text": "also check the tests" })],
+        }),
+        LinkFrameVariant::SteerReply => LinkFrame::SteerReply(SteerReply {
+            request_id,
+            injected: false,
+            error: Some("no running turn".into()),
+        }),
     }
 }
 
@@ -978,6 +993,7 @@ fn extra_frame_shapes(agent_id: &AgentId, request_id: LinkId) -> Vec<LinkFrame> 
                 received_at_ms: 1000,
             },
         )),
+        LinkFrame::Journal(record(17, JournalBody::Steering { supported: true })),
         LinkFrame::ForgeToken(ForgeToken {
             request_id,
             host: FORGE_HOST_GITHUB.into(),
@@ -1412,6 +1428,8 @@ fn frames_are_routed_to_their_lane() {
             ("setupRetryReply", Control),
             ("skills", Control),
             ("skillsReply", Control),
+            ("steer", Control),
+            ("steerReply", Control),
             ("stop", Control),
             ("stopAck", Control),
             ("welcome", Control),
@@ -1990,7 +2008,14 @@ fn script_frames_need_protocol_8_skills_frames_12_and_push_frames_13() {
                     JournalBody::WorkerSession { .. } | JournalBody::WorkerEvent { .. }
                 )
         );
-        let expected = if worker {
+        let steer = matches!(frame, LinkFrame::Steer(_) | LinkFrame::SteerReply(_))
+            || matches!(
+                frame,
+                LinkFrame::Journal(ref record) if matches!(record.body, JournalBody::Steering { .. })
+            );
+        let expected = if steer {
+            STEERING_PROTOCOL
+        } else if worker {
             AGENT_WORKERS_PROTOCOL
         } else if node_invite {
             NODE_INVITE_PROTOCOL

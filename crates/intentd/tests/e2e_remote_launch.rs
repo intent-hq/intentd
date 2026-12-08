@@ -67,6 +67,7 @@ mod runner_load;
 mod script_archive;
 mod secrets;
 mod setup_retry;
+mod steer;
 mod sub_agents;
 mod transfer_import;
 mod warm_checkout;

@@ -36,6 +36,8 @@ struct FakeRuntime {
     session_prompt: AtomicBool,
     /// Prompts whose future is still alive (not returned, not dropped).
     in_flight: AtomicUsize,
+    /// Content each steer carried.
+    steers: Mutex<Vec<Vec<ContentBlock>>>,
 }
 
 /// Counts a live prompt future; an aborted worker drops it.
@@ -67,6 +69,7 @@ impl FakeRuntime {
             final_stops: AtomicUsize::new(0),
             session_prompt: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
+            steers: Mutex::new(Vec::new()),
         })
     }
 
@@ -200,6 +203,14 @@ impl AgentRuntime for FakeRuntime {
             self.cancelled.lock().unwrap().push(session_id.to_owned());
             Ok(())
         })
+    }
+    fn steer<'a>(
+        &'a self,
+        _session_id: &'a str,
+        prompt: Self::Prompt,
+    ) -> BoxFuture<'a, std::result::Result<bool, AcpError>> {
+        self.steers.lock().unwrap().push(prompt);
+        Box::pin(async { Ok(true) })
     }
     fn notifications(&self) -> Notifications {
         self.notes.clone()
@@ -748,6 +759,192 @@ async fn a_placed_agent_runs_its_turns_on_the_remote_runtime() {
     // Stopping the agent stops its remote runtime.
     assert!(mgr.stop(&id).await);
     assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+}
+
+/// A remote agent whose machine reports a steerable provider session
+/// (nodeProtocol 27) is steerable, and a steer reaches its runtime without
+/// starting a new turn. Once the machine reports it gone, a steer to the
+/// busy agent is refused, as for a local session that cannot steer.
+#[tokio::test]
+async fn a_remote_agent_is_steered_through_its_runtime() {
+    let ws = WorkspaceId::from("ws-remote-steer");
+    let id = AgentId::from("agent-remote-steer");
+    let fake = FakeRuntime::new();
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "start".into(),
+        None,
+        super::super::TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    fake.wait_prompts(1).await;
+    assert!(!mgr.services.agent_steer().steerable(&id));
+
+    mgr.services.remote_agent_steering(&id, true).await;
+    assert!(mgr.services.agent_steer().steerable(&id));
+    let steered = mgr
+        .steer_send_message(
+            id.clone(),
+            ws.clone(),
+            "also check the tests".into(),
+            None,
+            super::super::TurnOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(steered["queued"], json!(false), "{steered}");
+    let steers = fake.steers.lock().unwrap().clone();
+    assert_eq!(steers.len(), 1);
+    assert!(serde_json::to_string(&steers[0])
+        .unwrap()
+        .contains("also check the tests"));
+    assert_eq!(fake.prompts.lock().unwrap().len(), 1, "no new turn started");
+    let messages = mgr
+        .services
+        .store
+        .get_agent_messages(&id, None)
+        .await
+        .unwrap();
+    assert!(messages.iter().any(|m| m.role == "user"
+        && m.metadata
+            .as_ref()
+            .is_some_and(|meta| meta["delivery"] == json!("steer"))));
+
+    mgr.services.remote_agent_steering(&id, false).await;
+    assert!(!mgr.services.agent_steer().steerable(&id));
+    let refused = mgr
+        .steer_send_message(
+            id.clone(),
+            ws.clone(),
+            "too late".into(),
+            None,
+            super::super::TurnOptions::default(),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(Error::SteerUnsupported { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(fake.steers.lock().unwrap().len(), 1);
+
+    fake.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+}
+
+/// A stop of a remote agent clears the steer route its machine reported.
+#[tokio::test]
+async fn stopping_a_remote_agent_clears_its_steer_route() {
+    let ws = WorkspaceId::from("ws-remote-steer-stop");
+    let id = AgentId::from("agent-remote-steer-stop");
+    let fake = FakeRuntime::new();
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
+    mgr.send_message(
+        id.clone(),
+        ws.clone(),
+        "start".into(),
+        None,
+        super::super::TurnOptions::default(),
+    )
+    .await
+    .unwrap();
+    fake.wait_prompts(1).await;
+    mgr.services.remote_agent_steering(&id, true).await;
+    assert!(mgr.services.agent_steer().steerable(&id));
+    fake.finish.add_permits(1);
+    wait_idle(&mgr, &id).await;
+    assert!(mgr.stop(&id).await);
+    assert!(!mgr.services.agent_steer().steerable(&id));
+}
+
+/// Review of intentd#4232: a lost agent's deferred steer clean-up clears
+/// only the route it captured, never the route of a relaunch that reported
+/// in before the clean-up ran.
+#[tokio::test]
+async fn a_late_steer_cleanup_keeps_a_relaunched_agents_route() {
+    let ws = WorkspaceId::from("ws-remote-steer-late");
+    let id = AgentId::from("agent-remote-steer-late");
+    let fake = FakeRuntime::new();
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
+    mgr.ensure_started(&id, &ws).await.unwrap();
+    mgr.services.remote_agent_steering(&id, true).await;
+    assert!(mgr.services.agent_steer().steerable(&id));
+    let old_cleanup = mgr.services.remote_agent_steering_lost(&id);
+    // The relaunch reports its own route before the old clean-up runs.
+    mgr.services.remote_agent_steering(&id, true).await;
+    old_cleanup.await;
+    assert!(
+        mgr.services.agent_steer().steerable(&id),
+        "the relaunch's route survives the old clean-up"
+    );
+    // A clean-up captured now clears that route.
+    mgr.services.remote_agent_steering_lost(&id).await;
+    assert!(!mgr.services.agent_steer().steerable(&id));
+}
+
+/// Review of intentd#4232: the old clean-up clears its route, the
+/// relaunch reports a new one, then the old clean-up publishes. The last
+/// `steerable` event still says `true`, as the route does.
+#[tokio::test]
+async fn a_stale_steer_publication_never_hides_a_relaunched_route() {
+    let ws = WorkspaceId::from("ws-remote-steer-publish");
+    let id = AgentId::from("agent-remote-steer-publish");
+    let fake = FakeRuntime::new();
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
+    mgr.ensure_started(&id, &ws).await.unwrap();
+    mgr.services.remote_agent_steering(&id, true).await;
+    let old = mgr.services.agent_steer().generation(&id).unwrap();
+    let mut sub = mgr
+        .services
+        .event_bus
+        .as_ref()
+        .unwrap()
+        .subscribe(crate::events::SubscriptionFilter::default());
+    // The old clean-up's clear, then the relaunch's report, then the old
+    // clean-up's delayed publication.
+    assert!(mgr.services.agent_steer().clear(&id, old));
+    mgr.services.remote_agent_steering(&id, true).await;
+    mgr.services.publish_steerable_changed(&ws, &id).await;
+
+    let mut last = None;
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(200)),
+        sub.recv(),
+    )
+    .await
+    {
+        for ev in batch {
+            if ev.event_type == intent_core::events::AGENT_UPDATED
+                && ev.data.get("steerable").is_some()
+            {
+                last = Some(ev.data["steerable"].clone());
+            }
+        }
+    }
+    assert_eq!(
+        last,
+        Some(serde_json::json!(true)),
+        "the last steerable event matches the live route"
+    );
+    assert!(mgr.services.agent_steer().steerable(&id));
 }
 
 /// With no node to run it, a placed agent's turn fails; it never falls

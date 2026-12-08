@@ -1611,6 +1611,7 @@ struct Recording {
     after_binds: Mutex<Vec<String>>,
     stop_acks: Mutex<Vec<String>>,
     worker_exits: Mutex<Vec<AgentId>>,
+    steering: Mutex<Vec<(AgentId, bool)>>,
 }
 
 impl intent_node_connections::NodeInbound for Recording {
@@ -1764,6 +1765,26 @@ impl intent_node_connections::NodeInbound for Recording {
 
     fn agent_worker_exited(&self, agent_id: &AgentId) {
         self.worker_exits.lock().unwrap().push(agent_id.clone());
+    }
+
+    fn agent_steering<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        supported: bool,
+    ) -> intent_core::BoxFuture<'a, ()> {
+        self.steering
+            .lock()
+            .unwrap()
+            .push((agent_id.clone(), supported));
+        Box::pin(async {})
+    }
+
+    fn agent_steering_lost(&self, agent_id: &AgentId) -> intent_core::BoxFuture<'static, ()> {
+        self.steering
+            .lock()
+            .unwrap()
+            .push((agent_id.clone(), false));
+        Box::pin(async {})
     }
 
     fn machine_became_orchestrator(&self, _: String, _: String) {}
