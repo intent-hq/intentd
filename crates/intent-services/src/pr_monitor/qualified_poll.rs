@@ -98,29 +98,56 @@ impl Services {
         };
         let original = authority.original_services()?;
         // Single-flight across processes under the PR key's `job.pr.monitor`
-        // lease: while another poll or flush holds this PR's lease, report
-        // `flushed: false` rather than starting a second concurrent poll.
+        // lease: while another poll or flush holds this PR's lease, wait up to
+        // the flush lease timeout and then report "in progress".
         let job_key = intent_store::qualified_pr_monitor_job_key(&expected)
             .ok_or(AdmissionError::Unavailable)?;
-        let Some(acquired) = self
-            .store
-            .acquire_job_lease(
-                crate::pr_monitor_job::PR_MONITOR_JOB,
-                &job_key,
-                crate::work_leases::WORK_LEASE_TTL,
-                u32::MAX,
-            )
-            .await
-            .map_err(|_| AdmissionError::Unavailable)?
-        else {
-            return Ok(false);
+        let deadline = tokio::time::Instant::now() + self.pr_monitor_flush_lease_timeout();
+        let acquired = loop {
+            control
+                .with_current(&mut || Ok(()))
+                .map_err(|_| AdmissionError::Retired)?;
+            if let Some(lease) = self
+                .store
+                .acquire_job_lease(
+                    crate::pr_monitor_job::PR_MONITOR_JOB,
+                    &job_key,
+                    crate::work_leases::WORK_LEASE_TTL,
+                    u32::MAX,
+                )
+                .await
+                .map_err(|_| AdmissionError::Unavailable)?
+            {
+                break lease;
+            }
+            let now_instant = tokio::time::Instant::now();
+            if now_instant >= deadline {
+                return Err(AdmissionError::InProgress);
+            }
+            let remaining = deadline.saturating_duration_since(now_instant);
+            tokio::time::sleep(super::PR_MONITOR_FLUSH_LEASE_POLL.min(remaining)).await;
         };
         let lease = LeaseKeeper::keep(self.store.clone(), acquired);
         // The poll judges the stored retryAt against this time; take it from
         // the clock the original's GitLab clients use.
         let now = time::OffsetDateTime::from(original.repository_connection_directory().wall_now());
-        let flushed = lease
-            .guard_writes(async {
+        let flushed = tokio::select! {
+            biased;
+            () = lease.fired() => Err(AdmissionError::Unavailable),
+            res = lease.guard_writes(async {
+                // Re-check after waiting for the lease: if the previous holder
+                // already updated or completed this row, do not re-poll against
+                // a stale `expected`.
+                let fresh_current = self
+                    .store
+                    .get_qualified_pr_monitor(&expected.monitor().monitor_id)
+                    .await
+                    .map_err(|_| AdmissionError::Unavailable)?;
+                if fresh_current.monitor() != expected.monitor()
+                    || fresh_current.target() != expected.target()
+                {
+                    return Ok(false);
+                }
                 // Even plain Flush derives sendable content from a freshly admitted read.
                 // Stored private text never becomes a replacement prompt.
                 let polled = authority
@@ -137,8 +164,8 @@ impl Services {
                 original
                     .queue_qualified_monitor_wake(&observed, &authority, delivery, now, true)
                     .await
-            })
-            .await;
+            }) => res,
+        };
         lease.release(&self.store).await;
         flushed
     }

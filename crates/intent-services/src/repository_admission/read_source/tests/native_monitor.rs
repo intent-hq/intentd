@@ -376,6 +376,77 @@ async fn native_monitor_check_honours_quota_pause_on_the_provider_clock() {
 }
 
 #[intent_test_macros::daemon_test]
+async fn native_flush_waits_for_held_job_lease_and_reports_in_progress() {
+    let provider = ReadServer::new().await;
+    let f = ActualRead::new(&provider).await;
+    routing_options(&f);
+    let registered = routing_json(&run(&f.server(), "return await ws.mr.monitor(4);").await);
+    let id = intent_core::PrMonitorId(registered["monitor"]["monitorId"].as_str().unwrap().into());
+    let services = &f.auth.service;
+    services.set_pr_monitor_flush_lease_timeout(std::time::Duration::from_millis(120));
+    let qualified = services.store.get_qualified_pr_monitor(&id).await.unwrap();
+    let job_key = intent_store::qualified_pr_monitor_job_key(&qualified).unwrap();
+
+    // 1. While the lease stays held past the timeout, native Check reports "in progress".
+    let held = services
+        .store
+        .acquire_job_lease(
+            crate::pr_monitor_job::PR_MONITOR_JOB,
+            &job_key,
+            std::time::Duration::from_secs(600),
+            u32::MAX,
+        )
+        .await
+        .unwrap()
+        .expect("hold qualified pr.monitor job lease");
+    let calls = provider.count();
+    let native = NativeRecipient::new(services.clone()).await;
+    let err = native
+        .flush(f.git.workspace.id.clone(), id.clone(), true)
+        .await
+        .expect_err("native flush must report in progress when lease stays held");
+    assert!(
+        matches!(err, intent_core::Error::StoreBusy(ref msg) if msg.contains("in progress")),
+        "expected StoreBusy(\"in progress\"), got {err:?}"
+    );
+    assert_eq!(provider.count(), calls, "no provider read while lease held");
+    services.store.release_lease(held).await.unwrap();
+
+    // 2. When the lease is released before the timeout, native Check waits and succeeds.
+    services.set_pr_monitor_flush_lease_timeout(std::time::Duration::from_secs(5));
+    let held = services
+        .store
+        .acquire_job_lease(
+            crate::pr_monitor_job::PR_MONITOR_JOB,
+            &job_key,
+            std::time::Duration::from_secs(600),
+            u32::MAX,
+        )
+        .await
+        .unwrap()
+        .expect("hold qualified pr.monitor job lease");
+    let native2 = NativeRecipient::new(services.clone()).await;
+    let calls_before = provider.count();
+    let flush_fut = native2.flush(f.git.workspace.id.clone(), id.clone(), true);
+    let release_fut = async {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert_eq!(
+            provider.count(),
+            calls_before,
+            "native flush must wait while the PR key's job lease is held"
+        );
+        services.store.release_lease(held).await.unwrap();
+    };
+    let (res, ()) = tokio::join!(flush_fut, release_fut);
+    let ok = res.expect("native flush succeeds after lease release");
+    assert_eq!(ok["ok"], json!(true));
+    assert!(
+        provider.count() > calls_before,
+        "native flush polled after lease release"
+    );
+}
+
+#[intent_test_macros::daemon_test]
 async fn native_monitor_qualified_list_account_replacement_retires_queued_output() {
     let provider = ReadServer::new().await;
     let f = ActualRead::new(&provider).await;

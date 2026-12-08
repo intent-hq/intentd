@@ -1,7 +1,8 @@
-//! A native Flush hands an admitted command to the existing monitor loop.
+//! A native Flush runs an admitted command inline under the PR key's job lease.
 //! The request cannot mint daemon caller context or choose another ACP owner.
 use super::super::{unavailable, Request, RequestState, Services, NATIVE_REQUEST};
 use super::{admission, EventSource, Projection, Recipient};
+use crate::repository_admission::AdmissionError;
 use intent_core::repository_request::RepositoryMonitorEventSource;
 use intent_core::{PrMonitorId, Result, WorkspaceId};
 use intent_store::{MonitorTargetProvenance, PersistedMonitorTarget, QualifiedPrMonitor};
@@ -17,8 +18,8 @@ pub(crate) struct Command {
     reply: tokio::sync::oneshot::Sender<Result<bool>>,
 }
 impl Command {
-    /// Called only by the existing daemon-owned monitor loop. The immutable
-    /// command keeps original admission; the loop supplies no replacement owner.
+    /// Runs inline on `store_tasks` under the PR key's `job.pr.monitor` lease.
+    /// The immutable command keeps original admission and supplies no replacement owner.
     pub(crate) async fn run(self) {
         let result = self
             .original
@@ -30,7 +31,12 @@ impl Command {
                 self.check,
             )
             .await
-            .map_err(|_| unavailable());
+            .map_err(|err| match err {
+                AdmissionError::InProgress => {
+                    intent_core::Error::StoreBusy("PR monitor check is already in progress".into())
+                }
+                _ => unavailable(),
+            });
         let _ = self.reply.send(result);
     }
 }
