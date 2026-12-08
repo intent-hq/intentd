@@ -521,9 +521,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        // Hold the keeper's lease lock so no renewal runs until the check.
+        let held = renewing.lease().await;
         let taken = renewing.loss_for_tests(&store).take().await.unwrap();
         assert!(taken.token() > renewing.token(), "a newer holder");
         assert!(!renewing.is_fired(), "take leaves the fence");
+        drop(held);
         tokio::time::timeout(timeout(), renewing.fired())
             .await
             .expect("the next renewal finds the lease lost");

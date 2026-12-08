@@ -648,16 +648,21 @@ impl JobHandler for HandsOverItsLease {
     }
 }
 
-/// Opens the FIFO at `path` for writing and closes it on drop, so a reader
-/// blocked on it reads end of file. Opening waits for a reader.
+/// Opens the FIFO at `path` for reading and writing on drop and closes it
+/// at once, before the temporary directory holding it goes: a reader blocked
+/// on it then reads end of file, and a writer blocked opening it gets its
+/// reader, so no blocking thread outlives a failed test. A read-write open
+/// of a FIFO never blocks on Linux (fifo(7)) or macOS.
 struct FifoRelease(std::path::PathBuf);
 
 impl Drop for FifoRelease {
     fn drop(&mut self) {
-        // Detached: on a failed test no reader may come, and the open would
-        // never return.
-        let path = self.0.clone();
-        std::thread::spawn(move || drop(std::fs::OpenOptions::new().write(true).open(path)));
+        drop(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.0),
+        );
     }
 }
 
@@ -730,7 +735,7 @@ async fn a_git_root_maintenance_that_lost_its_job_lease_mid_run_prunes_nothing()
         .status()
         .expect("run mkfifo");
     assert!(made.success(), "mkfifo {}", gitmodules.display());
-    let release = FifoRelease(gitmodules.clone());
+    let _release = FifoRelease(gitmodules.clone());
     let first = workspace_with_a_gone_root(
         services.store(),
         "2020-01-01T00:00:00Z",
@@ -772,7 +777,6 @@ async fn a_git_root_maintenance_that_lost_its_job_lease_mid_run_prunes_nothing()
     let loss = loss.lock().unwrap().take().expect("the run's seam");
     let taken = loss.lose().await.expect("lose the job lease");
     drop(writer);
-    std::mem::forget(release);
 
     let refused = || {
         captured
