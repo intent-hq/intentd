@@ -606,6 +606,7 @@ fn sample_frame(variant: LinkFrameVariant, agent_id: &AgentId, request_id: LinkI
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
+            load_recorded_session: None,
             harness_version: None,
             session_meta: None,
             warm: None,
@@ -1632,6 +1633,7 @@ fn launch_profile_env_never_debug_renders_its_values() {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version: None,
         session_meta: None,
         warm: None,
@@ -1674,6 +1676,7 @@ fn launch_without_a_profile_omits_profile_env() {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version: None,
         session_meta: None,
         warm: None,
@@ -2151,6 +2154,7 @@ fn a_launch_with_a_checkout_needs_protocol_10() {
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
+            load_recorded_session: None,
             harness_version: None,
             session_meta: None,
             warm: None,
@@ -2191,6 +2195,7 @@ fn a_launch_with_mcp_proxies_needs_protocol_11_and_carries_names_only() {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version: None,
         session_meta: None,
         warm: None,
@@ -2253,6 +2258,7 @@ fn a_launch_carries_the_harness_version_on_any_protocol() {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version,
         session_meta: None,
         warm: None,
@@ -2297,6 +2303,7 @@ fn a_launch_into_another_agents_checkout_needs_protocol_13() {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version: None,
         session_meta: None,
         warm: None,
@@ -3027,6 +3034,7 @@ fn a_launchs_git_identity_is_optional_and_closed() {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version: None,
         session_meta: None,
         warm: None,
@@ -3052,6 +3060,7 @@ fn a_launchs_git_identity_is_optional_and_closed() {
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
+            load_recorded_session: None,
             harness_version: None,
             session_meta: None,
             warm: None,
@@ -3108,6 +3117,7 @@ fn labelled_launch(labels: LaunchLabels) -> LaunchCommand {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version: None,
         session_meta: None,
         warm: None,
@@ -3598,6 +3608,7 @@ fn a_full_launch_frame_keeps_its_wire_shape() {
         }),
         new_machine: Some(MachineName("box-2".into())),
         resumed_from_disk: true,
+        load_recorded_session: Some(true),
         harness_version: Some("3.2".into()),
         session_meta: Some(LaunchSessionMeta {
             new: Some(serde_json::Map::from_iter([("n".to_owned(), json!(1))])),
@@ -3637,6 +3648,7 @@ fn a_full_launch_frame_keeps_its_wire_shape() {
         "gitIdentity": { "name": "Ada", "email": "ada@example.com" },
         "newMachine": "box-2",
         "resumedFromDisk": true,
+        "loadRecordedSession": true,
         "harnessVersion": "3.2",
         "sessionMeta": { "new": { "n": 1 }, "load": { "l": 2 } },
         "warm": { "script": "make warm", "refreshHours": 24 },
@@ -3646,4 +3658,142 @@ fn a_full_launch_frame_keeps_its_wire_shape() {
     assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     assert_eq!(serde_json::from_value::<LinkFrame>(wire).unwrap(), frame);
     assert_eq!(LinkFrame::decode(&frame.encode().unwrap()).unwrap(), frame);
+}
+
+/// `loadRecordedSession` rides on any protocol without bumping `nodeProtocol`:
+/// `None` is omitted on the wire (older backends), while `Some(true)` and
+/// `Some(false)` serialize explicitly so the machine can distinguish an
+/// explicit fresh start from an older backend. When present it is
+/// authoritative regardless of `sessionMeta`; when absent the fallback covers
+/// disk resumes, new-machine launches, and older protocol peers without
+/// inspecting provider-specific metadata keys.
+#[test]
+fn launch_load_recorded_session_wire_and_decision_contract() {
+    let obj = |v: Value| match v {
+        Value::Object(map) => map,
+        _ => unreachable!(),
+    };
+    let claude_full = LaunchSessionMeta {
+        new: Some(obj(json!({
+            "systemPrompt": "INSTRUCTIONS",
+            "claudeCode": { "options": { "disallowedTools": ["Task"] } },
+        }))),
+        load: Some(obj(json!({
+            "systemPrompt": "INSTRUCTIONS",
+            "claudeCode": { "options": { "disallowedTools": ["Task"] } },
+        }))),
+    };
+    let claude_new_only = LaunchSessionMeta {
+        new: claude_full.new.clone(),
+        load: None,
+    };
+    let codex_meta = LaunchSessionMeta {
+        new: Some(obj(json!({ "sessionTitle": "Named agent" }))),
+        load: None,
+    };
+    let future_provider_meta = LaunchSessionMeta {
+        new: Some(obj(json!({
+            "systemPrompt": "INSTRUCTIONS",
+            "customProvider": { "mode": "strict" },
+        }))),
+        load: None,
+    };
+
+    // Wire serialization: None omitted, Some(false) and Some(true) explicit,
+    // no protocol bump.
+    let mut command = labelled_launch(LaunchLabels::default());
+    assert_eq!(command.load_recorded_session, None);
+    let legacy_wire = serde_json::to_value(&command).unwrap();
+    assert!(
+        legacy_wire.get("loadRecordedSession").is_none(),
+        "{legacy_wire}"
+    );
+    assert_eq!(
+        serde_json::from_value::<LaunchCommand>(legacy_wire)
+            .unwrap()
+            .load_recorded_session,
+        None
+    );
+
+    for explicit in [false, true] {
+        command.load_recorded_session = Some(explicit);
+        assert_eq!(
+            LinkFrame::Launch(Box::new(command.clone())).min_protocol(),
+            NODE_LINK_PROTOCOLS.min
+        );
+        let wire = serde_json::to_value(&command).unwrap();
+        assert_eq!(wire["loadRecordedSession"], json!(explicit), "{wire}");
+        assert_eq!(
+            serde_json::from_value::<LaunchCommand>(wire).unwrap(),
+            command
+        );
+    }
+
+    // Explicit flag is authoritative across every provider and metadata shape.
+    for meta in [
+        None,
+        Some(claude_full.clone()),
+        Some(claude_new_only.clone()),
+        Some(codex_meta.clone()),
+        Some(future_provider_meta.clone()),
+    ] {
+        let mut reload = labelled_launch(LaunchLabels::default());
+        reload.load_recorded_session = Some(true);
+        reload.session_meta = meta.clone();
+        assert!(
+            reload.should_load_recorded_session(),
+            "Some(true) must load for meta={meta:?}"
+        );
+
+        let mut fresh = labelled_launch(LaunchLabels::default());
+        fresh.load_recorded_session = Some(false);
+        fresh.resumed_from_disk = true;
+        fresh.session_meta = meta.clone();
+        assert!(
+            !fresh.should_load_recorded_session(),
+            "Some(false) must start fresh for meta={meta:?}"
+        );
+    }
+
+    // Legacy fallback (`load_recorded_session: None` from an older head):
+    // 1. Disk resume always reloads, regardless of provider metadata.
+    for meta in [
+        None,
+        Some(claude_full.clone()),
+        Some(claude_new_only.clone()),
+        Some(codex_meta.clone()),
+        Some(future_provider_meta.clone()),
+    ] {
+        let mut resumed = labelled_launch(LaunchLabels::default());
+        resumed.resumed_from_disk = true;
+        resumed.session_meta = meta.clone();
+        assert!(
+            resumed.should_load_recorded_session(),
+            "legacy disk resume must load for meta={meta:?}"
+        );
+    }
+
+    // 2. Move to a new machine never reloads.
+    let mut moved = labelled_launch(LaunchLabels::default());
+    moved.new_machine = Some(MachineName("box-2".into()));
+    moved.session_meta = Some(claude_full.clone());
+    assert!(!moved.should_load_recorded_session());
+
+    // 3. Same-machine launch from an older head reloads when `load` is present
+    // or `new` does not inject `systemPrompt`, and skips when `new` injects
+    // `systemPrompt` without `load` (pre-restart-recovery Claude head).
+    let mut legacy_none = labelled_launch(LaunchLabels::default());
+    assert!(legacy_none.should_load_recorded_session());
+
+    legacy_none.session_meta = Some(claude_full);
+    assert!(legacy_none.should_load_recorded_session());
+
+    legacy_none.session_meta = Some(codex_meta);
+    assert!(legacy_none.should_load_recorded_session());
+
+    legacy_none.session_meta = Some(claude_new_only);
+    assert!(!legacy_none.should_load_recorded_session());
+
+    legacy_none.session_meta = Some(future_provider_meta);
+    assert!(!legacy_none.should_load_recorded_session());
 }

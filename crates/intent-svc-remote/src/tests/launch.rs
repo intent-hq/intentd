@@ -407,6 +407,11 @@ async fn a_launch_carries_the_local_session_meta_from_protocol_21() {
             })
             .await;
         assert_eq!(launch.provider, provider);
+        assert_eq!(
+            launch.load_recorded_session,
+            Some(false),
+            "fresh launch must explicitly request a new session ({provider} older={older})"
+        );
         let recorded = store
             .get_agent_session_summary(&agent)
             .await
@@ -488,9 +493,198 @@ async fn a_same_machine_relaunch_carries_session_meta_load() {
         })
         .await;
     assert!(!launch.resumed_from_disk);
+    assert_eq!(launch.load_recorded_session, Some(true));
     let meta = launch.session_meta.expect("session meta");
     let loaded = meta.load.expect("same-machine relaunch keeps meta.load");
     assert_eq!(loaded["systemPrompt"], "RELAUNCH-META-MARKER", "{loaded:?}");
+    f.node.shutdown();
+}
+
+/// Head sets `loadRecordedSession` explicitly across Claude and non-Claude
+/// providers for every launch lifecycle: `Some(false)` on fresh starts and
+/// moves to another machine, and `Some(true)` on same-machine relaunches and
+/// disk resumes — independent of whether the provider carries `sessionMeta.load`.
+#[tokio::test]
+async fn launch_sets_explicit_load_recorded_session_for_claude_and_non_claude() {
+    let (f, mut link, _machine) = fixture().await;
+    let store = f.services.store();
+    let node_id = f.node.status().node_id;
+    let admitted_view = f.admit(r#"{"target":"remote"}"#).await.unwrap();
+
+    let place_agent = |provider: &str, suffix: &str| {
+        let f = &f;
+        let view = admitted_view.clone();
+        let provider = provider.to_owned();
+        let name = format!("{provider}-{suffix}");
+        async move {
+            let agent = f.agent_with(&view, &provider).await;
+            f.port()
+                .launch(
+                    &f.services,
+                    RemoteLaunchRequest {
+                        workspace_id: workspace(),
+                        agent_id: agent.clone(),
+                        view,
+                    },
+                )
+                .await
+                .unwrap();
+            let store = f.services.store();
+            let mut session = store
+                .get_agent_session_with_transcript(&agent)
+                .await
+                .unwrap();
+            session.name = name;
+            session.system_prompt = Some("EXPLICIT-RELOAD-INSTRUCTIONS".into());
+            store
+                .update_agent_session(&workspace(), &session)
+                .await
+                .unwrap();
+            agent
+        }
+    };
+
+    for provider in ["claude-code", "codex", "mock"] {
+        // 1. Fresh start: Some(false), meta.load omitted.
+        let fresh_agent = place_agent(provider, "fresh").await;
+
+        let _rt = f.port().runtime(&f.services, &fresh_agent).await.unwrap();
+        let fresh_launch = link
+            .expect(|frame| match frame {
+                LinkFrame::Launch(command) if command.agent_id == fresh_agent => Some(command),
+                _ => None,
+            })
+            .await;
+        assert_eq!(
+            fresh_launch.load_recorded_session,
+            Some(false),
+            "{provider} fresh launch"
+        );
+        assert!(!fresh_launch.resumed_from_disk, "{provider} fresh launch");
+        assert!(
+            fresh_launch.new_machine.is_none(),
+            "{provider} fresh launch"
+        );
+        assert_eq!(
+            fresh_launch
+                .session_meta
+                .as_ref()
+                .and_then(|m| m.load.as_ref()),
+            None,
+            "{provider} fresh launch omits meta.load"
+        );
+
+        // 2. Same-machine relaunch: Some(true), resumed_from_disk = false.
+        let relaunch_agent = place_agent(provider, "relaunch").await;
+        crate::view::update(store, &workspace(), &relaunch_agent, |view| {
+            view.launched_on = Some(node_id.clone());
+        })
+        .await
+        .unwrap();
+
+        let _rt = f
+            .port()
+            .runtime(&f.services, &relaunch_agent)
+            .await
+            .unwrap();
+        let same_machine = link
+            .expect(|frame| match frame {
+                LinkFrame::Launch(command) if command.agent_id == relaunch_agent => Some(command),
+                _ => None,
+            })
+            .await;
+        assert_eq!(
+            same_machine.load_recorded_session,
+            Some(true),
+            "{provider} same-machine relaunch"
+        );
+        assert!(
+            !same_machine.resumed_from_disk,
+            "{provider} same-machine relaunch"
+        );
+        assert!(
+            same_machine.new_machine.is_none(),
+            "{provider} same-machine relaunch"
+        );
+        assert_eq!(
+            same_machine
+                .session_meta
+                .as_ref()
+                .and_then(|m| m.load.as_ref())
+                .is_some(),
+            provider == "claude-code",
+            "{provider} same-machine meta.load"
+        );
+
+        // 3. Disk resume: Some(true), resumed_from_disk = true.
+        let disk_agent = place_agent(provider, "disk").await;
+        crate::view::update(store, &workspace(), &disk_agent, |view| {
+            view.launched_on = Some(node_id.clone());
+        })
+        .await
+        .unwrap();
+        f.services
+            .remote_feature()
+            .unwrap()
+            .cloud
+            .mark_disk_resumed(disk_agent.as_str());
+
+        let _rt = f.port().runtime(&f.services, &disk_agent).await.unwrap();
+        let disk_launch = link
+            .expect(|frame| match frame {
+                LinkFrame::Launch(command) if command.agent_id == disk_agent => Some(command),
+                _ => None,
+            })
+            .await;
+        assert_eq!(
+            disk_launch.load_recorded_session,
+            Some(true),
+            "{provider} disk resume"
+        );
+        assert!(disk_launch.resumed_from_disk, "{provider} disk resume");
+        assert!(disk_launch.new_machine.is_none(), "{provider} disk resume");
+        assert_eq!(
+            disk_launch
+                .session_meta
+                .as_ref()
+                .and_then(|m| m.load.as_ref())
+                .is_some(),
+            provider == "claude-code",
+            "{provider} disk resume meta.load"
+        );
+
+        // 4. Move to a new machine: Some(false), new_machine = Some(...), meta.load omitted.
+        let moved_agent = place_agent(provider, "moved").await;
+        crate::view::update(store, &workspace(), &moved_agent, |view| {
+            view.launched_on = Some("other-machine-id".into());
+        })
+        .await
+        .unwrap();
+
+        let _rt = f.port().runtime(&f.services, &moved_agent).await.unwrap();
+        let moved_launch = link
+            .expect(|frame| match frame {
+                LinkFrame::Launch(command) if command.agent_id == moved_agent => Some(command),
+                _ => None,
+            })
+            .await;
+        assert_eq!(
+            moved_launch.load_recorded_session,
+            Some(false),
+            "{provider} new-machine launch"
+        );
+        assert!(!moved_launch.resumed_from_disk, "{provider} new-machine");
+        assert!(moved_launch.new_machine.is_some(), "{provider} new-machine");
+        assert_eq!(
+            moved_launch
+                .session_meta
+                .as_ref()
+                .and_then(|m| m.load.as_ref()),
+            None,
+            "{provider} new-machine omits meta.load"
+        );
+    }
+
     f.node.shutdown();
 }
 
