@@ -1129,7 +1129,7 @@ impl Default for AgentsSettings {
             tool_payload_retention_days: DEFAULT_TOOL_PAYLOAD_RETENTION_DAYS,
             resume_interrupted_on_start: ResumeInterruptedOnStart::Auto,
             permission_policy: AgentPermissionPolicy::Allow,
-            resume_prompt_enabled: true,
+            resume_prompt_enabled: false,
             resume_prompt_threshold_tokens: DEFAULT_CONTEXT_THRESHOLD_TOKENS,
             auto_compact_enabled: false,
             auto_compact_threshold_tokens: DEFAULT_CONTEXT_THRESHOLD_TOKENS,
@@ -2678,7 +2678,7 @@ resumeInterruptedOnStart = "auto"
 # Resume prompt -- whether the app asks before a send re-sends a large
 # conversation whose prompt cache has expired, and the minimum context size in
 # tokens for that prompt (10000-10000000).
-resumePromptEnabled = true
+resumePromptEnabled = false
 resumePromptThresholdTokens = 200000
 # Auto-compaction -- when on, the daemon compacts a large idle agent shortly
 # before its prompt cache expires (only providers with a cache of at least 30
@@ -4309,7 +4309,7 @@ mod tests {
     #[test]
     fn resume_cost_settings_defaults_template_and_ranges() {
         let d = SettingsFile::default().agents;
-        assert!(d.resume_prompt_enabled);
+        assert!(!d.resume_prompt_enabled);
         assert!(!d.auto_compact_enabled);
         assert_eq!(d.resume_prompt_threshold_tokens, 200_000);
         assert_eq!(d.auto_compact_threshold_tokens, 200_000);
@@ -4317,11 +4317,11 @@ mod tests {
         assert_eq!(templated.agents, d);
 
         let parsed = SettingsFile::parse_str(
-            "[agents]\nresumePromptEnabled = false\nresumePromptThresholdTokens = 50000\n\
+            "[agents]\nresumePromptEnabled = true\nresumePromptThresholdTokens = 50000\n\
              autoCompactEnabled = true\nautoCompactThresholdTokens = 10000\n",
         )
         .expect("legal values parse");
-        assert!(!parsed.agents.resume_prompt_enabled);
+        assert!(parsed.agents.resume_prompt_enabled);
         assert_eq!(parsed.agents.resume_prompt_threshold_tokens, 50_000);
         assert!(parsed.agents.auto_compact_enabled);
         assert_eq!(parsed.agents.auto_compact_threshold_tokens, 10_000);
