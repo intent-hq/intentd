@@ -10,6 +10,7 @@ import selectors
 import shlex
 import shutil
 import socket
+import socketserver
 import signal
 import subprocess
 import sys
@@ -43,11 +44,17 @@ class Responses(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class LoopbackHTTPServer(http.server.HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 with tempfile.TemporaryDirectory(prefix="intent-codex-policy-") as home:
     env = {"PATH": os.environ["PATH"], "HOME": home, "CODEX_HOME": home}
     version = subprocess.check_output([binary, "--version"], env=env, text=True).strip()
     print(version, flush=True)
-    server = http.server.HTTPServer(("127.0.0.1", 0), Responses)
+    server = LoopbackHTTPServer(("127.0.0.1", 0), Responses)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     # Start with hostile but version-compatible user config. agents.enabled is

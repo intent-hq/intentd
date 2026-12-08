@@ -340,7 +340,12 @@ async fn auth_login_captures_dual_urls_and_completes_via_deliver_callback() {
     let script = fx.write_fake_cli(
         "fake-claude-login",
         r#"#!/usr/bin/env python3
-import http.server, os, subprocess, sys, urllib.parse
+import http.server, os, socketserver, subprocess, sys, urllib.parse
+
+class LoopbackHTTPServer(http.server.HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -357,7 +362,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+srv = LoopbackHTTPServer(("127.0.0.1", 0), Handler)
 srv.got_callback = False
 port = srv.server_address[1]
 browser = os.environ["BROWSER"]
