@@ -47,3 +47,22 @@ pub async fn update(
         .await?;
     Ok(true)
 }
+
+/// Whether the agent's view places it on `machine` now. A missing view, an
+/// unreadable session or another workspace reads as not placed there.
+pub async fn placed_on(
+    store: &Store,
+    workspace_id: &WorkspaceId,
+    agent_id: &AgentId,
+    machine: &str,
+) -> bool {
+    if machine.is_empty() {
+        return false;
+    }
+    let Ok(session) = store.get_agent_session_summary(agent_id).await else {
+        return false;
+    };
+    &session.workspace_id == workspace_id
+        && RemotePlacementView::from_metadata(session.metadata.as_ref())
+            .is_some_and(|view| view.node_id == machine)
+}

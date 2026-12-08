@@ -936,7 +936,10 @@ async fn executor_shutdown_settles_launches_arriving_on_a_live_link() {
         .unwrap();
     // Shut down while a0's burst is being journaled (after its Started).
     let mut first = next_record(&mut dialed).await;
-    if matches!(first.body, JournalBody::Started { .. }) {
+    while matches!(
+        first.body,
+        JournalBody::Started { .. } | JournalBody::Steering { .. }
+    ) {
         first = next_record(&mut dialed).await;
     }
     assert!(matches!(first.body, JournalBody::Notification { .. }));

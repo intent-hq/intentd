@@ -1570,7 +1570,26 @@ impl Shared {
                 inbound.agent_worker_exited(agent_id);
             }
         }
+        self.clear_steering(&ended);
         ended.len()
+    }
+
+    /// `agents`' providers are gone with no exit record coming: drop their
+    /// steer routes (nodeProtocol 27) so they stop showing as steerable.
+    fn clear_steering(&self, agents: &[AgentId]) {
+        let Some(inbound) = self.inbound.clone() else {
+            return;
+        };
+        if agents.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let agents = agents.to_vec();
+        // caller-binding: allow — clears the steer routes of agents this link ended
+        tokio::spawn(async move {
+            for agent_id in &agents {
+                inbound.agent_steering(agent_id, false).await;
+            }
+        });
     }
 
     /// The machine started again from its disk: `agents`' processes are
@@ -1593,6 +1612,7 @@ impl Shared {
                 inbound.agent_worker_exited(agent_id);
             }
         }
+        self.clear_steering(agents);
     }
 
     /// A new process of `agent_id` is launched here: the mark of one lost
@@ -4284,14 +4304,26 @@ async fn record_placement(
         }
         JournalBody::Steering { supported } => {
             if let Some(inbound) = shared.inbound() {
-                inbound.agent_steering(agent_id, *supported).await;
+                // A record from a machine the agent left never routes a steer.
+                let machine = shared.machine_id();
+                if crate::view::placed_on(&shared.store, &record.workspace_id, agent_id, &machine)
+                    .await
+                {
+                    inbound.agent_steering(agent_id, *supported).await;
+                }
             }
             return;
         }
         JournalBody::Exited { .. } => {
             if let Some(inbound) = shared.inbound() {
                 inbound.agent_worker_exited(agent_id);
-                inbound.agent_steering(agent_id, false).await;
+                // A late exit from a machine the agent left keeps the live route.
+                let machine = shared.machine_id();
+                if crate::view::placed_on(&shared.store, &record.workspace_id, agent_id, &machine)
+                    .await
+                {
+                    inbound.agent_steering(agent_id, false).await;
+                }
             }
         }
         _ => {}
