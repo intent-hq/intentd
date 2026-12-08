@@ -527,6 +527,8 @@ impl JobRunner {
             services: self.services.clone(),
             fence: keeper.fence(),
             run,
+            #[cfg(any(test, feature = "test-hooks"))]
+            loss: Arc::new(keeper.loss_for_tests(&self.store)),
         };
         // The run's task gets the lease only once it is spawned: if the
         // drain refuses the spawn, this pass still holds the lease and

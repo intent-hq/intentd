@@ -445,6 +445,80 @@ async fn a_drain_stops_the_runner_and_releases_the_running_job_lease() {
     );
 }
 
+/// Hands its run's [`intent_store::LeaseLoss`] to the test, then blocks
+/// until dropped.
+struct Losable {
+    loss: Arc<std::sync::Mutex<Option<Arc<intent_store::LeaseLoss>>>>,
+    started: Arc<Notify>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl JobHandler for Losable {
+    fn spec(&self) -> JobSpec {
+        periodic("test.losable")
+    }
+
+    fn run(&self, ctx: JobContext) -> JobFuture {
+        *self.loss.lock().unwrap() = Some(ctx.lease_loss());
+        let started = Arc::clone(&self.started);
+        let dropped = Arc::clone(&self.dropped);
+        Box::pin(async move {
+            let _flag = DropFlag(dropped);
+            started.notify_one();
+            std::future::pending::<Result<JobNext>>().await
+        })
+    }
+}
+
+/// The lease-loss test seam (`JobContext::lease_loss`) on `SQLite`: losing
+/// a running job's lease hands it to a newer holder and fires the run's
+/// fence, so the runner drops the run, records nothing, and cannot run the
+/// job again until that holder lets go.
+#[tokio::test]
+async fn a_run_whose_lease_the_test_loses_is_dropped_and_records_nothing() {
+    let (_dir, services) = services().await;
+    let handler = Arc::new(Losable {
+        loss: Arc::default(),
+        started: Arc::new(Notify::new()),
+        dropped: Arc::new(AtomicBool::new(false)),
+    });
+    let runner = services
+        .spawn_job_runner(vec![Arc::clone(&handler) as Arc<dyn JobHandler>], fast())
+        .unwrap();
+    tokio::time::timeout(wait(), handler.started.notified())
+        .await
+        .expect("the handler starts");
+    let loss = handler.loss.lock().unwrap().take().expect("the run's seam");
+
+    let taken = loss.lose().await.unwrap();
+    until("the runner to drop the run", || {
+        handler.dropped.load(Ordering::SeqCst)
+    })
+    .await;
+    let status = services
+        .store()
+        .job_status("test.losable", "")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!status.finished, "a lost run records no result");
+    assert!(
+        status.last_token.unwrap() < taken.token(),
+        "the test's holder is newer than the run's"
+    );
+    assert!(
+        services
+            .store()
+            .acquire_job_lease("test.losable", "", HOUR, 2)
+            .await
+            .unwrap()
+            .is_none(),
+        "the test's holder keeps the job lease"
+    );
+    services.store().release_lease(taken).await.unwrap();
+    runner.abort();
+}
+
 #[tokio::test]
 async fn an_aborted_runner_cancels_its_running_handlers() {
     let (_dir, services) = services().await;

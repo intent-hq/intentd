@@ -61,6 +61,9 @@ pub struct LeaseKeeper {
     renewer: tokio::task::JoinHandle<()>,
     /// The lease as [`Self::guard_writes`] guards it.
     guard: Arc<GuardedLease>,
+    /// The fence's sender, for [`LeaseLoss::fire`].
+    #[cfg(any(test, feature = "test-support"))]
+    fire: watch::Sender<Option<String>>,
 }
 
 /// Fires once the kept lease is lost; clones share one fence.
@@ -143,6 +146,8 @@ impl LeaseKeeper {
             lease: lease.identity(),
         });
         let lease = Arc::new(Mutex::new(Some(lease)));
+        #[cfg(any(test, feature = "test-support"))]
+        let fire = tx.clone();
         let renewer =
             intent_core::spawn_daemon(renew_until_lost(renewer, Arc::clone(&lease), margin, tx));
         Self {
@@ -153,6 +158,8 @@ impl LeaseKeeper {
             fence: LeaseFence(rx),
             renewer,
             guard,
+            #[cfg(any(test, feature = "test-support"))]
+            fire,
         }
     }
 
@@ -234,6 +241,86 @@ impl LeaseKeeper {
                 error = %e,
                 "lease release failed; it lapses by TTL"
             );
+        }
+    }
+}
+
+/// Test seam: makes a kept lease lost on demand, as if another process took
+/// it, so a test can stop the work under it at a chosen point. From
+/// [`LeaseKeeper::loss_for_tests`].
+///
+/// [`Self::take`] frees the lease and acquires its key as a new holder (a
+/// higher token) through the lease API, on `SQLite` and Postgres alike:
+/// the keeper's next renewal finds it lost, and on Postgres every guarded
+/// write fails with `Error::LeaseLost` from then on. [`Self::fire`] fires
+/// the keeper's fence now, as that renewal would. [`Self::lose`] does both.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct LeaseLoss {
+    store: Store,
+    lease: Lease,
+    fire: watch::Sender<Option<String>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl LeaseLoss {
+    /// Frees the kept lease and acquires its key as a new holder, for the
+    /// kept lease's TTL. The fence is left as it is. Returns the new lease;
+    /// release it (`Store::release_lease`) to let the key be taken again.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::release_lease`] and [`Store::acquire_lease`] (or
+    /// [`Store::acquire_job_lease`] for a job lease); `Error::Internal`
+    /// when another holder acquired the freed key first.
+    pub async fn take(&self) -> intent_core::Result<Lease> {
+        let (scope, key, ttl) = (self.lease.scope(), self.lease.key(), self.lease.ttl());
+        self.store.release_lease(self.lease.identity()).await?;
+        let taken = match scope.strip_prefix(crate::JOB_LEASE_SCOPE_PREFIX) {
+            Some(kind) => {
+                self.store
+                    .acquire_job_lease(kind, key, ttl, u32::MAX)
+                    .await?
+            }
+            None => self.store.acquire_lease(scope, key, ttl).await?,
+        };
+        taken.ok_or_else(|| {
+            intent_core::Error::Internal(format!(
+                "lease {scope}/{key} was acquired by another holder before the test took it"
+            ))
+        })
+    }
+
+    /// Fires the keeper's fence now with `reason`, as a renewal that found
+    /// the lease lost would. The store is left as it is.
+    pub fn fire(&self, reason: &str) {
+        self.fire.send_replace(Some(reason.to_owned()));
+    }
+
+    /// [`Self::take`], then [`Self::fire`]: the lease is lost and its holder
+    /// knows it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::take`]; the fence is not fired then.
+    pub async fn lose(&self) -> intent_core::Result<Lease> {
+        let taken = self.take().await?;
+        self.fire("test: the lease was taken by another holder");
+        Ok(taken)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl LeaseKeeper {
+    /// Test seam: a [`LeaseLoss`] for this keeper's lease on `store`, the
+    /// store it was acquired on.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn loss_for_tests(&self, store: &Store) -> LeaseLoss {
+        LeaseLoss {
+            store: store.clone(),
+            lease: self.guard.lease.identity(),
+            fire: self.fire.clone(),
         }
     }
 }
@@ -395,6 +482,55 @@ mod tests {
             store.lease_is_held(&other).await.unwrap(),
             "a lost keeper's release leaves the new holder"
         );
+    }
+
+    /// The test seam: `lose` hands the key to a new holder and fires the
+    /// fence at once, for a plain lease and a job lease alike; `take` alone
+    /// leaves the fence until the keeper's next renewal finds the loss.
+    #[tokio::test]
+    async fn a_lease_loss_takes_the_key_and_fires_the_fence_on_demand() {
+        let (store, _dir) = sqlite().await;
+        let plain = LeaseKeeper::acquire(&store, "scan", "", TTL)
+            .await
+            .unwrap()
+            .unwrap();
+        let job = LeaseKeeper::keep(
+            store.clone(),
+            store
+                .acquire_job_lease("test.job", "k", TTL, 4)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        for keeper in [&plain, &job] {
+            assert!(!keeper.is_fired());
+            let taken = keeper.loss_for_tests(&store).lose().await.unwrap();
+            assert!(keeper.is_fired(), "the fence fired on demand");
+            assert!(keeper.fence().reason().unwrap().contains("taken"));
+            assert_eq!((taken.scope(), taken.key()), (keeper.scope(), keeper.key()));
+            assert!(taken.token() > keeper.token(), "a newer holder");
+            assert!(store.lease_is_held(&taken).await.unwrap());
+            assert!(!store
+                .lease_is_held(keeper.lease().await.as_ref().unwrap())
+                .await
+                .unwrap());
+        }
+
+        let ttl = Duration::from_millis(100);
+        let renewing = LeaseKeeper::acquire(&store, "renewing", "", ttl)
+            .await
+            .unwrap()
+            .unwrap();
+        // Hold the keeper's lease lock so no renewal runs until the check.
+        let held = renewing.lease().await;
+        let taken = renewing.loss_for_tests(&store).take().await.unwrap();
+        assert!(taken.token() > renewing.token(), "a newer holder");
+        assert!(!renewing.is_fired(), "take leaves the fence");
+        drop(held);
+        tokio::time::timeout(timeout(), renewing.fired())
+            .await
+            .expect("the next renewal finds the lease lost");
+        assert!(renewing.fence().reason().unwrap().contains("lost"));
     }
 
     /// A store whose renewal never answers, like a half-open connection.

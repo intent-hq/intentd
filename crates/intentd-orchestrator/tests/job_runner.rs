@@ -359,14 +359,11 @@ async fn a_graceful_stop_releases_the_job_lease_of_a_run_in_flight() {
     );
 }
 
-/// Runs the token-usage scan job after its job lease went to another
-/// process: the lease lapses and process B takes it, while this run's
-/// keeper has not noticed yet (it renews at half the TTL).
+/// Runs a job after its job lease went to a newer holder
+/// (`JobContext::lease_loss`'s `take`), while this run's keeper has not
+/// noticed yet (it renews at half the TTL).
 struct AfterLosingTheLease {
     job: Arc<dyn JobHandler>,
-    pool: PgPool,
-    tenant: String,
-    other: Store,
     taken: Arc<AtomicU32>,
     ended: Arc<AtomicU32>,
 }
@@ -377,20 +374,12 @@ impl JobHandler for AfterLosingTheLease {
     }
 
     fn run(&self, ctx: JobContext) -> JobFuture {
-        let pool = self.pool.clone();
-        let tenant = self.tenant.clone();
-        let other = self.other.clone();
         let taken = Arc::clone(&self.taken);
         let ended = Arc::clone(&self.ended);
-        let kind = self.job.spec().kind;
+        let loss = ctx.lease_loss();
         let job = self.job.run(ctx);
         Box::pin(async move {
-            lapse_job_leases(&pool, &tenant).await;
-            let lease = other
-                .acquire_job_lease(&kind, "", HOUR, 2)
-                .await
-                .expect("acquire the lapsed lease")
-                .expect("the lapsed lease is free");
+            let lease = loss.take().await.expect("take the job lease");
             assert!(lease.token() >= 2, "a newer holder");
             taken.fetch_add(1, Ordering::SeqCst);
             let result = job.await;
@@ -400,33 +389,9 @@ impl JobHandler for AfterLosingTheLease {
     }
 }
 
-/// Expire `tenant`'s live job leases, under its writer lock.
-async fn lapse_job_leases(pool: &PgPool, tenant: &str) {
-    let long = Duration::from_secs(60);
-    let limits = postgres::WriterLimits {
-        wait_budget: long,
-        lock_attempt: long,
-        statement_timeout: long,
-        idle_in_transaction_timeout: long,
-    };
-    let mut tx = pool.begin().await.expect("begin");
-    postgres::lock_tenant_writer(&mut tx, tenant, long, &limits)
-        .await
-        .expect("take the writer lock");
-    sqlx::query(
-        "UPDATE lease SET expires_at = clock_timestamp() - interval '1 second' \
-         WHERE tenant_id = $1 AND scope LIKE 'job.%' AND expires_at > clock_timestamp()",
-    )
-    .bind(tenant)
-    .execute(&mut *tx)
-    .await
-    .expect("lapse the job leases");
-    tx.commit().await.expect("commit");
-}
-
 /// The token-usage scan's tally write keeps the job lease's write guard,
 /// though it runs on a store writer task of its own: a scan whose job lease
-/// another process took writes no tally (`LeaseLost`), and its run records
+/// a newer holder took writes no tally (`LeaseLost`), and its run records
 /// no result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_token_usage_scan_that_lost_its_job_lease_writes_nothing() {
@@ -448,9 +413,6 @@ async fn a_token_usage_scan_that_lost_its_job_lease_writes_nothing() {
                 job: Arc::new(intent_services::token_usage_scan::TokenUsageScanJob::new(
                     HOUR,
                 )),
-                pool: pool.clone(),
-                tenant: tenant.clone(),
-                other: other.clone(),
                 taken: Arc::clone(&taken),
                 ended: Arc::clone(&ended),
             })],
@@ -484,7 +446,7 @@ async fn a_token_usage_scan_that_lost_its_job_lease_writes_nothing() {
 
 /// The auto-archive's flip runs inside the job lease's write guard (with
 /// the archive fence's), though on a writer task of its own: a sweep whose
-/// job lease another process took archives nothing (`LeaseLost`), stops at
+/// job lease a newer holder took archives nothing (`LeaseLost`), stops at
 /// the first workspace, and its run records no result.
 // Current thread: the archive task runs on this thread, under the
 // thread-local subscriber that captures its logs.
@@ -529,9 +491,6 @@ async fn an_auto_archive_that_lost_its_job_lease_archives_nothing() {
                     HOUR,
                     Duration::ZERO,
                 )),
-                pool: pool.clone(),
-                tenant: tenant.clone(),
-                other: other.clone(),
                 taken: Arc::clone(&taken),
                 ended: Arc::clone(&ended),
             })],
@@ -572,8 +531,8 @@ async fn an_auto_archive_that_lost_its_job_lease_archives_nothing() {
 }
 
 /// The automatic purge's flip runs inside the job lease's write guard,
-/// though on a writer task of its own: a sweep whose job lease another
-/// process took retires nothing (`LeaseLost`), leaves every folder in
+/// though on a writer task of its own: a sweep whose job lease a newer
+/// holder took retires nothing (`LeaseLost`), leaves every folder in
 /// place, stops at the first workspace, and its run records no result.
 // Current thread: the purge task runs on this thread, under the
 // thread-local subscriber that captures its logs.
@@ -627,9 +586,6 @@ async fn an_auto_retire_that_lost_its_job_lease_purges_nothing() {
                     HOUR,
                     Duration::ZERO,
                 )),
-                pool: pool.clone(),
-                tenant: tenant.clone(),
-                other: other.clone(),
                 taken: Arc::clone(&taken),
                 ended: Arc::clone(&ended),
             })],
@@ -671,6 +627,207 @@ async fn an_auto_retire_that_lost_its_job_lease_purges_nothing() {
         1,
         "the purge failed with LeaseLost and the sweep stopped there: {lost:?}"
     );
+    runner.abort();
+}
+
+/// Hands its run's lease-loss seam (`JobContext::lease_loss`) to the test,
+/// then runs the job.
+struct HandsOverItsLease {
+    job: Arc<dyn JobHandler>,
+    loss: Arc<Mutex<Option<Arc<intent_store::LeaseLoss>>>>,
+}
+
+impl JobHandler for HandsOverItsLease {
+    fn spec(&self) -> JobSpec {
+        self.job.spec().with_first_delay(Duration::ZERO)
+    }
+
+    fn run(&self, ctx: JobContext) -> JobFuture {
+        *self.loss.lock().unwrap() = Some(ctx.lease_loss());
+        self.job.run(ctx)
+    }
+}
+
+/// Opens the FIFO at `path` for reading and writing on drop and closes it
+/// at once, before the temporary directory holding it goes: a reader blocked
+/// on it then reads end of file, and a writer blocked opening it gets its
+/// reader, so no blocking thread outlives a failed test. A read-write open
+/// of a FIFO never blocks on Linux (fifo(7)) or macOS.
+struct FifoRelease(std::path::PathBuf);
+
+impl Drop for FifoRelease {
+    fn drop(&mut self) {
+        drop(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.0),
+        );
+    }
+}
+
+/// A workspace created at `created_at` whose worktree is `worktree`, with a
+/// tracked git root at the missing path `gone` (a root maintenance prunes).
+async fn workspace_with_a_gone_root(
+    store: &Store,
+    created_at: &str,
+    worktree: &std::path::Path,
+    gone: &std::path::Path,
+) -> intent_core::WorkspaceGitRoot {
+    let id = intent_core::WorkspaceId::new();
+    let mut ws = intent_services::test_support::fixtures::workspace(&id);
+    ws.created_at = created_at.into();
+    ws.worktree_path = Some(worktree.to_string_lossy().into_owned());
+    store
+        .insert_workspace(&ws)
+        .await
+        .expect("insert a workspace");
+    let root = intent_core::WorkspaceGitRoot {
+        id: intent_core::WorkspaceGitRootId::new(),
+        workspace_id: id,
+        path: gone.to_string_lossy().into_owned(),
+        source: intent_core::WorkspaceGitRootSource::Agent,
+        repo_owner: None,
+        repo_name: None,
+        registered_by_agent_ids: vec![],
+        registered_commit_sha: Some("0".repeat(40)),
+        pr_number: None,
+        pr_url: None,
+        pr_status: None,
+        pull_requests: None,
+        created_at: created_at.into(),
+        updated_at: created_at.into(),
+    };
+    store
+        .upsert_workspace_git_root(&root)
+        .await
+        .expect("track a root whose path is gone");
+    root
+}
+
+/// The git-root maintenance runs each workspace on a writer task that
+/// inherits the job lease's write guard: when the lease is lost while a
+/// workspace's maintenance is under way, the run stops (no later workspace
+/// is maintained, no result is recorded) and that workspace's later prune
+/// is refused (`LeaseLost`), though its task outlives the dropped run.
+// Current thread: the workspace task runs on this thread, under the
+// thread-local subscriber that captures its logs.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_git_root_maintenance_that_lost_its_job_lease_mid_run_prunes_nothing() {
+    use intent_services::git_root_maintenance::{GitRootMaintenanceJob, GIT_ROOT_MAINTENANCE_JOB};
+
+    let captured = Captured::under("intent_services::git_root_maintenance");
+    let _logs =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+    let Some(pool) = pool().await else { return };
+    let tenant = format!("job-runner-git-root-guard-{}", run_id());
+    let services = Services::new_isolated(open_as_process(&pool, &tenant, "process-a").await);
+    let dir = tempfile::tempdir().unwrap();
+    let (first_tree, second_tree) = (dir.path().join("first"), dir.path().join("second"));
+    std::fs::create_dir_all(&first_tree).unwrap();
+    std::fs::create_dir_all(&second_tree).unwrap();
+    // The first workspace's maintenance starts by reading `.gitmodules`: as
+    // a FIFO, it holds the task there until the test writes it.
+    let gitmodules = first_tree.join(".gitmodules");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&gitmodules)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo {}", gitmodules.display());
+    let _release = FifoRelease(gitmodules.clone());
+    let first = workspace_with_a_gone_root(
+        services.store(),
+        "2020-01-01T00:00:00Z",
+        &first_tree,
+        &dir.path().join("gone-first"),
+    )
+    .await;
+    let second = workspace_with_a_gone_root(
+        services.store(),
+        "2020-01-02T00:00:00Z",
+        &second_tree,
+        &dir.path().join("gone-second"),
+    )
+    .await;
+    let loss = Arc::new(Mutex::new(None));
+    let runner = services
+        .spawn_job_runner(
+            vec![Arc::new(HandsOverItsLease {
+                job: Arc::new(GitRootMaintenanceJob::new(HOUR, Duration::ZERO)),
+                loss: Arc::clone(&loss),
+            })],
+            fast(),
+        )
+        .unwrap();
+
+    // Opening the FIFO for writing returns once the first workspace's task
+    // opened it for reading.
+    let writer = tokio::time::timeout(
+        wait(),
+        tokio::task::spawn_blocking({
+            let path = gitmodules.clone();
+            move || std::fs::OpenOptions::new().write(true).open(path)
+        }),
+    )
+    .await
+    .expect("the first workspace's maintenance reads .gitmodules")
+    .unwrap()
+    .expect("open the FIFO");
+    let loss = loss.lock().unwrap().take().expect("the run's seam");
+    let taken = loss.lose().await.expect("lose the job lease");
+    drop(writer);
+
+    let refused = || {
+        captured
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, fields)| fields.contains("auto-prune failed"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let roots = |ws: intent_core::WorkspaceId| {
+        let store = services.store().clone();
+        async move {
+            store
+                .list_workspace_git_roots(&ws)
+                .await
+                .expect("list the roots")
+        }
+    };
+    tokio::time::timeout(wait(), async {
+        while refused().is_empty() && !roots(first.workspace_id.clone()).await.is_empty() {
+            // timing-guard: poll interval while the workspace task finishes
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the first workspace's prune ends");
+    assert_eq!(
+        roots(first.workspace_id.clone()).await.len(),
+        1,
+        "the prune after the lease was lost is refused"
+    );
+    let refused = refused();
+    assert!(
+        refused.len() == 1 && refused[0].1.contains("no longer held"),
+        "the prune failed with LeaseLost: {refused:?}"
+    );
+    assert_eq!(
+        roots(second.workspace_id.clone()).await.len(),
+        1,
+        "the run stopped before the next workspace"
+    );
+    let status = services
+        .store()
+        .job_status(GIT_ROOT_MAINTENANCE_JOB, "")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!status.finished, "the lost run records no result");
+    assert!(status.last_token.unwrap() < taken.token(), "a newer holder");
     runner.abort();
 }
 
