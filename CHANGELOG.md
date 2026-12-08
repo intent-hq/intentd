@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.379] - 2026-12-08
+
+### 🚀 Features
+
+- *(jobs)* Run the background PR refresh as keyed pr.refresh jobs ([#4219](https://github.com/intent-hq/intentd/pull/4219))
+- *(agents)* Steer agents on remote machines over the machine link ([#4232](https://github.com/intent-hq/intentd/pull/4232))
+
+
 ## [0.11.378] - 2026-12-08
 
 ### 🐛 Bug Fixes
