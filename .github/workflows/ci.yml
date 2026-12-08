@@ -145,7 +145,8 @@ jobs:
           # (release branches only) and the gate keep the `runners` mapping.
           SLOT_JOBS: >-
             [
-            {"key":"check","label":"gh-linux-16x","rust":true,"minutes":10,"events":["pull_request","merge_group"]},
+            {"key":"check-lint","label":"gh-linux-16x","rust":true,"minutes":8,"events":["pull_request","merge_group"]},
+            {"key":"check-contracts","label":"gh-linux-16x","rust":true,"minutes":8,"events":["pull_request","merge_group"]},
             {"key":"coverage-changed","label":"gh-linux-16x","rust":true,"minutes":13,"events":["pull_request"]},
             {"key":"release-scripts","label":"ubuntu-24.04","minutes":6},
             {"key":"pr-static","label":"ubuntu-24.04","minutes":1,"events":["pull_request"]},
@@ -153,12 +154,13 @@ jobs:
             {"key":"conflict-markers","label":"ubuntu-24.04","events":["pull_request"]},
             {"key":"deb-packaging","label":"ubuntu-24.04","events":["merge_group","push"]},
             {"key":"pi-session-paths","label":"ubuntu-24.04","minutes":1,"legs":[22,24],"events":["merge_group","push"]},
-            {"key":"coverage-all","label":"gh-linux-16x","rust":true,"minutes":22,"events":["merge_group"],"pools":["xl"]},
+            {"key":"coverage-all","label":"gh-linux-16x","rust":true,"minutes":11,"events":["merge_group"],"pools":["xl"],"shards":3},
             {"key":"coverage-e2e","label":"gh-linux-16x","rust":true,"minutes":11,"events":["merge_group"]},
             {"key":"daemon-lifecycle-linux","label":"gh-linux-16x","rust":true,"minutes":4,"events":["merge_group"]},
             {"key":"gitlab-fixtures","label":"gh-linux-16x","rust":true,"minutes":4,"events":["merge_group"]},
             {"key":"windows-cross-lint","label":"gh-linux-8x","rust":true,"minutes":3,"events":["pull_request","merge_group"]},
-            {"key":"macos-cross-lint","label":"gh-linux-8x","rust":true,"minutes":3,"events":["pull_request","merge_group"]}
+            {"key":"macos-cross-lint","label":"gh-linux-8x","rust":true,"minutes":3,"events":["pull_request","merge_group"]},
+            {"key":"store-postgres-clippy","label":"gh-linux-8x","rust":true,"minutes":3,"events":["pull_request","merge_group"]}
             ]
           LINUX_RUNNER_DISABLED: ${{ vars.CI_LINUX_RUNNER_DISABLED }}
           WINDOWS_RUNNER_DISABLED: ${{ vars.CI_WINDOWS_RUNNER_DISABLED }}
@@ -558,7 +560,7 @@ jobs:
       CI_QUEUE_READ_TOKEN: ${{ secrets.CI_QUEUE_READ_TOKEN }}
       INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
 
-  check:
+  check-lint:
     # Runs on same-repo PRs and in the merge queue; skipped on push to main —
     # a redundant re-test of a tree the queue already checked (see the
     # `on: push` comment). The expression carries no status function, so the
@@ -570,22 +572,13 @@ jobs:
     # queue. Re-running it held each release-plz refresh ~14 min and starved
     # the v0.11.9 release PR behind 15-minute main merges (intentd#2493).
     # Every other PR still runs it, and the merge queue always does.
+    # Split out of the monolithic `check` job alongside `check-contracts` so
+    # Clippy, source lints, and cargo-package dry-run run in parallel with
+    # compiled contract and Postgres stack-guard tests.
     if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
     needs: [route, release-fast-path]
-    runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')['check'] || fromJSON('["warp-ubuntu-2404-x64-16x"]') }}
-    # The cold-cache check job exhausted its 20-minute budget after its tests
-    # passed in run 37305697722. Allow completion/cache margin without changing
-    # individual test timeouts. In the merge queue it may run on an 8-CPU
-    # bigmem slot. Its queue median grew from ~17 to ~29 min in two weeks (the
-    # Postgres stack guards, #3815, added ~5 min; Clippy and the source lints
-    # ~3.5 more), and on the slowest slots it hit the former 40-minute limit
-    # with every test green (5 of 60 queue runs on 2026-12-02/03, run
-    # 47054288483). The queue-only GitLab feature build moved to
-    # `gitlab-fixtures`; without it those slots still take ~34 min, so 45 keeps
-    # headroom under the queue's 60-minute check response timeout
-    # (coverage-all 55, coverage-e2e 45, store-postgres 45). The daily
-    # ci-job-budget.yml run reports when a job nears its limit again.
-    timeout-minutes: 45
+    runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')['check-lint'] || fromJSON('["warp-ubuntu-2404-x64-16x"]') }}
+    timeout-minutes: 30
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
@@ -664,62 +657,6 @@ jobs:
           exit 1
       - name: Format check
         run: cargo fmt --check
-      - name: Acquire the shared transfer selection contract
-        uses: ./.github/actions/transfer-selection-fixtures
-      - name: Real import and public session contract
-        env:
-          INTENTD_ASSERT_BOUND_CALLER: "1"
-        run: "cargo test -p intent-svc-transfer --lib transfer_selection_contract::"
-      # Real claude-agent-acp contract (claude_adapter_contract): the pinned
-      # adapter moves by auto-merging rolling PRs (auto-pin-acp-adapters.yml),
-      # so every PR and merge-queue run installs the exact pin and checks that
-      # it still applies the utility-session settings Intent sends. Offline
-      # beyond the npm install: a stand-in replaces the Claude CLI, no account.
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24.21.0
-      - name: Verify the Claude adapter pin provisioner offline
-        run: python3 -I -B -S scripts/test-prepare-claude-adapter-pin.py
-      - name: Install the pinned Claude adapter
-        run: |
-          set -euo pipefail
-          adapter=$(python3 -I -B -S scripts/prepare-claude-adapter-pin.py \
-            --cache-dir "$RUNNER_TEMP/claude-adapter-pin")
-          echo "INTENT_CLAUDE_ADAPTER_PIN_FIXTURE=$adapter" >> "$GITHUB_ENV"
-      # The first build of intent-services' lib test (the job's biggest
-      # rustc). Wrapped in scripts/ci-killed-rustc-retry.sh: when the runner
-      # kills that rustc with no compiler error (an out-of-memory kill; PR
-      # run 40293024372 printed `sccache: Compile terminated by signal 9`),
-      # it says so plainly in the log and job summary, prints memory
-      # evidence and retries once with half the build jobs. A real compile
-      # error or test failure propagates unchanged.
-      - name: Real Claude adapter utility-session contract
-        env:
-          INTENTD_ASSERT_BOUND_CALLER: "1"
-          INTENT_REQUIRE_CLAUDE_ADAPTER_CONTRACT: "1"
-        run: "./scripts/ci-killed-rustc-retry.sh cargo test -p intent-services --lib claude_adapter_contract::"
-      # intent-services with the Postgres store compiled in (on a SQLite store:
-      # no database). Postgres futures are far larger than SQLite ones, and one
-      # held inline grows every Store future and every debug poll frame above
-      # it: 30 intent-services tests overflowed in that build only. Runs the
-      # stack and future-size guards and the deepest of those tests. Here, not
-      # in its own job: on a stock 16 GB runner the runner killed this
-      # intent-services test compile (2 of 4 runs). Tests are named, so
-      # test-ci-test-policy.py fails when one is renamed.
-      - name: Stack guards with the Postgres store compiled in
-        env:
-          INTENTD_ASSERT_BOUND_CALLER: '1'
-        run: >-
-          ./scripts/ci-killed-rustc-retry.sh cargo test -p intent-services --features intent-store/postgres --lib --
-          future_size
-          reduced_stack
-          agent_manager::tests::second_pre_output_transport_failure_takes_terminal_path
-          agent_ops::tests::after_all_group_waits_for_
-          agent_ops::tests::group_wake_
-          repository_read_source::tests::sql_effects::
-          repository_read_source::tests::polling::qualified_scheduler_
-          pr_monitor::tests::qualified_and_legacy_
-          pr_monitor::tests::qualified_isolation::
       # Wrapped in scripts/ci-lld-retry.sh (intent-hq/intent#5256): on a
       # shared self-hosted host rust-lld has failed to open objects rustc had just
       # written under this job's own target dir (merge-queue run
@@ -791,6 +728,105 @@ jobs:
         run: |
           ./scripts/test-check-rdeps-parity.sh
           python3 -I -B scripts/check-rdeps-parity.py
+
+  check-contracts:
+    # Compiled contract and stack-guard tests split out of `check` so they run
+    # in parallel with `check-lint` on their own self-hosted/burst 16-core slot.
+    # Same PR/merge_group gating and release-fast-path skip as `check-lint`.
+    if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
+    needs: [route, release-fast-path]
+    runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')['check-contracts'] || fromJSON('["warp-ubuntu-2404-x64-16x"]') }}
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: actions/checkout@v7
+      - name: Configure the self-hosted compiler cache
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
+      - name: Install libssl-dev if missing
+        run: |
+          if ! pkg-config --exists openssl; then
+            ./scripts/apt-retry.sh libssl-dev
+          fi
+      - name: Resolve pinned Rust channel
+        id: toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16 (PR 187 env-passed inputs, PR 186 install retry)
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+      - name: Fetch locked crates (retries crates.io network errors)
+        run: python3 -I -B scripts/fetch-locked-crates.py
+      - name: Acquire the shared transfer selection contract
+        uses: ./.github/actions/transfer-selection-fixtures
+      - name: Real import and public session contract
+        env:
+          INTENTD_ASSERT_BOUND_CALLER: "1"
+        run: "cargo test -p intent-svc-transfer --lib transfer_selection_contract::"
+      # Real claude-agent-acp contract (claude_adapter_contract): the pinned
+      # adapter moves by auto-merging rolling PRs (auto-pin-acp-adapters.yml),
+      # so every PR and merge-queue run installs the exact pin and checks that
+      # it still applies the utility-session settings Intent sends. Offline
+      # beyond the npm install: a stand-in replaces the Claude CLI, no account.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.21.0
+      - name: Verify the Claude adapter pin provisioner offline
+        run: python3 -I -B -S scripts/test-prepare-claude-adapter-pin.py
+      - name: Install the pinned Claude adapter
+        run: |
+          set -euo pipefail
+          adapter=$(python3 -I -B -S scripts/prepare-claude-adapter-pin.py \
+            --cache-dir "$RUNNER_TEMP/claude-adapter-pin")
+          echo "INTENT_CLAUDE_ADAPTER_PIN_FIXTURE=$adapter" >> "$GITHUB_ENV"
+      # The first build of intent-services' lib test (the job's biggest
+      # rustc). Wrapped in scripts/ci-killed-rustc-retry.sh: when the runner
+      # kills that rustc with no compiler error (an out-of-memory kill; PR
+      # run 40293024372 printed `sccache: Compile terminated by signal 9`),
+      # it says so plainly in the log and job summary, prints memory
+      # evidence and retries once with half the build jobs. A real compile
+      # error or test failure propagates unchanged.
+      - name: Real Claude adapter utility-session contract
+        env:
+          INTENTD_ASSERT_BOUND_CALLER: "1"
+          INTENT_REQUIRE_CLAUDE_ADAPTER_CONTRACT: "1"
+        run: "./scripts/ci-killed-rustc-retry.sh cargo test -p intent-services --lib claude_adapter_contract::"
+      # intent-services with the Postgres store compiled in (on a SQLite store:
+      # no database). Postgres futures are far larger than SQLite ones, and one
+      # held inline grows every Store future and every debug poll frame above
+      # it: 30 intent-services tests overflowed in that build only. Runs the
+      # stack and future-size guards and the deepest of those tests. Here, not
+      # in its own job: on a stock 16 GB runner the runner killed this
+      # intent-services test compile (2 of 4 runs). Tests are named, so
+      # test-ci-test-policy.py fails when one is renamed.
+      - name: Stack guards with the Postgres store compiled in
+        env:
+          INTENTD_ASSERT_BOUND_CALLER: '1'
+        run: >-
+          ./scripts/ci-killed-rustc-retry.sh cargo test -p intent-services --features intent-store/postgres --lib --
+          future_size
+          reduced_stack
+          agent_manager::tests::second_pre_output_transport_failure_takes_terminal_path
+          agent_ops::tests::after_all_group_waits_for_
+          agent_ops::tests::group_wake_
+          repository_read_source::tests::sql_effects::
+          repository_read_source::tests::polling::qualified_scheduler_
+          pr_monitor::tests::qualified_and_legacy_
+          pr_monitor::tests::qualified_isolation::
       # CI is the guard against host-dependent tests: a test that relies on
       # an installed provider CLI passes locally and fails here only while
       # runners have none. Fail loudly if a runner image starts shipping one.
@@ -1635,17 +1671,24 @@ jobs:
     needs: [route, release-fast-path, supersede]
     if: ${{ !cancelled() && github.event_name == 'push' && needs.release-fast-path.outputs.release_push != 'true' && needs.supersede.outputs.superseded != 'true' }}
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - target: x86_64-pc-windows-msvc
+          # `build` prefers the self-hosted Windows runner when idle (warm
+          # target dir); the two proof legs run in parallel on WarpBuild 16x
+          # so the three legs never serialize behind one self-hosted slot.
+          - leg: build
+            target: x86_64-pc-windows-msvc
             os: ${{ fromJSON(needs.route.outputs.windows_labels || '["warp-windows-2022-x64-16x"]') }}
-    name: Windows post-merge (${{ matrix.target }})
+          - leg: runtime-proofs
+            target: x86_64-pc-windows-msvc
+            os: ${{ fromJSON(needs.route.outputs.cloud || '{}')['gh-windows-16x'] || fromJSON('["warp-windows-2022-x64-16x"]') }}
+          - leg: system-proofs
+            target: x86_64-pc-windows-msvc
+            os: ${{ fromJSON(needs.route.outputs.cloud || '{}')['gh-windows-16x'] || fromJSON('["warp-windows-2022-x64-16x"]') }}
+    name: Windows post-merge (${{ matrix.target }}, ${{ matrix.leg }})
     runs-on: ${{ matrix.os }}
-    # Runtime proofs + lifecycle proof + release build share one warm target
-    # dir. Kept at the pre-split budget: on a cold hosted runner these steps
-    # compile the test and release profiles from scratch, which is most of
-    # the time the job used to spend.
-    timeout-minutes: 120
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
@@ -1691,9 +1734,11 @@ jobs:
           toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: ${{ matrix.target }}
       - uses: actions/setup-node@v7
+        if: matrix.leg == 'runtime-proofs'
         with:
           node-version: 24
       - name: Headless workspace setup (Windows runtime)
+        if: matrix.leg == 'runtime-proofs'
         timeout-minutes: 20
         shell: bash
         env:
@@ -1704,7 +1749,7 @@ jobs:
           rustup run "$INTENTD_SETUP_TOOLCHAIN" cargo test --locked -p intent-pty --lib --target ${{ matrix.target }} conpty_startup::tests -- --nocapture
           rustup run "$INTENTD_SETUP_TOOLCHAIN" cargo test -p intentd --test suite_wss_s_z --target ${{ matrix.target }} e2e_wss_setup_headless:: -- --nocapture
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: always() && matrix.leg == 'runtime-proofs'
         with:
           name: setup-headless-windows
           path: setup-headless-evidence
@@ -1712,6 +1757,7 @@ jobs:
       # Execute the Windows Job Object fixtures on the native runner. They use
       # this test executable as the child, so no Node/npm/account setup is needed.
       - name: Codex diagnostic process ownership (Windows runtime)
+        if: matrix.leg == 'runtime-proofs'
         shell: bash
         env:
           INTENTD_ASSERT_BOUND_CALLER: "1"
@@ -1729,6 +1775,7 @@ jobs:
       # intent-hq/intent#10613: SQLite must never see a `\\?\` path, which it
       # treats as a network share (shared -shm lock handle, leaked read locks).
       - name: SQLite opens on a plain path (Windows runtime)
+        if: matrix.leg == 'system-proofs'
         shell: bash
         env:
           INTENTD_ASSERT_BOUND_CALLER: "1"
@@ -1747,6 +1794,7 @@ jobs:
       # `daemon-lifecycle` job, macOS in `build`). Its Windows Clippy is the
       # GNU-target `windows-cross-lint` on PRs and in the queue.
       - name: Native lifecycle runtime proof (Windows)
+        if: matrix.leg == 'system-proofs'
         shell: bash
         run: python3 -I -B scripts/test-daemon-lifecycle.py
       # Local Whisper on MSVC: the vendored whisper-rs-sys bindings, the /MD
@@ -1754,9 +1802,11 @@ jobs:
       # transcribing real speech with the tiny model (windows-setup.yml's
       # local_whisper dispatch runs the same proof before merge).
       - name: Local Whisper proof (Windows)
+        if: matrix.leg == 'system-proofs'
         shell: bash
         run: python3 -I -B scripts/local-whisper-proof.py --target ${{ matrix.target }}
       - name: Build (release)
+        if: matrix.leg == 'build'
         run: cargo build --workspace --release --target ${{ matrix.target }}
 
   coverage-e2e:
@@ -1926,18 +1976,18 @@ jobs:
     # merge_group-ONLY — same gating and rationale as coverage-e2e (see its
     # comment and the `merge_group` trigger comment): job-level skipped on
     # every pull_request and push run, required outright by the gate on
-    # merge_group. No github.event.pull_request reference (absent on
-    # merge_group) and no release-fast-path dependency (pull_request-only,
-    # empty output on merge_group).
+    # merge_group. Sharded across 3 parallel nextest hash partitions; the fast
+    # `coverage-all-report` job merges the shard LCOV files, publishes the
+    # combined summary/artifact, and enforces the 80% line floor.
     needs: route
     if: ${{ !cancelled() && github.event_name == 'merge_group' && needs.route.result == 'success' }}
-    runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')['coverage-all'] || fromJSON('["warp-ubuntu-2404-x64-16x"]') }}
-    # Include LLVM report generation after the full suite on shared runners.
-    # ~22 min on gh-linux-16x or the xl slot; an 8-CPU heavy slot (xl busy)
-    # takes about twice that. Stay under the merge queue's 60-minute check
-    # response timeout: CI Gate requires this job, so a later finish ejects
-    # the entry anyway.
-    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    name: coverage-all (${{ matrix.shard }}/3)
+    runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')[format('coverage-all-{0}', matrix.shard)] || fromJSON('["warp-ubuntu-2404-x64-16x"]') }}
+    timeout-minutes: 35
     env:
       # WarpBuild runners preset NODE_OPTIONS (GitHub-hosted runners do not), and
       # the ACP callback fixture refuses any NODE_OPTIONS injection; clear it so
@@ -1977,7 +2027,7 @@ jobs:
         run: python3 scripts/setup-sccache.py
       - name: Ensure CMake (whisper.cpp build)
         run: python3 scripts/ensure-cmake.py
-      # See the `check` job's comment on the OpenSSL headers.
+      # See the `check-lint` job's comment on the OpenSSL headers.
       - name: Install libssl-dev if missing
         run: |
           if ! pkg-config --exists openssl; then
@@ -2032,29 +2082,65 @@ jobs:
         id: home-intent
         run: python3 -I -B scripts/home-intent-guard.py snapshot "$RUNNER_TEMP/home-intent-all.json"
       - name: Run combined coverage
-        timeout-minutes: 53
+        timeout-minutes: 33
         # Armed bound-caller seam — see coverage-e2e's run step.
         env:
           INTENTD_ASSERT_BOUND_CALLER: "1"
+          COVERAGE_PARTITION: "hash:${{ matrix.shard }}/3"
+          GENERATE_LCOV: "1"
+          SKIP_SUMMARY: "1"
         run: |
           cd ${{ github.workspace }}
-          GENERATE_LCOV=1 ./scripts/coverage-all.sh 80
+          ./scripts/coverage-all.sh
       - name: Verify tests left the real ~/intent untouched
         if: ${{ !cancelled() && steps.home-intent.outcome == 'success' }}
         run: python3 -I -B scripts/home-intent-guard.py verify "$RUNNER_TEMP/home-intent-all.json"
+      - name: Upload shard LCOV artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: combined-coverage-lcov-shard-${{ matrix.shard }}
+          path: lcov.info
+          if-no-files-found: error
+          retention-days: 1
+
+  coverage-all-report:
+    # Fast merge/report step after all 3 `coverage-all` shards pass: merges
+    # per-shard LCOV files without compiling Rust, enforces the 80% line floor,
+    # writes the step summary, and uploads `combined-coverage-lcov`.
+    needs: [route, coverage-all]
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && needs.route.result == 'success' && needs.coverage-all.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/merge-lcov.py
+          sparse-checkout-cone-mode: false
+      - name: Download shard LCOV artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: combined-coverage-lcov-shard-*
+          path: lcov-shards
+      - name: Merge shard LCOV and enforce 80% line floor
+        run: |
+          python3 -I -B scripts/merge-lcov.py \
+            --floor 80 \
+            --expected-shards 3 \
+            --output lcov.info \
+            --summary coverage-summary.txt \
+            lcov-shards/*/lcov.info
       - name: Generate coverage summary
         if: always()
         run: |
-          cd "${{ github.workspace }}"
           {
             echo "## Combined Coverage Report (all tests)"
             echo ""
             echo '```'
-            # Same reuse-or-fallback as coverage-e2e's summary step.
             if [[ -s coverage-summary.txt ]]; then
               cat coverage-summary.txt
             else
-              cargo llvm-cov report --summary-only --failure-mode=all 2>/dev/null || echo "Coverage data not available"
+              echo "Coverage data not available"
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
@@ -2836,6 +2922,10 @@ jobs:
         run: python3 -S scripts/test-release-plz-baseline.py
       - name: Test daemon and sitter changelog separation
         run: python3 -S scripts/test-release-plz-changelog.py
+      - name: Test LCOV shard merger
+        run: python3 -I -B scripts/test-merge-lcov.py
+      - name: Test release-plz cargo --no-verify shim
+        run: python3 -I -B scripts/test-release-plz-cargo-shim.py
 
   # install.ps1's Windows-only paths (intent-hq/intent#3229): the `check`
   # job's install_ps1_* suites run the installer's owner and daemon-mode
@@ -3062,11 +3152,11 @@ jobs:
   # a minute into the orchestrator tests with nothing failing. 45 keeps that
   # headroom and stays under the merge queue's 60-minute check response
   # timeout (coverage-e2e 45, coverage-all 55).
-  store-postgres:
+  store-postgres-backend:
     if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
     needs: [route, release-fast-path]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:18
@@ -3092,7 +3182,17 @@ jobs:
       INTENT_STORE_TEST_PG_URL: postgres://postgres:postgres@localhost:5432/postgres
       INTENT_STORE_REQUIRE_PG: '1'
     steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
       - uses: actions/checkout@v7
+      - name: Configure the self-hosted compiler cache
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 scripts/setup-sccache.py
       - name: Resolve pinned Rust channel
         id: toolchain
         shell: bash
@@ -3102,14 +3202,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16 (PR 187 env-passed inputs, PR 186 install retry)
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
-          components: clippy
       - uses: ./.github/actions/cargo-tools
         with:
           tools: nextest
       - name: Fetch locked crates (retries crates.io network errors)
         run: python3 -I -B scripts/fetch-locked-crates.py
-      - name: Clippy (postgres feature)
-        run: cargo clippy -p intent-store --features postgres --all-targets -- -D warnings
       # embedded_migrations: its Postgres migrator case builds only with the
       # feature (stale embedded set after a migration rename, intentd#3861).
       - name: Postgres backend tests
@@ -3118,13 +3215,60 @@ jobs:
       # helpers) build only with the feature, so no other job runs them.
       - name: Postgres unit tests
         run: cargo nextest run -p intent-store --features postgres --lib -E 'test(/^postgres::/)'
+
+  store-postgres-orchestrator:
+    if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
+    needs: [route, release-fast-path]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --shm-size 512m
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      INTENT_STORE_TEST_PG_URL: postgres://postgres:postgres@localhost:5432/postgres
+      INTENT_STORE_REQUIRE_PG: '1'
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: actions/checkout@v7
+      - name: Configure the self-hosted compiler cache
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 scripts/setup-sccache.py
+      - name: Resolve pinned Rust channel
+        id: toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16 (PR 187 env-passed inputs, PR 186 install retry)
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+      - uses: ./.github/actions/cargo-tools
+        with:
+          tools: nextest
+      - name: Fetch locked crates (retries crates.io network errors)
+        run: python3 -I -B scripts/fetch-locked-crates.py
       # The orchestrator binary (crates/intentd-orchestrator, never shipped)
-      # builds only with its `postgres` feature: Clippy over it, then its
-      # tests, two real tenants in one process among them. Clippy lints only
-      # this crate (`--no-deps`): the other members are linted by the check
-      # job, in the feature set they ship with.
-      - name: Clippy (orchestrator, postgres feature)
-        run: cargo clippy -p intentd-orchestrator --features postgres --all-targets --no-deps -- -D warnings
+      # builds only with its `postgres` feature: tests, two real tenants in
+      # one process among them.
       - name: Orchestrator tests
         run: cargo nextest run -p intentd-orchestrator --features postgres
       # Stage C's request-write switch (INTENTD_ORCHESTRATOR_REQUEST_WRITES,
@@ -3147,6 +3291,56 @@ jobs:
           -E 'binary(client_listener) | binary(status_extras) | binary(tenant_settings)
           | binary(remote_agent_turn) | binary(fence_shutdown_logs) | binary(lease_wait)
           | binary(clean_shutdown) | binary(process_startup)'
+
+  # Postgres feature Clippy for intent-store and intentd-orchestrator: needs no
+  # Postgres service, so it runs on free self-hosted 8-core intent-cache slots
+  # (bursting to WarpBuild 8x) in parallel with the two Postgres test jobs.
+  store-postgres-clippy:
+    if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
+    needs: [route, release-fast-path]
+    runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')['store-postgres-clippy'] || fromJSON('["warp-ubuntu-2404-x64-8x"]') }}
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: actions/checkout@v7
+      - name: Configure the self-hosted compiler cache
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
+      - name: Install libssl-dev if missing
+        run: |
+          if ! pkg-config --exists openssl; then
+            ./scripts/apt-retry.sh libssl-dev
+          fi
+      - name: Resolve pinned Rust channel
+        id: toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16 (PR 187 env-passed inputs, PR 186 install retry)
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: clippy
+      - name: Fetch locked crates (retries crates.io network errors)
+        run: python3 -I -B scripts/fetch-locked-crates.py
+      - name: Clippy (postgres feature)
+        run: ./scripts/ci-lld-retry.sh cargo clippy -p intent-store --features postgres --all-targets -- -D warnings
+      # Clippy lints only this crate (`--no-deps`): the other members are linted
+      # by check-lint, in the feature set they ship with.
+      - name: Clippy (orchestrator, postgres feature)
+        run: ./scripts/ci-lld-retry.sh cargo clippy -p intentd-orchestrator --features postgres --all-targets --no-deps -- -D warnings
 
 
   # intent-passkey (the WebAuthn sidecar, its own Cargo workspace under
@@ -3212,7 +3406,7 @@ jobs:
     name: CI Gate
     if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ${{ fromJSON(needs.route.outputs.runners || '{}')['ubuntu-24.04'] || fromJSON('["ubuntu-24.04"]') }}
-    needs: [route, pr-static, release-fast-path, supersede, cache-smoke, release-build, daemon-lifecycle, check, gitlab-fixtures, windows-cross-lint, macos-cross-lint, build, windows, coverage-e2e, coverage-all, coverage-changed, pr-title, docs-pr-scope, conflict-markers, monorepo-consumer-checks, deb-packaging, release-scripts, install-ps1, pi-session-paths, store-postgres, passkey]
+    needs: [route, pr-static, release-fast-path, supersede, cache-smoke, release-build, daemon-lifecycle, check-lint, check-contracts, gitlab-fixtures, windows-cross-lint, macos-cross-lint, build, windows, coverage-e2e, coverage-all, coverage-all-report, coverage-changed, pr-title, docs-pr-scope, conflict-markers, monorepo-consumer-checks, deb-packaging, release-scripts, install-ps1, pi-session-paths, store-postgres-backend, store-postgres-orchestrator, store-postgres-clippy, passkey]
     steps:
       - name: Check results
         run: |
@@ -3228,9 +3422,10 @@ jobs:
               require pr-static "${{ needs.pr-static.result }}"
               # release-fast-path itself is advisory: a failed classifier must
               # degrade to full CI, never block the PR. Release-metadata PRs
-              # skip the slow compile jobs (`check`, `windows-cross-lint`,
-              # `macos-cross-lint`, `coverage-changed`, `store-postgres`,
-              # `release-build`; see `check`) and
+              # skip the slow compile jobs (`check-lint`, `check-contracts`,
+              # `windows-cross-lint`, `macos-cross-lint`, `coverage-changed`,
+              # `store-postgres-backend`, `store-postgres-orchestrator`,
+              # `store-postgres-clippy`, `release-build`; see `check-lint`) and
               # `release-scripts`; the skip is accepted
               # only when the classifier job succeeded and reported the fast
               # path. Any other PR must run them.
@@ -3241,7 +3436,8 @@ jobs:
               optional cache-smoke "${{ needs.cache-smoke.result }}"
               "$slow" release-build "${{ needs.release-build.result }}"
               optional daemon-lifecycle "${{ needs.daemon-lifecycle.result }}"
-              "$slow" check "${{ needs.check.result }}"
+              "$slow" check-lint "${{ needs.check-lint.result }}"
+              "$slow" check-contracts "${{ needs.check-contracts.result }}"
               optional gitlab-fixtures "${{ needs.gitlab-fixtures.result }}"
               "$slow" windows-cross-lint "${{ needs.windows-cross-lint.result }}"
               "$slow" macos-cross-lint "${{ needs.macos-cross-lint.result }}"
@@ -3249,6 +3445,7 @@ jobs:
               optional windows "${{ needs.windows.result }}"
               optional coverage-e2e "${{ needs.coverage-e2e.result }}"
               optional coverage-all "${{ needs.coverage-all.result }}"
+              optional coverage-all-report "${{ needs.coverage-all-report.result }}"
               "$slow" coverage-changed "${{ needs.coverage-changed.result }}"
               require pr-title "${{ needs.pr-title.result }}"
               require docs-pr-scope "${{ needs.docs-pr-scope.result }}"
@@ -3258,7 +3455,9 @@ jobs:
               "$slow" release-scripts "${{ needs.release-scripts.result }}"
               optional install-ps1 "${{ needs.install-ps1.result }}"
               optional pi-session-paths "${{ needs.pi-session-paths.result }}"
-              "$slow" store-postgres "${{ needs.store-postgres.result }}"
+              "$slow" store-postgres-backend "${{ needs.store-postgres-backend.result }}"
+              "$slow" store-postgres-orchestrator "${{ needs.store-postgres-orchestrator.result }}"
+              "$slow" store-postgres-clippy "${{ needs.store-postgres-clippy.result }}"
               "$slow" passkey "${{ needs.passkey.result }}"
               ;;
             merge_group)
@@ -3267,7 +3466,8 @@ jobs:
               require cache-smoke "${{ needs.cache-smoke.result }}"
               optional release-build "${{ needs.release-build.result }}"
               require daemon-lifecycle "${{ needs.daemon-lifecycle.result }}"
-              require check "${{ needs.check.result }}"
+              require check-lint "${{ needs.check-lint.result }}"
+              require check-contracts "${{ needs.check-contracts.result }}"
               require gitlab-fixtures "${{ needs.gitlab-fixtures.result }}"
               require windows-cross-lint "${{ needs.windows-cross-lint.result }}"
               require macos-cross-lint "${{ needs.macos-cross-lint.result }}"
@@ -3275,6 +3475,7 @@ jobs:
               optional windows "${{ needs.windows.result }}"
               require coverage-e2e "${{ needs.coverage-e2e.result }}"
               require coverage-all "${{ needs.coverage-all.result }}"
+              require coverage-all-report "${{ needs.coverage-all-report.result }}"
               optional coverage-changed "${{ needs.coverage-changed.result }}"
               optional pr-title "${{ needs.pr-title.result }}"
               optional docs-pr-scope "${{ needs.docs-pr-scope.result }}"
@@ -3284,7 +3485,9 @@ jobs:
               require release-scripts "${{ needs.release-scripts.result }}"
               optional install-ps1 "${{ needs.install-ps1.result }}"
               require pi-session-paths "${{ needs.pi-session-paths.result }}"
-              require store-postgres "${{ needs.store-postgres.result }}"
+              require store-postgres-backend "${{ needs.store-postgres-backend.result }}"
+              require store-postgres-orchestrator "${{ needs.store-postgres-orchestrator.result }}"
+              require store-postgres-clippy "${{ needs.store-postgres-clippy.result }}"
               require passkey "${{ needs.passkey.result }}"
               ;;
             push)
@@ -3310,7 +3513,8 @@ jobs:
               optional cache-smoke "${{ needs.cache-smoke.result }}"
               optional release-build "${{ needs.release-build.result }}"
               optional daemon-lifecycle "${{ needs.daemon-lifecycle.result }}"
-              optional check "${{ needs.check.result }}"
+              optional check-lint "${{ needs.check-lint.result }}"
+              optional check-contracts "${{ needs.check-contracts.result }}"
               optional gitlab-fixtures "${{ needs.gitlab-fixtures.result }}"
               optional windows-cross-lint "${{ needs.windows-cross-lint.result }}"
               optional macos-cross-lint "${{ needs.macos-cross-lint.result }}"
@@ -3318,6 +3522,7 @@ jobs:
               "$windows" windows "${{ needs.windows.result }}"
               optional coverage-e2e "${{ needs.coverage-e2e.result }}"
               optional coverage-all "${{ needs.coverage-all.result }}"
+              optional coverage-all-report "${{ needs.coverage-all-report.result }}"
               optional coverage-changed "${{ needs.coverage-changed.result }}"
               optional pr-title "${{ needs.pr-title.result }}"
               optional docs-pr-scope "${{ needs.docs-pr-scope.result }}"
@@ -3327,7 +3532,9 @@ jobs:
               "$scripts" release-scripts "${{ needs.release-scripts.result }}"
               require install-ps1 "${{ needs.install-ps1.result }}"
               require pi-session-paths "${{ needs.pi-session-paths.result }}"
-              optional store-postgres "${{ needs.store-postgres.result }}"
+              optional store-postgres-backend "${{ needs.store-postgres-backend.result }}"
+              optional store-postgres-orchestrator "${{ needs.store-postgres-orchestrator.result }}"
+              optional store-postgres-clippy "${{ needs.store-postgres-clippy.result }}"
               optional passkey "${{ needs.passkey.result }}"
               ;;
             *) exit 1 ;;
