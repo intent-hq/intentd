@@ -464,6 +464,22 @@ impl Store {
     ) -> Result<bool> {
         dispatch!(self, backend => backend.record_exposed_machine_capabilities(id, capabilities).await)
     }
+
+    /// [`Self::record_exposed_machine_capabilities`] only while the stored
+    /// report is still the one observed at `observed_at`, so a report
+    /// recorded meanwhile is kept. Returns whether it was written.
+    ///
+    /// # Errors
+    ///
+    /// `Internal` on database failure.
+    pub async fn record_exposed_machine_capabilities_if_observed(
+        &self,
+        id: &str,
+        capabilities: &MachineCapabilities,
+        observed_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.record_exposed_machine_capabilities_if_observed(id, capabilities, observed_at).await)
+    }
 }
 
 impl crate::SqliteStore {
@@ -937,6 +953,27 @@ impl crate::SqliteStore {
         .bind(encode(&capabilities.platform)?)
         .bind(&capabilities.observed_at)
         .bind(id)
+        .execute(self.write_pool())
+        .await
+        .map_err(db)?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    pub async fn record_exposed_machine_capabilities_if_observed(
+        &self,
+        id: &str,
+        capabilities: &MachineCapabilities,
+        observed_at: &str,
+    ) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE exposed_machine SET capabilities_json = ?, platform_json = ?, \
+             observed_at = ? WHERE id = ? AND observed_at = ?",
+        )
+        .bind(encode(capabilities)?)
+        .bind(encode(&capabilities.platform)?)
+        .bind(&capabilities.observed_at)
+        .bind(id)
+        .bind(observed_at)
         .execute(self.write_pool())
         .await
         .map_err(db)?;

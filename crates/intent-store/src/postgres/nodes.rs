@@ -1231,6 +1231,31 @@ impl PgStore {
         Ok(done > 0)
     }
 
+    pub async fn record_exposed_machine_capabilities_if_observed(
+        &self,
+        id: &str,
+        capabilities: &MachineCapabilities,
+        observed_at: &str,
+    ) -> Result<bool> {
+        let mut tx = self.begin_write().await?;
+        let done = sqlx::query(
+            "UPDATE exposed_machine SET capabilities_json = $2, platform_json = $3, \
+             observed_at = $4 WHERE tenant_id = $1 AND id = $5 AND observed_at = $6",
+        )
+        .bind(self.tenant())
+        .bind(encode(capabilities)?)
+        .bind(encode(&capabilities.platform)?)
+        .bind(&capabilities.observed_at)
+        .bind(id)
+        .bind(observed_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(done > 0)
+    }
+
     pub async fn get_cloud_machine_provider(&self, id: &str) -> Result<Option<String>> {
         let mut tx = self.begin().await?;
         let config = sqlx::query_scalar(

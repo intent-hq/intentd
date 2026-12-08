@@ -655,15 +655,18 @@ async fn copy_parent_work(
     Ok(())
 }
 
-/// [`copy_parent_work`] for a sub-agent whose sandbox has not started: from
-/// the workspace's base, so its submodule pins are copied too. Its sandbox's
-/// link keeps the copy ([`launch_linked`] skips a copied view).
+/// [`copy_parent_work`] for a local parent's sub-agent whose sandbox has
+/// not started: the workspace checkout as it is at create, from the
+/// workspace's base so its submodule pins are copied too. Its sandbox's link
+/// keeps the copy ([`launch_linked`] skips a copied view). A parent on a
+/// machine or in a home is asked to push when the sandbox starts, as
+/// before: that push may wait longer than a create's budget.
 async fn copy_before_start(svc: &Services, request: &mut RemoteLaunchRequest) -> Result<()> {
     let Some(from) = request
         .view
         .parent_work
         .clone()
-        .filter(|work| work.copied.is_none())
+        .filter(|work| work.workspace && work.copied.is_none())
     else {
         return Ok(());
     };
@@ -1489,8 +1492,8 @@ impl RemoteLaunchPort for RemoteLaunch {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             // A new cloud agent: its sandbox starts after the reply, and
-            // its first turn waits for it. A sub-agent's copy of its
-            // parent's work is taken now, as for one on a machine.
+            // its first turn waits for it. A local parent's sub-agent gets
+            // its copy of the workspace now, as on a machine.
             if request.view.is_cloud() && request.view.is_unlinked() {
                 let mut request = request;
                 copy_before_start(svc, &mut request).await?;

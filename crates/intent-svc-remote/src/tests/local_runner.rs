@@ -106,3 +106,41 @@ async fn a_full_report_answers_for_itself() {
     );
     assert_eq!(runner_models(&backend).await, ["gpt-9"]);
 }
+
+#[tokio::test]
+async fn fills_for_two_models_both_stay() {
+    let backend = Backend::new().await;
+    runner_row(&backend, true).await;
+    own_catalog(&backend, &["gemini-4-neon", "gpt-9"]);
+
+    assert!(seed_from_own_catalog(&backend.services, RUNNER, "codex", Some("gemini-4-neon")).await);
+    assert!(seed_from_own_catalog(&backend.services, RUNNER, "codex", Some("gpt-9")).await);
+    assert_eq!(runner_models(&backend).await, ["gemini-4-neon", "gpt-9"]);
+}
+
+/// The fill's write applies only to the row it read: a report recorded
+/// since (here the runner's full one) is kept.
+#[tokio::test]
+async fn a_conditional_write_keeps_a_report_recorded_since() {
+    let backend = Backend::new().await;
+    runner_row(&backend, true).await;
+    let store = backend.store();
+    let read = store.get_exposed_machine(RUNNER).await.unwrap().unwrap();
+    let mut full = read.capabilities.clone().unwrap();
+    full.providers[0].models = vec!["gpt-9".into()];
+    full.providers[0].models_stale = false;
+    full.observed_at = "2099-01-01T00:00:00Z".into();
+    assert!(store
+        .record_exposed_machine_capabilities(RUNNER, &full)
+        .await
+        .unwrap());
+
+    let mut seeded = read.capabilities.unwrap();
+    seeded.providers[0].models = vec!["gemini-4-neon".into()];
+    let stale = read.observed_at.unwrap();
+    assert!(!store
+        .record_exposed_machine_capabilities_if_observed(RUNNER, &seeded, &stale)
+        .await
+        .unwrap());
+    assert_eq!(runner_models(&backend).await, ["gpt-9"]);
+}

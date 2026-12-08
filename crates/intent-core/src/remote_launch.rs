@@ -696,7 +696,7 @@ pub fn sub_agent_notice(
         ),
         // A copy not taken yet: the create takes it before it returns,
         // also for a cloud sandbox that starts after.
-        None if work.workspace => "starts from its parent's work: the parent's commit and uncommitted changes, saved when its machine is ready to start it".to_owned(),
+        None if work.workspace => "starts from its parent's work: the parent's commit and uncommitted changes".to_owned(),
         // Not copied yet, or the parent had saved nothing.
         None => "starts from its parent's last saved work, or the workspace's last commit if the parent has saved none".to_owned(),
     };
