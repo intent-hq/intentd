@@ -2,6 +2,44 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.373] - 2026-12-08
+
+### 🚀 Features
+
+- *(store)* Forge budget holds small takes while a list waits ([#4206](https://github.com/intent-hq/intentd/pull/4206))
+- *(specialists)* PR Reviewer submits a GitHub review verdict (harness 3.23) ([#4216](https://github.com/intent-hq/intentd/pull/4216))
+- *(services)* Run git-root maintenance as a periodic job ([#4205](https://github.com/intent-hq/intentd/pull/4205))
+- *(machines)* Add copy-only machine transfer RPCs, nodeProtocol 25, and CLI ([#4172](https://github.com/intent-hq/intentd/pull/4172))
+
+### 🐛 Bug Fixes
+
+- *(node-link)* Enforce exhaustive LinkFrame test coverage and sync EXECUTOR_LINK_REQUESTS ([#4212](https://github.com/intent-hq/intentd/pull/4212))
+- Cover remote scripts and background workers in idle detection and restart recovery ([#4198](https://github.com/intent-hq/intentd/pull/4198))
+- *(agents)* Isolated sub-agents wait for a starting local runner and get the right notice ([#4192](https://github.com/intent-hq/intentd/pull/4192))
+- Make the intentd test suite pass on macOS ([#4199](https://github.com/intent-hq/intentd/pull/4199))
+- *(remote)* Resume remote agents after a node intentd restart ([#4197](https://github.com/intent-hq/intentd/pull/4197))
+- *(tests)* Strip Windows verbatim prefix from canonical test temp dirs ([#4221](https://github.com/intent-hq/intentd/pull/4221))
+
+### 🔧 Refactor
+
+- *(executor)* Centralize replaced-link admission gate in serve_link ([#4213](https://github.com/intent-hq/intentd/pull/4213))
+
+### 📚 Documentation
+
+- *(guide)* Note queued-message controls in Notch conversations ([#4203](https://github.com/intent-hq/intentd/pull/4203))
+- *(guide)* Describe the composer's Browser screenshot option ([#4169](https://github.com/intent-hq/intentd/pull/4169))
+- *(guide)* Document condensed conversation view and watch tray ([#4200](https://github.com/intent-hq/intentd/pull/4200))
+- *(guide)* Note that Lineage view shows descendants as context ([#4209](https://github.com/intent-hq/intentd/pull/4209))
+
+### 🧪 Testing
+
+- Fire a job lease fence on demand; cover git-root maintenance lease loss ([#4215](https://github.com/intent-hq/intentd/pull/4215))
+
+### ⚙️ Miscellaneous Tasks
+
+- Parallelize check, store-postgres, coverage-all, Windows post-merge, and skip release-plz verify compiles ([#4217](https://github.com/intent-hq/intentd/pull/4217))
+
+
 ## [0.11.372] - 2026-12-07
 
 ### 🚀 Features
