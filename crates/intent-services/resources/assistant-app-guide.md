@@ -438,12 +438,17 @@ Plugins follow the [Agent Plugins](https://agent-plugins.org/specification) form
 
 ## Local Whisper dictation
 
-<!-- Sources: packages/intentd/crates/intent-voice/src/whisper/{models,store,engine}.rs; packages/intentd/crates/intent-services/src/voice_ops.rs; packages/cloudlands-fe/src/lib/components/settings/VoiceSettings.svelte; packages/cloudlands-fe/src/features/voice/voice-settings-service.ts. -->
+<!-- Sources: packages/intentd/crates/intent-voice/src/whisper/{models,store,engine}.rs; packages/intentd/crates/intent-services/src/voice_ops.rs; packages/cloudlands-fe/src/lib/components/settings/{VoiceSettings,VoiceProviderList,VoiceProviderDialog,VoiceWhisperProvider}.svelte; packages/cloudlands-fe/src/features/voice/voice-settings-service.ts. -->
 
-**Settings → Inputs → Voice Dictation** (`/settings?tab=input#voice`) offers
-**Local Whisper** next to the ElevenLabs, OpenAI, and fal.ai providers. It transcribes on the
+**Settings → Inputs → Voice Dictation** (`/settings?tab=input#voice`) lists the
+dictation providers you have added. **Add provider** offers the ones not added yet
+(ElevenLabs, OpenAI, fal.ai, and **Local Whisper**) and opens a dialog for the API key
+and model. Each provider's **⋯** menu has **Set as default**, **Edit**, and **Remove**;
+removing a cloud provider deletes its key, and removing Local Whisper deletes its
+downloaded models. On macOS, **OS dictation** is listed too, with **Set as default** only.
+Local Whisper transcribes on the
 computer running Intent's background service, with no API key, and the audio never
-leaves that computer. Pick a model and select **Download** first: **Base** (148 MB)
+leaves that computer. In its dialog, pick a model and select **Download** first: **Base** (148 MB)
 is the default; **Tiny** is fastest, **Small** and **Large v3 Turbo** (574 MB) are
 more accurate but slower, and models marked English only ignore the language
 setting. Progress shows while the model downloads; **Delete** removes it. Dictation
