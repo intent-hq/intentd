@@ -17,6 +17,7 @@ async fn golden_hook_and_pr_monitor_cancel_notice_bytes() {
     let (_t, svc, ws) = setup().await;
     let bus = intent_services::feature_api::EventBus::new(svc.store().clone());
     let svc = svc.with_event_bus(bus);
+    crate::test_runtime::start_hook_jobs(&svc);
     let owner = AgentId::from("agent-cancel");
     seed_agent(&svc, &ws, &owner).await;
     // Hook FE-cancel (caller = None).
@@ -68,6 +69,7 @@ async fn golden_hook_eviction_notice_bytes() {
     let (_t, svc, ws) = setup().await;
     let bus = intent_services::feature_api::EventBus::new(svc.store().clone());
     let svc = svc.with_event_bus(bus);
+    crate::test_runtime::start_hook_jobs(&svc);
     let owner = AgentId::from("agent-evict");
     seed_agent(&svc, &ws, &owner).await;
     // Seed a scheduled row directly (a throwing script would fail the
@@ -94,7 +96,6 @@ async fn golden_hook_eviction_notice_bytes() {
         dispatch_count: 0,
     };
     svc.store().insert_hook(&hook).await.expect("insert");
-    svc.rehydrate_hooks().await.expect("rehydrate");
     svc.hook_run_now_op(&ws, &hook.hook_id)
         .await
         .expect("runNow");
@@ -121,6 +122,7 @@ async fn golden_hook_expiry_notice_bytes() {
     let (_t, svc, ws) = setup().await;
     let bus = intent_services::feature_api::EventBus::new(svc.store().clone());
     let svc = svc.with_event_bus(bus);
+    crate::test_runtime::start_hook_jobs(&svc);
     let owner = AgentId::from("agent-exp");
     seed_agent(&svc, &ws, &owner).await;
     let past = "2026-01-02T03:04:05Z".to_string();
@@ -146,7 +148,8 @@ async fn golden_hook_expiry_notice_bytes() {
             perpetual,
             dispatch_count: dispatches,
         };
-    // One-shot, plural runs; rehydration expires already-past hooks at boot.
+    // One-shot, plural runs; the first run of an already-past hook expires
+    // it.
     svc.store()
         .insert_hook(&hook("hook-exp-1", "one-shot", false, 2, 0))
         .await
@@ -156,7 +159,6 @@ async fn golden_hook_expiry_notice_bytes() {
         .insert_hook(&hook("hook-exp-2", "perpetual", true, 1, 1))
         .await
         .expect("insert 2");
-    svc.rehydrate_hooks().await.expect("rehydrate");
     let mut texts = wake_texts_when(&svc, &owner, 2).await;
     texts.sort();
     assert_eq!(
@@ -182,6 +184,7 @@ async fn golden_hook_perpetual_dispatch_wake_bytes() {
     let (_t, svc, ws) = setup().await;
     let bus = intent_services::feature_api::EventBus::new(svc.store().clone());
     let svc = svc.with_event_bus(bus);
+    crate::test_runtime::start_hook_jobs(&svc);
     let owner = AgentId::from("agent-hooks");
     seed_agent(&svc, &ws, &owner).await;
     let out = svc
@@ -221,6 +224,7 @@ async fn golden_hook_wake_strips_terminal_escapes() {
     let (_t, svc, ws) = setup().await;
     let bus = intent_services::feature_api::EventBus::new(svc.store().clone());
     let svc = svc.with_event_bus(bus);
+    crate::test_runtime::start_hook_jobs(&svc);
     let owner = AgentId::from("agent-hooks");
     seed_agent(&svc, &ws, &owner).await;
     let out = svc
@@ -283,6 +287,7 @@ async fn golden_hook_dispatch_wake_bytes() {
     let (_t, svc, ws) = setup().await;
     let bus = intent_services::feature_api::EventBus::new(svc.store().clone());
     let svc = svc.with_event_bus(bus);
+    crate::test_runtime::start_hook_jobs(&svc);
     let owner = AgentId::from("agent-hooks");
     seed_agent(&svc, &ws, &owner).await;
     let out = svc
@@ -318,6 +323,7 @@ async fn golden_hook_eviction_internal_error_notice_bytes() {
     let (_t, svc, ws) = setup().await;
     let bus = intent_services::feature_api::EventBus::new(svc.store().clone());
     let svc = svc.with_event_bus(bus);
+    crate::test_runtime::start_hook_jobs(&svc);
     let owner = AgentId::from("agent-evict-2");
     seed_agent(&svc, &ws, &owner).await;
     let mut hook = intent_core::Hook {
@@ -343,7 +349,9 @@ async fn golden_hook_eviction_internal_error_notice_bytes() {
     };
     svc.store().insert_hook(&hook).await.expect("insert");
     let cause = intent_core::Error::Internal("db locked".to_string());
-    svc.evict_hook_after_store_error(&mut hook, &cause).await;
+    svc.evict_hook_after_store_error(&mut hook, &cause)
+        .await
+        .expect("evict");
     let texts = wake_texts_when(&svc, &owner, 1).await;
     assert_eq!(
         texts,

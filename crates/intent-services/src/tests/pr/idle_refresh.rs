@@ -60,7 +60,7 @@ async fn idle_refresh_inside_the_shared_gate_makes_no_forge_call() {
     let (_t, svc, ws) = refresh_setup_shared(forge.clone(), "feature", Some(42)).await;
     let svc = svc.with_pr_monitor_poll_seconds(60);
     // The 60 s sweep (or any automatic command) just checked this workspace.
-    svc.refresh_all_workspace_prs(0).await;
+    svc.refresh_all_workspace_prs().await;
     assert_eq!(get_pr_calls(&forge), 1);
     svc.refresh_prs_on_agent_idle(&ws).await;
     assert_eq!(get_pr_calls(&forge), 1, "fresh: no forge call");
@@ -71,7 +71,7 @@ async fn idle_refresh_inside_the_shared_gate_makes_no_forge_call() {
     svc.refresh_prs_on_agent_idle(&ws).await;
     assert_eq!(get_pr_calls(&forge), 2, "60 s old: one refresh");
     // The idle attempt resets the shared clock for the sweep too.
-    svc.refresh_all_workspace_prs(1).await;
+    svc.refresh_all_workspace_prs().await;
     assert_eq!(get_pr_calls(&forge), 2);
 }
 
@@ -103,11 +103,11 @@ async fn idle_gate_uses_the_configured_active_interval_not_the_idle_tier() {
 async fn idle_refresh_makes_no_forge_call_during_a_rate_limit_pause() {
     let forge = Arc::new(StubForge::default());
     let (_t, svc, ws) = refresh_setup_shared(forge.clone(), "feature", Some(42)).await;
-    svc.sweep_rate_limit
-        .pause_for(std::time::Duration::from_secs(3600), false);
+    svc.pause_forge_budget_for(std::time::Duration::from_secs(3600), false)
+        .await;
     svc.refresh_prs_on_agent_idle(&ws).await;
     assert_eq!(get_pr_calls(&forge), 0);
-    svc.sweep_rate_limit.lift();
+    svc.expire_forge_pause().await;
     svc.refresh_prs_on_agent_idle(&ws).await;
     assert_eq!(get_pr_calls(&forge), 1, "a pause reserves no attempt");
 }
@@ -219,8 +219,8 @@ async fn idle_refresh_covers_git_roots_with_the_same_gate() {
     svc.refresh_prs_on_agent_idle(&ws.id).await;
     assert_eq!(get_pr_calls(&forge), 2, "stale root refreshed again");
     age(&svc, &ws.id, 60);
-    svc.sweep_rate_limit
-        .pause_for(std::time::Duration::from_secs(3600), false);
+    svc.pause_forge_budget_for(std::time::Duration::from_secs(3600), false)
+        .await;
     svc.refresh_prs_on_agent_idle(&ws.id).await;
     assert_eq!(get_pr_calls(&forge), 2, "paused: no root forge call");
 }

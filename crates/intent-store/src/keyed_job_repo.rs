@@ -69,7 +69,7 @@ pub struct KeyedKind {
 
 /// Every keyed kind the `jobs.reconcile-keyed` job reconciles. A kind is
 /// added with its first keyed handler.
-pub const KEYED_KINDS: &[KeyedKind] = &[];
+pub const KEYED_KINDS: &[KeyedKind] = &[crate::hook_job_repo::HOOK_KEYED_KIND];
 
 /// What a reconcile changed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -249,10 +249,6 @@ impl Store {
 /// # Errors
 ///
 /// `Error::Internal` if the write fails.
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(dead_code, reason = "the first keyed kind's resource write calls it")
-)]
 pub(crate) async fn ensure_keyed_job_tx(
     conn: &mut sqlx::SqliteConnection,
     kind: &str,
@@ -285,10 +281,6 @@ pub(crate) async fn ensure_keyed_job_tx(
 /// # Errors
 ///
 /// `Error::Internal` if the write fails.
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(dead_code, reason = "the first keyed kind's resource write calls it")
-)]
 pub(crate) async fn delete_keyed_job_tx(
     conn: &mut sqlx::SqliteConnection,
     kind: &str,

@@ -56,10 +56,14 @@ mod dismissal_notices;
 mod event_append;
 #[path = "postgres_backend/events.rs"]
 mod events;
+#[path = "postgres_backend/forge_budget.rs"]
+mod forge_budget;
 #[path = "postgres_backend/harness.rs"]
 mod harness;
 #[path = "postgres_backend/homes.rs"]
 mod homes;
+#[path = "postgres_backend/hook_jobs.rs"]
+mod hook_jobs;
 #[path = "postgres_backend/hooks.rs"]
 mod hooks;
 #[path = "postgres_backend/idempotency.rs"]

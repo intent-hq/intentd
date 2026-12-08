@@ -45,6 +45,12 @@ pub(crate) trait ScriptMonitorExt {
         agent: &AgentId,
         metadata: Option<&Value>,
     ) -> Result<bool>;
+    async fn script_monitor_job_delivery_allowed(
+        &self,
+        agent: &AgentId,
+        id: &str,
+        metadata: Option<&Value>,
+    ) -> Result<bool>;
     async fn cancel_script_monitors(
         &self,
         ws: &WorkspaceId,
@@ -325,17 +331,22 @@ impl ScriptMonitorExt for Services {
         job: &intent_store::ScriptNotificationJob,
     ) -> Result<()> {
         let lane = self.runtime().script_locks.monitor_lane.lock().await;
-        if self.script_monitor_export_blocked(Some(&job.metadata)) {
+        if job.metadata["workspaceId"]
+            .as_str()
+            .is_some_and(|workspace| self.feature_transfer_port().export_in_progress(workspace))
+        {
             return Ok(());
         }
-        let Some(id) = monitor_id(Some(&job.metadata)) else {
+        let Some(id) =
+            monitor_id(Some(&job.metadata)).or_else(|| job.wake_id.strip_prefix("script-monitor:"))
+        else {
             return Ok(());
         };
         if !self.store().script_monitor_wake_pending(id).await? {
             return Ok(());
         }
         if !self
-            .script_monitor_delivery_allowed(&job.agent_id, Some(&job.metadata))
+            .script_monitor_job_delivery_allowed(&job.agent_id, id, Some(&job.metadata))
             .await?
         {
             self.store().finish_script_monitor_wake(id, true).await?;
@@ -345,6 +356,34 @@ impl ScriptMonitorExt for Services {
         let Some(drainer) = agents.queue_drainer(self) else {
             return Ok(());
         };
+        // Machine-run shutdown wakes (intent-hq/intent#10943) carry
+        // `remoteAgentId` and ride the same `deliver_wake_message` path as live
+        // machine-run wakes so existing fences stay untouched; clear the
+        // durable job once accepted by delivery.
+        if job.metadata.get("remoteAgentId").is_some() {
+            drop(lane);
+            match agents
+                .deliver_wake_message(
+                    self,
+                    &job.workspace_id,
+                    &job.agent_id,
+                    &job.body,
+                    Some(&job.metadata),
+                )
+                .await
+            {
+                Ok(_) => {
+                    self.store().finish_script_monitor_wake(id, true).await?;
+                    self.redeliver_completion_after_queue_mutation(&job.agent_id)
+                        .await;
+                }
+                Err(intent_core::Error::InvalidParams(_)) => {
+                    self.store().finish_script_monitor_wake(id, true).await?;
+                }
+                Err(error) => return Err(error),
+            }
+            return Ok(());
+        }
         let receipt = agents.enqueue_automatic_message(
             self,
             &job.agent_id,
@@ -390,6 +429,16 @@ impl ScriptMonitorExt for Services {
         let Some(id) = monitor_id(metadata) else {
             return Ok(true);
         };
+        self.script_monitor_job_delivery_allowed(agent, id, metadata)
+            .await
+    }
+
+    async fn script_monitor_job_delivery_allowed(
+        &self,
+        agent: &AgentId,
+        id: &str,
+        metadata: Option<&Value>,
+    ) -> Result<bool> {
         if self
             .runtime()
             .script_locks

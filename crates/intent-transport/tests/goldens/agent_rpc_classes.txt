@@ -378,6 +378,8 @@ mutating remoteMachines.refresh
 mutating remoteMachines.remove
 mutating remoteMachines.setOrder
 mutating remoteMachines.setStrategy
+forbidden-to-agent remoteMachines.transferExport
+forbidden-to-agent remoteMachines.transferImport
 read repo.list
 mutating repo.remove
 mutating repo.warmCache
@@ -388,6 +390,10 @@ mutating repoConfig.save
 read rules.get
 read rules.list
 mutating rules.update
+forbidden-to-agent savedHosts.exportSecrets
+read savedHosts.list
+forbidden-to-agent savedHosts.remove
+forbidden-to-agent savedHosts.upsert
 mutating script.archive
 mutating script.create
 read script.get

@@ -29886,6 +29886,144 @@ async fn checkpoint_shutdown_enrolls_agents_with_running_workers() {
     );
 }
 
+/// intent-hq/intent#10944: remote agents whose provider background workers
+/// arrive via `remote_worker_session` / `remote_worker_event` surface in
+/// `agent.workers.list`, forward `agent.workers.stop` to the remote stopper,
+/// count in `background_worker_activity`, and enroll with
+/// `INTERRUPTED_WITH_WORKERS_REASON` on graceful shutdown so the remote agent
+/// wakes up after restart.
+#[tokio::test]
+async fn remote_agent_workers_stop_and_enroll_on_shutdown() {
+    let (_tmp, mgr) = manager().await;
+    let ws = WorkspaceId::from("ws-remote-worker-agent");
+    let agent_id = AgentId::from("remote-worker-agent");
+    let ts = now_iso();
+    mgr.services
+        .store
+        .insert_workspace(&Workspace {
+            id: ws.clone(),
+            title: "WS".to_string(),
+            branch: "main".to_string(),
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    mgr.services
+        .store
+        .insert_agent_session_with_task_graph(
+            &AgentSession {
+                id: agent_id.clone(),
+                workspace_id: ws.clone(),
+                name: "Remote Worker Agent".to_string(),
+                provider: Some("claude-code".to_string()),
+                status: AgentStatus::RuntimeIdle,
+                is_active: true,
+                created_at: ts.clone(),
+                updated_at: ts,
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+    let adapter = crate::agent_workers::SUPPORTED_ADAPTERS
+        .iter()
+        .find(|a| a.provider == "claude-code")
+        .expect("claude-code adapter");
+    let stopped_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stopped_calls_clone = Arc::clone(&stopped_calls);
+    let stopper: crate::agent_workers::RemoteWorkerStopper =
+        Arc::new(move |generation, session_id, task_id| {
+            let calls = Arc::clone(&stopped_calls_clone);
+            Box::pin(async move {
+                calls
+                    .lock()
+                    .unwrap()
+                    .push((generation, session_id, task_id));
+                Ok(true)
+            })
+        });
+
+    mgr.services
+        .remote_worker_session(
+            &agent_id,
+            "remote-gen-1".into(),
+            "acp-sess-1".into(),
+            Some(adapter.name.into()),
+            Some(adapter.version.into()),
+            true,
+            stopper,
+        )
+        .await;
+    mgr.services.remote_worker_event(
+        &agent_id,
+        "remote-gen-1",
+        Some("acp-sess-1".into()),
+        serde_json::json!({
+            "sessionUpdate": "async_task_spawned",
+            "asyncTaskId": "bg-shell-1",
+            "taskType": "shell",
+            "name": "cargo test",
+            "canStop": true,
+        }),
+        1000,
+    );
+
+    assert_eq!(mgr.services.background_worker_activity().in_flight, 1);
+    let owner = intent_core::Caller::Wire {
+        principal_id: intent_core::PrincipalId::new(),
+        host_role: intent_core::HostRole::Owner,
+    };
+    let list = intent_core::with_caller(
+        owner.clone(),
+        mgr.services
+            .agent_workers_list(ws.clone(), agent_id.clone()),
+    )
+    .await
+    .expect("agent.workers.list");
+    assert_eq!(list["support"]["status"], "supported");
+    assert_eq!(list["workers"].as_array().unwrap().len(), 1);
+    assert_eq!(list["workers"][0]["providerState"], "running");
+
+    let stop_reply = intent_core::with_caller(
+        owner,
+        mgr.services.agent_workers_stop(
+            ws.clone(),
+            agent_id.clone(),
+            "remote-gen-1".into(),
+            "bg-shell-1".into(),
+        ),
+    )
+    .await
+    .expect("agent.workers.stop");
+    assert_eq!(stop_reply["stopped"], true);
+    assert_eq!(
+        *stopped_calls.lock().unwrap(),
+        vec![(
+            "remote-gen-1".to_string(),
+            "acp-sess-1".to_string(),
+            "bg-shell-1".to_string(),
+        )]
+    );
+
+    // Graceful shutdown enrolls the idle remote agent with running workers.
+    mgr.checkpoint_shutdown().await;
+    let interrupted = mgr
+        .services
+        .store
+        .get_interrupted_agent(&agent_id)
+        .await
+        .unwrap()
+        .expect("remote agent with running worker must be enrolled");
+    assert_eq!(
+        interrupted.reason.as_deref(),
+        Some(crate::agent_workers::INTERRUPTED_WITH_WORKERS_REASON)
+    );
+}
+
 /// Holding the first persistence await must not leave later workers alive to
 /// mistake the shutdown spawn fence for a terminal provider failure.
 #[tokio::test]

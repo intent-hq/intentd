@@ -70,6 +70,7 @@ mod agent_locks;
 mod agent_rpc;
 mod agent_rpc_backends;
 pub(crate) mod app_ops;
+mod remote_artifacts;
 #[cfg(windows)]
 mod win_thread;
 pub use agent_rpc::RPC_CALL_PROPOSAL_KIND;
@@ -102,6 +103,7 @@ mod node_invite_ops;
 mod orchestrator_create;
 mod plain_folder;
 mod remote_machine_ops;
+mod saved_host_ops;
 pub use remote_machine_ops::homes_unsupported;
 mod remote_skills;
 mod retire;
@@ -137,6 +139,7 @@ mod clone_ops;
 pub mod codex_diagnostics;
 mod codex_session_title;
 mod complete_ops;
+mod completion_lag;
 #[cfg(test)]
 mod conditional_write_precedence_tests;
 mod config_watcher;
@@ -161,8 +164,10 @@ mod executor_link;
 pub mod feature_api;
 mod feature_ports;
 mod file_ops;
+mod forge_budget;
 mod git_diff_singleflight;
 mod git_ops;
+pub mod git_root_maintenance;
 mod git_status_cache;
 mod git_status_singleflight;
 mod home_routing;
@@ -338,7 +343,7 @@ mod runtime_config;
 mod sender_attribution_tests;
 mod work_leases;
 pub mod worktree_presence;
-pub use feature_ports::{agent_terminal_scope, CommandScriptActivity};
+pub use feature_ports::{agent_terminal_scope, BackgroundWorkerActivity, CommandScriptActivity};
 mod search_ops;
 pub mod secret_requests;
 mod sentry_ops;
@@ -1774,8 +1779,9 @@ pub struct Services {
     /// `prMonitor.pollSeconds` live from the settings registry; values below
     /// the floor are clamped at read time.
     pr_monitor_poll_seconds: Option<u64>,
-    /// Explicit override for the PR-monitor loop's hourly forge request
-    /// budget (the cadence cost model, not an enforced ceiling). `None` —
+    /// Explicit override for the hourly forge request budget every
+    /// background forge job shares (the shared forge budget's refill rate,
+    /// and the PR-monitor cadence's cost model). `None` —
     /// the production wiring — reads `prMonitor.hourlyRequestBudget` live
     /// from the settings registry; values outside [floor, ceiling] are
     /// clamped at read time.
@@ -1840,18 +1846,14 @@ pub struct Services {
     /// it via the `#[cfg(test)]`-only `with_pr_refresh_fetch_timeout` so
     /// hung-fetch coverage completes in milliseconds.
     pr_refresh_fetch_timeout: std::time::Duration,
-    /// Global forge rate-limit pause gate for the background sweeps
-    /// (monorepo#2961): after a sweep forge call fails with
-    /// [`Error::RateLimited`], every forge-touching sweep — PR refresh,
-    /// git-root refresh and PR-monitor polling alike, across all
-    /// workspaces — is skipped until the
-    /// quota window resets (honoring the forge-reported reset timestamp,
-    /// else a fixed fallback), and the condition is logged once per pause
-    /// window instead of once per root/workspace per tick. Shared across
-    /// clones so the sweep loop and every other handle observe one pause.
-    /// In-memory only — a daemon restart re-learns the limit on the first
-    /// rate-limited call.
-    sweep_rate_limit: ProcessLocal<Arc<rate_limit::RateLimitGate>>,
+    /// The last rate-limit pause deadline this process saw on the sweep
+    /// forge budget row (Unix milliseconds, 0 = open): a cache of the
+    /// row for the synchronous per-attempt admission check of a running
+    /// background read, so a pause opened mid-run stops its remaining
+    /// attempts. The `forge_budget` row is the pause
+    /// ([`Services::sweeps_rate_limited`]); every take, read, pause and
+    /// lift refreshes this copy.
+    forge_pause_seen: ProcessLocal<Arc<std::sync::atomic::AtomicI64>>,
     /// In-memory pending workspace deletions for the delete grace window
     /// (§5.1): `workspace.delete` with `undoDelayMs > 0` registers the timer
     /// here; `workspace.cancelDelete` removes it. Never persisted — a daemon
@@ -2664,9 +2666,9 @@ impl Services {
             test_review_monitor_write_ready: Arc::new(Mutex::new(None)),
             pr_monitor_fetch_timeout: pr_monitor::PR_MONITOR_FETCH_TIMEOUT,
             pr_refresh_fetch_timeout: PR_REFRESH_FETCH_TIMEOUT,
-            sweep_rate_limit: ProcessLocal::new(
-                "sweep_rate_limit",
-                Arc::new(rate_limit::RateLimitGate::default()),
+            forge_pause_seen: ProcessLocal::new(
+                "forge_pause_seen",
+                Arc::new(std::sync::atomic::AtomicI64::new(0)),
             ),
             pending_workspace_deletes: ProcessLocal::new(
                 "pending_workspace_deletes",
@@ -4507,6 +4509,14 @@ impl Services {
         self.ports.runtime().command_script_activity(self)
     }
 
+    /// Live provider background-worker activity (§5.5b) for the idle update
+    /// handshake: how many agents currently vouch for a running background
+    /// worker and when the most recent one settled. One leaf lock, no I/O.
+    #[must_use]
+    pub fn background_worker_activity(&self) -> BackgroundWorkerActivity {
+        self.agent_workers.activity()
+    }
+
     /// Whether `workspace_id` has a command-mode script run in flight — the
     /// [`Self::command_script_activity`] predicate scoped to one workspace,
     /// backing `Workspace.scriptsRunning` (§5.1). One registry lock, no I/O.
@@ -4945,10 +4955,13 @@ impl Services {
 
     /// Load every store-backed list aggregate in a constant number of
     /// statements, each scoped to `workspace_ids` (one page), then pre-fold
-    /// the PR and legacy-question projections.
+    /// the PR and legacy-question projections. `pr_monitor_workspace_ids`
+    /// excludes retired workspaces so `workspace.list` / `workspace.subscribe`
+    /// never read `pr_monitor` rows for retired workspaces.
     async fn workspace_aggregate_snapshot(
         &self,
         workspace_ids: &[WorkspaceId],
+        pr_monitor_workspace_ids: &[WorkspaceId],
     ) -> WorkspaceAggregateSnapshot {
         let (max_note_updated_at, task_stats, sessions, unread) = tokio::join!(
             self.store.max_note_updated_at_by_workspace(workspace_ids),
@@ -4962,7 +4975,7 @@ impl Services {
             self.store
                 .workspaces_with_active_hooks_or_script_monitors(workspace_ids),
             self.store
-                .load_pr_monitor_reads_by_workspaces(workspace_ids),
+                .load_pr_monitor_reads_by_workspaces(pr_monitor_workspace_ids),
             self.store
                 .list_legacy_question_tail_candidates_by_workspace(workspace_ids),
             self.store.list_workspace_git_roots_with_prs(workspace_ids),
@@ -6881,128 +6894,31 @@ impl Services {
         Ok(())
     }
 
-    /// Sweep one workspace's tracked git roots (monorepo#2053), run by the
-    /// background PR-refresh loop after the workspace's own PR refresh:
-    /// 1. auto-detect the worktree's initialized git submodules (`.gitmodules`
-    ///    entries with a nested `.git`) and register them as `source: "auto"`
-    ///    roots — idempotent: already-tracked paths are left untouched, and a
-    ///    root removed via `ws.git.unregisterRoot` is re-added by the scan
-    ///    while the submodule exists on disk;
-    /// 2. auto-prune roots whose path no longer exists on disk — only a
-    ///    positive `NotFound`/`NotADirectory` stat prunes; any other stat
-    ///    error (transient `PermissionDenied`/EIO on a flaky mount) logs and
-    ///    skips (emitting `gitRoot:unregistered` via
-    ///    [`Services::unregister_git_root`] when pruning);
-    /// 3. best-effort backfill: a surviving root with a NULL
-    ///    `registered_commit_sha` (predates the column, or HEAD was
-    ///    unreadable at registration) is stamped with its CURRENT HEAD via
-    ///    the `IS NULL`-guarded store write, so old roots gain a boundary
-    ///    going forward (a set value is never overwritten);
-    /// 4. refresh each remaining root's PR linkage by its current branch
-    ///    against its detected repo ([`Services::refresh_git_root_pr`]).
+    /// Refresh one workspace's tracked git roots' PR linkage (monorepo#2053),
+    /// run by the background PR-refresh sweep after the workspace's own PR
+    /// refresh: each root whose automatic refresh is admitted is refreshed
+    /// by its current branch against its detected repo
+    /// ([`Services::refresh_git_root_pr`]). A root whose path is gone is
+    /// skipped without a forge call. Forge work only: the local
+    /// maintenance (submodule auto-detect, prune, commit-SHA backfill) runs
+    /// as the `git.root-maintenance` job ([`git_root_maintenance`]).
     ///
     /// Fail-soft per root: every per-root error is logged and never aborts
     /// the sweep, so a bad root never fails the workspace refresh. A
-    /// request-budget deferral is not a per-root failure: it is counted and
-    /// logged once per repository (intent-hq/intent#7264). Each
-    /// per-root forge refresh is bounded by [`PR_REFRESH_FETCH_TIMEOUT`]
-    /// like the workspace refresh itself.
-    ///
-    /// `sc` is `None` when no `SourceControl` provider is configured: steps
-    /// 1–3 are pure git/store work and still run (so submodule detection,
-    /// pruning, and the commit-sha backfill don't require forge
-    /// credentials); only the per-root PR refresh (step 4) is skipped.
-    ///
-    /// Request-budget deferrals are counted into the caller's per-sweep
-    /// `deferrals`, which [`pr_discovery::DeferralTally::log`] reports once
-    /// per repository after the whole sweep.
+    /// request-budget deferral is not a per-root failure: it is counted into
+    /// the caller's per-sweep `deferrals`, which
+    /// [`pr_discovery::DeferralTally::log`] reports once per repository
+    /// (intent-hq/intent#7264). Each per-root forge refresh is bounded by
+    /// [`PR_REFRESH_FETCH_TIMEOUT`] like the workspace refresh itself.
     async fn sweep_workspace_git_roots_tallied(
         &self,
         ws: &Workspace,
-        sc: Option<&Arc<dyn intent_sourcecontrol::SourceControl>>,
+        sc: &Arc<dyn intent_sourcecontrol::SourceControl>,
         interval_secs: u64,
-        local_maintenance: bool,
         deferrals: &mut pr_discovery::DeferralTally,
     ) {
         if ws.is_remote || ws.archived || ws.plain_folder {
             return;
-        }
-        if let Some(worktree) = git_ops::worktree_path(ws).filter(|_| local_maintenance) {
-            let gitmodules = tokio::fs::read_to_string(worktree.join(".gitmodules"))
-                .await
-                .unwrap_or_default();
-            let primary = tokio::fs::canonicalize(&worktree).await.ok();
-            for rel in git_ops::parse_gitmodules_paths(&gitmodules) {
-                let Ok(canonical) = tokio::fs::canonicalize(worktree.join(&rel)).await else {
-                    continue;
-                };
-                // Only initialized submodules (a nested `.git` entry) are
-                // registrable roots; the primary root stays implicit.
-                if !canonical.join(".git").exists() || primary.as_ref() == Some(&canonical) {
-                    continue;
-                }
-                let path = canonical.to_string_lossy().into_owned();
-                match self
-                    .store
-                    .find_workspace_git_root_by_path(&ws.id, &path)
-                    .await
-                {
-                    // Already tracked — no churn (a re-register upsert would
-                    // emit `gitRoot:updated` on every sweep).
-                    Ok(Some(_)) => continue,
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::warn!(
-                            workspace = %ws.id.as_str(),
-                            error = %e,
-                            "git root sweep: root lookup failed"
-                        );
-                        continue;
-                    }
-                }
-                // Best-effort repo detection, mirroring `ws.git.registerRoot`;
-                // non-GitHub remotes leave owner/name unset. The remote read
-                // is git I/O (roots may live on network/FUSE mounts), so it
-                // runs on the blocking pool — never inline on the runtime.
-                let origin_dir = canonical.clone();
-                let (repo_owner, repo_name) = tokio::task::spawn_blocking(move || {
-                    intent_git::remote::origin_url(&origin_dir)
-                })
-                .await
-                .ok()
-                .and_then(std::result::Result::ok)
-                .flatten()
-                .and_then(|url| GitRemoteUrl::parse(&url)?.github_repo())
-                .map_or((None, None), |r| (Some(r.owner), Some(r.name)));
-                // Stamp the root's HEAD at registration time (fail-soft:
-                // unreadable HEAD ⇒ NULL, backfilled by a later sweep pass).
-                let registered_commit_sha = Self::read_git_root_head_sha(&canonical).await;
-                let ts = now_iso();
-                let root = intent_core::WorkspaceGitRoot {
-                    id: WorkspaceGitRootId::new(),
-                    workspace_id: ws.id.clone(),
-                    path,
-                    source: intent_core::WorkspaceGitRootSource::Auto,
-                    repo_owner,
-                    repo_name,
-                    registered_by_agent_ids: vec![],
-                    registered_commit_sha,
-                    pr_number: None,
-                    pr_url: None,
-                    pr_status: None,
-                    pull_requests: None,
-                    created_at: ts.clone(),
-                    updated_at: ts,
-                };
-                if let Err(e) = self.register_git_root(&root).await {
-                    tracing::warn!(
-                        workspace = %ws.id.as_str(),
-                        path = %root.path,
-                        error = %e,
-                        "git root sweep: submodule auto-register failed"
-                    );
-                }
-            }
         }
         let roots = match self.store.list_workspace_git_roots(&ws.id).await {
             Ok(roots) => roots,
@@ -7016,87 +6932,24 @@ impl Services {
             }
         };
         for root in roots {
-            let admitted = sc.filter(|_| !self.sweeps_rate_limited()).and_then(|sc| {
-                let permit =
-                    self.admit_automatic_pr_refresh(&ws.id, Some(root.id.as_str()), interval_secs)?;
-                Some((sc, permit))
-            });
-            // Cached rows are cheap to list; avoid filesystem work on idle
-            // checkouts unless maintenance or their forge refresh is due.
-            if !local_maintenance && admitted.is_none() {
-                continue;
+            // A forge whose quota is exhausted is skipped for the remaining
+            // roots (monorepo#2961).
+            if self.sweeps_rate_limited().await {
+                break;
             }
-            // Auto-prune only on a genuine path-gone (`NotFound`, or a parent
-            // component that is no longer a directory). Roots may live
-            // anywhere on the host (network/FUSE mounts included), so a
-            // transient `PermissionDenied`/EIO must never delete an
-            // agent-registered root with its attribution and PR history —
-            // those kinds log and skip the root until the next sweep.
+            // A root whose path is gone spends no forge call; the
+            // maintenance job prunes it (only on a positive path-gone).
             if let Err(e) = tokio::fs::metadata(&root.path).await {
-                match e.kind() {
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
-                        if let Err(e) = self.unregister_git_root(&root.id).await {
-                            tracing::warn!(
-                                workspace = %ws.id.as_str(),
-                                git_root = %root.id.as_str(),
-                                error = %e,
-                                "git root sweep: auto-prune failed"
-                            );
-                        }
-                    }
-                    _ => {
-                        tracing::warn!(
-                            workspace = %ws.id.as_str(),
-                            git_root = %root.id.as_str(),
-                            error = %e,
-                            "git root sweep: root path unreadable, skipping (not pruned)"
-                        );
-                    }
-                }
-                continue;
-            }
-            let mut root = root;
-            // Best-effort backfill: stamp a NULL `registered_commit_sha` with
-            // the root's CURRENT HEAD (rows predating the column, or whose
-            // HEAD was unreadable at registration). The store write is
-            // `IS NULL`-guarded, so a set value is never overwritten; a still
-            // unreadable HEAD leaves the row NULL for the next pass.
-            if root.registered_commit_sha.is_none() {
-                if let Some(sha) =
-                    Self::read_git_root_head_sha(std::path::Path::new(&root.path)).await
-                {
-                    let ts = now_iso();
-                    match self
-                        .store
-                        .backfill_workspace_git_root_commit_sha(&root.id, &sha, &ts)
-                        .await
-                    {
-                        Ok(true) => {
-                            root.registered_commit_sha = Some(sha);
-                            root.updated_at = ts;
-                            publish_event(
-                                self.event_bus.as_ref(),
-                                git_root_changed_event(GIT_ROOT_UPDATED, &root),
-                            )
-                            .await;
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            tracing::warn!(
-                                workspace = %ws.id.as_str(),
-                                git_root = %root.id.as_str(),
-                                error = %e,
-                                "git root sweep: commit-sha backfill failed"
-                            );
-                        }
-                    }
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) {
+                    continue;
                 }
             }
-            // Step 4 (PR refresh) needs a forge; without one the sweep's
-            // local steps above have already done their work. A forge whose
-            // quota is exhausted is treated the same for the remaining roots
-            // — the local steps 1–3 above still ran (monorepo#2961).
-            let Some((sc, permit)) = admitted else {
+            let Some(permit) =
+                self.admit_automatic_pr_refresh(&ws.id, Some(root.id.as_str()), interval_secs)
+            else {
                 continue;
             };
             let root_id = root.id.clone();
@@ -7139,234 +6992,6 @@ impl Services {
                 }
                 Ok(_) => {}
             }
-        }
-    }
-
-    /// One workspace's git-root sweep with its own deferral summary — the
-    /// test entry point for [`Self::sweep_workspace_git_roots_tallied`].
-    #[cfg(test)]
-    async fn sweep_workspace_git_roots(
-        &self,
-        ws: &Workspace,
-        sc: Option<&Arc<dyn intent_sourcecontrol::SourceControl>>,
-        interval_secs: u64,
-        local_maintenance: bool,
-    ) {
-        let mut deferrals = pr_discovery::DeferralTally::default();
-        self.sweep_workspace_git_roots_tallied(
-            ws,
-            sc,
-            interval_secs,
-            local_maintenance,
-            &mut deferrals,
-        )
-        .await;
-        deferrals.log(&self.pr_discovery);
-    }
-
-    /// True while the global sweep rate-limit pause window is active
-    /// (monorepo#2961): forge-touching sweep work is skipped, silently —
-    /// the one WARN for the window was logged when the pause opened.
-    fn sweeps_rate_limited(&self) -> bool {
-        self.sweep_rate_limit.paused_remaining().is_some()
-    }
-
-    /// The RFC 3339 (whole-second) deadline of the active global rate-limit
-    /// pause, or `None` while the gate is open — the `pausedUntil` value the
-    /// PR-monitor surfaces carry so a checklist can be labelled stale.
-    pub(crate) fn sweep_rate_limit_paused_until(&self) -> Option<String> {
-        let until = self.sweep_rate_limit.paused_until()?;
-        let until = time::OffsetDateTime::from(until)
-            .replace_nanosecond(0)
-            .ok()?;
-        until
-            .format(&time::format_description::well_known::Rfc3339)
-            .ok()
-    }
-
-    /// The pause annotation carried as `lastError` by PR monitors while the
-    /// global rate-limit pause is active, naming the pause deadline. This is
-    /// the error value a rate-limited fetch resolves to (and the cache
-    /// shares with the sibling monitors of the same PR); it is never the
-    /// annotation a write-back LANDS — the store strips any annotation from
-    /// the caller's `last_error` and keeps the row's own
-    /// (`PrMonitorPollUpdate::last_error`): the rows are stamped and cleared
-    /// only by the serialized gate transitions, so a poll's gate read can
-    /// neither strip, resurrect, nor re-extend the pause the row carries.
-    pub(crate) fn rate_limit_pause_error(&self) -> String {
-        rate_limit::pause_error(self.sweep_rate_limit_paused_until().as_deref())
-    }
-
-    /// A sweep forge call failed with [`Error::RateLimited`]: pause all
-    /// forge-touching sweep work globally until the quota window resets.
-    /// The pause honors the forge-reported reset timestamp (GitHub's enforced
-    /// response headers) plus a margin, clamped, else a fixed fallback —
-    /// see [`rate_limit::pause_duration`]. Exactly one WARN is logged per
-    /// pause window (the opening trigger); repeat triggers while paused
-    /// extend the deadline silently, coalescing what used to be one WARN
-    /// per root/workspace per tick.
-    ///
-    /// Opening the window also annotates `lastError` on EVERY active PR
-    /// monitor across workspaces with the pause deadline: whichever sweep
-    /// tripped the limit, no monitor is polled until the window elapses, and
-    /// a monitor whose checklist is going stale must say so instead of
-    /// sitting on an empty `lastError` with a frozen `lastPolledAt`. A
-    /// genuine fetch error already on a row is kept (the pause is appended),
-    /// and a trigger that EXTENDS the deadline re-annotates so every row
-    /// names the current deadline — independent of the WARN coalescing. The
-    /// annotation leaves the rows' concurrency token alone (see
-    /// [`Store::annotate_active_pr_monitors_pause`]) and an in-flight poll's
-    /// write-back composes with it in SQL, whichever lands first; the first
-    /// successful post-pause poll clears it. The gate transition and the
-    /// stamp run under the gate's reconcile lock
-    /// ([`rate_limit::RateLimitGate::reconcile`]), so a lift's clear cannot
-    /// land between them and erase the fresh stamp; the probe runs before
-    /// the lock, never under it.
-    async fn pause_sweeps_for_rate_limit(
-        &self,
-        sc: &Arc<dyn intent_sourcecontrol::SourceControl>,
-        detail: &str,
-    ) {
-        let status = self.sweep_rate_limit.probe_status(sc.as_ref()).await;
-        // A rejection followed by already-healthy counters is contradictory
-        // evidence, not recovery (secondary limits and unmeasured resources
-        // also look this way). Keep a bounded fallback pause; those same
-        // counters cannot lift it early. This also rejects a healthy cadence
-        // probe cached just before the failing request.
-        let allow_early_lift =
-            !status.is_some_and(|s| rate_limit::quota_recovered(s.remaining, s.limit));
-        let reset_unix = status.filter(|_| allow_early_lift).and_then(|s| s.reset_at);
-        let _reconcile = self.sweep_rate_limit.reconcile().await;
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let pause = rate_limit::pause_duration(reset_unix, now_unix);
-        let before = self.sweep_rate_limit_paused_until();
-        let opened = self.sweep_rate_limit.pause_for(pause, allow_early_lift);
-        if opened {
-            tracing::warn!(
-                pause_secs = pause.as_secs(),
-                reset_unix,
-                detail,
-                "forge rate limit hit: pausing pr refresh, git root + pr monitor sweeps globally"
-            );
-        }
-        let until = self.sweep_rate_limit_paused_until();
-        if !opened && until == before {
-            return;
-        }
-        match self
-            .store
-            .annotate_active_pr_monitors_pause(&rate_limit::pause_error(until.as_deref()))
-            .await
-        {
-            Ok(stamped) => tracing::debug!(
-                stamped,
-                opened,
-                "forge rate limit hit: pause recorded as lastError on active pr monitors"
-            ),
-            Err(e) => tracing::warn!(
-                error = %e,
-                "forge rate limit hit: failed to record the pause on active pr monitors"
-            ),
-        }
-    }
-
-    /// While the gate permits early recovery, consult the forge's shared
-    /// quota probe and lift the pause early once both PR-read resources have
-    /// recovered ([`rate_limit::quota_recovered`]: a reported `remaining`
-    /// at or above `max(500, 10% of limit)`), instead of sitting out the
-    /// full `reset + margin` blackout. GitHub's metered probe is shared
-    /// across all sweep ticks with at least 60 seconds between probes;
-    /// contradictory health at pause time disables early recovery for that
-    /// window. A probe failure, a host without the signal, or a quota still
-    /// below the floor keeps the
-    /// existing deadline — no behavior change from the fixed window.
-    ///
-    /// Returns the probe's status when this call lifted the pause (so the
-    /// caller can plan its cadence on it without a second probe —
-    /// [`Services::pr_monitor_quota_window`]) and `None` otherwise. On a
-    /// lift one INFO is logged and the pause annotation every active PR
-    /// monitor carries ([`Self::pause_sweeps_for_rate_limit`]) is cleared
-    /// ([`Store::clear_active_pr_monitors_pause`]) — the guarded
-    /// write-backs deliberately keep an annotation whose deadline has not
-    /// passed, so without the clear `ws.pr.monitors` / `ws.pr.snapshot`
-    /// would keep reporting a pause no longer in force until the stale
-    /// deadline aged out. The lift and the clear run under the gate's
-    /// reconcile lock ([`rate_limit::RateLimitGate::reconcile`]), after the
-    /// probe: a trigger that re-paused (and re-stamped) meanwhile either
-    /// moved the deadline — the probe's verdict was about the window it
-    /// probed, so the lift is skipped and the next tick re-probes — or
-    /// waits for the clear to finish and stamps the rows afterwards; and
-    /// the clear is scoped to the lifted deadline, so a stamp naming a
-    /// later one is never erased by it. A poll write-back racing the lift
-    /// cannot undo it either: write-backs never land an annotation of their
-    /// own, only keep or drop the row's (`PrMonitorPollUpdate::last_error`)
-    /// — so one that read the row under the lifted pause neither
-    /// resurrects it on a cleared row nor re-extends a shorter pause
-    /// stamped since.
-    async fn maybe_lift_rate_limit_pause(
-        &self,
-        sc: &Arc<dyn intent_sourcecontrol::SourceControl>,
-    ) -> Option<intent_sourcecontrol::RateLimitStatus> {
-        let until = self.sweep_rate_limit_paused_until()?;
-        if !self.sweep_rate_limit.allows_early_lift() {
-            return None;
-        }
-        let status = self.sweep_rate_limit.probe_status(sc.as_ref()).await?;
-        if !rate_limit::quota_recovered(status.remaining, status.limit) {
-            tracing::debug!(
-                remaining = status.remaining,
-                limit = status.limit,
-                until,
-                "forge rate limit pause: quota not recovered; keeping the deadline"
-            );
-            return None;
-        }
-        let _reconcile = self.sweep_rate_limit.reconcile().await;
-        if !self.sweep_rate_limit.allows_early_lift()
-            || self.sweep_rate_limit_paused_until().as_deref() != Some(until.as_str())
-        {
-            tracing::debug!(
-                until,
-                now = ?self.sweep_rate_limit_paused_until(),
-                "forge rate limit pause: the window moved during the probe; not lifting"
-            );
-            return None;
-        }
-        if !self.sweep_rate_limit.lift() {
-            return None;
-        }
-        tracing::info!(
-            remaining = status.remaining,
-            limit = status.limit,
-            until,
-            "forge quota recovered: lifting the sweep rate-limit pause early"
-        );
-        self.clear_pr_monitor_pause_annotations(Some(&rate_limit::pause_error(Some(&until))))
-            .await;
-        Some(status)
-    }
-
-    /// Strip the persisted pause annotation from every active PR monitor
-    /// ([`Store::clear_active_pr_monitors_pause`]) once the in-memory gate
-    /// is open before the deadline those annotations name — an early lift
-    /// ([`Self::maybe_lift_rate_limit_pause`]), which passes the annotation
-    /// it lifted so a newer pause's stamp survives, or a daemon restart
-    /// ([`Services::rehydrate_pr_monitors`]), which passes `None` to strip
-    /// them all. Callers hold the gate's reconcile lock. Fail-soft: a store
-    /// error is logged, the sweep goes on and the first successful poll
-    /// after the stale deadline clears each row on its own.
-    pub(crate) async fn clear_pr_monitor_pause_annotations(&self, lifted: Option<&str>) {
-        match self.store.clear_active_pr_monitors_pause(lifted).await {
-            Ok(cleared) => tracing::debug!(
-                cleared,
-                "forge rate limit pause lifted: cleared the pause from active pr monitors"
-            ),
-            Err(e) => tracing::warn!(
-                error = %e,
-                "forge rate limit pause lifted: failed to clear the pause from active pr monitors"
-            ),
         }
     }
 
@@ -7736,8 +7361,8 @@ impl Services {
             }
             if attempt < CREATED_PR_RETRY_ATTEMPTS {
                 let wait = self
-                    .sweep_rate_limit
-                    .paused_remaining()
+                    .sweep_rate_limit_remaining()
+                    .await
                     .unwrap_or_default()
                     .max(CREATED_PR_RETRY_DELAY);
                 tokio::select! {
@@ -7797,7 +7422,7 @@ impl Services {
         if targets.is_empty() {
             return Ok(deferred);
         }
-        if self.sweeps_rate_limited() {
+        if self.sweeps_rate_limited().await {
             for (_, repo, numbers) in &targets {
                 for n in numbers {
                     defer(repo, *n);
@@ -8395,7 +8020,8 @@ impl Services {
     ///
     /// Forge admission follows the shared meaningful-work idle cadence and
     /// remembers failed attempts. Frontend automatic commands use the same
-    /// reservation; local git-root maintenance keeps its separate scan cadence.
+    /// reservation; local git-root maintenance runs as the `git.root-maintenance`
+    /// job ([`git_root_maintenance`]).
     ///
     /// The sweep operates on the workspace snapshot taken at sweep start
     /// (`list_workspaces`); each workspace is passed into the refresh path
@@ -8406,12 +8032,12 @@ impl Services {
     /// Each per-workspace refresh is bounded by [`PR_REFRESH_FETCH_TIMEOUT`]
     /// so a hung forge call maps into the existing log-and-continue error
     /// path instead of wedging the loop (intent-hq/monorepo#1988 lineage).
-    async fn refresh_all_workspace_prs(&self, tick: u64) {
+    async fn refresh_all_workspace_prs(&self) {
         let services = self.clone();
         if let Some(owner) =
             self.store_tasks
                 .spawn_draining(intent_sourcecontrol::traffic::inherit_context(async move {
-                    services.refresh_all_workspace_prs_owned(tick).await;
+                    services.refresh_all_workspace_prs_owned().await;
                 }))
         {
             if let Err(error) = owner.await {
@@ -8420,7 +8046,7 @@ impl Services {
         }
     }
 
-    async fn refresh_all_workspace_prs_owned(&self, tick: u64) {
+    async fn refresh_all_workspace_prs_owned(&self) {
         // Plain folders have no PRs or git roots (§5.1): they never enter the
         // sweep, so it spends no forge budget or local git work on them.
         let workspaces = match self
@@ -8455,13 +8081,13 @@ impl Services {
         // Resolve the SourceControl provider once per sweep to avoid spamming
         // warnings when unconfigured and hitting keychain/gh on the blocking pool
         // once per workspace (Copilot review comment on PR #131). Forge work
-        // is admitted per workspace/root below; local root maintenance still runs.
+        // is admitted per workspace/root below.
         if workspaces.is_empty() {
             return;
         }
-        // An unavailable provider (no credentials / gh setup) skips only the
-        // forge-touching work; the git-root sweep's local steps (submodule
-        // auto-detect, prune, commit-sha backfill) still run below.
+        // An unavailable provider (no credentials / gh setup) ends the sweep:
+        // it does forge work only (local root maintenance is the
+        // `git.root-maintenance` job's).
         let sc = match pr_ops::resolve_source_control(
             self.source_control.clone(),
             self.github_api_base_uri.as_deref(),
@@ -8469,21 +8095,19 @@ impl Services {
         )
         .await
         {
-            Ok(sc) => Some(sc),
+            Ok(sc) => sc,
             Err(e) => {
                 tracing::warn!(error = %e, "pr refresh: source control unavailable, skipping PR refresh");
-                None
+                return;
             }
         };
         // A paused tick consults the shared quota probe here: the pause
         // lifts early once the quota has recovered (monorepo#2961).
-        if let Some(sc) = sc.as_ref() {
-            intent_sourcecontrol::traffic::with_caller(
-                intent_sourcecontrol::traffic::Caller::WorkspaceRefresh,
-                self.maybe_lift_rate_limit_pause(sc),
-            )
-            .await;
-        }
+        intent_sourcecontrol::traffic::with_caller(
+            intent_sourcecontrol::traffic::Caller::WorkspaceRefresh,
+            self.maybe_lift_rate_limit_pause(&sc),
+        )
+        .await;
         let mut deferrals = pr_discovery::DeferralTally::default();
         for ws in workspaces {
             if self.settings_tasks.is_closed() {
@@ -8501,13 +8125,11 @@ impl Services {
             // sweep) so a limit hit mid-sweep stops the remaining forge
             // calls immediately instead of burning them into the exhausted
             // quota (monorepo#2961).
-            let admitted = sc
-                .as_ref()
-                .filter(|_| !self.sweeps_rate_limited())
-                .and_then(|sc| {
-                    let permit = self.admit_automatic_pr_refresh(&ws_id, None, interval)?;
-                    Some((sc, permit))
-                });
+            let paused = self.sweeps_rate_limited().await;
+            let admitted = (!paused)
+                .then(|| self.admit_automatic_pr_refresh(&ws_id, None, interval))
+                .flatten()
+                .map(|permit| (&sc, permit));
             let refreshed = match admitted {
                 // `None` from `run`: another process is refreshing it now.
                 Some((sc, permit)) => permit
@@ -8545,17 +8167,12 @@ impl Services {
                     Ok(_) => {}
                 }
             }
-            // After the workspace's own refresh, sweep its tracked git roots
-            // (submodule auto-detect, auto-prune, per-root PR refresh;
-            // monorepo#2053). Fail-soft internally, per-root timeouts inside.
-            self.sweep_workspace_git_roots_tallied(
-                &ws,
-                sc.as_ref(),
-                interval,
-                pr_ops::local_root_maintenance_due(&ws, tick, time::OffsetDateTime::now_utc()),
-                &mut deferrals,
-            )
-            .await;
+            // After the workspace's own refresh, refresh its tracked git
+            // roots' PRs (monorepo#2053). Fail-soft internally, per-root
+            // timeouts inside. Their local maintenance is the
+            // `git.root-maintenance` job's.
+            self.sweep_workspace_git_roots_tallied(&ws, &sc, interval, &mut deferrals)
+                .await;
             // Release the SQLite pool slot between workspaces so queued
             // interactive acquires win it (intent-hq/monorepo#703).
             tokio::time::sleep(SWEEP_INTER_WORKSPACE_PAUSE).await;
@@ -8572,7 +8189,9 @@ impl Services {
     /// shared idle cadence gates forge work. Each sweep pauses [`SWEEP_INTER_WORKSPACE_PAUSE`]
     /// between workspaces so it never monopolizes `SQLite` pool slots. Missed
     /// ticks are skipped (no pile-up). No-op-safe when source control is
-    /// unconfigured: local maintenance still runs and forge reads are skipped.
+    /// unconfigured: the sweep logs and does nothing. Local git-root
+    /// maintenance is the `git.root-maintenance` job
+    /// ([`git_root_maintenance`]).
     /// Returns the task handle so the composition root can
     /// hold/abort it.
     #[must_use]
@@ -8586,15 +8205,13 @@ impl Services {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Consume the immediate first tick so the loop waits one interval.
             ticker.tick().await;
-            let mut tick: u64 = 0;
             loop {
                 tokio::select! {
                     biased;
                     () = services.settings_tasks.closed() => break,
                     _ = ticker.tick() => {}
                 }
-                services.refresh_all_workspace_prs(tick).await;
-                tick = tick.wrapping_add(1);
+                services.refresh_all_workspace_prs().await;
             }
         })
     }
@@ -8955,7 +8572,9 @@ impl Services {
     /// a completion watch for that child (the same `agent_send_message_op`
     /// path reportToParent uses), removing the watch after delivery.
     /// `after_all` delegation-group watches (`group_id` = Some) are left in place for
-    /// AS-4. No-op-safe when no event bus is wired. Returns the task handle so the
+    /// AS-4. When the broadcast ring drops events under this loop, the dropped
+    /// completions are replayed from the event log ([`completion_lag`]).
+    /// No-op-safe when no event bus is wired. Returns the task handle so the
     /// composition root can hold it for the process lifetime.
     pub fn spawn_completion_delivery_loop(&self) -> tokio::task::JoinHandle<()> {
         let Some(bus) = self.event_bus.clone() else {
@@ -8968,18 +8587,42 @@ impl Services {
                 // Span every workspace (workspace_id = None) and deliver each matched
                 // event immediately (batch_window = None) so wakes are never coalesced.
                 let filter = SubscriptionFilter {
-                    event_types: vec![
-                        AGENT_IDLE.to_string(),
-                        AGENT_FAILED.to_string(),
-                        AGENT_DELETED.to_string(),
-                        AGENT_RETIRED.to_string(),
-                    ],
+                    event_types: completion_lag::COMPLETION_EVENT_TYPES
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
                     ..Default::default()
                 };
                 let mut sub = bus.subscribe(filter);
-                while let Some(events) = sub.recv().await {
-                    for event in events {
-                        services.handle_completion_event(&event).await;
+                // Stamped after subscribing: a completion published before
+                // this point never reaches the subscription and belongs to
+                // startup recovery, so the replay window must not reach it.
+                let mut lag = completion_lag::CompletionLagState::new(now_iso());
+                while let Some(delivery) = sub.recv_delivery().await {
+                    match delivery {
+                        Delivery::Batch(events) => {
+                            for event in events {
+                                if lag.first_sighting(&event) {
+                                    services.handle_completion_event(&event).await;
+                                }
+                            }
+                        }
+                        // The ring dropped events at this point. Completions
+                        // are logged before broadcast: replay the ones this
+                        // loop has not handled. The lag state also skips the
+                        // live copies of replayed rows still queued behind
+                        // this marker.
+                        Delivery::Lagged(skipped) => {
+                            tracing::warn!(skipped, "completion delivery loop lagged; replaying completions from the event log");
+                            let events = services.completion_events_for_replay(&lag).await;
+                            lag.replay_read_at(now_iso());
+                            for event in events {
+                                if lag.first_replay_sighting(&event) {
+                                    services.handle_completion_event(&event).await;
+                                }
+                            }
+                        }
+                        Delivery::Fence(_) | Delivery::Monitor(_) | Delivery::HistoryChanged => {}
                     }
                 }
             })
@@ -9286,7 +8929,14 @@ impl Services {
         let started = std::time::Instant::now();
         let count = list.len();
         let workspace_ids: Vec<_> = list.iter().map(|ws| ws.id.clone()).collect();
-        let mut snapshot = self.workspace_aggregate_snapshot(&workspace_ids).await;
+        let pr_monitor_workspace_ids: Vec<_> = list
+            .iter()
+            .filter(|ws| !ws.is_retired())
+            .map(|ws| ws.id.clone())
+            .collect();
+        let mut snapshot = self
+            .workspace_aggregate_snapshot(&workspace_ids, &pr_monitor_workspace_ids)
+            .await;
         for ws in list.iter_mut() {
             self.enrich_workspace_from_snapshot(ws, &snapshot, full)
                 .await;
@@ -17224,6 +16874,78 @@ impl Services {
         &self.agent_workers
     }
 
+    /// Record a remote agent's initialized §5.5b worker session (nodeProtocol 26,
+    /// intent-hq/intent#10944) and broadcast the updated snapshot.
+    #[doc(hidden)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors JournalBody::WorkerSession fields directly"
+    )]
+    pub async fn remote_worker_session(
+        &self,
+        agent_id: &AgentId,
+        connection_generation: String,
+        acp_session_id: String,
+        adapter_name: Option<String>,
+        adapter_version: Option<String>,
+        negotiated: bool,
+        stopper: agent_workers::RemoteWorkerStopper,
+    ) {
+        let Ok(session) = self.store.get_agent_session_summary(agent_id).await else {
+            return;
+        };
+        let provider = session.provider.clone().unwrap_or_default();
+        let snapshot = self.agent_workers.begin_remote(
+            agent_workers::Scope {
+                workspace_id: session.workspace_id.clone(),
+                agent_id: agent_id.clone(),
+                provider,
+                acp_session_id: Some(acp_session_id),
+                connection_generation: Some(connection_generation),
+            },
+            &agent_workers::AdapterIdentity {
+                name: adapter_name,
+                version: adapter_version,
+            },
+            negotiated,
+            stopper,
+        );
+        self.publish_workers_snapshot(snapshot);
+    }
+
+    /// Ingest one remote agent's §5.5b worker event (nodeProtocol 26,
+    /// intent-hq/intent#10944) and broadcast if state changed.
+    #[doc(hidden)]
+    pub fn remote_worker_event(
+        &self,
+        agent_id: &AgentId,
+        connection_generation: &str,
+        session_id: Option<String>,
+        update: serde_json::Value,
+        received_at_ms: u64,
+    ) {
+        let frame = intent_acp::workers::WorkerFrame {
+            session_id,
+            update,
+            received_at_ms,
+        };
+        if let Some(snapshot) = self
+            .agent_workers
+            .ingest(agent_id, connection_generation, &frame)
+        {
+            self.publish_workers_snapshot(snapshot);
+        }
+    }
+
+    /// Mark a remote agent's current §5.5b worker generation disconnected
+    /// (called when the remote provider exits) and broadcast if state changed.
+    #[doc(hidden)]
+    pub fn remote_worker_disconnect(&self, agent_id: &AgentId) {
+        if let Some(snapshot) = self.agent_workers.disconnect_current(agent_id) {
+            self.publish_workers_snapshot(snapshot);
+        }
+    }
+
     /// Broadcast a changed `WorkerSnapshot` as the transient
     /// `agent:workers-changed` event (§5.5b): never persisted, never a wake.
     pub(crate) fn publish_workers_snapshot(&self, snapshot: serde_json::Value) {
@@ -23236,6 +22958,23 @@ impl WorkspaceApi for Services {
         Box::pin(self.file_pull_here(workspace_id, caller_agent_id, from_agent_id, path, to))
     }
 
+    fn file_publish(
+        &self,
+        workspace_id: WorkspaceId,
+        caller_agent_id: Option<AgentId>,
+        path: String,
+        original_name: Option<String>,
+        mime_type: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.file_publish_here(
+            workspace_id,
+            caller_agent_id,
+            path,
+            original_name,
+            mime_type,
+        ))
+    }
+
     fn primitive_add_reference(
         &self,
         workspace_id: WorkspaceId,
@@ -27700,6 +27439,18 @@ impl WorkspaceApi for Services {
             if let Some(content) = input.content.as_deref() {
                 note_ops::reject_numbered_read_presentation(content)?;
             }
+            let rewritten_content = match input.content {
+                Some(content) => Some(
+                    services
+                        .rewrite_remote_artifact_links_in_text(
+                            &workspace_id,
+                            caller_agent_id.as_ref(),
+                            content,
+                        )
+                        .await,
+                ),
+                None => None,
+            };
             let ws_scope = workspace_id.0.clone();
             let op_store = store.clone();
             let inflight = Arc::clone(&services.idempotency_inflight);
@@ -27716,7 +27467,7 @@ impl WorkspaceApi for Services {
                         id: NoteId::new(),
                         workspace_id,
                         title: input.title,
-                        content: new_note_content(input.content),
+                        content: new_note_content(rewritten_content),
                         content_type: ContentType::Markdown,
                         tags: input.tags.unwrap_or_default(),
                         is_pinned: false,
@@ -27985,16 +27736,68 @@ impl WorkspaceApi for Services {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
             note_ops::reject_numbered_read_presentation(&input.content)?;
+            let remote_agent = services
+                .auto_transfer_remote_agent(&workspace_id, caller_agent_id.as_ref())
+                .await;
+            let mut transfer_session = remote_agent.as_ref().map(|agent_id| {
+                crate::remote_artifacts::TransferSession::new(&services, &workspace_id, agent_id)
+            });
+            let precomputed = if let Some(session) = transfer_session.as_mut() {
+                if let Ok(snapshot) = fetch_note_peer(&store, &workspace_id, &note_id).await {
+                    if let Ok((raw_incoming, position)) = note_ops::apply_add(
+                        &snapshot.content,
+                        &input.content,
+                        input.heading.as_deref(),
+                        input.position.as_deref(),
+                    ) {
+                        let rewritten = session
+                            .rewrite_note_edit(&snapshot.content, &raw_incoming)
+                            .await;
+                        let added_length = crate::remote_artifacts::adjusted_char_len(
+                            input.content.chars().count(),
+                            raw_incoming.chars().count(),
+                            rewritten.chars().count(),
+                        );
+                        Some((snapshot.rev, rewritten, position, added_length))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // Resolved before taking the lane: it does not depend on the note.
             let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let (incoming, position) = note_ops::apply_add(
-                &note.content,
-                &input.content,
-                input.heading.as_deref(),
-                input.position.as_deref(),
-            )?;
+            let (incoming, position, added_length) = match precomputed {
+                Some((rev, rewritten, position, added_length)) if rev == note.rev => {
+                    (rewritten, position, added_length)
+                }
+                _ => {
+                    let (raw_incoming, position) = note_ops::apply_add(
+                        &note.content,
+                        &input.content,
+                        input.heading.as_deref(),
+                        input.position.as_deref(),
+                    )?;
+                    if let Some(session) = transfer_session.as_mut() {
+                        let rewritten = session
+                            .rewrite_note_edit(&note.content, &raw_incoming)
+                            .await;
+                        let added_length = crate::remote_artifacts::adjusted_char_len(
+                            input.content.chars().count(),
+                            raw_incoming.chars().count(),
+                            rewritten.chars().count(),
+                        );
+                        (rewritten, position, added_length)
+                    } else {
+                        (raw_incoming, position, input.content.chars().count())
+                    }
+                }
+            };
             let read_rev = note.rev;
             let MergedContentWrite {
                 note,
@@ -28050,7 +27853,7 @@ impl WorkspaceApi for Services {
             Ok(NoteAddResult {
                 ok: true,
                 note_id: note.id,
-                added_length: input.content.chars().count(),
+                added_length,
                 total_length,
                 position,
                 old_content,
@@ -28082,12 +27885,74 @@ impl WorkspaceApi for Services {
                 ));
             }
             note_ops::reject_numbered_read_presentation(&input.new)?;
+            let remote_agent = services
+                .auto_transfer_remote_agent(&workspace_id, caller_agent_id.as_ref())
+                .await;
+            let mut transfer_session = remote_agent.as_ref().map(|agent_id| {
+                crate::remote_artifacts::TransferSession::new(&services, &workspace_id, agent_id)
+            });
+            let precomputed = if let Some(session) = transfer_session.as_mut() {
+                if let Ok(snapshot) = fetch_note_peer(&store, &workspace_id, &note_id).await {
+                    if let Ok((raw_incoming, match_position, was_empty)) =
+                        note_ops::apply_edit(&snapshot.content, &input.old, &input.new)
+                    {
+                        let rewritten = session
+                            .rewrite_note_edit(&snapshot.content, &raw_incoming)
+                            .await;
+                        let new_text_length = crate::remote_artifacts::adjusted_char_len(
+                            input.new.chars().count(),
+                            raw_incoming.chars().count(),
+                            rewritten.chars().count(),
+                        );
+                        Some((
+                            snapshot.rev,
+                            rewritten,
+                            match_position,
+                            was_empty,
+                            new_text_length,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // Resolved before taking the lane: it does not depend on the note.
             let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let (incoming, match_position, was_empty) =
-                note_ops::apply_edit(&note.content, &input.old, &input.new)?;
+            let (incoming, match_position, was_empty, new_text_length) = match precomputed {
+                Some((rev, rewritten, match_position, was_empty, new_text_length))
+                    if rev == note.rev =>
+                {
+                    (rewritten, match_position, was_empty, new_text_length)
+                }
+                _ => {
+                    let (raw_incoming, match_position, was_empty) =
+                        note_ops::apply_edit(&note.content, &input.old, &input.new)?;
+                    if let Some(session) = transfer_session.as_mut() {
+                        let rewritten = session
+                            .rewrite_note_edit(&note.content, &raw_incoming)
+                            .await;
+                        let new_text_length = crate::remote_artifacts::adjusted_char_len(
+                            input.new.chars().count(),
+                            raw_incoming.chars().count(),
+                            rewritten.chars().count(),
+                        );
+                        (rewritten, match_position, was_empty, new_text_length)
+                    } else {
+                        (
+                            raw_incoming,
+                            match_position,
+                            was_empty,
+                            input.new.chars().count(),
+                        )
+                    }
+                }
+            };
             let read_rev = note.rev;
             let MergedContentWrite {
                 note,
@@ -28147,7 +28012,7 @@ impl WorkspaceApi for Services {
                 } else {
                     input.old.chars().count()
                 },
-                new_text_length: input.new.chars().count(),
+                new_text_length,
                 match_position,
                 old_content,
                 new_content: final_content,
@@ -28173,12 +28038,55 @@ impl WorkspaceApi for Services {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
             note_ops::reject_numbered_read_presentation(&input.content)?;
+            let remote_agent = services
+                .auto_transfer_remote_agent(&workspace_id, caller_agent_id.as_ref())
+                .await;
+            let mut transfer_session = remote_agent.as_ref().map(|agent_id| {
+                crate::remote_artifacts::TransferSession::new(&services, &workspace_id, agent_id)
+            });
+            let precomputed = if let Some(session) = transfer_session.as_mut() {
+                if let Ok(snapshot) = fetch_note_peer(&store, &workspace_id, &note_id).await {
+                    if let Ok(raw_incoming) = note_ops::apply_edit_lines(
+                        &snapshot.content,
+                        input.start,
+                        input.end,
+                        &input.content,
+                    ) {
+                        let rewritten = session
+                            .rewrite_note_edit(&snapshot.content, &raw_incoming)
+                            .await;
+                        Some((snapshot.rev, rewritten))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // Resolved before taking the lane: it does not depend on the note.
             let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let incoming =
-                note_ops::apply_edit_lines(&note.content, input.start, input.end, &input.content)?;
+            let incoming = match precomputed {
+                Some((rev, rewritten)) if rev == note.rev => rewritten,
+                _ => {
+                    let raw_incoming = note_ops::apply_edit_lines(
+                        &note.content,
+                        input.start,
+                        input.end,
+                        &input.content,
+                    )?;
+                    if let Some(session) = transfer_session.as_mut() {
+                        session
+                            .rewrite_note_edit(&note.content, &raw_incoming)
+                            .await
+                    } else {
+                        raw_incoming
+                    }
+                }
+            };
             let read_rev = note.rev;
             let MergedContentWrite {
                 note,
@@ -28514,21 +28422,30 @@ impl WorkspaceApi for Services {
             let asset_id = note_ops::parse_asset_id(&asset)?;
             let root = assets_root
                 .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
-            let path = note_ops::resolve_asset_path(&root, &workspace_id.0, &asset_id)?;
-            let bytes = std::fs::read(&path)
-                .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-            let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            // Asset sizes are far below 2^53 (loss-free in f64); the rounded
-            // KiB count fits i64, and the float→int cast saturates anyway.
-            #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-            let size_kb = ((data.len() as f64) / 1024.0).round() as i64;
-            let mime_type = note_ops::mime_from_extension(&asset_id);
-            Ok(ReadAssetResult {
-                asset_id,
-                mime_type,
-                data,
-                size_kb,
+            let ws_id = workspace_id.0;
+            tokio::task::spawn_blocking(move || -> Result<ReadAssetResult> {
+                let path = note_ops::resolve_asset_path(&root, &ws_id, &asset_id)?;
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                // Asset sizes are far below 2^53 (loss-free in f64); the rounded
+                // KiB count fits i64, and the float→int cast saturates anyway.
+                #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                let size_kb = ((data.len() as f64) / 1024.0).round() as i64;
+                let meta = note_ops::read_asset_metadata(&path, &asset_id);
+                let mime_type = meta
+                    .mime_type
+                    .unwrap_or_else(|| note_ops::mime_from_extension(&asset_id));
+                Ok(ReadAssetResult {
+                    asset_id,
+                    mime_type,
+                    data,
+                    size_kb,
+                    original_name: meta.original_name,
+                })
             })
+            .await
+            .map_err(|e| Error::Internal(format!("note.readAsset task failed: {e}")))?
         })
     }
 
@@ -28546,18 +28463,52 @@ impl WorkspaceApi for Services {
             let asset_id = note_ops::parse_asset_id(&asset)?;
             let root = assets_root
                 .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
-            let path = note_ops::resolve_asset_path(&root, &workspace_id.0, &asset_id)?;
-            let mime_type = note_ops::mime_from_extension(&asset_id);
-            let mut window = tokio::task::spawn_blocking(move || {
-                let bytes = std::fs::read(&path)
+            let ws_id = workspace_id.0;
+            tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
+                use std::io::{Read as _, Seek as _};
+
+                let path = note_ops::resolve_asset_path(&root, &ws_id, &asset_id)?;
+                let meta = note_ops::read_asset_metadata(&path, &asset_id);
+                let mime_type = meta
+                    .mime_type
+                    .unwrap_or_else(|| note_ops::mime_from_extension(&asset_id));
+                let md = std::fs::metadata(&path)
                     .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-                file_ops::window_bytes(&bytes, offset, length)
+                if md.is_dir() {
+                    return Err(Error::InvalidParams(format!(
+                        "asset is a directory: {asset_id}"
+                    )));
+                }
+                let size = md.len();
+                let len = if offset >= size {
+                    0
+                } else {
+                    usize::try_from((size - offset).min(length)).expect("value fits in usize")
+                };
+                let mut buf = vec![0u8; len];
+                if len > 0 {
+                    let mut file = std::fs::File::open(&path)
+                        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                    file.seek(std::io::SeekFrom::Start(offset))
+                        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                    file.read_exact(&mut buf)
+                        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                }
+                let content = base64::engine::general_purpose::STANDARD.encode(&buf);
+                let mut window = serde_json::json!({
+                    "content": content,
+                    "bytesRead": len,
+                    "size": size,
+                    "assetId": asset_id,
+                    "mimeType": mime_type,
+                });
+                if let Some(name) = meta.original_name {
+                    window["originalName"] = serde_json::Value::String(name);
+                }
+                Ok(window)
             })
             .await
-            .map_err(|e| Error::Internal(format!("note.readAssetChunk task failed: {e}")))??;
-            window["assetId"] = serde_json::Value::String(asset_id);
-            window["mimeType"] = serde_json::Value::String(mime_type);
-            Ok(window)
+            .map_err(|e| Error::Internal(format!("note.readAssetChunk task failed: {e}")))?
         })
     }
 
@@ -34279,41 +34230,63 @@ impl WorkspaceApi for Services {
                 .agent_workers
                 .stop_target(&agent_id, &connection_generation, &async_task_id)
                 .ok_or_else(not_found)?;
-            let (connection, session_id, fence) = match target {
-                agent_workers::StopTarget::Decline => return Ok(declined),
-                agent_workers::StopTarget::ConnectionGone => {
-                    return Err(Error::ProviderRequest(
-                        "the provider connection ended before the stop was sent".into(),
-                    ))
+            match target {
+                agent_workers::StopTarget::Decline => Ok(declined),
+                agent_workers::StopTarget::ConnectionGone => Err(Error::ProviderRequest(
+                    "the provider connection ended before the stop was sent".into(),
+                )),
+                agent_workers::StopTarget::ForwardRemote {
+                    stopper,
+                    session_id,
+                    fence,
+                } => {
+                    if fence.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(Error::ProviderRequest(
+                            "the provider connection ended before the stop was sent".into(),
+                        ));
+                    }
+                    let stopped = stopper(connection_generation, session_id, async_task_id.clone())
+                        .await
+                        .map_err(|e| Error::ProviderRequest(e.to_string()))?;
+                    Ok(serde_json::json!({
+                        "asyncTaskId": async_task_id,
+                        "stopped": stopped,
+                    }))
                 }
                 agent_workers::StopTarget::Forward {
                     connection,
                     session_id,
                     fence,
-                } => (connection, session_id, fence),
-            };
-            // Last check before the write: the deciding generation must still
-            // be this agent's current one. A retired generation's connection is
-            // its own provider process's pipe, so a request already admitted
-            // can never reach a newer process (§5.5b).
-            if self
-                .agent_workers
-                .generation_for(&agent_id, &connection)
-                .as_deref()
-                != Some(connection_generation.as_str())
-            {
-                return Err(Error::ProviderRequest(
-                    "the worker's provider connection was replaced before the stop was sent".into(),
-                ));
-            }
-            let answer =
-                intent_acp::workers::request_stop(&connection, &session_id, &async_task_id, fence)
+                } => {
+                    // Last check before the write: the deciding generation must still
+                    // be this agent's current one. A retired generation's connection is
+                    // its own provider process's pipe, so a request already admitted
+                    // can never reach a newer process (§5.5b).
+                    if self
+                        .agent_workers
+                        .generation_for(&agent_id, &connection)
+                        .as_deref()
+                        != Some(connection_generation.as_str())
+                    {
+                        return Err(Error::ProviderRequest(
+                            "the worker's provider connection was replaced before the stop was sent"
+                                .into(),
+                        ));
+                    }
+                    let answer = intent_acp::workers::request_stop(
+                        &connection,
+                        &session_id,
+                        &async_task_id,
+                        fence,
+                    )
                     .await
                     .map_err(|e| Error::ProviderRequest(e.to_string()))?;
-            Ok(serde_json::json!({
-                "asyncTaskId": async_task_id,
-                "stopped": answer.get("stopped") == Some(&serde_json::Value::Bool(true)),
-            }))
+                    Ok(serde_json::json!({
+                        "asyncTaskId": async_task_id,
+                        "stopped": answer.get("stopped") == Some(&serde_json::Value::Bool(true)),
+                    }))
+                }
+            }
         })
     }
 
@@ -35483,7 +35456,7 @@ impl WorkspaceApi for Services {
             // AFTER the awaited forge reads so the snapshot describes the
             // gate as of its completion: a pause opened or lifted while the
             // reads were in flight is neither omitted nor retained stale.
-            if let Some(until) = this.sweep_rate_limit_paused_until() {
+            if let Some(until) = this.sweep_rate_limit_paused_until().await {
                 snapshot["pausedUntil"] = serde_json::json!(until);
             }
             Ok(snapshot)
@@ -37547,6 +37520,14 @@ impl WorkspaceApi for Services {
         params: serde_json::Value,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(self.cloud_machines_op(method, params))
+    }
+
+    fn saved_hosts(
+        &self,
+        method: &'static str,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.saved_hosts_op(method, params))
     }
 
     // Presence (multiplayer w5) — see `presence`.

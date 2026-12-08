@@ -152,6 +152,8 @@ pub(crate) async fn call(
         "claim" => crate::claim::claim(feature, svc, &params).await,
         "remove" => remove(feature, svc, &params).await,
         "refresh" => refresh(feature, svc, &params).await,
+        "transferExport" => crate::transfer::export(feature, svc, &params).await,
+        "transferImport" => crate::transfer::import(feature, svc, &params).await,
         other => Err(Error::InvalidParams(format!(
             "unknown method remoteMachines.{other}"
         ))),

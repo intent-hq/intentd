@@ -21,7 +21,7 @@ impl DiagnosticStore {
     /// Returns an error when the database does not exist or cannot be read.
     pub async fn open(db_path: &Path) -> Result<Self> {
         let options = SqliteConnectOptions::new()
-            .filename(db_path)
+            .filename(crate::sqlite_file(db_path))
             .create_if_missing(false)
             .read_only(true)
             .pragma("query_only", "ON")

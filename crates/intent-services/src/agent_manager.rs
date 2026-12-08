@@ -206,10 +206,13 @@ You run on another machine. The user's app reads workspace files from the worksp
 own checkout, not from yours, and your changes reach it only as git refs. This replaces \
 the guidance above on app file links and media embeds for files you create or change: \
 `intent://local/file/...` links to them do not open in the app, or open an older \
-version, and media shows \"Media could not load.\" To show an image or video, upload it \
-with `ws.note.saveAsset({ data, mimeType, originalName? })` and embed the returned `url`. \
-Put text the user must read in a note or in chat. The user cannot open other files you \
-make, such as PDFs, from the app.";
+version, and media shows \"Media could not load.\" To share any file you create or change \
+(images, videos, PDFs, reports, archives, or binaries), call \
+`ws.file.publish({ path, originalName?, mimeType? })` and use the returned `markdownLink` \
+or `url` — it transfers the file directly from your checkout to the workspace asset store \
+without base64 encoding and stays viewable after this machine or sandbox stops. \
+For generated base64 media bytes not on disk, `ws.note.saveAsset({ data, mimeType, originalName? })` \
+also works. Put prose the user must read in a note or in chat.";
 
 /// Transcript text of the `auto_unarchived` system row persisted when a turn
 /// start auto-unarchives an archived workspace (spec Contract wording).

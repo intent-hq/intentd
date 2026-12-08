@@ -621,6 +621,15 @@ fn masked_copy(frame: &LinkFrame) -> LinkFrame {
                 .map(|_| crate::node_link::SecretValue::from(MASK)),
             ..forge.clone()
         }),
+        LinkFrame::NodeInviteReply(reply) => {
+            LinkFrame::NodeInviteReply(crate::node_link::NodeInviteReply {
+                uri: reply
+                    .uri
+                    .as_ref()
+                    .map(|_| crate::node_link::SecretValue::from(MASK)),
+                ..reply.clone()
+            })
+        }
         // A home `host.exec`'s command, arguments and environment can hold
         // tokens, as a terminal's can.
         LinkFrame::HomeCall(call) if call.method == "host.exec" => {
@@ -817,6 +826,29 @@ fn light_frame(frame: &LinkFrame) -> Value {
             "requestId": reply.request_id,
             "agentId": agent(&reply.agent_id),
             "outcome": reply.outcome,
+            "error": reply.error.as_deref().map(field),
+        }),
+        LinkFrame::NodeInvite(req) => json!({
+            "type": "nodeInvite",
+            "requestId": req.request_id,
+        }),
+        LinkFrame::NodeInviteReply(reply) => json!({
+            "type": "nodeInviteReply",
+            "requestId": reply.request_id,
+            "outcome": reply.outcome,
+            "error": reply.error.as_deref().map(field),
+        }),
+        LinkFrame::WorkerStop(stop) => json!({
+            "type": "workerStop",
+            "requestId": stop.request_id,
+            "agentId": agent(&stop.agent_id),
+            "connectionGeneration": field(&stop.connection_generation),
+            "asyncTaskId": field(&stop.async_task_id),
+        }),
+        LinkFrame::WorkerStopReply(reply) => json!({
+            "type": "workerStopReply",
+            "requestId": reply.request_id,
+            "stopped": reply.stopped,
             "error": reply.error.as_deref().map(field),
         }),
         LinkFrame::PushWip(request) => json!({
@@ -1024,6 +1056,8 @@ fn journal_kind(body: &JournalBody) -> &'static str {
         JournalBody::SetupFinished { .. } => "setupFinished",
         JournalBody::Skills { .. } => "skills",
         JournalBody::HomePushed { .. } => "homePushed",
+        JournalBody::WorkerSession { .. } => "workerSession",
+        JournalBody::WorkerEvent { .. } => "workerEvent",
     }
 }
 

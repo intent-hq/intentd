@@ -568,9 +568,24 @@ impl Projection {
     }
 }
 
+/// Remote stop callback for a §5.5b worker running on another machine
+/// (nodeProtocol 26, intent-hq/intent#10944): takes
+/// `(connection_generation, session_id, async_task_id)` and returns whether
+/// the remote provider confirmed `stopped: true`.
+pub type RemoteWorkerStopper = Arc<
+    dyn Fn(String, String, String) -> intent_core::BoxFuture<'static, intent_core::Result<bool>>
+        + Send
+        + Sync,
+>;
+
+enum WorkerConnection {
+    Local(Weak<Connection>),
+    Remote(RemoteWorkerStopper),
+}
+
 struct Entry {
     projection: Projection,
-    connection: Weak<Connection>,
+    connection: WorkerConnection,
     /// Revoked when this generation disconnects, is replaced or released;
     /// a stop request carries it to the connection's writer (§5.5b).
     fence: Arc<AtomicBool>,
@@ -592,19 +607,31 @@ pub(crate) enum StopTarget {
         /// request is written, nothing is sent.
         fence: Arc<AtomicBool>,
     },
+    ForwardRemote {
+        stopper: RemoteWorkerStopper,
+        session_id: String,
+        fence: Arc<AtomicBool>,
+    },
     /// The deciding generation's connection is gone: send nothing.
     ConnectionGone,
+}
+
+#[derive(Default)]
+struct WorkersState {
+    entries: HashMap<AgentId, Entry>,
+    /// When the most recent agent stopped vouching for running workers.
+    last_settled_at: Option<std::time::Instant>,
 }
 
 /// Per-agent projections for the live generations in this daemon.
 #[derive(Default)]
 pub(crate) struct AgentWorkers {
-    entries: Mutex<HashMap<AgentId, Entry>>,
+    state: Mutex<WorkersState>,
 }
 
 impl AgentWorkers {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<AgentId, Entry>> {
-        self.entries
+    fn lock(&self) -> std::sync::MutexGuard<'_, WorkersState> {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -619,10 +646,43 @@ impl AgentWorkers {
         negotiated: bool,
         connection: Weak<Connection>,
     ) -> Value {
+        self.begin_entry(
+            scope,
+            identity,
+            negotiated,
+            WorkerConnection::Local(connection),
+        )
+    }
+
+    /// Start a new generation for a remote agent's provider session
+    /// (nodeProtocol 26, intent-hq/intent#10944).
+    pub(crate) fn begin_remote(
+        &self,
+        scope: Scope,
+        identity: &AdapterIdentity,
+        negotiated: bool,
+        stopper: RemoteWorkerStopper,
+    ) -> Value {
+        self.begin_entry(
+            scope,
+            identity,
+            negotiated,
+            WorkerConnection::Remote(stopper),
+        )
+    }
+
+    fn begin_entry(
+        &self,
+        scope: Scope,
+        identity: &AdapterIdentity,
+        negotiated: bool,
+        connection: WorkerConnection,
+    ) -> Value {
         let agent_id = scope.agent_id.clone();
         let mut projection = Projection::new(scope, identity, negotiated);
         let snapshot = projection.snapshot(now_ms());
-        let replaced = self.lock().insert(
+        let mut state = self.lock();
+        let replaced = state.entries.insert(
             agent_id,
             Entry {
                 projection,
@@ -631,6 +691,9 @@ impl AgentWorkers {
             },
         );
         if let Some(old) = replaced {
+            if old.projection.has_running_workers() {
+                state.last_settled_at = Some(std::time::Instant::now());
+            }
             old.revoke();
         }
         snapshot
@@ -642,12 +705,17 @@ impl AgentWorkers {
         generation: &str,
         f: impl FnOnce(&mut Projection) -> Option<T>,
     ) -> Option<T> {
-        let mut entries = self.lock();
-        let entry = entries.get_mut(agent_id)?;
+        let mut state = self.lock();
+        let entry = state.entries.get_mut(agent_id)?;
         if entry.projection.generation() != Some(generation) {
             return None;
         }
-        f(&mut entry.projection)
+        let was_running = entry.projection.has_running_workers();
+        let out = f(&mut entry.projection);
+        if was_running && !entry.projection.has_running_workers() {
+            state.last_settled_at = Some(std::time::Instant::now());
+        }
+        out
     }
 
     /// The generation of `connection`, when it is the agent's current one.
@@ -657,8 +725,9 @@ impl AgentWorkers {
         connection: &Arc<Connection>,
     ) -> Option<String> {
         self.lock()
+            .entries
             .get(agent_id)
-            .filter(|e| std::ptr::eq(e.connection.as_ptr(), Arc::as_ptr(connection)))
+            .filter(|e| matches!(&e.connection, WorkerConnection::Local(weak) if std::ptr::eq(weak.as_ptr(), Arc::as_ptr(connection))))
             .and_then(|e| e.projection.generation().map(str::to_owned))
     }
 
@@ -709,21 +778,45 @@ impl AgentWorkers {
 
     /// Mark `generation`'s connection disconnected. Returns the changed snapshot.
     pub(crate) fn disconnect(&self, agent_id: &AgentId, generation: &str) -> Option<Value> {
-        let mut entries = self.lock();
-        let entry = entries.get_mut(agent_id)?;
+        let mut state = self.lock();
+        let entry = state.entries.get_mut(agent_id)?;
         if entry.projection.generation() != Some(generation) {
             return None;
         }
+        let was_running = entry.projection.has_running_workers();
         entry.revoke();
         let p = &mut entry.projection;
-        p.disconnect().then(|| p.snapshot(now_ms()))
+        let snapshot = p.disconnect().then(|| p.snapshot(now_ms()));
+        if was_running && !entry.projection.has_running_workers() {
+            state.last_settled_at = Some(std::time::Instant::now());
+        }
+        snapshot
+    }
+
+    /// Mark whatever generation `agent_id` currently holds disconnected (used
+    /// when a remote agent's provider exits). Returns the changed snapshot.
+    pub(crate) fn disconnect_current(&self, agent_id: &AgentId) -> Option<Value> {
+        let mut state = self.lock();
+        let entry = state.entries.get_mut(agent_id)?;
+        let was_running = entry.projection.has_running_workers();
+        entry.revoke();
+        let p = &mut entry.projection;
+        let snapshot = p.disconnect().then(|| p.snapshot(now_ms()));
+        if was_running && !entry.projection.has_running_workers() {
+            state.last_settled_at = Some(std::time::Instant::now());
+        }
+        snapshot
     }
 
     /// Release an agent's projection (its live session was disposed: the
     /// provider tree, and with it every worker, is gone). Returns the
     /// replacement no-session snapshot for subscribers.
     pub(crate) fn release(&self, agent_id: &AgentId) -> Option<Value> {
-        let entry = self.lock().remove(agent_id)?;
+        let mut state = self.lock();
+        let entry = state.entries.remove(agent_id)?;
+        if entry.projection.has_running_workers() {
+            state.last_settled_at = Some(std::time::Instant::now());
+        }
         entry.revoke();
         let s = entry.projection.scope;
         Some(Projection::no_session(s.workspace_id, s.agent_id, s.provider).snapshot(now_ms()))
@@ -732,6 +825,7 @@ impl AgentWorkers {
     /// The live snapshot, when this daemon holds a generation for the agent.
     pub(crate) fn snapshot(&self, agent_id: &AgentId) -> Option<Value> {
         self.lock()
+            .entries
             .get_mut(agent_id)
             .map(|e| e.projection.snapshot(now_ms()))
     }
@@ -742,6 +836,7 @@ impl AgentWorkers {
     /// process registry lock.
     pub(crate) fn has_running_workers(&self, agent_id: &AgentId) -> bool {
         self.lock()
+            .entries
             .get(agent_id)
             .is_some_and(|e| e.projection.has_running_workers())
     }
@@ -750,6 +845,7 @@ impl AgentWorkers {
     /// ([`Projection::running_worker_ids`]); empty without a generation.
     pub(crate) fn running_worker_ids(&self, agent_id: &AgentId) -> Vec<String> {
         self.lock()
+            .entries
             .get(agent_id)
             .map(|e| e.projection.running_worker_ids())
             .unwrap_or_default()
@@ -761,8 +857,8 @@ impl AgentWorkers {
         &self,
         agent_id: &AgentId,
     ) -> Option<(String, Vec<RunningWorker>)> {
-        let entries = self.lock();
-        let projection = &entries.get(agent_id)?.projection;
+        let state = self.lock();
+        let projection = &state.entries.get(agent_id)?.projection;
         Some((
             projection.generation()?.to_owned(),
             projection.running_workers(),
@@ -774,7 +870,7 @@ impl AgentWorkers {
     /// the `Workspace.backgroundTasksRunning` roll-up (PROTOCOL §5.1). One
     /// leaf lock, no I/O.
     pub(crate) fn workspace_has_running_workers(&self, workspace_id: &WorkspaceId) -> bool {
-        self.lock().values().any(|e| {
+        self.lock().entries.values().any(|e| {
             e.projection.scope.workspace_id == *workspace_id && e.projection.has_running_workers()
         })
     }
@@ -786,12 +882,29 @@ impl AgentWorkers {
     pub(crate) fn running_worker_agents(&self) -> Vec<(AgentId, WorkspaceId)> {
         let mut agents: Vec<(AgentId, WorkspaceId)> = self
             .lock()
+            .entries
             .iter()
             .filter(|(_, e)| e.projection.has_running_workers())
             .map(|(id, e)| (id.clone(), e.projection.scope.workspace_id.clone()))
             .collect();
         agents.sort();
         agents
+    }
+
+    /// Live provider background-worker activity for the sitter idle-update
+    /// handshake: how many agents currently vouch for a running worker, and
+    /// when the most recent running worker settled.
+    pub(crate) fn activity(&self) -> crate::BackgroundWorkerActivity {
+        let state = self.lock();
+        let in_flight = state
+            .entries
+            .values()
+            .filter(|e| e.projection.has_running_workers())
+            .count();
+        crate::BackgroundWorkerActivity {
+            in_flight,
+            last_settled_at: state.last_settled_at,
+        }
     }
 
     /// Resolve a stop request. `None` is not-found.
@@ -801,22 +914,35 @@ impl AgentWorkers {
         connection_generation: &str,
         async_task_id: &str,
     ) -> Option<StopTarget> {
-        let entries = self.lock();
-        let entry = entries.get(agent_id)?;
+        let state = self.lock();
+        let entry = state.entries.get(agent_id)?;
         match entry
             .projection
             .stop_decision(connection_generation, async_task_id)
             .ok()?
         {
             StopDecision::Decline => Some(StopTarget::Decline),
-            StopDecision::Forward { session_id } => Some(match entry.connection.upgrade() {
-                Some(connection) if !entry.fence.load(Ordering::SeqCst) => StopTarget::Forward {
-                    connection,
-                    session_id,
-                    fence: Arc::clone(&entry.fence),
-                },
-                _ => StopTarget::ConnectionGone,
-            }),
+            StopDecision::Forward { session_id } => match &entry.connection {
+                WorkerConnection::Local(weak) => Some(match weak.upgrade() {
+                    Some(connection) if !entry.fence.load(Ordering::SeqCst) => {
+                        StopTarget::Forward {
+                            connection,
+                            session_id,
+                            fence: Arc::clone(&entry.fence),
+                        }
+                    }
+                    _ => StopTarget::ConnectionGone,
+                }),
+                WorkerConnection::Remote(stopper) => Some(if entry.fence.load(Ordering::SeqCst) {
+                    StopTarget::ConnectionGone
+                } else {
+                    StopTarget::ForwardRemote {
+                        stopper: Arc::clone(stopper),
+                        session_id,
+                        fence: Arc::clone(&entry.fence),
+                    }
+                }),
+            },
         }
     }
 }

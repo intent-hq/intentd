@@ -33,6 +33,7 @@ use crate::model_catalog::ModelCatalogCache;
 use crate::runtime_config::{ScriptOutputConfig, ScriptParks};
 use crate::WorkspaceSetupStates;
 
+pub use crate::agent_workers::RemoteWorkerStopper;
 pub use crate::{
     daemon_exe_path, default_workspaces_root, is_stale_in_flight_status, known_repo_name,
     publish_event, publish_event_transient, record_setup_running, record_setup_skipped,

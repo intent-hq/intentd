@@ -444,6 +444,10 @@ const STEPS: &[(&str, Step)] = &[
         "services.command_script_activity",
         Refused("the sitter's staged updates: an orchestrator is not run by the sitter"),
     ),
+    (
+        "services.background_worker_activity",
+        Refused("the sitter's staged updates: an orchestrator is not run by the sitter"),
+    ),
     // Seen by the wider scan: constructors, fields and teardown.
     ("EventBus::new", Wired("EventBus::new")),
     ("PrimaryReverseRegistry::new", Wired("PrimaryReverseRegistry::new")),

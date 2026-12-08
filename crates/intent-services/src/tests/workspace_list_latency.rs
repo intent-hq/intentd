@@ -283,6 +283,124 @@ async fn workspace_list_page_reads_scale_with_the_page() {
     }
 }
 
+/// `workspace.subscribe` (lite list path) must never read `pr_monitor` rows
+/// for retired workspaces, even when `includeRetired: true` and pre-sweep
+/// finished rows still sit in the table.
+#[intent_test_macros::daemon_test]
+async fn workspace_subscribe_skips_pr_monitor_reads_for_retired_workspaces() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.unwrap();
+
+    let active_ws = WorkspaceId::from("ws-sub-active");
+    let retired_ws = WorkspaceId::from("ws-sub-retired");
+    let mut active = workspace(&active_ws);
+    active.created_at = stamp(1);
+    active.updated_at = stamp(1);
+    store.insert_workspace(&active).await.unwrap();
+
+    let mut retired = workspace(&retired_ws);
+    retired.archived = true;
+    retired.status = intent_core::WorkspaceStatus::Archived;
+    retired.created_at = stamp(2);
+    retired.updated_at = stamp(2);
+    store.insert_workspace(&retired).await.unwrap();
+    assert!(store
+        .retire_workspace_if_archived(&retired_ws, &stamp(3))
+        .await
+        .unwrap());
+
+    for (agent, ws_id, count) in [
+        ("ag-sub-active", &active_ws, 1_i64),
+        ("ag-sub-retired", &retired_ws, 5_i64),
+    ] {
+        let agent_id = AgentId::from(agent);
+        store
+            .insert_agent_session(&AgentSession {
+                id: agent_id.clone(),
+                workspace_id: ws_id.clone(),
+                name: agent.into(),
+                status: AgentStatus::Idle,
+                created_at: stamp(1),
+                updated_at: stamp(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for n in 1..=count {
+            store
+                .insert_pr_monitor(&PrMonitor {
+                    monitor_id: PrMonitorId::new(),
+                    workspace_id: ws_id.clone(),
+                    agent_id: agent_id.clone(),
+                    repo_owner: "o".into(),
+                    repo_name: "r".into(),
+                    pr_number: n,
+                    state: PrMonitorState::Completed,
+                    last_snapshot: Some(snapshot(u64::try_from(n).unwrap(), 16)),
+                    baseline_snapshot: None,
+                    pending_changes: Vec::new(),
+                    pending_since: None,
+                    last_change_at: None,
+                    last_polled_at: None,
+                    last_error: None,
+                    created_at: stamp(usize::try_from(n).unwrap()),
+                    updated_at: stamp(usize::try_from(n).unwrap()),
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    let svc = Services::new_isolated(store.clone());
+    warm_sqlx_pool(store.read_pool()).await;
+
+    // Combined page (`workspace.subscribe { includeRetired: true }`):
+    // only the active workspace's 1 monitor row is read; the retired
+    // workspace's 5 rows are skipped entirely.
+    let (page, queries) =
+        capture_sqlx_queries(svc.list_workspaces_page(WorkspaceListFilter::ALL, true, None, None))
+            .await;
+    let page = page.expect("subscribe page");
+    assert_eq!(page.workspaces.len(), 2);
+    let monitor_rows: u64 = queries
+        .iter()
+        .filter(|q| q.sql.contains("FROM pr_monitor"))
+        .map(|q| q.rows_returned)
+        .sum();
+    assert_eq!(
+        monitor_rows, 1,
+        "only the active workspace's PR monitor should be read"
+    );
+
+    // Page containing ONLY the retired workspace: no pr_monitor query at all.
+    let (first_page, _) = capture_sqlx_queries(svc.list_workspaces_page(
+        WorkspaceListFilter::ALL,
+        true,
+        Some(1),
+        None,
+    ))
+    .await;
+    let next_token = first_page.expect("first page").next_token;
+    let (retired_page, retired_queries) = capture_sqlx_queries(svc.list_workspaces_page(
+        WorkspaceListFilter::ALL,
+        true,
+        Some(1),
+        next_token,
+    ))
+    .await;
+    let retired_page = retired_page.expect("retired page");
+    assert_eq!(retired_page.workspaces.len(), 1);
+    assert_eq!(retired_page.workspaces[0].id, retired_ws);
+    let retired_monitor_queries: Vec<_> = retired_queries
+        .iter()
+        .filter(|q| q.sql.contains("FROM pr_monitor"))
+        .collect();
+    assert!(
+        retired_monitor_queries.is_empty(),
+        "a page of retired workspaces must not query pr_monitor at all: {retired_monitor_queries:#?}"
+    );
+}
+
 /// Manual latency baseline for the paged list. `host` mirrors the daemon
 /// behind the 36 s pages (771 workspaces, 22 active, ~4.5 agents each with
 /// ~70 KB system prompts and ~7 KB prompt copies in metadata, ~3 monitors

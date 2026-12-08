@@ -725,6 +725,53 @@ fn write_new_file(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()
     Ok(())
 }
 
+/// Sidecar metadata read from `<assetId>.meta.json` alongside a workspace asset.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct AssetSidecarMetadata {
+    pub mime_type: Option<String>,
+    pub original_name: Option<String>,
+}
+
+/// Best-effort read of `<assetId>.meta.json` beside `asset_path`.
+/// Refuses symlinks and falls back to empty metadata when absent or invalid.
+pub(crate) fn read_asset_metadata(
+    asset_path: &std::path::Path,
+    asset_id: &str,
+) -> AssetSidecarMetadata {
+    let Some(dir) = asset_path.parent() else {
+        return AssetSidecarMetadata::default();
+    };
+    let meta_path = dir.join(format!("{asset_id}.meta.json"));
+    let Ok(file_meta) = std::fs::symlink_metadata(&meta_path) else {
+        return AssetSidecarMetadata::default();
+    };
+    if file_meta.file_type().is_symlink() || !file_meta.file_type().is_file() {
+        return AssetSidecarMetadata::default();
+    }
+    let Ok(raw) = std::fs::read_to_string(&meta_path) else {
+        return AssetSidecarMetadata::default();
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return AssetSidecarMetadata::default();
+    };
+    let mime_type = parsed
+        .get("mimeType")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let original_name = parsed
+        .get("originalName")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    AssetSidecarMetadata {
+        mime_type,
+        original_name,
+    }
+}
+
 /// Write an asset and its `<assetId>.meta.json` sidecar inside `dir` without
 /// following symlinks at either destination, disambiguating regular-file ID
 /// collisions cleanly.
@@ -2196,6 +2243,19 @@ pub(crate) fn new_asset_id(base64_data: &str, mime_type: &str) -> String {
     )
 }
 
+/// Mint a unique asset id `<timestamp36>-<hash8><ext>` from raw bytes and an
+/// already-validated leading-dot extension (e.g. `".pdf"`, `".png"`).
+pub(crate) fn new_asset_id_with_extension(bytes: &[u8], ext_with_dot: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let hash8 = format!("{:016x}", hasher.finish())[..8].to_string();
+    format!("{}-{}{}", to_base36(millis), hash8, ext_with_dot)
+}
+
 /// Lowercase base-36 rendering of `n` (JS `Number.prototype.toString(36)`).
 fn to_base36(mut n: u128) -> String {
     const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
@@ -2211,22 +2271,55 @@ fn to_base36(mut n: u128) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-/// Mime type from an asset's extension (default `image/png`), per the TS map.
+/// Mime type from an asset's extension (defaults to `image/png` when no
+/// extension is present for legacy image asset IDs, and
+/// `application/octet-stream` for unrecognized binary extensions).
 pub(crate) fn mime_from_extension(asset_id: &str) -> String {
     let ext = asset_id
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
+        "" | "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
         "svg" => "image/svg+xml",
         "bmp" => "image/bmp",
-        "tiff" => "image/tiff",
+        "tiff" | "tif" => "image/tiff",
+        "ico" => "image/x-icon",
+        "avif" => "image/avif",
         "mp4" => "video/mp4",
         "webm" => "video/webm",
-        _ => "image/png",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "pdf" => "application/pdf",
+        "md" | "markdown" => "text/markdown",
+        "txt" | "log" => "text/plain",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "html" | "htm" => "text/html",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "rtf" => "application/rtf",
+        "epub" => "application/epub+zip",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "7z" => "application/x-7z-compressed",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
     }
     .to_string()
 }

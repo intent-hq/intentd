@@ -924,7 +924,16 @@ setup with the host choices (paste a link, enter details, **Install a host**); *
 under Runners offers **Install a runner** and, when cloud runners can be added, the cloud
 providers. Running agents on other machines and cloud machines is available whenever the
 backend supports it, with no Labs switch (older versions had a Labs **Remote agents** switch).
-<!-- Sources: packages/cloudlands-fe/src/lib/components/settings/{DevicesSettings,DeviceRow}.svelte; packages/cloudlands-fe/src/features/remote-machines/{MachineName,MachineOrderPlainRow}.svelte; packages/cloudlands-fe/src/features/remote-machines/{machine-order,start-on}.ts. -->
+To copy a host's runners (exposed machines, invite-only nodes, cloud entries, and runner
+order/strategy) and saved hosts to another connected host, use **Transfer machines…** under
+Hosts (or **Transfer machines here…** in a host row's **…** menu), or run
+`intentd machines transfer <target>` from the CLI (`intentd machines list` lists saved hosts
+and runners). The transfer is copy-only: nothing is removed from the source host and existing
+entries on the destination are kept. Older desktop apps without transfer controls can run
+`intentd machines transfer <target>` from the CLI instead (saved-host name lookup uses hosts
+registered with the local daemon; an `intent://pair?v=1&...` URI works directly without
+prior registration).
+<!-- Sources: packages/cloudlands-fe/src/lib/components/settings/{DevicesSettings,DeviceRow}.svelte; packages/cloudlands-fe/src/features/remote-machines/{MachineName,MachineOrderPlainRow,TransferMachinesModal}.svelte; packages/cloudlands-fe/src/features/remote-machines/{machine-order,start-on}.ts; packages/intentd/crates/intentd/src/machines_cmd.rs. -->
 <!-- Labs (SSH machine setup, desktop app only): describe only when the user asks about
 installing over SSH, and say it is Labs (turn on **SSH machine setup** in
 Settings → Advanced → Labs). With it on, the install cards also offer
@@ -1427,12 +1436,13 @@ and then retire. Older versions may differ.
 
 **Large idle agents.** An agent's composer shows a circular context usage ring beside
 the Send button once the provider reports context usage (older versions showed the size
-in the tab header). The ring shifts to amber as the window fills or when the provider's
-prompt cache expires for a large context, where it expands to an **Expired** pill
-because the next message re-sends the whole context at full price. Clicking the ring
-opens a popover with token usage, remaining capacity, prompt cache status, and direct
-**Compact** (disabled while a turn is running) and **Hand off** actions. When you send
-to a large agent whose prompt cache has expired, Intent also asks first:
+in the tab header). The ring shifts to amber as the window fills, and gets an amber
+border and tint when a provider with a known cache lifetime has an expired prompt cache
+for a large context (the next message then re-sends the whole context at full price).
+Clicking the ring opens a popover with token usage, remaining capacity, prompt cache
+status (when the provider's cache lifetime is known), and direct **Compact** (disabled
+while a turn is running) and **Hand off** actions. When you send to a large agent whose
+prompt cache has expired, Intent also asks first:
 
 - **Hand off** opens a dialog with a first message for a fresh agent (a summary of the
   conversation, its task, PR monitors and watches, then your draft) that you can edit,
@@ -1791,13 +1801,16 @@ hover over the button or press **Up Arrow** while it is focused to choose
 **Window** mode, click a window, or press **Tab** (**Shift-Tab** to go back) to step through
 open windows, including ones behind Intent, then press **Return**. When Intent has
 Accessibility permission, **Command-Tab** also steps through windows. Older versions only
-select the window under the pointer. The
+select the window under the pointer. While a browser tab is showing in the workspace, the
+button's menu also offers **Browser**, on every platform, to capture that page instead of
+the screen; with several shown, it captures the one focused last. Older versions may not
+offer it. The
 screenshot editor opens after capture. Draw boxes, arrows, or freehand marks, add
 text, blur sensitive details, or crop, then choose **Save changes**. Use **Attach**
 to keep the original or the trash button to discard the capture. If macOS denies
 capture, allow screen recording for Intent in System Settings.
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/ChatPanel.svelte; src/lib/components/chat/input/{SimpleRichInput,ChatScreenshotEditor}.svelte; src/features/hud/components/DockComposerCapturePicker.svelte; src/features/hud/media-editor/screenshot/DockScreenshotEditorWindow.svelte. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/ChatPanel.svelte; src/lib/components/chat/input/{SimpleRichInput,ChatScreenshotEditor}.svelte; src/features/hud/components/DockComposerCapturePicker.svelte; src/lib/components/browser/browser-page-capture.ts; src/features/hud/media-editor/screenshot/DockScreenshotEditorWindow.svelte. -->
 
 PNG, JPEG, GIF, and WebP attachments may be resized or re-encoded for provider
 delivery; original attachments and their displayed previews are unchanged. SVG and
@@ -2122,10 +2135,11 @@ workspace yourself.
 
 To free disk space, right-click an archived workspace and choose **Purge workspace
 folder**, then confirm. This deletes the folder, including uncommitted changes and
-untracked files, but keeps conversations, notes, tasks and the git branch. The
-workspace card's status then reads "Workspace folder purged to free disk space.",
-and under the **Archived** filter its row and board card show a **Workspace purged**
-pill.
+untracked files, but keeps conversations, notes, tasks and the git branch. The workspace card's status then reads "Workspace folder purged to free disk space."
+Under the **Archived** filter, its list row shows a **Workspace purged** pill, while
+board and **Lineage** cards show an **Archived · Purged** footer (archived cards with
+their folder still on disk show an **Archived** footer; older versions show a
+**Workspace purged** pill on board cards and no archived card footer).
 Remote workspaces and workspaces opened on your own folder cannot be purged. A
 workspace whose folder is its own copy of the repository (CoW or Direct) can be
 purged only when nothing in it is missing from a remote: no uncommitted or untracked
@@ -2143,7 +2157,7 @@ the error names the machine and how many agents wait on it (older versions of th
 show only that the purge failed). Purge again once the machine is online, or remove
 the machine. The automatic purge retries every hour. Older versions refused
 the purge while the workspace had any remote agent.
-<!-- Sources: packages/intentd/crates/intent-services/src/retire.rs (drain_remote_agents_for_purge); packages/intentd/crates/intent-svc-remote/src/purge_drain.rs. -->
+<!-- Sources: packages/intentd/crates/intent-services/src/retire.rs (drain_remote_agents_for_purge); packages/intentd/crates/intent-svc-remote/src/purge_drain.rs; packages/cloudlands-fe/src/features/home/HomeWorkspaceCard.svelte. -->
 To purge automatically, turn on **Workspaces → Free disk space for
 archived workspaces** and set the number of days (7 when first turned on), or set
 `purgeArchivedAfterDays` in `config.toml`. It is off by default, runs about once an
@@ -2329,6 +2343,10 @@ status alone. Controls depend on the conversation's state and your access.
 For one queued message, use **Edit**, **Send now**, or **Remove** in the queue
 header. While editing, **Save** and **Cancel** stay beside the message. With
 several queued messages, each message has its own controls; the header offers bulk actions.
+The same controls appear on queued messages in a Notch conversation (older versions
+show Notch queued messages read-only).
+
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/hud/components/DockConversationPanel.svelte; src/lib/components/chat/QueuedMessageList.svelte. -->
 
 <!-- Sources: packages/intentd/crates/intent-services/src/agent_manager/steer.rs; packages/intentd/crates/intent-acp/src/steering.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/agent.rs (effective_priority). -->
 
@@ -2733,10 +2751,18 @@ Assistant chat can show an image from any workspace on the connected computer wh
 
 For an inline workspace image, use `![description](intent://local/file/{path})` with a
 workspace-relative path and percent-encoded path segments, or embed the exact URL returned
-by `ws.note.saveAsset`. An absolute filesystem path is not a workspace media URL, even
-when the file exists on the daemon's computer.
+by `ws.note.saveAsset` or `ws.file.publish`. An absolute filesystem path is not a workspace
+media URL, even when the file exists on the daemon's computer.
 
-<!-- Sources: packages/cloudlands-fe/src/lib/utils/workspace-file-image.ts; packages/cloudlands-fe/src/main/protocol-handlers.ts; packages/intentd/crates/intent-acp/src/mcp_server/bindings/note.rs (saveAsset). -->
+Agents running on a remote machine or cloud sandbox can publish images, videos, PDFs,
+reports, archives, and binary files from their checkout with `ws.file.publish` (and the
+daemon automatically transfers local media, document, and binary links they return) so
+those files stay available even after the sandbox stops. Opening and downloading published
+document, report, archive, and binary assets requires a supporting desktop app; older apps
+display saved images and videos but do not open or download non-media document or binary
+asset links (and older daemons may differ).
+
+<!-- Sources: packages/cloudlands-fe/src/lib/utils/workspace-file-image.ts; packages/cloudlands-fe/src/main/protocol-handlers.ts; packages/intentd/crates/intent-acp/src/mcp_server/bindings/note.rs (saveAsset); packages/intentd/crates/intent-acp/src/mcp_server/bindings/file.rs (publish); packages/intentd/crates/intent-services/src/remote_artifacts.rs. -->
 
 With a supporting daemon, a tool output too large to load in one read shows its first part in agent chat with **Output truncated — showing <size> of <size>**, or a preview with **Too large to show in full — showing a preview**. An image too large to load keeps its thumbnail with **The full image is too large to show**. Regenerating a message re-sends its original images even when they are too large to show. A single message too large for one page shows its first part, without the parts that did not fit, and a **Show full message** button that loads the rest.
 

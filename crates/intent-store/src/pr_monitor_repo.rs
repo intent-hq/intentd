@@ -35,6 +35,8 @@ pub(crate) fn captured_monitor_exists(expected: &QualifiedPrMonitor) -> QueryBui
 #[cfg(test)]
 mod qualification_tests;
 
+pub(crate) const PR_MONITOR_SWEEP_BATCH: i64 = 500;
+
 pub(crate) const COLUMNS: &str =
     "monitor_id, workspace_id, agent_id, repo_owner, repo_name, pr_number, \
     state, last_snapshot, baseline_snapshot, pending_changes, pending_since, last_change_at, \
@@ -985,6 +987,46 @@ static CLEAR_ACTIVE_PR_MONITORS_PAUSE_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// Runs a forge budget transition's annotation write
+/// ([`crate::forge_budget_repo::MonitorPauseSync`]) inside its transaction.
+pub(crate) async fn sqlite_sync_monitor_pause(
+    conn: &mut sqlx::SqliteConnection,
+    sync: &crate::forge_budget_repo::MonitorPauseSync,
+) -> Result<u64> {
+    use crate::forge_budget_repo::MonitorPauseSync;
+    let (clear, stamp): (Option<Option<&str>>, Option<&str>) = match sync {
+        MonitorPauseSync::Stamp(pause) => (None, Some(pause)),
+        MonitorPauseSync::Clear(lifted) => (Some(lifted.as_deref()), None),
+        MonitorPauseSync::Replace(pause) => (Some(None), Some(pause)),
+    };
+    let failed =
+        |e: sqlx::Error| intent_core::Error::Internal(format!("sync pr monitor pause failed: {e}"));
+    let mut rows = 0;
+    if let Some(lifted) = clear {
+        rows += sqlx::query(sqlx::AssertSqlSafe(
+            CLEAR_ACTIVE_PR_MONITORS_PAUSE_SQL.as_str(),
+        ))
+        .bind(PR_MONITOR_PAUSE_MARKER)
+        .bind(lifted)
+        .execute(&mut *conn)
+        .await
+        .map_err(failed)?
+        .rows_affected();
+    }
+    if let Some(pause) = stamp {
+        rows += sqlx::query(sqlx::AssertSqlSafe(
+            ANNOTATE_ACTIVE_PR_MONITORS_PAUSE_SQL.as_str(),
+        ))
+        .bind(pause)
+        .bind(PR_MONITOR_PAUSE_MARKER)
+        .execute(&mut *conn)
+        .await
+        .map_err(failed)?
+        .rows_affected();
+    }
+    Ok(rows)
+}
+
 /// The narrow projection of one non-cancelled monitor row consumed by the
 /// `workspace.list` / `workspace.subscribe` seq-0 PR merge: the identity /
 /// lifecycle columns plus the handful of scalar fields the list decoration
@@ -1601,6 +1643,40 @@ impl Store {
     ) -> Result<Vec<PrMonitorId>> {
         dispatch!(self, backend => backend.transfer_active_pr_monitors(from_agent_id, to_agent_id, updated_at).await)
     }
+
+    /// Delete every finished (`completed` / `cancelled`) PR monitor belonging
+    /// to `workspace_id`, in bounded batches. Active rows are never touched.
+    /// Called on workspace retirement so retired workspaces stop holding
+    /// monitor snapshots indefinitely.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn delete_finished_pr_monitors_for_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<u64> {
+        dispatch!(self, backend => backend.delete_finished_pr_monitors_for_workspace(workspace_id).await)
+    }
+
+    /// Sweep stale finished (`completed` / `cancelled`) PR monitors in bounded
+    /// batches:
+    /// - every `completed` / `cancelled` row belonging to a `Retired` workspace
+    ///   (regardless of age),
+    /// - every `cancelled` row with `updated_at < cutoff`,
+    /// - every `completed` row with `updated_at < cutoff`, except the newest
+    ///   `completed` row per non-retired workspace (ranked by `updated_at DESC`)
+    ///   so `list_display_status_pr_monitors_by_workspace` keeps its merged
+    ///   signal.
+    ///
+    /// Active rows are never deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn sweep_finished_pr_monitors(&self, cutoff: &str) -> Result<u64> {
+        dispatch!(self, backend => backend.sweep_finished_pr_monitors(cutoff).await)
+    }
 }
 
 impl crate::SqliteStore {
@@ -1983,6 +2059,75 @@ impl crate::SqliteStore {
             .iter()
             .map(|row| PrMonitorId(row.get::<String, _>(0)))
             .collect())
+    }
+
+    pub async fn delete_finished_pr_monitors_for_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<u64> {
+        let mut removed: u64 = 0;
+        loop {
+            let affected = sqlx::query(
+                "DELETE FROM pr_monitor WHERE rowid IN ( \
+                     SELECT rowid FROM pr_monitor \
+                     WHERE workspace_id = ?1 AND state IN ('completed', 'cancelled') \
+                     LIMIT ?2 \
+                 )",
+            )
+            .bind(&workspace_id.0)
+            .bind(PR_MONITOR_SWEEP_BATCH)
+            .execute(self.write_pool())
+            .await
+            .map_err(|e| {
+                intent_core::Error::Internal(format!(
+                    "delete finished pr monitors for workspace failed: {e}"
+                ))
+            })?
+            .rows_affected();
+            removed += affected;
+            if affected < PR_MONITOR_SWEEP_BATCH.cast_unsigned() {
+                return Ok(removed);
+            }
+        }
+    }
+
+    pub async fn sweep_finished_pr_monitors(&self, cutoff: &str) -> Result<u64> {
+        let retired = crate::enum_to_db(&intent_core::WorkspaceStatus::Retired)?;
+        let mut removed: u64 = 0;
+        loop {
+            let affected = sqlx::query(
+                "WITH ranked AS ( \
+                     SELECT m.rowid AS rid, m.state, m.updated_at, w.status AS ws_status, \
+                       ROW_NUMBER() OVER ( \
+                         PARTITION BY m.workspace_id, m.state \
+                         ORDER BY m.updated_at DESC, m.rowid ASC \
+                       ) AS state_rank \
+                     FROM pr_monitor m \
+                     JOIN workspace w ON w.id = m.workspace_id \
+                     WHERE m.state IN ('completed', 'cancelled') \
+                 ) \
+                 DELETE FROM pr_monitor WHERE rowid IN ( \
+                     SELECT rid FROM ranked \
+                     WHERE ws_status = ?1 \
+                        OR (state = 'cancelled' AND updated_at < ?2) \
+                        OR (state = 'completed' AND state_rank > 1 AND updated_at < ?2) \
+                     LIMIT ?3 \
+                 )",
+            )
+            .bind(&retired)
+            .bind(cutoff)
+            .bind(PR_MONITOR_SWEEP_BATCH)
+            .execute(self.write_pool())
+            .await
+            .map_err(|e| {
+                intent_core::Error::Internal(format!("sweep finished pr monitors failed: {e}"))
+            })?
+            .rows_affected();
+            removed += affected;
+            if affected < PR_MONITOR_SWEEP_BATCH.cast_unsigned() {
+                return Ok(removed);
+            }
+        }
     }
 }
 
@@ -4757,5 +4902,357 @@ mod tests {
                 .expect("insert after migration"),
             "workspace index rejects a new case-variant duplicate"
         );
+    }
+
+    #[tokio::test]
+    async fn sweep_finished_pr_monitors_prunes_stale_and_retired_rows_keeping_latest_completed_and_active(
+    ) {
+        let (_tmp, store, active_ws, active_agent) = store_with_owner().await;
+        let ts = "2026-01-01T00:00:00Z";
+
+        let archived_ws = WorkspaceId("ws-archived".to_string());
+        let mut archived = test_workspace(&archived_ws, ts);
+        archived.archived = true;
+        archived.status = WorkspaceStatus::Archived;
+        store.insert_workspace(&archived).await.unwrap();
+        let archived_agent = AgentId("agent-archived".to_string());
+        store
+            .insert_agent_session(&test_session(&archived_agent, &archived_ws, ts))
+            .await
+            .unwrap();
+
+        let retired_ws = WorkspaceId("ws-retired".to_string());
+        let mut retired = test_workspace(&retired_ws, ts);
+        retired.archived = true;
+        retired.status = WorkspaceStatus::Archived;
+        store.insert_workspace(&retired).await.unwrap();
+        assert!(store
+            .retire_workspace_if_archived(&retired_ws, "2026-05-01T00:00:00Z")
+            .await
+            .unwrap());
+        let retired_agent = AgentId("agent-retired".to_string());
+        store
+            .insert_agent_session(&test_session(&retired_agent, &retired_ws, ts))
+            .await
+            .unwrap();
+
+        let tie_ws = WorkspaceId("ws-tie".to_string());
+        store
+            .insert_workspace(&test_workspace(&tie_ws, ts))
+            .await
+            .unwrap();
+        let tie_agent = AgentId("agent-tie".to_string());
+        store
+            .insert_agent_session(&test_session(&tie_agent, &tie_ws, ts))
+            .await
+            .unwrap();
+
+        let seed = |id: &str,
+                    ws: &WorkspaceId,
+                    agent: &AgentId,
+                    pr: i64,
+                    state: PrMonitorState,
+                    updated: &str| {
+            let mut m = test_monitor(ws, agent, updated);
+            m.monitor_id = PrMonitorId(id.to_string());
+            m.pr_number = pr;
+            m.state = state;
+            m.created_at = updated.to_string();
+            m.updated_at = updated.to_string();
+            m
+        };
+
+        let cutoff = "2026-05-01T00:00:00Z";
+        let old1 = "2026-03-01T00:00:00Z";
+        let old2 = "2026-03-10T00:00:00Z";
+        let old3 = "2026-03-20T00:00:00Z";
+        let old4 = "2026-03-25T00:00:00Z";
+        let recent = "2026-05-15T00:00:00Z";
+
+        for m in [
+            // Active workspace: old active row (kept), 3 old completed rows (only newest kept),
+            // newer old cancelled row (deleted, must not displace newest completed), recent cancelled (kept).
+            seed(
+                "a-active",
+                &active_ws,
+                &active_agent,
+                1,
+                PrMonitorState::Active,
+                old1,
+            ),
+            seed(
+                "a-comp-1",
+                &active_ws,
+                &active_agent,
+                2,
+                PrMonitorState::Completed,
+                old1,
+            ),
+            seed(
+                "a-comp-2",
+                &active_ws,
+                &active_agent,
+                3,
+                PrMonitorState::Completed,
+                old2,
+            ),
+            seed(
+                "a-comp-3",
+                &active_ws,
+                &active_agent,
+                4,
+                PrMonitorState::Completed,
+                old3,
+            ),
+            seed(
+                "a-canc-old",
+                &active_ws,
+                &active_agent,
+                5,
+                PrMonitorState::Cancelled,
+                old4,
+            ),
+            seed(
+                "a-canc-new",
+                &active_ws,
+                &active_agent,
+                6,
+                PrMonitorState::Cancelled,
+                recent,
+            ),
+            // Archived workspace: 2 old completed + 1 recent completed (recent kept, old deleted),
+            // plus 1 old cancelled (deleted).
+            seed(
+                "ar-comp-old1",
+                &archived_ws,
+                &archived_agent,
+                10,
+                PrMonitorState::Completed,
+                old1,
+            ),
+            seed(
+                "ar-comp-old2",
+                &archived_ws,
+                &archived_agent,
+                11,
+                PrMonitorState::Completed,
+                old2,
+            ),
+            seed(
+                "ar-comp-new",
+                &archived_ws,
+                &archived_agent,
+                12,
+                PrMonitorState::Completed,
+                recent,
+            ),
+            seed(
+                "ar-canc-old",
+                &archived_ws,
+                &archived_agent,
+                13,
+                PrMonitorState::Cancelled,
+                old1,
+            ),
+            // Tie workspace: 2 old completed rows with identical updated_at (strictly 1 kept).
+            seed(
+                "tie-1",
+                &tie_ws,
+                &tie_agent,
+                20,
+                PrMonitorState::Completed,
+                old1,
+            ),
+            seed(
+                "tie-2",
+                &tie_ws,
+                &tie_agent,
+                21,
+                PrMonitorState::Completed,
+                old1,
+            ),
+            // Retired workspace: old + recent completed and cancelled (ALL deleted),
+            // plus a hypothetical active row (untouched by safety invariant).
+            seed(
+                "r-comp-old",
+                &retired_ws,
+                &retired_agent,
+                30,
+                PrMonitorState::Completed,
+                old1,
+            ),
+            seed(
+                "r-comp-new",
+                &retired_ws,
+                &retired_agent,
+                31,
+                PrMonitorState::Completed,
+                recent,
+            ),
+            seed(
+                "r-canc-old",
+                &retired_ws,
+                &retired_agent,
+                32,
+                PrMonitorState::Cancelled,
+                old1,
+            ),
+            seed(
+                "r-canc-new",
+                &retired_ws,
+                &retired_agent,
+                33,
+                PrMonitorState::Cancelled,
+                recent,
+            ),
+            seed(
+                "r-active",
+                &retired_ws,
+                &retired_agent,
+                34,
+                PrMonitorState::Active,
+                old1,
+            ),
+        ] {
+            assert!(store.insert_pr_monitor(&m).await.unwrap());
+        }
+
+        let removed = store.sweep_finished_pr_monitors(cutoff).await.unwrap();
+        // Deleted: a-comp-1, a-comp-2, a-canc-old (3)
+        //        + ar-comp-old1, ar-comp-old2, ar-canc-old (3)
+        //        + 1 of tie-1/tie-2 (1)
+        //        + r-comp-old, r-comp-new, r-canc-old, r-canc-new (4)
+        //        = 11
+        assert_eq!(removed, 11);
+
+        let active_ids: Vec<String> = store
+            .list_pr_monitors_by_workspace(&active_ws)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.monitor_id.0)
+            .collect();
+        assert_eq!(active_ids, vec!["a-active", "a-comp-3", "a-canc-new"]);
+
+        let archived_ids: Vec<String> = store
+            .list_pr_monitors_by_workspace(&archived_ws)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.monitor_id.0)
+            .collect();
+        assert_eq!(archived_ids, vec!["ar-comp-new"]);
+
+        let tie_rows = store.list_pr_monitors_by_workspace(&tie_ws).await.unwrap();
+        assert_eq!(tie_rows.len(), 1, "ties keep strictly one completed row");
+
+        let retired_ids: Vec<String> = store
+            .list_pr_monitors_by_workspace(&retired_ws)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.monitor_id.0)
+            .collect();
+        assert_eq!(
+            retired_ids,
+            vec!["r-active"],
+            "all finished rows on a retired workspace are removed, active is untouched"
+        );
+
+        // Idempotent second pass removes nothing.
+        assert_eq!(store.sweep_finished_pr_monitors(cutoff).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn sweep_finished_pr_monitors_batches_large_backlogs() {
+        let (_tmp, store, ws_id, agent_id) = store_with_owner().await;
+        let total_completed: i64 = 620;
+        let mut tx = store.write_pool().begin().await.unwrap();
+        for n in 1..=total_completed {
+            let stamp = format!(
+                "2026-01-01T{:02}:{:02}:{:02}Z",
+                n / 3600,
+                (n / 60) % 60,
+                n % 60
+            );
+            sqlx::query(
+                "INSERT INTO pr_monitor (monitor_id, workspace_id, agent_id, repo_owner, repo_name, \
+                 pr_number, state, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'o', 'r', ?, 'completed', ?, ?)",
+            )
+            .bind(format!("bulk-{n:04}"))
+            .bind(&ws_id.0)
+            .bind(&agent_id.0)
+            .bind(n)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let removed = store
+            .sweep_finished_pr_monitors("2026-06-01T00:00:00Z")
+            .await
+            .unwrap();
+        assert_eq!(removed, u64::try_from(total_completed - 1).unwrap());
+        let kept = store.list_pr_monitors_by_workspace(&ws_id).await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].monitor_id.0, format!("bulk-{total_completed:04}"));
+    }
+
+    #[tokio::test]
+    async fn delete_finished_pr_monitors_for_workspace_keeps_active_and_other_workspaces() {
+        let (_tmp, store, ws_a, agent_a) = store_with_owner().await;
+        let ts = now_iso();
+        let ws_b = WorkspaceId("ws-other".to_string());
+        store
+            .insert_workspace(&test_workspace(&ws_b, &ts))
+            .await
+            .unwrap();
+        let agent_b = AgentId("agent-other".to_string());
+        store
+            .insert_agent_session(&test_session(&agent_b, &ws_b, &ts))
+            .await
+            .unwrap();
+
+        let mk = |id: &str, ws: &WorkspaceId, agent: &AgentId, pr: i64, state: PrMonitorState| {
+            let mut m = test_monitor(ws, agent, &ts);
+            m.monitor_id = PrMonitorId(id.to_string());
+            m.pr_number = pr;
+            m.state = state;
+            m
+        };
+        for m in [
+            mk("a-act", &ws_a, &agent_a, 1, PrMonitorState::Active),
+            mk("a-done", &ws_a, &agent_a, 2, PrMonitorState::Completed),
+            mk("a-canc", &ws_a, &agent_a, 3, PrMonitorState::Cancelled),
+            mk("b-done", &ws_b, &agent_b, 4, PrMonitorState::Completed),
+        ] {
+            assert!(store.insert_pr_monitor(&m).await.unwrap());
+        }
+
+        let removed = store
+            .delete_finished_pr_monitors_for_workspace(&ws_a)
+            .await
+            .unwrap();
+        assert_eq!(removed, 2);
+        let a_ids: Vec<String> = store
+            .list_pr_monitors_by_workspace(&ws_a)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.monitor_id.0)
+            .collect();
+        assert_eq!(a_ids, vec!["a-act"]);
+        let b_ids: Vec<String> = store
+            .list_pr_monitors_by_workspace(&ws_b)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.monitor_id.0)
+            .collect();
+        assert_eq!(b_ids, vec!["b-done"]);
     }
 }

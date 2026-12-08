@@ -17,6 +17,7 @@ use intent_core::tenant_fence::SelfFence;
 use intent_services::attachment_idempotency_sweep::AttachmentIdempotencySweepJob;
 use intent_services::auto_archive::AutoArchiveJob;
 use intent_services::auto_retire::AutoRetireJob;
+use intent_services::git_root_maintenance::GitRootMaintenanceJob;
 use intent_services::jobs::JobHandler;
 use intent_services::primary_identity_refresh::PrimaryIdentityRefreshJob;
 use intent_services::retention::{EventRetentionJob, IdempotencyReapJob, TenantSweepTiming};
@@ -24,7 +25,7 @@ use intent_services::token_usage_scan::TokenUsageScanJob;
 use intent_services::Services;
 use tokio::task::{AbortHandle, JoinHandle};
 
-use crate::{RuntimeServicesExt as _, StartupExt as _};
+use crate::StartupExt as _;
 
 /// Whether a class of startup work may start, and the spawn it gates.
 pub trait Admission {
@@ -78,11 +79,10 @@ const BACKGROUND_LOOPS: &[BackgroundLoop] = &[
     // Background PR refresh (§7.6): periodically re-fetch linked PRs (and
     // discover/link PRs for workspaces without one), persist any change, and
     // emit `pr:*` events so clients update without polling.
-    // Tiered by workspace recency to trim forge load (§7.7): recently-active
-    // workspaces refresh every 180s tick, idle ones only on every 10th tick
-    // (~30 min). Safe when source control is unconfigured (a sweep with due
-    // workspaces logs and swallows the missing-provider error). Aborted on
-    // clean shutdown.
+    // Forge work only, admitted per workspace on the shared idle cadence
+    // (§7.7); local git-root maintenance is the `git.root-maintenance` job.
+    // Safe when source control is unconfigured (the sweep logs and returns).
+    // Aborted on clean shutdown.
     BackgroundLoop {
         name: "pr_refresh",
         gate: LoopGate::Orchestration,
@@ -284,17 +284,8 @@ pub async fn restore_registries(services: &Services, orchestration: &impl Admiss
         }
     }
 
-    // Rehydrate active background hooks (`scheduled`/`running` rows) so their
-    // schedules resume after a restart; hooks whose owning agent is gone are
-    // cancelled instead. Best-effort: a failure is logged but never aborts
-    // startup (agents can re-schedule).
-    if orchestration.allowed() {
-        match services.rehydrate_hooks().await {
-            Ok(0) => {}
-            Ok(resumed) => tracing::info!(resumed, "rehydrated active background hooks on startup"),
-            Err(e) => tracing::warn!(error = %e, "background hook rehydration failed"),
-        }
-    }
+    // Background hooks need no restore: each active hook is a `hook` job row
+    // the job runner runs (`intent_svc_runtime::hook_jobs`).
 
     // Rehydrate active PR monitors (`ws.pr.monitor`) so watches resume after a
     // restart; monitors whose owning agent is gone are cancelled. Each resumed
@@ -413,10 +404,18 @@ pub fn start_background(
 ///   and the auto-retire sweep ([`AutoRetireJob`], hourly by default,
 ///   reading `workspace.purgeArchivedAfterDays` live): orchestration work,
 ///   as their loops were, so none when `orchestration` refuses (node mode).
+/// - The git-root maintenance ([`GitRootMaintenanceJob`], every three
+///   minutes: submodule auto-detect, prune and commit-SHA backfill, active
+///   workspaces each run and all of them every tenth): orchestration work,
+///   as the PR refresh loop it moved out of is, so none in node mode.
 /// - The keyed-job reconcile
 ///   ([`ReconcileKeyedJobsJob`](intent_services::jobs::reconcile::ReconcileKeyedJobsJob),
 ///   hourly, first at once): repairs the rows of the keyed kinds, which are
 ///   all orchestration work, so none in node mode either.
+/// - Background hooks ([`intent_svc_runtime::hook_jobs`]): the keyed `hook`
+///   kind (class hook, one row per active hook) and the five-minute wake
+///   outbox redelivery (`hook.wake-outbox`, upkeep, first at once):
+///   orchestration work, as the rehydrate step they replace was.
 #[must_use]
 pub fn shared_jobs(
     orchestration: &impl Admission,
@@ -441,11 +440,16 @@ pub fn shared_jobs(
             timing.auto_retire_interval,
             timing.auto_retire_start_delay,
         )));
+        jobs.push(Arc::new(GitRootMaintenanceJob::new(
+            timing.git_root_maintenance_interval,
+            timing.git_root_maintenance_start_delay,
+        )));
         jobs.push(Arc::new(
             intent_services::jobs::reconcile::ReconcileKeyedJobsJob::new(
                 intent_services::jobs::reconcile::RECONCILE_KEYED_PERIOD,
             ),
         ));
+        jobs.extend(intent_svc_runtime::hook_job_handlers());
     }
     jobs
 }
@@ -461,13 +465,14 @@ pub fn shared_jobs(
 /// (nothing is counted), and on a replica, which runs no jobs
 /// ([`Services::spawn_job_runner`] refuses there and counts the refusal).
 ///
-/// Seven periodic jobs, all of the upkeep class, share its cap
+/// Nine periodic jobs, all of the upkeep class, share its cap
 /// ([`JobCaps::upkeep`](intent_services::jobs::JobCaps), 2): each job is
 /// single-flight under its own lease, so no job can hold both places, and
 /// the earliest due job takes the next free place: a long run delays the
 /// others, it cannot starve them. The long ones are the scan,
-/// the auto-archive sweep (a git check per idle workspace) and the
-/// auto-retire sweep (a work scan and a folder removal per due workspace);
+/// the auto-archive sweep (a git check per idle workspace), the
+/// auto-retire sweep (a work scan and a folder removal per due workspace)
+/// and the git-root maintenance (disk and git reads per due workspace);
 /// while two of them run, the others wait for the first to end.
 #[must_use]
 pub fn start_job_runner(

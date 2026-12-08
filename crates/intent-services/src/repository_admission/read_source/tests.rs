@@ -635,7 +635,11 @@ async fn review_monitor_registration_quota_defers_baseline_but_retains_private_t
     );
     assert!(!registered.to_string().contains("monitorBinding"));
     assert!(
-        f.auth.service.sweep_rate_limit_paused_until().is_none(),
+        f.auth
+            .service
+            .sweep_rate_limit_paused_until()
+            .await
+            .is_none(),
         "GitLab quota must not pause GitHub"
     );
     let rows = f
@@ -1998,14 +2002,21 @@ async fn optional_quota_partial_is_retained_without_old_complete_cache_or_global
     let reply = run(&endpoint, "return await ws.pr.snapshot(4);").await;
     assert!(reply.to_string().contains("actual review"), "{reply}");
     assert!(reply.to_string().contains("rate-limited"), "{reply}");
-    let results = log.lock().unwrap();
-    assert!(results[0].contains("remaining: Some(0)"), "{:?}", *results);
-    assert!(
-        results[0].contains("reset_at: Some(4000000000)"),
-        "{:?}",
-        *results
-    );
-    assert!(f.auth.service.sweep_rate_limit_paused_until().is_none());
+    {
+        let results = log.lock().unwrap();
+        assert!(results[0].contains("remaining: Some(0)"), "{:?}", *results);
+        assert!(
+            results[0].contains("reset_at: Some(4000000000)"),
+            "{:?}",
+            *results
+        );
+    }
+    assert!(f
+        .auth
+        .service
+        .sweep_rate_limit_paused_until()
+        .await
+        .is_none());
 }
 
 // Copy only actual opaque records for negative aggregation/lifetime controls.

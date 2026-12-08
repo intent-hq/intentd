@@ -30,7 +30,7 @@ use crate::pr_monitor_repo::{
     workspace_reads_by_workspace_from_rows, workspace_reads_from_rows, MonitorQualificationOutcome,
     MonitorTargetProvenance, PersistedMonitorTarget, PrMonitorPollUpdate, PreparedMonitorWrite,
     QualifiedPrMonitor, TargetColumns, WorkspacePrMonitorReads, COLUMNS, LEGACY_LOOKUP,
-    PAUSE_UNTIL_SEPARATOR, PR_MONITOR_PAUSE_MARKER, TARGET_COLUMNS,
+    PAUSE_UNTIL_SEPARATOR, PR_MONITOR_PAUSE_MARKER, PR_MONITOR_SWEEP_BATCH, TARGET_COLUMNS,
 };
 use crate::subscription_agent_repo::{SubscriptionAgentProjection, IDS_PER_STATEMENT};
 use crate::QuotaWrite;
@@ -767,54 +767,16 @@ impl PgStore {
 
     pub async fn annotate_active_pr_monitors_pause(&self, pause: &str) -> Result<u64> {
         let context = "annotate active pr monitors pause failed";
-        let row_deadline = pause_deadline_secs(&row_pause("$3"), "$3");
-        let new_deadline = pause_deadline_secs("$2", "$3");
-        let sql = format!(
-            "UPDATE pr_monitor SET last_error = CASE \
-                 WHEN last_error IS NULL OR last_error = '' THEN $2 \
-                 WHEN strpos(last_error, $3) = 1 THEN $2 \
-                 WHEN strpos(last_error, $3) > 1 \
-                     THEN left(last_error, strpos(last_error, $3) - 1) || $2 \
-                 ELSE last_error || '; ' || $2 \
-             END \
-             WHERE tenant_id = $1 AND state = 'active' \
-               AND target_provenance = 'legacy-github-writer' AND target_provider = 'github' \
-               AND NOT COALESCE({row_deadline} > {new_deadline}, false)"
-        );
         let mut tx = self.begin_write().await?;
-        let changed = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(self.tenant())
-            .bind(pause)
-            .bind(PR_MONITOR_PAUSE_MARKER)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| internal(context, e))?
-            .rows_affected();
+        let changed = annotate_pause_on(&mut tx, self.tenant(), pause).await?;
         tx.commit().await.map_err(|e| internal(context, e))?;
         Ok(changed)
     }
 
     pub async fn clear_active_pr_monitors_pause(&self, lifted: Option<&str>) -> Result<u64> {
         let context = "clear active pr monitors pause failed";
-        let row_deadline = pause_deadline_secs(&row_pause("$2"), "$2");
-        let lifted_deadline = pause_deadline_secs("$3", "$2");
-        let sql = format!(
-            "UPDATE pr_monitor SET last_error = \
-               NULLIF(rtrim(left(last_error, strpos(last_error, $2) - 1), '; '), '') \
-             WHERE tenant_id = $1 AND state = 'active' \
-               AND target_provenance = 'legacy-github-writer' AND target_provider = 'github' \
-               AND strpos(COALESCE(last_error, ''), $2) > 0 \
-               AND NOT COALESCE({row_deadline} > {lifted_deadline}, false)"
-        );
         let mut tx = self.begin_write().await?;
-        let changed = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(self.tenant())
-            .bind(PR_MONITOR_PAUSE_MARKER)
-            .bind(lifted)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| internal(context, e))?
-            .rows_affected();
+        let changed = clear_pause_on(&mut tx, self.tenant(), lifted).await?;
         tx.commit().await.map_err(|e| internal(context, e))?;
         Ok(changed)
     }
@@ -883,6 +845,81 @@ impl PgStore {
             .iter()
             .map(|row| PrMonitorId(row.get::<String, _>(0)))
             .collect())
+    }
+
+    pub async fn delete_finished_pr_monitors_for_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<u64> {
+        let context = "delete finished pr monitors for workspace failed";
+        let limit = super::purge::probe::batch_rows(self.tenant(), PR_MONITOR_SWEEP_BATCH);
+        let mut removed: u64 = 0;
+        loop {
+            let mut tx = self.begin_write().await?;
+            let affected = sqlx::query(
+                "DELETE FROM pr_monitor WHERE tenant_id = $1 AND monitor_id IN ( \
+                     SELECT monitor_id FROM pr_monitor \
+                     WHERE tenant_id = $1 AND workspace_id = $2 \
+                       AND state IN ('completed', 'cancelled') \
+                     LIMIT $3 \
+                 )",
+            )
+            .bind(self.tenant())
+            .bind(&workspace_id.0)
+            .bind(limit)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| internal(context, e))?
+            .rows_affected();
+            tx.commit().await.map_err(|e| internal(context, e))?;
+            removed += affected;
+            if affected < limit.cast_unsigned() {
+                return Ok(removed);
+            }
+        }
+    }
+
+    pub async fn sweep_finished_pr_monitors(&self, cutoff: &str) -> Result<u64> {
+        let context = "sweep finished pr monitors failed";
+        let retired = crate::enum_to_db(&intent_core::WorkspaceStatus::Retired)?;
+        let limit = super::purge::probe::batch_rows(self.tenant(), PR_MONITOR_SWEEP_BATCH);
+        let mut removed: u64 = 0;
+        loop {
+            let mut tx = self.begin_write().await?;
+            let affected = sqlx::query(
+                "WITH ranked AS ( \
+                     SELECT m.monitor_id, m.state, m.updated_at, w.status AS ws_status, \
+                       ROW_NUMBER() OVER ( \
+                         PARTITION BY m.workspace_id, m.state \
+                         ORDER BY m.updated_at COLLATE \"C\" DESC, m.row_seq ASC \
+                       ) AS state_rank \
+                     FROM pr_monitor m \
+                     JOIN workspace w ON w.tenant_id = $1 AND w.id = m.workspace_id \
+                     WHERE m.tenant_id = $1 AND m.state IN ('completed', 'cancelled') \
+                 ) \
+                 DELETE FROM pr_monitor WHERE tenant_id = $1 AND monitor_id IN ( \
+                     SELECT monitor_id FROM ranked \
+                     WHERE ws_status = $2 \
+                        OR (state = 'cancelled' AND updated_at COLLATE \"C\" < $3) \
+                        OR (state = 'completed' AND state_rank > 1 \
+                            AND updated_at COLLATE \"C\" < $3) \
+                     LIMIT $4 \
+                 )",
+            )
+            .bind(self.tenant())
+            .bind(&retired)
+            .bind(cutoff)
+            .bind(limit)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| internal(context, e))?
+            .rows_affected();
+            tx.commit().await.map_err(|e| internal(context, e))?;
+            removed += affected;
+            if affected < limit.cast_unsigned() {
+                return Ok(removed);
+            }
+        }
     }
 
     pub async fn prepare_monitor_insert(
@@ -1264,4 +1301,82 @@ fn pr_monitor_reads_sql(workspace_filter: &str) -> String {
          ORDER BY created_at COLLATE \"C\", row_seq",
         snapshot_scalars("snapshot")
     )
+}
+
+/// The bulk stamp ([`PgStore::annotate_active_pr_monitors_pause`]) on an
+/// open transaction.
+async fn annotate_pause_on(
+    conn: &mut sqlx::PgConnection,
+    tenant: &str,
+    pause: &str,
+) -> Result<u64> {
+    let context = "annotate active pr monitors pause failed";
+    let row_deadline = pause_deadline_secs(&row_pause("$3"), "$3");
+    let new_deadline = pause_deadline_secs("$2", "$3");
+    let sql = format!(
+        "UPDATE pr_monitor SET last_error = CASE \
+             WHEN last_error IS NULL OR last_error = '' THEN $2 \
+             WHEN strpos(last_error, $3) = 1 THEN $2 \
+             WHEN strpos(last_error, $3) > 1 \
+                 THEN left(last_error, strpos(last_error, $3) - 1) || $2 \
+             ELSE last_error || '; ' || $2 \
+         END \
+         WHERE tenant_id = $1 AND state = 'active' \
+           AND target_provenance = 'legacy-github-writer' AND target_provider = 'github' \
+           AND NOT COALESCE({row_deadline} > {new_deadline}, false)"
+    );
+    Ok(sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(tenant)
+        .bind(pause)
+        .bind(PR_MONITOR_PAUSE_MARKER)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| internal(context, e))?
+        .rows_affected())
+}
+
+/// The bulk clear ([`PgStore::clear_active_pr_monitors_pause`]) on an open
+/// transaction.
+async fn clear_pause_on(
+    conn: &mut sqlx::PgConnection,
+    tenant: &str,
+    lifted: Option<&str>,
+) -> Result<u64> {
+    let context = "clear active pr monitors pause failed";
+    let row_deadline = pause_deadline_secs(&row_pause("$2"), "$2");
+    let lifted_deadline = pause_deadline_secs("$3", "$2");
+    let sql = format!(
+        "UPDATE pr_monitor SET last_error = \
+           NULLIF(rtrim(left(last_error, strpos(last_error, $2) - 1), '; '), '') \
+         WHERE tenant_id = $1 AND state = 'active' \
+           AND target_provenance = 'legacy-github-writer' AND target_provider = 'github' \
+           AND strpos(COALESCE(last_error, ''), $2) > 0 \
+           AND NOT COALESCE({row_deadline} > {lifted_deadline}, false)"
+    );
+    Ok(sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(tenant)
+        .bind(PR_MONITOR_PAUSE_MARKER)
+        .bind(lifted)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| internal(context, e))?
+        .rows_affected())
+}
+
+/// Runs a forge budget transition's annotation write
+/// ([`crate::forge_budget_repo::MonitorPauseSync`]) inside its transaction.
+pub(crate) async fn sync_monitor_pause_on(
+    conn: &mut sqlx::PgConnection,
+    tenant: &str,
+    sync: &crate::forge_budget_repo::MonitorPauseSync,
+) -> Result<u64> {
+    use crate::forge_budget_repo::MonitorPauseSync;
+    match sync {
+        MonitorPauseSync::Stamp(pause) => annotate_pause_on(conn, tenant, pause).await,
+        MonitorPauseSync::Clear(lifted) => clear_pause_on(conn, tenant, lifted.as_deref()).await,
+        MonitorPauseSync::Replace(pause) => {
+            let cleared = clear_pause_on(conn, tenant, None).await?;
+            Ok(cleared + annotate_pause_on(conn, tenant, pause).await?)
+        }
+    }
 }

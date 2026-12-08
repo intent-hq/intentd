@@ -17486,6 +17486,7 @@ pub(crate) mod pr {
     mod accept_member;
     mod automatic_refresh;
     mod discovery_http;
+    mod git_root_maintenance;
     mod idle_refresh;
 
     use std::path::PathBuf;
@@ -19193,17 +19194,25 @@ pub(crate) mod pr {
     #[intent_test_macros::daemon_test]
     async fn state_snapshot_paused_until_reflects_the_gate_after_the_forge_reads() {
         let forge = Arc::new(StubForge::default());
-        let (_t, svc, ws) = setup_with_shared(forge.clone(), true).await;
+        let (t, svc, ws) = setup_with_shared(forge.clone(), true).await;
+        let (db, key) = (t.path.clone(), svc.sweep_forge_key());
 
         // Gate open at the start, paused by the last forge read.
-        let gate = (*svc.sweep_rate_limit).clone();
+        let (db1, key1) = (db.clone(), key.clone());
         *forge.on_list_comments.lock().unwrap() = Some(Box::new(move || {
-            assert!(gate.pause_for(std::time::Duration::from_secs(3600), true));
+            crate::forge_budget::edit_forge_budget_from_another_process(
+                &db1,
+                &key1,
+                crate::forge_budget::OtherProcessBudgetEdit::Pause(std::time::Duration::from_secs(
+                    3600,
+                )),
+            );
         }));
         let _git = snapshot_git_root(&svc, &ws).await;
         let v = svc.pr_state(ws.clone(), 42, None).await.expect("snapshot");
         let until = svc
             .sweep_rate_limit_paused_until()
+            .await
             .expect("the read left the gate paused");
         assert_eq!(
             v["pausedUntil"],
@@ -19219,14 +19228,17 @@ pub(crate) mod pr {
         // Gate paused at the start, lifted by the last forge read — which
         // only runs if the second snapshot MISSES the shared PR cache the
         // first one seeded.
-        let gate = (*svc.sweep_rate_limit).clone();
         *forge.on_list_comments.lock().unwrap() = Some(Box::new(move || {
-            assert!(gate.lift());
+            crate::forge_budget::edit_forge_budget_from_another_process(
+                &db,
+                &key,
+                crate::forge_budget::OtherProcessBudgetEdit::EndPause,
+            );
         }));
         svc.backdate_pr_cache(svc.pr_cache_max_age() + std::time::Duration::from_secs(1));
         let v = svc.pr_state(ws, 42, None).await.expect("snapshot");
         assert!(
-            svc.sweep_rate_limit_paused_until().is_none(),
+            svc.sweep_rate_limit_paused_until().await.is_none(),
             "the read left the gate open"
         );
         assert!(
@@ -19771,7 +19783,7 @@ pub(crate) mod pr {
         assert_eq!(before.pr_number, None);
 
         // Run the same sweep the background loop runs (tick 0 = full sweep).
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
 
         // After the sweep the workspace is linked to PR #42.
         let after = svc.store().get_workspace(&ws_id).await.unwrap();
@@ -19798,7 +19810,7 @@ pub(crate) mod pr {
         };
         let (_t, svc, ws_id) = refresh_setup(forge, "feature", None, false).await;
 
-        svc.refresh_all_workspace_prs(1).await;
+        svc.refresh_all_workspace_prs().await;
         let after = svc.store().get_workspace(&ws_id).await.unwrap();
         assert_eq!(after.pr_number, Some(42));
         let evs = svc
@@ -19833,7 +19845,7 @@ pub(crate) mod pr {
         svc.store().insert_workspace(&ws2).await.expect("ws2");
 
         let start = std::time::Instant::now();
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
         assert!(
             start.elapsed() >= crate::SWEEP_INTER_WORKSPACE_PAUSE * 2,
             "sweep should pause between each of the 2 workspaces"
@@ -19880,7 +19892,7 @@ pub(crate) mod pr {
         healthy.updated_at = now_iso();
         svc.store().insert_workspace(&healthy).await.expect("ws2");
 
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
 
         // The hung workspace was skipped untouched: no status persisted, no
         // event emitted.
@@ -21201,9 +21213,11 @@ pub(crate) mod pr {
         svc.store().upsert_workspace_git_root(&root).await.unwrap();
         let forge = Arc::new(StubForge::default());
         let svc = svc.with_source_control(forge.clone());
-        assert!(svc
-            .sweep_rate_limit
-            .pause_for(std::time::Duration::from_millis(300), false));
+        assert!(
+            svc.pause_forge_budget_for(std::time::Duration::from_millis(300), false)
+                .await
+                .opened
+        );
 
         let created = vec![(intent_sourcecontrol::RepoRef::new("o", "r"), 42)];
         svc.spawn_link_created_prs(&ws.id, created.clone());
@@ -21243,9 +21257,11 @@ pub(crate) mod pr {
         svc.store().upsert_workspace_git_root(&root).await.unwrap();
         let forge = Arc::new(StubForge::default());
         let svc = svc.with_source_control(forge.clone());
-        assert!(svc
-            .sweep_rate_limit
-            .pause_for(std::time::Duration::from_secs(600), false));
+        assert!(
+            svc.pause_forge_budget_for(std::time::Duration::from_secs(600), false)
+                .await
+                .opened
+        );
         svc.spawn_link_created_prs(
             &ws.id,
             vec![(intent_sourcecontrol::RepoRef::new("o", "r"), 42)],
@@ -23100,8 +23116,8 @@ pub(crate) mod pr {
         let (_t, svc, _) = refresh_setup(StubForge::default(), "feature", Some(42), false).await;
         let svc = svc.with_source_control(sc);
         let traffic = Traffic::default();
-        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs(0)).await;
-        assert!(svc.sweeps_rate_limited());
+        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs()).await;
+        assert!(svc.sweeps_rate_limited().await);
         let snapshot = traffic.snapshot();
         let probes = snapshot
             .counts
@@ -23112,7 +23128,7 @@ pub(crate) mod pr {
             .counts
             .keys()
             .all(|(caller, _)| *caller == Caller::WorkspaceRefresh));
-        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs(0)).await;
+        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs()).await;
         assert_eq!(
             traffic.snapshot(),
             snapshot,
@@ -23138,7 +23154,7 @@ pub(crate) mod pr {
             svc.sweep_workspace_git_roots(&ws, Some(&sc), 60, true),
         )
         .await;
-        assert!(svc.sweeps_rate_limited());
+        assert!(svc.sweeps_rate_limited().await);
         let snapshot = traffic.snapshot();
         let probes = snapshot
             .counts
@@ -23169,12 +23185,12 @@ pub(crate) mod pr {
             Arc::new(intent_sourcecontrol::GitHubSourceControl::new("fake", Some(&base)).unwrap());
         let (_t, svc, _) = refresh_setup(StubForge::default(), "feature", Some(42), false).await;
         let svc = svc.with_source_control(sc);
-        svc.sweep_rate_limit
-            .pause_for(std::time::Duration::from_secs(300), true);
+        svc.pause_forge_budget_for(std::time::Duration::from_secs(300), true)
+            .await;
         let traffic = Traffic::default();
-        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs(0)).await;
+        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs()).await;
         assert!(
-            svc.sweeps_rate_limited(),
+            svc.sweeps_rate_limited().await,
             "unknown quota must not lift the pause"
         );
         let snapshot = traffic.snapshot();
@@ -23188,7 +23204,7 @@ pub(crate) mod pr {
             1,
             "paused recovery must not refresh PRs"
         );
-        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs(0)).await;
+        with_traffic(traffic.clone(), svc.refresh_all_workspace_prs()).await;
         assert_eq!(
             traffic.snapshot(),
             snapshot,
@@ -23268,7 +23284,7 @@ pub(crate) mod pr {
         });
         let svc = Services::new_isolated(store).with_source_control(sc.clone());
 
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
         assert_eq!(
             sc.seen_get_pr.lock().unwrap().len(),
             1,
@@ -23278,10 +23294,10 @@ pub(crate) mod pr {
 
         // The next tick is still inside the pause window: zero forge calls,
         // one probe for the early lift (no `remaining` → deadline kept).
-        svc.refresh_all_workspace_prs(1).await;
+        svc.refresh_all_workspace_prs().await;
         assert_eq!(sc.seen_get_pr.lock().unwrap().len(), 1);
         assert_eq!(*sc.seen_reset_probes.lock().unwrap(), 2);
-        assert!(svc.sweeps_rate_limited(), "the deadline stands");
+        assert!(svc.sweeps_rate_limited().await, "the deadline stands");
     }
 
     /// A paused PR-refresh tick whose probe reports the quota recovered
@@ -23307,10 +23323,13 @@ pub(crate) mod pr {
         });
         let svc = Services::new_isolated(store).with_source_control(sc.clone());
 
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
         assert_eq!(sc.seen_get_pr.lock().unwrap().len(), 1);
         assert_eq!(*sc.seen_reset_probes.lock().unwrap(), 1);
-        assert!(svc.sweeps_rate_limited(), "exhaustion opened the pause");
+        assert!(
+            svc.sweeps_rate_limited().await,
+            "exhaustion opened the pause"
+        );
 
         // Keep the service and its existing gate, but let the forge report
         // a genuinely recovered window and successful PR reads on tick 1.
@@ -23320,9 +23339,9 @@ pub(crate) mod pr {
             ..Default::default()
         });
         let svc = svc.with_source_control(recovered.clone());
-        svc.refresh_all_workspace_prs(1).await;
+        svc.refresh_all_workspace_prs().await;
         assert!(
-            !svc.sweeps_rate_limited(),
+            !svc.sweeps_rate_limited().await,
             "the recovered quota lifts the pause"
         );
         assert!(
@@ -23332,14 +23351,17 @@ pub(crate) mod pr {
         // Tick 1 is one minute later in production; quota recovery does not
         // bypass the new per-workspace automatic attempt cadence.
         svc.age_automatic_pr_refresh(&ws_id, 60);
-        svc.refresh_all_workspace_prs(1).await;
+        svc.refresh_all_workspace_prs().await;
         assert_eq!(
             *recovered.seen_get_pr.lock().unwrap(),
             vec![42],
             "the lifted tick refreshes instead of skipping"
         );
         assert_eq!(*recovered.seen_reset_probes.lock().unwrap(), 1);
-        assert!(!svc.sweeps_rate_limited(), "successful recovery stays open");
+        assert!(
+            !svc.sweeps_rate_limited().await,
+            "successful recovery stays open"
+        );
         assert_eq!(
             svc.store().get_workspace(&ws_id).await.unwrap().pr_status,
             Some(intent_core::PullRequestStatus::Open)
@@ -23428,7 +23450,7 @@ pub(crate) mod pr {
         });
         let svc = Services::new_isolated(store).with_source_control(sc.clone());
 
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
         assert_eq!(
             sc.seen_get_pr.lock().unwrap().len(),
             1,
@@ -23439,7 +23461,7 @@ pub(crate) mod pr {
         assert_eq!(ws.pr_status, Some(intent_core::PullRequestStatus::Merged));
 
         // The next tick is still inside the pause window: zero forge calls.
-        svc.refresh_all_workspace_prs(1).await;
+        svc.refresh_all_workspace_prs().await;
         assert_eq!(sc.seen_get_pr.lock().unwrap().len(), 1);
     }
 
@@ -45386,7 +45408,23 @@ mod context_usage_projection {
     #[tokio::test]
     async fn persisted_usage_survives_restart_with_cache_expiry() {
         let (_tmp, svc, ws) = setup().await;
-        let id = create_agent(&svc, &ws).await;
+        let created = svc
+            .agent_create_op(
+                ws.clone(),
+                Some("Occupancy".into()),
+                None,
+                None,
+                None,
+                None,
+                false,
+                intent_core::AgentCreateExtra {
+                    provider: Some("claude-code".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create agent");
+        let id = AgentId::from(created["agent"]["id"].as_str().unwrap());
         svc.record_compact_command(&id, true).await;
         svc.record_context_usage(&id, 352_000, 1_000_000).await;
 
@@ -45412,7 +45450,8 @@ mod context_usage_projection {
         let lifetime = intent_providers::cache_lifetime(
             lite.provider.as_deref().unwrap_or_default(),
             lite.model.as_deref(),
-        );
+        )
+        .expect("default test provider has a known cache lifetime");
         let lifetime_ms = u64::try_from(lifetime.as_millis()).unwrap();
         assert_eq!(usage.cache_lifetime_ms, Some(lifetime_ms));
         assert_eq!(
@@ -45422,6 +45461,42 @@ mod context_usage_projection {
         let wire = serde_json::to_value(&lite).expect("serialize");
         assert!(wire["contextUsage"]["cacheExpiresAt"].is_string());
         assert_eq!(wire["compactable"], true);
+    }
+
+    #[tokio::test]
+    async fn unknown_ttl_provider_omits_cache_expiry() {
+        let (_tmp, svc, ws) = setup().await;
+        let created = svc
+            .agent_create_op(
+                ws.clone(),
+                Some("Gemini".into()),
+                Some("gemini-4-neon".into()),
+                None,
+                None,
+                None,
+                false,
+                intent_core::AgentCreateExtra {
+                    provider: Some("antigravity".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create agent");
+        let id = AgentId::from(created["agent"]["id"].as_str().unwrap());
+        svc.record_context_usage(&id, 383_200, 1_000_000).await;
+
+        let session = svc
+            .store()
+            .get_agent_session_with_transcript(&id)
+            .await
+            .expect("get");
+        let lite = svc.project_lite_with_flags(session);
+        let usage = lite.context_usage.clone().expect("usage present");
+        assert_eq!(usage.cache_expires_at, None);
+        assert_eq!(usage.cache_lifetime_ms, None);
+        let wire = serde_json::to_value(&lite).expect("serialize");
+        assert!(wire["contextUsage"].get("cacheExpiresAt").is_none());
+        assert!(wire["contextUsage"].get("cacheLifetimeMs").is_none());
     }
 
     /// A fresh-context session recreate clears the persisted usage (and the

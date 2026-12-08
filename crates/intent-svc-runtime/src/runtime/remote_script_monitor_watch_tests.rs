@@ -93,7 +93,7 @@ impl RemoteLaunchPort for FakeMachine {
 }
 
 struct Harness {
-    _tmp: TempDb,
+    tmp: TempDb,
     svc: Services,
     bus: EventBus,
     ws: WorkspaceId,
@@ -219,7 +219,7 @@ impl Harness {
             .expect("mark remote idle");
 
         Self {
-            _tmp: tmp,
+            tmp,
             svc,
             bus,
             ws,
@@ -452,5 +452,107 @@ async fn machine_runs_record_the_remote_agent_and_a_user_restart() {
         restarted["startedBy"],
         json!({ "kind": "user" }),
         "{restarted}"
+    );
+}
+
+/// intent-hq/intent#10942: `Services::command_script_activity` includes live
+/// command-mode machine runs (and stamps settlement when they end).
+#[intent_test_macros::daemon_test]
+async fn command_script_activity_includes_live_machine_runs() {
+    let h = Harness::new().await;
+    assert_eq!(
+        h.svc.command_script_activity().in_flight,
+        1,
+        "live machine command run must count in command_script_activity"
+    );
+    let runs_mgr = h.svc.script_manager();
+    let runs = runs_mgr.machine_runs().expect("machine runs");
+    let before = std::time::Instant::now();
+    runs.link_lost("mac", "remote-script-lost: test").await;
+    let after = h.svc.command_script_activity();
+    assert_eq!(after.in_flight, 0);
+    assert!(
+        after.last_settled_at.is_some_and(|at| at >= before),
+        "settlement timestamp must be recorded: {after:?}"
+    );
+}
+
+/// intent-hq/intent#10943: graceful shutdown (`shutdown_pty_sessions`) persists
+/// active machine-run monitors into `script_notification_job`, and the
+/// restarted daemon dispatches them to wake the remote agent with
+/// `LOST_AT_DAEMON_STOP_ERROR` and structured `remoteAgentId`/`nodeId` metadata.
+#[intent_test_macros::daemon_test]
+async fn shutdown_persists_machine_run_monitor_wake_and_restart_dispatches_it() {
+    let h = Harness::new().await;
+    let (stopped, _) = h.svc.shutdown_pty_sessions().await;
+    assert_eq!(stopped, 1, "live machine run stopped during shutdown");
+
+    let jobs = h
+        .svc
+        .store()
+        .script_notification_jobs()
+        .await
+        .expect("notification jobs");
+    assert_eq!(jobs.len(), 1, "active machine monitor persisted as job");
+    let job = &jobs[0];
+    assert_eq!(job.wake_id, format!("script-monitor:{}", h.monitor_id));
+    assert_eq!(job.agent_id, h.remote);
+    assert_eq!(job.workspace_id, h.ws);
+    assert_eq!(job.metadata["type"], "script_monitor_wake");
+    assert_eq!(job.metadata["remoteAgentId"], h.remote.as_str());
+    assert_eq!(job.metadata["nodeId"], "mac");
+    assert_eq!(job.metadata["result"]["outcome"], "interrupted");
+    assert_eq!(job.metadata["result"]["exitCode"], -1);
+    assert_eq!(
+        job.metadata["result"]["error"],
+        crate::script_ops::LOST_AT_DAEMON_STOP_ERROR
+    );
+    assert!(
+        job.body
+            .contains(crate::script_ops::LOST_AT_DAEMON_STOP_ERROR),
+        "{}",
+        job.body
+    );
+
+    // Simulate restart: attach a fresh Services + AgentManager over the same DB
+    // and dispatch the persisted job.
+    let restarted_store = Store::open(&h.tmp.path).await.expect("reopen store");
+    let restarted_bus = EventBus::new(restarted_store.clone());
+    let restarted_svc = crate::test_runtime::with_runtime(Services::new_repository_fixture(
+        restarted_store,
+        intent_core::FileSecretStore::with_path(h.tmp.path.with_extension("secrets")),
+        None,
+    ))
+    .with_settings_registry(test_registry_with_default_provider(&h.tmp))
+    .with_event_bus(restarted_bus.clone())
+    .with_remote_launch_port(Arc::new(FakeMachine(UnavailableRemoteLaunch)));
+    let manager = Arc::new(
+        intent_services::feature_api::agent_manager::AgentManager::new(
+            restarted_svc.clone(),
+            Arc::new(intent_services::feature_api::agent_manager::BusEventSink::new(restarted_bus)),
+            4,
+        ),
+    );
+    restarted_svc.attach_agent_manager(&manager);
+
+    let before_messages = messages(&restarted_svc, &h.remote).await;
+    restarted_svc
+        .dispatch_script_notification(job)
+        .await
+        .expect("dispatch persisted machine-run wake");
+
+    assert_eq!(
+        messages(&restarted_svc, &h.remote).await,
+        before_messages + 1,
+        "remote agent must receive the lost-monitor wake after restart"
+    );
+    assert!(
+        restarted_svc
+            .store()
+            .script_notification_jobs()
+            .await
+            .expect("jobs after dispatch")
+            .is_empty(),
+        "persisted machine-run job must be cleared after delivery"
     );
 }

@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use intent_core::node_link::{
     HomeEvents, HomeRef, HomeStopAck, HomeStopRecord, JournalRecord, LeaseBinding, LinkFrame,
+    WorkerStop, WorkerStopReply,
 };
-use intent_core::{AgentId, BoxFuture, HomeId, WorkspaceId};
+use intent_core::{AgentId, BoxFuture, HomeId, Result, WorkspaceId};
 use intent_git::ref_storage::GitStorage;
 use intent_node_link::IncomingRequest;
 use tokio::time::Instant;
@@ -53,6 +54,14 @@ pub trait LinkView: Send + Sync {
     /// the home backs up, or the machine's connector goes away. One wait
     /// per home: while one is pending, `wait` is dropped unstarted.
     fn watch_backup_warning(&self, home_id: &HomeId, wait: BoxFuture<'static, ()>);
+
+    /// Ask the machine to stop one remote agent's §5.5b background worker
+    /// (nodeProtocol 26).
+    fn worker_stop(
+        &self,
+        stop: WorkerStop,
+        wait: std::time::Duration,
+    ) -> BoxFuture<'_, Result<WorkerStopReply>>;
 }
 
 /// The head's domain, as the node-connection service calls it.
@@ -157,6 +166,37 @@ pub trait NodeInbound: Send + Sync + 'static {
         workspace_id: &'a WorkspaceId,
         agent_id: &'a AgentId,
     ) -> BoxFuture<'a, ()>;
+
+    /// A remote agent's provider session initialized for §5.5b worker
+    /// observations (nodeProtocol 26).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors JournalBody::WorkerSession fields"
+    )]
+    fn agent_worker_session<'a>(
+        &'a self,
+        link: Arc<dyn LinkView>,
+        agent_id: &'a AgentId,
+        connection_generation: String,
+        acp_session_id: String,
+        adapter_name: Option<String>,
+        adapter_version: Option<String>,
+        negotiated: bool,
+    ) -> BoxFuture<'a, ()>;
+
+    /// One diverted §5.5b worker frame from a remote agent (nodeProtocol 26).
+    fn agent_worker_event<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        connection_generation: &'a str,
+        session_id: Option<String>,
+        update: serde_json::Value,
+        received_at_ms: u64,
+    ) -> BoxFuture<'a, ()>;
+
+    /// A remote agent's provider exited: mark its §5.5b worker generation
+    /// disconnected.
+    fn agent_worker_exited(&self, agent_id: &AgentId);
 
     /// The machine now runs as an orchestrator and refused `refused_token`.
     fn machine_became_orchestrator(&self, machine_id: String, refused_token: String);

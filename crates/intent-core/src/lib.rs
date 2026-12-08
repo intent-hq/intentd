@@ -118,8 +118,8 @@ pub use caller::{
 };
 pub use chief_cwd::{chief_cwd_root, create_chief_cwd_dir, sweep_chief_cwd};
 pub use clock::{
-    iso_from_unix_secs, iso_minutes_ago, iso_ms_from_now, iso_plus_ms, now_epoch_ms, now_iso,
-    parse_iso,
+    iso_from_unix_secs, iso_minus_ms, iso_minutes_ago, iso_ms_from_now, iso_plus_ms, now_epoch_ms,
+    now_iso, parse_iso,
 };
 pub use config::Config;
 pub use discovery_cache::DiscoveryCache;

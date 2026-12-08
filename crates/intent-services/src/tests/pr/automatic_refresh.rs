@@ -97,7 +97,7 @@ async fn automatic_failures_do_not_retry_early_but_manual_refresh_bypasses() {
     .unwrap();
     assert_eq!(cached["outcome"], "skipped");
     assert_eq!(cached["prNumber"], 42);
-    svc.refresh_all_workspace_prs(0).await;
+    svc.refresh_all_workspace_prs().await;
     assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 1);
     assert!(
         intent_core::with_caller(owner_caller(&svc).await, svc.pr_refresh(ws.clone()))
@@ -124,10 +124,10 @@ async fn automatic_sweep_and_commands_share_admission_in_both_directions() {
     )
     .await
     .unwrap();
-    svc.refresh_all_workspace_prs(0).await;
+    svc.refresh_all_workspace_prs().await;
     assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 1);
     svc.age_automatic_pr_refresh(&ws, 900);
-    svc.refresh_all_workspace_prs(1).await;
+    svc.refresh_all_workspace_prs().await;
     intent_core::with_caller(owner_caller(&svc).await, svc.pr_refresh_automatic(ws))
         .await
         .unwrap();
@@ -223,8 +223,8 @@ async fn automatic_concurrent_windows_and_reconnect_share_running_attempt() {
 async fn automatic_calls_honor_global_pause_and_restart_has_no_old_reservations() {
     let forge = Arc::new(StubForge::default());
     let (_db, svc, ws) = setup(forge.clone(), 86400).await;
-    svc.sweep_rate_limit
-        .pause_for(std::time::Duration::from_secs(3600), false);
+    svc.pause_forge_budget_for(std::time::Duration::from_secs(3600), false)
+        .await;
     assert_eq!(
         intent_core::with_caller(
             owner_caller(&svc).await,
@@ -235,7 +235,7 @@ async fn automatic_calls_honor_global_pause_and_restart_has_no_old_reservations(
         "skipped"
     );
     assert!(forge.seen_get_pr.lock().unwrap().is_empty());
-    svc.sweep_rate_limit.lift();
+    svc.expire_forge_pause().await;
     intent_core::with_caller(
         owner_caller(&svc).await,
         svc.pr_refresh_automatic(ws.clone()),
@@ -278,15 +278,18 @@ async fn automatic_root_backoff_keeps_local_maintenance_and_new_roots_available(
         .execute(svc.store().write_pool())
         .await
         .unwrap();
-    for tick in 1..15 {
+    // The stored workspace is idle too, so plain maintenance runs skip it.
+    sqlx::query("UPDATE workspace SET updated_at = ?, last_activity = NULL WHERE id = ?")
+        .bind(&ws.updated_at)
+        .bind(&ws.id.0)
+        .execute(svc.store().write_pool())
+        .await
+        .unwrap();
+    for _ in 1..15 {
         svc.age_automatic_pr_refresh(&ws.id, 60);
-        svc.sweep_workspace_git_roots(
-            &ws,
-            Some(&sc),
-            900,
-            pr_ops::local_root_maintenance_due(&ws, tick, now),
-        )
-        .await;
+        assert_eq!(svc.maintain_git_roots(false, now, None).await.workspaces, 0);
+        svc.sweep_workspace_git_roots(&ws, Some(&sc), 900, false)
+            .await;
         assert!(svc
             .store()
             .get_workspace_git_root(&root.id)
@@ -325,6 +328,9 @@ async fn automatic_root_backoff_keeps_local_maintenance_and_new_roots_available(
     assert_eq!(forge.seen_get_pr.lock().unwrap().len(), 4);
 }
 
+/// A plain `git.root-maintenance` run maintains a workspace active in the
+/// last 30 minutes (by `updatedAt` or `lastActivity`); a full run
+/// maintains every workspace.
 #[tokio::test]
 async fn automatic_local_maintenance_preserves_scan_cadence_independently_of_forge() {
     let (_db, svc, id) = setup(Arc::new(StubForge::default()), 86400).await;
@@ -332,24 +338,15 @@ async fn automatic_local_maintenance_preserves_scan_cadence_independently_of_for
     let now = time::OffsetDateTime::now_utc();
     ws.updated_at = now_iso();
     ws.last_activity = None;
-    for tick in 0..60 {
-        assert_eq!(
-            pr_ops::local_root_maintenance_due(&ws, tick, now),
-            tick % 3 == 0
-        );
-    }
+    assert!(pr_ops::local_root_maintenance_due(&ws, false, now));
+    assert!(pr_ops::local_root_maintenance_due(&ws, true, now));
     ws.updated_at = (now - time::Duration::hours(1))
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
-    for tick in 0..60 {
-        assert_eq!(
-            pr_ops::local_root_maintenance_due(&ws, tick, now),
-            tick % 30 == 0
-        );
-    }
+    assert!(!pr_ops::local_root_maintenance_due(&ws, false, now));
+    assert!(pr_ops::local_root_maintenance_due(&ws, true, now));
     ws.last_activity = Some(now_iso());
-    assert!(pr_ops::local_root_maintenance_due(&ws, 3, now));
-    assert!(!pr_ops::local_root_maintenance_due(&ws, 1, now));
+    assert!(pr_ops::local_root_maintenance_due(&ws, false, now));
 }
 
 /// Across processes an automatic refresh is single-flight: while another

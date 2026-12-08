@@ -72,6 +72,9 @@ pub const MAX_PULL_BYTES: u64 = 200 * 1024 * 1024;
 /// Most entries one `ws.file.pull` of a folder packs.
 pub const MAX_PULL_ENTRIES: u64 = 100_000;
 
+/// Most bytes one `ws.file.publish` copies into the workspace asset store.
+pub const MAX_PUBLISH_ASSET_BYTES: u64 = 100 * 1024 * 1024;
+
 /// The frame method the node forwards (never from agent code: the table
 /// refuses it there) for a provider's `tools/list` on one of the user MCP
 /// servers proxied to head (nodeProtocol 11). Args `{ "serverId" }`; head
@@ -163,6 +166,7 @@ pub const LOCAL_METHODS: &[&str] = &[
 /// older machine refuses them itself, an older backend refuses them by its
 /// own table.
 pub const FORWARDED_METHODS: &[&str] = &[
+    "file.publish",
     "workspace.details",
     "workspace.setTitle",
     "workspace.setStatusMessage",
@@ -384,6 +388,7 @@ mod tests {
             "workspace.applyProposal",
             "workspace.archive",
             "workspace.unarchive",
+            "file.publish",
         ] {
             assert_eq!(route(method), Route::Forward, "{method}");
             assert_eq!(

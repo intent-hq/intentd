@@ -2840,7 +2840,7 @@ impl Services {
     ) -> Option<QuotaWindow> {
         let status = match probed {
             Some(status) => status,
-            None => self.sweep_rate_limit.probe_status(sc.as_ref()).await?,
+            None => self.forge_quota_probe(sc.as_ref()).await?,
         };
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3145,14 +3145,16 @@ impl Services {
         }
         if monitor.is_none() {
             // A deferred baseline is no poll: the row sorts oldest for the
-            // first post-pause due-sweep. The pause stamp it is born with
-            // and the insert are one gate critical section
-            // ([`crate::rate_limit::RateLimitGate::reconcile`]): the row is
-            // stamped from the gate's LIVE state and a lift's clear — which
-            // runs under the same section — cannot land between the two,
-            // so the row never carries a pause the gate already released.
+            // first post-pause due-sweep. It is born with the pause stamp
+            // read from the budget row; a lift landing between that read
+            // and the insert is reconciled after the write
+            // ([`Services::reconcile_pause_after_monitor_write`]).
+            let pause = if deferred {
+                self.live_pause_annotation().await
+            } else {
+                None
+            };
             let inserted = {
-                let _reconcile = self.sweep_rate_limit.reconcile().await;
                 let m = PrMonitor {
                     monitor_id: PrMonitorId::new(),
                     workspace_id: workspace_id.clone(),
@@ -3167,12 +3169,7 @@ impl Services {
                     pending_since: None,
                     last_change_at: None,
                     last_polled_at: (!deferred).then(|| now.clone()),
-                    last_error: deferred
-                        .then(|| {
-                            self.sweeps_rate_limited()
-                                .then(|| self.rate_limit_pause_error())
-                        })
-                        .flatten(),
+                    last_error: pause.clone(),
                     created_at: now.clone(),
                     updated_at: now.clone(),
                 };
@@ -3211,6 +3208,9 @@ impl Services {
                     }
                 }
             };
+            if pause.is_some() {
+                self.reconcile_pause_after_monitor_write().await;
+            }
             if let Some(m) = inserted {
                 monitor = Some(m);
             } else if let Some(winner) = self
@@ -3264,14 +3264,15 @@ impl Services {
             )
         })?;
         if deferred {
-            // A re-armed / adopted row keeps the pause annotation the gate
-            // transition stamped on it (the guarded write composes with it
-            // in SQL); re-read so the returned image names the pause too.
+            // A re-armed / adopted row keeps the pause annotation the pause
+            // write stamped on it (the guarded write composes with it in
+            // SQL); re-read so the returned image names the pause too.
             monitor = self.store.get_pr_monitor(&monitor.monitor_id).await?;
+            let paused_until = self.sweep_rate_limit_paused_until().await;
             tracing::info!(
                 monitor = %monitor.monitor_id,
                 label = %monitor_label(&monitor),
-                paused_until = ?self.sweep_rate_limit_paused_until(),
+                paused_until = ?paused_until,
                 "pr monitor: forge rate limited; registered without a baseline, \
                  first poll deferred to the end of the pause"
             );
@@ -3317,7 +3318,8 @@ impl Services {
         repo_ref: &RepoRef,
         pr_number: u64,
     ) -> Result<Option<PrMonitorSnapshot>> {
-        if self.sweeps_rate_limited() && self.maybe_lift_rate_limit_pause(sc).await.is_none() {
+        if self.sweeps_rate_limited().await && self.maybe_lift_rate_limit_pause(sc).await.is_none()
+        {
             return Ok(None);
         }
         // The baseline knows the current overlaps, so the first poll reports
@@ -3549,6 +3551,26 @@ impl Services {
         !self.agent_has_non_monitor_waiting_reason(child).await
     }
 
+    /// The pause annotation a monitor written now is born with: the
+    /// deadline of the pause in force on the sweep budget, `None` while it
+    /// is open.
+    async fn live_pause_annotation(&self) -> Option<String> {
+        self.sweep_rate_limit_paused_until()
+            .await
+            .map(|until| crate::rate_limit::pause_error(Some(&until)))
+    }
+
+    /// A monitor write that carried the live pause annotation raced any
+    /// pause transition that landed after the read: its bulk write ran
+    /// before the row existed (or was re-armed), so the row can name a
+    /// lifted pause, or a deadline later than a shorter replacement pause
+    /// whose lift will spare it. Setting every annotation to the pause in
+    /// force, under the budget row's lock, leaves no row naming a pause the
+    /// budget does not hold.
+    async fn reconcile_pause_after_monitor_write(&self) {
+        self.reconcile_pr_monitor_pauses().await;
+    }
+
     /// Adopt an ORPHANED monitor for `agent_id` (intent-hq/intent#5079): the
     /// row is re-parented and re-armed in one guarded write (baseline
     /// refreshed, pending state cleared, debounce anchors reset — the
@@ -3569,10 +3591,7 @@ impl Services {
         now: &str,
     ) -> Result<Option<PrMonitor>> {
         let polled_at = baseline.is_some().then_some(now);
-        let _reconcile = self.sweep_rate_limit.reconcile().await;
-        let pause = self
-            .sweeps_rate_limited()
-            .then(|| self.rate_limit_pause_error());
+        let pause = self.live_pause_annotation().await;
         // The adoption counts against the adopter's quota in its own write.
         let cap = self.pr_monitor_max_per_agent();
         match self
@@ -3591,6 +3610,9 @@ impl Services {
             QuotaWrite::Written => {}
             QuotaWrite::Lost => return Ok(None),
             QuotaWrite::Full { active } => return Err(pr_monitor_cap_error(active, cap)),
+        }
+        if pause.is_some() {
+            self.reconcile_pause_after_monitor_write().await;
         }
         // A restart catch-up marker ([`Services::rehydrate_pr_monitors`])
         // belongs to the dead owner's pre-restart backlog, which the fresh
@@ -3640,10 +3662,7 @@ impl Services {
     ) -> Result<Option<PrMonitor>> {
         let baseline = baseline.map(|b| carry_last_delivered(b, &m));
         let polled_at = baseline.is_some().then_some(now);
-        let _reconcile = self.sweep_rate_limit.reconcile().await;
-        let pause = self
-            .sweeps_rate_limited()
-            .then(|| self.rate_limit_pause_error());
+        let pause = self.live_pause_annotation().await;
         let updated = self
             .store
             .rearm_legacy_pr_monitor(
@@ -3657,6 +3676,9 @@ impl Services {
             .await?;
         if !updated {
             return Ok(None);
+        }
+        if pause.is_some() {
+            self.reconcile_pause_after_monitor_write().await;
         }
         // The re-register's checklist is the owner's latest read.
         self.forget_queued_pr_monitor_wake(&m.monitor_id);
@@ -4306,7 +4328,7 @@ impl Services {
                 .await
         };
         let mut probed = None;
-        if self.sweeps_rate_limited() {
+        if self.sweeps_rate_limited().await {
             let lifted = match pr_ops::resolve_source_control(
                 self.source_control.clone(),
                 self.github_api_base_uri.as_deref(),
@@ -4394,12 +4416,18 @@ impl Services {
             HashMap::new();
         let mut listings = OverlapListings::new();
         let mut rate_limited = false;
+        let mut budget_spent = false;
         for monitor in monitors {
             let key = pr_key(&monitor);
-            // The gate closed mid-sweep — by this sweep's own fetch or by a
-            // sibling sweep sharing the gate: PRs not fetched yet stay
+            // The shared forge budget ran dry this tick: PRs not fetched
+            // yet stay untouched (no `lastError`) and are due next tick.
+            if !shared.contains_key(&key) && budget_spent {
+                continue;
+            }
+            // The pause opened mid-sweep — by this sweep's own fetch or by
+            // any other process sharing the budget: PRs not fetched yet stay
             // untouched until the pause window elapses.
-            if !shared.contains_key(&key) && (rate_limited || self.sweeps_rate_limited()) {
+            if !shared.contains_key(&key) && (rate_limited || self.sweeps_rate_limited().await) {
                 if !rate_limited {
                     tracing::debug!(
                         "pr monitor sweep: forge rate limit pause opened mid-sweep; skipping remaining fetches"
@@ -4421,12 +4449,28 @@ impl Services {
                         );
                         entry.get().clone()
                     }
-                    // A sibling sweep closed the gate while the lease was taken.
-                    std::collections::hash_map::Entry::Vacant(_) if self.sweeps_rate_limited() => {
-                        rate_limited = true;
-                        return;
-                    }
                     std::collections::hash_map::Entry::Vacant(entry) => {
+                        // One poll's reads come out of the shared forge
+                        // budget; the take also sees a pause another sweep
+                        // or process opened while the lease was taken.
+                        let reservation = match self
+                            .take_sweep_budget(crate::forge_budget::PR_MONITOR_POLL_COST)
+                            .await
+                        {
+                            crate::forge_budget::SweepBudget::Granted(reservation) => reservation,
+                            crate::forge_budget::SweepBudget::Wait(wait) => {
+                                tracing::debug!(
+                                    wait_secs = wait.as_secs(),
+                                    "pr monitor sweep: forge budget spent; deferring remaining fetches"
+                                );
+                                budget_spent = true;
+                                return;
+                            }
+                            crate::forge_budget::SweepBudget::Paused => {
+                                rate_limited = true;
+                                return;
+                            }
+                        };
                         let repo_ref = monitor.repo();
                         // Clear an observation mark before the fetch: a read that
                         // sees the PR move while this fetch is in flight marks it
@@ -4437,23 +4481,52 @@ impl Services {
                         // network timeouts: a fetch that pends indefinitely maps
                         // to an error (recorded as `lastError` below) instead of
                         // wedging the sweep for every other monitor.
-                        let fetched = match tokio::time::timeout(
-                            self.pr_monitor_fetch_timeout,
-                            read_pr_via(
-                                sc.as_ref(),
-                                &repo_ref,
-                                monitor.pr_number.cast_unsigned(),
-                                &self.pr_cache,
-                                PrReadPolicy::Poll,
-                                &monitored,
-                            ),
-                        )
-                        .await
-                        {
+                        let attempts = reservation.attempts();
+                        let admission: intent_sourcecontrol::request_budget::Admission = {
+                            let attempts = attempts.clone();
+                            let owner = self.clone();
+                            Arc::new(move || {
+                                if owner.forge_pause_seen_in_force() {
+                                    return false;
+                                }
+                                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                true
+                            })
+                        };
+                        let (read, refused) =
+                            intent_sourcecontrol::request_budget::with_admission_tracking(
+                                admission,
+                                tokio::time::timeout(
+                                    self.pr_monitor_fetch_timeout,
+                                    read_pr_via(
+                                        sc.as_ref(),
+                                        &repo_ref,
+                                        monitor.pr_number.cast_unsigned(),
+                                        &self.pr_cache,
+                                        PrReadPolicy::Poll,
+                                        &monitored,
+                                    ),
+                                ),
+                            )
+                            .await;
+                        reservation.settle().await;
+                        // The admission check refused an attempt: a pause
+                        // this process saw opened mid-read. That is the
+                        // pause, not a forge failure — leave the row (and its
+                        // siblings) untouched, as for a pause seen before
+                        // the fetch, so the monitor stays due.
+                        if refused && !matches!(read, Ok(Ok(_))) {
+                            if observed {
+                                self.pr_monitor_feed.lock().unwrap().restore(key);
+                            }
+                            rate_limited = true;
+                            return;
+                        }
+                        let fetched = match read {
                             Ok(Err(Error::RateLimited(detail))) => {
                                 self.pause_sweeps_for_rate_limit(&sc, &detail).await;
                                 rate_limited = true;
-                                Err(self.rate_limit_pause_error())
+                                Err(self.rate_limit_pause_error().await)
                             }
                             Ok(Ok(read)) => {
                                 self.pr_monitor_feed
@@ -4677,7 +4750,7 @@ impl Services {
         listings: &mut OverlapListings,
     ) -> Option<crate::pr_overlap::Overlaps> {
         if matches!(shared.requirements.state.as_str(), "merged" | "closed")
-            || self.sweeps_rate_limited()
+            || self.sweeps_rate_limited().await
         {
             return None;
         }
@@ -5201,16 +5274,15 @@ impl Services {
     /// as-is BEFORE that first poll — a wake awaiting delivery at upgrade
     /// time is never dropped. Returns the number of resumed monitors.
     ///
-    /// A rate-limit pause annotation persisted by the previous process
-    /// (monorepo#2961) outlives the in-memory gate it described: with the
-    /// gate open — always, at boot — the stale annotations are cleared
-    /// first ([`Services::clear_pr_monitor_pause_annotations`]), so the
-    /// surfaces do not report a pause the new process is not observing;
-    /// a still-exhausted quota re-pauses (and re-stamps) on the first poll.
-    /// A caller running while the gate IS paused (a transfer import) leaves
-    /// them in place — the check and the clear run under the gate's
-    /// reconcile lock, so a pause opening between the two cannot have its
-    /// fresh stamp erased.
+    /// A rate-limit pause annotation can outlive its pause (monorepo#2961):
+    /// lifted while no process could reach the rows, or written before the
+    /// pause lived on the shared budget row. With no pause in force the
+    /// stale annotations are cleared first
+    /// ([`Services::reconcile_pr_monitor_pauses`]), so the surfaces do not
+    /// report a pause no process observes; a pause in force (another
+    /// process opened it, or it survived the restart) is stamped with its
+    /// deadline. The read and the write share the budget row's lock, so a
+    /// pause opening between the two keeps its fresh stamp.
     ///
     /// # Errors
     ///
@@ -5220,12 +5292,7 @@ impl Services {
     ///
     /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
     pub async fn rehydrate_pr_monitors(&self) -> Result<usize> {
-        {
-            let _reconcile = self.sweep_rate_limit.reconcile().await;
-            if !self.sweeps_rate_limited() {
-                self.clear_pr_monitor_pause_annotations(None).await;
-            }
-        }
+        self.reconcile_pr_monitor_pauses().await;
         let monitors = self.store.load_active_qualified_pr_monitors().await?;
         let mut resumed = 0;
         for record in monitors {
@@ -5344,7 +5411,7 @@ impl Services {
         message: &str,
         reason: &str,
     ) -> Option<String> {
-        let paused_until = self.sweep_rate_limit_paused_until();
+        let paused_until = self.sweep_rate_limit_paused_until().await;
         let metadata = pr_monitor_wake_metadata(monitor, reason, paused_until.as_deref());
         let queued = match self
             .deliver_wake_message(
@@ -5495,7 +5562,7 @@ impl Services {
                 && queued.get("resource").is_none()
                 && queued.get("monitorAvailability").is_none()
         };
-        let paused_until = self.sweep_rate_limit_paused_until();
+        let paused_until = self.sweep_rate_limit_paused_until().await;
         let metadata = pr_monitor_wake_metadata(monitor, wake.reason(), paused_until.as_deref());
         let replacement = match wake {
             CoalescibleWake::Changed => {
@@ -5584,7 +5651,7 @@ impl Services {
         let label = monitor_label(former);
         let message =
             crate::harness::latest().pr_monitor_transferred_to_parent_notice(&label, &adopter.0);
-        let paused_until = self.sweep_rate_limit_paused_until();
+        let paused_until = self.sweep_rate_limit_paused_until().await;
         let mut metadata = pr_monitor_wake_metadata(former, "transferred", paused_until.as_deref());
         metadata["adoptedBy"] = json!(adopter);
         if let Err(e) = self
@@ -5658,7 +5725,7 @@ impl Services {
                 requirements,
                 adopted_from,
             } => {
-                let paused_until = self.sweep_rate_limit_paused_until();
+                let paused_until = self.sweep_rate_limit_paused_until().await;
                 let mut payload = json!({
                     "ok": true,
                     "monitor": pr_monitor_wire(&monitor, paused_until.as_deref()),
@@ -5699,7 +5766,7 @@ impl Services {
         let monitor = self
             .pr_monitor_cancel(workspace_id, &existing.monitor_id, Some(agent_id))
             .await?;
-        let paused_until = self.sweep_rate_limit_paused_until();
+        let paused_until = self.sweep_rate_limit_paused_until().await;
         Ok(json!({ "ok": true, "monitor": pr_monitor_wire(&monitor, paused_until.as_deref()) }))
     }
 
@@ -5739,7 +5806,7 @@ impl Services {
         let monitor = self
             .pr_monitor_cancel(workspace_id, monitor_id, None)
             .await?;
-        let paused_until = self.sweep_rate_limit_paused_until();
+        let paused_until = self.sweep_rate_limit_paused_until().await;
         Ok(json!({ "ok": true, "monitor": pr_monitor_wire(&monitor, paused_until.as_deref()) }))
     }
 
@@ -6803,6 +6870,111 @@ mod tests {
         .with_workspaces_root(root.path().to_path_buf())
         .with_source_control(Arc::new(forge.clone()));
         (tmp, root, services, forge, ws, owner)
+    }
+
+    /// A second process on the same tenant database: its own store handle,
+    /// services and forge, sharing only the rows.
+    async fn second_process(db: &TempDb, root: &tempfile::TempDir) -> (Services, StubForge) {
+        let store = Store::open(&db.path).await.expect("open second store");
+        let forge = StubForge::new();
+        let services = Services::new_with_file_secrets(
+            store,
+            intent_core::FileSecretStore::with_path(root.path().join("secrets-b.json")),
+        )
+        .with_workspaces_root(root.path().to_path_buf())
+        .with_source_control(Arc::new(forge.clone()));
+        (services, forge)
+    }
+
+    /// The pause lives on the shared budget row (slice 3a2): process A's
+    /// sweep hits the forge rate limit, and process B's next background
+    /// forge job makes no forge call until the deadline, while every
+    /// monitor row names the deadline both processes read.
+    #[tokio::test]
+    async fn a_pause_opened_by_one_process_stops_the_other() {
+        let (db, root, a, forge, ws, owner) = setup().await;
+        let monitor = register(&a, &ws, &owner).await;
+        let (b, forge_b) = second_process(&db, &root).await;
+        assert!(!b.sweeps_rate_limited().await);
+
+        forge.edit(|s| s.rate_limit_get_pr = true);
+        a.poll_pr_monitors().await;
+        assert!(a.sweeps_rate_limited().await, "A's own sweep paused");
+        assert!(b.sweeps_rate_limited().await, "B reads the pause A opened");
+        let until = b.sweep_rate_limit_paused_until().await.expect("deadline");
+        assert_eq!(a.sweep_rate_limit_paused_until().await, Some(until.clone()));
+
+        forge_b.take_fetched_numbers();
+        b.poll_pr_monitors().await;
+        assert!(
+            forge_b.take_fetched_numbers().is_empty(),
+            "B's monitor sweep made no forge call during A's pause"
+        );
+        let row = b.store().get_pr_monitor(&monitor.monitor_id).await.unwrap();
+        assert_eq!(
+            row.last_error.as_deref(),
+            Some(crate::rate_limit::pause_error(Some(&until)).as_str()),
+            "the monitor row carries the pause annotation"
+        );
+
+        // The deadline passes: B polls again, and its poll clears the stamp.
+        b.expire_forge_pause().await;
+        b.poll_pr_monitors().await;
+        assert_eq!(forge_b.take_fetched_numbers(), vec![42]);
+        assert!(!a.sweeps_rate_limited().await);
+    }
+
+    /// Two processes draw background forge calls from one bucket: once
+    /// process A spent it, process B's monitor sweep makes no forge call.
+    #[tokio::test]
+    async fn the_budget_is_shared_across_handles() {
+        let (db, root, a, _forge, ws, owner) = setup().await;
+        let monitor = register(&a, &ws, &owner).await;
+        let (b, forge_b) = second_process(&db, &root).await;
+        match b.take_sweep_budget(1).await {
+            crate::forge_budget::SweepBudget::Granted(reservation) => reservation.settle().await,
+            other => panic!("a new bucket is full: {other:?}"),
+        }
+        a.exhaust_forge_budget().await;
+        assert!(matches!(
+            b.take_sweep_budget(PR_MONITOR_REQUESTS_PER_POLL).await,
+            crate::forge_budget::SweepBudget::Wait(_)
+        ));
+        forge_b.take_fetched_numbers();
+        b.poll_pr_monitors().await;
+        assert!(
+            forge_b.take_fetched_numbers().is_empty(),
+            "B found the shared bucket empty"
+        );
+        let row = b.store().get_pr_monitor(&monitor.monitor_id).await.unwrap();
+        assert_eq!(row.last_error, None);
+    }
+
+    /// An empty bucket is a deferral, not a failure: the sweep makes no
+    /// forge call, opens no pause and leaves the monitor row as it was, so
+    /// the monitor is due again once tokens refill.
+    #[tokio::test]
+    async fn an_empty_bucket_defers_without_a_failure() {
+        let (_db, _root, svc, forge, ws, owner) = setup().await;
+        let monitor = register(&svc, &ws, &owner).await;
+        let before = svc
+            .store()
+            .get_pr_monitor(&monitor.monitor_id)
+            .await
+            .unwrap();
+        svc.exhaust_forge_budget().await;
+        forge.take_fetched_numbers();
+        svc.poll_pr_monitors().await;
+        assert!(forge.take_fetched_numbers().is_empty(), "no forge call");
+        assert!(!svc.sweeps_rate_limited().await, "no pause");
+        let after = svc
+            .store()
+            .get_pr_monitor(&monitor.monitor_id)
+            .await
+            .unwrap();
+        assert_eq!(after.last_error, None, "no failure recorded");
+        assert_eq!(after.last_polled_at, before.last_polled_at, "not a poll");
+        assert_eq!(after.updated_at, before.updated_at);
     }
 
     async fn committed_monitor_tail(terminal: bool, closing_manager: bool) {
@@ -12568,10 +12740,7 @@ mod tests {
         // rate-limited sweep, and the on-demand reads below do not consult it.
         forge.edit(|s| s.rate_limit_get_pr = true);
         svc.poll_pr_monitors().await;
-        assert!(
-            svc.sweep_rate_limit.paused_remaining().is_some(),
-            "the sweep is paused"
-        );
+        assert!(svc.sweeps_rate_limited().await, "the sweep is paused");
         forge.edit(|s| s.rate_limit_get_pr = false);
         forge.take_fetched_numbers();
 
@@ -12610,10 +12779,7 @@ mod tests {
                 "monitored kept"
             );
         }
-        assert!(
-            svc.sweep_rate_limit.paused_remaining().is_some(),
-            "no sweep ran meanwhile"
-        );
+        assert!(svc.sweeps_rate_limited().await, "no sweep ran meanwhile");
 
         // Idle expiry on the write path: age everything past the idle
         // window; the next write drops every unmonitored entry but its own
@@ -13493,13 +13659,13 @@ mod tests {
         assert_eq!(stamp(monitor.monitor_id.clone()).await, fresh);
 
         polled_ago_all(&svc, 120).await;
-        svc.sweep_rate_limit
-            .pause_for(std::time::Duration::from_secs(3600), false);
+        svc.pause_forge_budget_for(std::time::Duration::from_secs(3600), false)
+            .await;
         let paused = stamp(monitor.monitor_id.clone()).await;
         svc.nudge_workspace_pr_monitors(&ws, 60).await;
         assert!(forge.take_fetched_numbers().is_empty(), "rate-limit pause");
         assert_eq!(stamp(monitor.monitor_id.clone()).await, paused);
-        svc.sweep_rate_limit.lift();
+        svc.expire_forge_pause().await;
 
         let other_before = stamp(other.monitor_id.clone()).await;
         svc.nudge_workspace_pr_monitors(&ws, 60).await;
@@ -14103,9 +14269,10 @@ mod tests {
 
     /// The `lastError` every active monitor carries while the global
     /// rate-limit pause is active, naming the gate's wall-clock deadline.
-    fn expected_pause_error(svc: &Services) -> String {
+    async fn expected_pause_error(svc: &Services) -> String {
         let until = svc
             .sweep_rate_limit_paused_until()
+            .await
             .expect("the gate is paused");
         assert!(
             parse_iso(&until).is_some(),
@@ -14120,7 +14287,7 @@ mod tests {
     /// text simply ages past `now`, which is all the store's write-back
     /// floor looks at when deciding whether an annotation still stands.
     async fn elapse_pause(svc: &Services) {
-        svc.sweep_rate_limit.lift();
+        svc.expire_forge_pause().await;
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -14188,11 +14355,8 @@ mod tests {
             vec![1],
             "the sweep stops at the rate-limited PR"
         );
-        assert!(
-            svc.sweep_rate_limit.paused_remaining().is_some(),
-            "the global gate is paused"
-        );
-        let pause_error = expected_pause_error(&svc);
+        assert!(svc.sweeps_rate_limited().await, "the global gate is paused");
+        let pause_error = expected_pause_error(&svc).await;
         let mut paused_rows = Vec::new();
         for id in &ids[..2] {
             let paused = row(&svc, id).await;
@@ -14283,11 +14447,11 @@ mod tests {
         );
         assert_eq!(probes(), 1, "opening the pause reads the reset once");
         assert!(
-            svc.sweeps_rate_limited(),
+            svc.sweeps_rate_limited().await,
             "the fetch opened the shared pause"
         );
         assert!(requirements.is_none(), "no checklist to return");
-        let pause_error = expected_pause_error(&svc);
+        let pause_error = expected_pause_error(&svc).await;
         assert_eq!(m.state, PrMonitorState::Active);
         assert_eq!(m.last_snapshot, None);
         assert_eq!(m.baseline_snapshot, None);
@@ -14322,7 +14486,7 @@ mod tests {
 
         // The MCP payload: `requirements: null`, `pausedUntil` on the
         // payload and the row, the same monitor.
-        let until = svc.sweep_rate_limit_paused_until().unwrap();
+        let until = svc.sweep_rate_limit_paused_until().await.unwrap();
         let payload = svc
             .pr_monitor_start_op(&ws, &owner, 42, Some("o/r".into()))
             .await
@@ -14368,110 +14532,135 @@ mod tests {
         );
     }
 
-    /// A deferred fresh registration's insert runs under the gate's
-    /// reconcile section ([`crate::rate_limit::RateLimitGate::reconcile`])
-    /// and stamps the gate's LIVE state: the insert waits for a held
-    /// section, and a lift that lands first leaves the new row without the
-    /// pause it read before the lock — otherwise the lift's clear (scoped to
-    /// rows that exist) would miss the row and it would carry a released
-    /// pause until its old deadline, since successful polls keep an
-    /// annotation whose deadline has not passed.
+    /// A deferred registration is born with the live pause read from the
+    /// budget row. A lift landing after that read (on any process) clears
+    /// the rows that exist, which misses the new row; the write is followed
+    /// by a clear under the budget row's lock once no pause is in force, so
+    /// no row keeps a released pause until its old deadline (successful
+    /// polls keep an annotation whose deadline has not passed).
     #[tokio::test]
-    async fn a_deferred_registration_inserts_under_the_gate_and_stamps_its_live_state() {
-        // The deferral is decided by the registration's one quota probe;
-        // once that probe is counted, the next await is the gate section.
-        async fn probed(forge: &StubForge, n: usize) {
-            let deadline = std::time::Instant::now()
-                + intentd_test_support::test_timeout(std::time::Duration::from_secs(10));
-            while forge.sub_fetches("rate_limit_status") < n {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "timed out waiting for probe {n}"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-            }
-            for _ in 0..16 {
-                tokio::task::yield_now().await;
-            }
-        }
+    async fn a_deferred_registration_stamps_the_live_pause_and_reconciles_a_lift() {
         let (_db, _root, svc, forge, ws, owner) = setup().await;
         forge.edit(|s| s.rate_limit_get_pr = true);
         svc.pr_monitor_register(&ws, &owner, "o", "r", 42)
             .await
             .expect("the first registration opens the pause");
-        assert!(svc.sweeps_rate_limited());
-        assert_eq!(forge.sub_fetches("rate_limit_status"), 1);
-        assert_eq!(forge.take_fetched_numbers(), vec![42]);
-        let pause_error = expected_pause_error(&svc);
-        let active = |svc: &Services| {
-            let (svc, owner) = (svc.clone(), owner.clone());
-            async move { svc.pr_monitors_for_agent(&owner).await.unwrap().len() }
-        };
-
-        // Held section: the deferral is decided (one probe, no fetch) but
-        // the row does not land until the section is released.
-        let held = svc.sweep_rate_limit.reconcile().await;
-        let register = tokio::spawn({
-            let (svc, ws, owner) = (svc.clone(), ws.clone(), owner.clone());
-            async move { svc.pr_monitor_register(&ws, &owner, "o", "r", 43).await }
-        });
-        probed(&forge, 2).await;
-        assert!(!register.is_finished(), "the insert waits for the section");
-        assert_eq!(active(&svc).await, 1, "no row landed under a held section");
-        drop(held);
-        let (m, requirements) = register.await.unwrap().expect("register 43");
-        assert!(requirements.is_none());
+        assert!(svc.sweeps_rate_limited().await);
+        let pause_error = expected_pause_error(&svc).await;
+        forge.take_fetched_numbers();
+        let (m, requirements) = svc
+            .pr_monitor_register(&ws, &owner, "o", "r", 43)
+            .await
+            .expect("register 43");
+        assert!(requirements.is_none(), "deferred");
         assert!(forge.take_fetched_numbers().is_empty(), "no PR fetch");
         assert_eq!(m.last_polled_at, None);
         assert_eq!(m.last_error.as_deref(), Some(pause_error.as_str()));
-        assert_eq!(active(&svc).await, 2);
 
-        // A lift landing inside the window between the deferral decision and
-        // the insert: the row is born without the released pause, and the
-        // wire payload says so consistently — `requirements: null` (the
-        // fetch WAS deferred) with no `pausedUntil` and no `lastError`.
-        let held = svc.sweep_rate_limit.reconcile().await;
-        let register = tokio::spawn({
-            let (svc, ws, owner) = (svc.clone(), ws.clone(), owner.clone());
-            async move {
-                svc.pr_monitor_start_op(&ws, &owner, 44, Some("o/r".into()))
-                    .await
-            }
-        });
-        probed(&forge, 3).await;
-        assert!(!register.is_finished(), "the insert waits for the section");
-        assert!(svc.sweep_rate_limit.lift(), "lifted under the held section");
-        drop(held);
-        let payload = register.await.unwrap().expect("register 44");
-        assert_eq!(payload["ok"], json!(true), "{payload}");
-        assert!(
-            payload["requirements"].is_null(),
-            "the deferral decision stands: {payload}"
-        );
-        assert!(payload.get("pausedUntil").is_none(), "{payload}");
-        assert!(payload["monitor"].get("pausedUntil").is_none(), "{payload}");
-        assert!(
-            payload["monitor"].get("lastError").is_none(),
-            "no stamp for a pause the gate released: {payload}"
-        );
-        assert!(
-            payload["monitor"].get("lastPolledAt").is_none(),
-            "{payload}"
-        );
-        assert!(
-            payload["monitor"].get("lastSnapshot").is_none(),
-            "{payload}"
-        );
-        let row = svc
+        // The race's outcome: the pause lifted (its clear ran), and a row
+        // written from the earlier read still names it.
+        let until = svc
             .store()
-            .find_active_pr_monitor(&owner, "o", "r", 44)
+            .forge_budget_status(&svc.sweep_forge_key())
             .await
             .unwrap()
-            .expect("persisted");
-        assert_eq!(row.last_error, None);
-        assert_eq!(row.last_polled_at, None, "still due on the first sweep");
-        assert_eq!(row.last_snapshot, None);
-        assert_eq!(active(&svc).await, 3);
+            .unwrap()
+            .paused_until_ms
+            .unwrap();
+        assert!(svc
+            .store()
+            .lift_forge_budget_pause(&svc.sweep_forge_key(), until)
+            .await
+            .unwrap());
+        svc.store()
+            .annotate_active_pr_monitors_pause(&pause_error)
+            .await
+            .unwrap();
+        svc.reconcile_pause_after_monitor_write().await;
+        assert_eq!(
+            svc.store()
+                .get_pr_monitor(&m.monitor_id)
+                .await
+                .unwrap()
+                .last_error,
+            None,
+            "no row keeps the released pause"
+        );
+
+        // While a pause is in force the stamp stays.
+        svc.pause_forge_budget_for(Duration::from_secs(300), true)
+            .await;
+        let pause_error = expected_pause_error(&svc).await;
+        svc.reconcile_pause_after_monitor_write().await;
+        assert_eq!(
+            svc.store()
+                .get_pr_monitor(&m.monitor_id)
+                .await
+                .unwrap()
+                .last_error,
+            Some(pause_error)
+        );
+    }
+
+    /// A deferred registration reads pause T1; before its insert T1 is
+    /// lifted and a SHORTER T2 opens, so both bulk stamps miss the row and
+    /// it lands naming T1. The reconcile after the write replaces T1 with
+    /// T2, so T2's lift (which spares later deadlines) clears it.
+    #[tokio::test]
+    async fn a_registration_racing_a_lift_and_a_shorter_pause_takes_the_new_deadline() {
+        let (_db, _root, svc, forge, ws, owner) = setup().await;
+        let key = svc.sweep_forge_key();
+        let error_of = |svc: &Services, id: PrMonitorId| {
+            let svc = svc.clone();
+            async move { svc.store().get_pr_monitor(&id).await.unwrap().last_error }
+        };
+        let (m, _) = svc
+            .pr_monitor_register(&ws, &owner, "o", "r", 42)
+            .await
+            .expect("register");
+        forge.take_fetched_numbers();
+        let paused_until = |svc: &Services| {
+            let svc = svc.clone();
+            let key = key.clone();
+            async move {
+                svc.store()
+                    .forge_budget_status(&key)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .paused_until_ms
+                    .unwrap()
+            }
+        };
+        svc.pause_forge_budget_for(Duration::from_secs(1800), true)
+            .await;
+        let t1 = paused_until(&svc).await;
+        let stale = expected_pause_error(&svc).await;
+        assert!(svc.store().lift_forge_budget_pause(&key, t1).await.unwrap());
+        svc.pause_forge_budget_for(Duration::from_secs(300), true)
+            .await;
+        let t2 = paused_until(&svc).await;
+        assert!(t2 < t1, "the replacement pause is shorter");
+        let current = expected_pause_error(&svc).await;
+        // The registration's write, carrying the deadline it read first.
+        svc.store()
+            .annotate_active_pr_monitors_pause(&stale)
+            .await
+            .unwrap();
+        assert_eq!(error_of(&svc, m.monitor_id.clone()).await, Some(stale));
+
+        svc.reconcile_pause_after_monitor_write().await;
+        assert_eq!(
+            error_of(&svc, m.monitor_id.clone()).await,
+            Some(current),
+            "the row names the pause in force"
+        );
+        assert!(svc.store().lift_forge_budget_pause(&key, t2).await.unwrap());
+        assert_eq!(
+            error_of(&svc, m.monitor_id.clone()).await,
+            None,
+            "the replacement's lift clears it"
+        );
     }
 
     /// The first post-pause poll of a baseline-less monitor adopts the PR's
@@ -14537,8 +14726,8 @@ mod tests {
     /// stamp is the sibling's, landed right behind its transition under
     /// the reconcile lock — and composes with it once it lands.
     #[tokio::test]
-    async fn a_gate_paused_mid_sweep_by_a_sibling_stops_the_remaining_fetches() {
-        let (_db, _root, svc, forge, ws, owner) = setup().await;
+    async fn a_pause_opened_mid_sweep_by_another_process_stops_the_remaining_fetches() {
+        let (db, _root, svc, forge, ws, owner) = setup().await;
         let svc = svc
             .with_pr_monitor_poll_seconds(30)
             .with_pr_monitor_hourly_request_budget(1500);
@@ -14560,11 +14749,15 @@ mod tests {
         };
         forge.take_fetched_numbers();
 
-        // The first PR's fetch succeeds, but a sibling sweep pauses the
-        // shared gate while it is in flight.
-        let gate = Arc::clone(&svc.sweep_rate_limit);
+        // The first PR's fetch succeeds, but another process pauses the
+        // shared budget while it is in flight.
+        let (db, key) = (db.path.clone(), svc.sweep_forge_key());
         forge.set_on_get_pr(Some(Box::new(move |_| {
-            gate.pause_for(Duration::from_secs(300), true);
+            crate::forge_budget::edit_forge_budget_from_another_process(
+                &db,
+                &key,
+                crate::forge_budget::OtherProcessBudgetEdit::Pause(Duration::from_secs(300)),
+            );
         })));
         forge.edit(|s| s.conversation_comments = 7);
         svc.poll_due_pr_monitors().await;
@@ -14580,27 +14773,20 @@ mod tests {
             first.last_polled_at, before[0].last_polled_at,
             "the PR fetched before the pause completes its poll"
         );
-        assert_eq!(
-            first.last_error, None,
-            "a poll landing on a row the sibling's stamp has not reached introduces no annotation"
-        );
+        // The other process's pause stamped every active row in its own
+        // write, the one polled meanwhile included: its write-back keeps the
+        // row's unexpired annotation.
+        let pause_error = expected_pause_error(&svc).await;
+        assert_eq!(first.last_error.as_deref(), Some(pause_error.as_str()));
         for (id, previous) in ids[1..].iter().zip(&before[1..]) {
+            let mut expected = previous.clone();
+            expected.last_error = Some(pause_error.clone());
             assert_eq!(
-                &svc.store().get_pr_monitor(id).await.unwrap(),
-                previous,
-                "PRs not reached before the pause keep their previous row"
+                svc.store().get_pr_monitor(id).await.unwrap(),
+                expected,
+                "PRs not reached before the pause keep their row, stamped"
             );
         }
-        // The sibling's stamp lands: every active row, the polled one
-        // included, names the deadline.
-        let pause_error = expected_pause_error(&svc);
-        assert_eq!(
-            svc.store()
-                .annotate_active_pr_monitors_pause(&pause_error)
-                .await
-                .unwrap(),
-            3
-        );
         assert_eq!(
             svc.store()
                 .get_pr_monitor(&ids[0])
@@ -14662,10 +14848,10 @@ mod tests {
                 "{rate_limit_read}: the sweep stops at the rate-limited PR"
             );
             assert!(
-                svc.sweep_rate_limit.paused_remaining().is_some(),
+                svc.sweeps_rate_limited().await,
                 "{rate_limit_read}: the global gate is paused"
             );
-            let pause_error = expected_pause_error(&svc);
+            let pause_error = expected_pause_error(&svc).await;
             let paused = svc.store().get_pr_monitor(&ids[0]).await.unwrap();
             assert_eq!(
                 paused.last_error.as_deref(),
@@ -14744,9 +14930,9 @@ mod tests {
             .await
             .unwrap();
         forge.edit(|s| s.rate_limit_get_pr = true);
-        svc.refresh_all_workspace_prs(0).await;
+        svc.refresh_all_workspace_prs().await;
         assert!(
-            svc.sweep_rate_limit.paused_remaining().is_some(),
+            svc.sweeps_rate_limited().await,
             "the PR-refresh sweep opened the global pause"
         );
         assert_eq!(
@@ -14755,8 +14941,8 @@ mod tests {
             "no monitor fetch was involved"
         );
 
-        let pause_error = expected_pause_error(&svc);
-        let paused_until = svc.sweep_rate_limit_paused_until().unwrap();
+        let pause_error = expected_pause_error(&svc).await;
+        let paused_until = svc.sweep_rate_limit_paused_until().await.unwrap();
         for (monitor, polled) in [
             (&first, "2020-01-01T00:00:01Z"),
             (&second, "2020-01-01T00:00:02Z"),
@@ -14858,9 +15044,9 @@ mod tests {
         svc.poll_due_pr_monitors().await;
         forge.set_on_get_pr(None);
         assert_eq!(forge.take_fetched_numbers(), vec![1, 2]);
-        assert!(svc.sweep_rate_limit.paused_remaining().is_some());
+        assert!(svc.sweeps_rate_limited().await);
 
-        let pause_error = expected_pause_error(&svc);
+        let pause_error = expected_pause_error(&svc).await;
         let failed = svc.store().get_pr_monitor(&first.monitor_id).await.unwrap();
         let annotated = failed.last_error.clone().expect("PR 1 recorded its error");
         let genuine = annotated
@@ -14955,8 +15141,8 @@ mod tests {
         // stamped on the row without moving its guard token.
         svc.pause_sweeps_for_rate_limit(&sc, "API rate limit exceeded")
             .await;
-        let pause_error = expected_pause_error(&svc);
-        let paused_until = svc.sweep_rate_limit_paused_until().unwrap();
+        let pause_error = expected_pause_error(&svc).await;
+        let paused_until = svc.sweep_rate_limit_paused_until().await.unwrap();
         let stamped = svc
             .store()
             .get_pr_monitor(&monitor.monitor_id)
@@ -15052,7 +15238,7 @@ mod tests {
         // open (the capture is `None`), the row carries the fresh stamp.
         let t1 = pause_at(600);
         let in_flight = read(&svc).await;
-        assert!(svc.sweep_rate_limit_paused_until().is_none());
+        assert!(svc.sweep_rate_limit_paused_until().await.is_none());
         forge.edit(|s| s.conversation_comments = 3);
         let shared = fetch_shared_snapshot(sc.as_ref(), &monitor.repo(), 1)
             .await
@@ -15083,9 +15269,9 @@ mod tests {
 
         // Schedule 2 — the pause EXTENDS after the gate read: the gate says
         // T1 (the capture composes T1), the row already names T2.
-        svc.sweep_rate_limit
-            .pause_for(Duration::from_secs(600), true);
-        let gate_t1 = expected_pause_error(&svc);
+        svc.pause_forge_budget_for(Duration::from_secs(600), true)
+            .await;
+        let gate_t1 = expected_pause_error(&svc).await;
         assert!(gate_t1 >= t1, "{gate_t1} >= {t1}");
         let t2 = pause_at(1800);
         assert!(t2 > gate_t1, "{t2} > {gate_t1}");
@@ -15171,8 +15357,8 @@ mod tests {
         // The window opens at T1.
         forge.edit(|s| s.rate_limit_reset_at = Some(now_unix + 600));
         svc.pause_sweeps_for_rate_limit(&sc, "quota").await;
-        let t1 = svc.sweep_rate_limit_paused_until().unwrap();
-        let pause_t1 = expected_pause_error(&svc);
+        let t1 = svc.sweep_rate_limit_paused_until().await.unwrap();
+        let pause_t1 = expected_pause_error(&svc).await;
         assert_eq!(
             errors(&svc, ids.0, ids.1).await,
             (
@@ -15185,9 +15371,9 @@ mod tests {
         // re-annotated with T2, the genuine error still in front.
         forge.edit(|s| s.rate_limit_reset_at = Some(now_unix + 1800));
         svc.pause_sweeps_for_rate_limit(&sc, "quota").await;
-        let t2 = svc.sweep_rate_limit_paused_until().unwrap();
+        let t2 = svc.sweep_rate_limit_paused_until().await.unwrap();
         assert!(t2 > t1, "{t2} > {t1}");
-        let pause_t2 = expected_pause_error(&svc);
+        let pause_t2 = expected_pause_error(&svc).await;
         assert_eq!(
             errors(&svc, ids.0, ids.1).await,
             (
@@ -15209,7 +15395,7 @@ mod tests {
         // An earlier reset does not move the deadline: nothing is re-stamped.
         forge.edit(|s| s.rate_limit_reset_at = Some(now_unix + 300));
         svc.pause_sweeps_for_rate_limit(&sc, "quota").await;
-        assert_eq!(svc.sweep_rate_limit_paused_until().unwrap(), t2);
+        assert_eq!(svc.sweep_rate_limit_paused_until().await.unwrap(), t2);
         assert_eq!(
             errors(&svc, ids.0, ids.1).await,
             (Some(format!("forge down; {pause_t2}")), Some(pause_t2))
@@ -15275,7 +15461,7 @@ mod tests {
             .expect("later success resumes previews");
         assert!(fetched);
         assert!(
-            svc.sweeps_rate_limited(),
+            svc.sweeps_rate_limited().await,
             "one-shot success does not lift the background gate"
         );
         assert_eq!(forge.take_fetched_numbers(), vec![43]);
@@ -15296,13 +15482,13 @@ mod tests {
         });
         svc.pause_sweeps_for_rate_limit(&sc, "API rate limit exceeded")
             .await;
-        let until = svc.sweep_rate_limit_paused_until();
+        let until = svc.sweep_rate_limit_paused_until().await;
         for _ in 0..2 {
             assert!(svc.maybe_lift_rate_limit_pause(&sc).await.is_none());
-            assert_eq!(svc.sweep_rate_limit_paused_until(), until);
+            assert_eq!(svc.sweep_rate_limit_paused_until().await, until);
         }
         assert!(
-            svc.sweep_rate_limit.paused_remaining().unwrap()
+            svc.sweep_rate_limit_remaining().await.unwrap()
                 <= crate::rate_limit::RATE_LIMIT_FALLBACK_PAUSE
         );
     }
@@ -15337,20 +15523,20 @@ mod tests {
             svc.maybe_lift_rate_limit_pause(&sc).await.is_none(),
             "respect the probe interval"
         );
-        svc.sweep_rate_limit.expire_probe().await;
+        svc.expire_forge_probe().await;
         assert!(
             svc.maybe_lift_rate_limit_pause(&sc).await.is_some(),
             "a later healthy probe lifts"
         );
         assert_eq!(forge.sub_fetches("rate_limit_status"), 2);
-        assert!(!svc.sweeps_rate_limited());
+        assert!(!svc.sweeps_rate_limited().await);
 
         // A cached healthy cadence result cannot lift a NEW rejection.
         svc.pause_sweeps_for_rate_limit(&sc, "secondary rate limit")
             .await;
         assert!(svc.maybe_lift_rate_limit_pause(&sc).await.is_none());
         assert_eq!(forge.sub_fetches("rate_limit_status"), 2);
-        assert!(svc.sweeps_rate_limited());
+        assert!(svc.sweeps_rate_limited().await);
     }
 
     #[tokio::test]
@@ -15367,7 +15553,7 @@ mod tests {
             assert!(svc.pr_monitor_quota_window(&sc, None).await.is_none());
         }
         assert_eq!(forge.sub_fetches("rate_limit_status"), 1);
-        svc.sweep_rate_limit.expire_probe().await;
+        svc.expire_forge_probe().await;
         assert!(svc.maybe_lift_rate_limit_pause(&sc).await.is_none());
         assert_eq!(forge.sub_fetches("rate_limit_status"), 2);
     }
@@ -15382,27 +15568,44 @@ mod tests {
             s.rate_limit_remaining = Some(5_000);
             s.rate_limit_limit = Some(5_000);
         });
-        svc.sweep_rate_limit
-            .pause_for(Duration::from_secs(300), true);
+        svc.pause_forge_budget_for(Duration::from_secs(300), true)
+            .await;
 
         // Start a recovery probe, then cancel its caller while the network
         // read is pending, as a workspace API evaluation timeout can do.
-        let mut request = Box::pin(svc.maybe_lift_rate_limit_pause(&sc));
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(std::future::Future::poll(request.as_mut(), &mut context).is_pending());
+        // The lift reads the budget row first, so drive it until the probe
+        // is in flight.
+        let request = tokio::spawn({
+            let (svc, sc) = (svc.clone(), sc.clone());
+            async move { svc.maybe_lift_rate_limit_pause(&sc).await }
+        });
+        let deadline =
+            std::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
+        while forge.sub_fetches("rate_limit_status") < 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the probe never started"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(!request.is_finished());
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
         assert_eq!(forge.sub_fetches("rate_limit_status"), 1);
-        drop(request);
 
         forge.edit(|s| s.hang_rate_limit_status = false);
         for _ in 0..3 {
             assert!(svc.maybe_lift_rate_limit_pause(&sc).await.is_none());
         }
-        assert!(svc.sweeps_rate_limited(), "cancellation is not recovery");
+        assert!(
+            svc.sweeps_rate_limited().await,
+            "cancellation is not recovery"
+        );
         assert_eq!(forge.sub_fetches("rate_limit_status"), 1);
 
-        svc.sweep_rate_limit.expire_probe().await;
+        svc.expire_forge_probe().await;
         assert!(svc.maybe_lift_rate_limit_pause(&sc).await.is_some());
-        assert!(!svc.sweeps_rate_limited());
+        assert!(!svc.sweeps_rate_limited().await);
         svc.pr_monitor_quota_window(&sc, None).await;
         assert_eq!(
             forge.sub_fetches("rate_limit_status"),
@@ -15460,10 +15663,10 @@ mod tests {
         });
         svc.poll_due_pr_monitors().await;
         assert_eq!(forge.take_fetched_numbers(), vec![1]);
-        assert!(svc.sweeps_rate_limited(), "the gate is paused");
+        assert!(svc.sweeps_rate_limited().await, "the gate is paused");
         assert_eq!(probes(), 2);
-        let pause_error = expected_pause_error(&svc);
-        let deadline = svc.sweep_rate_limit_paused_until().unwrap();
+        let pause_error = expected_pause_error(&svc).await;
+        let deadline = svc.sweep_rate_limit_paused_until().await.unwrap();
         assert_eq!(
             errors(&svc, &ids).await,
             vec![Some(pause_error.clone()); 3],
@@ -15476,14 +15679,14 @@ mod tests {
         svc.poll_due_pr_monitors().await;
         assert_eq!(probes(), 3, "a paused tick spends exactly one probe");
         assert!(forge.take_fetched_numbers().is_empty());
-        assert_eq!(svc.sweep_rate_limit_paused_until().unwrap(), deadline);
+        assert_eq!(svc.sweep_rate_limit_paused_until().await.unwrap(), deadline);
 
         // The probe itself failing: deadline kept, no fetch.
         forge.edit(|s| s.fail_rate_limit_status = true);
         svc.poll_due_pr_monitors().await;
         assert_eq!(probes(), 4);
         assert!(forge.take_fetched_numbers().is_empty());
-        assert!(svc.sweeps_rate_limited());
+        assert!(svc.sweeps_rate_limited().await);
 
         // Quota reported but below the floor (499 < max(500, 10% of 5000)).
         forge.edit(|s| {
@@ -15494,7 +15697,7 @@ mod tests {
         svc.poll_due_pr_monitors().await;
         assert_eq!(probes(), 5);
         assert!(forge.take_fetched_numbers().is_empty());
-        assert_eq!(svc.sweep_rate_limit_paused_until().unwrap(), deadline);
+        assert_eq!(svc.sweep_rate_limit_paused_until().await.unwrap(), deadline);
         assert_eq!(
             errors(&svc, &ids).await,
             vec![Some(pause_error.clone()); 3],
@@ -15508,7 +15711,7 @@ mod tests {
         svc.poll_pr_monitors().await;
         assert_eq!(probes(), 6);
         assert!(
-            svc.sweep_rate_limit_paused_until().is_none(),
+            svc.sweep_rate_limit_paused_until().await.is_none(),
             "the pause lifted before its deadline"
         );
         let mut fetched = forge.take_fetched_numbers();
@@ -15643,12 +15846,15 @@ mod tests {
         let sc: Arc<dyn SourceControl> = Arc::new(forge.clone());
         forge.edit(|s| s.rate_limit_reset_at = Some(now_unix + 3600));
         svc.pause_sweeps_for_rate_limit(&sc, "quota").await;
-        assert!(svc.sweeps_rate_limited());
+        assert!(svc.sweeps_rate_limited().await);
         assert_eq!(probes(), 8, "the trigger reads the reset");
         forge.edit(|s| s.rate_limit_remaining = Some(5_000));
         stale().await;
         svc.poll_due_pr_monitors().await;
-        assert!(svc.sweep_rate_limit_paused_until().is_none(), "lifted");
+        assert!(
+            svc.sweep_rate_limit_paused_until().await.is_none(),
+            "lifted"
+        );
         assert_eq!(probes(), 9, "the lift's probe is reused for the cadence");
         assert_eq!(forge.take_fetched_numbers().len(), 3);
     }
@@ -15832,7 +16038,7 @@ mod tests {
             .as_secs();
         forge.edit(|s| s.rate_limit_reset_at = Some(now_unix + 3600));
         svc.pause_sweeps_for_rate_limit(&sc, "quota").await;
-        let pause_error = expected_pause_error(&svc);
+        let pause_error = expected_pause_error(&svc).await;
         let stamped = svc.store().get_pr_monitor(&fresh.monitor_id).await.unwrap();
         assert_eq!(stamped.last_error.as_deref(), Some(pause_error.as_str()));
         forge.take_fetched_numbers();
@@ -15844,7 +16050,7 @@ mod tests {
             s.rate_limit_limit = Some(5_000);
         });
         svc.poll_due_pr_monitors().await;
-        assert!(svc.sweep_rate_limit_paused_until().is_none());
+        assert!(svc.sweep_rate_limit_paused_until().await.is_none());
         assert!(forge.take_fetched_numbers().is_empty(), "nothing was due");
         let cleared = svc.store().get_pr_monitor(&fresh.monitor_id).await.unwrap();
         assert_eq!(cleared.last_error, None);
@@ -15928,7 +16134,7 @@ mod tests {
         );
 
         // The new process boots with an open gate.
-        assert!(svc.sweep_rate_limit_paused_until().is_none());
+        assert!(svc.sweep_rate_limit_paused_until().await.is_none());
         assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 2);
         assert_eq!(
             errors(&svc).await,
@@ -15947,7 +16153,7 @@ mod tests {
         let sc: Arc<dyn SourceControl> = Arc::new(forge.clone());
         forge.edit(|s| s.rate_limit_reset_at = Some(now_unix.cast_unsigned() + 3600));
         svc.pause_sweeps_for_rate_limit(&sc, "quota").await;
-        let pause_error = expected_pause_error(&svc);
+        let pause_error = expected_pause_error(&svc).await;
         assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 2);
         assert_eq!(
             errors(&svc).await,
@@ -15983,7 +16189,7 @@ mod tests {
             .as_secs();
         forge.edit(|s| s.rate_limit_reset_at = Some(now_unix + 3600));
         svc.pause_sweeps_for_rate_limit(&sc, "quota").await;
-        let pause_error = expected_pause_error(&svc);
+        let pause_error = expected_pause_error(&svc).await;
         let read = |svc: &Services| {
             let store = svc.store().clone();
             let id = monitor.monitor_id.clone();
@@ -16008,7 +16214,7 @@ mod tests {
             1
         );
         assert!(
-            svc.sweeps_rate_limited(),
+            svc.sweeps_rate_limited().await,
             "the capture reads the gate closed"
         );
         svc.poll_one_pr_monitor(&in_flight, &shared, None)
@@ -16026,9 +16232,9 @@ mod tests {
         svc.record_pr_monitor_error(&landed, "forge down").await;
         assert_eq!(read(&svc).await.last_error.as_deref(), Some("forge down"));
 
-        // The gate is open (the lift the clear belonged to); the next sweep
+        // The pause is open (the lift the clear belonged to); the next sweep
         // finds nothing to clear and reports no pause.
-        assert!(svc.sweep_rate_limit.lift());
+        svc.expire_forge_pause().await;
         svc.poll_pr_monitors().await;
         assert_eq!(read(&svc).await.last_error, None);
         let listed = svc.pr_monitor_list_op(&ws, Some(&owner)).await.unwrap();
@@ -16037,22 +16243,14 @@ mod tests {
         assert!(row.get("lastError").is_none(), "{row}");
     }
 
-    /// intent-hq/intentd#1945 (review r4033765051): a gate transition and
-    /// the statement reconciling the rows to it are one critical section
-    /// ([`crate::rate_limit::RateLimitGate::reconcile`]). A trigger's
-    /// pause + stamp, a lift's lift + clear, and boot's check + clear each
-    /// wait for a held section as a whole — the gate does not move and no
-    /// row changes until it is released — so a lift's clear can no longer
-    /// land between a fresh trigger's transition and its stamp (nor the
-    /// reverse), the schedule in which the delayed clear erased the new
-    /// pause while the gate held it.
+    /// intent-hq/intentd#1945: the PR monitor rows follow the pause on the
+    /// budget row — a trigger's pause stamps them, a lift clears them, and
+    /// boot clears them only while no pause is in force — each in the write
+    /// that moves the pause (`Store::pause_forge_budget`,
+    /// `Store::lift_forge_budget_pause`), so no other process's transition
+    /// can land between a transition and its annotation write.
     #[tokio::test]
-    async fn gate_transitions_and_their_reconciliation_serialize_on_the_gate() {
-        async fn settle() {
-            for _ in 0..16 {
-                tokio::task::yield_now().await;
-            }
-        }
+    async fn pause_transitions_carry_their_annotation_write() {
         let (_db, _root, svc, forge, ws, owner) = setup().await;
         let (monitor, _) = svc
             .pr_monitor_register(&ws, &owner, "o", "r", 1)
@@ -16070,45 +16268,27 @@ mod tests {
             async move { store.get_pr_monitor(&id).await.unwrap().last_error }
         };
 
-        // A trigger: neither the gate nor the row moves while the section
-        // is held; both move once it is released.
-        let held = svc.sweep_rate_limit.reconcile().await;
-        let trigger = tokio::spawn({
-            let (svc, sc) = (svc.clone(), sc.clone());
-            async move { svc.pause_sweeps_for_rate_limit(&sc, "quota").await }
-        });
-        settle().await;
-        assert!(!trigger.is_finished(), "the trigger waits for the section");
-        assert!(
-            svc.sweep_rate_limit_paused_until().is_none(),
-            "the gate does not move under a held section"
-        );
-        assert_eq!(last_error(&svc).await, None, "nor is a stamp landed");
-        drop(held);
-        trigger.await.unwrap();
-        let pause_error = expected_pause_error(&svc);
+        svc.pause_sweeps_for_rate_limit(&sc, "quota").await;
+        let pause_error = expected_pause_error(&svc).await;
         assert_eq!(last_error(&svc).await, Some(pause_error.clone()));
 
-        // A lift: the probe runs, then the lift + clear wait for the section.
+        // Boot while the pause is in force keeps the stamp.
+        assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 1);
+        assert_eq!(last_error(&svc).await, Some(pause_error.clone()));
+
         forge.edit(|s| {
             s.rate_limit_remaining = Some(5_000);
             s.rate_limit_limit = Some(5_000);
         });
-        let held = svc.sweep_rate_limit.reconcile().await;
-        let lift = tokio::spawn({
-            let (svc, sc) = (svc.clone(), sc.clone());
-            async move { svc.maybe_lift_rate_limit_pause(&sc).await }
-        });
-        settle().await;
-        assert!(!lift.is_finished(), "the lift waits for the section");
-        assert!(svc.sweeps_rate_limited(), "the gate stays closed");
-        assert_eq!(last_error(&svc).await, Some(pause_error.clone()));
-        drop(held);
-        assert!(lift.await.unwrap().is_some(), "the pause lifted");
-        assert!(!svc.sweeps_rate_limited());
+        svc.expire_forge_probe().await;
+        assert!(
+            svc.maybe_lift_rate_limit_pause(&sc).await.is_some(),
+            "the pause lifted"
+        );
+        assert!(!svc.sweeps_rate_limited().await);
         assert_eq!(last_error(&svc).await, None);
 
-        // Boot's check + clear wait too.
+        // Boot with no pause in force strips a stale stamp.
         assert_eq!(
             svc.store()
                 .annotate_active_pr_monitors_pause(&pause_error)
@@ -16116,16 +16296,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        let held = svc.sweep_rate_limit.reconcile().await;
-        let boot = tokio::spawn({
-            let svc = svc.clone();
-            async move { svc.rehydrate_pr_monitors().await }
-        });
-        settle().await;
-        assert!(!boot.is_finished(), "rehydration waits for the section");
-        assert_eq!(last_error(&svc).await, Some(pause_error.clone()));
-        drop(held);
-        assert_eq!(boot.await.unwrap().unwrap(), 1);
+        assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 1);
         assert_eq!(last_error(&svc).await, None);
     }
 
@@ -16307,7 +16478,7 @@ mod tests {
         assert!(failed.last_error.is_some(), "error recorded");
         assert_eq!(failed.last_snapshot, baseline, "baseline untouched");
         assert!(
-            svc.sweep_rate_limit.paused_remaining().is_none(),
+            !svc.sweeps_rate_limited().await,
             "an ordinary forge error never pauses the rate-limit gate"
         );
 
@@ -18470,7 +18641,9 @@ mod tests {
     }
 
     /// `workspace.retire` on an Active workspace runs the archive teardown
-    /// first, so every ACTIVE PR monitor is cancelled as on archive.
+    /// first (cancelling every ACTIVE PR monitor as on archive), then deletes
+    /// the retired workspace's finished (`completed` / `cancelled`) monitor
+    /// rows so retired workspaces do not accumulate stale monitor history.
     #[intent_test_macros::daemon_test]
     async fn workspace_retire_from_active_cancels_active_pr_monitors() {
         use intent_core::WorkspaceApi;
@@ -18480,6 +18653,25 @@ mod tests {
             .pr_monitor_register(&ws, &owner, "o", "r", 7)
             .await
             .expect("register");
+        let completed = PrMonitor {
+            monitor_id: PrMonitorId::new(),
+            workspace_id: ws.clone(),
+            agent_id: owner.clone(),
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            pr_number: 8,
+            state: PrMonitorState::Completed,
+            last_snapshot: None,
+            baseline_snapshot: None,
+            pending_changes: Vec::new(),
+            pending_since: None,
+            last_change_at: None,
+            last_polled_at: None,
+            last_error: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        assert!(svc.store().insert_pr_monitor(&completed).await.unwrap());
         assert!(svc.workspace_has_active_pr_monitors(&ws).await);
         // Retire only admits a git worktree checkout: give the row one.
         let scratch = crate::test_support::test_tempdir("intentd-retire-wt-");
@@ -18502,12 +18694,20 @@ mod tests {
             .await
             .expect("retire");
         assert_eq!(retired.status, intent_core::WorkspaceStatus::Retired);
-        let row = svc
+        assert!(matches!(
+            svc.store().get_pr_monitor(&active.monitor_id).await,
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            svc.store().get_pr_monitor(&completed.monitor_id).await,
+            Err(Error::NotFound(_))
+        ));
+        assert!(svc
             .store()
-            .get_pr_monitor(&active.monitor_id)
+            .list_pr_monitors_by_workspace(&ws)
             .await
-            .unwrap();
-        assert_eq!(row.state, PrMonitorState::Cancelled);
+            .unwrap()
+            .is_empty());
         assert!(!svc.workspace_has_active_pr_monitors(&ws).await);
     }
 

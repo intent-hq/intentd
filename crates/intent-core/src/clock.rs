@@ -80,9 +80,38 @@ pub fn iso_plus_ms(iso: &str, ms: u64) -> Option<String> {
     ))
 }
 
+/// `iso` minus `ms` milliseconds, as a fixed-width RFC-3339 string (so it
+/// compares lexicographically with stored event timestamps); `None` when
+/// `iso` is malformed. Backs the completion loop's lag replay window.
+#[must_use]
+pub fn iso_minus_ms(iso: &str, ms: u64) -> Option<String> {
+    let at = parse_iso(iso)?;
+    Some(format_utc_fixed9(
+        at - Duration::milliseconds(ms.cast_signed()),
+    ))
+}
+
 /// UTC timestamp `ms` milliseconds in the future, as an RFC-3339 string. Backs
 /// the delete grace window's `deleteAt` deadline (`now + undoDelayMs`, §5.1).
 #[must_use]
 pub fn iso_ms_from_now(ms: u64) -> String {
     format_utc_fixed9(OffsetDateTime::now_utc() + Duration::milliseconds(ms.cast_signed()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_minus_ms_keeps_the_fixed_width_sortable_format() {
+        assert_eq!(
+            iso_minus_ms("2026-01-01T00:00:10.000000000Z", 30_000).as_deref(),
+            Some("2025-12-31T23:59:40.000000000Z")
+        );
+        assert_eq!(
+            iso_minus_ms("2026-01-01T00:00:00.5Z", 1).as_deref(),
+            Some("2026-01-01T00:00:00.499000000Z")
+        );
+        assert_eq!(iso_minus_ms("not a time", 1), None);
+    }
 }

@@ -1783,10 +1783,14 @@ pub(crate) fn with_cache_expiry(
     provider: Option<&str>,
     model: Option<&str>,
 ) -> ContextUsage {
-    let lifetime = intent_providers::cache_lifetime(provider.unwrap_or_default(), model);
-    let lifetime_ms = u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX);
-    usage.cache_expires_at = intent_core::iso_plus_ms(&usage.updated_at, lifetime_ms);
-    usage.cache_lifetime_ms = Some(lifetime_ms);
+    if let Some(lifetime) = intent_providers::cache_lifetime(provider.unwrap_or_default(), model) {
+        let lifetime_ms = u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX);
+        usage.cache_expires_at = intent_core::iso_plus_ms(&usage.updated_at, lifetime_ms);
+        usage.cache_lifetime_ms = Some(lifetime_ms);
+    } else {
+        usage.cache_expires_at = None;
+        usage.cache_lifetime_ms = None;
+    }
     usage
 }
 
@@ -3671,6 +3675,16 @@ impl Services {
         if reason == InterruptReason::PreemptedByMessage {
             if let Some(by) = interrupted_by {
                 metadata["interruptedBy"] = by.to_json();
+            }
+        }
+        if !live.blocks.is_empty() && reason != InterruptReason::DaemonShutdown {
+            if let Ok(session) = self.store.get_agent_session_summary(agent_id).await {
+                self.rewrite_remote_artifact_links_in_blocks(
+                    &session.workspace_id,
+                    agent_id,
+                    &mut live.blocks,
+                )
+                .await;
             }
         }
         // Prestaged variant (0109, intent-hq/intent#3884 part 2): a flushed
@@ -5707,6 +5721,11 @@ impl Services {
             && !spurious_cancel
             && (!blocks.is_empty() || abnormal_finish_reason.is_some())
         {
+            let mut blocks = blocks;
+            if !blocks.is_empty() {
+                self.rewrite_remote_artifact_links_in_blocks(workspace_id, agent_id, &mut blocks)
+                    .await;
+            }
             let ended_at = now_iso();
             let mut row_metadata = turn_timing_metadata(&turn_started_at, &ended_at);
             if let Some(reason) = &abnormal_finish_reason {
@@ -6988,6 +7007,9 @@ impl Services {
         let empty_response = harness_wake_response_is_empty(&blocks);
         let mut message_persisted = false;
         if !blocks.is_empty() {
+            let mut blocks = blocks;
+            self.rewrite_remote_artifact_links_in_blocks(workspace_id, agent_id, &mut blocks)
+                .await;
             // Prestaged variant (0109, intent-hq/intent#3884 part 2): wake
             // turns route through the same `route_notification` prestage as
             // prompt turns, so the append adopts any mid-turn staged rows.

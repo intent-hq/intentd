@@ -12,9 +12,10 @@
 
 use intent_core::node_link::{
     FinalPush, LeaseBinding, LinkChannel, LinkFrame, LinkHello, LinkOutcome, LinkRpcError,
-    MachineCapabilities, PushWipResult, SkillsReply, StopId, StopOutcome, CHECKOUT_FILES_PROTOCOL,
-    FINAL_STOP_PROTOCOL, FORGE_TOKEN_PROTOCOL, HOMES_PROTOCOL, NODE_LINK_PROTOCOLS,
-    ONE_SHOT_PROTOCOL, SETUP_RETRY_PROTOCOL, SKILLS_PROTOCOL,
+    MachineCapabilities, PushWipResult, SkillsReply, StopId, StopOutcome, AGENT_WORKERS_PROTOCOL,
+    CHECKOUT_FILES_PROTOCOL, FINAL_STOP_PROTOCOL, FORGE_TOKEN_PROTOCOL, HOMES_PROTOCOL,
+    NODE_INVITE_PROTOCOL, NODE_LINK_PROTOCOLS, ONE_SHOT_PROTOCOL, SETUP_RETRY_PROTOCOL,
+    SKILLS_PROTOCOL,
 };
 use intent_core::nodes::NodeCounter;
 use intent_core::AgentId;
@@ -271,6 +272,26 @@ async fn apply_setup_retry(
     Some(LinkFrame::SetupRetryReply(reply))
 }
 
+/// Apply a `workerStop` frame (nodeProtocol 26, §5.5b) for `binding`'s
+/// session and build its `workerStopReply`. A replaced link stops and answers
+/// nothing.
+async fn apply_worker_stop(
+    runner: &Runner,
+    binding: &LeaseBinding,
+    closed: impl Fn() -> bool,
+    stop: intent_core::node_link::WorkerStop,
+) -> Option<LinkFrame> {
+    {
+        let gate = runner.link_gate().lock().await;
+        if admit(gate.as_ref(), binding, closed()) == Admission::Replaced {
+            tracing::debug!("node: dropping a worker stop from a replaced link");
+            return None;
+        }
+    }
+    let reply = runner.stop_worker(stop).await;
+    Some(LinkFrame::WorkerStopReply(reply))
+}
+
 /// Apply a `forgeToken` frame (nodeProtocol 15, node-link.md § Forge token
 /// on the machine) for `binding`'s session and build its one
 /// `forgeTokenReply`. A replaced session holds, drops and answers nothing.
@@ -311,7 +332,14 @@ pub(super) async fn serve_link(
         Adopted::Ready => {
             // Before any frame of this link: a restarted backend's hello
             // drops the secrets the previous process handed over.
-            runner.adopt_head(hello.head_session.as_deref(), &hello.lease_agents);
+            let restarted = runner.adopt_head(hello.head_session.as_deref(), &hello.lease_agents);
+            if restarted && protocol >= AGENT_WORKERS_PROTOCOL {
+                // Re-emit active §5.5b worker sessions and running tasks into
+                // the journal before `stream_journal` starts so a restarted
+                // backend restores its projection even when original records
+                // were already acknowledged.
+                runner.reemit_agent_workers().await;
+            }
             // Terminals from the same backend session resume on this link;
             // a new session (or a link without homes) ends them.
             runner.terminals().bound(
@@ -442,6 +470,39 @@ pub(super) async fn serve_link(
                 tokio::spawn(async move {
                     let closed = || link.is_closed();
                     if let Some(reply) = apply_setup_retry(&runner, &binding, closed, retry).await {
+                        let _ = link.send(&reply).await;
+                    }
+                });
+            }
+            // Mints a short-lived single-use node invite for machine transfer (nodeProtocol 25).
+            LinkEvent::Frame(LinkFrame::NodeInvite(request))
+                if protocol >= NODE_INVITE_PROTOCOL =>
+            {
+                let replaced = {
+                    let gate = runner.link_gate().lock().await;
+                    admit(gate.as_ref(), &binding, link.is_closed()) == Admission::Replaced
+                };
+                if replaced {
+                    tracing::debug!("node: dropping a nodeInvite from a replaced link");
+                    continue;
+                }
+                let link = link.clone();
+                let runner = runner.clone();
+                // caller-binding: allow — answers one delegated node invite on its link
+                tokio::spawn(async move {
+                    let reply = runner.node_invite(request).await;
+                    let _ = link.send(&LinkFrame::NodeInviteReply(reply)).await;
+                });
+            }
+            // Stops one provider background worker (§5.5b, nodeProtocol 26).
+            LinkEvent::Frame(LinkFrame::WorkerStop(stop)) if protocol >= AGENT_WORKERS_PROTOCOL => {
+                let link = link.clone();
+                let runner = runner.clone();
+                let binding = binding.clone();
+                // caller-binding: allow — answers one worker stop on its link
+                tokio::spawn(async move {
+                    let closed = || link.is_closed();
+                    if let Some(reply) = apply_worker_stop(&runner, &binding, closed, stop).await {
                         let _ = link.send(&reply).await;
                     }
                 });

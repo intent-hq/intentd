@@ -413,6 +413,22 @@ pub struct Shared {
             oneshot::Sender<intent_core::node_link::SetupRetryReply>,
         >,
     >,
+    /// Waiting for the machine's `nodeInviteReply`, by request id
+    /// (nodeProtocol 25).
+    node_invite_waiters: Mutex<
+        HashMap<
+            intent_core::node_link::LinkId,
+            oneshot::Sender<intent_core::node_link::NodeInviteReply>,
+        >,
+    >,
+    /// Waiting for the machine's `workerStopReply`, by request id
+    /// (nodeProtocol 26).
+    worker_stop_waiters: Mutex<
+        HashMap<
+            intent_core::node_link::LinkId,
+            oneshot::Sender<intent_core::node_link::WorkerStopReply>,
+        >,
+    >,
     /// `checkoutRead`s waiting for their reply (nodeProtocol 16).
     checkout_waiters: Mutex<
         HashMap<
@@ -622,6 +638,8 @@ impl Shared {
             || !lock(&self.skills_waiters).is_empty()
             || !lock(&self.push_waiters).is_empty()
             || !lock(&self.setup_retry_waiters).is_empty()
+            || !lock(&self.node_invite_waiters).is_empty()
+            || !lock(&self.worker_stop_waiters).is_empty()
             || !lock(&self.checkout_waiters).is_empty()
             || !lock(&self.one_shot_waiters).is_empty()
             || !lock(&self.secret_waiters).is_empty()
@@ -648,6 +666,8 @@ impl Shared {
             || !lock(&self.skills_waiters).is_empty()
             || !lock(&self.push_waiters).is_empty()
             || !lock(&self.setup_retry_waiters).is_empty()
+            || !lock(&self.node_invite_waiters).is_empty()
+            || !lock(&self.worker_stop_waiters).is_empty()
             || !lock(&self.checkout_waiters).is_empty()
             || !lock(&self.one_shot_waiters).is_empty()
             || !lock(&self.secret_waiters).is_empty()
@@ -856,6 +876,9 @@ impl Shared {
         };
         self.agents.close(agent_id);
         lock(&self.shutdown_exit_generations).remove(agent_id);
+        if let Some(inbound) = &self.inbound {
+            inbound.agent_worker_exited(agent_id);
+        }
         let (stop_id, durable) = match recorded {
             Some(stop_id) => (stop_id, true),
             None => (StopId::new_v4(), false),
@@ -1471,6 +1494,18 @@ impl Shared {
         lock(&self.shutdown_exit_generations).remove(agent_id)
     }
 
+    /// End every live agent sink with `error` and notify `inbound` that each
+    /// ended agent's remote worker connection is gone.
+    pub(crate) fn end_all_agents(&self, error: &str) -> usize {
+        let ended = self.agents.end_all(error);
+        if let Some(inbound) = &self.inbound {
+            for agent_id in &ended {
+                inbound.agent_worker_exited(agent_id);
+            }
+        }
+        ended.len()
+    }
+
     /// The machine started again from its disk: `agents`' processes are
     /// gone, so no exit record of theirs is coming, and their runtimes here
     /// end with `error` (a waiting prompt is redriven on a relaunch).
@@ -1485,7 +1520,12 @@ impl Shared {
             }
         }
         self.stops_changed.send_modify(|n| *n += 1);
-        self.agents.end_all(error);
+        self.end_all_agents(error);
+        if let Some(inbound) = &self.inbound {
+            for agent_id in agents {
+                inbound.agent_worker_exited(agent_id);
+            }
+        }
     }
 
     /// A new process of `agent_id` is launched here: the mark of one lost
@@ -1776,6 +1816,33 @@ impl LinkView for Shared {
     ) {
         self.home_link.watch_warning(home_id, wait);
     }
+
+    fn worker_stop(
+        &self,
+        stop: intent_core::node_link::WorkerStop,
+        wait: Duration,
+    ) -> intent_core::BoxFuture<'_, Result<intent_core::node_link::WorkerStopReply>> {
+        Box::pin(async move {
+            let request_id = stop.request_id;
+            let (tx, rx) = oneshot::channel();
+            lock(&self.worker_stop_waiters).insert(request_id, tx);
+            let reply = async {
+                self.send(&LinkFrame::WorkerStop(stop)).await?;
+                tokio::time::timeout(wait, rx)
+                    .await
+                    .map_err(|_| {
+                        Error::Internal(format!(
+                            "{}: the machine did not answer the worker stop",
+                            link::codes::TIMEOUT
+                        ))
+                    })?
+                    .map_err(|_| Error::Internal(link::codes::CLOSED.into()))
+            }
+            .await;
+            lock(&self.worker_stop_waiters).remove(&request_id);
+            reply
+        })
+    }
 }
 
 /// A running connector to one exposed machine. Clones share it.
@@ -1948,6 +2015,8 @@ impl RemoteNode {
             skills_waiters: Mutex::new(HashMap::new()),
             push_waiters: Mutex::new(HashMap::new()),
             setup_retry_waiters: Mutex::new(HashMap::new()),
+            node_invite_waiters: Mutex::new(HashMap::new()),
+            worker_stop_waiters: Mutex::new(HashMap::new()),
             checkout_waiters: Mutex::new(HashMap::new()),
             one_shot_waiters: Mutex::new(HashMap::new()),
             home_waiters: Mutex::new(HashMap::new()),
@@ -2329,6 +2398,43 @@ impl RemoteNode {
         }
         .await;
         lock(&self.shared.setup_retry_waiters).remove(&request_id);
+        reply
+    }
+
+    /// Ask the machine to mint a short-lived single-use `intent://node` invite
+    /// (`nodeInvite`, nodeProtocol 25) and wait up to `wait` for its answer.
+    ///
+    /// # Errors
+    ///
+    /// As [`RemoteNode::connect`]; `node-link-timeout` when the machine does
+    /// not answer in time.
+    pub async fn node_invite(
+        &self,
+        label: Option<String>,
+        wait: Duration,
+    ) -> Result<intent_core::node_link::NodeInviteReply> {
+        let request_id = intent_core::node_link::LinkId::new_v4();
+        let (tx, rx) = oneshot::channel();
+        lock(&self.shared.node_invite_waiters).insert(request_id, tx);
+        let reply = async {
+            self.connect().await?;
+            self.shared
+                .send(&LinkFrame::NodeInvite(
+                    intent_core::node_link::NodeInviteRequest { request_id, label },
+                ))
+                .await?;
+            tokio::time::timeout(wait, rx)
+                .await
+                .map_err(|_| {
+                    Error::Internal(format!(
+                        "{}: the machine did not answer the node invite request",
+                        link::codes::TIMEOUT
+                    ))
+                })?
+                .map_err(|_| Error::Internal(link::codes::CLOSED.into()))
+        }
+        .await;
+        lock(&self.shared.node_invite_waiters).remove(&request_id);
         reply
     }
 
@@ -3097,7 +3203,7 @@ async fn run(
                     // Revocation stopped this binding's agents on the
                     // machine: their stops are moot, and they no longer run.
                     shared.drop_stops();
-                    let ended = shared.agents.end_all(&format!(
+                    let ended = shared.end_all_agents(&format!(
                         "{}: {} revoked this backend's credential and stopped the agent",
                         crate::connect::MACHINE_REVOKED,
                         target.name
@@ -3112,7 +3218,7 @@ async fn run(
                 // Only an exposed machine can become an orchestrator.
                 if matches!(failure, ConnectFailure::Orchestrator) && target.gate.is_none() {
                     shared.drop_stops();
-                    shared.agents.end_all(&format!(
+                    shared.end_all_agents(&format!(
                         "{}: {} is now an orchestrator and no longer runs agents for other backends",
                         crate::connect::MACHINE_ORCHESTRATOR,
                         target.name
@@ -3135,6 +3241,8 @@ async fn run(
                 lock(&shared.skills_waiters).clear();
                 lock(&shared.push_waiters).clear();
                 lock(&shared.setup_retry_waiters).clear();
+                lock(&shared.node_invite_waiters).clear();
+                lock(&shared.worker_stop_waiters).clear();
                 lock(&shared.checkout_waiters).clear();
                 lock(&shared.one_shot_waiters).clear();
                 lock(&shared.home_waiters).clear();
@@ -3234,6 +3342,8 @@ async fn run(
             lock(&shared.skills_waiters).clear();
             lock(&shared.push_waiters).clear();
             lock(&shared.setup_retry_waiters).clear();
+            lock(&shared.node_invite_waiters).clear();
+            lock(&shared.worker_stop_waiters).clear();
             lock(&shared.checkout_waiters).clear();
             lock(&shared.one_shot_waiters).clear();
             lock(&shared.home_waiters).clear();
@@ -3381,6 +3491,8 @@ async fn run(
         lock(&shared.skills_waiters).clear();
         lock(&shared.push_waiters).clear();
         lock(&shared.setup_retry_waiters).clear();
+        lock(&shared.node_invite_waiters).clear();
+        lock(&shared.worker_stop_waiters).clear();
         lock(&shared.checkout_waiters).clear();
         lock(&shared.one_shot_waiters).clear();
         lock(&shared.home_waiters).clear();
@@ -3534,6 +3646,9 @@ async fn serve(
                                     "{}: the node restarted",
                                     intent_core::node_link::NODE_SHUTTING_DOWN_CODE
                                 ));
+                                if let Some(inbound) = &shared.inbound {
+                                    inbound.agent_worker_exited(&agent_id);
+                                }
                             }
                         }
                         acks.flush(lease, link, ingest.ingested()).await;
@@ -3625,6 +3740,20 @@ async fn serve(
                     LinkEvent::Frame(LinkFrame::SetupRetryReply(reply)) => {
                         if let Some(waiter) =
                             lock(&shared.setup_retry_waiters).remove(&reply.request_id)
+                        {
+                            let _ = waiter.send(reply);
+                        }
+                    }
+                    LinkEvent::Frame(LinkFrame::NodeInviteReply(reply)) => {
+                        if let Some(waiter) =
+                            lock(&shared.node_invite_waiters).remove(&reply.request_id)
+                        {
+                            let _ = waiter.send(reply);
+                        }
+                    }
+                    LinkEvent::Frame(LinkFrame::WorkerStopReply(reply)) => {
+                        if let Some(waiter) =
+                            lock(&shared.worker_stop_waiters).remove(&reply.request_id)
                         {
                             let _ = waiter.send(reply);
                         }
@@ -3937,9 +4066,58 @@ async fn record_placement(
     agent_id: &AgentId,
     record: &intent_core::node_link::JournalRecord,
 ) {
-    if let JournalBody::Skills { skills } = &record.body {
-        record_skills(shared, agent_id, record, skills.clone()).await;
-        return;
+    match &record.body {
+        JournalBody::Skills { skills } => {
+            record_skills(shared, agent_id, record, skills.clone()).await;
+            return;
+        }
+        JournalBody::WorkerSession {
+            connection_generation,
+            acp_session_id,
+            adapter_name,
+            adapter_version,
+            negotiated,
+        } => {
+            if let (Some(inbound), Some(link)) = (shared.inbound(), shared.weak().upgrade()) {
+                inbound
+                    .agent_worker_session(
+                        link,
+                        agent_id,
+                        connection_generation.clone(),
+                        acp_session_id.clone(),
+                        adapter_name.clone(),
+                        adapter_version.clone(),
+                        *negotiated,
+                    )
+                    .await;
+            }
+            return;
+        }
+        JournalBody::WorkerEvent {
+            connection_generation,
+            session_id,
+            update,
+            received_at_ms,
+        } => {
+            if let Some(inbound) = shared.inbound() {
+                inbound
+                    .agent_worker_event(
+                        agent_id,
+                        connection_generation,
+                        session_id.clone(),
+                        update.clone(),
+                        *received_at_ms,
+                    )
+                    .await;
+            }
+            return;
+        }
+        JournalBody::Exited { .. } => {
+            if let Some(inbound) = shared.inbound() {
+                inbound.agent_worker_exited(agent_id);
+            }
+        }
+        _ => {}
     }
     let update: Box<dyn FnOnce(&mut intent_core::remote_launch::RemotePlacementView) + Send> =
         match &record.body {

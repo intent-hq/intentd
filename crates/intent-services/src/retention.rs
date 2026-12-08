@@ -25,6 +25,12 @@ use time::{Duration, OffsetDateTime};
 /// windows) while capping steady-state storage at a quarter of the old 24h.
 pub const TOOL_CALL_RETENTION_HOURS: u32 = 6;
 
+/// Fixed TTL for finished (`completed` / `cancelled`) PR monitor rows belonging
+/// to non-retired workspaces. Active rows and each non-retired workspace's
+/// newest completed row (consumed by `displayStatus`) are kept; finished rows
+/// of retired workspaces are deleted regardless of age.
+pub const PR_MONITOR_RETENTION_DAYS: u32 = 30;
+
 /// What one [`run_retention_tick`] did. Each sweep is independent: a failed
 /// sweep is logged and counted as `0`, never aborts the tick.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -35,6 +41,9 @@ pub struct RetentionTickOutcome {
     pub tool_call_events_removed: u64,
     /// Full tool bodies compacted into `*_replay` previews.
     pub tool_payloads_compacted: u64,
+    /// Stale or retired-workspace finished PR monitors removed by
+    /// `Store::sweep_finished_pr_monitors`.
+    pub pr_monitors_removed: u64,
 }
 
 fn iso_before(now: OffsetDateTime, ago: Duration) -> String {
@@ -142,6 +151,21 @@ pub async fn run_retention_tick_at(
     match run_tool_payload_compaction_tick(store, settings, now).await {
         Ok(compacted) => outcome.tool_payloads_compacted = compacted,
         Err(e) => tracing::warn!(error = %e, "tool-payload retention sweep failed"),
+    }
+    let pr_monitor_cutoff = iso_before(now, Duration::days(i64::from(PR_MONITOR_RETENTION_DAYS)));
+    match store.sweep_finished_pr_monitors(&pr_monitor_cutoff).await {
+        Ok(removed) => {
+            if removed > 0 {
+                tracing::info!(
+                    removed,
+                    cutoff = pr_monitor_cutoff,
+                    retention_days = PR_MONITOR_RETENTION_DAYS,
+                    "pr-monitor retention sweep removed stale finished monitors"
+                );
+            }
+            outcome.pr_monitors_removed = removed;
+        }
+        Err(e) => tracing::warn!(error = %e, "pr-monitor retention sweep failed"),
     }
     outcome
 }
@@ -263,6 +287,15 @@ pub struct TenantSweepTiming {
     /// first seeded ([`crate::auto_retire::DEFAULT_AUTO_RETIRE_START_DELAY`]
     /// by default).
     pub auto_retire_start_delay: StdDuration,
+    /// The git-root maintenance's period
+    /// ([`crate::git_root_maintenance::DEFAULT_GIT_ROOT_MAINTENANCE_INTERVAL`],
+    /// three minutes, by default).
+    pub git_root_maintenance_interval: StdDuration,
+    /// The delay before the git-root maintenance's first run once its row
+    /// is first seeded
+    /// ([`crate::git_root_maintenance::DEFAULT_GIT_ROOT_MAINTENANCE_START_DELAY`]
+    /// by default).
+    pub git_root_maintenance_start_delay: StdDuration,
     /// The tenant's job runner limits. A handler's next delay is at least
     /// [`crate::jobs::JobLimits::poll_min`].
     pub limits: crate::jobs::JobLimits,
@@ -282,6 +315,10 @@ impl Default for TenantSweepTiming {
             auto_archive_start_delay: crate::auto_archive::DEFAULT_AUTO_ARCHIVE_START_DELAY,
             auto_retire_interval: crate::auto_retire::DEFAULT_AUTO_RETIRE_INTERVAL,
             auto_retire_start_delay: crate::auto_retire::DEFAULT_AUTO_RETIRE_START_DELAY,
+            git_root_maintenance_interval:
+                crate::git_root_maintenance::DEFAULT_GIT_ROOT_MAINTENANCE_INTERVAL,
+            git_root_maintenance_start_delay:
+                crate::git_root_maintenance::DEFAULT_GIT_ROOT_MAINTENANCE_START_DELAY,
             limits: crate::jobs::JobLimits::default(),
         }
     }
@@ -1118,5 +1155,170 @@ mod tests {
         assert_eq!(reap.kind, IDEMPOTENCY_REAP_JOB);
         assert_eq!(reap.first_delay, StdDuration::ZERO);
         assert_eq!(reap.period, Some(StdDuration::from_secs(3600)));
+    }
+
+    #[tokio::test]
+    async fn retention_tick_sweeps_stale_and_retired_pr_monitors_even_with_event_sweep_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("pr-monitor-retention.db"))
+            .await
+            .unwrap();
+        let now = OffsetDateTime::parse("2026-06-01T00:00:00Z", &Rfc3339).unwrap();
+        let old1 = "2026-04-01T00:00:00Z";
+        let old2 = "2026-04-10T00:00:00Z";
+        let recent = "2026-05-20T00:00:00Z";
+
+        let active_ws = WorkspaceId("ws-active".to_string());
+        let retired_ws = WorkspaceId("ws-retired".to_string());
+        store
+            .insert_workspace(&intent_core::Workspace {
+                id: active_ws.clone(),
+                title: "Active".into(),
+                branch: "main".into(),
+                created_at: old1.into(),
+                updated_at: old1.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .insert_workspace(&intent_core::Workspace {
+                id: retired_ws.clone(),
+                title: "Retired".into(),
+                branch: "main".into(),
+                archived: true,
+                status: intent_core::WorkspaceStatus::Archived,
+                created_at: old1.into(),
+                updated_at: old1.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(store
+            .retire_workspace_if_archived(&retired_ws, recent)
+            .await
+            .unwrap());
+
+        for (agent_id, ws_id) in [("ag-active", &active_ws), ("ag-retired", &retired_ws)] {
+            store
+                .insert_agent_session(&intent_core::AgentSession {
+                    id: intent_core::AgentId(agent_id.into()),
+                    workspace_id: ws_id.clone(),
+                    name: agent_id.into(),
+                    created_at: old1.into(),
+                    updated_at: old1.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+
+        let seed = |id: &str,
+                    ws: &WorkspaceId,
+                    agent: &str,
+                    pr: i64,
+                    state: intent_core::PrMonitorState,
+                    updated: &str| intent_core::PrMonitor {
+            monitor_id: intent_core::PrMonitorId(id.into()),
+            workspace_id: ws.clone(),
+            agent_id: intent_core::AgentId(agent.into()),
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            pr_number: pr,
+            state,
+            last_snapshot: None,
+            baseline_snapshot: None,
+            pending_changes: Vec::new(),
+            pending_since: None,
+            last_change_at: None,
+            last_polled_at: None,
+            last_error: None,
+            created_at: updated.into(),
+            updated_at: updated.into(),
+        };
+
+        for m in [
+            seed(
+                "act",
+                &active_ws,
+                "ag-active",
+                1,
+                intent_core::PrMonitorState::Active,
+                old1,
+            ),
+            seed(
+                "done-old",
+                &active_ws,
+                "ag-active",
+                2,
+                intent_core::PrMonitorState::Completed,
+                old1,
+            ),
+            seed(
+                "done-latest",
+                &active_ws,
+                "ag-active",
+                3,
+                intent_core::PrMonitorState::Completed,
+                old2,
+            ),
+            seed(
+                "canc-old",
+                &active_ws,
+                "ag-active",
+                4,
+                intent_core::PrMonitorState::Cancelled,
+                old1,
+            ),
+            seed(
+                "canc-recent",
+                &active_ws,
+                "ag-active",
+                5,
+                intent_core::PrMonitorState::Cancelled,
+                recent,
+            ),
+            seed(
+                "ret-done",
+                &retired_ws,
+                "ag-retired",
+                6,
+                intent_core::PrMonitorState::Completed,
+                recent,
+            ),
+            seed(
+                "ret-canc",
+                &retired_ws,
+                "ag-retired",
+                7,
+                intent_core::PrMonitorState::Cancelled,
+                recent,
+            ),
+        ] {
+            assert!(store.insert_pr_monitor(&m).await.unwrap());
+        }
+
+        let outcome = run_retention_tick_at(&store, 0, &SettingsFile::default(), now).await;
+        assert_eq!(
+            outcome,
+            RetentionTickOutcome {
+                pr_monitors_removed: 4,
+                ..RetentionTickOutcome::default()
+            }
+        );
+
+        let kept: Vec<String> = store
+            .list_pr_monitors_by_workspace(&active_ws)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.monitor_id.0)
+            .collect();
+        assert_eq!(kept, vec!["act", "done-latest", "canc-recent"]);
+        assert!(store
+            .list_pr_monitors_by_workspace(&retired_ws)
+            .await
+            .unwrap()
+            .is_empty());
     }
 }

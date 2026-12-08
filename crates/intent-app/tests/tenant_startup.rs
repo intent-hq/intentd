@@ -108,7 +108,7 @@ async fn orchestration_only_runs_only_orchestration_loops() {
 }
 
 /// The scan, the attachment sweep, the auto-archive and the auto-retire
-/// sweeps every 50 ms, the sweeps' first at once; the runner polls fast.
+/// sweeps and the git-root maintenance every 50 ms, the sweeps' first at once; the runner polls fast.
 fn fast_jobs() -> intent_services::retention::TenantSweepTiming {
     intent_services::retention::TenantSweepTiming {
         token_usage_scan_interval: std::time::Duration::from_millis(50),
@@ -118,6 +118,8 @@ fn fast_jobs() -> intent_services::retention::TenantSweepTiming {
         auto_archive_start_delay: std::time::Duration::ZERO,
         auto_retire_interval: std::time::Duration::from_millis(50),
         auto_retire_start_delay: std::time::Duration::ZERO,
+        git_root_maintenance_interval: std::time::Duration::from_millis(50),
+        git_root_maintenance_start_delay: std::time::Duration::ZERO,
         limits: intent_services::jobs::JobLimits {
             poll_min: std::time::Duration::from_millis(10),
             poll_max: std::time::Duration::from_millis(50),
@@ -130,8 +132,8 @@ fn fast_jobs() -> intent_services::retention::TenantSweepTiming {
 /// Both daemons run the same shared jobs: the attachment idempotency
 /// sweep and the primary identity refresh (backend upkeep, so node mode
 /// runs them too), the token-usage scan, the auto-archive and the
-/// auto-retire sweeps and the keyed-job reconcile (orchestration work,
-/// which node mode does not run).
+/// auto-retire sweeps, the git-root maintenance and the keyed-job
+/// reconcile (orchestration work, which node mode does not run).
 #[test]
 fn the_shared_jobs_are_upkeep_and_orchestration_work() {
     let timing = intent_services::retention::TenantSweepTiming::default();
@@ -149,7 +151,10 @@ fn the_shared_jobs_are_upkeep_and_orchestration_work() {
             intent_services::token_usage_scan::TOKEN_USAGE_SCAN_JOB,
             intent_services::auto_archive::AUTO_ARCHIVE_JOB,
             intent_services::auto_retire::AUTO_RETIRE_JOB,
+            intent_services::git_root_maintenance::GIT_ROOT_MAINTENANCE_JOB,
             intent_services::jobs::RECONCILE_KEYED_JOB,
+            intent_store::HOOK_JOB_KIND,
+            intent_svc_runtime::hook_jobs::HOOK_WAKE_OUTBOX_JOB,
         ]
     );
     assert_eq!(
@@ -173,8 +178,12 @@ fn the_shared_jobs_are_upkeep_and_orchestration_work() {
     assert_eq!(specs[3].first_delay, std::time::Duration::from_secs(180));
     assert_eq!(specs[4].period, Some(std::time::Duration::from_secs(3600)));
     assert_eq!(specs[4].first_delay, std::time::Duration::from_secs(120));
-    assert_eq!(specs[5].period, Some(std::time::Duration::from_secs(3600)));
-    assert_eq!(specs[5].first_delay, std::time::Duration::ZERO);
+    assert_eq!(specs[5].period, Some(std::time::Duration::from_secs(180)));
+    assert_eq!(specs[5].first_delay, std::time::Duration::from_secs(60));
+    assert_eq!(specs[6].period, Some(std::time::Duration::from_secs(3600)));
+    assert_eq!(specs[6].first_delay, std::time::Duration::ZERO);
+    assert_eq!(specs[7].period, None, "a hook run is keyed, not periodic");
+    assert_eq!(specs[8].period, Some(std::time::Duration::from_secs(300)));
 }
 
 /// The desktop daemon's job runner runs the token-usage scan: a scan job
@@ -217,6 +226,69 @@ async fn the_daemon_job_runner_runs_the_token_usage_scan() {
     )
     .await
     .expect("the scan runs as the daemon's job");
+    runner.abort();
+}
+
+/// The desktop daemon's job runner runs the git-root maintenance: a
+/// tracked root whose directory is gone is pruned by the job (the PR
+/// refresh loop no longer does local root work).
+#[tokio::test]
+async fn the_daemon_job_runner_runs_the_git_root_maintenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let services = composed(&dir).await;
+    let worktree = tempfile::tempdir().unwrap();
+    let ws = intent_core::WorkspaceId::new();
+    let mut row = intent_services::test_support::fixtures::workspace(&ws);
+    row.worktree_path = Some(worktree.path().to_string_lossy().into_owned());
+    services.store().insert_workspace(&row).await.unwrap();
+    let gone = worktree.path().join("gone");
+    let root = intent_core::WorkspaceGitRoot {
+        id: intent_core::WorkspaceGitRootId::new(),
+        workspace_id: ws.clone(),
+        path: gone.to_string_lossy().into_owned(),
+        source: intent_core::WorkspaceGitRootSource::Agent,
+        repo_owner: None,
+        repo_name: None,
+        registered_by_agent_ids: vec![],
+        registered_commit_sha: None,
+        pr_number: None,
+        pr_url: None,
+        pr_status: None,
+        pull_requests: None,
+        created_at: intent_core::now_iso(),
+        updated_at: intent_core::now_iso(),
+    };
+    services
+        .store()
+        .upsert_workspace_git_root(&root)
+        .await
+        .unwrap();
+    let runner =
+        tenant::start_daemon_job_runner(&services, &Fixed(true), &Fixed(true), fast_jobs())
+            .expect("the daemon starts a job runner");
+    let store = services.store().clone();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(20)),
+        async {
+            loop {
+                if store.get_workspace_git_root(&root.id).await.is_err() {
+                    break;
+                }
+                // timing-guard: poll until the maintenance job pruned the root
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("the git-root maintenance runs as the daemon's job");
+    assert!(store
+        .job_status(
+            intent_services::git_root_maintenance::GIT_ROOT_MAINTENANCE_JOB,
+            ""
+        )
+        .await
+        .unwrap()
+        .is_some());
     runner.abort();
 }
 

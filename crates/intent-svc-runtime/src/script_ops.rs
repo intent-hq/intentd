@@ -2835,7 +2835,37 @@ impl ScriptManager {
         for (ws, id) in markers {
             self.persist_was_running(&ws, &id, true).await;
         }
-        (scripts, ptys)
+        let mut machine_stopped = 0usize;
+        if let Some(runs) = self.machine_runs() {
+            let (stopped, wakes) = runs.shutdown_all(LOST_AT_DAEMON_STOP_ERROR).await;
+            machine_stopped = stopped;
+            for wake in wakes {
+                if let Err(error) = self
+                    .store
+                    .insert_script_notification_job(
+                        &wake.workspace_id,
+                        &wake.agent_id,
+                        &wake.script_id,
+                        &wake.run_id,
+                        &wake.monitor_id,
+                        &wake.metadata,
+                        &wake.body,
+                        &wake.settled_at,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        workspace = %wake.workspace_id,
+                        agent = %wake.agent_id,
+                        script = %wake.script_id,
+                        monitor = %wake.monitor_id,
+                        %error,
+                        "shutdown stop-all: failed to persist machine-run monitor wake"
+                    );
+                }
+            }
+        }
+        (scripts + machine_stopped, ptys)
     }
 
     /// `script.restart`: stop, reset the restart counter, then start. Scoped to

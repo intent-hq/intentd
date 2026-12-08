@@ -420,6 +420,7 @@ impl Running {
                 admission,
                 launch,
                 one_shot: None,
+                node_invite: None,
                 home_records,
                 report: report.clone(),
                 executable: std::env::current_exe().unwrap(),
@@ -2169,7 +2170,8 @@ async fn assert_remote_script_work(mode: intent_core::ScriptMode, counted: usize
         node.service.work(),
         crate::executor::RemoteWork {
             turns: 0,
-            scripts: counted
+            scripts: counted,
+            workers: 0,
         }
     );
     dialed

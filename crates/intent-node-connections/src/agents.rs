@@ -176,6 +176,8 @@ impl AgentSink {
             | JournalBody::SetupStarted { .. }
             | JournalBody::SetupFinished { .. }
             | JournalBody::Skills { .. }
+            | JournalBody::WorkerSession { .. }
+            | JournalBody::WorkerEvent { .. }
             // A home's record; never routed to an agent.
             | JournalBody::HomePushed { .. } => {}
             JournalBody::Notification { notification } => {
@@ -281,14 +283,20 @@ impl Agents {
             .collect()
     }
 
-    /// End every live agent with `error`; returns how many there were.
-    pub fn end_all(&self, error: &str) -> usize {
+    /// End every live agent with `error`; returns the ended agent IDs.
+    pub fn end_all(&self, error: &str) -> Vec<AgentId> {
         let sinks = lock(&self.sinks);
-        let live: Vec<_> = sinks.values().filter(|sink| sink.is_live()).collect();
-        for sink in &live {
+        let live: Vec<_> = sinks
+            .iter()
+            .filter(|(_, sink)| sink.is_live())
+            .map(|(id, sink)| (id.clone(), sink))
+            .collect();
+        let mut ended = Vec::with_capacity(live.len());
+        for (id, sink) in live {
             sink.end(error);
+            ended.push(id);
         }
-        live.len()
+        ended
     }
 
     /// End `agent_id`'s sink: waiting prompts fail and it is no longer live.

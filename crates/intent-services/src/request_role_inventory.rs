@@ -286,7 +286,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("test_review_monitor_write_ready", TestSeam),
     ("pr_monitor_fetch_timeout", Handle),
     ("pr_refresh_fetch_timeout", Handle),
-    ("sweep_rate_limit", Local),
+    ("forge_pause_seen", Local),
     ("pending_workspace_deletes", Local),
     ("workspace_mutations", CrossProcess("orders this process's operations only; on a shared store the deletion also holds the workspace's WORKSPACE_DELETION_SCOPE lease, which every other process's create or message checks in its own write")),
     ("in_flight_workspace_ids", Local),

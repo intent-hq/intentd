@@ -6,9 +6,18 @@
 //! or its TTL expires (`expiresAt` = creation + clamped `ttlMs`, capped at
 //! 24 hours for `delayMs` hooks and 7 days for `cron` hooks; `runAt` implies
 //! its own expiry — the fire time + 1 hour grace — and rejects an explicit
-//! `ttlMs`. On expiry the owner is woken so it can reschedule). Each
-//! active hook owns one tokio task; schedules persist to the `hook` table
-//! and rehydrate at boot ([`Services::rehydrate_hooks`](crate::hook_manager::HookServicesExt::rehydrate_hooks)).
+//! `ttlMs`. On expiry the owner is woken so it can reschedule). Schedules
+//! persist to the `hook` table, and each active hook is a keyed job (kind
+//! `hook`, key the hook id; [`crate::hook_jobs::HookRunJob`]) whose row the
+//! hook's own writes keep, due at the next run: the tenant's job runner runs
+//! it on whichever process holds the tenant, so a restart or a takeover
+//! resumes every schedule with no rehydrate step. `hook.runNow` makes the
+//! row due now ([`Services::wake_job`]); `hook.cancel` is a guarded row write
+//! that every later write of a run in flight (on any process) fails, so a
+//! cancelled hook never dispatches. A wake to the owner goes through the
+//! hook's outbox (`pending_wake`), written with the state, under a
+//! deterministic message id, so a crash between the two neither loses nor
+//! doubles it ([`crate::hook_jobs::HookWakeOutboxJob`] redelivers).
 //!
 //! Scripts evaluate in `QuickJS` via `intent_js::eval` with the exact same
 //! `ws.*` prelude + host dispatch the `workspace_api` MCP tool installs —
@@ -54,17 +63,17 @@ use intent_core::{
     now_iso, AgentId, AgentStatus, Error, Hook, HookId, HookState, Result, WorkspaceApi,
     WorkspaceId,
 };
-use intent_store::{ActiveHookMetadata, NewEvent};
+use intent_store::{ActiveHookMetadata, NewEvent, HOOK_JOB_KIND, HOOK_KEYED_KIND};
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
-use tokio::sync::mpsc;
 
 use crate::runtime::RuntimeStateExt;
 use intent_services::feature_api::feature_ports::CancelSettlement;
 #[cfg(test)]
 use intent_services::feature_api::runtime_config::HookStoreFault;
 use intent_services::feature_api::{publish_event, system_actor, Services};
+use intent_services::jobs::JobNext;
 
 /// Minimum inter-run delay (spec decision 5): `delayMs` below this floor is
 /// rejected at schedule time.
@@ -189,21 +198,56 @@ const HOOK_DISPATCH_MESSAGE_MAX_CHARS: usize = 32 * 1024;
 const HOOK_EXEC_FAILURE_MAX: usize = 5;
 const HOOK_EXEC_FAILURE_LINE_CAP: usize = 300;
 
-/// Control frames the service ops send to a hook's scheduler task.
-enum HookControl {
-    /// Run the script immediately and reset the inter-run timer.
-    RunNow,
+/// The runs in flight in this process, by hook: a cancel here stops the
+/// local run at once (a run on another process stops at its next guarded
+/// write instead). Shared across [`Services`] clones.
+pub(crate) type HookTasks = Arc<Mutex<HashMap<HookId, Arc<tokio::sync::Notify>>>>;
+
+/// One owner wake in a hook's outbox (`pending_wake`): the queued message's
+/// deterministic id (also the agent message id, so a second delivery is a
+/// no-op), its text and `hook_wake` metadata, and when it was written.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HookWake {
+    pub(crate) id: String,
+    pub(crate) content: String,
+    pub(crate) metadata: Value,
+    pub(crate) written_at: String,
 }
 
-/// Live handle for one active hook's scheduler task.
-pub(crate) struct HookHandle {
-    control: mpsc::Sender<HookControl>,
-    abort: tokio::task::AbortHandle,
+/// The wake id of `hook`'s dispatch number `dispatch_count`
+/// (`hook-wake:<id>:<n>`), or of its terminal `reason`
+/// (`hook-wake:<id>:evicted`, `expired`, `cancelled`).
+pub(crate) fn hook_wake_id(hook: &Hook, reason: &str) -> String {
+    if reason == "dispatched" {
+        format!("hook-wake:{}:{}", hook.hook_id.0, hook.dispatch_count)
+    } else {
+        format!("hook-wake:{}:{reason}", hook.hook_id.0)
+    }
 }
 
-/// Registry of active hook tasks, shared across [`Services`] clones so the
-/// RPC/MCP front doors and the tasks themselves observe the same set.
-pub(crate) type HookTasks = Arc<Mutex<HashMap<HookId, HookHandle>>>;
+/// A run's result after its terminal write (an expiry or an eviction): the
+/// row goes once the write is done; a transient failure of the write
+/// (`Internal`, `ShuttingDown`, `NotOwner`) keeps it, so the run is retried
+/// and the hook never stays active without a row. Any other error would
+/// fail the same way on every retry (and re-run the script each time), so
+/// it is logged and the row goes; the reconcile restores it while the hook
+/// stays active.
+fn retry_if_transient(hook_id: &HookId, written: Result<()>) -> Result<JobNext> {
+    match written {
+        Ok(()) => Ok(JobNext::Remove),
+        Err(e @ (Error::Internal(_) | Error::ShuttingDown | Error::NotOwner(_))) => Err(e),
+        Err(e) => {
+            tracing::warn!(hook = %hook_id.0, error = %e, "hook terminal write failed; dropping its run");
+            Ok(JobNext::Remove)
+        }
+    }
+}
+
+/// `wakes` as the store's outbox JSON; `None` when empty.
+fn wakes_json(wakes: &[HookWake]) -> Option<String> {
+    (!wakes.is_empty()).then(|| serde_json::to_string(wakes).unwrap_or_else(|_| "[]".into()))
+}
 
 /// Outcome of one script run. Every variant carries the run's captured
 /// console output (`None` when the script logged nothing).
@@ -280,77 +324,6 @@ fn next_run_at_iso(delay_ms: i64) -> String {
 fn duration_until(deadline: OffsetDateTime) -> Duration {
     let remaining = deadline - OffsetDateTime::now_utc();
     Duration::from_millis(u64::try_from(remaining.whole_milliseconds().max(0)).unwrap_or(u64::MAX))
-}
-
-/// Resumed countdown for a rehydrated hook, per schedule kind. Returns the
-/// timestamp to persist and the time remaining until it — zero when
-/// overdue, so the run starts promptly, still gated by the scheduler task's
-/// pre-run expiry check.
-///
-/// - `runAt`: the one-shot deadline is absolute — resume to it verbatim.
-///   This includes rows interrupted mid-run (`Running`): the timer never
-///   completed a run, and unlike the fixed cadence there is no later tick
-///   to defer to, so the interrupted fire re-runs (still bounded by the
-///   fire + grace `expiresAt`).
-/// - `cron`: a `Scheduled` row resumes to its persisted absolute deadline
-///   verbatim (the expression's next occurrence computed before the
-///   restart); an absent/unparseable deadline — and a row interrupted
-///   mid-run, whose persisted deadline belongs to the run that already
-///   started — recomputes from the expression.
-/// - `delayMs`: the EARLIER of the persisted `next_run_at` and a fresh
-///   `now + delay_ms` countdown, so a restart never pushes a run further
-///   out than it was already scheduled (intent-hq/monorepo#2856). An absent
-///   or unparseable persisted deadline falls back to the fresh countdown. A
-///   row persisted as `Running` (daemon died mid-run) also gets the fresh
-///   countdown: its `next_run_at` is the deadline of the run that already
-///   STARTED ([`Services::execute_hook_run`](crate::hook_manager::HookServicesExt::execute_hook_run) leaves it in place), so
-///   honoring it would immediately re-execute a potentially non-idempotent
-///   interrupted run.
-fn resumed_next_run(hook: &Hook) -> (String, Duration) {
-    if let Some(at) = &hook.run_at {
-        let remaining = OffsetDateTime::parse(at, &Rfc3339).map_or(Duration::ZERO, duration_until);
-        return (at.clone(), remaining);
-    }
-    if let Some(expr) = &hook.cron {
-        // The recompute cannot fail in practice (the expression was
-        // validated at schedule time); the fallback resumes promptly and
-        // the post-run reschedule surfaces the error.
-        let recomputed = || {
-            parse_cron(expr)
-                .and_then(|c| cron_next_fire(&c))
-                .unwrap_or_else(|_| (next_run_at_iso(0), Duration::ZERO))
-        };
-        if hook.state == HookState::Running {
-            return recomputed();
-        }
-        return match hook
-            .next_run_at
-            .as_deref()
-            .and_then(|raw| Some((raw, OffsetDateTime::parse(raw, &Rfc3339).ok()?)))
-        {
-            Some((raw, persisted)) => (raw.to_string(), duration_until(persisted)),
-            None => recomputed(),
-        };
-    }
-    let now = OffsetDateTime::now_utc();
-    let fresh = now + time::Duration::milliseconds(hook.delay_ms.max(0));
-    if hook.state == HookState::Running {
-        return (
-            next_run_at_iso(hook.delay_ms),
-            Duration::from_millis(hook.delay_ms.max(0).cast_unsigned()),
-        );
-    }
-    match hook
-        .next_run_at
-        .as_deref()
-        .and_then(|raw| Some((raw, OffsetDateTime::parse(raw, &Rfc3339).ok()?)))
-    {
-        Some((raw, persisted)) if persisted < fresh => (raw.to_string(), duration_until(persisted)),
-        _ => (
-            next_run_at_iso(hook.delay_ms),
-            Duration::from_millis(hook.delay_ms.max(0).cast_unsigned()),
-        ),
-    }
 }
 
 /// Clamp a schedulable `ttlMs` into `[MIN_HOOK_DELAY_MS, MAX_HOOK_TTL_MS]`;
@@ -1004,10 +977,13 @@ pub(crate) trait HookServicesExt {
     async fn cancel_agent_hooks(&self, agent_id: &AgentId);
     async fn abort_workspace_hook_tasks(&self, workspace_id: &WorkspaceId);
     async fn hook_run_now_op(&self, workspace_id: &WorkspaceId, hook_id: &HookId) -> Result<Value>;
-    async fn rehydrate_hooks(&self) -> Result<usize>;
-    fn hook_task_alive(&self, hook_id: &HookId) -> bool;
-    fn abort_hook_task(&self, hook_id: &HookId);
-    fn spawn_hook_task_with_initial_delay(&self, hook: Hook, initial_delay: Option<Duration>);
+    async fn reconcile_hook_jobs(&self) -> Result<u64>;
+    #[cfg(test)]
+    fn hook_run_in_flight(&self, hook_id: &HookId) -> bool;
+    fn abort_hook_run(&self, hook_id: &HookId);
+    async fn run_hook_job(&self, hook_id: &HookId) -> Result<JobNext>;
+    async fn run_active_hook(&self, hook: Hook) -> Result<JobNext>;
+    async fn redeliver_hook_wakes(&self, written_before: OffsetDateTime) -> Result<usize>;
     async fn execute_hook_run(&self, hook: &mut Hook) -> Result<Option<Duration>>;
     async fn hook_store_retry<T, F, Fut>(
         &self,
@@ -1024,12 +1000,15 @@ pub(crate) trait HookServicesExt {
         exec_error: Option<String>,
     ) -> Result<()>;
     async fn persist_hook_state(&self, hook: &mut Hook, state: StateUpdate) -> Result<()>;
-    async fn evict_hook_after_store_error(&self, hook: &mut Hook, cause: &Error);
-    async fn expire_hook(&self, hook: &mut Hook);
-    async fn finish_expiry(&self, hook: &Hook);
-    async fn finish_run_at_fire(&self, hook: &Hook);
+    async fn evict_hook_after_store_error(&self, hook: &mut Hook, cause: &Error) -> Result<()>;
+    async fn expire_hook(&self, hook: &mut Hook) -> Result<()>;
+    fn expiry_wake(&self, hook: &Hook) -> HookWake;
+    fn run_at_fired_wake(&self, hook: &Hook) -> HookWake;
+    async fn finish_expiry(&self, hook: &Hook, wake: &HookWake);
     async fn resettle_owner_after_hook_terminal(&self, hook: &Hook);
-    async fn wake_hook_owner(&self, hook: &Hook, message: &str, reason: &str);
+    fn hook_wake(&self, hook: &Hook, message: &str, reason: &str) -> HookWake;
+    async fn deliver_hook_wakes(&self, hook: &Hook, wakes: &[HookWake]);
+    async fn hook_wake_is_durable(&self, agent_id: &AgentId, id: &str) -> bool;
     async fn emit_hook_event(&self, event_type: &str, hook: &Hook, next_run_at: Option<String>);
 }
 
@@ -1305,44 +1284,51 @@ impl HookServicesExt for Services {
                 hook.last_logs = logs;
                 hook.last_error = exec_error;
                 state.apply(&mut hook);
+                hook.dispatch_count = 1;
+                let message = with_wake_logs(&message, hook.last_logs.as_deref());
                 // Perpetual (spec decision 4b): a dispatching validation run
                 // wakes the owner AND persists the ACTIVE schedule — unlike
                 // one-shot, where the hook never schedules.
                 if hook.perpetual {
-                    hook.dispatch_count = 1;
                     // In-flight-run-at-expiry parity: a validation run can
                     // outlive a short TTL, so a dispatch landing at/after
                     // `expiresAt` must expire the hook instead of persisting
-                    // a re-armed active schedule — matching the
-                    // scheduler-loop dispatch path, which resolves this
-                    // exact race the same way. The dispatch still wins (the
-                    // owner is woken below regardless).
+                    // a re-armed active schedule — matching the run's
+                    // dispatch path, which resolves this exact race the same
+                    // way. The dispatch still wins (the owner is woken below
+                    // regardless).
                     let expired = is_expired(hook.expires_at.as_deref(), self.hook_clock_skew_ms());
                     hook.state = if expired {
                         HookState::Expired
                     } else {
                         HookState::Scheduled
                     };
-                    let mut initial_delay = None;
                     hook.next_run_at = if expired {
                         None
                     } else {
-                        let (next, sleep) = kind_next_fire(&kind)?;
-                        initial_delay = Some(sleep);
-                        Some(next)
+                        Some(kind_next_fire(&kind)?.0)
                     };
-                    self.store().insert_hook(&hook).await?;
+                    // The wakes go in the outbox with the row: a crash before
+                    // the delivery below loses neither.
+                    let dispatch_wake = self.hook_wake(&hook, &message, "dispatched");
+                    let expiry_wake = expired.then(|| self.expiry_wake(&hook));
+                    let mut wakes = vec![dispatch_wake.clone()];
+                    wakes.extend(expiry_wake.clone());
+                    self.store()
+                        .insert_hook_with_wakes(&hook, wakes_json(&wakes).as_deref())
+                        .await?;
                     self.emit_hook_event(HOOK_RUN_COMPLETED, &hook, None).await;
-                    let message = with_wake_logs(&message, hook.last_logs.as_deref());
-                    self.wake_hook_owner(&hook, &message, "dispatched").await;
+                    self.deliver_hook_wakes(&hook, &[dispatch_wake]).await;
                     self.emit_hook_event(HOOK_DISPATCHED, &hook, None).await;
-                    if expired {
-                        self.finish_expiry(&hook).await;
+                    if let Some(wake) = expiry_wake {
+                        self.finish_expiry(&hook, &wake).await;
                         return Ok(json!({ "hook": hook, "dispatched": true }));
                     }
                     self.emit_hook_event(HOOK_SCHEDULED, &hook, hook.next_run_at.clone())
                         .await;
-                    self.spawn_hook_task_with_initial_delay(hook.clone(), initial_delay);
+                    // The insert wrote the hook's job row; this runner may
+                    // be asleep past its due time.
+                    self.notify_job_runner();
                     // A newly persisted active hook can promote the derived
                     // displayStatus to `in_progress` (§6.5) and raise the
                     // orthogonal `waiting` flag (§5.1).
@@ -1351,11 +1337,15 @@ impl HookServicesExt for Services {
                     return Ok(json!({ "hook": hook, "dispatched": true }));
                 }
                 hook.state = HookState::Dispatched;
-                hook.dispatch_count = 1;
-                self.store().insert_hook(&hook).await?;
+                let wake = self.hook_wake(&hook, &message, "dispatched");
+                self.store()
+                    .insert_hook_with_wakes(
+                        &hook,
+                        wakes_json(std::slice::from_ref(&wake)).as_deref(),
+                    )
+                    .await?;
                 self.emit_hook_event(HOOK_RUN_COMPLETED, &hook, None).await;
-                let message = with_wake_logs(&message, hook.last_logs.as_deref());
-                self.wake_hook_owner(&hook, &message, "dispatched").await;
+                self.deliver_hook_wakes(&hook, &[wake]).await;
                 self.emit_hook_event(HOOK_DISPATCHED, &hook, None).await;
                 // Hook settled terminal: recompute the derived displayStatus
                 // (§6.5) and the orthogonal `waiting` flag (§5.1) —
@@ -1380,20 +1370,27 @@ impl HookServicesExt for Services {
                 // instead of scheduling (the in-flight-run-at-expiry rule).
                 if is_expired(hook.expires_at.as_deref(), self.hook_clock_skew_ms()) {
                     hook.state = HookState::Expired;
-                    self.store().insert_hook(&hook).await?;
+                    let wake = self.expiry_wake(&hook);
+                    self.store()
+                        .insert_hook_with_wakes(
+                            &hook,
+                            wakes_json(std::slice::from_ref(&wake)).as_deref(),
+                        )
+                        .await?;
                     self.emit_hook_event(HOOK_RUN_COMPLETED, &hook, None).await;
-                    self.finish_expiry(&hook).await;
+                    self.finish_expiry(&hook, &wake).await;
                     return Ok(json!({ "hook": hook, "dispatched": false }));
                 }
                 hook.state = HookState::Scheduled;
-                let (next, initial_delay) = kind_next_fire(&kind)?;
+                let (next, _) = kind_next_fire(&kind)?;
                 hook.next_run_at = Some(next);
+                // Writes the hook's job row, due at its next run.
                 self.store().insert_hook(&hook).await?;
                 self.emit_hook_event(HOOK_RUN_COMPLETED, &hook, hook.next_run_at.clone())
                     .await;
                 self.emit_hook_event(HOOK_SCHEDULED, &hook, hook.next_run_at.clone())
                     .await;
-                self.spawn_hook_task_with_initial_delay(hook.clone(), Some(initial_delay));
+                self.notify_job_runner();
                 // A newly persisted active hook can promote the derived
                 // displayStatus to `in_progress` (§6.5) and raise the
                 // orthogonal `waiting` flag (§5.1).
@@ -1617,30 +1614,42 @@ impl HookServicesExt for Services {
 
     /// Core cancel transition shared by [`Services::hook_cancel_op`](crate::hook_manager::HookServicesExt::hook_cancel_op) and the
     /// archive / retire sweeps ([`Services::cancel_workspace_hooks`](crate::hook_manager::HookServicesExt::cancel_workspace_hooks),
-    /// [`Services::cancel_agent_hooks`](crate::hook_manager::HookServicesExt::cancel_agent_hooks)): abort the scheduler task, persist
-    /// `cancelled`, clear `nextRunAt`, and emit `hook:cancelled`. How the
-    /// owner's deferred completion watches settle is the caller's
-    /// [`CancelSettlement`] choice. The caller must have verified the hook
-    /// is ACTIVE.
+    /// [`Services::cancel_agent_hooks`](crate::hook_manager::HookServicesExt::cancel_agent_hooks)): one guarded store write
+    /// ([`intent_store::Store::cancel_hook`]) persists `cancelled`, clears
+    /// `nextRunAt` and deletes the hook's job row, so a run in flight on any
+    /// process fails its next state write and never dispatches; a run in
+    /// this process is also stopped at once. Then `hook:cancelled` is
+    /// emitted. How the owner's deferred completion watches settle is the
+    /// caller's [`CancelSettlement`] choice (an app cancel's notice goes in
+    /// the hook's wake outbox with the state). `InvalidParams` when the hook
+    /// is no longer active (it ended or was cancelled meanwhile).
     async fn cancel_active_hook(
         &self,
         mut hook: Hook,
         settlement: CancelSettlement<'_>,
     ) -> Result<Hook> {
-        self.abort_hook_task(&hook.hook_id);
-        self.store()
-            .update_hook_state(&hook.hook_id, HookState::Cancelled)
-            .await?;
-        self.store()
-            .update_hook_next_run(&hook.hook_id, None)
-            .await?;
         hook.state = HookState::Cancelled;
         hook.next_run_at = None;
+        let wakes = match settlement {
+            CancelSettlement::Notify(notice) => vec![self.hook_wake(&hook, notice, "cancelled")],
+            CancelSettlement::Resettle | CancelSettlement::Deferred => Vec::new(),
+        };
+        let cancelled = self
+            .store()
+            .cancel_hook(&hook.hook_id, wakes_json(&wakes).as_deref())
+            .await?;
+        if !cancelled {
+            // A run that ended the hook first (dispatch, eviction, expiry)
+            // is left to finish its tail: its event and its owner's wake.
+            return Err(Error::InvalidParams(format!(
+                "hook.cancel: hook {} is not active",
+                hook.hook_id.0
+            )));
+        }
+        self.abort_hook_run(&hook.hook_id);
         self.emit_hook_event(HOOK_CANCELLED, &hook, None).await;
         match settlement {
-            CancelSettlement::Notify(notice) => {
-                self.wake_hook_owner(&hook, notice, "cancelled").await;
-            }
+            CancelSettlement::Notify(_) => self.deliver_hook_wakes(&hook, &wakes).await,
             CancelSettlement::Resettle => self.resettle_owner_after_hook_terminal(&hook).await,
             CancelSettlement::Deferred => {}
         }
@@ -1756,14 +1765,13 @@ impl HookServicesExt for Services {
         }
     }
 
-    /// Delete teardown (`workspace.delete`): eagerly abort every live hook
-    /// scheduler task owned by the workspace. The store cascade drops the
-    /// hook rows themselves, but without this sweep a live task would only
-    /// exit lazily at its next tick (the pre-run re-read finds the row
-    /// gone) — until then it lingers in `hook_tasks` holding its timer.
-    /// Must run BEFORE the cascade so the rows are still listable.
-    /// Best-effort: a list failure is logged and skipped (the lazy
-    /// next-tick exit still applies).
+    /// Delete teardown (`workspace.delete`): delete the job rows of the
+    /// workspace's hooks and stop their runs in flight in this process. The
+    /// store cascade then drops the hook rows; a row this misses goes at its
+    /// next run (the re-read finds the hook gone) or at the next reconcile.
+    /// Must run BEFORE the cascade
+    /// so the rows are still listable. Best-effort: a list failure is logged
+    /// and skipped.
     async fn abort_workspace_hook_tasks(&self, workspace_id: &WorkspaceId) {
         let hooks = match self.store().list_hooks_by_workspace(workspace_id).await {
             Ok(hooks) => hooks,
@@ -1771,22 +1779,33 @@ impl HookServicesExt for Services {
                 tracing::warn!(
                     workspace = %workspace_id.0,
                     error = %e,
-                    "delete hook sweep: hook list failed; tasks will exit lazily"
+                    "delete hook sweep: hook list failed; runs stop at their next write"
                 );
                 return;
             }
         };
         for hook in hooks {
-            self.abort_hook_task(&hook.hook_id);
+            // The cascade deletes the hook without a terminal write, so drop
+            // its job row here rather than leave a run due for a missing hook
+            // (that run would only remove the row; the reconcile prunes it too).
+            if let Err(e) = self.store().drop_hook_job(&hook.hook_id).await {
+                tracing::warn!(
+                    hook = %hook.hook_id.0,
+                    error = %e,
+                    "delete hook sweep: job row delete failed; the reconcile prunes it"
+                );
+            }
+            self.abort_hook_run(&hook.hook_id);
         }
     }
 
-    /// `hook.runNow`: signal an active hook's task to run immediately (the
-    /// inter-run timer resets after the run). On a `runAt` hook the
-    /// triggered run IS the one-shot fire — the hook fires early and
-    /// retires whether or not it dispatched ([`Services::execute_hook_run`](crate::hook_manager::HookServicesExt::execute_hook_run)
-    /// treats any `runAt` run as terminal), so the one-shot contract is
-    /// honored over the timestamp.
+    /// `hook.runNow`: make an active hook's job row due now
+    /// ([`Services::wake_job`]), so the runner runs it at once (and its next
+    /// run is timed from this one). A run in flight finishes first and the
+    /// hook runs again right after it. On a `runAt` hook the triggered run IS
+    /// the one-shot fire — the hook fires early and retires whether or not it
+    /// dispatched ([`Services::execute_hook_run`](crate::hook_manager::HookServicesExt::execute_hook_run) treats any `runAt` run as
+    /// terminal), so the one-shot contract is honored over the timestamp.
     async fn hook_run_now_op(&self, workspace_id: &WorkspaceId, hook_id: &HookId) -> Result<Value> {
         let hook = self.store().get_hook(hook_id).await?;
         if &hook.workspace_id != workspace_id {
@@ -1798,106 +1817,34 @@ impl HookServicesExt for Services {
                 hook_id.0
             )));
         }
-        let control = {
-            let tasks = self.runtime().hook_tasks.lock().unwrap();
-            tasks.get(hook_id).map(|h| h.control.clone())
-        };
-        let Some(control) = control else {
+        // An active hook without a row (from before hooks were jobs, until
+        // the first reconcile) gets its row from the reconcile, then runs.
+        if !self.wake_job(HOOK_JOB_KIND, &hook_id.0).await?
+            && (self.reconcile_hook_jobs().await? == 0
+                || !self.wake_job(HOOK_JOB_KIND, &hook_id.0).await?)
+        {
             return Err(Error::Internal(format!(
-                "hook.runNow: hook {} has no live scheduler task",
+                "hook.runNow: hook {} has no scheduled run",
                 hook_id.0
             )));
-        };
-        control
-            .send(HookControl::RunNow)
-            .await
-            .map_err(|_| Error::Internal("hook.runNow: scheduler task is gone".into()))?;
+        }
         Ok(json!({ "ok": true, "hookId": hook_id }))
     }
 
-    /// Boot rehydration: reload every active (`scheduled`/`running`) hook row
-    /// and respawn its scheduler task. Rows whose owning agent is gone are
-    /// cancelled instead of resumed; rows whose `expiresAt` passed while the
-    /// daemon was down are expired (owner woken). `running` rows (daemon died
-    /// mid-run) are reset to `scheduled` with a kind-appropriate fresh
-    /// countdown (their persisted `nextRunAt` is the started-run's deadline,
-    /// not a future schedule); every other resumed hook resumes per its
-    /// schedule kind ([`resumed_next_run`] — `cron`/`runAt` rows resume to
-    /// their ABSOLUTE persisted deadline, `delayMs` rows to the EARLIER of
-    /// the persisted deadline and a fresh `now + delayMs` countdown, so a
-    /// restart never pushes a run further out, and an overdue row runs
-    /// promptly, still gated by the pre-run expiry check;
-    /// intent-hq/monorepo#2856) and keeps its ORIGINAL `expiresAt` (the TTL
-    /// does not reset on restart).
-    /// `agentFeatures.backgroundHooks = false` does
-    /// NOT cancel or skip active rows (decided semantics: the toggle only
-    /// rejects NEW schedules; existing hooks run to their terminal
-    /// state/TTL). Returns the number of resumed hooks.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if loading the persisted hooks or an owner status lookup fails.
-    async fn rehydrate_hooks(&self) -> Result<usize> {
-        let hooks = self.store().load_active_hooks().await?;
-        let mut resumed = 0;
-        for mut hook in hooks {
-            if self.hook_task_alive(&hook.hook_id) {
-                continue;
-            }
-            // Prune hooks whose owner no longer exists (deleted agents keep
-            // their session row with status `deleted`) or is soft-retired —
-            // the retire-time sweep ([`Services::cancel_agent_hooks`](crate::hook_manager::HookServicesExt::cancel_agent_hooks)) could
-            // have been missed by a crash window.
-            let owner_gone = match self.store().get_agent_session_summary(&hook.agent_id).await {
-                Ok(session) => {
-                    session.status == AgentStatus::Deleted || session.retired_at.is_some()
-                }
-                Err(Error::NotFound(_)) => true,
-                Err(e) => return Err(e),
-            };
-            if owner_gone {
-                let _ = self
-                    .store()
-                    .update_hook_state(&hook.hook_id, HookState::Cancelled)
-                    .await;
-                let _ = self.store().update_hook_next_run(&hook.hook_id, None).await;
-                hook.state = HookState::Cancelled;
-                hook.next_run_at = None;
-                self.emit_hook_event(HOOK_CANCELLED, &hook, None).await;
-                // The pruned row may have been the workspace's last wait
-                // signal (§5.1).
-                self.maybe_emit_waiting_changed(&hook.workspace_id).await;
-                continue;
-            }
-            // Expired while the daemon was down: expire at boot (owner
-            // woken), never resume.
-            if is_expired(hook.expires_at.as_deref(), self.hook_clock_skew_ms()) {
-                self.expire_hook(&mut hook).await;
-                continue;
-            }
-            // Must run before the state heal below: `resumed_next_run`
-            // branches on `Running` (interrupted mid-run ⇒ fresh countdown).
-            let (next_run_at, initial_delay) = resumed_next_run(&hook);
-            if hook.state == HookState::Running {
-                self.store()
-                    .update_hook_state(&hook.hook_id, HookState::Scheduled)
-                    .await?;
-                hook.state = HookState::Scheduled;
-            }
-            self.store()
-                .update_hook_next_run(&hook.hook_id, Some(&next_run_at))
-                .await?;
-            hook.next_run_at = Some(next_run_at.clone());
-            self.emit_hook_event(HOOK_SCHEDULED, &hook, Some(next_run_at))
-                .await;
-            self.spawn_hook_task_with_initial_delay(hook, Some(initial_delay));
-            resumed += 1;
+    /// Repairs the hook job rows (the `hook` kind of `jobs.reconcile-keyed`)
+    /// at once: rows for active hooks that have none (an import), none for
+    /// gone ones. Resolves to the rows inserted.
+    async fn reconcile_hook_jobs(&self) -> Result<u64> {
+        let changed = self.store().reconcile_keyed_jobs(&HOOK_KEYED_KIND).await?;
+        if changed.inserted > 0 {
+            self.notify_job_runner();
         }
-        Ok(resumed)
+        Ok(changed.inserted)
     }
 
-    /// Whether a live scheduler task exists for `hook_id`.
-    fn hook_task_alive(&self, hook_id: &HookId) -> bool {
+    /// Whether a run of `hook_id` is in flight in this process.
+    #[cfg(test)]
+    fn hook_run_in_flight(&self, hook_id: &HookId) -> bool {
         self.runtime()
             .hook_tasks
             .lock()
@@ -1905,113 +1852,156 @@ impl HookServicesExt for Services {
             .contains_key(hook_id)
     }
 
-    /// Abort and deregister a hook's scheduler task (no-op when absent).
-    fn abort_hook_task(&self, hook_id: &HookId) {
-        if let Some(handle) = self.runtime().hook_tasks.lock().unwrap().remove(hook_id) {
-            handle.abort.abort();
+    /// Stop `hook_id`'s run in flight in this process, if any; it records
+    /// nothing more (its hook was cancelled or deleted).
+    fn abort_hook_run(&self, hook_id: &HookId) {
+        if let Some(stop) = self.runtime().hook_tasks.lock().unwrap().remove(hook_id) {
+            stop.notify_one();
         }
     }
 
-    /// Spawn the per-hook scheduler task: sleep until the next fire (or a
-    /// `runNow` control frame) raced against the TTL deadline, run the
-    /// script, and act on the outcome. A run is never STARTED at/after
-    /// `expiresAt` (a run already in flight at expiry completes normally).
-    /// The task deregisters itself from [`Services::hook_tasks`] on every
-    /// exit path. The explicit first-iteration sleep: schedule passes the
-    /// freshly computed time to the kind's next fire, and rehydration
-    /// passes the resumed countdown (which may be shorter than the cadence,
-    /// or zero for an overdue row) so the persisted `nextRunAt` is honored
-    /// across restarts; every later iteration sleeps the duration the
-    /// previous run computed for its kind ([`Services::execute_hook_run`](crate::hook_manager::HookServicesExt::execute_hook_run) —
-    /// the fixed `delayMs` cadence or the cron expression's next
-    /// occurrence).
-    fn spawn_hook_task_with_initial_delay(&self, hook: Hook, initial_delay: Option<Duration>) {
-        let (control_tx, mut control_rx) = mpsc::channel::<HookControl>(4);
-        let services = self.clone();
-        let hook_id = hook.hook_id.clone();
-        let Some(join) = self.feature_delivery_tasks().spawn_draining(async move {
-            let mut hook = hook;
-            let mut delay = initial_delay
-                .unwrap_or_else(|| Duration::from_millis(hook.delay_ms.max(0).cast_unsigned()));
-            loop {
-                // Race the inter-run sleep against the time to `expiresAt`
-                // (deadline-free legacy rows never take the expiry arm).
-                let to_expiry =
-                    time_to_expiry(hook.expires_at.as_deref(), services.hook_clock_skew_ms());
-                let expiry = async {
-                    match to_expiry {
-                        Some(d) => tokio::time::sleep(d).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-                tokio::select! {
-                    biased;
-                    () = services.feature_delivery_tasks().closed() => break,
-                    () = tokio::time::sleep(delay) => {}
-                    () = expiry => {
-                        if services.feature_delivery_tasks().is_closed() { break; }
-                        services.expire_hook(&mut hook).await;
-                        break;
-                    }
-                    ctl = control_rx.recv() => {
-                        match ctl {
-                            Some(HookControl::RunNow) => {}
-                            // All senders dropped — the registry entry is
-                            // gone (cancel path aborts first, but guard the
-                            // race anyway).
-                            None => break,
-                        }
-                    }
-                }
-                if services.feature_delivery_tasks().is_closed() {
-                    break;
-                }
-                // Never start a run at/after expiresAt (guards a `runNow`
-                // — or a sleep expiry — racing the deadline).
-                if is_expired(hook.expires_at.as_deref(), services.hook_clock_skew_ms()) {
-                    services.expire_hook(&mut hook).await;
-                    break;
-                }
-                match services.execute_hook_run(&mut hook).await {
-                    // Rescheduled: sleep the duration the run computed for
-                    // its kind (fixed cadence, or the cron expression's
-                    // next occurrence).
-                    Ok(Some(next_delay)) => delay = next_delay,
-                    // Terminal outcome (dispatch/evict/one-shot fire): stop
-                    // the loop.
-                    Ok(None) => break,
-                    // Unrecoverable store failure: the row may already be
-                    // `running` with no task left to drive it — best-effort
-                    // evict so it doesn't linger active-looking forever.
-                    Err(e) => {
-                        services.evict_hook_after_store_error(&mut hook, &e).await;
-                        break;
-                    }
-                }
-            }
-            services
-                .runtime()
-                .hook_tasks
-                .lock()
-                .unwrap()
-                .remove(&hook.hook_id);
-        }) else {
-            return;
+    /// One run of the `hook` job keyed `hook_id`
+    /// ([`crate::hook_jobs::HookRunJob`]), under its job lease. The hook is
+    /// re-read first: gone or no longer active, the row goes
+    /// ([`JobNext::Remove`]). An owner that is gone (deleted or retired, the
+    /// retire sweep missed by a crash) cancels it silently; a passed
+    /// `expiresAt` expires it (owner woken). Otherwise the run executes and
+    /// the row is due again at the kind's next fire, capped at `expiresAt`,
+    /// so the expiry is itself a run. A store error past the retries evicts
+    /// the hook; a run cut short by shutdown fails, so the row stays and the
+    /// run is retried (the row stays `running`, which the next run claims).
+    ///
+    /// The run stays inside the job's run (under its lease and write guard),
+    /// so a shutdown that releases the lease also drops the run: no other
+    /// process can run the hook while this one still does. Its owner wakes
+    /// are durable before delivery (the outbox), so a run dropped mid-way
+    /// loses none ([`Services::deliver_hook_wakes`](crate::hook_manager::HookServicesExt::deliver_hook_wakes)).
+    async fn run_hook_job(&self, hook_id: &HookId) -> Result<JobNext> {
+        let read = self
+            .hook_store_retry(hook_id, "get_hook", || self.store().get_hook(hook_id))
+            .await;
+        let hook = match read {
+            Ok(hook) if matches!(hook.state, HookState::Scheduled | HookState::Running) => hook,
+            Ok(_) | Err(Error::NotFound(_)) => return Ok(JobNext::Remove),
+            Err(e) => return Err(e),
         };
-        self.runtime().hook_tasks.lock().unwrap().insert(
-            hook_id,
-            HookHandle {
-                control: control_tx,
-                abort: join.abort_handle(),
-            },
-        );
+        self.run_active_hook(hook).await
     }
 
-    /// One scheduled run of `hook`'s script. Returns `Ok(Some(sleep))` to
-    /// keep the loop alive (script continued and the hook rescheduled —
-    /// `sleep` is the inter-run wait its kind computed), `Ok(None)` on a
-    /// terminal outcome (dispatched, evicted, expired, or a one-shot
-    /// `runAt` fire).
+    /// [`Self::run_hook_job`] past its re-read: `hook` was active.
+    async fn run_active_hook(&self, mut hook: Hook) -> Result<JobNext> {
+        let hook_id = &hook.hook_id.clone();
+        let owner_gone = match self.store().get_agent_session_summary(&hook.agent_id).await {
+            Ok(session) => session.status == AgentStatus::Deleted || session.retired_at.is_some(),
+            Err(Error::NotFound(_)) => true,
+            Err(e) => return Err(e),
+        };
+        if owner_gone {
+            let hook_id = hook.hook_id.clone();
+            if let Err(e) = self
+                .cancel_active_hook(hook, CancelSettlement::Deferred)
+                .await
+            {
+                tracing::debug!(hook = %hook_id.0, error = %e, "owner-gone hook cancel skipped");
+            }
+            return Ok(JobNext::Remove);
+        }
+        if is_expired(hook.expires_at.as_deref(), self.hook_clock_skew_ms()) {
+            let expired = self.expire_hook(&mut hook).await;
+            return retry_if_transient(hook_id, expired);
+        }
+        let stop = Arc::new(tokio::sync::Notify::new());
+        self.runtime()
+            .hook_tasks
+            .lock()
+            .unwrap()
+            .insert(hook_id.clone(), Arc::clone(&stop));
+        let outcome = tokio::select! {
+            biased;
+            () = stop.notified() => Ok(None),
+            outcome = self.execute_hook_run(&mut hook) => outcome,
+        };
+        {
+            let mut runs = self.runtime().hook_tasks.lock().unwrap();
+            if runs.get(hook_id).is_some_and(|s| Arc::ptr_eq(s, &stop)) {
+                runs.remove(hook_id);
+            }
+        }
+        match outcome {
+            Ok(Some(next)) => {
+                let to_expiry =
+                    time_to_expiry(hook.expires_at.as_deref(), self.hook_clock_skew_ms());
+                Ok(JobNext::After(to_expiry.map_or(next, |d| next.min(d))))
+            }
+            Ok(None) => Ok(JobNext::Remove),
+            Err(Error::ShuttingDown) => Err(Error::ShuttingDown),
+            Err(e) => {
+                let evicted = self.evict_hook_after_store_error(&mut hook, &e).await;
+                retry_if_transient(hook_id, evicted)
+            }
+        }
+    }
+
+    /// Delivers the wakes left in hooks' outboxes ([`HookWake`]) that were
+    /// written before `written_before` (a crash between a hook's state write
+    /// and its delivery, or a delivery refused by shutdown). Each wake has a
+    /// deterministic id, so one already queued or in the owner's history is
+    /// not delivered again. Resolves to the wakes delivered.
+    async fn redeliver_hook_wakes(&self, written_before: OffsetDateTime) -> Result<usize> {
+        let mut delivered = 0;
+        for pending in self.store().hook_pending_wakes().await? {
+            let wakes: Vec<HookWake> = match serde_json::from_str(&pending.wakes) {
+                Ok(wakes) => wakes,
+                Err(e) => {
+                    tracing::warn!(hook = %pending.hook_id.0, error = %e, "dropping a malformed hook wake outbox");
+                    let ids: Vec<String> = serde_json::from_str::<Value>(&pending.wakes)
+                        .ok()
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|w| w["id"].as_str().map(str::to_owned))
+                        .collect();
+                    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+                    self.store()
+                        .clear_hook_wakes(&pending.hook_id, &refs)
+                        .await?;
+                    continue;
+                }
+            };
+            let due: Vec<HookWake> = wakes
+                .into_iter()
+                .filter(|w| {
+                    OffsetDateTime::parse(&w.written_at, &Rfc3339)
+                        .map_or(true, |at| at < written_before)
+                })
+                .collect();
+            if due.is_empty() {
+                continue;
+            }
+            let hook = match self.store().get_hook(&pending.hook_id).await {
+                Ok(hook) => hook,
+                Err(Error::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            delivered += due.len();
+            self.deliver_hook_wakes(&hook, &due).await;
+        }
+        Ok(delivered)
+    }
+
+    /// One run of `hook`'s script. Returns `Ok(Some(sleep))` when the hook
+    /// stays active (the script continued, or a perpetual hook dispatched,
+    /// and the hook was rescheduled — `sleep` is the wait its kind computed),
+    /// `Ok(None)` when it is no longer active (dispatched, evicted, expired,
+    /// a one-shot `runAt` fire, or cancelled meanwhile), and
+    /// `Err(ShuttingDown)` when shutdown cut the run short before any
+    /// outcome committed (the row stays `running` for the next run).
+    ///
+    /// Every state write is guarded by the hook still being active
+    /// ([`intent_store::Store::claim_hook_run`], `reschedule_hook`,
+    /// `finish_hook`): once a cancel landed (on any process) the run stops
+    /// at its next write, emits nothing more and wakes nobody. A write that
+    /// wakes the owner carries the wakes into the hook's outbox.
     async fn execute_hook_run(&self, hook: &mut Hook) -> Result<Option<Duration>> {
         // Every store step below goes through `hook_store_retry` (a
         // transient store/pool error must not evict a healthy hook —
@@ -2020,26 +2010,19 @@ impl HookServicesExt for Services {
         let store = &self.store();
         let hook_id = hook.hook_id.clone();
         let id = &hook_id;
-        // A cancel can race the sleep expiry: re-read the persisted state and
-        // stop silently if this hook is no longer active.
-        match self
-            .hook_store_retry(id, "get_hook", move || store.get_hook(id))
-            .await
-        {
-            Ok(h) if matches!(h.state, HookState::Scheduled | HookState::Running) => {}
-            Ok(_) | Err(Error::NotFound(_)) => return Ok(None),
-            Err(e) => return Err(e),
+        let claimed = self
+            .hook_store_retry(id, "update_hook_state(running)", move || {
+                store.claim_hook_run(id)
+            })
+            .await?;
+        if !claimed {
+            return Ok(None);
         }
-        self.hook_store_retry(id, "update_hook_state(running)", move || {
-            store.update_hook_state(id, HookState::Running)
-        })
-        .await?;
         hook.state = HookState::Running;
         // The pre-run steps above may have slept through retries: re-check
-        // the deadline the scheduler loop guarded before them, so a script
-        // never starts at/after `expiresAt`.
+        // the deadline, so a script never starts at/after `expiresAt`.
         if is_expired(hook.expires_at.as_deref(), self.hook_clock_skew_ms()) {
-            self.expire_hook(hook).await;
+            self.expire_hook(hook).await?;
             return Ok(None);
         }
         self.emit_hook_event(HOOK_RUN_STARTED, hook, None).await;
@@ -2065,18 +2048,18 @@ impl HookServicesExt for Services {
             )
             .await
         };
-        // No outcome has committed yet: leave the Running row recoverable
-        // and drop evaluation on shutdown. Once selected, the outcome below
-        // owns its durable handoff and must finish queueing any wake.
+        // No outcome has committed yet: leave the Running row for the next
+        // run and drop evaluation on shutdown. Once selected, the outcome
+        // below owns its durable handoff (the outbox) and must finish it.
         let outcome = tokio::select! {
             biased;
-            () = self.feature_delivery_tasks().closed() => return Ok(None),
+            () = self.feature_delivery_tasks().closed() => return Err(Error::ShuttingDown),
             outcome = evaluation => outcome,
         };
         // A non-yielding script can finish its interrupt handler in the same
         // poll that observes shutdown. Cancellation is not a failed hook run.
         if self.feature_delivery_tasks().is_closed() {
-            return Ok(None);
+            return Err(Error::ShuttingDown);
         }
         let last_run_at = now_iso();
         match outcome {
@@ -2124,19 +2107,28 @@ impl HookServicesExt for Services {
                     .await?;
                     self.persist_hook_state(hook, state).await?;
                     self.persist_hook_exec_error(hook, exec_error).await?;
-                    self.hook_store_retry(id, "expire_hook", move || store.expire_hook(id))
-                        .await?;
                     hook.state = HookState::Expired;
-                    hook.last_run_at = Some(last_run_at);
+                    hook.last_run_at = Some(last_run_at.clone());
                     hook.next_run_at = None;
                     hook.run_count += 1;
                     hook.last_logs = logs;
-                    self.emit_hook_event(HOOK_RUN_COMPLETED, hook, None).await;
-                    if hook.run_at.is_some() && !expired {
-                        self.finish_run_at_fire(hook).await;
+                    let wake = if hook.run_at.is_some() && !expired {
+                        self.run_at_fired_wake(hook)
                     } else {
-                        self.finish_expiry(hook).await;
+                        self.expiry_wake(hook)
+                    };
+                    let wakes = wakes_json(std::slice::from_ref(&wake));
+                    let wakes_ref = wakes.as_deref();
+                    let finished = self
+                        .hook_store_retry(id, "expire_hook", move || {
+                            store.finish_hook(id, HookState::Expired, wakes_ref)
+                        })
+                        .await?;
+                    if !finished {
+                        return Ok(None);
                     }
+                    self.emit_hook_event(HOOK_RUN_COMPLETED, hook, None).await;
+                    self.finish_expiry(hook, &wake).await;
                     return Ok(None);
                 };
                 let run_at = last_run_at.as_str();
@@ -2152,12 +2144,16 @@ impl HookServicesExt for Services {
                 .await?;
                 self.persist_hook_state(hook, state).await?;
                 self.persist_hook_exec_error(hook, exec_error).await?;
-                self.hook_store_retry(id, "update_hook_state(scheduled)", move || {
-                    store.update_hook_state(id, HookState::Scheduled)
-                })
-                .await?;
+                let rescheduled = self
+                    .hook_store_retry(id, "update_hook_state(scheduled)", move || {
+                        store.reschedule_hook(id, next_ref, None)
+                    })
+                    .await?;
+                if !rescheduled {
+                    return Ok(None);
+                }
                 hook.state = HookState::Scheduled;
-                hook.last_run_at = Some(last_run_at);
+                hook.last_run_at = Some(last_run_at.clone());
                 hook.next_run_at = Some(next_run_at.clone());
                 hook.run_count += 1;
                 hook.last_logs = logs;
@@ -2183,20 +2179,20 @@ impl HookServicesExt for Services {
                 .await?;
                 self.persist_hook_state(hook, state).await?;
                 self.persist_hook_exec_error(hook, exec_error).await?;
+                let dispatched = hook.dispatch_count + 1;
+                self.hook_store_retry(id, "record_hook_dispatch", move || {
+                    store.record_hook_dispatch(id, dispatched)
+                })
+                .await?;
+                hook.last_run_at = Some(last_run_at.clone());
+                hook.run_count += 1;
+                hook.dispatch_count += 1;
+                hook.last_logs = logs;
                 // A perpetual hook survives its own dispatch: count the fire,
-                // wake the owner, then return to `scheduled` and keep the
-                // loop alive. `hook:dispatched` is non-terminal here and may
-                // fire once per cadence tick.
+                // wake the owner, then return to `scheduled`.
+                // `hook:dispatched` is non-terminal here and may fire once
+                // per cadence tick.
                 if hook.perpetual {
-                    let dispatched = hook.dispatch_count + 1;
-                    self.hook_store_retry(id, "record_hook_dispatch", move || {
-                        store.record_hook_dispatch(id, dispatched)
-                    })
-                    .await?;
-                    hook.last_run_at = Some(last_run_at);
-                    hook.run_count += 1;
-                    hook.dispatch_count += 1;
-                    hook.last_logs = logs;
                     // In-flight-run-at-expiry: the dispatch still wins (the
                     // owner is woken below regardless), but a fire at/after
                     // `expiresAt` expires the hook instead of rescheduling
@@ -2225,56 +2221,67 @@ impl HookServicesExt for Services {
                             }
                         }
                     };
+                    let message = with_wake_logs(&message, hook.last_logs.as_deref());
                     let mut next_delay = None;
-                    if let Some((next_run_at, sleep)) = next {
-                        let next_ref = next_run_at.as_str();
-                        self.hook_store_retry(id, "update_hook_next_run", move || {
-                            store.update_hook_next_run(id, Some(next_ref))
-                        })
-                        .await?;
-                        self.hook_store_retry(id, "update_hook_state(scheduled)", move || {
-                            store.update_hook_state(id, HookState::Scheduled)
-                        })
-                        .await?;
-                        hook.state = HookState::Scheduled;
-                        hook.next_run_at = Some(next_run_at);
-                        next_delay = Some(sleep);
-                    } else {
-                        self.hook_store_retry(id, "expire_hook", move || store.expire_hook(id))
-                            .await?;
-                        hook.state = HookState::Expired;
-                        hook.next_run_at = None;
+                    let (dispatch_wake, expiry_wake, written) =
+                        if let Some((next_run_at, sleep)) = next {
+                            hook.state = HookState::Scheduled;
+                            hook.next_run_at = Some(next_run_at);
+                            next_delay = Some(sleep);
+                            let dispatch_wake = self.hook_wake(hook, &message, "dispatched");
+                            let wakes = wakes_json(std::slice::from_ref(&dispatch_wake));
+                            let wakes_ref = wakes.as_deref();
+                            let next_ref = hook.next_run_at.as_deref().unwrap_or_default();
+                            let written = self
+                                .hook_store_retry(id, "update_hook_state(scheduled)", move || {
+                                    store.reschedule_hook(id, next_ref, wakes_ref)
+                                })
+                                .await?;
+                            (dispatch_wake, None, written)
+                        } else {
+                            hook.state = HookState::Expired;
+                            hook.next_run_at = None;
+                            let dispatch_wake = self.hook_wake(hook, &message, "dispatched");
+                            let expiry_wake = self.expiry_wake(hook);
+                            let wakes = wakes_json(&[dispatch_wake.clone(), expiry_wake.clone()]);
+                            let wakes_ref = wakes.as_deref();
+                            let written = self
+                                .hook_store_retry(id, "expire_hook", move || {
+                                    store.finish_hook(id, HookState::Expired, wakes_ref)
+                                })
+                                .await?;
+                            (dispatch_wake, Some(expiry_wake), written)
+                        };
+                    if !written {
+                        return Ok(None);
                     }
                     self.emit_hook_event(HOOK_RUN_COMPLETED, hook, None).await;
-                    let message = with_wake_logs(&message, hook.last_logs.as_deref());
-                    self.wake_hook_owner(hook, &message, "dispatched").await;
+                    self.deliver_hook_wakes(hook, &[dispatch_wake]).await;
                     self.emit_hook_event(HOOK_DISPATCHED, hook, None).await;
-                    let Some(next_delay) = next_delay else {
-                        self.finish_expiry(hook).await;
+                    if let Some(wake) = expiry_wake {
+                        self.finish_expiry(hook, &wake).await;
                         return Ok(None);
-                    };
+                    }
                     self.emit_hook_event(HOOK_SCHEDULED, hook, hook.next_run_at.clone())
                         .await;
-                    return Ok(Some(next_delay));
+                    return Ok(next_delay);
                 }
-                let dispatched = hook.dispatch_count + 1;
-                self.hook_store_retry(id, "record_hook_dispatch", move || {
-                    store.record_hook_dispatch(id, dispatched)
-                })
-                .await?;
-                self.hook_store_retry(id, "update_hook_state(dispatched)", move || {
-                    store.update_hook_state(id, HookState::Dispatched)
-                })
-                .await?;
                 hook.state = HookState::Dispatched;
-                hook.last_run_at = Some(last_run_at);
                 hook.next_run_at = None;
-                hook.run_count += 1;
-                hook.dispatch_count += 1;
-                hook.last_logs = logs;
-                self.emit_hook_event(HOOK_RUN_COMPLETED, hook, None).await;
                 let message = with_wake_logs(&message, hook.last_logs.as_deref());
-                self.wake_hook_owner(hook, &message, "dispatched").await;
+                let wake = self.hook_wake(hook, &message, "dispatched");
+                let wakes = wakes_json(std::slice::from_ref(&wake));
+                let wakes_ref = wakes.as_deref();
+                let finished = self
+                    .hook_store_retry(id, "update_hook_state(dispatched)", move || {
+                        store.finish_hook(id, HookState::Dispatched, wakes_ref)
+                    })
+                    .await?;
+                if !finished {
+                    return Ok(None);
+                }
+                self.emit_hook_event(HOOK_RUN_COMPLETED, hook, None).await;
+                self.deliver_hook_wakes(hook, &[wake]).await;
                 self.emit_hook_event(HOOK_DISPATCHED, hook, None).await;
                 // The last active hook settling can demote the derived
                 // displayStatus (§6.5) and drop the `waiting` flag (§5.1).
@@ -2284,23 +2291,29 @@ impl HookServicesExt for Services {
                 Ok(None)
             }
             RunOutcome::Interrupted => {
-                // Resume as boot would resume this interrupted run. A
-                // `runAt` hook is due now; wait a floor so a call refused
-                // before the scheduler sees shutdown cannot spin.
-                let (mut next_run_at, mut next_delay) = resumed_next_run(hook);
+                // A call inside the run hit shutdown: not a hook failure.
+                // Reschedule to the kind's next fire (a `runAt` hook, whose
+                // fire is now, re-fires), at least a floor later so a call
+                // refused before the runner sees shutdown cannot spin.
+                let fallback = || (next_run_at_iso(0), Duration::ZERO);
+                let (mut next_run_at, mut next_delay) = if hook.run_at.is_some() {
+                    fallback()
+                } else {
+                    hook_next_fire(hook).unwrap_or_else(|_| fallback())
+                };
                 if next_delay < HOOK_SHUTDOWN_RETRY_FLOOR {
                     next_delay = HOOK_SHUTDOWN_RETRY_FLOOR;
                     next_run_at = next_run_at_iso(MIN_HOOK_DELAY_MS);
                 }
                 let next_ref = next_run_at.as_str();
-                self.hook_store_retry(id, "update_hook_next_run", move || {
-                    store.update_hook_next_run(id, Some(next_ref))
-                })
-                .await?;
-                self.hook_store_retry(id, "update_hook_state(scheduled)", move || {
-                    store.update_hook_state(id, HookState::Scheduled)
-                })
-                .await?;
+                let rescheduled = self
+                    .hook_store_retry(id, "update_hook_state(scheduled)", move || {
+                        store.reschedule_hook(id, next_ref, None)
+                    })
+                    .await?;
+                if !rescheduled {
+                    return Ok(None);
+                }
                 hook.state = HookState::Scheduled;
                 hook.next_run_at = Some(next_run_at.clone());
                 self.emit_hook_event(HOOK_SCHEDULED, hook, Some(next_run_at))
@@ -2331,23 +2344,30 @@ impl HookServicesExt for Services {
                     store.update_hook_last_error(id, Some(error_ref))
                 })
                 .await?;
-                self.hook_store_retry(id, "update_hook_state(evicted)", move || {
-                    store.update_hook_state(id, HookState::Evicted)
-                })
-                .await?;
                 hook.state = HookState::Evicted;
-                hook.last_run_at = Some(last_run_at);
+                hook.last_run_at = Some(last_run_at.clone());
                 hook.next_run_at = None;
                 hook.run_count += 1;
                 hook.last_error = Some(error.clone());
-                self.emit_hook_event(HOOK_EVICTED, hook, None).await;
                 let notice = intent_services::feature_api::harness::latest_hook_framing()
                     .hook_evicted_failed_run_notice(&hook.name, &bound_wake_text(&error));
                 let notice = match logs {
                     RunLogs::Captured(ref l) => with_wake_logs(&notice, l.as_deref()),
                     RunLogs::Lost => notice,
                 };
-                self.wake_hook_owner(hook, &notice, "evicted").await;
+                let wake = self.hook_wake(hook, &notice, "evicted");
+                let wakes = wakes_json(std::slice::from_ref(&wake));
+                let wakes_ref = wakes.as_deref();
+                let finished = self
+                    .hook_store_retry(id, "update_hook_state(evicted)", move || {
+                        store.finish_hook(id, HookState::Evicted, wakes_ref)
+                    })
+                    .await?;
+                if !finished {
+                    return Ok(None);
+                }
+                self.emit_hook_event(HOOK_EVICTED, hook, None).await;
+                self.deliver_hook_wakes(hook, &[wake]).await;
                 // The last active hook settling can demote the derived
                 // displayStatus (§6.5) and drop the `waiting` flag (§5.1).
                 self.maybe_emit_display_status_changed(&hook.workspace_id)
@@ -2470,11 +2490,14 @@ impl HookServicesExt for Services {
         Ok(())
     }
 
-    /// Best-effort terminalization after a store error killed the scheduler
-    /// loop: without this the row can sit in `running`/`scheduled` with no
-    /// live task behind it. Every step here is itself best-effort (the store
-    /// may still be failing) — log and move on rather than propagate.
-    async fn evict_hook_after_store_error(&self, hook: &mut Hook, cause: &Error) {
+    /// Eviction after a store error ended a run: without this the row can
+    /// stay `running`/`scheduled` and be retried forever. The write is
+    /// guarded (a hook cancelled meanwhile stays cancelled, and no one is
+    /// woken) and carries the owner's wake. If that write fails too (the
+    /// store is still failing) nothing is announced and the error is
+    /// returned, so the hook's job row stays and the run is retried; the
+    /// steps after the write are best-effort.
+    async fn evict_hook_after_store_error(&self, hook: &mut Hook, cause: &Error) -> Result<()> {
         let error = format!("scheduler stopped after a store error: {cause}");
         tracing::warn!(hook = %hook.hook_id.0, error = %error, "evicting hook after store error");
         if let Err(e) = self
@@ -2484,61 +2507,75 @@ impl HookServicesExt for Services {
         {
             tracing::warn!(hook = %hook.hook_id.0, error = %e, "failed to persist hook lastError");
         }
-        if let Err(e) = self
-            .store()
-            .update_hook_state(&hook.hook_id, HookState::Evicted)
-            .await
-        {
-            tracing::warn!(hook = %hook.hook_id.0, error = %e, "failed to persist hook evicted state");
-        }
         hook.state = HookState::Evicted;
         hook.next_run_at = None;
         hook.last_error = Some(error.clone());
-        self.emit_hook_event(HOOK_EVICTED, hook, None).await;
         let notice = intent_services::feature_api::harness::latest_hook_framing()
             .hook_evicted_internal_error_notice(&hook.name, &bound_wake_text(&error));
-        self.wake_hook_owner(hook, &notice, "evicted").await;
+        let wake = self.hook_wake(hook, &notice, "evicted");
+        let wakes = wakes_json(std::slice::from_ref(&wake));
+        let id = &hook.hook_id;
+        match self
+            .hook_store_retry(id, "evict_hook", || {
+                self.store()
+                    .finish_hook(id, HookState::Evicted, wakes.as_deref())
+            })
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(e) => {
+                tracing::warn!(hook = %hook.hook_id.0, error = %e, "failed to persist hook evicted state; the run is retried");
+                return Err(e);
+            }
+        }
+        self.emit_hook_event(HOOK_EVICTED, hook, None).await;
+        self.deliver_hook_wakes(hook, &[wake]).await;
         // The last active hook settling can demote the derived displayStatus
         // (§6.5) and drop the `waiting` flag (§5.1) — best-effort like
         // everything else on this path.
         self.maybe_emit_display_status_changed(&hook.workspace_id)
             .await;
         self.maybe_emit_waiting_changed(&hook.workspace_id).await;
+        Ok(())
     }
 
     /// Expire an active hook whose TTL deadline has passed and no run is in
-    /// flight: persist the terminal state, then emit + wake via
-    /// [`Services::finish_expiry`](crate::hook_manager::HookServicesExt::finish_expiry). A cancel can race the expiry timer, so
-    /// the persisted state is re-read first and a no-longer-active hook is
-    /// left untouched. Persistence is best-effort (mirrors
-    /// `evict_hook_after_store_error`): the scheduler task is exiting either
-    /// way, so log rather than propagate.
-    async fn expire_hook(&self, hook: &mut Hook) {
-        match self.store().get_hook(&hook.hook_id).await {
-            Ok(h) if matches!(h.state, HookState::Scheduled | HookState::Running) => {}
-            Ok(_) | Err(Error::NotFound(_)) => return,
-            Err(e) => {
-                tracing::warn!(hook = %hook.hook_id.0, error = %e, "expiry state re-read failed");
-            }
-        }
-        if let Err(e) = self.store().expire_hook(&hook.hook_id).await {
-            tracing::warn!(hook = %hook.hook_id.0, error = %e, "failed to persist hook expiry");
-        }
+    /// flight: one guarded write persists `expired` with the owner's wake in
+    /// the outbox, then [`Services::finish_expiry`](crate::hook_manager::HookServicesExt::finish_expiry) emits and delivers it. A
+    /// hook that is no longer active (cancelled meanwhile) is left untouched.
+    /// A failed write announces nothing and returns the error, so the hook's
+    /// job row stays and the expiry run is retried.
+    async fn expire_hook(&self, hook: &mut Hook) -> Result<()> {
         hook.state = HookState::Expired;
         hook.next_run_at = None;
-        self.finish_expiry(hook).await;
+        let wake = self.expiry_wake(hook);
+        let wakes = wakes_json(std::slice::from_ref(&wake));
+        let id = &hook.hook_id;
+        match self
+            .hook_store_retry(id, "expire_hook", || {
+                self.store()
+                    .finish_hook(id, HookState::Expired, wakes.as_deref())
+            })
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(e) => {
+                tracing::warn!(hook = %hook.hook_id.0, error = %e, "failed to persist hook expiry; the run is retried");
+                return Err(e);
+            }
+        }
+        self.finish_expiry(hook, &wake).await;
+        Ok(())
     }
 
-    /// Terminal-expiry tail shared by every expiry path (the caller has
-    /// already persisted `state = expired`): emit `hook:expired` (payload
-    /// shape parity with `hook:cancelled`) and wake the owner so the model
-    /// can consciously reschedule. The wake names the hook, its run count,
-    /// and the reschedule option, with `[hook logs]` per the existing wake
-    /// conventions (`reason: "expired"` in messageMetadata). A perpetual
-    /// hook may have fired repeatedly before expiring, so its notice reports
-    /// runs AND dispatches instead of "without a dispatch".
-    async fn finish_expiry(&self, hook: &Hook) {
-        self.emit_hook_event(HOOK_EXPIRED, hook, None).await;
+    /// The TTL-expiry wake: names the hook, its run count and the reschedule
+    /// option, with `[hook logs]` per the existing wake conventions
+    /// (`reason: "expired"`). A perpetual hook may have fired repeatedly
+    /// before expiring, so its notice reports runs AND dispatches instead of
+    /// "without a dispatch".
+    fn expiry_wake(&self, hook: &Hook) -> HookWake {
         let notice = intent_services::feature_api::harness::latest_hook_framing()
             .hook_expired_notice(
                 &hook.name,
@@ -2548,23 +2585,14 @@ impl HookServicesExt for Services {
                 hook.dispatch_count,
             );
         let notice = with_wake_logs(&notice, hook.last_logs.as_deref());
-        self.wake_hook_owner(hook, &notice, "expired").await;
-        // The last active hook settling can demote the derived displayStatus
-        // (§6.5) and drop the `waiting` flag (§5.1) — best-effort,
-        // transition-only emission.
-        self.maybe_emit_display_status_changed(&hook.workspace_id)
-            .await;
-        self.maybe_emit_waiting_changed(&hook.workspace_id).await;
+        self.hook_wake(hook, &notice, "expired")
     }
 
-    /// Terminal tail for a `runAt` fire that continued (no dispatch): the
-    /// one-shot timer fired and is retired — same persisted terminal state
-    /// (`expired`) and event/wake plumbing as [`Services::finish_expiry`](crate::hook_manager::HookServicesExt::finish_expiry),
-    /// but the notice says the timer FIRED rather than that a TTL elapsed
-    /// (the fire is the hook's purpose, not a watchdog giving up). The
-    /// caller has already persisted `state = expired`.
-    async fn finish_run_at_fire(&self, hook: &Hook) {
-        self.emit_hook_event(HOOK_EXPIRED, hook, None).await;
+    /// The wake of a `runAt` fire that continued (no dispatch): the one-shot
+    /// timer fired and is retired — the same persisted terminal state
+    /// (`expired`) and plumbing as the TTL expiry, but the notice says the
+    /// timer FIRED rather than that a TTL elapsed.
+    fn run_at_fired_wake(&self, hook: &Hook) -> HookWake {
         let notice = intent_services::feature_api::harness::latest_hook_framing()
             .hook_run_at_fired_notice(
                 &hook.name,
@@ -2572,8 +2600,20 @@ impl HookServicesExt for Services {
                 hook.run_at.as_deref().unwrap_or_default(),
             );
         let notice = with_wake_logs(&notice, hook.last_logs.as_deref());
-        self.wake_hook_owner(hook, &notice, "expired").await;
-        // Same settlement recompute as the expiry tail (§6.5 / §5.1).
+        self.hook_wake(hook, &notice, "expired")
+    }
+
+    /// Terminal-expiry tail shared by every expiry path (the caller has
+    /// already persisted `state = expired` with `wake` in the outbox): emit
+    /// `hook:expired` (payload shape parity with `hook:cancelled`) and
+    /// deliver the wake so the model can consciously reschedule.
+    async fn finish_expiry(&self, hook: &Hook, wake: &HookWake) {
+        self.emit_hook_event(HOOK_EXPIRED, hook, None).await;
+        self.deliver_hook_wakes(hook, std::slice::from_ref(wake))
+            .await;
+        // The last active hook settling can demote the derived displayStatus
+        // (§6.5) and drop the `waiting` flag (§5.1) — best-effort,
+        // transition-only emission.
         self.maybe_emit_display_status_changed(&hook.workspace_id)
             .await;
         self.maybe_emit_waiting_changed(&hook.workspace_id).await;
@@ -2595,44 +2635,35 @@ impl HookServicesExt for Services {
             .await;
     }
 
-    /// Wake the hook's owning agent via the automatic-delivery
-    /// `agent.sendMessage` path (queue behind an in-flight turn, question
-    /// hold respected). Best-effort: a delivery failure is logged, never
-    /// propagated — the hook's own lifecycle transition already persisted.
+    /// The owner wake of a hook transition ([`HookWake`]), for the hook's
+    /// outbox: the automatic-delivery `agent.sendMessage` text with the
+    /// `hook_wake` metadata and a deterministic id ([`hook_wake_id`]), which
+    /// the queued entry and the message row take, so a redelivery is a no-op.
     ///
-    /// Every wake reason (`dispatched` / `evicted` / `expired` /
-    /// `cancelled`) marks a terminal hook transition, so the deferral
-    /// backstop runs after the delivery attempt: a FAILED wake on an idle
-    /// owner whose last hook just terminated must still settle the owner's
-    /// deferred completion watches (a successful wake makes the backstop a
-    /// no-op — the queued/running wake turn owns the settlement).
-    ///
-    /// `dispatched` / `evicted` wakes additionally end with a state note
-    /// (after any `[hook logs]` section): a one-shot dispatch and any
-    /// eviction tell the owner the hook is retired and will not run again,
-    /// with a reschedule pointer — the expiry notice states this explicitly
-    /// in its own wording, and cancellation implies it. A re-armed PERPETUAL
-    /// dispatch is the one non-terminal wake: its note says the hook remains
-    /// active until `expiresAt`, with a `ws.hook.cancel` pointer.
-    /// `dispatched` wakes also carry `hookStillActive` in the `hook_wake`
-    /// messageMetadata (`true` only for the re-armed perpetual branch) so
-    /// consumers can tell the two apart without parsing the note text.
-    async fn wake_hook_owner(&self, hook: &Hook, message: &str, reason: &str) {
-        #[cfg(test)]
-        if let Some(park) = self.feature_hook_wake_park() {
-            park.pause().await;
-        }
+    /// `dispatched` / `evicted` wakes end with a state note (after any
+    /// `[hook logs]` section): a one-shot dispatch and any eviction tell the
+    /// owner the hook is retired and will not run again, with a reschedule
+    /// pointer — the expiry notice states this explicitly in its own
+    /// wording, and cancellation implies it. A re-armed PERPETUAL dispatch is
+    /// the one non-terminal wake: its note says the hook remains active until
+    /// `expiresAt`, with a `ws.hook.cancel` pointer. `dispatched` wakes also
+    /// carry `hookStillActive` in the `hook_wake` messageMetadata (`true`
+    /// only for the re-armed perpetual branch) so consumers can tell the two
+    /// apart without parsing the note text.
+    fn hook_wake(&self, hook: &Hook, message: &str, reason: &str) -> HookWake {
         // Only meaningful for `dispatched` wakes: a perpetual dispatch that
         // also lands at/after `expiresAt` is terminalized (Expired), not
-        // re-armed — the caller sends a separate `finish_expiry` wake for
-        // that, so this wake must NOT claim the hook remains active (it
-        // would contradict the immediately-following expiry notice).
+        // re-armed — the caller adds a separate expiry wake for that, so
+        // this wake must NOT claim the hook remains active (it would
+        // contradict the immediately-following expiry notice).
         let dispatch_still_active = hook.perpetual && hook.state != HookState::Expired;
+        let id = hook_wake_id(hook, reason);
         let mut metadata = json!({
             "type": "hook_wake",
             "hookId": hook.hook_id,
             "hookName": hook.name,
             "reason": reason,
+            "wakeId": id,
         });
         if reason == "dispatched" {
             metadata["hookStillActive"] = json!(dispatch_still_active);
@@ -2648,26 +2679,124 @@ impl HookServicesExt for Services {
         };
         // Messages often embed colored script output; deliver plain text.
         let message = intent_core::ansi::clean_terminal_text(message);
-        let content = harness.hook_wake_framing(&hook.name, &message, state_note.as_deref());
-        if let Err(e) = self
-            .feature_agent_wake()
-            .deliver_wake_message(
-                self,
-                &hook.workspace_id,
-                &hook.agent_id,
-                &content,
-                Some(&metadata),
-            )
-            .await
-        {
-            tracing::warn!(
-                hook = %hook.hook_id.0,
-                agent = %hook.agent_id.0,
-                error = %e,
-                "hook owner wake delivery failed"
-            );
+        HookWake {
+            id,
+            content: harness.hook_wake_framing(&hook.name, &message, state_note.as_deref()),
+            metadata,
+            written_at: now_iso(),
         }
-        self.resettle_owner_after_hook_terminal(hook).await;
+    }
+
+    /// Deliver `wakes` (already in `hook`'s outbox) to the owning agent via
+    /// the automatic-delivery `agent.sendMessage` path (queue behind an
+    /// in-flight turn, question hold respected), then clear them from the
+    /// outbox. A wake already queued or in the owner's history (same id) is
+    /// skipped by the delivery. Best-effort: a failed delivery is logged,
+    /// never propagated — the hook's own transition already persisted. A
+    /// failed wake stays in the outbox for
+    /// [`crate::hook_jobs::HookWakeOutboxJob`] unless the failure is
+    /// permanent (the owner is gone: `InvalidParams` / `NotFound`). A delivered wake is cleared
+    /// only once it is durable ([`Services::hook_wake_is_durable`](crate::hook_manager::HookServicesExt::hook_wake_is_durable): in the
+    /// owner's saved queue or messages, since a delivery may succeed with an
+    /// in-memory enqueue whose save failed) and shutdown has not begun (the
+    /// settings group, closed first, or automatic deliveries closed: its
+    /// queue entry may land after the queues' last save). A kept wake is
+    /// delivered by a later outbox pass, or found there by id and only
+    /// cleared. Delivery is therefore at least once: a kept wake the user
+    /// removed from the queue before that pass is queued again.
+    ///
+    /// Every wake marks a hook transition the owner may be waiting on, so
+    /// the deferral backstop runs after each delivery attempt: a FAILED wake
+    /// on an idle owner whose last hook just terminated must still settle
+    /// the owner's deferred completion watches (a successful wake makes the
+    /// backstop a no-op — the queued/running wake turn owns the settlement).
+    /// Whether hook wake `id` is saved for `agent_id`: in its saved queue
+    /// or its messages (a read error counts as not saved).
+    async fn hook_wake_is_durable(&self, agent_id: &AgentId, id: &str) -> bool {
+        if matches!(self.store().agent_queue_has(agent_id, id).await, Ok(true)) {
+            return true;
+        }
+        matches!(
+            self.store()
+                .get_agent_message_by_id_with_pruned(agent_id, id)
+                .await,
+            Ok(Some(_))
+        )
+    }
+
+    async fn deliver_hook_wakes(&self, hook: &Hook, wakes: &[HookWake]) {
+        let mut cleared = Vec::with_capacity(wakes.len());
+        for wake in wakes {
+            #[cfg(test)]
+            if let Some(park) = self.feature_hook_wake_park() {
+                park.pause().await;
+            }
+            #[cfg(test)]
+            let injected = self
+                .feature_hook_store_fault()
+                .and_then(|fault| (fault.lock().unwrap())("deliver_wake"));
+            #[cfg(not(test))]
+            let injected: Option<Error> = None;
+            let delivered = match injected {
+                Some(e) => Err(e),
+                None => {
+                    self.feature_agent_wake()
+                        .deliver_wake_message(
+                            self,
+                            &hook.workspace_id,
+                            &hook.agent_id,
+                            &wake.content,
+                            Some(&wake.metadata),
+                        )
+                        .await
+                }
+            };
+            match delivered {
+                Ok(_)
+                    if self.feature_settings_tasks().is_closed()
+                        || self.feature_delivery_tasks().is_closed() =>
+                {
+                    tracing::info!(
+                        hook = %hook.hook_id.0,
+                        "hook owner wake delivered during shutdown; the outbox keeps it"
+                    );
+                }
+                Ok(_) if self.hook_wake_is_durable(&hook.agent_id, &wake.id).await => {
+                    cleared.push(wake.id.as_str());
+                }
+                Ok(_) => {
+                    tracing::info!(
+                        hook = %hook.hook_id.0,
+                        "hook owner wake queued but not yet saved; the outbox keeps it"
+                    );
+                }
+                // The recipient is gone (`unknown agent id`, or its session
+                // vanished): no later pass can deliver it.
+                Err(e @ (Error::InvalidParams(_) | Error::NotFound(_))) => {
+                    tracing::warn!(
+                        hook = %hook.hook_id.0,
+                        agent = %hook.agent_id.0,
+                        error = %e,
+                        "hook owner wake undeliverable; dropping it"
+                    );
+                    cleared.push(wake.id.as_str());
+                }
+                // Anything else may be transient (`StoreBusy`, `Internal`,
+                // shutdown, a lost lease): the outbox keeps the wake.
+                Err(e) => {
+                    tracing::warn!(
+                        hook = %hook.hook_id.0,
+                        agent = %hook.agent_id.0,
+                        error = %e,
+                        "hook owner wake delivery failed; the outbox keeps it"
+                    );
+                }
+            }
+            self.resettle_owner_after_hook_terminal(hook).await;
+        }
+        if let Err(e) = self.store().clear_hook_wakes(&hook.hook_id, &cleared).await {
+            tracing::warn!(hook = %hook.hook_id.0, error = %e, "failed to clear delivered hook wakes");
+        }
     }
 
     /// Emit one `hook:*` lifecycle event with the canonical
@@ -2842,9 +2971,21 @@ mod tests {
         (tmp, root, services, ws, owner)
     }
 
+    use crate::test_runtime::start_hook_jobs;
+
+    /// Whether `id` has its `hook` job row (an active hook's schedule).
+    async fn hook_job_alive(svc: &Services, id: &HookId) -> bool {
+        svc.store()
+            .job_status(HOOK_JOB_KIND, &id.0)
+            .await
+            .expect("job status")
+            .is_some()
+    }
+
     #[tokio::test]
     async fn self_queue_owner_hook_retains_stale_warning_without_payloads() {
         let (_db, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let mut session = svc
             .store()
             .get_agent_session_without_messages(&owner)
@@ -2924,15 +3065,15 @@ mod tests {
         }
     }
 
-    /// Poll until the hook's scheduler task deregisters itself — the
-    /// terminal state persists BEFORE the loop exits, so asserting
-    /// `!hook_task_alive` right after a state wait races the teardown.
+    /// Poll until the hook's job row is gone and no run is in flight — the
+    /// terminal state persists BEFORE the run ends, so asserting either
+    /// right after a state wait races the run's tail.
     async fn wait_for_task_exit(svc: &Services, id: &HookId) {
         let deadline = std::time::Instant::now() + poll_deadline();
-        while svc.hook_task_alive(id) {
+        while hook_job_alive(svc, id).await || svc.hook_run_in_flight(id) {
             assert!(
                 std::time::Instant::now() < deadline,
-                "timed out waiting for the scheduler task to exit"
+                "timed out waiting for the hook's job to end"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -3035,6 +3176,7 @@ mod tests {
     #[cfg(unix)]
     async fn recursive_hook_worker(mode: &str) {
         let (_db, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // Three finite child validations exceed the two-evaluation boundary.
         // Repeat a name for direct nesting; alternate names and an async
         // helper for indirect nesting. Neither payload can reproduce itself.
@@ -3104,6 +3246,7 @@ mod tests {
     #[tokio::test]
     async fn hook_validation_allows_one_level_renewal() {
         let (_db, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // A finite two-generation renewal chain: each replacement only
         // schedules its successor on a later run, after its validation.
         let mut code = "return {dispatch: false, state: {armed: true}};".to_string();
@@ -3186,6 +3329,7 @@ mod tests {
     #[tokio::test]
     async fn slow_first_run_is_scheduled_within_the_call_budget() {
         let (_db, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let out = schedule_within_call_budget(
             &svc,
             &ws,
@@ -3218,6 +3362,7 @@ mod tests {
     #[tokio::test]
     async fn throwing_first_run_is_still_rejected_under_a_call_budget() {
         let (_db, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let out = schedule_within_call_budget(
             &svc,
             &ws,
@@ -3239,6 +3384,7 @@ mod tests {
     #[tokio::test]
     async fn first_run_without_time_to_compile_is_rejected() {
         let (_db, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let out = schedule_within_call_budget(
             &svc,
             &ws,
@@ -3261,6 +3407,7 @@ mod tests {
     async fn shutdown_cancels_nested_inline_validation_before_poll() {
         let (_db, _root, svc, ws, owner) = setup().await;
         let svc = svc.with_hook_eval_timeout(Duration::from_millis(500));
+        start_hook_jobs(&svc);
         svc.feature_delivery_tasks().close();
         // The same task-local depth used by a scheduled parent's ws.hook.schedule
         // binding. Pre-close removes the host-return/loop-entry scheduling race.
@@ -3296,6 +3443,7 @@ mod tests {
         // The child's first run gets the parent's remaining budget less the
         // 5 s reply reserve, so the parent budget must leave room to spin.
         let svc = svc.with_hook_eval_timeout(Duration::from_secs(20));
+        start_hook_jobs(&svc);
         let mgr = Arc::new(AgentManager::new(
             svc.clone(),
             Arc::new(BusEventSink::new(svc.feature_event_bus().cloned().unwrap())),
@@ -3367,6 +3515,7 @@ mod tests {
     #[tokio::test]
     async fn hook_validation_scope_survives_cancellation_and_parallel_work() {
         let (_db, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let other = AgentId::from("agent-parallel");
         svc.store()
             .insert_agent_session(&agent(&ws, &other.0))
@@ -3430,6 +3579,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_validates_name_delay_and_code() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // Name too long (51 chars > 50 cap).
         let err = svc
             .hook_schedule_op(
@@ -3466,6 +3616,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_requires_exactly_one_schedule_kind() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // No kind at all.
         let err = svc
             .hook_schedule_op(&ws, &owner, &json!({ "name": "ok", "code": "return;" }))
@@ -3514,6 +3665,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_validates_cron_expression() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         for bad in ["not a cron", "61 * * * *", "*/5 * * * * *", ""] {
             let err = svc
                 .hook_schedule_op(
@@ -3568,6 +3720,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_caps_cron_expression_bytes() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let padded = |total: usize| {
             let tail = "* * * *";
             format!("0{}{tail}", " ".repeat(total - 1 - tail.len()))
@@ -3639,6 +3792,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_validates_run_at() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let future = (OffsetDateTime::now_utc() + time::Duration::hours(2))
             .format(&Rfc3339)
             .unwrap();
@@ -3736,6 +3890,7 @@ mod tests {
     #[tokio::test]
     async fn hook_json_carries_schedule_kind_fields_only_when_set() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let out = svc
             .hook_schedule_op(
                 &ws,
@@ -3765,6 +3920,7 @@ mod tests {
     #[tokio::test]
     async fn hook_list_pages_follow_cursors_and_respect_the_byte_budget() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let pad = "x".repeat(200 * 1024);
         for i in 0..5 {
             let code = if i < 3 {
@@ -3840,6 +3996,7 @@ mod tests {
     #[tokio::test]
     async fn hook_list_bounds_an_oversized_singleton_row() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let quotes = "\"".repeat(300_000);
         let mut ids = Vec::new();
         for i in 0..3 {
@@ -3887,6 +4044,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_accepts_fifty_char_name() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let name = "b".repeat(50);
         let out = svc
             .hook_schedule_op(
@@ -3913,6 +4071,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_persists_perpetual_flag_and_defaults() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let out = svc
             .hook_schedule_op(
                 &ws,
@@ -3958,6 +4117,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_runs_immediately_and_registers_task() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let out = svc
             .hook_schedule_op(
                 &ws,
@@ -3975,7 +4135,7 @@ mod tests {
         assert_eq!(hook.state, HookState::Scheduled);
         assert_eq!(hook.run_count, 1);
         assert!(hook.next_run_at.is_some(), "nextRunAt persisted");
-        assert!(svc.hook_task_alive(&hook.hook_id), "task registered");
+        assert!(hook_job_alive(&svc, &hook.hook_id).await, "task registered");
         // Immediate first run emitted run-completed + scheduled.
         let types = hook_event_types(&svc, &ws, &[HOOK_RUN_COMPLETED, HOOK_SCHEDULED]).await;
         assert!(types.contains(&HOOK_RUN_COMPLETED.to_string()), "{types:?}");
@@ -3993,6 +4153,7 @@ mod tests {
     #[tokio::test]
     async fn list_defaults_to_active_and_lightens_retired_rows() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // A dispatching hook retires on its validation run, carrying state
         // and logs the light projection must drop.
         let out = svc
@@ -4069,6 +4230,7 @@ mod tests {
     #[tokio::test]
     async fn annotate_waiting_on_hooks_stamps_only_when_active_hooks_exist() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // No hooks at all: nothing stamped.
         let mut data = json!({ "agentId": owner.0 });
         let stamped = svc.annotate_waiting_on_hooks(&owner, &mut data).await;
@@ -4135,6 +4297,7 @@ mod tests {
     #[tokio::test]
     async fn immediate_dispatch_short_circuits_schedule() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let out = svc
             .hook_schedule_op(
                 &ws,
@@ -4154,7 +4317,10 @@ mod tests {
         // nit): `dispatchCount` means "fires so far" for every hook, not
         // just perpetual ones.
         assert_eq!(hook.dispatch_count, 1);
-        assert!(!svc.hook_task_alive(&hook.hook_id), "no task spawned");
+        assert!(
+            !hook_job_alive(&svc, &hook.hook_id).await,
+            "no task spawned"
+        );
         // Owner was woken with the dispatch message (store-only path — no
         // AgentManager attached in tests).
         let session = svc
@@ -4180,6 +4346,7 @@ mod tests {
     #[tokio::test]
     async fn perpetual_schedule_time_dispatch_persists_active_schedule() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let out = svc
             .hook_schedule_op(
                 &ws,
@@ -4199,7 +4366,7 @@ mod tests {
         assert_eq!(hook.state, HookState::Scheduled);
         assert!(hook.next_run_at.is_some(), "nextRunAt persisted");
         assert_eq!(hook.dispatch_count, 1);
-        assert!(svc.hook_task_alive(&hook.hook_id), "task spawned");
+        assert!(hook_job_alive(&svc, &hook.hook_id).await, "task spawned");
         let stored = svc.store().get_hook(&hook.hook_id).await.unwrap();
         assert_eq!(stored.state, HookState::Scheduled);
         assert_eq!(stored.dispatch_count, 1);
@@ -4238,6 +4405,7 @@ mod tests {
         let (_tmp, _root, svc, ws, owner) = setup().await;
         let skew = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let svc = svc.with_hook_clock_skew(skew.clone());
+        start_hook_jobs(&svc);
         // Skew "now" past the deadline before the validation run even
         // starts, so the dispatching first run is provably at/after expiry.
         skew.store(120_000, std::sync::atomic::Ordering::SeqCst);
@@ -4262,7 +4430,10 @@ mod tests {
         assert_eq!(hook.state, HookState::Expired);
         assert!(hook.next_run_at.is_none(), "no reschedule after expiry");
         assert_eq!(hook.dispatch_count, 1, "the fire still counted");
-        assert!(!svc.hook_task_alive(&hook.hook_id), "no task spawned");
+        assert!(
+            !hook_job_alive(&svc, &hook.hook_id).await,
+            "no task spawned"
+        );
         let stored = svc.store().get_hook(&hook.hook_id).await.unwrap();
         assert_eq!(stored.state, HookState::Expired);
         // The dispatch wake must not contradict the expiry notice: the
@@ -4284,6 +4455,7 @@ mod tests {
     #[tokio::test]
     async fn perpetual_dispatch_reschedules_and_counts_each_fire() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // The validation run sees "wait" and continues; flipping the note to
         // "go" makes every subsequent `runNow` dispatch — a perpetual hook
         // must survive each one.
@@ -4330,7 +4502,10 @@ mod tests {
             let h = wait_for_hook(&svc, &hook.hook_id, |h| h.state == HookState::Scheduled).await;
             assert_eq!(h.run_count, fire + 1, "validation run plus {fire} fires");
             assert!(h.next_run_at.is_some(), "fresh nextRunAt after fire {fire}");
-            assert!(svc.hook_task_alive(&hook.hook_id), "task alive after fire");
+            assert!(
+                hook_job_alive(&svc, &hook.hook_id).await,
+                "task alive after fire"
+            );
         }
         let text = wait_for_wake(&svc, &owner, "still green").await;
         assert!(text.contains("remains active until"), "{text}");
@@ -4348,6 +4523,7 @@ mod tests {
         let mut svc = svc.with_hook_clock_skew(skew.clone());
         let park = intent_services::feature_api::CompletionClassifyPark::new("hook eval");
         svc.set_hook_eval_park_for_test(park.clone());
+        start_hook_jobs(&svc);
         let mut gate = note(&ws, "perp-exp-gate", "wait");
         svc.store().insert_note(&gate).await.unwrap();
         let hook = Hook {
@@ -4378,7 +4554,6 @@ mod tests {
             dispatch_count: 0,
         };
         svc.store().insert_hook(&hook).await.unwrap();
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 1);
         svc.hook_run_now_op(&ws, &hook.hook_id)
             .await
             .expect("runNow");
@@ -4425,7 +4600,7 @@ mod tests {
         assert!(types.contains(&HOOK_EXPIRED.to_string()), "{types:?}");
         // Task deregistered after the terminal outcome.
         let deadline = std::time::Instant::now() + poll_deadline();
-        while svc.hook_task_alive(&hook.hook_id) {
+        while hook_job_alive(&svc, &hook.hook_id).await {
             assert!(std::time::Instant::now() < deadline, "task not removed");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -4587,6 +4762,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_rejects_when_first_run_throws() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let err = svc
             .hook_schedule_op(
                 &ws,
@@ -4614,6 +4790,7 @@ mod tests {
     #[tokio::test]
     async fn hook_script_run_ceiling_follows_default_hook_budget() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let err = svc
             .hook_schedule_op(
                 &ws,
@@ -4639,6 +4816,7 @@ mod tests {
     #[tokio::test]
     async fn hook_script_run_at_hook_ceiling_reaches_service_layer() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let err = svc
             .hook_schedule_op(
                 &ws,
@@ -4664,6 +4842,7 @@ mod tests {
     async fn hook_script_run_ceiling_follows_overridden_hook_budget() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
         let svc = svc.with_hook_eval_timeout(Duration::from_secs(20));
+        start_hook_jobs(&svc);
         let err = svc
             .hook_schedule_op(
                 &ws,
@@ -4685,6 +4864,7 @@ mod tests {
     async fn per_agent_cap_is_enforced() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
         let svc = svc.with_hooks_max_per_agent(2);
+        start_hook_jobs(&svc);
         for i in 0..2 {
             svc.hook_schedule_op(
                 &ws,
@@ -4713,9 +4893,68 @@ mod tests {
         assert!(err.to_string().contains("max 2"), "{err}");
     }
 
+    /// `a_hook_wake_is_delivered_once`: a crash between a hook's terminal
+    /// write and the owner's wake leaves the wake in the hook's outbox, and
+    /// the outbox job delivers it once; a second delivery (a crash after the
+    /// delivery, before the outbox was cleared) is a no-op, because the wake
+    /// keeps its deterministic id as the owner's message id.
+    #[tokio::test]
+    async fn a_hook_wake_is_delivered_once() {
+        let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
+        let hook = Hook {
+            hook_id: HookId::new(),
+            workspace_id: ws.clone(),
+            agent_id: owner.clone(),
+            name: "crash-window".to_string(),
+            code: "return { dispatch: true, message: 'x' };".to_string(),
+            delay_ms: 10_000,
+            cron: None,
+            run_at: None,
+            state: HookState::Dispatched,
+            created_at: now_iso(),
+            last_run_at: Some(now_iso()),
+            next_run_at: None,
+            run_count: 1,
+            last_error: None,
+            last_logs: None,
+            last_state: None,
+            expires_at: Some(next_run_at_iso(MAX_HOOK_TTL_MS)),
+            perpetual: false,
+            dispatch_count: 1,
+        };
+        let wake = svc.hook_wake(&hook, "the crash-window wake", "dispatched");
+        assert_eq!(wake.id, format!("hook-wake:{}:1", hook.hook_id.0));
+        // The terminal write committed with its wake; the process died
+        // before the delivery.
+        svc.store()
+            .insert_hook_with_wakes(&hook, wakes_json(std::slice::from_ref(&wake)).as_deref())
+            .await
+            .unwrap();
+        let later = OffsetDateTime::now_utc() + time::Duration::seconds(1);
+        assert_eq!(svc.redeliver_hook_wakes(later).await.unwrap(), 1);
+        assert_eq!(
+            wait_for_wake_count(&svc, &owner, "the crash-window wake", 1).await,
+            1
+        );
+        assert!(
+            svc.store().hook_pending_wakes().await.unwrap().is_empty(),
+            "delivery clears the outbox"
+        );
+        assert_eq!(svc.redeliver_hook_wakes(later).await.unwrap(), 0);
+
+        // Delivered, but the outbox was not cleared: the redelivery is a
+        // no-op.
+        svc.deliver_hook_wakes(&hook, std::slice::from_ref(&wake))
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(wake_count(&svc, &owner, "the crash-window wake").await, 1);
+    }
+
     #[tokio::test]
     async fn run_now_dispatch_wakes_owner_and_terminates() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // The script polls a note through the real `ws.*` bindings: the first
         // (validation) run sees "wait" and continues; the test then flips the
         // note to "go" and triggers a `runNow`, exercising the periodic
@@ -4769,7 +5008,7 @@ mod tests {
         assert!(text.contains(r#""hookStillActive":false"#), "{text}");
         // Task deregistered after the terminal outcome.
         let deadline = std::time::Instant::now() + poll_deadline();
-        while svc.hook_task_alive(&hook.hook_id) {
+        while hook_job_alive(&svc, &hook.hook_id).await {
             assert!(std::time::Instant::now() < deadline, "task not removed");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -4794,6 +5033,7 @@ mod tests {
         }
         let park = intent_services::feature_api::CompletionClassifyPark::new("hook wake");
         svc.set_hook_wake_park_for_test(park.clone());
+        start_hook_jobs(&svc);
         let mgr = Arc::new(AgentManager::new(
             svc.clone(),
             Arc::new(BusEventSink::new(svc.feature_event_bus().cloned().unwrap())),
@@ -4914,6 +5154,7 @@ mod tests {
             8,
         ));
         svc.attach_agent_manager(&mgr);
+        start_hook_jobs(&svc);
         let mut probe = note(&ws, "shutdown-probe", "wait");
         svc.store().insert_note(&probe).await.unwrap();
         let out = svc.hook_schedule_op(&ws, &owner, &json!({
@@ -4993,17 +5234,50 @@ mod tests {
         let restarted =
             crate::test_runtime::with_runtime(Services::new_isolated(svc.store().clone()));
         restarted.rehydrate_agent_queues().await.unwrap();
-        let queue = restarted.queue_snapshot_for_test(&owner);
-        assert_eq!(
-            queue.len(),
-            2,
-            "committed hook dispatch must survive scheduler shutdown"
+        // The committed dispatch's wake survives the shutdown exactly once,
+        // wherever the race between its delivery and the shutdown left it:
+        // in the durable queue, in the owner's messages (persisted for the
+        // interrupted turn's recovery) or still in the hook's outbox. One
+        // outbox pass, as the restarted process's runner makes, settles it:
+        // an undelivered wake is delivered (this test's restarted `Services`
+        // has no agent manager, so as the owner's message under its
+        // deterministic id), a delivered one is recognised by that id and
+        // only cleared.
+        let later = OffsetDateTime::now_utc() + Duration::from_secs(1);
+        let delivered = restarted.redeliver_hook_wakes(later).await.unwrap();
+        assert!(delivered <= 1, "{delivered}");
+        assert!(
+            svc.store().hook_pending_wakes().await.unwrap().is_empty(),
+            "the outbox pass settles the wake"
         );
+        let queue = restarted.queue_snapshot_for_test(&owner);
         assert_eq!(queue[0]["id"], "committed-hook-popped");
-        assert!(queue[1]["content"]
-            .as_str()
+        let queued = queue
+            .iter()
+            .filter(|e| {
+                e["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("keep committed wake")
+            })
+            .count();
+        let wake_id = format!("hook-wake:{}:1", hook.hook_id.0);
+        let as_message = svc
+            .store()
+            .get_agent_message_by_id(&owner, &wake_id)
+            .await
             .unwrap()
-            .contains("keep committed wake"));
+            .is_some();
+        assert_eq!(
+            queued + usize::from(as_message),
+            1,
+            "committed hook dispatch must survive scheduler shutdown exactly once: {queue:?}"
+        );
+        assert_eq!(
+            restarted.redeliver_hook_wakes(later).await.unwrap(),
+            0,
+            "a settled wake is not redelivered"
+        );
         assert!(mgr.list_busy().is_empty());
         assert_eq!(
             svc.store().get_hook(&hook.hook_id).await.unwrap().run_count,
@@ -5024,6 +5298,7 @@ mod tests {
             8,
         ));
         svc.attach_agent_manager(&mgr);
+        start_hook_jobs(&svc);
         let out = svc
             .hook_schedule_op(
                 &ws,
@@ -5107,8 +5382,9 @@ mod tests {
     #[tokio::test]
     async fn throwing_run_evicts_and_wakes_owner() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // Seed a scheduled row directly (the throwing script would fail the
-        // schedule-time validation run) and rehydrate to spawn its task.
+        // schedule-time validation run); its insert writes its job row.
         let hook = Hook {
             hook_id: HookId::new(),
             workspace_id: ws.clone(),
@@ -5131,7 +5407,6 @@ mod tests {
             dispatch_count: 0,
         };
         svc.store().insert_hook(&hook).await.unwrap();
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 1);
         svc.hook_run_now_op(&ws, &hook.hook_id)
             .await
             .expect("runNow");
@@ -5152,6 +5427,7 @@ mod tests {
     async fn timeout_run_evicts_and_wakes_owner() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
         let svc = svc.with_hook_eval_timeout(Duration::from_millis(200));
+        start_hook_jobs(&svc);
         let hook = Hook {
             hook_id: HookId::new(),
             workspace_id: ws.clone(),
@@ -5174,7 +5450,6 @@ mod tests {
             dispatch_count: 0,
         };
         svc.store().insert_hook(&hook).await.unwrap();
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 1);
         svc.hook_run_now_op(&ws, &hook.hook_id)
             .await
             .expect("runNow");
@@ -5259,6 +5534,7 @@ mod tests {
         let svc = svc
             .with_hook_store_retry_base(Duration::from_millis(5))
             .with_hook_store_fault(fault);
+        start_hook_jobs(&svc);
         svc.store()
             .insert_note(&note(&ws, "runs", ""))
             .await
@@ -5387,7 +5663,10 @@ mod tests {
                 "{step}: {:?}",
                 h.seen.lock().unwrap()
             );
-            assert!(h.svc.hook_task_alive(&h.id), "{step}: task must stay alive");
+            assert!(
+                hook_job_alive(&h.svc, &h.id).await,
+                "{step}: task must stay alive"
+            );
             // The next scheduled run occurs exactly once; the step now
             // succeeds on its first attempt.
             h.svc
@@ -5486,17 +5765,13 @@ mod tests {
         }
     }
 
-    /// The perpetual dispatch branch: a transient failure on the fire count,
-    /// the reschedule, or the return to `scheduled` still wakes the owner
-    /// exactly once per fire, keeps the task alive, and the next fire occurs
-    /// exactly once.
+    /// The perpetual dispatch branch: a transient failure on the fire count
+    /// or on the reschedule (the return to `scheduled` with its next run,
+    /// one guarded write) still wakes the owner exactly once per fire, keeps
+    /// the job alive, and the next fire occurs exactly once.
     #[tokio::test]
     async fn transient_store_error_on_perpetual_dispatch_reschedules_and_wakes_once() {
-        for step in [
-            "record_hook_dispatch",
-            "update_hook_next_run",
-            "update_hook_state(scheduled)",
-        ] {
+        for step in ["record_hook_dispatch", "update_hook_state(scheduled)"] {
             let h = flaky_hook(step, TICK_DISPATCH_SCRIPT, true).await;
             open_gate(&h.svc, &h.ws).await;
             h.svc.hook_run_now_op(&h.ws, &h.id).await.expect("runNow");
@@ -5506,7 +5781,10 @@ mod tests {
             .await;
             assert_eq!(hook.run_count, 2, "{step}");
             assert!(hook.next_run_at.is_some(), "{step}: rescheduled after fire");
-            assert!(h.svc.hook_task_alive(&h.id), "{step}: task must stay alive");
+            assert!(
+                hook_job_alive(&h.svc, &h.id).await,
+                "{step}: task must stay alive"
+            );
             assert_eq!(ticks(&h.svc, &h.ws).await, 2, "{step}: script ran once");
             assert_eq!(
                 h.seen.lock().unwrap().len(),
@@ -5571,6 +5849,7 @@ mod tests {
             .with_hook_clock_skew(skew)
             .with_hook_store_retry_base(Duration::from_millis(5))
             .with_hook_store_fault(fault);
+        start_hook_jobs(&svc);
         svc.store()
             .insert_note(&note(&ws, "runs", ""))
             .await
@@ -5619,6 +5898,7 @@ mod tests {
         let svc = svc
             .with_hook_store_retry_base(Duration::from_millis(5))
             .with_hook_store_fault(fault);
+        start_hook_jobs(&svc);
         svc.store()
             .insert_note(&note(&ws, "runs", ""))
             .await
@@ -5675,6 +5955,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_stops_task_and_fe_cancel_wakes_owner() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let out = svc
             .hook_schedule_op(
                 &ws,
@@ -5688,14 +5969,14 @@ mod tests {
             .await
             .expect("schedule");
         let hook: Hook = serde_json::from_value(out["hook"].clone()).unwrap();
-        assert!(svc.hook_task_alive(&hook.hook_id));
+        assert!(hook_job_alive(&svc, &hook.hook_id).await);
         // FE-initiated cancel (no agent caller) → owner woken.
         let cancelled = svc
             .hook_cancel_op(&ws, &hook.hook_id, None)
             .await
             .expect("cancel");
         assert_eq!(cancelled["hook"]["state"], json!("cancelled"));
-        assert!(!svc.hook_task_alive(&hook.hook_id), "task aborted");
+        assert!(!hook_job_alive(&svc, &hook.hook_id).await, "task aborted");
         let stored = svc.store().get_hook(&hook.hook_id).await.unwrap();
         assert_eq!(stored.state, HookState::Cancelled);
         assert!(stored.next_run_at.is_none());
@@ -5724,6 +6005,7 @@ mod tests {
     #[tokio::test]
     async fn owner_cancel_does_not_wake_owner() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let out = svc
             .hook_schedule_op(
                 &ws,
@@ -5758,6 +6040,7 @@ mod tests {
     #[tokio::test]
     async fn cross_agent_cancel_is_rejected_and_leaves_hook_active() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let other = AgentId::from("agent-other");
         svc.store()
             .insert_agent_session(&agent(&ws, "agent-other"))
@@ -5788,7 +6071,10 @@ mod tests {
         // The hook survives untouched: still scheduled, task alive, no wake.
         let stored = svc.store().get_hook(&hook.hook_id).await.unwrap();
         assert_eq!(stored.state, HookState::Scheduled);
-        assert!(svc.hook_task_alive(&hook.hook_id), "task still alive");
+        assert!(
+            hook_job_alive(&svc, &hook.hook_id).await,
+            "task still alive"
+        );
         let types = hook_event_types(&svc, &ws, &[]).await;
         assert!(
             !types.iter().any(|t| t == HOOK_CANCELLED),
@@ -5814,6 +6100,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn archive_cancels_active_hooks_and_leaves_terminal_hooks_untouched() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // A terminal hook first: an immediate dispatch short-circuits the
         // schedule, leaving a `dispatched` row with no live task.
         let out = svc
@@ -5844,7 +6131,7 @@ mod tests {
             .await
             .expect("schedule active");
         let hook: Hook = serde_json::from_value(out["hook"].clone()).unwrap();
-        assert!(svc.hook_task_alive(&hook.hook_id));
+        assert!(hook_job_alive(&svc, &hook.hook_id).await);
 
         let archived = svc
             .archive_workspace(ws.clone(), None)
@@ -5852,7 +6139,10 @@ mod tests {
             .expect("archive");
         assert!(archived.archived, "workspace archived");
 
-        assert!(!svc.hook_task_alive(&hook.hook_id), "hook task aborted");
+        assert!(
+            !hook_job_alive(&svc, &hook.hook_id).await,
+            "hook task aborted"
+        );
         let stored = svc.store().get_hook(&hook.hook_id).await.unwrap();
         assert_eq!(stored.state, HookState::Cancelled);
         assert!(stored.next_run_at.is_none());
@@ -5873,6 +6163,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn workspace_retire_from_active_cancels_active_hooks() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let out = svc
             .hook_schedule_op(
                 &ws,
@@ -5886,7 +6177,7 @@ mod tests {
             .await
             .expect("schedule active");
         let hook: Hook = serde_json::from_value(out["hook"].clone()).unwrap();
-        assert!(svc.hook_task_alive(&hook.hook_id));
+        assert!(hook_job_alive(&svc, &hook.hook_id).await);
         // Retire only admits a git worktree checkout: give the row one.
         let scratch =
             intent_services::feature_api::test_support::test_tempdir("intentd-retire-wt-");
@@ -5909,7 +6200,10 @@ mod tests {
             .expect("retire");
         assert_eq!(retired.status, intent_core::WorkspaceStatus::Retired);
 
-        assert!(!svc.hook_task_alive(&hook.hook_id), "hook task aborted");
+        assert!(
+            !hook_job_alive(&svc, &hook.hook_id).await,
+            "hook task aborted"
+        );
         let stored = svc.store().get_hook(&hook.hook_id).await.unwrap();
         assert_eq!(stored.state, HookState::Cancelled);
         let types = hook_event_types(&svc, &ws, &[HOOK_CANCELLED]).await;
@@ -5925,6 +6219,7 @@ mod tests {
     #[tokio::test]
     async fn retire_cancels_active_hooks_without_waking_the_owner() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // A terminal hook first: an immediate dispatch short-circuits the
         // schedule, leaving a `dispatched` row with no live task.
         let out = svc
@@ -5955,7 +6250,7 @@ mod tests {
             .await
             .expect("schedule active");
         let hook: Hook = serde_json::from_value(out["hook"].clone()).unwrap();
-        assert!(svc.hook_task_alive(&hook.hook_id));
+        assert!(hook_job_alive(&svc, &hook.hook_id).await);
         // A bystander agent's active hook must survive the sweep.
         let bystander = AgentId::from("agent-bystander");
         svc.store()
@@ -5982,7 +6277,10 @@ mod tests {
             .expect("retire");
         assert_eq!(res["success"], json!(true));
 
-        assert!(!svc.hook_task_alive(&hook.hook_id), "hook task aborted");
+        assert!(
+            !hook_job_alive(&svc, &hook.hook_id).await,
+            "hook task aborted"
+        );
         let stored = svc.store().get_hook(&hook.hook_id).await.unwrap();
         assert_eq!(stored.state, HookState::Cancelled);
         assert!(stored.next_run_at.is_none());
@@ -5993,7 +6291,7 @@ mod tests {
         assert_eq!(stored.state, HookState::Dispatched);
         let stored = svc.store().get_hook(&bystander_hook.hook_id).await.unwrap();
         assert_eq!(stored.state, HookState::Scheduled);
-        assert!(svc.hook_task_alive(&bystander_hook.hook_id));
+        assert!(hook_job_alive(&svc, &bystander_hook.hook_id).await);
         // NO wake notice from the sweep (contrast the archive sweep, which
         // does notify). The only message is the terminal hook's own earlier
         // dispatch wake.
@@ -6008,23 +6306,23 @@ mod tests {
             "no cancellation wake queued for the retired owner: {text}"
         );
 
-        // Restore does NOT resurrect: the row stays cancelled and boot
-        // rehydration resumes nothing new (the bystander's live task is
-        // skipped by idempotence).
+        // Restore does NOT resurrect: the row stays cancelled and the
+        // reconcile writes no job row for it (the bystander keeps its own).
         svc.agent_restore_op_for_test(owner.clone(), None)
             .await
             .expect("restore");
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 0);
+        assert_eq!(svc.reconcile_hook_jobs().await.unwrap(), 0);
         let stored = svc.store().get_hook(&hook.hook_id).await.unwrap();
         assert_eq!(stored.state, HookState::Cancelled);
     }
 
-    /// Restart backstop: boot rehydration prunes (cancels) active hook rows
-    /// whose owner is soft-retired — a crash window could have missed the
-    /// retire-time sweep ([`Services::cancel_agent_hooks`](crate::hook_manager::HookServicesExt::cancel_agent_hooks)).
+    /// Backstop: a run of a hook whose owner is soft-retired cancels it
+    /// instead — a crash window could have missed the retire-time sweep
+    /// ([`Services::cancel_agent_hooks`](crate::hook_manager::HookServicesExt::cancel_agent_hooks)).
     #[tokio::test]
-    async fn rehydration_prunes_hooks_of_retired_owner() {
+    async fn a_run_cancels_the_hooks_of_a_retired_owner() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let row = Hook {
             hook_id: HookId::new(),
             workspace_id: ws.clone(),
@@ -6053,9 +6351,13 @@ mod tests {
             .await
             .unwrap());
 
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 0);
-        assert!(!svc.hook_task_alive(&row.hook_id));
+        svc.hook_run_now_op(&ws, &row.hook_id)
+            .await
+            .expect("runNow");
+        wait_for_hook(&svc, &row.hook_id, |h| h.state == HookState::Cancelled).await;
+        wait_for_task_exit(&svc, &row.hook_id).await;
         let pruned = svc.store().get_hook(&row.hook_id).await.unwrap();
+        assert_eq!(pruned.run_count, 0, "the script never ran");
         assert_eq!(pruned.state, HookState::Cancelled);
         assert!(pruned.next_run_at.is_none());
     }
@@ -6093,6 +6395,7 @@ mod tests {
     #[tokio::test]
     async fn hook_initiated_archive_publishes_the_archive_delta() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // An unrelated active hook: the sweep must still cancel it.
         let out = svc
             .hook_schedule_op(
@@ -6190,7 +6493,7 @@ mod tests {
         ] {
             let hook = wait_for_hook(&svc, id, |h| h.state == HookState::Cancelled).await;
             assert!(hook.next_run_at.is_none(), "{label} has no nextRunAt");
-            assert!(!svc.hook_task_alive(id), "{label} task aborted");
+            assert!(!hook_job_alive(&svc, id).await, "{label} task aborted");
         }
     }
 
@@ -6200,6 +6503,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn delete_aborts_live_hook_tasks_eagerly() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let out = svc
             .hook_schedule_op(
                 &ws,
@@ -6213,12 +6517,12 @@ mod tests {
             .await
             .expect("schedule");
         let hook: Hook = serde_json::from_value(out["hook"].clone()).unwrap();
-        assert!(svc.hook_task_alive(&hook.hook_id));
+        assert!(hook_job_alive(&svc, &hook.hook_id).await);
 
         svc.delete_workspace(ws.clone()).await.expect("delete");
 
         assert!(
-            !svc.hook_task_alive(&hook.hook_id),
+            !hook_job_alive(&svc, &hook.hook_id).await,
             "hook task aborted eagerly, not at its next tick"
         );
         let err = svc.store().get_hook(&hook.hook_id).await.unwrap_err();
@@ -6252,6 +6556,7 @@ mod tests {
     #[tokio::test]
     async fn active_hook_sets_waiting_without_promoting_display_status() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         assert!(
             !svc.workspace_has_active_hooks_or_script_monitors_for_test(&ws)
                 .await
@@ -6308,6 +6613,7 @@ mod tests {
     #[tokio::test]
     async fn needs_attention_coexists_with_hook_waiting() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         svc.hook_schedule_op(
             &ws,
             &owner,
@@ -6339,6 +6645,7 @@ mod tests {
     #[tokio::test]
     async fn hook_transitions_never_emit_display_status_changed() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // Seed the last-observed baseline (a seed never emits).
         svc.maybe_emit_display_status_changed(&ws).await;
         assert_eq!(display_status_events(&svc, &ws).await, Vec::<String>::new());
@@ -6444,6 +6751,7 @@ mod tests {
     #[tokio::test]
     async fn hook_transitions_emit_waiting_changed_on_transition_only() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // Seed the last-observed baseline (a seed never emits).
         svc.maybe_emit_waiting_changed(&ws).await;
         assert_eq!(waiting_events(&svc, &ws).await, Vec::<bool>::new());
@@ -6491,6 +6799,7 @@ mod tests {
         let (_tmp, _root, svc, ws, owner) = setup().await;
         let skew = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let svc = svc.with_hook_clock_skew(skew.clone());
+        start_hook_jobs(&svc);
         svc.maybe_emit_waiting_changed(&ws).await;
 
         let out = svc
@@ -6528,16 +6837,21 @@ mod tests {
         }
     }
 
+    /// The reconcile (`jobs.reconcile-keyed`, and the transfer import)
+    /// writes the job row of each active hook that has none — rows from
+    /// before hooks were jobs — and none for terminal ones; a run of a hook
+    /// whose owner is gone cancels it instead of running it.
     #[tokio::test]
-    async fn rehydration_resumes_active_hooks_and_prunes_orphans() {
+    async fn the_reconcile_schedules_pre_upgrade_hooks_and_a_run_prunes_orphans() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let mk = |name: &str, state: HookState, agent: &AgentId| Hook {
             hook_id: HookId::new(),
             workspace_id: ws.clone(),
             agent_id: agent.clone(),
             name: name.to_string(),
             code: "return { dispatch: false };".to_string(),
-            delay_ms: 10_000,
+            delay_ms: 600_000,
             cron: None,
             run_at: None,
             state,
@@ -6564,6 +6878,11 @@ mod tests {
         let orphan = mk("orphan", HookState::Scheduled, &ghost_owner);
         for h in [&scheduled, &running, &done, &orphan] {
             svc.store().insert_hook(h).await.unwrap();
+            // As before hooks were jobs: no job rows.
+            svc.store()
+                .delete_keyed_job(HOOK_JOB_KIND, &h.hook_id.0)
+                .await
+                .unwrap();
         }
         svc.store()
             .set_agent_session_status(
@@ -6577,28 +6896,34 @@ mod tests {
             .await
             .unwrap();
 
-        let resumed = svc.rehydrate_hooks().await.expect("rehydrate");
-        assert_eq!(resumed, 2, "scheduled + running resume; others do not");
-        assert!(svc.hook_task_alive(&scheduled.hook_id));
-        assert!(svc.hook_task_alive(&running.hook_id));
-        assert!(!svc.hook_task_alive(&done.hook_id));
-        assert!(!svc.hook_task_alive(&orphan.hook_id));
-        // The mid-run row was healed back to scheduled with a fresh countdown.
-        let healed = svc.store().get_hook(&running.hook_id).await.unwrap();
-        assert_eq!(healed.state, HookState::Scheduled);
-        assert!(healed.next_run_at.is_some());
-        // The orphan was cancelled.
-        let orphaned = svc.store().get_hook(&orphan.hook_id).await.unwrap();
-        assert_eq!(orphaned.state, HookState::Cancelled);
-        // Idempotent: a second pass resumes nothing new.
-        assert_eq!(svc.rehydrate_hooks().await.expect("second pass"), 0);
+        assert_eq!(svc.reconcile_hook_jobs().await.expect("reconcile"), 3);
+        assert!(hook_job_alive(&svc, &scheduled.hook_id).await);
+        assert!(hook_job_alive(&svc, &running.hook_id).await);
+        assert!(!hook_job_alive(&svc, &done.hook_id).await);
+        assert!(hook_job_alive(&svc, &orphan.hook_id).await);
+        // Idempotent: a second pass writes nothing new.
+        assert_eq!(svc.reconcile_hook_jobs().await.expect("second pass"), 0);
+
+        // The orphan's run cancels it without running the script.
+        svc.hook_run_now_op(&ws, &orphan.hook_id)
+            .await
+            .expect("runNow");
+        let orphaned =
+            wait_for_hook(&svc, &orphan.hook_id, |h| h.state == HookState::Cancelled).await;
+        assert_eq!(orphaned.run_count, 3);
+        wait_for_task_exit(&svc, &orphan.hook_id).await;
+        // The mid-run row runs again on its next fire (a fresh delay), not
+        // at once: it is still `running` until then.
+        let mid = svc.store().get_hook(&running.hook_id).await.unwrap();
+        assert_eq!(mid.state, HookState::Running);
+        assert_eq!(mid.run_count, 3);
     }
 
-    /// Transfer reaches hook rehydration through the runtime port and the
-    /// daemon through `RuntimeServicesExt`; both run the same pass.
+    /// Transfer reaches the hook job reconcile through the runtime port.
     #[tokio::test]
-    async fn rehydration_through_the_port_and_daemon_entry_point() {
+    async fn the_hook_job_reconcile_runs_through_the_port() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let hook = Hook {
             hook_id: HookId::new(),
             workspace_id: ws.clone(),
@@ -6621,26 +6946,29 @@ mod tests {
             dispatch_count: 0,
         };
         svc.store().insert_hook(&hook).await.unwrap();
+        svc.store()
+            .delete_keyed_job(HOOK_JOB_KIND, &hook.hook_id.0)
+            .await
+            .unwrap();
 
-        let resumed = svc
+        let written = svc
             .feature_runtime()
-            .rehydrate_hooks(&svc)
+            .reconcile_hook_jobs(&svc)
             .await
-            .expect("port rehydrate");
-        assert_eq!(resumed, 1);
-        assert!(svc.hook_task_alive(&hook.hook_id));
-        let again = crate::runtime::RuntimeServicesExt::rehydrate_hooks(&svc)
+            .expect("port reconcile");
+        assert_eq!(written, 1);
+        assert!(hook_job_alive(&svc, &hook.hook_id).await);
+        let again = svc
+            .feature_runtime()
+            .reconcile_hook_jobs(&svc)
             .await
-            .expect("daemon rehydrate");
-        assert_eq!(
-            again, 0,
-            "the daemon entry point runs the same idempotent pass"
-        );
+            .expect("second pass");
+        assert_eq!(again, 0, "an idempotent pass");
     }
 
-    /// Row template for the rehydration-countdown tests below: a 10-minute
-    /// cadence hook whose persisted `next_run_at`/`expires_at` the caller
-    /// controls (intent-hq/monorepo#2856).
+    /// Row template for the countdown tests below: a 10-minute cadence hook
+    /// whose persisted `next_run_at`/`expires_at` the caller controls
+    /// (intent-hq/monorepo#2856).
     fn countdown_row(
         ws: &WorkspaceId,
         owner: &AgentId,
@@ -6671,113 +6999,14 @@ mod tests {
         }
     }
 
-    /// Deterministic pin for the verbatim-preservation contract: when the
-    /// persisted deadline is earlier than a fresh `now + delayMs` countdown,
-    /// [`resumed_next_run`] returns the persisted string VERBATIM (no
-    /// reparse/reformat drift) with the remaining time to it. The
-    /// integration test below can only observe this best-effort — under
-    /// load the due run may fire before the row is read
-    /// (intent-hq/monorepo#3055).
-    #[test]
-    fn resumed_next_run_preserves_earlier_deadline_verbatim() {
-        let (ws, owner) = (WorkspaceId::new(), AgentId::from("agent-hooks"));
-        // 60s out: comfortably earlier than the fresh 10-minute cadence, and
-        // wide enough that the remaining-delay bounds below hold under any
-        // realistic scheduler stall between building the row and the call.
-        let due_at = next_run_at_iso(60_000);
-        let hook = countdown_row(
-            &ws,
-            &owner,
-            "verbatim",
-            Some(due_at.clone()),
-            next_run_at_iso(MAX_HOOK_TTL_MS),
-        );
-        let (next_run_at, initial_delay) = resumed_next_run(&hook);
-        assert_eq!(next_run_at, due_at, "persisted deadline kept verbatim");
-        assert!(
-            initial_delay > Duration::from_secs(30) && initial_delay <= Duration::from_secs(60),
-            "remaining time to the persisted deadline — neither an immediate \
-             run nor a fresh cadence: {initial_delay:?}"
-        );
-    }
-
-    /// Kind-aware rehydration ([`resumed_next_run`]): `runAt` rows resume
-    /// to the ABSOLUTE one-shot deadline (verbatim, even when overdue or
-    /// interrupted mid-run — a `delay_ms` of 0 must never leak in as a
-    /// fresh countdown), and `cron` rows resume to the persisted absolute
-    /// deadline, recomputing from the expression only when the deadline is
-    /// absent/garbled or the row was interrupted mid-run.
-    #[test]
-    fn resumed_next_run_is_schedule_kind_aware() {
-        let (ws, owner) = (WorkspaceId::new(), AgentId::from("agent-hooks"));
-        let row = |cron: Option<&str>, run_at: Option<String>, next: Option<String>| {
-            let mut h = countdown_row(&ws, &owner, "kind", next, next_run_at_iso(MAX_HOOK_TTL_MS));
-            h.delay_ms = 0;
-            h.cron = cron.map(str::to_string);
-            h.run_at = run_at;
-            h
-        };
-
-        // runAt, future: absolute deadline verbatim, positive remaining.
-        let future = next_run_at_iso(60_000);
-        let hook = row(None, Some(future.clone()), Some(future.clone()));
-        let (next, delay) = resumed_next_run(&hook);
-        assert_eq!(next, future, "one-shot deadline kept verbatim");
-        assert!(delay > Duration::from_secs(30) && delay <= Duration::from_secs(60));
-
-        // runAt, overdue (fire passed while the daemon was down, still
-        // inside the grace window): resumes to the deadline with a prompt
-        // run — not `now + 0`-style drift.
-        let overdue = next_run_at_iso(-60_000);
-        let hook = row(None, Some(overdue.clone()), Some(overdue.clone()));
-        let (next, delay) = resumed_next_run(&hook);
-        assert_eq!(next, overdue);
-        assert_eq!(delay, Duration::ZERO, "overdue fire runs promptly");
-
-        // runAt interrupted mid-run: the timer never completed a run, so
-        // the deadline still stands (no fresh-cadence branch for one-shots).
-        let mut hook = row(None, Some(overdue.clone()), Some(overdue.clone()));
-        hook.state = HookState::Running;
-        let (next, delay) = resumed_next_run(&hook);
-        assert_eq!(next, overdue);
-        assert_eq!(delay, Duration::ZERO);
-
-        // cron, persisted deadline: resumes to it verbatim (overdue ⇒
-        // prompt run), not a recompute that would silently skip the tick.
-        let hook = row(Some("*/5 * * * *"), None, Some(overdue.clone()));
-        let (next, delay) = resumed_next_run(&hook);
-        assert_eq!(next, overdue, "persisted cron deadline kept verbatim");
-        assert_eq!(delay, Duration::ZERO);
-
-        // cron, no persisted deadline: recomputes from the expression —
-        // strictly in the future, within the 5-minute cadence.
-        let hook = row(Some("*/5 * * * *"), None, None);
-        let (next, delay) = resumed_next_run(&hook);
-        let parsed = OffsetDateTime::parse(&next, &Rfc3339).expect("recomputed deadline parses");
-        assert!(parsed > OffsetDateTime::now_utc() - time::Duration::seconds(1));
-        assert!(delay <= Duration::from_secs(300), "within the cadence");
-
-        // cron interrupted mid-run: the persisted deadline belongs to the
-        // run that already started — recompute instead of re-firing it.
-        let mut hook = row(Some("*/5 * * * *"), None, Some(overdue.clone()));
-        hook.state = HookState::Running;
-        let (next, _) = resumed_next_run(&hook);
-        assert_ne!(next, overdue, "interrupted tick's deadline dropped");
-        let parsed = OffsetDateTime::parse(&next, &Rfc3339).expect("recomputed deadline parses");
-        assert!(
-            parsed > OffsetDateTime::now_utc(),
-            "recomputed strictly in the future: {next}"
-        );
-    }
-
-    /// A restart must not push a hook's countdown back: rehydration resumes
-    /// with the EARLIER of the persisted `nextRunAt` and a fresh
-    /// `now + delayMs` countdown (intent-hq/monorepo#2856), so a
+    /// A hook's job row is due at its persisted `nextRunAt`, so a
     /// long-cadence hook nearing its run keeps that near deadline — and the
-    /// run actually fires on it — instead of restarting a full period out.
+    /// run actually fires on it — instead of restarting a full period out
+    /// (intent-hq/monorepo#2856).
     #[tokio::test]
-    async fn rehydration_preserves_earlier_persisted_next_run_at() {
+    async fn a_hook_runs_at_its_persisted_next_run() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // 10-minute cadence, but the persisted countdown is nearly done:
         // the run is due 1s out.
         let due_at = next_run_at_iso(1_000);
@@ -6789,12 +7018,10 @@ mod tests {
             next_run_at_iso(MAX_HOOK_TTL_MS),
         );
         svc.store().insert_hook(&hook).await.unwrap();
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 1);
-        // The persisted countdown survives the restart verbatim... unless
-        // the due run already fired under load (`update_hook_run` replaces
-        // `next_run_at` atomically with the `run_count` bump), which itself
-        // proves the near deadline was honored. The verbatim min semantics
-        // are pinned by `resumed_next_run_preserves_earlier_deadline_verbatim`.
+        // The persisted countdown stays verbatim... unless the due run
+        // already fired under load (`update_hook_run` replaces `next_run_at`
+        // atomically with the `run_count` bump), which itself proves the
+        // near deadline was honored.
         let stored = svc.store().get_hook(&hook.hook_id).await.unwrap();
         if stored.run_count == 1 {
             assert_eq!(stored.next_run_at.as_deref(), Some(due_at.as_str()));
@@ -6811,12 +7038,13 @@ mod tests {
         assert!(ran.next_run_at.is_some(), "rescheduled after the run");
     }
 
-    /// A hook whose persisted `nextRunAt` passed while the daemon was down
-    /// is overdue: it runs promptly after rehydration — not dropped, not
-    /// pushed a full `delayMs` period out (intent-hq/monorepo#2856).
+    /// A hook whose persisted `nextRunAt` passed while no runner ran is
+    /// overdue: it runs promptly — not dropped, not pushed a full `delayMs`
+    /// period out (intent-hq/monorepo#2856).
     #[tokio::test]
-    async fn rehydration_runs_overdue_hook_promptly() {
+    async fn an_overdue_hook_runs_promptly() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let hook = countdown_row(
             &ws,
             &owner,
@@ -6825,7 +7053,6 @@ mod tests {
             next_run_at_iso(MAX_HOOK_TTL_MS),
         );
         svc.store().insert_hook(&hook).await.unwrap();
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 1);
         // Wait on state too — `run_count` persists before the
         // Running→Scheduled write (intent-hq/monorepo#3055).
         let ran = wait_for_hook(&svc, &hook.hook_id, |h| {
@@ -6835,14 +7062,15 @@ mod tests {
         assert!(ran.next_run_at.is_some(), "rescheduled after the run");
     }
 
-    /// A row persisted mid-run (`Running`) keeps the fresh-cadence recovery:
-    /// its `nextRunAt` is the deadline of the run that already started, so
-    /// min semantics would immediately re-execute a potentially
-    /// non-idempotent interrupted run. It resumes `Scheduled` with a full
-    /// `delayMs` countdown instead.
+    /// A row left mid-run (`Running`) by a run cut short before hooks
+    /// were jobs keeps the fresh-cadence recovery: its `nextRunAt` is the
+    /// deadline of the run that already started, so the reconcile makes its
+    /// row due a full `delayMs` out instead of re-executing a potentially
+    /// non-idempotent run at once.
     #[tokio::test]
-    async fn rehydration_gives_interrupted_running_row_fresh_countdown() {
+    async fn the_reconcile_gives_an_interrupted_running_row_a_fresh_countdown() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let mut hook = countdown_row(
             &ws,
             &owner,
@@ -6852,58 +7080,86 @@ mod tests {
         );
         hook.state = HookState::Running;
         svc.store().insert_hook(&hook).await.unwrap();
-        let before = OffsetDateTime::now_utc();
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 1);
-        let stored = svc.store().get_hook(&hook.hook_id).await.unwrap();
-        assert_eq!(stored.state, HookState::Scheduled);
-        let next = OffsetDateTime::parse(stored.next_run_at.as_deref().unwrap(), &Rfc3339)
-            .expect("parse resumed nextRunAt");
+        svc.store()
+            .delete_keyed_job(HOOK_JOB_KIND, &hook.hook_id.0)
+            .await
+            .unwrap();
+        assert_eq!(svc.reconcile_hook_jobs().await.unwrap(), 1);
+        let due_in = svc
+            .store()
+            .job_status(HOOK_JOB_KIND, &hook.hook_id.0)
+            .await
+            .unwrap()
+            .expect("a row")
+            .due_in;
         assert!(
-            next >= before + time::Duration::milliseconds(600_000),
-            "full countdown, not the interrupted run's overdue deadline"
+            due_in >= Duration::from_secs(590),
+            "full countdown, not the interrupted run's overdue deadline: {due_in:?}"
         );
+        let stored = svc.store().get_hook(&hook.hook_id).await.unwrap();
         assert_eq!(stored.run_count, 1, "no immediate re-execution");
     }
 
-    /// Rows with no persisted `nextRunAt` fall back to the fresh
-    /// `now + delayMs` countdown, and a persisted deadline LATER than the
-    /// fresh countdown is tightened to it (min semantics: a restart never
-    /// schedules a hook later than `now + delayMs` either).
+    /// A row with no persisted `nextRunAt` (or an unparseable one) is due a
+    /// fresh `now + delayMs` countdown out; a persisted deadline is kept as
+    /// it is.
     #[tokio::test]
-    async fn rehydration_fresh_countdown_when_absent_or_later() {
+    async fn a_hook_row_without_a_next_run_waits_a_fresh_delay() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let far_out = next_run_at_iso(MAX_HOOK_TTL_MS);
         let absent = countdown_row(&ws, &owner, "absent", None, far_out.clone());
-        let later = countdown_row(&ws, &owner, "later", Some(far_out.clone()), far_out.clone());
         let garbled = countdown_row(
             &ws,
             &owner,
             "garbled",
             Some("not-a-timestamp".into()),
+            far_out.clone(),
+        );
+        let later = countdown_row(
+            &ws,
+            &owner,
+            "later",
+            Some(next_run_at_iso(3_600_000)),
             far_out,
         );
-        svc.store().insert_hook(&absent).await.unwrap();
-        svc.store().insert_hook(&later).await.unwrap();
-        svc.store().insert_hook(&garbled).await.unwrap();
-        let before = OffsetDateTime::now_utc();
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 3);
-        let after = OffsetDateTime::now_utc();
-        for hook in [&absent, &later, &garbled] {
-            let stored = svc.store().get_hook(&hook.hook_id).await.unwrap();
-            let next = OffsetDateTime::parse(stored.next_run_at.as_deref().unwrap(), &Rfc3339)
-                .expect("parse resumed nextRunAt");
-            let delay = time::Duration::milliseconds(600_000);
-            assert!(next >= before + delay, "{}: full countdown", hook.name);
-            assert!(next <= after + delay, "{}: no later than fresh", hook.name);
+        for hook in [&absent, &garbled, &later] {
+            svc.store().insert_hook(hook).await.unwrap();
         }
+        let due_in = |hook: &Hook| {
+            let svc = svc.clone();
+            let id = hook.hook_id.0.clone();
+            async move {
+                svc.store()
+                    .job_status(HOOK_JOB_KIND, &id)
+                    .await
+                    .unwrap()
+                    .expect("a row")
+                    .due_in
+            }
+        };
+        for hook in [&absent, &garbled] {
+            let due = due_in(hook).await;
+            assert!(
+                due > Duration::from_secs(570) && due <= Duration::from_secs(600),
+                "{}: a fresh countdown, {due:?}",
+                hook.name
+            );
+        }
+        let due = due_in(&later).await;
+        assert!(
+            due > Duration::from_secs(3_570) && due <= Duration::from_secs(3_600),
+            "the persisted deadline: {due:?}"
+        );
     }
 
     /// The expiry guard outranks an overdue countdown: a hook whose
-    /// persisted `nextRunAt` AND `expiresAt` both passed while the daemon
-    /// was down expires at boot without ever running.
+    /// persisted `nextRunAt` AND `expiresAt` both passed while no runner ran
+    /// expires on its next run without running the script.
     #[tokio::test]
-    async fn rehydration_expires_overdue_hook_past_deadline() {
+    async fn an_overdue_hook_past_its_deadline_expires_without_running() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let hook = countdown_row(
             &ws,
             &owner,
@@ -6912,11 +7168,203 @@ mod tests {
             next_run_at_iso(-60_000),
         );
         svc.store().insert_hook(&hook).await.unwrap();
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 0);
         let expired = wait_for_hook(&svc, &hook.hook_id, |h| h.state == HookState::Expired).await;
         assert_eq!(expired.run_count, 1, "no run at/after expiry");
         assert!(expired.next_run_at.is_none());
-        assert!(!svc.hook_task_alive(&hook.hook_id));
+        assert!(!hook_job_alive(&svc, &hook.hook_id).await);
+    }
+
+    /// A failed expiry write announces nothing and keeps the hook's job
+    /// row (the run fails and is retried): the hook stays active in the
+    /// store, so it must keep a row, and its owner is not told it expired.
+    #[tokio::test]
+    async fn a_failed_expiry_write_keeps_the_job_row() {
+        let (_tmp, _root, svc, ws, owner) = setup().await;
+        let (fault, seen) = store_fault("expire_hook", usize::MAX);
+        let svc = svc
+            .with_hook_store_retry_base(Duration::from_millis(5))
+            .with_hook_store_fault(fault);
+        start_hook_jobs(&svc);
+        let hook = countdown_row(
+            &ws,
+            &owner,
+            "expiry-write-fails",
+            Some(next_run_at_iso(-120_000)),
+            next_run_at_iso(-60_000),
+        );
+        svc.store().insert_hook(&hook).await.unwrap();
+        let deadline = std::time::Instant::now() + poll_deadline();
+        while seen.lock().unwrap().len() < HOOK_STORE_RETRY_ATTEMPTS as usize {
+            assert!(std::time::Instant::now() < deadline, "the expiry run ran");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Past the first run's retries the runner has recorded its failure.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let stored = svc.store().get_hook(&hook.hook_id).await.unwrap();
+        assert_eq!(stored.state, HookState::Scheduled);
+        assert!(
+            hook_job_alive(&svc, &hook.hook_id).await,
+            "an active hook keeps its job row"
+        );
+        let types = hook_event_types(&svc, &ws, &[]).await;
+        assert!(!types.contains(&HOOK_EXPIRED.to_string()), "{types:?}");
+        assert_eq!(wake_count(&svc, &owner, "expired").await, 0);
+    }
+
+    /// A cancel that loses the race to a run's own terminal write (the hook
+    /// already dispatched) is refused and leaves that run alone, so the run
+    /// finishes its tail (its event and its owner's wake).
+    #[tokio::test]
+    async fn a_cancel_after_the_run_ended_the_hook_does_not_stop_the_run() {
+        let (_tmp, _root, svc, ws, owner) = setup().await;
+        let hook = countdown_row(
+            &ws,
+            &owner,
+            "ended-first",
+            Some(next_run_at_iso(600_000)),
+            next_run_at_iso(3_600_000),
+        );
+        svc.store().insert_hook(&hook).await.unwrap();
+        // The run in flight in this process, which just committed the
+        // hook's dispatch.
+        let stop = Arc::new(tokio::sync::Notify::new());
+        svc.runtime()
+            .hook_tasks
+            .lock()
+            .unwrap()
+            .insert(hook.hook_id.clone(), Arc::clone(&stop));
+        assert!(svc
+            .store()
+            .finish_hook(&hook.hook_id, HookState::Dispatched, None)
+            .await
+            .unwrap());
+        let err = svc
+            .hook_cancel_op(&ws, &hook.hook_id, Some(&owner))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidParams(_)), "{err}");
+        let stopped = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(100)),
+            stop.notified(),
+        )
+        .await;
+        assert!(stopped.is_err(), "the run was not stopped");
+    }
+
+    /// A wake delivered once shutdown has begun stays in the outbox (its
+    /// queue entry may miss the queues' last save); the next process's
+    /// outbox pass finds it delivered and only clears it.
+    #[tokio::test]
+    async fn a_wake_delivered_during_shutdown_stays_in_the_outbox_until_the_next_pass() {
+        let (_tmp, _root, svc, ws, owner) = setup().await;
+        let mut hook = countdown_row(
+            &ws,
+            &owner,
+            "shutdown-wake",
+            None,
+            next_run_at_iso(3_600_000),
+        );
+        hook.state = HookState::Dispatched;
+        hook.dispatch_count = 1;
+        let wake = svc.hook_wake(&hook, "late wake", "dispatched");
+        svc.store()
+            .insert_hook_with_wakes(&hook, wakes_json(std::slice::from_ref(&wake)).as_deref())
+            .await
+            .unwrap();
+        svc.feature_settings_tasks().close();
+        svc.deliver_hook_wakes(&hook, std::slice::from_ref(&wake))
+            .await;
+        assert_eq!(wait_for_wake_count(&svc, &owner, "late wake", 1).await, 1);
+        assert_eq!(
+            svc.store().hook_pending_wakes().await.unwrap().len(),
+            1,
+            "kept for the next process"
+        );
+        let restarted =
+            crate::test_runtime::with_runtime(Services::new_isolated(svc.store().clone()));
+        let later = OffsetDateTime::now_utc() + Duration::from_secs(1);
+        assert_eq!(restarted.redeliver_hook_wakes(later).await.unwrap(), 1);
+        assert!(svc.store().hook_pending_wakes().await.unwrap().is_empty());
+        assert_eq!(
+            wake_count(&svc, &owner, "late wake").await,
+            1,
+            "not doubled"
+        );
+    }
+
+    /// A delivery that fails with a transient store error (`StoreBusy`: a
+    /// pool checkout timed out before anything was queued) keeps the wake
+    /// in the outbox; the next pass delivers it. A permanent failure (the
+    /// owner is gone) drops it.
+    #[tokio::test]
+    async fn a_store_busy_delivery_keeps_the_wake_and_a_gone_owner_drops_it() {
+        let (_tmp, _root, svc, ws, owner) = setup().await;
+        let busy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fault: HookStoreFault = {
+            let busy = Arc::clone(&busy);
+            Arc::new(Mutex::new(Box::new(move |name: &str| {
+                (name == "deliver_wake" && busy.load(std::sync::atomic::Ordering::SeqCst))
+                    .then(|| Error::StoreBusy("pool timed out".to_string()))
+            })))
+        };
+        let svc = svc.with_hook_store_fault(fault);
+        let mut hook = countdown_row(&ws, &owner, "busy-wake", None, next_run_at_iso(3_600_000));
+        hook.state = HookState::Dispatched;
+        hook.dispatch_count = 1;
+        let wake = svc.hook_wake(&hook, "busy wake", "dispatched");
+        svc.store()
+            .insert_hook_with_wakes(&hook, wakes_json(std::slice::from_ref(&wake)).as_deref())
+            .await
+            .unwrap();
+        svc.deliver_hook_wakes(&hook, std::slice::from_ref(&wake))
+            .await;
+        assert_eq!(
+            svc.store().hook_pending_wakes().await.unwrap().len(),
+            1,
+            "a transient failure keeps the wake"
+        );
+        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        let later = OffsetDateTime::now_utc() + Duration::from_secs(1);
+        assert_eq!(svc.redeliver_hook_wakes(later).await.unwrap(), 1);
+        assert_eq!(wait_for_wake_count(&svc, &owner, "busy wake", 1).await, 1);
+        assert!(svc.store().hook_pending_wakes().await.unwrap().is_empty());
+
+        // An owner that is gone cannot take a later delivery either.
+        let mut orphan =
+            countdown_row(&ws, &owner, "orphan-wake", None, next_run_at_iso(3_600_000));
+        orphan.state = HookState::Dispatched;
+        let wake = svc.hook_wake(&orphan, "orphan wake", "dispatched");
+        svc.store()
+            .insert_hook_with_wakes(&orphan, wakes_json(std::slice::from_ref(&wake)).as_deref())
+            .await
+            .unwrap();
+        let mut gone = orphan.clone();
+        gone.agent_id = AgentId("agent-gone".to_string());
+        svc.deliver_hook_wakes(&gone, std::slice::from_ref(&wake))
+            .await;
+        assert!(svc.store().hook_pending_wakes().await.unwrap().is_empty());
+    }
+
+    /// The outbox pass leaves a wake younger than its bound (it may still be
+    /// in its own run's delivery) and delivers it once the bound passes it.
+    #[tokio::test]
+    async fn the_outbox_pass_skips_a_wake_younger_than_its_bound() {
+        let (_tmp, _root, svc, ws, owner) = setup().await;
+        let mut hook = countdown_row(&ws, &owner, "young-wake", None, next_run_at_iso(3_600_000));
+        hook.state = HookState::Dispatched;
+        let wake = svc.hook_wake(&hook, "young wake", "dispatched");
+        svc.store()
+            .insert_hook_with_wakes(&hook, wakes_json(&[wake]).as_deref())
+            .await
+            .unwrap();
+        let bound = OffsetDateTime::now_utc() - crate::hook_jobs::HOOK_WAKE_REDELIVERY_AGE;
+        assert_eq!(svc.redeliver_hook_wakes(bound).await.unwrap(), 0);
+        assert_eq!(svc.store().hook_pending_wakes().await.unwrap().len(), 1);
+        assert_eq!(wake_count(&svc, &owner, "young wake").await, 0);
+        let later = OffsetDateTime::now_utc() + Duration::from_secs(1);
+        assert_eq!(svc.redeliver_hook_wakes(later).await.unwrap(), 1);
+        assert!(svc.store().hook_pending_wakes().await.unwrap().is_empty());
+        assert_eq!(wait_for_wake_count(&svc, &owner, "young wake", 1).await, 1);
     }
 
     /// A cron hook's post-run reschedule recomputes the next fire from the
@@ -6926,6 +7374,7 @@ mod tests {
     #[tokio::test]
     async fn cron_run_reschedules_from_expression() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let out = svc
             .hook_schedule_op(
                 &ws,
@@ -6958,7 +7407,10 @@ mod tests {
             "the every-minute expression's next occurrence, not a stale or \
              far-out deadline: {next}"
         );
-        assert!(svc.hook_task_alive(&hook.hook_id), "task still alive");
+        assert!(
+            hook_job_alive(&svc, &hook.hook_id).await,
+            "task still alive"
+        );
     }
 
     /// `runNow` on a `runAt` hook fires the one-shot EARLY and retires it —
@@ -6968,6 +7420,7 @@ mod tests {
     #[tokio::test]
     async fn run_now_on_run_at_fires_early_and_retires() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let out = svc
             .hook_schedule_op(
                 &ws,
@@ -7002,8 +7455,9 @@ mod tests {
     #[tokio::test]
     async fn run_at_fire_without_dispatch_retires_hook() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
-        // Overdue-but-in-grace row (fire passed while the daemon was down):
-        // rehydration resumes it to the absolute deadline and the run starts
+        start_hook_jobs(&svc);
+        // Overdue-but-in-grace row (fire passed while no runner ran): its
+        // job row is due at the absolute deadline, so the run starts
         // promptly — the deterministic way to drive a one-shot fire without
         // waiting out a real future timestamp.
         let fire_at = next_run_at_iso(-5_000);
@@ -7017,7 +7471,6 @@ mod tests {
         hook.delay_ms = 0;
         hook.run_at = Some(fire_at);
         svc.store().insert_hook(&hook).await.unwrap();
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 1);
         let fired = wait_for_hook(&svc, &hook.hook_id, |h| h.state == HookState::Expired).await;
         assert_eq!(fired.run_count, 2, "the fire ran exactly once");
         assert!(fired.next_run_at.is_none(), "no re-arm after the fire");
@@ -7034,6 +7487,7 @@ mod tests {
     #[tokio::test]
     async fn run_at_fire_with_dispatch_wakes_owner() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let fire_at = next_run_at_iso(-5_000);
         let mut hook = countdown_row(
             &ws,
@@ -7046,7 +7500,6 @@ mod tests {
         hook.run_at = Some(fire_at);
         hook.code = "return { dispatch: true, message: 'timer went off' };".to_string();
         svc.store().insert_hook(&hook).await.unwrap();
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 1);
         let fired = wait_for_hook(&svc, &hook.hook_id, |h| h.state == HookState::Dispatched).await;
         assert_eq!(fired.dispatch_count, 1);
         assert!(fired.next_run_at.is_none());
@@ -7058,6 +7511,7 @@ mod tests {
     #[tokio::test]
     async fn hook_scripts_reach_ws_bindings() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // The script calls a real `ws.*` binding (workspace details) during
         // its immediate validation run, proving the prelude + host dispatch
         // are wired with the hook's workspace pinned (the same environment
@@ -7089,6 +7543,7 @@ mod tests {
     #[tokio::test]
     async fn console_logs_persist_on_continue_and_dispatch() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // Continue run (the schedule-time validation run) captures logs.
         let out = svc
             .hook_schedule_op(
@@ -7147,6 +7602,7 @@ mod tests {
     #[tokio::test]
     async fn no_logging_leaves_last_logs_null() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let out = svc
             .hook_schedule_op(
                 &ws,
@@ -7176,8 +7632,9 @@ mod tests {
     #[tokio::test]
     async fn console_logs_persist_when_run_throws() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // Seed a scheduled row directly (the throwing script would fail the
-        // schedule-time validation run) and rehydrate to spawn its task.
+        // schedule-time validation run); its insert writes its job row.
         let hook = Hook {
             hook_id: HookId::new(),
             workspace_id: ws.clone(),
@@ -7200,7 +7657,6 @@ mod tests {
             dispatch_count: 0,
         };
         svc.store().insert_hook(&hook).await.unwrap();
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 1);
         svc.hook_run_now_op(&ws, &hook.hook_id)
             .await
             .expect("runNow");
@@ -7219,6 +7675,7 @@ mod tests {
     #[tokio::test]
     async fn console_buffer_truncates_from_the_head() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // 150 lines > the 100-line cap: the head is dropped and the marker
         // line prepended; the newest lines survive.
         let out = svc
@@ -7295,6 +7752,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_dispatch_message_is_bounded_before_wake() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let out = svc
             .hook_schedule_op(
                 &ws,
@@ -7332,6 +7790,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_eviction_error_is_bounded_before_wake() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let hook = Hook {
             hook_id: HookId::new(),
             workspace_id: ws.clone(),
@@ -7354,7 +7813,6 @@ mod tests {
             dispatch_count: 0,
         };
         svc.store().insert_hook(&hook).await.unwrap();
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 1);
         svc.hook_run_now_op(&ws, &hook.hook_id)
             .await
             .expect("runNow");
@@ -7524,6 +7982,7 @@ mod tests {
     #[tokio::test]
     async fn state_persists_from_validation_run_and_carries_into_next_run() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // The validation run sees `hookState === null`, persists a counter,
         // and each later run increments it — dispatching once it reaches 2.
         let out = svc
@@ -7571,6 +8030,7 @@ mod tests {
     #[tokio::test]
     async fn hook_host_exec_defaults_cwd_to_workspace_root() {
         let (_tmp, _root, svc, _ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // A second workspace WITH a filesystem root (the setup default has
         // none): the hook's exec must land there.
         let root = tempfile::tempdir().expect("workspace root");
@@ -7616,6 +8076,7 @@ mod tests {
     #[tokio::test]
     async fn host_exec_failure_persists_last_error_and_recovery_clears_it() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // Note-driven command switch: `fail` → exit 3, anything else → ok.
         let mut probe = note(&ws, "exec-note", "fail");
         svc.store().insert_note(&probe).await.unwrap();
@@ -7699,6 +8160,7 @@ mod tests {
                 .unwrap();
         }
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let mut gate = note(&ws, "gate-note", "skip");
         svc.store().insert_note(&gate).await.unwrap();
         let code = "const n = await ws.note.read('gate-note'); \
@@ -7727,7 +8189,7 @@ mod tests {
         .await;
         assert_eq!(hook.run_count, 1, "an interrupted run is not counted");
         assert_eq!(hook.last_error, None);
-        assert!(svc.hook_task_alive(&hook.hook_id));
+        assert!(hook_job_alive(&svc, &hook.hook_id).await);
 
         set_gate(&svc, &mut gate, "skip").await;
         svc.hook_run_now_op(&ws, &hook.hook_id)
@@ -7769,6 +8231,7 @@ mod tests {
     #[tokio::test]
     async fn absent_state_keeps_and_null_state_clears() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // Validation run sets state; the note-driven script then omits
         // `state` (keep) and finally returns `state: null` (clear).
         let mut probe = note(&ws, "state-note", "keep");
@@ -7825,6 +8288,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_state_is_dropped_with_a_log_warning() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // First run persists a small state; the second returns one beyond
         // the 16 KiB cap — the previous state must survive and the run's
         // logs must carry the warning line.
@@ -7866,16 +8330,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rehydrated_hook_injects_persisted_state_into_next_run() {
+    async fn a_persisted_hook_state_is_injected_into_the_next_run() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // Seed a scheduled row whose last_state was persisted by a previous
-        // daemon lifetime, rehydrate to spawn its task, and prove the next
-        // run sees the injected hookState by dispatching with its value.
+        // daemon lifetime, and prove its next run sees the injected
+        // hookState by dispatching with its value.
         let hook = Hook {
             hook_id: HookId::new(),
             workspace_id: ws.clone(),
             agent_id: owner.clone(),
-            name: "rehydrated".to_string(),
+            name: "persisted".to_string(),
             code: "return { dispatch: true, message: 'saw n=' + hookState.n };".to_string(),
             delay_ms: 10_000,
             cron: None,
@@ -7893,7 +8358,6 @@ mod tests {
             dispatch_count: 0,
         };
         svc.store().insert_hook(&hook).await.unwrap();
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 1);
         svc.hook_run_now_op(&ws, &hook.hook_id)
             .await
             .expect("runNow");
@@ -7928,6 +8392,7 @@ mod tests {
         let (_tmp, _root, svc, ws, owner) = setup().await;
         let (_cfg, registry) = features_registry(&[("backgroundHooks", false)]);
         let svc = svc.with_settings_registry(registry);
+        start_hook_jobs(&svc);
         let err = svc
             .hook_schedule_op(
                 &ws,
@@ -7947,13 +8412,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rehydration_resumes_active_hooks_when_background_hooks_disabled() {
+    async fn active_hooks_keep_running_when_background_hooks_disabled() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
         let (_cfg, registry) = features_registry(&[("backgroundHooks", false)]);
         let svc = svc.with_settings_registry(registry);
-        // An active row from a previous daemon lifetime: the toggle only
-        // rejects NEW schedules, so boot must resume this hook and let it
-        // run to its terminal state.
+        start_hook_jobs(&svc);
+        // An active row from before the toggle: the toggle only rejects NEW
+        // schedules, so this hook keeps running to its terminal state.
         let hook = Hook {
             hook_id: HookId::new(),
             workspace_id: ws.clone(),
@@ -7976,7 +8441,6 @@ mod tests {
             dispatch_count: 0,
         };
         svc.store().insert_hook(&hook).await.unwrap();
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 1);
         svc.hook_run_now_op(&ws, &hook.hook_id)
             .await
             .expect("runNow still drives an already-active hook");
@@ -7989,6 +8453,7 @@ mod tests {
         let (_tmp, _root, svc, ws, owner) = setup().await;
         let (_cfg, registry) = features_registry(&[("hostExec", false)]);
         let svc = svc.with_settings_registry(registry);
+        start_hook_jobs(&svc);
         // The validation run executes with the gated environment: `ws.host`
         // is pruned from the prelude and a raw `host({...})` frame is denied
         // at dispatch. Both observations ride back on the dispatch message.
@@ -8020,6 +8485,7 @@ mod tests {
     #[tokio::test]
     async fn sub_agent_owned_hook_runs_with_question_gate() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let mut bg = agent(&ws, "agent-bg-hooks");
         bg.is_background = true;
         svc.store().insert_agent_session(&bg).await.unwrap();
@@ -8088,6 +8554,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_persists_clamped_expires_at() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // Omitted ttlMs → the 24-hour default.
         let out = svc
             .hook_schedule_op(
@@ -8151,10 +8618,11 @@ mod tests {
     #[tokio::test]
     async fn hook_expires_during_sleep_and_wakes_owner() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         // Deadline 3s out (wide enough that a loaded host cannot burn
-        // through it between insert and rehydrate — monorepo#1358), inter-run
-        // delay 10 minutes: the scheduler's expiry arm must win the select
-        // and expire the hook without another run.
+        // through it before the insert — monorepo#1358), inter-run delay 10
+        // minutes: the row is due at the expiry, and that run expires the
+        // hook without running the script.
         let hook = Hook {
             hook_id: HookId::new(),
             workspace_id: ws.clone(),
@@ -8177,7 +8645,6 @@ mod tests {
             dispatch_count: 0,
         };
         svc.store().insert_hook(&hook).await.unwrap();
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 1);
         let expired = wait_for_hook(&svc, &hook.hook_id, |h| h.state == HookState::Expired).await;
         assert_eq!(expired.run_count, 2, "no run at/after expiry");
         assert!(expired.next_run_at.is_none());
@@ -8194,7 +8661,7 @@ mod tests {
         assert!(!text.contains("hookStillActive"), "{text}");
         // Task deregistered after the terminal outcome.
         let deadline = std::time::Instant::now() + poll_deadline();
-        while svc.hook_task_alive(&hook.hook_id) {
+        while hook_job_alive(&svc, &hook.hook_id).await {
             assert!(std::time::Instant::now() < deadline, "task not removed");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -8209,6 +8676,7 @@ mod tests {
         // (not active) and no run may ever have started.
         let skew = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let svc = svc.with_hook_clock_skew(skew.clone());
+        start_hook_jobs(&svc);
         let hook = Hook {
             hook_id: HookId::new(),
             workspace_id: ws.clone(),
@@ -8231,10 +8699,10 @@ mod tests {
             dispatch_count: 0,
         };
         svc.store().insert_hook(&hook).await.unwrap();
-        // Skewed past the deadline before rehydration: the boot pass expires
-        // the hook (owner woken) without ever spawning its scheduler task.
+        // Skewed past the deadline before its run: the run expires the hook
+        // (owner woken) without running the script.
         skew.store(120_000, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 0);
+        assert!(svc.wake_job(HOOK_JOB_KIND, &hook.hook_id.0).await.unwrap());
         let expired = wait_for_hook(&svc, &hook.hook_id, |h| h.state == HookState::Expired).await;
         assert_eq!(expired.run_count, 0, "the dispatching script never ran");
         let err = svc.hook_run_now_op(&ws, &hook.hook_id).await.unwrap_err();
@@ -8260,6 +8728,7 @@ mod tests {
         let mut svc = svc.with_hook_clock_skew(skew.clone());
         let park = intent_services::feature_api::CompletionClassifyPark::new("hook eval");
         svc.set_hook_eval_park_for_test(park.clone());
+        start_hook_jobs(&svc);
         let mut gate = note(&ws, "exp-gate", "wait");
         svc.store().insert_note(&gate).await.unwrap();
         let hook = Hook {
@@ -8288,7 +8757,6 @@ mod tests {
             dispatch_count: 0,
         };
         svc.store().insert_hook(&hook).await.unwrap();
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 1);
         svc.hook_run_now_op(&ws, &hook.hook_id)
             .await
             .expect("runNow");
@@ -8332,6 +8800,7 @@ mod tests {
         let mut svc = svc.with_hook_clock_skew(skew.clone());
         let park = intent_services::feature_api::CompletionClassifyPark::new("hook eval");
         svc.set_hook_eval_park_for_test(park.clone());
+        start_hook_jobs(&svc);
         let mut gate = note(&ws, "disp-gate", "wait");
         svc.store().insert_note(&gate).await.unwrap();
         let hook = Hook {
@@ -8362,7 +8831,6 @@ mod tests {
             dispatch_count: 0,
         };
         svc.store().insert_hook(&hook).await.unwrap();
-        assert_eq!(svc.rehydrate_hooks().await.unwrap(), 1);
         svc.hook_run_now_op(&ws, &hook.hook_id)
             .await
             .expect("runNow");
@@ -8390,8 +8858,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rehydration_expires_past_deadline_and_keeps_original_expiry() {
+    async fn a_run_expires_a_hook_past_its_deadline_and_keeps_the_original_expiry() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let mk = |name: &str, expires_at: String| Hook {
             hook_id: HookId::new(),
             workspace_id: ws.clone(),
@@ -8413,25 +8882,22 @@ mod tests {
             perpetual: false,
             dispatch_count: 0,
         };
-        // Expired while the daemon was down vs. still inside its TTL.
+        // Expired while no runner ran vs. still inside its TTL.
         let stale = mk("stale", next_run_at_iso(-60_000));
         let fresh = mk("fresh", next_run_at_iso(MAX_HOOK_TTL_MS));
         svc.store().insert_hook(&stale).await.unwrap();
         svc.store().insert_hook(&fresh).await.unwrap();
 
-        let resumed = svc.rehydrate_hooks().await.expect("rehydrate");
-        assert_eq!(resumed, 1, "only the unexpired hook resumes");
-        assert!(!svc.hook_task_alive(&stale.hook_id));
-        assert!(svc.hook_task_alive(&fresh.hook_id));
-        let expired = svc.store().get_hook(&stale.hook_id).await.unwrap();
-        assert_eq!(expired.state, HookState::Expired);
+        let expired = wait_for_hook(&svc, &stale.hook_id, |h| h.state == HookState::Expired).await;
+        wait_for_task_exit(&svc, &stale.hook_id).await;
+        assert!(hook_job_alive(&svc, &fresh.hook_id).await);
         assert!(expired.next_run_at.is_none());
         let types = hook_event_types(&svc, &ws, &[HOOK_EXPIRED]).await;
         assert!(types.contains(&HOOK_EXPIRED.to_string()), "{types:?}");
-        // The boot expiry wakes the owner too.
+        // The expiry wakes the owner too.
         let text = wait_for_wake(&svc, &owner, "expired after reaching its TTL").await;
         assert!(text.contains("4 runs completed"), "{text}");
-        // The resumed hook keeps its ORIGINAL expiresAt (TTL never resets).
+        // The live hook keeps its ORIGINAL expiresAt (TTL never resets).
         let kept = svc.store().get_hook(&fresh.hook_id).await.unwrap();
         assert_eq!(kept.expires_at, fresh.expires_at);
     }
@@ -8499,6 +8965,7 @@ mod tests {
     #[tokio::test]
     async fn hook_get_returns_full_row_for_terminal_hooks() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let hook = Hook {
             hook_id: HookId::new(),
             workspace_id: ws.clone(),
@@ -8530,6 +8997,7 @@ mod tests {
     #[tokio::test]
     async fn hook_get_missing_id_is_not_found() {
         let (_tmp, _root, svc, ws, _owner) = setup().await;
+        start_hook_jobs(&svc);
         let err = svc.hook_get_op(&ws, &HookId::new()).await.unwrap_err();
         assert!(matches!(err, Error::NotFound(_)), "{err:?}");
     }
@@ -8540,6 +9008,7 @@ mod tests {
     #[tokio::test]
     async fn hook_get_from_another_workspace_is_not_found() {
         let (_tmp, _root, svc, ws, owner) = setup().await;
+        start_hook_jobs(&svc);
         let hook = Hook {
             hook_id: HookId::new(),
             workspace_id: ws.clone(),

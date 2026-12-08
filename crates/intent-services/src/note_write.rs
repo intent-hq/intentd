@@ -58,6 +58,13 @@ impl Services {
             // Guard before the merge so a rejected write touches neither the
             // store nor the merge state.
             note_ops::reject_numbered_read_presentation(&content)?;
+            let content = services
+                .rewrite_remote_artifact_links_in_text(
+                    &workspace_id,
+                    caller_agent_id.as_ref(),
+                    content,
+                )
+                .await;
             let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let MergedContentWrite {

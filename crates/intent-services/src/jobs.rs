@@ -474,6 +474,13 @@ impl Services {
         Ok(pulled)
     }
 
+    /// Wakes this process's runner to read the due rows again: after a
+    /// write that added a row due before the runner's next pass (a keyed
+    /// resource's insert, whose ensure has no runner notify of its own).
+    pub fn notify_job_runner(&self) {
+        self.job_wake.notify_one();
+    }
+
     /// The notify [`Self::wake_job`] fires, which the runner waits on.
     pub(crate) fn job_wake(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&*self.job_wake)

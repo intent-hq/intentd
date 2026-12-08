@@ -6889,6 +6889,21 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `savedHosts.*` (machine transfer saved-hosts registry, owner-only):
+    /// `method` is `list`, `upsert`, `remove`, or `exportSecrets`.
+    fn saved_hosts(
+        &self,
+        method: &'static str,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = params;
+        Box::pin(async move {
+            Err(Error::Internal(format!(
+                "WorkspaceApi::saved_hosts({method}) not implemented"
+            )))
+        })
+    }
+
     /// `invite.inspect` (multiplayer w4, unauthenticated `/invite`
     /// endpoint): validate `(invite_id, secret, scope)` — the
     /// [`crate::InviteErrorKind`] refusals for an unknown / expired /
@@ -9924,6 +9939,32 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::file_pull not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// MCP `ws.file.publish` backing op: copy a regular file at `path` from
+    /// the calling agent's checkout (pulling via `checkoutRead` when the
+    /// caller is a remote agent) into the workspace's durable asset store,
+    /// returning `{ assetId, url, originalName, mimeType, size, markdownLink }`.
+    fn file_publish(
+        &self,
+        workspace_id: WorkspaceId,
+        caller_agent_id: Option<AgentId>,
+        path: String,
+        original_name: Option<String>,
+        mime_type: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (
+            workspace_id,
+            caller_agent_id,
+            path,
+            original_name,
+            mime_type,
+        );
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::file_publish not implemented".to_string(),
             ))
         })
     }

@@ -2522,6 +2522,8 @@ pub struct ReadAssetResult {
     pub mime_type: String,
     pub data: String,
     pub size_kb: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_name: Option<String>,
 }
 
 /// MIME types accepted by `note.saveAsset`, paired with their persisted file
