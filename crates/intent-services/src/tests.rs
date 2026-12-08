@@ -17488,6 +17488,7 @@ pub(crate) mod pr {
     mod discovery_http;
     mod git_root_maintenance;
     mod idle_refresh;
+    mod idle_refresh_lag;
 
     use std::path::PathBuf;
     use std::sync::Arc;

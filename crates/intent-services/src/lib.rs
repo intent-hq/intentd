@@ -139,7 +139,6 @@ mod clone_ops;
 pub mod codex_diagnostics;
 mod codex_session_title;
 mod complete_ops;
-mod completion_lag;
 #[cfg(test)]
 mod conditional_write_precedence_tests;
 mod config_watcher;
@@ -156,6 +155,7 @@ mod discussion_ops;
 mod disk_usage;
 mod drafts;
 mod enhance_ops;
+mod event_lag;
 mod event_ops;
 mod event_subscriptions;
 pub mod events;
@@ -8573,7 +8573,7 @@ impl Services {
     /// path reportToParent uses), removing the watch after delivery.
     /// `after_all` delegation-group watches (`group_id` = Some) are left in place for
     /// AS-4. When the broadcast ring drops events under this loop, the dropped
-    /// completions are replayed from the event log ([`completion_lag`]).
+    /// completions are replayed from the event log ([`event_lag`]).
     /// No-op-safe when no event bus is wired. Returns the task handle so the
     /// composition root can hold it for the process lifetime.
     pub fn spawn_completion_delivery_loop(&self) -> tokio::task::JoinHandle<()> {
@@ -8587,7 +8587,7 @@ impl Services {
                 // Span every workspace (workspace_id = None) and deliver each matched
                 // event immediately (batch_window = None) so wakes are never coalesced.
                 let filter = SubscriptionFilter {
-                    event_types: completion_lag::COMPLETION_EVENT_TYPES
+                    event_types: event_lag::COMPLETION_EVENT_TYPES
                         .iter()
                         .map(ToString::to_string)
                         .collect(),
@@ -8597,33 +8597,23 @@ impl Services {
                 // Stamped after subscribing: a completion published before
                 // this point never reaches the subscription and belongs to
                 // startup recovery, so the replay window must not reach it.
-                let mut lag = completion_lag::CompletionLagState::new(now_iso());
+                let mut lag = event_lag::EventLagState::new(now_iso());
                 while let Some(delivery) = sub.recv_delivery().await {
-                    match delivery {
-                        Delivery::Batch(events) => {
-                            for event in events {
-                                if lag.first_sighting(&event) {
+                    let _ = services
+                        .deliver_with_lag_replay(
+                            delivery,
+                            &mut lag,
+                            &event_lag::COMPLETION_EVENT_TYPES,
+                            "completion delivery loop",
+                            |event| {
+                                let services = services.clone();
+                                async move {
                                     services.handle_completion_event(&event).await;
+                                    std::ops::ControlFlow::Continue(())
                                 }
-                            }
-                        }
-                        // The ring dropped events at this point. Completions
-                        // are logged before broadcast: replay the ones this
-                        // loop has not handled. The lag state also skips the
-                        // live copies of replayed rows still queued behind
-                        // this marker.
-                        Delivery::Lagged(skipped) => {
-                            tracing::warn!(skipped, "completion delivery loop lagged; replaying completions from the event log");
-                            let events = services.completion_events_for_replay(&lag).await;
-                            lag.replay_read_at(now_iso());
-                            for event in events {
-                                if lag.first_replay_sighting(&event) {
-                                    services.handle_completion_event(&event).await;
-                                }
-                            }
-                        }
-                        Delivery::Fence(_) | Delivery::Monitor(_) | Delivery::HistoryChanged => {}
-                    }
+                            },
+                        )
+                        .await;
                 }
             })
             .unwrap_or_else(|| intent_core::spawn_daemon(async {}))
