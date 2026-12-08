@@ -15,7 +15,7 @@ use intent_core::node_link::{
     ForgeFetchLaunch, HomeStopReason, HomeStopRecord, LeaseBinding, FORGE_FETCH_PROTOCOL,
     HOMES_PROTOCOL, PREPARED_CHECKOUT_PROTOCOL,
 };
-use intent_core::remote_launch::RemotePlacementView;
+use intent_core::remote_launch::{FinalStopReason, RemotePlacementView};
 use intent_core::{AgentId, BoxFuture, Error, HomeId, Result, WorkspaceId};
 use intent_git::node_git::{self, forge, AgentRemote, GitService, ModuleRefusal};
 use intent_node_link::{git_codes, ForgeServe, NodeGitAccess, ReceiveHold, FORGE_REFRESH_FAILED};
@@ -455,10 +455,13 @@ impl NodeGitAccess for HeadGitAccess {
         repository: &'a Path,
     ) -> BoxFuture<'a, Result<ReceiveHold>> {
         Box::pin(async move {
-            if !remote.is_home() {
-                return Ok(ReceiveHold::default());
-            }
             let sink = is_sink(repository).then(|| SinkCleanup(repository.to_path_buf()));
+            if !remote.is_home() {
+                return Ok(ReceiveHold {
+                    guard: sink.map(|s| Box::new(s) as Box<dyn Send>),
+                    ..ReceiveHold::default()
+                });
+            }
             let guard = home_push_slot(&WorkspaceId::from(remote.workspace_id())).await?;
             let hold = |token: Option<String>, orphaned: Option<String>| ReceiveHold {
                 token,
@@ -657,6 +660,24 @@ impl NodeGitAccess for HeadGitAccess {
                     || service != GitService::ReceivePack
                 {
                     return Err(denied());
+                }
+                // A deleted workspace's refs are gone, and a revived workspace's
+                // agents have restarted from its fresh checkout: accept the
+                // machine's late final push into a disposable sink so it cleans
+                // up its old checkout without recreating orphaned or stale refs.
+                let discard = match stop.reason {
+                    FinalStopReason::WorkspaceDeleted => true,
+                    FinalStopReason::WorkspaceRetired => {
+                        match self.shared.store.get_workspace(&stop.workspace_id).await {
+                            Ok(workspace) => !workspace.is_retired(),
+                            Err(Error::NotFound(_)) => true,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    _ => false,
+                };
+                if discard {
+                    return new_sink();
                 }
                 let repo_path = match remote.module_key() {
                     Some(key) => {

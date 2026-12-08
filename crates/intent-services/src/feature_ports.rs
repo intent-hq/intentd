@@ -1689,6 +1689,18 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
         Box::pin(async { Ok(None) })
     }
 
+    /// Reset remote agent placement views and head refs after a retired
+    /// workspace's checkout is revived to a fresh commit `base_commit_sha`.
+    fn reset_revived_workspace<'a>(
+        &'a self,
+        _svc: &'a Services,
+        _workspace_id: &'a WorkspaceId,
+        _checkout: &'a std::path::Path,
+        _base_commit_sha: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Stop the home run of PTY `id` (from [`Self::open_home_script`]) and
     /// wait up to `wait` for its machine to report the end; `Ok` too when
     /// it is not a home run (the default).

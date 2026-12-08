@@ -341,7 +341,13 @@ impl Checkouts for GitCheckouts {
             node_git::validate_pins(submodules).context("the launch's submodule pins")?;
             let worktree = self.storage.agent_worktree(agent_id)?;
             let remote = AgentRemote::new(&workspace_id.0, &agent_id.0)?;
-            let fresh = !worktree.join(".git").exists();
+            let mut fresh = !worktree.join(".git").exists();
+            if !fresh
+                && read_base(&base_file(&worktree)).is_some_and(|recorded| recorded != base_commit)
+            {
+                self.discard(&worktree).await;
+                fresh = true;
+            }
             let mut notices = Vec::new();
             if fresh {
                 if let Some((seed, token)) = seed {
@@ -393,6 +399,9 @@ impl Checkouts for GitCheckouts {
             // Recorded before the modules, so a push or removal of a
             // partly prepared checkout knows them.
             write_pins(&pins_file(&worktree), submodules)?;
+            if fresh || read_base(&base_file(&worktree)).is_none() {
+                write_base(&base_file(&worktree), base_commit)?;
+            }
             // A kept checkout gets the pins it lacks (one prepared before
             // the machine knew them); its present modules are left alone.
             let modules = match self
@@ -790,6 +799,7 @@ impl GitCheckouts {
             tracing::warn!(%error, "node: could not remove a partial checkout");
         }
         let _ = std::fs::remove_file(pins_file(worktree));
+        let _ = std::fs::remove_file(base_file(worktree));
         if let Err(error) = self.cache.prune().await {
             tracing::warn!(%error, "node: could not prune the checkout caches");
         }
@@ -811,6 +821,25 @@ fn size(bytes: u64) -> String {
 /// own storage directory, so neither a push nor the agent sees them.
 fn pins_file(worktree: &Path) -> PathBuf {
     worktree.with_file_name("submodules.json")
+}
+
+/// The `base_commit` this checkout was prepared from: beside `submodules.json`
+/// in the agent's storage directory, so a relaunch against a revived workspace
+/// with a new base commit discards the stale checkout instead of reusing it.
+fn base_file(worktree: &Path) -> PathBuf {
+    worktree.with_file_name("base-commit")
+}
+
+fn write_base(file: &Path, base_commit: &str) -> anyhow::Result<()> {
+    let scratch = file.with_extension("tmp");
+    std::fs::write(&scratch, base_commit).context("write the base commit")?;
+    std::fs::rename(&scratch, file).context("write the base commit")
+}
+
+fn read_base(file: &Path) -> Option<String> {
+    let value = std::fs::read_to_string(file).ok()?;
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn write_pins(file: &Path, pins: &[SubmodulePin]) -> anyhow::Result<()> {
@@ -1291,5 +1320,25 @@ impl Checkouts for PlainCheckouts {
 
     fn remove_home<'a>(&'a self, home_id: &'a HomeId) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move { self.storage.remove_home(home_id) })
+    }
+}
+
+#[cfg(test)]
+mod base_commit_tests {
+    use super::*;
+
+    #[test]
+    fn base_file_round_trips_and_lives_beside_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("work");
+        let file = base_file(&worktree);
+        assert_eq!(file, dir.path().join("base-commit"));
+        assert_eq!(read_base(&file), None);
+
+        write_base(&file, "a".repeat(40).as_str()).unwrap();
+        assert_eq!(read_base(&file).as_deref(), Some("a".repeat(40).as_str()));
+
+        write_base(&file, "b".repeat(40).as_str()).unwrap();
+        assert_eq!(read_base(&file).as_deref(), Some("b".repeat(40).as_str()));
     }
 }

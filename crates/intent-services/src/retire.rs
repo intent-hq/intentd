@@ -702,6 +702,18 @@ impl Services {
             tracing::warn!(workspace = %ws.id.as_str(), error = %e, "revive: branch flag write failed");
         }
         self.git_status_cache.evict(&wt);
+        if let Err(e) = self
+            .ports
+            .remote_launch()
+            .reset_revived_workspace(self, &ws.id, &wt, &sha)
+            .await
+        {
+            tracing::warn!(
+                workspace = %ws.id.as_str(),
+                error = %e,
+                "revive: failed to reset remote agent state"
+            );
+        }
         Ok(Some(RevivedCheckout {
             previous_branch,
             branch,

@@ -2718,3 +2718,159 @@ async fn a_purge_drain_skips_agents_of_a_removed_machine() {
         .unwrap();
     assert_eq!(drained, intent_core::remote_launch::RemoteDrain::default());
 }
+
+/// Late final pushes for a deleted workspace, or for a retired workspace that
+/// has already been revived, land in a disposable sink rather than recreating
+/// refs in the canonical repository.
+#[tokio::test]
+async fn a_final_stop_discards_late_push_into_a_sink_for_deleted_or_revived_workspace() {
+    let (f, mut link, _machine) = fixture().await;
+    let (agent, _) = f.placed().await;
+    let access = crate::git::HeadGitAccess::new(f.node.shared());
+    let binding = link.hello.binding.clone();
+    let remote = AgentRemote::new(workspace().as_str(), agent.as_str()).unwrap();
+
+    // WorkspaceDeleted always routes to a disposable sink.
+    let stop_id = f
+        .node
+        .final_stop(
+            &agent,
+            intent_core::remote_launch::FinalStopReason::WorkspaceDeleted,
+        )
+        .await;
+    assert_eq!(link.stop_for(&agent).await, stop_id);
+    let sink = access
+        .repository(&binding, &remote, GitService::ReceivePack)
+        .await
+        .unwrap();
+    assert_ne!(sink, f.repo.path());
+    assert!(sink.is_dir());
+    let hold = access
+        .before_receive(&binding, &remote, &sink)
+        .await
+        .unwrap();
+    drop(hold);
+    assert!(!sink.exists(), "sink is removed once receive-pack ends");
+
+    // WorkspaceRetired routes to a sink once the workspace is active again
+    // (revived), while still targeting repo_path if the workspace is retired.
+    link.ack_stop(stop_id, &agent, StopOutcome::Stopped).await;
+    let (agent2, _) = f.placed().await;
+    let remote2 = AgentRemote::new(workspace().as_str(), agent2.as_str()).unwrap();
+    let stop_id2 = f
+        .node
+        .final_stop(
+            &agent2,
+            intent_core::remote_launch::FinalStopReason::WorkspaceRetired,
+        )
+        .await;
+    assert_eq!(link.stop_for(&agent2).await, stop_id2);
+    // Workspace is Active (not retired -> mimics post-revive state).
+    let sink2 = access
+        .repository(&binding, &remote2, GitService::ReceivePack)
+        .await
+        .unwrap();
+    assert_ne!(sink2, f.repo.path());
+    let hold2 = access
+        .before_receive(&binding, &remote2, &sink2)
+        .await
+        .unwrap();
+    drop(hold2);
+    assert!(!sink2.exists());
+    f.node.shutdown();
+}
+
+/// Reviving a retired workspace resets every remote agent's stored placement
+/// view (`base_commit`, `setup`, `parent_work`) and head refs (drops old
+/// `head`/`wip`, points `base` at the revived commit).
+#[tokio::test]
+async fn reset_revived_workspace_updates_placement_view_and_head_refs() {
+    use intent_services::feature_api::feature_ports::RemoteLaunchPort;
+
+    let (f, _link, _machine) = fixture().await;
+    let (agent, _) = f.placed().await;
+    let remote = AgentRemote::new(workspace().as_str(), agent.as_str()).unwrap();
+    let old_base = git2::Oid::from_str(&f.base).unwrap();
+    intent_git::node_git::write_agent_ref(
+        &intent_git::ref_storage::LocalGitStorage,
+        f.repo.path(),
+        &remote,
+        intent_git::hub::AgentRef::Head,
+        old_base,
+    )
+    .unwrap();
+    intent_git::node_git::write_agent_ref(
+        &intent_git::ref_storage::LocalGitStorage,
+        f.repo.path(),
+        &remote,
+        intent_git::hub::AgentRef::Wip,
+        old_base,
+    )
+    .unwrap();
+    crate::view::update(f.backend.store(), &workspace(), &agent, |view| {
+        view.setup = Some(intent_core::remote_launch::RemoteSetupStatus {
+            state: intent_core::remote_launch::RemoteSetupState::Completed,
+            exit_code: Some(0),
+            error: None,
+            started_at: None,
+            finished_at: None,
+            output: None,
+            output_truncated: None,
+        });
+        view.parent_work = Some(intent_core::remote_launch::ParentWork {
+            agent_id: AgentId::from("parent"),
+            copied: Some(intent_core::remote_launch::ParentWorkCopy::Pushed),
+            workspace: false,
+            home: None,
+        });
+    })
+    .await
+    .unwrap();
+
+    // Advance HEAD to simulate a revived fresh checkout commit.
+    std::fs::write(f.repo.path().join("revived.txt"), "fresh\n").unwrap();
+    git(f.repo.path(), &["add", "revived.txt"]);
+    git(f.repo.path(), &["commit", "-m", "revived checkout"]);
+    let revived = intent_git::node_git::head_commit(f.repo.path()).unwrap();
+    let port = crate::launch::RemoteLaunch;
+    port.reset_revived_workspace(&f.backend.services, &workspace(), f.repo.path(), &revived)
+        .await
+        .unwrap();
+
+    let updated = f.view(&agent).await;
+    assert_eq!(updated.base_commit, revived);
+    assert!(updated.setup.is_none());
+    assert!(updated.parent_work.is_none());
+    assert!(updated.placement_error.is_none());
+    assert_eq!(
+        intent_git::node_git::read_agent_ref(
+            &intent_git::ref_storage::LocalGitStorage,
+            f.repo.path(),
+            &remote,
+            intent_git::hub::AgentRef::Base,
+        )
+        .unwrap(),
+        Some(git2::Oid::from_str(&revived).unwrap())
+    );
+    assert_eq!(
+        intent_git::node_git::read_agent_ref(
+            &intent_git::ref_storage::LocalGitStorage,
+            f.repo.path(),
+            &remote,
+            intent_git::hub::AgentRef::Head,
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        intent_git::node_git::read_agent_ref(
+            &intent_git::ref_storage::LocalGitStorage,
+            f.repo.path(),
+            &remote,
+            intent_git::hub::AgentRef::Wip,
+        )
+        .unwrap(),
+        None
+    );
+    f.node.shutdown();
+}
