@@ -314,11 +314,12 @@ async fn a_background_pr_refresh_that_lost_its_job_lease_writes_nothing() {
     let store_a = open(&pool, &tenant, "process-a").await;
     let other = open(&pool, &tenant, "process-b").await;
     let ws = seed_workspace(&store_a).await;
-    // The run would record the PR as merged.
+    // The PR is merged, so a run that writes changes the workspace's link.
     let forge = Arc::new(StubForge {
         merged_linked: true,
         ..StubForge::default()
     });
+    let before = store_a.get_workspace(&ws).await.unwrap();
     let a = Services::new_isolated(store_a.clone()).with_source_control(forge.clone());
     let (taken, ended) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
     let limits = JobLimits {
@@ -362,11 +363,14 @@ async fn a_background_pr_refresh_that_lost_its_job_lease_writes_nothing() {
         "the run read the PR"
     );
     let now = other.get_workspace(&ws).await.unwrap();
-    assert_ne!(
-        now.pr_status,
-        Some(intent_core::PullRequestStatus::Merged),
+    // A run that kept its lease unlinks the merged PR 42 here (pr_number
+    // None) and bumps updated_at; the lost run must leave both as seeded.
+    assert_eq!(
+        now.pr_number,
+        Some(42),
         "a run that lost its job lease writes no PR state"
     );
+    assert_eq!(now.updated_at, before.updated_at, "nothing landed late");
     let status = other
         .job_status(PR_REFRESH_JOB, ws.as_str())
         .await

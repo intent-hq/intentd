@@ -370,8 +370,23 @@ parity_test!(workspace_archive_retire_and_revive, |store, tenant| {
 
     // The decoy stops here: ws-r2 and ws-r3 stay archived and ws-r5 stays
     // retired, so the subject's retire, unarchive and revive of the same ids
-    // would match them without the tenant filter.
-    if tenant != "decoy" {
+    // would match them without the tenant filter. The subject's unarchive
+    // and revive make those workspaces served, so the `pr.refresh` trigger
+    // writes their job rows; the decoy leaves rows with the same keys for
+    // the trap to guard.
+    if tenant == "decoy" {
+        for key in ["ws-r3", "ws-r5"] {
+            store
+                .ensure_keyed_job(
+                    intent_store::PR_REFRESH_JOB_KIND,
+                    key,
+                    std::time::Duration::ZERO,
+                    Some(intent_store::PR_REFRESH_JOB_PERIOD),
+                )
+                .await
+                .unwrap();
+        }
+    } else {
         assert!(store.retire_workspace_if_archived(&r2, T1).await.unwrap());
         assert!(!store.retire_workspace_if_archived(&r2, T1).await.unwrap());
         let retired = store.get_workspace(&r2).await.unwrap();
