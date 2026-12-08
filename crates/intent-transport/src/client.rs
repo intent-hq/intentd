@@ -162,6 +162,10 @@ pub(crate) fn server_json(
     // Only daemon-composed sends carry a cross-workspace sender
     // (`lineage_message` / `chief_message`, `fromWorkspaceId`; §5.17).
     capabilities["lineageSenderVerified"] = json!(1);
+    // The Assistant workspace (`__chief__`) has an attachment registry:
+    // `file.placeAttachment`, `file.getAttachmentInfo`, `file.readChunk` and
+    // `attachmentId` image references resolve against its root (§5.17).
+    capabilities["chiefAttachments"] = json!(1);
     let mut server = json!({
         "locality": if is_local { "local" } else { "remote" },
         "hasDisplay": has_display,

@@ -402,7 +402,8 @@ workspace rows when there is room; scroll to reach the rest.
 Starting with the desktop release that enables capture editing by default, stopping
 a screen recording from the Notch dock opens the capture editor. Click a finished
 recording tile in the dock composer to reopen it. Screenshot tiles and their **Edit**
-control open the screenshot editor. **Save changes** keeps edits with the draft;
+control open the screenshot editor, in workspace chats and Assistant chats (older versions
+offer only **Mark up**, without crop, in Assistant chats). **Save changes** keeps edits with the draft;
 **Attach** returns the capture to the composer. Neither sends the message: use the
 composer's send action when ready. Some older recordings can be played in the editor
 but cannot be edited; follow the editor's availability message.
@@ -1809,7 +1810,9 @@ the screen; with several shown, it captures the one focused last. Older versions
 offer it. The
 screenshot editor opens after capture. Draw boxes, arrows, or freehand marks, add
 text, blur sensitive details, or crop, then choose **Save changes**. Use **Attach**
-to keep the original or the trash button to discard the capture. If macOS denies
+to keep the original or the trash button to discard the capture. To edit an attached
+image again, hover its chip and click the pencil; saving replaces the image in place
+(older versions may not offer it). If macOS denies
 capture, allow screen recording for Intent in System Settings.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/ChatPanel.svelte; src/lib/components/chat/input/{SimpleRichInput,ChatScreenshotEditor}.svelte; src/features/hud/components/DockComposerCapturePicker.svelte; src/lib/components/browser/browser-page-capture.ts; src/features/hud/media-editor/screenshot/DockScreenshotEditorWindow.svelte. -->
@@ -2215,7 +2218,9 @@ For broader temporary-work cleanup and disk pressure monitoring, apps with the
 available disk space (left axis) and consumption rate (right axis), and a prioritized
 list of safe-to-delete Intent-managed directories (stale OS temp files, orphaned
 staging folders, logs, per-repo caches, untracked build artifacts in idle or archived
-workspaces, and clean archived workspaces) that you can delete manually. Each entry
+workspaces, and clean archived workspaces) that you can delete manually. The checkbox
+beside the list's search selects every entry the current filter and search show, and
+**Delete** removes only shown selected entries (older versions may lack it). Each entry
 shows its workspace name and targeted git repository when applicable (older versions may
 omit the repository). Older versions without that tab still apply configured `storage.*`
 settings in `config.toml`.
