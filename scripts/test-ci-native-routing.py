@@ -54,15 +54,30 @@ WORKFLOW_LINT_STEPS = (
     "make lint-workflows",
 )
 REQUIRED = {
-    "pull_request": ALWAYS_REQUIRED | WINDOWS_LINT_JOBS | MACOS_LINT_JOBS | {"pr-static", "monorepo-consumer-checks", "check", "coverage-changed", "release-scripts", "store-postgres", "passkey", "release-build"},
-    "merge_group": ALWAYS_REQUIRED | RUNTIME | WINDOWS_LINT_JOBS | MACOS_LINT_JOBS | {"cache-smoke", "daemon-lifecycle", "check", "gitlab-fixtures", "build", "coverage-e2e", "coverage-all", "monorepo-consumer-checks", "store-postgres", "passkey"},
+    "pull_request": ALWAYS_REQUIRED | WINDOWS_LINT_JOBS | MACOS_LINT_JOBS | {
+        "pr-static", "monorepo-consumer-checks", "check-lint", "check-contracts",
+        "coverage-changed", "release-scripts",
+        "store-postgres-backend", "store-postgres-orchestrator", "store-postgres-clippy",
+        "passkey", "release-build",
+    },
+    "merge_group": ALWAYS_REQUIRED | RUNTIME | WINDOWS_LINT_JOBS | MACOS_LINT_JOBS | {
+        "cache-smoke", "daemon-lifecycle", "check-lint", "check-contracts",
+        "gitlab-fixtures", "build", "coverage-e2e", "coverage-all", "coverage-all-report",
+        "monorepo-consumer-checks",
+        "store-postgres-backend", "store-postgres-orchestrator", "store-postgres-clippy",
+        "passkey",
+    },
     "push": ALWAYS_REQUIRED | RUNTIME | WINDOWS_JOBS | {"build"},
 }
 PR_METADATA = {"pr-title", "docs-pr-scope", "conflict-markers"}
 # Release-metadata PRs (release-fast-path reports fast_path=true) skip these
 # slow jobs; the queue still requires them (intentd#2493).
-FAST_PATH_SKIPS = {"check", "windows-cross-lint", "macos-cross-lint", "coverage-changed", "store-postgres", "passkey",
-                   "release-build"}
+FAST_PATH_SKIPS = {
+    "check-lint", "check-contracts", "windows-cross-lint", "macos-cross-lint",
+    "coverage-changed",
+    "store-postgres-backend", "store-postgres-orchestrator", "store-postgres-clippy",
+    "passkey", "release-build",
+}
 # release-scripts tests only scripts/ and .github/, which a release-metadata
 # diff cannot touch, so both a fast-path PR and a release push skip it. The
 # queue always runs it, and so does every other PR and push.
@@ -104,13 +119,15 @@ MACOS_LINT_STEPS = {
 }
 CROSS_LINT_GATE_IF = "steps.rust-changes.outputs.needed == 'true'"
 MACOS_LINT_STUB = "${{ github.workspace }}/scripts/macos-lint-cc.sh"
-# Every Windows runtime proof, in order, in the push-only `windows` job.
+# Every Windows runtime proof, in order, in the push-only `windows` job, with
+# its parallel matrix leg (`runtime-proofs`, `system-proofs`, `build`).
 WINDOWS_STEPS = {
-    "Headless workspace setup (Windows runtime)": None,
-    "Codex diagnostic process ownership (Windows runtime)": None,
-    "Native lifecycle runtime proof (Windows)": "python3 -I -B scripts/test-daemon-lifecycle.py",
-    "Build (release)": "cargo build --workspace --release --target ${{ matrix.target }}",
+    "Headless workspace setup (Windows runtime)": ("runtime-proofs", None),
+    "Codex diagnostic process ownership (Windows runtime)": ("runtime-proofs", None),
+    "Native lifecycle runtime proof (Windows)": ("system-proofs", "python3 -I -B scripts/test-daemon-lifecycle.py"),
+    "Build (release)": ("build", "cargo build --workspace --release --target ${{ matrix.target }}"),
 }
+WINDOWS_LEGS = ("build", "runtime-proofs", "system-proofs")
 WINDOWS_TARGET = "x86_64-pc-windows-msvc"
 
 
@@ -639,8 +656,10 @@ def windows_job_errors(workflow, name, event, proofs):
     if job.get("continue-on-error") or job.get("strategy", {}).get("fail-fast") is True:
         errors.append(f"{name}: job must stay required")
     rows = job["strategy"]["matrix"]["include"]
-    if [row.get("target") for row in rows] != [WINDOWS_TARGET] or job["runs-on"] != "${{ matrix.os }}":
-        errors.append(f"{name}: single Windows target routed through matrix.os")
+    if ([row.get("target") for row in rows] != [WINDOWS_TARGET] * len(WINDOWS_LEGS)
+            or [row.get("leg") for row in rows] != list(WINDOWS_LEGS)
+            or job["runs-on"] != "${{ matrix.os }}"):
+        errors.append(f"{name}: Windows matrix legs or target routing changed")
     for route, cancelled in (("success", False), ("failure", False), ("skipped", False), ("success", True)):
         for candidate in REQUIRED:
             runs = condition(job["if"], {**context(candidate), "needs.route.result": route},
@@ -651,9 +670,10 @@ def windows_job_errors(workflow, name, event, proofs):
     found = [step.get("name") for step in steps if step.get("name") in proofs]
     if found != list(proofs):
         errors.append(f"{name}: proofs missing or reordered {found}")
-    for proof, command in proofs.items():
+    for proof, (leg, command) in proofs.items():
         step = next((s for s in steps if s.get("name") == proof), None)
-        if not step or not step.get("run") or step.get("continue-on-error") or "if" in step:
+        expected_if = f"matrix.leg == '{leg}'"
+        if not step or not step.get("run") or step.get("continue-on-error") or step.get("if") != expected_if:
             errors.append(f"{proof}: missing required Windows proof in {name}")
         elif command is not None and step["run"] != command:
             errors.append(f"{proof}: Windows command changed in {name}")
@@ -764,16 +784,16 @@ FIXTURE_CLIPPY = "./scripts/ci-lld-retry.sh cargo clippy -p intentd --tests --fe
 
 
 def fixture_clippy_errors(workflow):
-    step = next((s for s in workflow["jobs"]["check"]["steps"] if s.get("name") == "Clippy"), None)
+    step = next((s for s in workflow["jobs"]["check-lint"]["steps"] if s.get("name") == "Clippy"), None)
     if not step:
-        return ["missing check job Clippy step"]
+        return ["missing check-lint job Clippy step"]
     errors = []
     # Exact lines: any `set +e` or `|| true` would let the first pass fail silently.
     if step.get("run", "").splitlines() != [WORKSPACE_CLIPPY, FIXTURE_CLIPPY]:
         errors.append("Clippy must lint the workspace, then intentd tests with repository-test-fixtures, denying warnings")
-    if "shell" in step or workflow["jobs"]["check"].get("defaults") or workflow.get("defaults"):
+    if "shell" in step or workflow["jobs"]["check-lint"].get("defaults") or workflow.get("defaults"):
         errors.append("Clippy must keep the default fail-fast bash shell")
-    if "if" in step or step.get("continue-on-error") or workflow["jobs"]["check"].get("continue-on-error"):
+    if "if" in step or step.get("continue-on-error") or workflow["jobs"]["check-lint"].get("continue-on-error"):
         errors.append("fixture-feature Clippy must run on every event and stay fatal")
     return errors
 
@@ -908,9 +928,9 @@ def matrix_labels(value, outputs):
     """Evaluate only the actual matrix's output-or-JSON-fallback expression."""
     if isinstance(value, list):
         return value
-    slot = re.fullmatch(r"\$\{\{ fromJSON\(needs\.route\.outputs\.slots \|\| '\{\}'\)\['([\w-]+)'\] \|\| fromJSON\('([^']+)'\) \}\}", value)
+    slot = re.fullmatch(r"\$\{\{ fromJSON\(needs\.route\.outputs\.(slots|cloud) \|\| '\{\}'\)\['([\w-]+)'\] \|\| fromJSON\('([^']+)'\) \}\}", value)
     if slot:
-        return json.loads(outputs.get("slots", "") or "{}").get(slot[1]) or json.loads(slot[2])
+        return json.loads(outputs.get(slot[1], "") or "{}").get(slot[2]) or json.loads(slot[3])
     match = re.fullmatch(r"\$\{\{ fromJSON\(needs\.route\.outputs\.(\w+) \|\| '([^']+)'\) \}\}", value)
     if not match:
         raise ValueError(f"unsupported runner expression: {value}")
@@ -1049,8 +1069,10 @@ class RunnerAvailabilityTests(unittest.TestCase):
                     hosted = event == "merge_group" or not idle
                     slots = json.loads(outputs["slots"])
                     # The one free heavy slot goes to `coverage-changed` on a PR (it ranks
-                    # above check) and to coverage-all in the queue. check bursts to its 16x WarpBuild runner.
-                    self.assertEqual(slots["check"], ["warp-ubuntu-2404-x64-16x"])
+                    # above check-lint/check-contracts) and to coverage-e2e in the queue
+                    # (coverage-all is xl-only). check-lint and check-contracts burst to 16x.
+                    self.assertEqual(slots["check-lint"], ["warp-ubuntu-2404-x64-16x"])
+                    self.assertEqual(slots["check-contracts"], ["warp-ubuntu-2404-x64-16x"])
                     self.assertEqual(slots["coverage-changed"], BIG if event == "pull_request" and idle else ["warp-ubuntu-2404-x64-16x"])
                     # Free standard labels never take a self-hosted slot, even an idle one.
                     self.assertEqual(slots["release-scripts"], ["ubuntu-24.04"])
@@ -1070,13 +1092,19 @@ class RunnerAvailabilityTests(unittest.TestCase):
         # The queue-only coverage suites read their own merge_group slots (the
         # slot hosts raise the inotify limit to 32768).
         # Their fallback, if the route job failed, is the listed size's WarpBuild runner.
-        for job_id, label in {"check": "warp-ubuntu-2404-x64-16x", "coverage-changed": "warp-ubuntu-2404-x64-16x",
-                              "coverage-e2e": "warp-ubuntu-2404-x64-16x", "coverage-all": "warp-ubuntu-2404-x64-16x",
+        for job_id, label in {"check-lint": "warp-ubuntu-2404-x64-16x", "check-contracts": "warp-ubuntu-2404-x64-16x",
+                              "coverage-changed": "warp-ubuntu-2404-x64-16x",
+                              "coverage-e2e": "warp-ubuntu-2404-x64-16x",
                               "windows-cross-lint": "warp-ubuntu-2404-x64-8x",
-                              "macos-cross-lint": "warp-ubuntu-2404-x64-8x"}.items():
+                              "macos-cross-lint": "warp-ubuntu-2404-x64-8x",
+                              "store-postgres-clippy": "warp-ubuntu-2404-x64-8x"}.items():
             with self.subTest(job=job_id):
                 self.assertEqual(self.workflow["jobs"][job_id]["runs-on"],
                                  "${{ fromJSON(needs.route.outputs.slots || '{}')['%s'] || fromJSON('[\"%s\"]') }}" % (job_id, label))
+        self.assertEqual(
+            self.workflow["jobs"]["coverage-all"]["runs-on"],
+            "${{ fromJSON(needs.route.outputs.slots || '{}')[format('coverage-all-{0}', matrix.shard)] || fromJSON('[\"warp-ubuntu-2404-x64-16x\"]') }}",
+        )
         lifecycle = self.workflow["jobs"]["daemon-lifecycle"]["strategy"]["matrix"]["include"]
         linux = next(row for row in lifecycle if row["platform"] == "linux")
         # The Linux leg reads its own slot: hosted unless the probe granted one.
@@ -1112,10 +1140,12 @@ class RunnerAvailabilityTests(unittest.TestCase):
                 for key, labels in warp.items():
                     self.assertEqual(json.loads(outputs[key]), labels, key)
                 slots = json.loads(outputs["slots"])
-                self.assertEqual(slots["check"], ["warp-ubuntu-2404-x64-16x"])
+                self.assertEqual(slots["check-lint"], ["warp-ubuntu-2404-x64-16x"])
+                self.assertEqual(slots["check-contracts"], ["warp-ubuntu-2404-x64-16x"])
                 self.assertEqual(slots["coverage-changed"], ["warp-ubuntu-2404-x64-16x"])
                 self.assertEqual(slots["windows-cross-lint"], ["warp-ubuntu-2404-x64-8x"])
                 self.assertEqual(slots["macos-cross-lint"], ["warp-ubuntu-2404-x64-8x"])
+                self.assertEqual(slots["store-postgres-clippy"], ["warp-ubuntu-2404-x64-8x"])
                 self.assertEqual(slots["release-scripts"], ["ubuntu-24.04"])
                 cloud = json.loads(outputs["cloud"])
                 self.assertEqual(cloud["gh-linux-16x"], ["warp-ubuntu-2404-x64-16x"])
@@ -1150,8 +1180,8 @@ class RunnerAvailabilityTests(unittest.TestCase):
     def test_pr_fits_heavy_rust_jobs_to_free_slots(self):
         same_repo = {"pull_request": {"head": {"repo": {"full_name": "intent-hq/intentd"}}}}
         busy = {"status": "in_progress", "labels": CACHE, "created_at": "2099-01-01T00:00:00Z"}
-        # coverage-changed ranks above check, so a single free slot goes to it.
-        for free, expected in ((2, ["check", "coverage-changed"]), (1, ["coverage-changed"]), (0, [])):
+        # coverage-changed ranks above check-lint/check-contracts, so a single free slot goes to it.
+        for free, expected in ((2, ["check-lint", "coverage-changed"]), (1, ["coverage-changed"]), (0, [])):
             with self.subTest(free=free):
                 result = run_route(self.workflow, org=[slot(), slot()], eventName="pull_request",
                                    payload=same_repo, jobs=[busy] * (2 - free))
@@ -1161,76 +1191,93 @@ class RunnerAvailabilityTests(unittest.TestCase):
                            payload=same_repo, linuxDisabled="true")
         # The kill switch sends every listed job to its hosted label.
         slots = json.loads(result["outputs"]["slots"])
-        self.assertEqual(slots["check"], ["warp-ubuntu-2404-x64-16x"])
+        self.assertEqual(slots["check-lint"], ["warp-ubuntu-2404-x64-16x"])
+        self.assertEqual(slots["check-contracts"], ["warp-ubuntu-2404-x64-16x"])
         self.assertNotIn(CACHE, slots.values())
         self.assertNotIn(SMALL, slots.values())
 
     def test_pr_check_takes_an_xl_slot_only_after_coverage_changed(self):
         # Two xl slots (intent-ci1 and intent-ci2) and two heavy slots online.
-        # coverage-changed (15.5 min on xl, ~33 on heavy) always picks first;
-        # check takes what is left: xl, then a bigmem heavy slot, then a 16x burst.
+        # coverage-changed (13) always picks first; check-lint and check-contracts
+        # (8 each) take what is left: xl, then bigmem heavy slots, then 16x burst.
         same_repo = {"pull_request": {"head": {"repo": {"full_name": "intent-hq/intentd"}}}}
         fleet = [xl_slot(), xl_slot(), slot(), slot()]
         def busy(labels):
             return {"status": "in_progress", "labels": labels, "created_at": "2099-01-01T00:00:00Z"}
-        for xl_free, heavy_free, coverage, check in (
-                (2, 2, XL, XL),
-                (1, 2, XL, BIG),
-                (0, 2, BIG, BIG),
+        for xl_free, heavy_free, coverage, check_lint, check_contracts in (
+                (2, 2, XL, XL, BIG),
+                (1, 2, XL, BIG, BIG),
+                (0, 2, BIG, BIG, ["warp-ubuntu-2404-x64-16x"]),
                 # Both xl slots busy, one heavy slot free: coverage-changed takes
-                # the bigmem slot and check bursts.
-                (0, 1, BIG, ["warp-ubuntu-2404-x64-16x"]),
-                (0, 0, ["warp-ubuntu-2404-x64-16x"], ["warp-ubuntu-2404-x64-16x"])):
+                # the bigmem slot and check-lint/check-contracts burst.
+                (0, 1, BIG, ["warp-ubuntu-2404-x64-16x"], ["warp-ubuntu-2404-x64-16x"]),
+                (0, 0, ["warp-ubuntu-2404-x64-16x"], ["warp-ubuntu-2404-x64-16x"], ["warp-ubuntu-2404-x64-16x"])):
             with self.subTest(xl_free=xl_free, heavy_free=heavy_free):
                 jobs = [busy(XL)] * (2 - xl_free) + [busy(CACHE)] * (2 - heavy_free)
                 result = run_route(self.workflow, org=fleet, eventName="pull_request", payload=same_repo,
                                    jobs=jobs, xlThreshold="2")
                 slots = json.loads(result["outputs"]["slots"])
-                self.assertEqual((slots["coverage-changed"], slots["check"]), (coverage, check))
-        # In the merge queue check also takes a free slot (see the next test).
+                self.assertEqual((slots["coverage-changed"], slots["check-lint"], slots["check-contracts"]),
+                                 (coverage, check_lint, check_contracts))
+        # In the merge queue check-lint also takes a free slot (see the next test).
         result = run_route(self.workflow, org=fleet, eventName="merge_group", xlThreshold="2")
-        self.assertEqual(json.loads(result["outputs"]["slots"])["check"], BIG)
+        self.assertEqual(json.loads(result["outputs"]["slots"])["check-lint"], BIG)
 
     def test_merge_queue_check_takes_a_slot_after_the_coverage_suites(self):
-        # The queue builds one entry at a time and coverage-all on xl (~20 min)
-        # sets its pace. check takes a free xl or bigmem slot after coverage-all
-        # and coverage-e2e (it slows down least on 8 CPUs), else bursts at 16x.
-        # coverage-all takes only an xl slot (on an 8-CPU bigmem slot it took
-        # p50 27 / p90 39 min and held up the queue), else bursts at 16x.
-        # coverage-changed stays on WarpBuild in the queue.
+        # The 3 coverage-all shards rank first and take xl slots only (else burst
+        # at 16x); coverage-e2e ranks next (xl or bigmem); check-lint and
+        # check-contracts follow (xl or bigmem), then daemon-lifecycle-linux and
+        # gitlab-fixtures. coverage-changed stays on WarpBuild in the queue.
         fleet = [xl_slot(), xl_slot(), slot(), slot()]
         warp16 = ["warp-ubuntu-2404-x64-16x"]
         def busy(labels):
             return {"status": "in_progress", "labels": labels, "created_at": "2099-01-01T00:00:00Z"}
         for xl_free, big_free, expected in (
-                (2, 2, {"coverage-all": XL, "coverage-e2e": XL, "check": BIG, "daemon-lifecycle-linux": BIG, "gitlab-fixtures": warp16}),
-                (1, 2, {"coverage-all": XL, "coverage-e2e": BIG, "check": BIG, "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16}),
-                (0, 2, {"coverage-all": warp16, "coverage-e2e": BIG, "check": BIG, "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16}),
-                (2, 0, {"coverage-all": XL, "coverage-e2e": XL, "check": warp16, "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16}),
-                (0, 0, {"coverage-all": warp16, "coverage-e2e": warp16, "check": warp16, "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16})):
+                (2, 2, {"coverage-all-1": XL, "coverage-all-2": XL, "coverage-all-3": warp16,
+                        "coverage-e2e": BIG, "check-lint": BIG, "check-contracts": warp16,
+                        "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16}),
+                (1, 2, {"coverage-all-1": XL, "coverage-all-2": warp16, "coverage-all-3": warp16,
+                        "coverage-e2e": BIG, "check-lint": BIG, "check-contracts": warp16,
+                        "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16}),
+                (0, 2, {"coverage-all-1": warp16, "coverage-all-2": warp16, "coverage-all-3": warp16,
+                        "coverage-e2e": BIG, "check-lint": BIG, "check-contracts": warp16,
+                        "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16}),
+                (2, 0, {"coverage-all-1": XL, "coverage-all-2": XL, "coverage-all-3": warp16,
+                        "coverage-e2e": warp16, "check-lint": warp16, "check-contracts": warp16,
+                        "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16}),
+                (0, 0, {"coverage-all-1": warp16, "coverage-all-2": warp16, "coverage-all-3": warp16,
+                        "coverage-e2e": warp16, "check-lint": warp16, "check-contracts": warp16,
+                        "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16})):
             with self.subTest(xl_free=xl_free, big_free=big_free):
                 jobs = [busy(XL)] * (2 - xl_free) + [busy(BIG)] * (2 - big_free)
                 result = run_route(self.workflow, org=fleet, eventName="merge_group", jobs=jobs, xlThreshold="2")
                 slots = json.loads(result["outputs"]["slots"])
                 self.assertEqual({key: slots[key] for key in expected}, expected)
                 self.assertEqual(slots["coverage-changed"], warp16)
-        # With a fifth slot free, the GitLab suite takes it last among 16x jobs,
-        # and extra heavy slots go to windows-cross-lint and macos-cross-lint.
-        result = run_route(self.workflow, org=[xl_slot()] + fleet, eventName="merge_group", xlThreshold="3")
+        # With 3 xl + 5 bigmem slots free, all 8 16x queue jobs take slots in rank order,
+        # and extra heavy slots go to the 8-core lint jobs.
+        result = run_route(self.workflow, org=[xl_slot()] * 3 + [slot()] * 5, eventName="merge_group",
+                           xlThreshold="3", threshold="5", bigmemThreshold="5")
         slots = json.loads(result["outputs"]["slots"])
-        self.assertEqual([slots[key] for key in ("coverage-all", "coverage-e2e", "check", "daemon-lifecycle-linux", "gitlab-fixtures")],
-                         [XL, XL, XL, BIG, BIG])
-        self.assertEqual((slots["windows-cross-lint"], slots["macos-cross-lint"]), (["warp-ubuntu-2404-x64-8x"],) * 2)
-        result = run_route(self.workflow, org=[xl_slot()] * 3 + [slot()] * 4, eventName="merge_group",
-                           xlThreshold="3", threshold="4", bigmemThreshold="4")
+        self.assertEqual([slots[key] for key in ("coverage-all-1", "coverage-all-2", "coverage-all-3",
+                                                 "coverage-e2e", "check-lint", "check-contracts",
+                                                 "daemon-lifecycle-linux", "gitlab-fixtures")],
+                         [XL, XL, XL, BIG, BIG, BIG, BIG, BIG])
+        self.assertEqual((slots["windows-cross-lint"], slots["macos-cross-lint"], slots["store-postgres-clippy"]),
+                         (["warp-ubuntu-2404-x64-8x"],) * 3)
+        result = run_route(self.workflow, org=[xl_slot()] * 3 + [slot()] * 8, eventName="merge_group",
+                           xlThreshold="3", threshold="8", bigmemThreshold="8")
         slots = json.loads(result["outputs"]["slots"])
-        self.assertEqual((slots["windows-cross-lint"], slots["macos-cross-lint"]), (CACHE, CACHE))
-        # A queue run with only 12 GB heavy slots free never puts check there.
+        self.assertEqual((slots["windows-cross-lint"], slots["macos-cross-lint"], slots["store-postgres-clippy"]),
+                         (CACHE, CACHE, CACHE))
+        # A queue run with only 12 GB heavy slots free never puts check-lint or check-contracts there.
         result = run_route(self.workflow, org=[small_heavy_slot(), small_heavy_slot()], eventName="merge_group")
-        self.assertEqual(json.loads(result["outputs"]["slots"])["check"], warp16)
-        # The kill switch sends it back to WarpBuild with every other listed job.
+        slots = json.loads(result["outputs"]["slots"])
+        self.assertEqual((slots["check-lint"], slots["check-contracts"]), (warp16, warp16))
+        # The kill switch sends them back to WarpBuild with every other listed job.
         result = run_route(self.workflow, org=fleet, eventName="merge_group", xlThreshold="2", linuxDisabled="true")
-        self.assertEqual(json.loads(result["outputs"]["slots"])["check"], warp16)
+        slots = json.loads(result["outputs"]["slots"])
+        self.assertEqual((slots["check-lint"], slots["check-contracts"]), (warp16, warp16))
 
     def test_16_core_jobs_never_overflow_to_small_heavy_slots(self):
         # intent-ci3's 12 GB heavy slots OOM-killed check and coverage-changed
@@ -1243,12 +1290,14 @@ class RunnerAvailabilityTests(unittest.TestCase):
                 result = run_route(self.workflow, org=fleet, eventName=event, payload=same_repo if event == "pull_request" else {},
                                    jobs=[busy_xl] * 2, xlThreshold="2")
                 slots = json.loads(result["outputs"]["slots"])
-                for key in ("check", "coverage-changed", "coverage-all", "coverage-e2e", "daemon-lifecycle-linux", "gitlab-fixtures"):
+                for key in ("check-lint", "check-contracts", "coverage-changed",
+                            "coverage-all-1", "coverage-all-2", "coverage-all-3",
+                            "coverage-e2e", "daemon-lifecycle-linux", "gitlab-fixtures"):
                     self.assertEqual(slots[key], ["warp-ubuntu-2404-x64-16x"], key)
                 self.assertEqual(json.loads(result["outputs"]["linux_labels"]), ["warp-ubuntu-2404-x64-16x"])
-                # 8-core cross-lint jobs still use the small heavy slots.
+                # 8-core lint jobs still use the small heavy slots (2 free by default).
                 self.assertEqual((slots["windows-cross-lint"], slots["macos-cross-lint"]), (CACHE, CACHE))
-                # With more heavy slots than the two cross-lint jobs, check_labels stays on CACHE too.
+                # With more heavy slots than the 3 8-core lint jobs, check_labels stays on CACHE too.
                 extra = run_route(self.workflow, org=fleet, eventName=event, payload=same_repo if event == "pull_request" else {},
                                   jobs=[busy_xl] * 2, xlThreshold="2", threshold="4")
                 self.assertEqual(json.loads(extra["outputs"]["check_labels"]), CACHE)
@@ -1256,7 +1305,8 @@ class RunnerAvailabilityTests(unittest.TestCase):
         result = run_route(self.workflow, org=[xl_slot(), slot(), slot()], eventName="pull_request", payload=same_repo,
                            jobs=[busy_xl], xlThreshold="1", bigmemThreshold="")
         slots = json.loads(result["outputs"]["slots"])
-        self.assertEqual((slots["coverage-changed"], slots["check"]), (["warp-ubuntu-2404-x64-16x"],) * 2)
+        self.assertEqual((slots["coverage-changed"], slots["check-lint"], slots["check-contracts"]),
+                         (["warp-ubuntu-2404-x64-16x"],) * 3)
         step = next(s for s in self.workflow["jobs"]["route"]["steps"] if s.get("id") == "decide")
         self.assertEqual(step["env"].get("BIGMEM_THRESHOLD"), "${{ env.LINUX_BIGMEM_BURST_THRESHOLD }}")
         self.assertEqual(self.workflow["env"]["LINUX_BIGMEM_BURST_THRESHOLD"], "${{ vars.CI_LINUX_BIGMEM_SLOTS || '0' }}")
@@ -1659,9 +1709,9 @@ class NativeRoutingTests(unittest.TestCase):
 
     def test_fixture_clippy_mutations_are_rejected(self):
         def clippy(w):
-            return next(s for s in w["jobs"]["check"]["steps"] if s.get("name") == "Clippy")
+            return next(s for s in w["jobs"]["check-lint"]["steps"] if s.get("name") == "Clippy")
         cases = {
-            "drop-step": lambda w: w["jobs"]["check"]["steps"].remove(clippy(w)),
+            "drop-step": lambda w: w["jobs"]["check-lint"]["steps"].remove(clippy(w)),
             "drop-line": lambda w: clippy(w).__setitem__("run", clippy(w)["run"].replace(FIXTURE_CLIPPY, "")),
             "no-feature": lambda w: clippy(w).__setitem__("run", clippy(w)["run"].replace(" --features repository-test-fixtures", "")),
             "warnings": lambda w: clippy(w).__setitem__("run", clippy(w)["run"].replace(FIXTURE_CLIPPY, FIXTURE_CLIPPY.removesuffix(" -- -D warnings"))),
@@ -1672,7 +1722,7 @@ class NativeRoutingTests(unittest.TestCase):
             "set-e-off": lambda w: clippy(w).__setitem__("run", "set +e\n" + clippy(w)["run"]),
             "or-true": lambda w: clippy(w).__setitem__("run", clippy(w)["run"].replace(" -D warnings\n", " -D warnings || true\n", 1)),
             "shell": lambda w: clippy(w).__setitem__("shell", "bash {0}"),
-            "job-shell": lambda w: w["jobs"]["check"].__setitem__("defaults", {"run": {"shell": "bash {0}"}}),
+            "job-shell": lambda w: w["jobs"]["check-lint"].__setitem__("defaults", {"run": {"shell": "bash {0}"}}),
         }
         for name, mutate in cases.items():
             with self.subTest(name):
@@ -1840,14 +1890,15 @@ class NativeRoutingTests(unittest.TestCase):
         jobs = scheduled(self.workflow, "pull_request", head_ref=RELEASE_BRANCH)
         self.assertTrue(gate_passes(self.workflow, "pull_request", {**jobs, "release-fast-path": "failure"}))
         self.assertFalse(gate_passes(self.workflow, "pull_request",
-                                     {**jobs, "release-fast-path": "failure", "check": "skipped"}, "true"))
+                                     {**jobs, "release-fast-path": "failure", "check-lint": "skipped"}, "true"))
 
     def test_mutations_cannot_widen_the_release_fast_path(self):
         mutations = {
             "unconditional": ('[ "${{ needs.release-fast-path.result }}" = success ] && [ "${{ needs.release-fast-path.outputs.fast_path }}" = true ]', "true"),
             "ignore-classifier-result": ('[ "${{ needs.release-fast-path.result }}" = success ] && ', ""),
             "ignore-output": (' && [ "${{ needs.release-fast-path.outputs.fast_path }}" = true ]', ""),
-            "optional-check": ('"$slow" check', "optional check"),
+            "optional-check-lint": ('"$slow" check-lint', "optional check-lint"),
+            "optional-check-contracts": ('"$slow" check-contracts', "optional check-contracts"),
             "optional-coverage": ('"$slow" coverage-changed', "optional coverage-changed"),
             "optional-windows-cross-lint": ('"$slow" windows-cross-lint', "optional windows-cross-lint"),
             "optional-macos-cross-lint": ('"$slow" macos-cross-lint', "optional macos-cross-lint"),

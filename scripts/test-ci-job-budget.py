@@ -104,8 +104,10 @@ class LimitTests(unittest.TestCase):
     def test_real_workflow_sees_the_queue_jobs(self):
         limits = budget.load_limits(ROOT / ".github/workflows/ci.yml")
         expected = {
-            "check": 45, "GitLab fixture suite": 30, "coverage-all": 55, "coverage-e2e": 45,
-            "store-postgres": 45, "Daemon lifecycle (linux)": 60, "build (aarch64-apple-darwin)": 90,
+            "check-lint": 30, "check-contracts": 35, "GitLab fixture suite": 30,
+            "coverage-all (1/3)": 35, "coverage-all-report": 10, "coverage-e2e": 45,
+            "store-postgres-backend": 30, "store-postgres-orchestrator": 30, "store-postgres-clippy": 25,
+            "Daemon lifecycle (linux)": 60, "build (aarch64-apple-darwin)": 90,
         }
         for name, minutes in expected.items():
             with self.subTest(name=name):

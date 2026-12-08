@@ -294,46 +294,43 @@ class RunnerPolicy(unittest.TestCase):
         # raise fs.inotify.max_user_instances to 32768 (infra/runners/sysctl.conf).
         ci = (ROOT / '.github/workflows/ci.yml').read_text()
         listed = {entry['key']: entry for entry in slot_list(ci)}
-        # coverage-all sets the queue's pace: on an 8-CPU bigmem slot it took p50 27 / p90 39 min
-        # against 17.5 on xl, so it takes only an xl slot and otherwise bursts to WarpBuild 16x.
-        self.assertEqual(listed['coverage-all'], {'key': 'coverage-all', 'label': 'gh-linux-16x', 'rust': True, 'minutes': 22,
-                                                  'events': ['merge_group'], 'pools': ['xl']})
+        # coverage-all is sharded into 3 parallel partitions on xl slots (bursting
+        # to WarpBuild 16x when xl is busy).
+        self.assertEqual(listed['coverage-all'], {'key': 'coverage-all', 'label': 'gh-linux-16x', 'rust': True, 'minutes': 11,
+                                                  'events': ['merge_group'], 'pools': ['xl'], 'shards': 3})
         self.assertEqual(listed['coverage-e2e'], {'key': 'coverage-e2e', 'label': 'gh-linux-16x', 'rust': True, 'minutes': 11, 'events': ['merge_group']})
         self.assertEqual(listed['daemon-lifecycle-linux'], {'key': 'daemon-lifecycle-linux', 'label': 'gh-linux-16x', 'rust': True, 'minutes': 4, 'events': ['merge_group']})
         body = jobs(ci)
-        for job in ('coverage-all', 'coverage-e2e'):
-            self.assertIn("runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')['%s'] || fromJSON('[\"warp-ubuntu-2404-x64-16x\"]') }}" % job, body[job])
+        self.assertIn("runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')[format('coverage-all-{0}', matrix.shard)] || fromJSON('[\"warp-ubuntu-2404-x64-16x\"]') }}", body['coverage-all'])
+        self.assertIn("runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')['coverage-e2e'] || fromJSON('[\"warp-ubuntu-2404-x64-16x\"]') }}", body['coverage-e2e'])
         self.assertIn("os: ${{ fromJSON(needs.route.outputs.slots || '{}')['daemon-lifecycle-linux'] || fromJSON('[\"warp-ubuntu-2404-x64-16x\"]') }}", body['daemon-lifecycle'])
-        # An 8-CPU heavy slot (xl busy) runs about twice as long as gh-linux-16x.
         # Under the merge queue's 60-minute check response timeout.
-        self.assertIn('    timeout-minutes: 55\n', body['coverage-all'])
+        self.assertIn('    timeout-minutes: 35\n', body['coverage-all'])
         self.assertIn('    timeout-minutes: 45\n', body['coverage-e2e'])
         # The sysctl raise only runs where the limit is low (hosted runners); slots have no sudo.
         self.assertIn('if ! [ "$(cat /proc/sys/fs/inotify/max_user_instances)" -ge 4096 ]; then', body['coverage-all'])
 
     def test_check_ranks_below_the_coverage_suites(self):
-        # check may take an xl slot, but only one coverage-changed leaves: the
-        # probe ranks Rust jobs by minutes, so check's must stay below
-        # coverage-changed's (15.5 min on xl, ~33 on an 8-CPU heavy slot).
-        listed = {entry['key']: entry for entry in slot_list((ROOT / '.github/workflows/ci.yml').read_text())}
-        self.assertEqual(listed['check'], {'key': 'check', 'label': 'gh-linux-16x', 'rust': True, 'minutes': 10,
+        # check-lint and check-contracts may take xl slots, but only ones
+        # coverage-changed leaves: the probe ranks Rust jobs by minutes, so
+        # both stay below coverage-changed's (13).
+        ci = (ROOT / '.github/workflows/ci.yml').read_text()
+        listed = {entry['key']: entry for entry in slot_list(ci)}
+        for key, limit in (('check-lint', 30), ('check-contracts', 35)):
+            self.assertEqual(listed[key], {'key': key, 'label': 'gh-linux-16x', 'rust': True, 'minutes': 8,
                                            'events': ['pull_request', 'merge_group']})
+            self.assertLess(listed[key]['minutes'], listed['coverage-changed']['minutes'])
+            for suite in ('coverage-all', 'coverage-e2e'):
+                self.assertLess(listed[key]['minutes'], listed[suite]['minutes'], suite)
+            self.assertGreater(listed[key]['minutes'], listed['daemon-lifecycle-linux']['minutes'])
+            self.assertIn(f'    timeout-minutes: {limit}\n', jobs(ci)[key])
         self.assertEqual(listed['coverage-changed']['label'], 'gh-linux-16x')
         self.assertTrue(listed['coverage-changed']['rust'])
-        self.assertLess(listed['check']['minutes'], listed['coverage-changed']['minutes'])
-        # In the merge queue check takes a free slot too, but after coverage-all
-        # and coverage-e2e: they slow down more on an 8-CPU bigmem slot (e2e p90
-        # 9 -> 23 min) than check does (12 -> 19), and coverage-all sets the
-        # queue's pace. coverage-changed stays on WarpBuild in the queue.
-        for suite in ('coverage-all', 'coverage-e2e'):
-            self.assertLess(listed['check']['minutes'], listed[suite]['minutes'], suite)
-        self.assertGreater(listed['check']['minutes'], listed['daemon-lifecycle-linux']['minutes'])
         self.assertEqual(listed['coverage-changed']['events'], ['pull_request'])
-        # On the slowest 8-CPU bigmem slots the queue's check takes ~34 min even
-        # without the GitLab feature build (now gitlab-fixtures), and hit the
-        # former 40-minute limit with it (run 47054288483); keep it under the
-        # queue's 60-minute check response timeout like coverage-e2e.
-        self.assertIn('    timeout-minutes: 45\n', jobs((ROOT / '.github/workflows/ci.yml').read_text())['check'])
+        # store-postgres-clippy needs no Postgres service and uses 8-core slots.
+        self.assertEqual(listed['store-postgres-clippy'], {'key': 'store-postgres-clippy', 'label': 'gh-linux-8x',
+                                                           'rust': True, 'minutes': 3,
+                                                           'events': ['pull_request', 'merge_group']})
         # The queue-only GitLab suite takes a slot last.
         self.assertEqual(listed['gitlab-fixtures']['events'], ['merge_group'])
         self.assertLessEqual(listed['gitlab-fixtures']['minutes'], listed['daemon-lifecycle-linux']['minutes'])
