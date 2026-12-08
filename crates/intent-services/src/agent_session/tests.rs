@@ -2885,6 +2885,163 @@ async fn turn_end_attachments_append_trailing_blocks_and_leftovers_drop() {
     );
 }
 
+/// intent-hq/intent#11011: an implicit harness-wake turn (e.g. after a
+/// background task notification) must drain `AtTurnEnd` attachments (such as
+/// `ws.app.question.ask`) into the wake assistant message, drop unclaimed
+/// `AtToolResult` leftovers, record `pendingQuestionsMessageId`, and carry
+/// `trailingBlocks` on its terminal `agent:stream:end` — never leaving the
+/// attachment in the registry to surface one turn late on the next prompt.
+#[tokio::test]
+async fn harness_wake_turn_drains_turn_end_attachments_and_drops_leftovers() {
+    let (_tmp, services, bus, agent_id, workspace_id) = setup().await;
+    let mut sub = bus.subscribe(SubscriptionFilter::default());
+    let registry = services.turn_attachments();
+    registry.register(
+        &agent_id,
+        intent_core::TurnAttachment {
+            id: "tar-wake-q1".to_string(),
+            policy: intent_core::AttachmentPolicy::AtTurnEnd,
+            mime_type: intent_acp::mcp_server::QUESTION_RESOURCE_MIME_TYPE.to_string(),
+            uri: "intent-question://tar-wake-q1".to_string(),
+            name: "Scenes".to_string(),
+            text: json!({
+                "attachmentId": "tar-wake-q1",
+                "header": "Scenes",
+                "question": "Which scenes?",
+                "options": [{ "label": "Day" }, { "label": "Evening" }],
+                "multiSelect": false
+            })
+            .to_string(),
+        },
+    );
+    registry.register(
+        &agent_id,
+        test_attachment(
+            "tar-wake-orphan",
+            intent_core::AttachmentPolicy::AtToolResult,
+        ),
+    );
+
+    let (_tx, mut note_rx) = mpsc::unbounded_channel();
+    let outcome = services
+        .run_harness_wake_turn(
+            &mut note_rx,
+            message_note("I sent a question."),
+            &agent_id,
+            &workspace_id,
+            Duration::ZERO,
+        )
+        .await;
+    assert!(!outcome.empty_response);
+
+    let messages = bus
+        .store()
+        .get_agent_messages(&agent_id, None)
+        .await
+        .expect("read messages");
+    assert_eq!(messages.len(), 1);
+    let blocks = messages[0].content.as_array().expect("content is array");
+    let last = blocks.last().expect("blocks non-empty");
+    assert_eq!(last["type"], "resource");
+    assert_eq!(
+        last["resource"]["mimeType"],
+        intent_acp::mcp_server::QUESTION_RESOURCE_MIME_TYPE
+    );
+    assert!(last["resource"]["text"]
+        .as_str()
+        .is_some_and(|t| t.contains("tar-wake-q1")));
+    assert!(
+        !blocks.iter().any(|b| b["resource"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("tar-wake-orphan"))),
+        "unclaimed AtToolResult leftover must be dropped at harness-wake turn end"
+    );
+    assert!(
+        registry.finish_turn(&agent_id).is_empty(),
+        "turn_attachments registry must be empty after harness-wake turn"
+    );
+
+    let session = bus
+        .store()
+        .get_agent_session_summary(&agent_id)
+        .await
+        .expect("read session");
+    assert_eq!(
+        session.pending_questions_message_id(),
+        Some(messages[0].id.as_str()),
+        "pendingQuestionsMessageId must point to the harness-wake message"
+    );
+
+    let mut end_event = None;
+    while end_event.is_none() {
+        let batch = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(2)),
+            sub.recv(),
+        )
+        .await
+        .expect("recv timed out")
+        .expect("subscription open");
+        end_event = batch
+            .into_iter()
+            .find(|e| e.event_type == "agent:stream:end");
+    }
+    let end = end_event.unwrap();
+    assert_eq!(end.data["messageId"], json!(messages[0].id));
+    assert_eq!(
+        end.data["trailingBlocks"],
+        json!([last.clone()]),
+        "harness-wake stream:end trailingBlocks must match persisted trailing blocks"
+    );
+}
+
+#[tokio::test]
+async fn harness_wake_turn_with_only_whitespace_and_turn_end_question_is_not_empty() {
+    let (_tmp, services, bus, agent_id, workspace_id) = setup().await;
+    services.turn_attachments().register(
+        &agent_id,
+        intent_core::TurnAttachment {
+            id: "tar-wake-only".to_string(),
+            policy: intent_core::AttachmentPolicy::AtTurnEnd,
+            mime_type: intent_acp::mcp_server::QUESTION_RESOURCE_MIME_TYPE.to_string(),
+            uri: "intent-question://tar-wake-only".to_string(),
+            name: "Confirm".to_string(),
+            text: json!({
+                "attachmentId": "tar-wake-only",
+                "header": "Confirm",
+                "question": "Proceed?",
+                "options": [{ "label": "Yes" }, { "label": "No" }],
+                "multiSelect": false
+            })
+            .to_string(),
+        },
+    );
+
+    let (_tx, mut note_rx) = mpsc::unbounded_channel();
+    let outcome = services
+        .run_harness_wake_turn(
+            &mut note_rx,
+            message_note("   "),
+            &agent_id,
+            &workspace_id,
+            Duration::ZERO,
+        )
+        .await;
+    assert!(
+        !outcome.empty_response,
+        "a drained AtTurnEnd question block counts as meaningful wake output"
+    );
+    let session = bus
+        .store()
+        .get_agent_session_summary(&agent_id)
+        .await
+        .expect("read session");
+    assert_eq!(
+        session.pending_questions_message_id(),
+        outcome.message_id.as_deref(),
+        "question-only wake turn must still set pendingQuestionsMessageId"
+    );
+}
+
 /// §6.5 step-0 turn-end trigger: a turn whose persisted assistant tail
 /// carries a question resource block promotes the workspace's derived
 /// `displayStatus` to `needs_attention` (and emits the transition); once the
