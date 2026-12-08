@@ -2467,10 +2467,12 @@ BEGIN
         IF new.last_polled_at IS NULL THEN
             due := clock_timestamp();
         ELSE
-            due := COALESCE(
-                LEAST(clock_timestamp() + interval '3650 days',
-                    to_timestamp((sqlite_julianday(new.last_polled_at) - 2440587.5) * 86400) + interval '60 seconds'),
-                clock_timestamp()
+            due := LEAST(
+                clock_timestamp() + interval '3650 days',
+                COALESCE(
+                    to_timestamp((sqlite_julianday(new.last_polled_at) - 2440587.5) * 86400) + interval '60 seconds',
+                    clock_timestamp()
+                )
             );
         END IF;
         INSERT INTO job (tenant_id, kind, job_key, period_ms, due_at, created_at)
@@ -2496,10 +2498,12 @@ BEGIN
         IF new.last_polled_at IS NULL THEN
             due := clock_timestamp();
         ELSE
-            due := COALESCE(
-                LEAST(clock_timestamp() + interval '3650 days',
-                    to_timestamp((sqlite_julianday(new.last_polled_at) - 2440587.5) * 86400) + interval '60 seconds'),
-                clock_timestamp()
+            due := LEAST(
+                clock_timestamp() + interval '3650 days',
+                COALESCE(
+                    to_timestamp((sqlite_julianday(new.last_polled_at) - 2440587.5) * 86400) + interval '60 seconds',
+                    clock_timestamp()
+                )
             );
         END IF;
         INSERT INTO job (tenant_id, kind, job_key, period_ms, due_at, created_at)

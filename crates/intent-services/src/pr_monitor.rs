@@ -3176,17 +3176,7 @@ impl Services {
                     )
                     .await?
                 {
-                    QuotaWrite::Written => {
-                        let poll = self.pr_monitor_poll_interval();
-                        if m.last_polled_at.is_some() && poll < intent_store::PR_MONITOR_JOB_PERIOD
-                        {
-                            let job_key = intent_store::pr_monitor_job_key(&target);
-                            let _ = self
-                                .pull_job_due(crate::pr_monitor_job::PR_MONITOR_JOB, &job_key, poll)
-                                .await;
-                        }
-                        Some(m)
-                    }
+                    QuotaWrite::Written => Some(m),
                     QuotaWrite::Lost => None,
                     // A concurrent register of this same PR for this agent
                     // (a retry on another process) took the last slot: that
@@ -3265,6 +3255,30 @@ impl Services {
                 "pr.monitor: registration raced a concurrent monitor mutation; retry".to_string(),
             )
         })?;
+        // Pull the shared `pr.monitor` job forward to this workspace's
+        // applicable deadline so a newly active registration (insert, re-arm, or
+        // adoption) never waits behind an existing dormant sibling's schedule.
+        if !deferred {
+            let delay = if monitor.last_polled_at.is_some() {
+                let poll_secs = self.pr_monitor_poll_interval().as_secs();
+                let adaptive = self
+                    .workspace_automatic_check_intervals(
+                        std::slice::from_ref(workspace_id),
+                        time::OffsetDateTime::now_utc(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|map| map.get(workspace_id).copied())
+                    .unwrap_or(poll_secs);
+                Duration::from_secs(poll_secs.max(adaptive))
+            } else {
+                Duration::ZERO
+            };
+            let job_key = intent_store::pr_monitor_job_key(&target);
+            let _ = self
+                .pull_job_due(crate::pr_monitor_job::PR_MONITOR_JOB, &job_key, delay)
+                .await;
+        }
         if deferred {
             // A re-armed / adopted row keeps the pause annotation the pause
             // write stamped on it (the guarded write composes with it in

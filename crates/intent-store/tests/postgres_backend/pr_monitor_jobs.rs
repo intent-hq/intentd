@@ -341,3 +341,56 @@ parity_test!(
         assert_eq!(ids, vec!["m-1", "m-2"]);
     }
 );
+
+// Malformed `last_polled_at` falls back to due now on both SQLite and Postgres
+// (regression guard against Postgres `LEAST(cap, NULL)` returning `cap`).
+parity_test!(
+    malformed_last_polled_at_schedules_due_now_on_trigger_and_reconcile,
+    |store| {
+        store.insert_workspace(&workspace("ws-bad")).await.unwrap();
+        seed_agent(&store, "ws-bad", "a-1").await;
+
+        let target = github_target("o", "r", 77);
+        let key = intent_store::pr_monitor_job_key(&target);
+        let m = monitor(
+            "m-bad",
+            "ws-bad",
+            "a-1",
+            "o",
+            "r",
+            77,
+            Some("not-a-timestamp".into()),
+        );
+        store
+            .insert_qualified_pr_monitor(&m, &target, MonitorTargetProvenance::LegacyGithubWriter)
+            .await
+            .unwrap();
+
+        let triggered = row(&store, &key)
+            .await
+            .expect("trigger creates job row on malformed last_polled_at");
+        assert!(
+            triggered.due_in <= Duration::from_secs(5),
+            "trigger must fall back to due now, got {:?}",
+            triggered.due_in
+        );
+
+        store
+            .delete_keyed_job(PR_MONITOR_JOB_KIND, &key)
+            .await
+            .unwrap();
+        let changed = store
+            .reconcile_keyed_jobs(&PR_MONITOR_KEYED_KIND)
+            .await
+            .unwrap();
+        assert_eq!(changed.inserted, 1);
+        let reconciled = row(&store, &key)
+            .await
+            .expect("reconcile recreates job row on malformed last_polled_at");
+        assert!(
+            reconciled.due_in <= Duration::from_secs(5),
+            "reconcile must fall back to due now, got {:?}",
+            reconciled.due_in
+        );
+    }
+);

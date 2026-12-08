@@ -337,3 +337,71 @@ async fn idle_nudge_wakes_stale_pr_monitor_job_without_forge_calls() {
         "idle nudge pulled the stale pr.monitor row due now"
     );
 }
+
+/// Registering a second monitor for the same unchanged PR in an active
+/// workspace pulls the shared `pr.monitor` job forward from an existing
+/// dormant sibling's slow schedule.
+#[tokio::test]
+async fn registering_in_active_workspace_pulls_shared_dormant_job_forward() {
+    let (_db, _root, svc, _forge, ws_a, owner_a) = setup().await;
+    let _m_a = register(&svc, &ws_a, &owner_a).await;
+    let key = legacy_github_pr_monitor_job_key("o", "r", 42);
+
+    // Put the shared job row on workspace A's dormant 900s cadence.
+    svc.store()
+        .delete_keyed_job(PR_MONITOR_JOB, &key)
+        .await
+        .unwrap();
+    svc.store()
+        .ensure_keyed_job(
+            PR_MONITOR_JOB,
+            &key,
+            Duration::from_secs(900),
+            Some(intent_store::PR_MONITOR_JOB_PERIOD),
+        )
+        .await
+        .unwrap();
+
+    // Workspace B has an active agent registering the same unchanged PR at the
+    // default 60s poll interval.
+    let ws_b = WorkspaceId("ws-b".into());
+    let now = now_iso();
+    svc.store()
+        .insert_workspace(&Workspace {
+            id: ws_b.clone(),
+            title: "ws-b".into(),
+            path: Some("/tmp/ws-b".into()),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..Workspace::default()
+        })
+        .await
+        .unwrap();
+    let owner_b = AgentId("agent-b".into());
+    svc.store()
+        .insert_agent_session(&AgentSession {
+            id: owner_b.clone(),
+            workspace_id: ws_b.clone(),
+            name: "Agent B".into(),
+            name_explicitly_set: true,
+            status: AgentStatus::Active,
+            created_at: now.clone(),
+            updated_at: now,
+            ..AgentSession::default()
+        })
+        .await
+        .unwrap();
+    let _m_b = register(&svc, &ws_b, &owner_b).await;
+
+    let status = svc
+        .store()
+        .job_status(PR_MONITOR_JOB, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        status.due_in <= Duration::from_secs(65),
+        "active workspace registration must pull dormant shared job forward, got {:?}",
+        status.due_in
+    );
+}

@@ -28,7 +28,7 @@
 //!    separate poll lane or per-monitor poll lease).
 //! 6. Returns [`JobNext::Remove`] if no active monitors remain for the key, or
 //!    [`JobNext::After`] the minimum of the cadence interval and any remaining
-//!    debounce (or qualified `retryAt`) deadline.
+//!    debounce deadline.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -122,10 +122,9 @@ impl Services {
             };
             if owner_gone {
                 let stamp = now_iso();
-                let _ = self
-                    .store
+                self.store
                     .update_pr_monitor_state(&monitor.monitor_id, PrMonitorState::Cancelled, &stamp)
-                    .await;
+                    .await?;
                 monitor.state = PrMonitorState::Cancelled;
                 monitor.updated_at = stamp;
                 if legacy {
@@ -416,10 +415,23 @@ impl Services {
                     let monitor = if !monitor.pending_changes.is_empty()
                         && !pending_survives_recompute(monitor)
                     {
-                        let _ = self.emit_pending_changes(monitor).await;
+                        self.emit_pending_changes(monitor).await?;
                         match self.store.get_pr_monitor(&monitor.monitor_id).await {
-                            Ok(reloaded) if reloaded.state == PrMonitorState::Active => reloaded,
-                            _ => continue,
+                            Ok(reloaded) if reloaded.state == PrMonitorState::Active => {
+                                if !reloaded.pending_changes.is_empty()
+                                    && !pending_survives_recompute(&reloaded)
+                                {
+                                    // The guarded clear lost its comparison; keep
+                                    // the monitor out of recomputation so the
+                                    // undelivered lines are not overwritten, and
+                                    // retry delivery on the next run.
+                                    any_active = true;
+                                    continue;
+                                }
+                                reloaded
+                            }
+                            Ok(_) => continue,
+                            Err(e) => return Err(e),
                         }
                     } else {
                         monitor.clone()
@@ -715,6 +727,10 @@ impl Services {
                 }
             }
         }
+        // A key with both legacy and qualified monitors runs on the caller's
+        // task (which preserves task-local traffic context and polls both
+        // groups), never concurrently on both tasks.
+        qualified_keys.retain(|k| !seen_legacy.contains(k));
         let qualified = if qualified_keys.is_empty() {
             None
         } else {

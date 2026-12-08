@@ -113,10 +113,11 @@ pub const PR_MONITOR_KEYED_KIND: KeyedKind = KeyedKind {
             60000, \
             MIN(CASE \
               WHEN m.last_polled_at IS NULL THEN clock_timestamp() \
-              ELSE COALESCE( \
-                LEAST(clock_timestamp() + interval '3650 days', \
-                  to_timestamp((sqlite_julianday(m.last_polled_at) - 2440587.5) * 86400) + interval '60 seconds'), \
-                clock_timestamp()) \
+              ELSE LEAST( \
+                clock_timestamp() + interval '3650 days', \
+                COALESCE( \
+                  to_timestamp((sqlite_julianday(m.last_polled_at) - 2440587.5) * 86400) + interval '60 seconds', \
+                  clock_timestamp())) \
             END), \
             clock_timestamp() \
             FROM pr_monitor m \
