@@ -1403,6 +1403,51 @@ async fn node_runner_plain_stop_does_not_block_on_in_flight_turn_end_push() {
     );
 }
 
+/// Regression: when a plain stop delegates the agent's exit backup to an
+/// in-flight `Push::TurnEnd` and daemon shutdown then runs before that held
+/// push finishes, shutdown cancels the held push, rebounds it to a bounded
+/// `FINAL_PUSH_TIMEOUT` backup, and waits for it before returning.
+#[tokio::test]
+async fn node_runner_shutdown_completes_a_deferred_plain_stop_backup() {
+    use crate::executor::checkout::{FINAL_PUSH_TIMEOUT, WIP_PUSH_TIMEOUT};
+    use intent_core::node_link::StopOutcome;
+    let Some(h) = harness(1, &[]) else { return };
+    let id = AgentId::from("a1");
+    h.runner.launch(launch("a1")).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    // Never released: only shutdown can cancel this held turn-end push.
+    let (_release, release_rx) = tokio::sync::oneshot::channel::<()>();
+    *h.checkouts.hold_push.lock().unwrap() = Some((entered_tx, release_rx));
+    h.runner.prompt(&id, "t1".into(), text("hello")).await;
+    tokio::time::timeout(wait(), entered)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Plain stop completes immediately while delegating backup to TurnEnd.
+    let outcome = tokio::time::timeout(wait(), h.runner.stop(&id).wait())
+        .await
+        .expect("plain stop blocked behind held turn-end push");
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+    assert!(h.runner.running().is_empty());
+
+    // Shutdown without releasing the held push must still complete a bounded
+    // final backup before returning.
+    tokio::time::timeout(wait(), h.runner.shutdown())
+        .await
+        .expect("shutdown hung on deferred plain-stop backup");
+    assert_eq!(
+        h.checkouts.pushes.lock().unwrap().as_slice(),
+        &[id.clone(), id],
+        "shutdown ran the replacement final backup for the deferred turn-end push"
+    );
+    assert_eq!(
+        h.checkouts.push_timeouts.lock().unwrap().as_slice(),
+        &[WIP_PUSH_TIMEOUT, FINAL_PUSH_TIMEOUT]
+    );
+}
+
 /// Regression: when a turn-end push fails, a later plain stop still pushes on
 /// exit, bounded by `PLAIN_EXIT_PUSH_TIMEOUT`.
 #[tokio::test]
@@ -1420,6 +1465,21 @@ async fn node_runner_plain_stop_still_pushes_after_a_failed_turn_end_push() {
     h.runner.prompt(&id, "t1".into(), text("hello")).await;
     wait_for(&h.runner, "turn end", turn_ended("a1", "t1")).await;
     wait_pushes(&h, 1).await;
+    let deadline = tokio::time::Instant::now() + wait();
+    loop {
+        let settled = lock(&h.runner.inner.state)
+            .agents
+            .get(&id)
+            .is_none_or(|agent| lock(&agent.turn_push).in_flight.is_empty());
+        if settled {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "failed turn-end push never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     h.checkouts
         .fail_pushes

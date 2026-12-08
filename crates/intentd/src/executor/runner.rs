@@ -4061,7 +4061,9 @@ impl Runner {
     /// Whether a plain-stop or natural-exit push can be skipped without
     /// blocking `Exited` / `StopAck` (home-sharing agents rely on `watch_home`;
     /// non-home agents skip when `Push::TurnEnd` already covers the latest
-    /// turn).
+    /// turn). When skipping for an in-flight `Push::TurnEnd`, transfers
+    /// shutdown ownership to that task so daemon shutdown still drains a
+    /// bounded final backup.
     fn skip_plain_exit_push(&self, agent: &Agent, final_stop: bool, closing: bool) -> bool {
         if final_stop || closing {
             return false;
@@ -4070,7 +4072,31 @@ impl Runner {
             self.request_home_backup(home);
             return true;
         }
-        lock(&agent.turn_push).covered_by_turn_end()
+        let mut state = lock(&agent.turn_push);
+        if state.turn_seq == 0 {
+            return false;
+        }
+        if state.pushed_seq >= state.turn_seq {
+            return true;
+        }
+        let Some(mut done) = state
+            .in_flight
+            .iter()
+            .find(|(seq, _)| *seq >= state.turn_seq)
+            .map(|(_, rx)| rx.clone())
+        else {
+            return false;
+        };
+        state.exit_deferred_seq = Some(state.turn_seq);
+        drop(state);
+        // caller-binding: allow — shutdown drain waiter for a deferred plain-stop exit push
+        let waiter = tokio::spawn(async move {
+            let _ = done.wait_for(|finished| *finished).await;
+        });
+        let mut pumps = lock(&self.inner.pumps);
+        pumps.retain(|pump| !pump.is_finished());
+        pumps.push(waiter);
+        true
     }
 
     /// Acquire `agent.wip`, bounding a plain exit push to `plain_deadline` and
@@ -4102,10 +4128,19 @@ impl Runner {
                     None => Some((agent.wip.lock().await, false)),
                 }
             }
-            Push::TurnEnd(_) => tokio::select! {
-                serial = agent.wip.lock() => Some((serial, false)),
-                Ok(_) = shutting_down.wait_for(|closing| *closing) => None,
-            },
+            Push::TurnEnd(seq) => {
+                let raced = tokio::select! {
+                    serial = agent.wip.lock() => Some(serial),
+                    Ok(_) = shutting_down.wait_for(|closing| *closing) => None,
+                };
+                match raced {
+                    Some(serial) => Some((serial, false)),
+                    None if lock(&agent.turn_push).claim_deferred_exit(seq) => {
+                        Some((agent.wip.lock().await, false))
+                    }
+                    None => None,
+                }
+            }
         }
     }
 
@@ -4117,8 +4152,10 @@ impl Runner {
         };
         let final_stop = agent.final_stop.load(std::sync::atomic::Ordering::SeqCst);
         let closing = lock(&self.inner.state).closing;
-        if closing && matches!(kind, Push::TurnEnd(_)) {
-            return;
+        if let Push::TurnEnd(seq) = kind {
+            if closing && !lock(&agent.turn_push).claim_deferred_exit(seq) {
+                return;
+            }
         }
         if kind == Push::Exit && self.skip_plain_exit_push(agent, final_stop, closing) {
             return;
@@ -4137,7 +4174,11 @@ impl Runner {
         };
         let final_stop = agent.final_stop.load(std::sync::atomic::Ordering::SeqCst);
         let closing = lock(&self.inner.state).closing;
-        if closing && matches!(kind, Push::TurnEnd(_)) {
+        let deferred_exit = match kind {
+            Push::TurnEnd(seq) if closing => lock(&agent.turn_push).claim_deferred_exit(seq),
+            _ => false,
+        };
+        if closing && matches!(kind, Push::TurnEnd(_)) && !deferred_exit {
             return;
         }
         if let Push::TurnEnd(seq) = kind {
@@ -4159,7 +4200,7 @@ impl Runner {
                 .push_wip(owner, &agent.workspace_id, worktree, timeout)
                 .await
         };
-        let pushed = if kind == Push::Exit && (final_stop || closing) {
+        let pushed = if (kind == Push::Exit && (final_stop || closing)) || deferred_exit {
             // The agent's last push here, bounded like a final stop's.
             push(FINAL_PUSH_TIMEOUT).await
         } else {
@@ -4191,7 +4232,13 @@ impl Runner {
                 (Some(pushed), _) => pushed,
                 // An exit push is the last one: send it again, bounded.
                 (None, Push::Exit) => push(FINAL_PUSH_TIMEOUT).await,
-                (None, Push::TurnEnd(_)) => return,
+                (None, Push::TurnEnd(seq)) => {
+                    if lock(&agent.turn_push).claim_deferred_exit(seq) {
+                        push(FINAL_PUSH_TIMEOUT).await
+                    } else {
+                        return;
+                    }
+                }
             }
         };
         if let Err(error) = &pushed {
@@ -4801,29 +4848,46 @@ enum Push {
 #[derive(Default)]
 struct TurnPushState {
     turn_seq: u64,
-    in_flight: Vec<u64>,
+    in_flight: Vec<(u64, watch::Receiver<bool>)>,
     pushed_seq: u64,
+    exit_deferred_seq: Option<u64>,
 }
 
 impl TurnPushState {
-    fn covered_by_turn_end(&self) -> bool {
-        self.turn_seq > 0
-            && (self.pushed_seq >= self.turn_seq
-                || self.in_flight.iter().any(|&seq| seq >= self.turn_seq))
+    /// Called by `Push::TurnEnd(seq)` when daemon shutdown fires: if a plain
+    /// stop delegated the agent's exit backup to `seq`, keep ownership so it
+    /// runs a bounded `FINAL_PUSH_TIMEOUT` push; otherwise remove `seq` from
+    /// `in_flight` under the same lock so a racing `Push::Exit` cannot still
+    /// defer to it.
+    fn claim_deferred_exit(&mut self, seq: u64) -> bool {
+        if self
+            .exit_deferred_seq
+            .is_some_and(|deferred| seq >= deferred)
+            && self.pushed_seq < seq
+        {
+            return true;
+        }
+        if let Some(pos) = self.in_flight.iter().position(|(s, _)| *s == seq) {
+            self.in_flight.remove(pos);
+        }
+        false
     }
 }
 
 struct TurnPushGuard {
     agent: Arc<Agent>,
     seq: u64,
+    done: watch::Sender<bool>,
 }
 
 impl TurnPushGuard {
     fn enter(agent: &Arc<Agent>, seq: u64) -> Self {
-        lock(&agent.turn_push).in_flight.push(seq);
+        let (done, done_rx) = watch::channel(false);
+        lock(&agent.turn_push).in_flight.push((seq, done_rx));
         Self {
             agent: agent.clone(),
             seq,
+            done,
         }
     }
 }
@@ -4831,9 +4895,11 @@ impl TurnPushGuard {
 impl Drop for TurnPushGuard {
     fn drop(&mut self) {
         let mut state = lock(&self.agent.turn_push);
-        if let Some(pos) = state.in_flight.iter().position(|&seq| seq == self.seq) {
+        if let Some(pos) = state.in_flight.iter().position(|(seq, _)| *seq == self.seq) {
             state.in_flight.remove(pos);
         }
+        drop(state);
+        self.done.send_replace(true);
     }
 }
 
