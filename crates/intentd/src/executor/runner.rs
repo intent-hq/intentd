@@ -1975,6 +1975,7 @@ impl Runner {
     ) -> Option<JournalEntry> {
         let forge_fetch_modules_valid = command.forge_fetch_modules_valid();
         let forge_modules_valid = command.forge_modules_valid();
+        let should_load_recorded = command.should_load_recorded_session();
         let LaunchCommand {
             agent_id,
             workspace_id,
@@ -1997,6 +1998,7 @@ impl Runner {
             git_identity,
             new_machine,
             resumed_from_disk,
+            load_recorded_session: _,
             harness_version,
             session_meta,
             warm,
@@ -2161,20 +2163,9 @@ impl Runner {
             worktree: Mutex::new(None),
             tmp: Mutex::new(None),
             notice: Mutex::new(None),
-            new_machine: new_machine.as_ref().map(|machine| machine.0.clone()),
+            new_machine: new_machine.map(|machine| machine.0),
             resumed_from_disk,
-            load_recorded: std::sync::atomic::AtomicBool::new(
-                resumed_from_disk
-                    || (new_machine.is_none()
-                        && session_meta.as_ref().is_none_or(|meta| {
-                            meta.load.is_some()
-                                || meta
-                                    .new
-                                    .as_ref()
-                                    .and_then(|v| v.get("claudeCode"))
-                                    .is_none()
-                        })),
-            ),
+            load_recorded: std::sync::atomic::AtomicBool::new(should_load_recorded),
             session_meta: session_meta.unwrap_or_default(),
             skills_catalog: Mutex::new(None),
             wip: self.push_lock(checkout_of.as_ref().unwrap_or(&agent_id)),

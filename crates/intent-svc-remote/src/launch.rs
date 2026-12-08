@@ -1912,13 +1912,14 @@ impl RemoteLaunchPort for RemoteLaunch {
             // denylist), on a link that has it; below, the instructions ride
             // the first prompt. `load` rides on a disk resume or a relaunch on
             // the same machine (so `session/load` restores the recorded
-            // provider session); first launches omit it to avoid duplicating
-            // the system prompt in one frame.
+            // provider session); first launches and moves to another machine
+            // omit it to avoid duplicating the system prompt in one frame.
             let same_machine_relaunch =
                 view.launched_on.as_deref() == Some(record.node_id.as_str());
+            let load_recorded_session = resumed_from_disk || same_machine_relaunch;
             let session_meta = if protocol >= SESSION_META_PROTOCOL {
                 svc.remote_session_meta(agent_id).await.map(|mut meta| {
-                    if !resumed_from_disk && !same_machine_relaunch {
+                    if !load_recorded_session {
                         meta.load = None;
                     }
                     meta
@@ -1977,6 +1978,7 @@ impl RemoteLaunchPort for RemoteLaunch {
                     git_identity,
                     new_machine,
                     resumed_from_disk,
+                    load_recorded_session: Some(load_recorded_session),
                     // Every launch, relaunches included: the machine builds
                     // the agent's `workspace_api` description for the version
                     // the local path would serve this stamp.

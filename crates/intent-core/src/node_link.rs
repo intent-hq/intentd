@@ -1748,6 +1748,14 @@ pub struct LaunchCommand {
     /// protocol: a machine from before ignores it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub resumed_from_disk: bool,
+    /// Whether the machine should try `session/load` on its recorded provider
+    /// session before opening a new one: `Some(true)` on a disk resume or
+    /// same-machine relaunch, `Some(false)` on a first launch or new-machine
+    /// launch, and `None` from an older backend that predates the field (see
+    /// [`Self::should_load_recorded_session`]). Needs no protocol: a machine
+    /// from before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_recorded_session: Option<bool>,
     /// The session's stamped harness version (`MAJOR.MINOR`): the machine
     /// builds the agent's `workspace_api` description for it. Absent (an
     /// older backend): the legacy description. Needs no protocol: a
@@ -2150,6 +2158,41 @@ impl ForgeFetchModule {
 }
 
 impl LaunchCommand {
+    /// Whether the machine should try `session/load` on its recorded provider
+    /// session before opening a new one.
+    ///
+    /// When [`Self::load_recorded_session`] is set (`Some(true)` on a disk
+    /// resume or same-machine relaunch, `Some(false)` on a first launch or
+    /// new-machine launch), it is authoritative for every provider regardless
+    /// of [`Self::session_meta`].
+    ///
+    /// When absent (`None`, an older backend that predates the field):
+    /// - a disk resume (`resumed_from_disk`) loads the recorded session;
+    /// - a move to another machine (`new_machine.is_some()`) starts fresh;
+    /// - otherwise, loads unless `session_meta.new` injects `systemPrompt`
+    ///   without a matching `session_meta.load` (a pre-restart-recovery
+    ///   backend omitted `sessionMeta.load` on non-disk-resume launches, so
+    ///   loading with `load: None` would drop the system prompt).
+    #[must_use]
+    pub fn should_load_recorded_session(&self) -> bool {
+        if let Some(explicit) = self.load_recorded_session {
+            return explicit;
+        }
+        if self.resumed_from_disk {
+            return true;
+        }
+        if self.new_machine.is_some() {
+            return false;
+        }
+        self.session_meta.as_ref().is_none_or(|meta| {
+            meta.load.is_some()
+                || meta
+                    .new
+                    .as_ref()
+                    .is_none_or(|new| !new.contains_key("systemPrompt"))
+        })
+    }
+
     /// Fit [`Self::session_meta`] to the link `protocol` the launch goes out
     /// on (dropped below [`SESSION_META_PROTOCOL`]) and say whether the
     /// provider session then holds the agent's instructions as its system

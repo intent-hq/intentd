@@ -217,6 +217,7 @@ fn launch(id: &str) -> LaunchCommand {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version: None,
         session_meta: None,
         warm: None,
@@ -4236,6 +4237,340 @@ async fn node_runner_skips_recorded_session_on_new_machine_launch() {
         "new_machine launch must not reload stale recorded session: {all:#?}"
     );
     tokio::time::timeout(wait(), h.runner.stop(&a1).wait())
+        .await
+        .unwrap();
+}
+
+/// The node runner honors head's explicit `load_recorded_session` flag across
+/// Claude-shaped and non-Claude-shaped session metadata for fresh starts,
+/// same-machine relaunches, and disk resumes — without inspecting
+/// provider-specific keys.
+#[tokio::test]
+async fn node_runner_honors_explicit_load_recorded_session_for_claude_and_non_claude() {
+    let sessions = tempfile::tempdir().unwrap();
+    let dir = sessions.path().to_string_lossy().into_owned();
+    let Some(h) = harness(1, &["--sessions", &dir]) else {
+        return;
+    };
+    let obj = |v: Value| match v {
+        Value::Object(map) => map,
+        _ => unreachable!(),
+    };
+    let claude_new = json!({
+        "systemPrompt": "CLAUDE-PROMPT",
+        "claudeCode": { "options": { "disallowedTools": ["Task"] } },
+    });
+    let claude_load = json!({
+        "systemPrompt": "CLAUDE-PROMPT",
+        "claudeCode": { "options": { "disallowedTools": ["Task"] } },
+        "loaded": true,
+    });
+    let codex_new = json!({ "sessionTitle": "Codex agent" });
+    let future_new = json!({
+        "systemPrompt": "FUTURE-PROMPT",
+        "futureProvider": { "strict": true },
+    });
+
+    let cases: [(
+        &str,
+        Option<intent_core::node_link::LaunchSessionMeta>,
+        Value,
+        Value,
+    ); 3] = [
+        (
+            "claude",
+            Some(intent_core::node_link::LaunchSessionMeta {
+                new: Some(obj(claude_new.clone())),
+                load: Some(obj(claude_load.clone())),
+            }),
+            claude_new,
+            claude_load,
+        ),
+        (
+            "codex",
+            Some(intent_core::node_link::LaunchSessionMeta {
+                new: Some(obj(codex_new.clone())),
+                load: None,
+            }),
+            codex_new,
+            Value::Null,
+        ),
+        (
+            "future",
+            Some(intent_core::node_link::LaunchSessionMeta {
+                new: Some(obj(future_new.clone())),
+                load: None,
+            }),
+            future_new,
+            Value::Null,
+        ),
+    ];
+
+    let said = |all: &[JournalRecord], turn: &str, expected: &str| {
+        all.iter().any(|r| {
+            r.turn_id.as_deref() == Some(turn)
+                && matches!(&r.body, JournalBody::Notification { notification }
+                    if notification.to_string().contains(expected))
+        })
+    };
+    let opened_meta = |id: &str| {
+        let path = h
+            .storage
+            .agent_dir(&AgentId::from(id))
+            .unwrap()
+            .join("session-meta.json");
+        serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap()
+    };
+
+    for (label, meta, expected_new, expected_load) in cases {
+        let id = format!("explicit-{label}");
+        let agent = AgentId::from(id.as_str());
+
+        // 1. Fresh start (`load_recorded_session: Some(false)`).
+        let mut fresh = launch(&id);
+        fresh.load_recorded_session = Some(false);
+        fresh.session_meta = meta
+            .as_ref()
+            .map(|m| intent_core::node_link::LaunchSessionMeta {
+                new: m.new.clone(),
+                load: None,
+            });
+        h.runner.launch(fresh).await;
+        h.runner
+            .prompt(&agent, format!("{label}-t1"), text("remember mangoes"))
+            .await;
+        wait_for(
+            &h.runner,
+            "fresh turn",
+            turn_ended(&id, &format!("{label}-t1")),
+        )
+        .await;
+        assert_eq!(opened_meta(&id), expected_new, "{label} fresh meta");
+        tokio::time::timeout(wait(), h.runner.stop(&agent).wait())
+            .await
+            .unwrap();
+
+        // 2. Same-machine relaunch (`load_recorded_session: Some(true), resumed_from_disk: false`).
+        let mut relaunch = launch(&id);
+        relaunch.load_recorded_session = Some(true);
+        relaunch.resumed_from_disk = false;
+        relaunch.session_meta = meta.clone();
+        h.runner.launch(relaunch).await;
+        h.runner
+            .prompt(&agent, format!("{label}-t2a"), text("hello"))
+            .await;
+        let all = wait_for(
+            &h.runner,
+            "relaunch notice turn",
+            turn_ended(&id, &format!("{label}-t2a")),
+        )
+        .await;
+        assert!(
+            !said(&all, &format!("{label}-t2a"), "from its disk"),
+            "{label} same-machine relaunch must not emit disk-resume notice"
+        );
+        h.runner
+            .prompt(&agent, format!("{label}-t2b"), text("recall mangoes"))
+            .await;
+        let all = wait_for(
+            &h.runner,
+            "relaunch recall turn",
+            turn_ended(&id, &format!("{label}-t2b")),
+        )
+        .await;
+        assert!(
+            said(&all, &format!("{label}-t2b"), "recall mangoes: yes"),
+            "{label} same-machine relaunch must reload recorded session: {all:#?}"
+        );
+        assert_eq!(opened_meta(&id), expected_load, "{label} relaunch meta");
+        tokio::time::timeout(wait(), h.runner.stop(&agent).wait())
+            .await
+            .unwrap();
+
+        // 3. Disk resume (`load_recorded_session: Some(true), resumed_from_disk: true`).
+        let mut disk = launch(&id);
+        disk.load_recorded_session = Some(true);
+        disk.resumed_from_disk = true;
+        disk.session_meta = meta.clone();
+        h.runner.launch(disk).await;
+        h.runner
+            .prompt(&agent, format!("{label}-t3a"), text("hello"))
+            .await;
+        let all = wait_for(
+            &h.runner,
+            "disk resume notice turn",
+            turn_ended(&id, &format!("{label}-t3a")),
+        )
+        .await;
+        assert!(
+            said(&all, &format!("{label}-t3a"), "from its disk"),
+            "{label} disk resume must emit disk-resume notice"
+        );
+        h.runner
+            .prompt(&agent, format!("{label}-t3b"), text("recall mangoes"))
+            .await;
+        let all = wait_for(
+            &h.runner,
+            "disk resume recall turn",
+            turn_ended(&id, &format!("{label}-t3b")),
+        )
+        .await;
+        assert!(
+            said(&all, &format!("{label}-t3b"), "recall mangoes: yes"),
+            "{label} disk resume must reload recorded session: {all:#?}"
+        );
+        assert_eq!(opened_meta(&id), expected_load, "{label} disk resume meta");
+        tokio::time::timeout(wait(), h.runner.stop(&agent).wait())
+            .await
+            .unwrap();
+
+        // 4. Explicit fresh start (`load_recorded_session: Some(false)`) even
+        // while a recorded session exists on disk must NOT reload it.
+        let mut forced_fresh = launch(&id);
+        forced_fresh.load_recorded_session = Some(false);
+        forced_fresh.resumed_from_disk = false;
+        forced_fresh.session_meta = meta.clone();
+        h.runner.launch(forced_fresh).await;
+        h.runner
+            .prompt(&agent, format!("{label}-t4"), text("recall mangoes"))
+            .await;
+        let all = wait_for(
+            &h.runner,
+            "forced fresh turn",
+            turn_ended(&id, &format!("{label}-t4")),
+        )
+        .await;
+        assert!(
+            said(&all, &format!("{label}-t4"), "recall mangoes: no"),
+            "{label} explicit fresh launch must skip recorded session: {all:#?}"
+        );
+        assert_eq!(opened_meta(&id), expected_new, "{label} forced fresh meta");
+        tokio::time::timeout(wait(), h.runner.stop(&agent).wait())
+            .await
+            .unwrap();
+    }
+}
+
+/// Older head daemons omit `load_recorded_session` (`None`): disk resumes still
+/// reload for both Claude and non-Claude providers, same-node relaunches reload
+/// for non-Claude providers and Claude launches carrying `session_meta.load`,
+/// and pre-restart-recovery Claude launches carrying `systemPrompt` without
+/// `session_meta.load` start fresh rather than dropping the system prompt.
+#[tokio::test]
+async fn node_runner_legacy_launch_fallback_covers_claude_and_non_claude() {
+    let sessions = tempfile::tempdir().unwrap();
+    let dir = sessions.path().to_string_lossy().into_owned();
+    let Some(h) = harness(1, &["--sessions", &dir]) else {
+        return;
+    };
+    let obj = |v: Value| match v {
+        Value::Object(map) => map,
+        _ => unreachable!(),
+    };
+    let said = |all: &[JournalRecord], turn: &str, expected: &str| {
+        all.iter().any(|r| {
+            r.turn_id.as_deref() == Some(turn)
+                && matches!(&r.body, JournalBody::Notification { notification }
+                    if notification.to_string().contains(expected))
+        })
+    };
+
+    // Codex-like older head launch (`sessionTitle` only, `load: None`):
+    // reloads on both same-node relaunch and disk resume.
+    let codex_id = "legacy-codex";
+    let codex_agent = AgentId::from(codex_id);
+    let codex_meta = Some(intent_core::node_link::LaunchSessionMeta {
+        new: Some(obj(json!({ "sessionTitle": "Legacy Codex" }))),
+        load: None,
+    });
+    let mut first = launch(codex_id);
+    first.session_meta = codex_meta.clone();
+    h.runner.launch(first).await;
+    h.runner
+        .prompt(&codex_agent, "c1".into(), text("remember figs"))
+        .await;
+    wait_for(&h.runner, "codex first", turn_ended(codex_id, "c1")).await;
+    tokio::time::timeout(wait(), h.runner.stop(&codex_agent).wait())
+        .await
+        .unwrap();
+
+    let mut same_node = launch(codex_id);
+    same_node.session_meta = codex_meta.clone();
+    h.runner.launch(same_node).await;
+    h.runner
+        .prompt(&codex_agent, "c2".into(), text("recall figs"))
+        .await;
+    let all = wait_for(&h.runner, "codex relaunch", turn_ended(codex_id, "c2")).await;
+    assert!(said(&all, "c2", "recall figs: yes"), "{all:#?}");
+    tokio::time::timeout(wait(), h.runner.stop(&codex_agent).wait())
+        .await
+        .unwrap();
+
+    let mut disk_resume = launch(codex_id);
+    disk_resume.resumed_from_disk = true;
+    disk_resume.session_meta = codex_meta;
+    h.runner.launch(disk_resume).await;
+    h.runner
+        .prompt(&codex_agent, "c3".into(), text("recall figs"))
+        .await;
+    let all = wait_for(&h.runner, "codex disk", turn_ended(codex_id, "c3")).await;
+    assert!(said(&all, "c3", "recall figs: yes"), "{all:#?}");
+    tokio::time::timeout(wait(), h.runner.stop(&codex_agent).wait())
+        .await
+        .unwrap();
+
+    // Claude-like older head launch:
+    // - with `meta.load: Some(...)`, same-node relaunch reloads;
+    // - without `meta.load` (pre-restart-recovery head) and `!resumed_from_disk`,
+    //   starts fresh rather than dropping `systemPrompt`.
+    let claude_id = "legacy-claude";
+    let claude_agent = AgentId::from(claude_id);
+    let claude_new = obj(json!({ "systemPrompt": "LEGACY-PROMPT" }));
+    let claude_load = obj(json!({ "systemPrompt": "LEGACY-PROMPT", "loaded": true }));
+    let mut first = launch(claude_id);
+    first.session_meta = Some(intent_core::node_link::LaunchSessionMeta {
+        new: Some(claude_new.clone()),
+        load: None,
+    });
+    h.runner.launch(first).await;
+    h.runner
+        .prompt(&claude_agent, "l1".into(), text("remember plums"))
+        .await;
+    wait_for(&h.runner, "claude first", turn_ended(claude_id, "l1")).await;
+    tokio::time::timeout(wait(), h.runner.stop(&claude_agent).wait())
+        .await
+        .unwrap();
+
+    let mut with_load = launch(claude_id);
+    with_load.session_meta = Some(intent_core::node_link::LaunchSessionMeta {
+        new: Some(claude_new.clone()),
+        load: Some(claude_load),
+    });
+    h.runner.launch(with_load).await;
+    h.runner
+        .prompt(&claude_agent, "l2".into(), text("recall plums"))
+        .await;
+    let all = wait_for(&h.runner, "claude with load", turn_ended(claude_id, "l2")).await;
+    assert!(said(&all, "l2", "recall plums: yes"), "{all:#?}");
+    tokio::time::timeout(wait(), h.runner.stop(&claude_agent).wait())
+        .await
+        .unwrap();
+
+    let mut without_load = launch(claude_id);
+    without_load.session_meta = Some(intent_core::node_link::LaunchSessionMeta {
+        new: Some(claude_new),
+        load: None,
+    });
+    h.runner.launch(without_load).await;
+    h.runner
+        .prompt(&claude_agent, "l3".into(), text("recall plums"))
+        .await;
+    let all = wait_for(&h.runner, "claude no load", turn_ended(claude_id, "l3")).await;
+    assert!(
+        said(&all, "l3", "recall plums: no"),
+        "pre-restart-recovery launch with systemPrompt and load: None must start fresh: {all:#?}"
+    );
+    tokio::time::timeout(wait(), h.runner.stop(&claude_agent).wait())
         .await
         .unwrap();
 }

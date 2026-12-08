@@ -111,6 +111,7 @@ fn launch(id: &str) -> LinkFrame {
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
+        load_recorded_session: None,
         harness_version: None,
         session_meta: None,
         warm: None,
