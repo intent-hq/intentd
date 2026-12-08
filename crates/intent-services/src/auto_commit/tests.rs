@@ -1309,15 +1309,10 @@ async fn agent_commit_captures_polling_caller_before_owned_handoff() {
     svc.shutdown_store_writers().await;
 }
 
-/// Captured `(level, message)` pairs for the missing-checkout tests.
-///
-/// Unix-only like its only caller: on Windows it would be dead code and
-/// fail `cargo clippy -D warnings`.
-#[cfg(unix)]
+/// Captured `(level, message)` pairs for auto-commit tests.
 #[derive(Clone, Default)]
 struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
 
-#[cfg(unix)]
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogCapture {
     fn on_event(
         &self,
@@ -1341,7 +1336,6 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogCapture {
     }
 }
 
-#[cfg(unix)]
 impl LogCapture {
     fn count(&self, level: tracing::Level, needle: &str) -> usize {
         self.0
@@ -1461,4 +1455,212 @@ async fn plain_folder_workspace_never_auto_commits() {
         repo.dir.join("change.txt").exists(),
         "the user's file is untouched"
     );
+}
+
+/// Regression: a lagged event bus must not drop an `agent:idle` auto-commit,
+/// and must not commit twice for one idle (neither replaying an already-handled
+/// idle nor re-handling a queued live copy after a replay).
+#[intent_test_macros::daemon_test]
+async fn a_lagged_bus_does_not_drop_an_auto_commit() {
+    use std::time::Duration;
+
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    use crate::periodic_shutdown_tests::{entered, hold};
+
+    const FILL_BEFORE: usize = 300;
+    const RING: usize = 512;
+    const FILL_AFTER: usize = RING * 2;
+
+    let repo = init_git_repo();
+    let (_db, svc, ws) = setup_dirty_workspace(&repo).await;
+    // Remove setup_dirty_workspace's default change.txt so each agent owns a
+    // distinct file and we can verify every agent's commit independently.
+    std::fs::remove_file(repo.dir.join("change.txt")).unwrap();
+
+    let bus = crate::events::EventBus::with_broadcast_capacity(svc.store().clone(), RING);
+    let svc = svc
+        .with_event_bus(bus.clone())
+        .with_auto_commit_cooldown_ms(60_000);
+    svc.store()
+        .set_workspace_auto_commit(&ws, true)
+        .await
+        .unwrap();
+    assert!(svc.arm_auto_commit_cooldown(&ws));
+
+    let agents = [
+        ("agent-blocker", "Blocker", "blocker.txt"),
+        ("agent-target", "Target", "target.txt"),
+        ("agent-queued", "Queued", "queued.txt"),
+        ("agent-sentinel", "Sentinel", "sentinel.txt"),
+    ];
+    for (id, name, file) in agents {
+        svc.store()
+            .insert_agent_session(&session(id, &ws, None, false, name, true))
+            .await
+            .unwrap();
+        std::fs::write(repo.dir.join(file), format!("{name} edit\n")).unwrap();
+        svc.store()
+            .upsert_tracked_change(&NewTrackedChange {
+                workspace_id: ws.clone(),
+                path: file.to_string(),
+                stage: "unstaged".to_string(),
+                status: "added".to_string(),
+                agent_id: Some(id.to_string()),
+                session_id: None,
+                turn: None,
+                commit_hash: None,
+                old_blob_sha: None,
+                new_blob_sha: None,
+                additions: 1,
+                deletions: 0,
+            })
+            .await
+            .unwrap();
+    }
+
+    let publish_idle_logged = |agent: &str| {
+        let e = idle_event(&ws, agent, "end_turn");
+        intent_store::NewEvent {
+            workspace_id: e.workspace_id,
+            timestamp: e.timestamp,
+            event_type: e.event_type,
+            actor: e.actor,
+            session_id: e.session_id,
+            correlation_id: e.correlation_id,
+            parent_event_id: e.parent_event_id,
+            metadata: e.metadata,
+            data: e.data,
+        }
+    };
+    let fill = |n: usize| {
+        for _ in 0..n {
+            let e = idle_event(&ws, "agent-filler", "error");
+            let _ = bus.publish_transient(&intent_store::NewEvent {
+                workspace_id: e.workspace_id,
+                timestamp: e.timestamp,
+                event_type: e.event_type,
+                actor: e.actor,
+                session_id: e.session_id,
+                correlation_id: e.correlation_id,
+                parent_event_id: e.parent_event_id,
+                metadata: e.metadata,
+                data: e.data,
+            });
+        }
+    };
+
+    let capture = LogCapture::default();
+    let _guard = crate::test_tracing::set_capture_default(
+        tracing_subscriber::registry().with(capture.clone()),
+    );
+
+    let commit_hold = hold(&svc, "git");
+    let task = svc.spawn_auto_commit_loop();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while bus.subscriber_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        },
+    )
+    .await
+    .expect("auto-commit loop subscribed");
+
+    // Park the auto-commit loop inside blocker's commit.
+    bus.publish(&publish_idle_logged("agent-blocker"))
+        .await
+        .unwrap();
+    entered(&commit_hold).await;
+
+    // While parked: fill the 256-slot subscriber queue, publish the target's
+    // logged idle, overflow the 512-slot ring so target is dropped, then
+    // publish a queued idle that stays in the ring behind the lag marker.
+    fill(FILL_BEFORE);
+    bus.publish(&publish_idle_logged("agent-target"))
+        .await
+        .unwrap();
+    fill(FILL_AFTER);
+    bus.publish(&publish_idle_logged("agent-queued"))
+        .await
+        .unwrap();
+    commit_hold.release();
+
+    // Wait for target's commit to land, then publish sentinel so any queued
+    // duplicate behind the lag marker has drained before we assert counts.
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            loop {
+                let commits = intent_git::history::history(&repo.dir, 10).unwrap();
+                if commits.iter().any(|c| c.message.contains("Target"))
+                    && commits.iter().any(|c| c.message.contains("Queued"))
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("lagged auto-commit for target (and queued) must land");
+
+    bus.publish(&publish_idle_logged("agent-sentinel"))
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            loop {
+                let commits = intent_git::history::history(&repo.dir, 10).unwrap();
+                if commits.iter().any(|c| c.message.contains("Sentinel")) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("sentinel auto-commit must land");
+
+    let commits = intent_git::history::history(&repo.dir, 10).unwrap();
+    for (_, name, _) in agents {
+        let count = commits.iter().filter(|c| c.message.contains(name)).count();
+        assert_eq!(
+            count, 1,
+            "expected exactly one commit for {name}, got {count}; history: {commits:#?}"
+        );
+    }
+
+    // Also prove no idle was handed to handle_agent_idle_auto_commit twice
+    // (a second call after the tree is clean would log "auto-commit skipped"
+    // with no-changes / clean-tree).
+    assert_eq!(
+        capture.count(tracing::Level::DEBUG, "auto-commit on agent idle"),
+        agents.len(),
+        "expected exactly {} auto-commits, logs: {:?}",
+        agents.len(),
+        capture.0.lock().unwrap()
+    );
+    assert_eq!(
+        capture.count(
+            tracing::Level::DEBUG,
+            "auto-commit skipped: No uncommitted changes"
+        ),
+        0,
+        "no agent idle may be re-handled after its commit; logs: {:?}",
+        capture.0.lock().unwrap()
+    );
+    assert_eq!(
+        capture.count(
+            tracing::Level::DEBUG,
+            "auto-commit skipped: Nothing to commit"
+        ),
+        0,
+        "no agent idle may be re-handled after its commit; logs: {:?}",
+        capture.0.lock().unwrap()
+    );
+
+    task.abort();
 }

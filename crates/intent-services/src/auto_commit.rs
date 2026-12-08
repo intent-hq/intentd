@@ -19,11 +19,14 @@
 //! (intent-hq/intent#5454); either way the commit lands with the
 //! deterministic fallback subject (monorepo#4032).
 
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use intent_core::events::AGENT_IDLE;
-use intent_core::{AgentId, AgentSession, Error, Event, NoteId, WorkspaceApi, WorkspaceId};
+use intent_core::{
+    now_iso, AgentId, AgentSession, Error, Event, NoteId, WorkspaceApi, WorkspaceId,
+};
 use intent_git::commit::{CLEAN_TREE_ERROR, PARTIAL_MERGE_COMMIT_ERROR};
 
 use crate::events::SubscriptionFilter;
@@ -219,20 +222,36 @@ impl Services {
                 ..Default::default()
             };
             let mut sub = bus.subscribe(filter);
+            let mut lag = crate::event_lag::EventLagState::new(now_iso());
             loop {
-                let events = tokio::select! {
+                let delivery = tokio::select! {
                     biased;
                     () = services.settings_tasks.closed() => break,
-                    events = sub.recv() => events,
+                    delivery = sub.recv_delivery() => delivery,
                 };
-                let Some(events) = events else {
+                let Some(delivery) = delivery else {
                     break;
                 };
-                for event in events {
-                    if services.settings_tasks.is_closed() {
-                        break;
-                    }
-                    services.handle_agent_idle_auto_commit(&event).await;
+                let flow = services
+                    .deliver_with_lag_replay(
+                        delivery,
+                        &mut lag,
+                        &[AGENT_IDLE],
+                        "auto-commit loop",
+                        |event| {
+                            let services = services.clone();
+                            async move {
+                                if services.settings_tasks.is_closed() {
+                                    return ControlFlow::Break(());
+                                }
+                                services.handle_agent_idle_auto_commit(&event).await;
+                                ControlFlow::Continue(())
+                            }
+                        },
+                    )
+                    .await;
+                if flow.is_break() {
+                    break;
                 }
             }
         })

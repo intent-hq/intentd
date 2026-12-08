@@ -16,11 +16,12 @@
 //! the shared clock says they were checked within the idle gate.
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use intent_core::events::AGENT_IDLE;
-use intent_core::{Error, Result, WorkspaceId, WorkspaceStatus};
+use intent_core::{now_iso, Error, Result, WorkspaceId, WorkspaceStatus};
 use intent_store::LeaseKeeper;
 use tokio::time::Instant;
 
@@ -266,38 +267,58 @@ impl Services {
                 ..Default::default()
             };
             let mut sub = bus.subscribe(filter);
+            let mut lag = crate::event_lag::EventLagState::new(now_iso());
             let running: Arc<Mutex<HashSet<WorkspaceId>>> = Arc::default();
             loop {
-                let events = tokio::select! {
+                let delivery = tokio::select! {
                     biased;
                     () = services.settings_tasks.closed() => break,
-                    events = sub.recv() => events,
+                    delivery = sub.recv_delivery() => delivery,
                 };
-                let Some(events) = events else {
+                let Some(delivery) = delivery else {
                     break;
                 };
-                for event in events {
-                    if event.event_type != AGENT_IDLE
-                        || !running.lock().unwrap().insert(event.workspace_id.clone())
-                    {
-                        continue;
-                    }
-                    // Owned by the store writers, so daemon shutdown drains an
-                    // in-flight refresh (and its root and monitor tail) instead
-                    // of leaving it detached.
-                    let job = {
-                        let services = services.clone();
-                        let running = running.clone();
-                        let workspace_id = event.workspace_id.clone();
-                        async move {
-                            services.refresh_prs_on_agent_idle(&workspace_id).await;
-                            running.lock().unwrap().remove(&workspace_id);
-                        }
-                    };
-                    if services.store_tasks.spawn_draining(job).is_none() {
-                        running.lock().unwrap().remove(&event.workspace_id);
-                        break;
-                    }
+                let flow = services
+                    .deliver_with_lag_replay(
+                        delivery,
+                        &mut lag,
+                        &[AGENT_IDLE],
+                        "idle PR refresh loop",
+                        |event| {
+                            let services = services.clone();
+                            let running = running.clone();
+                            async move {
+                                if services.settings_tasks.is_closed() {
+                                    return ControlFlow::Break(());
+                                }
+                                if event.event_type != AGENT_IDLE
+                                    || !running.lock().unwrap().insert(event.workspace_id.clone())
+                                {
+                                    return ControlFlow::Continue(());
+                                }
+                                // Owned by the store writers, so daemon shutdown drains an
+                                // in-flight refresh (and its root and monitor tail) instead
+                                // of leaving it detached.
+                                let job = {
+                                    let services = services.clone();
+                                    let running = running.clone();
+                                    let workspace_id = event.workspace_id.clone();
+                                    async move {
+                                        services.refresh_prs_on_agent_idle(&workspace_id).await;
+                                        running.lock().unwrap().remove(&workspace_id);
+                                    }
+                                };
+                                if services.store_tasks.spawn_draining(job).is_none() {
+                                    running.lock().unwrap().remove(&event.workspace_id);
+                                    return ControlFlow::Break(());
+                                }
+                                ControlFlow::Continue(())
+                            }
+                        },
+                    )
+                    .await;
+                if flow.is_break() {
+                    break;
                 }
             }
         })

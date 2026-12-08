@@ -214,7 +214,7 @@ async fn a_replay_keeps_the_oldest_completion_across_pages() {
     let ws = WorkspaceId::new();
     store.insert_workspace(&workspace(&ws)).await.expect("ws");
     let svc = Services::new_isolated(store);
-    let state = crate::completion_lag::CompletionLagState::new(now_iso());
+    let state = crate::event_lag::EventLagState::new(now_iso());
 
     let rows: Vec<NewEvent> = (0..ROWS)
         .map(|i| {
@@ -230,7 +230,9 @@ async fn a_replay_keeps_the_oldest_completion_across_pages() {
             .expect("log completions");
     }
 
-    let replayed = svc.completion_events_for_replay(&state).await;
+    let replayed = svc
+        .events_for_lag_replay(&crate::event_lag::COMPLETION_EVENT_TYPES, &state, "test")
+        .await;
     assert_eq!(replayed.len(), ROWS, "every logged completion is replayed");
     assert_eq!(
         replayed[0].data["agentId"], "agent-0",

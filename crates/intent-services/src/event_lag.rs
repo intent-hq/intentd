@@ -1,23 +1,24 @@
-//! Lag recovery for the completion delivery loop.
+//! Lag recovery for event-bus subscriber loops (completion delivery,
+//! auto-commit, and idle PR refresh).
 //!
-//! The loop reads the in-process broadcast ring. When it falls behind, the
+//! Each loop reads the in-process broadcast ring. When it falls behind, the
 //! ring drops events and the subscription yields a
-//! [`Delivery::Lagged`](crate::Delivery::Lagged) marker at the gap. The four
-//! completion events are persisted before they are broadcast, so the loop
-//! recovers by re-reading them from the event log and running each one it has
-//! not handled yet through the unchanged live handler. The replayed events
-//! are the real ones, so the live delivery rule applies exactly (deferrals,
-//! report bypass, group recording and the parent's group seal).
+//! [`Delivery::Lagged`](crate::Delivery::Lagged) marker at the gap. Persisted
+//! events are logged before they are broadcast, so the loop recovers by
+//! re-reading its subscribed event types from the event log and running each
+//! one it has not handled yet through the unchanged live handler.
 
 use std::collections::{HashSet, VecDeque};
+use std::future::Future;
+use std::ops::ControlFlow;
 
 use intent_core::events::{AGENT_DELETED, AGENT_FAILED, AGENT_IDLE, AGENT_RETIRED};
-use intent_core::Event;
+use intent_core::{now_iso, Event};
 use intent_store::EventQuery;
 
-use crate::Services;
+use crate::{Delivery, Services};
 
-/// Completion event types the loop subscribes to and replays.
+/// Completion event types the completion delivery loop subscribes to and replays.
 pub(crate) const COMPLETION_EVENT_TYPES: [&str; 4] =
     [AGENT_IDLE, AGENT_FAILED, AGENT_DELETED, AGENT_RETIRED];
 
@@ -31,7 +32,7 @@ const REPLAY_SKEW_MS: u64 = 30_000;
 /// are the ones the ring dropped.
 const REPLAY_PAGE: i64 = 256;
 
-/// What the completion loop has handled: the ids of handled events that a
+/// What a subscriber loop has handled: the ids of handled events that a
 /// replay can still read, and the newest event timestamp, bounded below by
 /// the loop's start.
 ///
@@ -39,7 +40,7 @@ const REPLAY_PAGE: i64 = 256;
 /// window's start, which never moves back, so no replay can read it again.
 /// Forgetting by count instead could let a replay handle a report-less
 /// `agent:idle` twice and fire a watch re-armed since (no report identity
-/// guards it).
+/// guards it) or run auto-commit twice for one idle.
 ///
 /// A replay also reads ahead of the lag marker: rows whose live copies are
 /// still queued behind it. Those ids are kept in `replayed`, apart from the
@@ -47,7 +48,7 @@ const REPLAY_PAGE: i64 = 256;
 /// broadcasts in commit order, and every replayed row was committed before
 /// the replay's read finished (`replayed_through`), so a live event stamped
 /// after that point was committed, and broadcast, after every copy.
-pub(crate) struct CompletionLagState {
+pub(crate) struct EventLagState {
     started_at: String,
     newest: Option<String>,
     seen: HashSet<String>,
@@ -59,7 +60,7 @@ pub(crate) struct CompletionLagState {
     replayed_through: Option<String>,
 }
 
-impl CompletionLagState {
+impl EventLagState {
     pub(crate) fn new(started_at: String) -> Self {
         Self {
             started_at,
@@ -154,20 +155,19 @@ impl CompletionLagState {
 }
 
 impl Services {
-    /// Completion events logged since the loop's replay window opened, oldest
-    /// first. A read error is logged and yields what was read so far.
-    pub(crate) async fn completion_events_for_replay(
+    /// Events of `event_types` logged since the loop's replay window opened,
+    /// oldest first. A read error is logged and yields what was read so far.
+    pub(crate) async fn events_for_lag_replay(
         &self,
-        state: &CompletionLagState,
+        event_types: &[&str],
+        state: &EventLagState,
+        loop_name: &str,
     ) -> Vec<Event> {
         let since = state.replay_since();
         let mut events = Vec::new();
         loop {
             let query = EventQuery {
-                event_types: COMPLETION_EVENT_TYPES
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
+                event_types: event_types.iter().map(ToString::to_string).collect(),
                 since: Some(since.clone()),
                 limit: Some(REPLAY_PAGE),
                 offset: Some(i64::try_from(events.len()).unwrap_or(i64::MAX)),
@@ -182,7 +182,7 @@ impl Services {
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(%error, %since, "completion lag replay: event log read failed");
+                    tracing::warn!(%error, %since, loop_name, "event lag replay: event log read failed");
                     break;
                 }
             }
@@ -190,6 +190,55 @@ impl Services {
         // The log query is newest first; deliver in publish order.
         events.sort_by(|a, b| (&a.timestamp, &a.id).cmp(&(&b.timestamp, &b.id)));
         events
+    }
+
+    /// Deliver one [`Delivery`] to `handle`, deduplicating live events and
+    /// replaying missed persisted events from the event log on
+    /// [`Delivery::Lagged`]. Returns [`ControlFlow::Break`] if `handle` asks
+    /// the subscriber loop to stop.
+    pub(crate) async fn deliver_with_lag_replay<F, Fut>(
+        &self,
+        delivery: Delivery,
+        lag: &mut EventLagState,
+        event_types: &[&str],
+        loop_name: &str,
+        mut handle: F,
+    ) -> ControlFlow<()>
+    where
+        F: FnMut(Event) -> Fut,
+        Fut: Future<Output = ControlFlow<()>>,
+    {
+        match delivery {
+            Delivery::Batch(events) => {
+                for event in events {
+                    if lag.first_sighting(&event) && handle(event).await.is_break() {
+                        return ControlFlow::Break(());
+                    }
+                }
+            }
+            // The ring dropped events at this point. Persisted events are
+            // logged before broadcast: replay the ones this loop has not
+            // handled. The lag state also skips the live copies of replayed
+            // rows still queued behind this marker.
+            Delivery::Lagged(skipped) => {
+                tracing::warn!(
+                    skipped,
+                    loop_name,
+                    "event bus subscriber lagged; replaying events from the event log"
+                );
+                let events = self
+                    .events_for_lag_replay(event_types, lag, loop_name)
+                    .await;
+                lag.replay_read_at(now_iso());
+                for event in events {
+                    if lag.first_replay_sighting(&event) && handle(event).await.is_break() {
+                        return ControlFlow::Break(());
+                    }
+                }
+            }
+            Delivery::Fence(_) | Delivery::Monitor(_) | Delivery::HistoryChanged => {}
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -214,7 +263,7 @@ mod tests {
 
     #[test]
     fn a_handled_event_is_not_handled_twice() {
-        let mut state = CompletionLagState::new("2026-01-01T00:00:00.000000000Z".into());
+        let mut state = EventLagState::new("2026-01-01T00:00:00.000000000Z".into());
         let e = event("a", "2026-01-01T00:01:00.000000000Z");
         assert!(state.first_sighting(&e));
         assert!(!state.first_sighting(&e));
@@ -222,7 +271,7 @@ mod tests {
 
     #[test]
     fn the_replay_window_trails_the_newest_event_but_not_the_start() {
-        let mut state = CompletionLagState::new("2026-01-01T00:00:00.000000000Z".into());
+        let mut state = EventLagState::new("2026-01-01T00:00:00.000000000Z".into());
         assert_eq!(state.replay_since(), "2026-01-01T00:00:00.000000000Z");
         state.first_sighting(&event("a", "2026-01-01T00:00:10.000000000Z"));
         assert_eq!(
@@ -237,7 +286,7 @@ mod tests {
 
     #[test]
     fn an_id_is_forgotten_only_once_no_replay_can_read_it() {
-        let mut state = CompletionLagState::new("2026-01-01T00:00:00.000000000Z".into());
+        let mut state = EventLagState::new("2026-01-01T00:00:00.000000000Z".into());
         let old = event("old", "2026-01-01T00:01:00.000000000Z");
         state.first_sighting(&old);
         // 20 s later: still inside the next replay's window, so remembered.
@@ -257,7 +306,7 @@ mod tests {
     /// idle would fire a watch re-armed after the replay).
     #[test]
     fn queued_copies_of_a_long_replay_are_not_handled_again() {
-        let mut state = CompletionLagState::new("2026-01-01T00:00:00.000000000Z".into());
+        let mut state = EventLagState::new("2026-01-01T00:00:00.000000000Z".into());
         let old = event("old", "2026-01-01T00:00:10.000000000Z");
         let new = event("new", "2026-01-01T00:02:00.000000000Z");
         state.replay_read_at("2026-01-01T00:02:01.000000000Z".into());
@@ -282,7 +331,7 @@ mod tests {
 
     #[test]
     fn a_later_replay_keeps_the_later_read_boundary() {
-        let mut state = CompletionLagState::new("2026-01-01T00:00:00.000000000Z".into());
+        let mut state = EventLagState::new("2026-01-01T00:00:00.000000000Z".into());
         state.replay_read_at("2026-01-01T00:01:00.000000000Z".into());
         state.replay_read_at("2026-01-01T00:00:30.000000000Z".into());
         assert_eq!(
@@ -293,7 +342,7 @@ mod tests {
 
     #[test]
     fn many_events_in_one_window_are_all_remembered() {
-        let mut state = CompletionLagState::new("2026-01-01T00:00:00.000000000Z".into());
+        let mut state = EventLagState::new("2026-01-01T00:00:00.000000000Z".into());
         for i in 0..10_000 {
             state.first_sighting(&event(&i.to_string(), "2026-01-01T00:01:00.000000000Z"));
         }
