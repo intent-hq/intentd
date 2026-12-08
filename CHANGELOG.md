@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.377] - 2026-12-08
+
+### 🐛 Bug Fixes
+
+- Drain turn-end attachments on harness-wake turns ([#4230](https://github.com/intent-hq/intentd/pull/4230))
+
+
 ## [0.11.376] - 2026-12-08
 
 ### 🐛 Bug Fixes
