@@ -2134,6 +2134,13 @@ async fn help_agent_delegate_line_follows_the_docs_version() {
     let (before, after) = (delegate(&shared), delegate(&staged));
     assert!(!before.contains("force?"), "{before}");
     assert!(after.contains("skipAutoCommit?, force?, tasks?"), "{after}");
+    // The usage line of an argument error reads this page: it names the
+    // placement options too (intent1 test: it listed neither).
+    assert!(
+        after.contains("behaviorPrompt?, placement?, isolated?, waitMode?"),
+        "{after}"
+    );
+    assert!(!before.contains("isolated?"), "{before}");
     for named in [
         "still has an assigned agent, even an idle or finished one",
         "unless the task is complete or cancelled",

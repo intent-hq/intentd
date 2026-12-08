@@ -1710,8 +1710,31 @@ impl MachineReport for DaemonReport {
         Box::pin(async move {
             self.prime();
             let _single = self.refreshing.lock().await;
+            // Test seam, compiled out of release builds: a full report as
+            // slow as a real provider's sign-in probe and model listing.
+            if let Some(secs) = cfg!(debug_assertions)
+                .then(|| std::env::var("INTENTD_TEST_REPORT_DELAY_SECS").ok())
+                .flatten()
+                .and_then(|secs| secs.parse::<u64>().ok())
+            {
+                // timing-guard: test-only stand-in for slow provider probes.
+                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            }
             let seen = lock(&self.auth_failures).clone();
             let mut providers = self.services.executor_provider_capabilities(&seen).await;
+            // Test seam, compiled out of release builds: `provider=model`
+            // pairs the full report lists, as a real provider's listing would.
+            if let Some(pairs) = cfg!(debug_assertions)
+                .then(|| std::env::var("INTENTD_TEST_REPORT_MODELS").ok())
+                .flatten()
+            {
+                for (id, model) in pairs.split(',').filter_map(|pair| pair.split_once('=')) {
+                    for provider in providers.iter_mut().filter(|p| p.id == id) {
+                        provider.models.push(model.to_owned());
+                        provider.models_stale = false;
+                    }
+                }
+            }
             let routes = match &self.routes {
                 Some(source) => source.machine_routes().await.ok(),
                 None => None,

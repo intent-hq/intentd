@@ -3905,6 +3905,21 @@ fn isolate_placement(placement: &mut intent_core::placement::AgentPlacement, iso
 /// What the local runner is called in hints (its machine row's name).
 const LOCAL_RUNNER_NAME: &str = "This computer (isolated)";
 
+/// The model a create asks the local runner's report for: none for the
+/// `"default"` sentinel, which admission reads as the provider's default.
+fn runner_model(model: Option<&str>) -> Option<&str> {
+    model.filter(|model| !model.trim().is_empty() && !model.eq_ignore_ascii_case("default"))
+}
+
+/// What an isolated walk asks of this computer's local runner: the agent's
+/// model, and whether the parent's place already tried the runner in this
+/// create (once is its whole wait budget).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RunnerAsk<'a> {
+    pub(crate) model: Option<&'a str>,
+    pub(crate) tried: bool,
+}
+
 /// `placement-unavailable` reason `no-isolated-place`: no row of an
 /// isolated walk passed or refused.
 fn no_isolated_place() -> Error {
@@ -6791,12 +6806,13 @@ impl Services {
         let mut runs_here = on_backend;
         let mut first_refusal: Option<Error> = None;
         let mut admitted = None;
+        let mut runner_tried = false;
         if open && !on_backend {
             match self
                 .parent_place(
                     plan.parent_agent_id.as_ref(),
                     requested.as_ref(),
-                    &plan.provider,
+                    (&plan.provider, runner_model(plan.model.as_deref())),
                     plan.isolated,
                 )
                 .await?
@@ -6807,6 +6823,7 @@ impl Services {
                     node_name,
                     local_runner,
                 } => {
+                    runner_tried = local_runner;
                     isolate_placement(&mut placement, plan.isolated);
                     match self
                         .admit_remote_agent(
@@ -6835,7 +6852,11 @@ impl Services {
                         Err(error) => return Err(error),
                     }
                 }
-                ParentPlace::Refused(error) => first_refusal = Some(error),
+                // Only the local runner refuses here.
+                ParentPlace::Refused(error) => {
+                    runner_tried = true;
+                    first_refusal = Some(error);
+                }
                 ParentPlace::None => {}
             }
         }
@@ -6846,21 +6867,30 @@ impl Services {
             if walks {
                 let constraints = requested.clone().unwrap_or_default();
                 let walked = self
-                    .walk_machine_order(&plan.provider, &constraints, plan.isolated, |placement| {
-                        let workspace_id = &workspace_id;
-                        let provider = plan.provider.clone();
-                        let model = plan.model.clone();
-                        async move {
-                            self.admit_remote_agent(
-                                workspace_id,
-                                &provider,
-                                model.as_deref(),
-                                &placement,
-                                false,
-                            )
-                            .await
-                        }
-                    })
+                    .walk_machine_order(
+                        &plan.provider,
+                        &constraints,
+                        plan.isolated,
+                        RunnerAsk {
+                            model: runner_model(plan.model.as_deref()),
+                            tried: runner_tried,
+                        },
+                        |placement| {
+                            let workspace_id = &workspace_id;
+                            let provider = plan.provider.clone();
+                            let model = plan.model.clone();
+                            async move {
+                                self.admit_remote_agent(
+                                    workspace_id,
+                                    &provider,
+                                    model.as_deref(),
+                                    &placement,
+                                    false,
+                                )
+                                .await
+                            }
+                        },
+                    )
                     .await;
                 match walked {
                     Ok(Some(placed)) => admitted = Some(placed),
@@ -6999,7 +7029,7 @@ impl Services {
         &self,
         parent: Option<&AgentId>,
         requested: Option<&intent_core::placement::AgentPlacement>,
-        provider: &str,
+        (provider, model): (&str, Option<&str>),
         isolated: bool,
     ) -> Result<ParentPlace> {
         use intent_core::placement::{AgentPlacement, AgentPlatform, PlacementTarget};
@@ -7049,7 +7079,12 @@ impl Services {
             }
             // The backend's own place is the shared workspace checkout: an
             // isolated child runs on this computer's local runner instead.
-            return Ok(match self.ports.remote_launch().local_runner(self).await {
+            let runner = self
+                .ports
+                .remote_launch()
+                .local_runner(self, Self::base_provider(provider), model)
+                .await;
+            return Ok(match runner {
                 Ok(Some(node_id)) => ParentPlace::Machine {
                     placement: AgentPlacement {
                         target: Some(PlacementTarget::Remote),
@@ -7069,11 +7104,15 @@ impl Services {
         Ok(ParentPlace::None)
     }
 
+    /// The base id of `provider` (a base id or profile reference).
+    fn base_provider(provider: &str) -> &str {
+        crate::provider_profiles::parse_profile_ref(provider).map_or(provider, |(base, _)| base)
+    }
+
     /// Whether `provider` (a base id or profile reference) is switched off
     /// in this backend's own `providers.enabled`.
     fn local_provider_disabled(&self, provider: &str) -> bool {
-        let base = crate::provider_profiles::parse_profile_ref(provider)
-            .map_or(provider, |(base, _)| base);
+        let base = Self::base_provider(provider);
         let settings = self.effective_settings();
         provider_is_disabled(
             base,
@@ -7110,6 +7149,7 @@ impl Services {
         provider: &str,
         constraints: &intent_core::placement::AgentPlacement,
         isolated: bool,
+        runner: RunnerAsk<'_>,
         admit: F,
     ) -> Result<Option<T>>
     where
@@ -7119,20 +7159,32 @@ impl Services {
         use intent_core::machine_order::MachineOrderKey;
         use intent_core::placement::{AgentPlacement, AgentPlatform, PlacementTarget};
         let order = self.ports.remote_launch().machine_order(self).await?;
+        let runner_id = runner
+            .tried
+            .then(|| self.ports.remote_launch().local_runner_id(self))
+            .flatten();
         let mut first_refusal = None;
         let mut local_disabled = false;
         let constrained = constraints.constrains_platform();
         for key in order {
+            let row = format!("{key:?}");
             let placement = match key {
                 // "This computer" runs agents in the shared workspace
                 // checkout: an isolated agent runs on its local runner.
                 MachineOrderKey::Local if isolated => {
                     let host_matches = AgentPlatform::host()
                         .map_or(!constrained, |host| constraints.matches_platform(host));
-                    if !host_matches || self.local_provider_disabled(provider) {
+                    // The parent's place already tried the runner in this
+                    // create: once is its whole budget.
+                    if runner.tried || !host_matches || self.local_provider_disabled(provider) {
                         continue;
                     }
-                    match self.ports.remote_launch().local_runner(self).await {
+                    match self
+                        .ports
+                        .remote_launch()
+                        .local_runner(self, Self::base_provider(provider), runner.model)
+                        .await
+                    {
                         Ok(Some(node_id)) => AgentPlacement {
                             target: Some(PlacementTarget::Remote),
                             node_id: Some(node_id),
@@ -7142,6 +7194,7 @@ impl Services {
                         },
                         Ok(None) => continue,
                         Err(error) if is_placement_refusal(&error) => {
+                            tracing::info!(%error, "placement walk: the local runner refused");
                             first_refusal.get_or_insert(error);
                             continue;
                         }
@@ -7159,6 +7212,13 @@ impl Services {
                         continue;
                     }
                     return Ok(None);
+                }
+                // The runner is also an ordinary row; a create that tried it
+                // already does not ask it again.
+                MachineOrderKey::Machine { node_id }
+                    if runner.tried && runner_id.as_deref() == Some(node_id.as_str()) =>
+                {
+                    continue
                 }
                 MachineOrderKey::Machine { node_id } => AgentPlacement {
                     target: Some(PlacementTarget::Remote),
@@ -7183,6 +7243,7 @@ impl Services {
                 // store or internal failure stops the walk, so it never
                 // quietly lands the agent on a lower row.
                 Err(error) if is_placement_refusal(&error) => {
+                    tracing::info!(%error, %row, "placement walk: row refused");
                     first_refusal.get_or_insert(error);
                 }
                 Err(error) => return Err(error),
@@ -7437,6 +7498,7 @@ impl Services {
                     &provider,
                     &intent_core::placement::AgentPlacement::default(),
                     false,
+                    RunnerAsk::default(),
                     |placement| {
                         let model = model.clone();
                         let provider = &provider;
@@ -7679,7 +7741,11 @@ impl Services {
                 view = stored;
             }
         }
-        if let Some(notice) = intent_core::remote_launch::sub_agent_notice(&view) {
+        if let Some(notice) = intent_core::remote_launch::sub_agent_notice(
+            &view,
+            workspace_id.as_str(),
+            agent_id.as_str(),
+        ) {
             if let Some(obj) = created.as_object_mut() {
                 obj.insert("notice".into(), json!(notice));
             }

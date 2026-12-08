@@ -1044,6 +1044,193 @@ async fn a_local_agents_isolated_sub_agents_run_on_the_local_runner() {
     }
 }
 
+/// A runner that just started reports its providers without models until
+/// its first full report, which can outlast a capabilities request (a real
+/// provider's sign-in probe and model listing). An isolated create waits
+/// for it instead of passing the runner over (intent1: two creates went to
+/// a cloud entry while the runner was starting).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_isolated_create_waits_for_a_starting_runners_report() {
+    if intent_providers::resolve_on_path("node").is_none()
+        || intent_providers::resolve_on_path("git").is_none()
+    {
+        eprintln!("skipping local runner report e2e: node or git not on PATH");
+        return;
+    }
+    let scratch = common::test_tempdir_in("/tmp", "itd-runwarm-");
+    let repo = repo_with_commit(scratch.path());
+    let head_dir = scratch.path().join("head");
+    let fixture = format!(
+        "{}/tests/fixtures/node-test-agent.mjs",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    // The delay is longer than the backend's 10 s capabilities request and
+    // well inside a create's 20 s budget; the runner inherits it.
+    let (_head, port, cfg, ws_id) = start_backend_with(
+        &head_dir,
+        &repo,
+        &[
+            ("MOCK_AGENT_SCRIPT_PATH", fixture.as_str()),
+            ("INTENTD_TEST_REPORT_DELAY_SECS", "11"),
+            ("INTENTD_TEST_REPORT_MODELS", "mock=long-cache"),
+        ],
+    )
+    .await;
+    let mut rpc_ws = connect(port, cfg.clone()).await;
+    // No model asked, so no full report is needed: this only starts and
+    // pairs the runner, which a slow CI runner may spend most of a budget on.
+    let warm = ok(
+        &mut rpc_ws,
+        2,
+        "agent.create",
+        json!({ "workspaceId": ws_id, "name": "Warm", "model": "default", "provider": "mock", "isolated": true }),
+    )
+    .await;
+    assert_eq!(
+        warm["agent"]["nodeName"], "This computer (isolated)",
+        "{warm}"
+    );
+    // A model only the full report lists: this create's own wait covers
+    // the report's delay (about 11 s after pairing), not the start.
+    let made = ok(
+        &mut rpc_ws,
+        3,
+        "agent.create",
+        json!({ "workspaceId": ws_id, "name": "Iso", "model": "long-cache", "provider": "mock", "isolated": true }),
+    )
+    .await;
+    assert_eq!(
+        made["agent"]["nodeName"], "This computer (isolated)",
+        "the create waited for the runner's first full report: {made}"
+    );
+}
+
+/// Start a backend whose local runner's full report is held back
+/// `delay_secs`, and a local parent agent there that runs `ws.*` scripts.
+async fn backend_with_slow_runner(
+    scratch: &Path,
+    delay_secs: &str,
+) -> (
+    common::DaemonGuard,
+    common::TlsWs,
+    common::TlsWs,
+    String,
+    String,
+) {
+    let repo = repo_with_commit(scratch);
+    let head_dir = scratch.join("head");
+    let fixture = format!(
+        "{}/tests/fixtures/node-test-agent.mjs",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let (head, port, cfg, ws_id) = start_backend_with(
+        &head_dir,
+        &repo,
+        &[
+            ("MOCK_AGENT_SCRIPT_PATH", fixture.as_str()),
+            ("MOCK_AGENT_SESSION_MCP", "1"),
+            ("INTENTD_TEST_REPORT_DELAY_SECS", delay_secs),
+        ],
+    )
+    .await;
+    let mut rpc_ws = connect(port, cfg.clone()).await;
+    let mut events = connect(port, cfg.clone()).await;
+    ok(
+        &mut events,
+        3,
+        "events.subscribe",
+        json!({ "eventTypes": ["agent:*"], "workspaceId": ws_id }),
+    )
+    .await;
+    let parent = ok(
+        &mut rpc_ws,
+        10,
+        "agent.create",
+        json!({ "workspaceId": ws_id, "name": "Local parent", "model": "default", "provider": "mock" }),
+    )
+    .await;
+    let parent_id = parent["agent"]["id"].as_str().unwrap().to_owned();
+    (head, rpc_ws, events, ws_id, parent_id)
+}
+
+/// An isolated create on a runner whose report is slower than its budget
+/// is refused as still starting. The parent's script call has a hard 30 s
+/// limit: a create past it ends the script with a timeout instead of the
+/// script's own result.
+const STILL_STARTING_SCRIPT: &str = r#"wsapi const make = (name) => ws.agent.create(name, "hello", { provider: "mock", model: "long-cache", isolated: true }).then((r) => JSON.stringify(r), (e) => String(e)); const out = await Promise.all(MAKES); return JSON.stringify({ marker: "budget-1", out });"#;
+
+#[track_caller]
+fn assert_still_starting(reply: &str, creates: usize) {
+    let made = wsapi_value(reply);
+    let out = made["out"].as_array().cloned().unwrap_or_default();
+    assert_eq!(
+        out.len(),
+        creates,
+        "every create returned in the script's call: {made}"
+    );
+    for one in out {
+        assert!(
+            one.as_str().unwrap_or_default().contains("still starting"),
+            "the runner is refused as still starting: {made}"
+        );
+    }
+}
+
+/// Parallel isolated creates by a local parent, on a runner whose report
+/// is slower than one create's budget: each is refused within that budget
+/// (its time queued behind the other's start included), so both return
+/// inside the parent's single script call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_isolated_creates_stay_inside_their_budget() {
+    if intent_providers::resolve_on_path("node").is_none()
+        || intent_providers::resolve_on_path("git").is_none()
+    {
+        eprintln!("skipping local runner budget e2e: node or git not on PATH");
+        return;
+    }
+    let scratch = common::test_tempdir_in("/tmp", "itd-runbudget-");
+    let (_head, mut rpc_ws, mut events, ws_id, parent_id) =
+        backend_with_slow_runner(scratch.path(), "60").await;
+    let code = STILL_STARTING_SCRIPT.replace("MAKES", r#"[make("First"), make("Second")]"#);
+    let reply = wsapi_turn(
+        &mut rpc_ws,
+        &mut events,
+        (&ws_id, &parent_id),
+        &code,
+        "budget-1",
+        40,
+    )
+    .await;
+    assert_still_starting(&reply, 2);
+}
+
+/// A local parent's isolated child tries the runner once: as the parent's
+/// place, not again in the walk ("This computer" or the runner's own row).
+/// Two tries would outlast the parent's 30 s script call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_parents_isolated_create_tries_the_runner_once() {
+    if intent_providers::resolve_on_path("node").is_none()
+        || intent_providers::resolve_on_path("git").is_none()
+    {
+        eprintln!("skipping local runner parent budget e2e: node or git not on PATH");
+        return;
+    }
+    let scratch = common::test_tempdir_in("/tmp", "itd-runonce-");
+    let (_head, mut rpc_ws, mut events, ws_id, parent_id) =
+        backend_with_slow_runner(scratch.path(), "60").await;
+    let code = STILL_STARTING_SCRIPT.replace("MAKES", r#"[make("Iso")]"#);
+    let reply = wsapi_turn(
+        &mut rpc_ws,
+        &mut events,
+        (&ws_id, &parent_id),
+        &code,
+        "budget-1",
+        40,
+    )
+    .await;
+    assert_still_starting(&reply, 1);
+}
+
 /// A local runner that cannot start refuses an isolated create, naming the
 /// runner, and later creates get that refusal without another start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

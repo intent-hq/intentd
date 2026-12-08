@@ -132,6 +132,25 @@ fn hot_line(path: &str, condensed: &str) -> String {
     }
 }
 
+/// The placement options `agent.delegate` takes that its frozen shared
+/// line leaves out. Only the `ws.help` page (and so the usage line an
+/// argument error appends) lists them; the hot set keeps its bytes.
+const DELEGATE_PLACEMENT: (&str, &str) = ("behaviorPrompt?", ", placement?, isolated?");
+
+fn with_delegate_placement(line: &str) -> String {
+    let (after, options) = DELEGATE_PLACEMENT;
+    if line.contains("placement?") {
+        return line.to_owned();
+    }
+    match line.find(after) {
+        Some(at) => {
+            let at = at + after.len();
+            format!("{}{options}{}", &line[..at], &line[at..])
+        }
+        None => line.to_owned(),
+    }
+}
+
 /// A `ws.help` reply as 3.10 serves it.
 pub(crate) fn help(text: String) -> String {
     if !text.contains(DELEGATE_LINE) {
@@ -140,7 +159,7 @@ pub(crate) fn help(text: String) -> String {
     text.split('\n')
         .map(|line| {
             if line.starts_with(DELEGATE_LINE) {
-                with_delegate_occupancy(line)
+                with_delegate_placement(&with_delegate_occupancy(line))
             } else {
                 line.to_owned()
             }

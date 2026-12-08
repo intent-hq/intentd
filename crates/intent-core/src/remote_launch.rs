@@ -666,8 +666,14 @@ pub fn home_moved_notice(node_name: &str) -> String {
 
 /// The launch notice of a remote agent's sub-agent that starts from its
 /// parent's work (nodeProtocol 13), or `None` for any other agent.
+/// `workspace_id` and `agent_id` name the sub-agent's `head` ref, which
+/// nothing merges on its own.
 #[must_use]
-pub fn sub_agent_notice(view: &RemotePlacementView) -> Option<String> {
+pub fn sub_agent_notice(
+    view: &RemotePlacementView,
+    workspace_id: &str,
+    agent_id: &str,
+) -> Option<String> {
     let node_name = &view.node_name;
     if view.home_checkout.is_some() {
         return Some(format!(
@@ -679,20 +685,126 @@ pub fn sub_agent_notice(view: &RemotePlacementView) -> Option<String> {
             "The agent runs on execution node \"{node_name}\" in its parent's checkout there: it sees the parent's uncommitted changes as they happen, and its work reaches the backend in the parent's refs."
         ));
     }
+    let work = view.parent_work.as_ref()?;
     let short = view.base_commit.get(..12).unwrap_or(&view.base_commit);
-    match view.parent_work.as_ref()?.copied? {
-        ParentWorkCopy::Pushed => Some(format!(
-            "The agent runs on execution node \"{node_name}\" in its own checkout and starts from its parent's work: commit {short} with the parent's uncommitted changes, saved when the agent was created. Later work of either agent is not shared; its commits reach the parent through its `head` ref."
-        )),
-        ParentWorkCopy::LastPush => Some(format!(
-            "The agent runs on execution node \"{node_name}\" in its own checkout and starts from its parent's last saved work: commit {short} with the uncommitted changes the parent's machine last pushed (it could not push again now). Later work of either agent is not shared; its commits reach the parent through its `head` ref."
-        )),
-    }
+    let start = match work.copied {
+        Some(ParentWorkCopy::Pushed) => format!(
+            "starts from its parent's work: commit {short} with the parent's uncommitted changes, saved when the agent was created"
+        ),
+        Some(ParentWorkCopy::LastPush) => format!(
+            "starts from its parent's last saved work: commit {short} with the uncommitted changes the parent's machine last pushed (it could not push again now)"
+        ),
+        // Copied at launch, once its machine is ready (a cloud sandbox
+        // starts after the create returns).
+        None if work.workspace => "starts from its parent's work: the parent's commit and uncommitted changes, saved when its machine is ready to start it".to_owned(),
+        // Not copied yet, or the parent had saved nothing.
+        None => "starts from its parent's last saved work, or the workspace's last commit if the parent has saved none".to_owned(),
+    };
+    // Only a parent in the workspace checkout has the child's refs; one on
+    // a machine reads only its own.
+    let back = if work.workspace {
+        format!(
+            "Nothing merges its commits on its own: they reach the backend on its `head` ref, so run `git merge refs/intent/ws/{workspace_id}/agents/{agent_id}/head` to take them."
+        )
+    } else {
+        "Its commits reach the parent through its `head` ref.".to_owned()
+    };
+    Some(format!(
+        "The agent runs on execution node \"{node_name}\" in its own checkout and {start}. Later work of either agent is not shared. {back}"
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn own_checkout_view(parent_work: ParentWork) -> RemotePlacementView {
+        RemotePlacementView {
+            node_id: String::new(),
+            lease_id: String::new(),
+            node_name: "Agent37".into(),
+            placement: AgentPlacement::default(),
+            effective_isolation: EffectiveIsolation::Pending,
+            placement_error: None,
+            base_commit: "5ce732947ed4aa".into(),
+            submodules: None,
+            setup: None,
+            setup_script: None,
+            skills: None,
+            shared_checkout_of: None,
+            home_checkout: None,
+            parent_work: Some(parent_work),
+            launched_on: None,
+            launched_machine_sign_in: None,
+            cloud_start: None,
+        }
+    }
+
+    /// A local parent's isolated child on a cloud entry gets the copy when
+    /// its sandbox starts, after the create returns: its notice already says
+    /// it starts from the parent's work, never that changes are not carried.
+    #[test]
+    fn pending_copy_of_a_local_parents_work_is_announced() {
+        let view = own_checkout_view(ParentWork {
+            agent_id: crate::AgentId::from("agent-parent"),
+            copied: None,
+            workspace: true,
+            home: None,
+        });
+        let notice = sub_agent_notice(&view, "ws-1", "agent-child").expect("a notice");
+        assert!(notice.contains("in its own checkout"), "{notice}");
+        assert!(notice.contains("uncommitted changes"), "{notice}");
+        assert!(!notice.contains("not carried"), "{notice}");
+        assert!(
+            notice.contains("git merge refs/intent/ws/ws-1/agents/agent-child/head"),
+            "{notice}"
+        );
+    }
+
+    /// Nothing merges a child's commits on its own: a parent in the
+    /// workspace checkout is told which ref to merge. A parent on a machine
+    /// reads only its own refs there, so it is never given that command.
+    #[test]
+    fn only_a_workspace_parent_is_told_to_merge_the_head_ref() {
+        let merge = "git merge refs/intent/ws/ws-1/agents/agent-child/head";
+        for copied in [
+            None,
+            Some(ParentWorkCopy::Pushed),
+            Some(ParentWorkCopy::LastPush),
+        ] {
+            for (workspace, home) in [
+                (true, None),
+                (false, None),
+                (false, Some(crate::HomeId::from("home-1"))),
+            ] {
+                let view = own_checkout_view(ParentWork {
+                    agent_id: crate::AgentId::from("agent-parent"),
+                    copied,
+                    workspace,
+                    home,
+                });
+                let notice = sub_agent_notice(&view, "ws-1", "agent-child").expect("a notice");
+                assert!(notice.contains("in its own checkout"), "{notice}");
+                assert!(!notice.contains("not carried"), "{notice}");
+                assert_eq!(notice.contains(merge), workspace, "{copied:?}: {notice}");
+            }
+        }
+    }
+
+    /// A remote parent may have saved nothing: its child's notice never
+    /// promises a copy still to come.
+    #[test]
+    fn a_remote_parents_child_without_a_copy_is_not_promised_one() {
+        let view = own_checkout_view(ParentWork {
+            agent_id: crate::AgentId::from("agent-parent"),
+            copied: None,
+            workspace: false,
+            home: None,
+        });
+        let notice = sub_agent_notice(&view, "ws-1", "agent-child").expect("a notice");
+        assert!(!notice.contains("copied when"), "{notice}");
+        assert!(notice.contains("the workspace's last commit"), "{notice}");
+    }
 
     /// Per-agent `CoW` sandboxes are retired: a backend sub-agent of a remote
     /// agent always works in the shared workspace checkout, so its notice
