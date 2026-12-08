@@ -94,7 +94,7 @@ pub fn is_in_forbidden_home(path: &Path) -> bool {
         return false;
     };
     let path = normalize(path);
-    let Ok(rest) = path.strip_prefix(&forbidden) else {
+    let Some(rest) = crate::strip_canonical_prefix(&path, &forbidden) else {
         return false;
     };
     let mut parts = rest.components();
