@@ -212,7 +212,7 @@ impl Store {
             }
             #[cfg(feature = "postgres")]
             Backend::Postgres(pg) => {
-                let tx = pg.begin_note_write(lock).await?;
+                let tx = crate::postgres::boxed_call(|| pg.begin_note_write(lock)).await?;
                 Ok(NoteWriteTx {
                     lock,
                     inner: NoteWriteTxInner::Postgres(tx),
@@ -305,7 +305,7 @@ impl NoteWriteTx<'_> {
                     .await
             }
             #[cfg(feature = "postgres")]
-            NoteWriteTxInner::Postgres(tx) => tx.get_note().await,
+            NoteWriteTxInner::Postgres(tx) => crate::postgres::boxed_call(|| tx.get_note()).await,
         }
     }
 
@@ -319,7 +319,9 @@ impl NoteWriteTx<'_> {
         match &mut self.inner {
             NoteWriteTxInner::Sqlite(sqlite) => sqlite.get_note(self.lock.workspace_id(), id).await,
             #[cfg(feature = "postgres")]
-            NoteWriteTxInner::Postgres(tx) => tx.get_note_by_id(id).await,
+            NoteWriteTxInner::Postgres(tx) => {
+                crate::postgres::boxed_call(|| tx.get_note_by_id(id)).await
+            }
         }
     }
 
@@ -338,7 +340,9 @@ impl NoteWriteTx<'_> {
                     .await
             }
             #[cfg(feature = "postgres")]
-            NoteWriteTxInner::Postgres(tx) => tx.get_note_version(v).await,
+            NoteWriteTxInner::Postgres(tx) => {
+                crate::postgres::boxed_call(|| tx.get_note_version(v)).await
+            }
         }
     }
 
@@ -360,7 +364,9 @@ impl NoteWriteTx<'_> {
                     .await
             }
             #[cfg(feature = "postgres")]
-            NoteWriteTxInner::Postgres(tx) => tx.get_note_version_content_by_rev(rev).await,
+            NoteWriteTxInner::Postgres(tx) => {
+                crate::postgres::boxed_call(|| tx.get_note_version_content_by_rev(rev)).await
+            }
         }
     }
 
@@ -377,7 +383,9 @@ impl NoteWriteTx<'_> {
                     .await
             }
             #[cfg(feature = "postgres")]
-            NoteWriteTxInner::Postgres(tx) => tx.list_comments_in_workspace().await,
+            NoteWriteTxInner::Postgres(tx) => {
+                crate::postgres::boxed_call(|| tx.list_comments_in_workspace()).await
+            }
         }
     }
 
@@ -404,8 +412,10 @@ impl NoteWriteTx<'_> {
             }
             #[cfg(feature = "postgres")]
             NoteWriteTxInner::Postgres(tx) => {
-                tx.update_note_with_version(note, expected_version, author, date)
-                    .await
+                crate::postgres::boxed_call(|| {
+                    tx.update_note_with_version(note, expected_version, author, date)
+                })
+                .await
             }
         }
     }
@@ -431,8 +441,10 @@ impl NoteWriteTx<'_> {
             }
             #[cfg(feature = "postgres")]
             NoteWriteTxInner::Postgres(tx) => {
-                tx.update_note_metadata_versioned(note, expected_version)
-                    .await
+                crate::postgres::boxed_call(|| {
+                    tx.update_note_metadata_versioned(note, expected_version)
+                })
+                .await
             }
         }
     }
@@ -462,8 +474,10 @@ impl NoteWriteTx<'_> {
             }
             #[cfg(feature = "postgres")]
             NoteWriteTxInner::Postgres(tx) => {
-                tx.update_note_metadata_if_agent_linked(note, expected_version, agent_id)
-                    .await
+                crate::postgres::boxed_call(|| {
+                    tx.update_note_metadata_if_agent_linked(note, expected_version, agent_id)
+                })
+                .await
             }
         }
     }
@@ -481,7 +495,7 @@ impl NoteWriteTx<'_> {
         match self.inner {
             NoteWriteTxInner::Sqlite(_) => Ok(()),
             #[cfg(feature = "postgres")]
-            NoteWriteTxInner::Postgres(tx) => tx.commit().await,
+            NoteWriteTxInner::Postgres(tx) => crate::postgres::boxed_call(|| tx.commit()).await,
         }
     }
 
