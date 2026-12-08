@@ -551,7 +551,7 @@ fn a_hint_extends_the_message_but_not_the_data() {
     let data = failure.data();
     let plain = failure.message();
     let hinted = failure.with_hint("Run it elsewhere.");
-    assert_eq!(hinted.message(), format!("{plain} Run it elsewhere."));
+    assert_eq!(hinted.message(), format!("{plain}. Run it elsewhere."));
     assert_eq!(hinted.data(), data);
 }
 
@@ -584,5 +584,29 @@ fn placement_members_beside_placement_and_unknown_options_are_named() {
     assert!(
         misplaced.starts_with("`target` belongs inside `placement`"),
         "{misplaced}"
+    );
+}
+
+/// A hint follows the message as its own sentence (the intent1 re-test
+/// read "is unreachable The local runner ...").
+#[test]
+fn a_hint_starts_its_own_sentence() {
+    let mut failure = PlatformAvailability::none("2026-12-08T00:00:00Z".into())
+        .machine_unavailable(
+            AgentPlacement::default(),
+            PlacementUnavailableReason::MachineUnreachable,
+            build_box(),
+            None,
+        );
+    failure.hint = Some("Retry in a moment.".into());
+    assert_eq!(
+        failure.message(),
+        "Build box is unreachable. Retry in a moment."
+    );
+    failure.reason = PlacementUnavailableReason::NoIsolatedPlace;
+    assert!(
+        !failure.message().contains(".."),
+        "a message that ends a sentence is not given a second stop: {}",
+        failure.message()
     );
 }

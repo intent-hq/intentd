@@ -424,7 +424,7 @@ async fn await_report(
     ) {
         return false;
     }
-    if reported().await {
+    if reported().await || seed_from_own_catalog(svc, node_id, provider, model).await {
         return true;
     }
     let _ = tokio::time::timeout_at(deadline, node.refresh_capabilities()).await;
@@ -444,6 +444,73 @@ async fn await_report(
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
+
+/// Until the runner's first full report, list `model` of `provider` on its
+/// row when this daemon's own catalog lists it: the runner runs on this
+/// computer, with its home and provider CLIs, so it offers the same models,
+/// and a provider whose model listing outlasts a create's budget still
+/// places there. Cache-only: no provider starts. Each write is conditional
+/// on the row it read, so a report recorded meanwhile (a full one, or
+/// another create's model) is kept and the row read again. Whether the row
+/// lists it now.
+pub(crate) async fn seed_from_own_catalog(
+    svc: &Services,
+    node_id: &str,
+    provider: &str,
+    model: Option<&str>,
+) -> bool {
+    let Some(model) = model else {
+        return false;
+    };
+    if svc.cached_models().cached_catalog_claims(provider, model) != Some(true) {
+        return false;
+    }
+    let store = svc.store();
+    for _ in 0..SEED_TRIES {
+        let Some((Some(mut report), Some(observed))) = store
+            .get_exposed_machine(node_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|row| (row.capabilities, row.observed_at))
+        else {
+            return false;
+        };
+        let Some(listed) = report
+            .providers
+            .iter_mut()
+            .find(|listed| listed.id == provider)
+        else {
+            return false;
+        };
+        if listed
+            .models
+            .iter()
+            .any(|id| intent_core::machine_selection::model_listed(id, model))
+        {
+            return true;
+        }
+        if !listed.models_stale {
+            return false;
+        }
+        listed.models.push(model.to_owned());
+        // A new stamp, so a parallel fill read before this write misses.
+        report.observed_at = intent_core::now_iso();
+        match store
+            .record_exposed_machine_capabilities_if_observed(node_id, &report, &observed)
+            .await
+        {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// How often [`seed_from_own_catalog`] reads the row again after another
+/// write won.
+const SEED_TRIES: usize = 4;
 
 /// Whether `report` says what the runner offers of `provider`: with no
 /// `model` asked for, that it lists it; else that model, or its settled
