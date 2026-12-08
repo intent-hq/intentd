@@ -210,9 +210,11 @@ fn client_config(fingerprint: &str) -> Arc<ClientConfig> {
 /// The returned guard removes the dir on drop (including on panic); set
 /// `INTENTD_TEST_KEEP_TMP` (non-empty) to keep it around for debugging.
 fn test_tempdir(prefix: &str) -> tempfile::TempDir {
+    // Canonical root: macOS temp folders sit under the /var symlink.
+    let root = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp root");
     let mut dir = tempfile::Builder::new()
         .prefix(prefix)
-        .tempdir()
+        .tempdir_in(root)
         .expect("create test tempdir");
     if std::env::var_os("INTENTD_TEST_KEEP_TMP").is_some_and(|v| !v.is_empty()) {
         dir.disable_cleanup(true);
@@ -11574,7 +11576,7 @@ async fn multi_bind_partial_failure_is_all_or_nothing() {
     }
     // Occupy a port on 127.0.0.1 (listening) while keeping ::1 on the same
     // port owned but bindable, then ask for [::1, 127.0.0.1] on it.
-    let (_blocker, _v6_guard, port) = reserve_dual_stack_port_with_v4_blocker();
+    let (_blocker, v6_guard, port) = reserve_dual_stack_port_with_v4_blocker();
 
     let (api, bus, _store, _registry, dir) = make_services(None, None).await;
     let tls = ensure_tls_certificate(dir.path()).expect("cert");
@@ -11590,6 +11592,9 @@ async fn multi_bind_partial_failure_is_all_or_nothing() {
         ..WsOptions::default()
     };
     let ws = WsApiServer::new(api, bus, &tls, &token_store, opts, None).expect("server");
+    // BSD SO_REUSEADDR never shares a bound endpoint, so on macOS the guard
+    // would fail the server's own ::1 bind: release it just before.
+    let _v6_guard = (!cfg!(target_os = "macos")).then_some(v6_guard);
     let err = ws
         .start()
         .await

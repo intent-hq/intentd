@@ -2988,10 +2988,13 @@ mod agent_tmp_tests {
             assert_eq!(lines[1], lines[0], "TMP matches TMPDIR");
             assert_eq!(lines[2], lines[0], "TEMP matches TMPDIR");
             assert_eq!(dir.parent(), Some(root.as_path()), "{report}");
-            assert!(
-                Path::new(lines[3]).starts_with(&dir),
-                "mktemp honoured TMPDIR: {report}"
-            );
+            // macOS mktemp prefers _CS_DARWIN_USER_TEMP_DIR over TMPDIR (mktemp(1)).
+            if !cfg!(target_os = "macos") {
+                assert!(
+                    Path::new(lines[3]).starts_with(&dir),
+                    "mktemp honoured TMPDIR: {report}"
+                );
+            }
             assert!(dir.is_dir());
             dirs.push(dir);
         }

@@ -202,7 +202,17 @@ fn checkpoint_symlink_and_executable_roundtrip_without_following_links() {
     symlink(outside.path().join("secret"), dir.path().join("link")).unwrap();
     write_file(dir.path(), "run", "#!/bin/sh\n");
     fs::set_permissions(dir.path().join("run"), fs::Permissions::from_mode(0o755)).unwrap();
-    let socket = std::os::unix::net::UnixListener::bind(dir.path().join("socket")).unwrap();
+    // macOS caps socket paths at 104 bytes: bind under /tmp, then move it in.
+    let short = tempfile::tempdir_in("/tmp").unwrap();
+    let bind_at = if cfg!(target_os = "macos") {
+        short.path().join("s")
+    } else {
+        dir.path().join("socket")
+    };
+    let socket = std::os::unix::net::UnixListener::bind(&bind_at).unwrap();
+    if bind_at != dir.path().join("socket") {
+        fs::rename(&bind_at, dir.path().join("socket")).unwrap();
+    }
     let before = fingerprint(dir.path());
     let snapshot = capture(dir.path(), &CaptureOptions::default()).unwrap();
     let tmp = tempfile::tempdir().unwrap();
@@ -259,7 +269,8 @@ fn checkpoint_preserves_raw_crlf_worktree_bytes_and_provider_project_config() {
     assert_eq!(fingerprint(dir.path()), before);
 }
 
-#[cfg(unix)]
+// APFS rejects file names that are not UTF-8.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn checkpoint_non_utf8_filename_roundtrip() {
     use std::os::unix::ffi::OsStringExt;

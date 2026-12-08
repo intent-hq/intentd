@@ -304,7 +304,8 @@ fn identity_tracks_same_path_atomic_replacement_and_symlink_target() {
     assert!(runtime.identity("1.0").is_err());
 }
 
-#[cfg(unix)]
+// APFS rejects file names that are not UTF-8.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn non_unicode_path_is_rejected_instead_of_launching_a_lossy_spelling() {
     use std::os::unix::ffi::OsStrExt;

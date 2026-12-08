@@ -228,6 +228,9 @@ async fn the_machine_checks_out_every_populated_submodule_at_heads_commits() {
         .unwrap()
         .unwrap();
     let other_config = std::process::Command::new("git")
+        // Only the checkout's own config, not the runner's ~/.gitconfig.
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .arg("-C")
         .arg(&other)
         .args(["config", "--get-regexp", "^submodule\\."])
@@ -235,6 +238,9 @@ async fn the_machine_checks_out_every_populated_submodule_at_heads_commits() {
         .unwrap();
     assert!(other_config.stdout.is_empty(), "{other_config:?}");
     let urls = std::process::Command::new("git")
+        // Only the checkout's own config, not the runner's ~/.gitconfig.
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .arg("-C")
         .arg(&worktree)
         .args(["config", "--get-regexp", "^submodule\\..*\\.url$"])

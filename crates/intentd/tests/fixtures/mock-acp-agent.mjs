@@ -149,7 +149,10 @@ function shellNpmEnv() {
 function tmpReport() {
   let mktemp = null;
   try {
-    mktemp = execFileSync('sh', ['-c', 'mktemp'], { encoding: 'utf8' }).trim();
+    // macOS mktemp prefers _CS_DARWIN_USER_TEMP_DIR over TMPDIR (mktemp(1)),
+    // so name the folder there; elsewhere bare mktemp must honor TMPDIR.
+    const script = process.platform === 'darwin' ? 'mktemp "$TMPDIR/tmp.XXXXXXXXXX"' : 'mktemp';
+    mktemp = execFileSync('sh', ['-c', script], { encoding: 'utf8' }).trim();
   } catch (err) {
     log(`mktemp failed: ${err.message}`);
   }

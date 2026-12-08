@@ -385,7 +385,8 @@ async fn a_command_runs_through_exec_with_its_env_cwd_and_quoted_args() {
         .create(&create_request("default", "us"))
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    // Canonical root: the shell's pwd resolves macOS's /var symlink.
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let mut spec = ProcessSpec::new("/bin/sh");
     spec.args = vec![
         "-c".into(),

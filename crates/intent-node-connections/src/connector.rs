@@ -393,6 +393,10 @@ pub struct Shared {
     /// lease: the link is wanted, and redialed with backoff, until a bind
     /// claims them.
     survivors_unclaimed: std::sync::atomic::AtomicBool,
+    /// Callers waiting for a link now ([`Shared::link_within`] and
+    /// [`RemoteNode::connect`]): the link is wanted while one waits, even
+    /// when its request is still queued for the dial loop.
+    link_callers: std::sync::atomic::AtomicUsize,
     /// Waiting for the machine's next capabilities report.
     capability_waiters: Mutex<Vec<oneshot::Sender<MachineCapabilities>>>,
     /// Waiting for a `skillsReply` (nodeProtocol 12), by query id.
@@ -589,8 +593,22 @@ impl Shared {
         let _ = self.demand.send(None);
     }
 
+    /// Counts a caller in [`Self::link_callers`] until the guard drops.
+    fn waiting_for_link(&self) -> impl Drop + '_ {
+        struct Waiting<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        self.link_callers
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Waiting(&self.link_callers)
+    }
+
     /// The current link, asking for one and waiting up to `grace` for it.
     pub async fn link_within(&self, grace: Duration) -> Option<NodeLink> {
+        let _waiting = self.waiting_for_link();
         let mut rx = self.link.subscribe();
         if self.current_link().is_none() {
             self.wake();
@@ -643,6 +661,7 @@ impl Shared {
             || self.holds_homes.load(std::sync::atomic::Ordering::SeqCst)
             || !self.terminals.is_empty()
             || !self.home_scripts.is_empty()
+            || self.link_callers.load(std::sync::atomic::Ordering::SeqCst) > 0
             || (self
                 .survivors_unclaimed
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -1716,7 +1735,8 @@ impl Shared {
             ConnectFailure::UpdateRequired(_) => RemoteMachineState::UpdateRequired,
             ConnectFailure::Local(_)
             | ConnectFailure::Cloud { .. }
-            | ConnectFailure::Orchestrator => return,
+            | ConnectFailure::Orchestrator
+            | ConnectFailure::Unwanted => return,
         };
         let id = self.machine_id();
         if let Err(error) = self.store.set_exposed_machine_state(&id, state).await {
@@ -1984,6 +2004,7 @@ impl RemoteNode {
             claimed: std::sync::atomic::AtomicBool::new(false),
             claim_lock: tokio::sync::Mutex::new(()),
             survivors_unclaimed: std::sync::atomic::AtomicBool::new(false),
+            link_callers: std::sync::atomic::AtomicUsize::new(0),
             capability_waiters: Mutex::new(Vec::new()),
             skills_waiters: Mutex::new(HashMap::new()),
             push_waiters: Mutex::new(HashMap::new()),
@@ -2094,6 +2115,9 @@ impl RemoteNode {
     }
 
     async fn connect_raw(&self) -> std::result::Result<(), ConnectFailure> {
+        // Counted before the request is queued, so a dial already under way
+        // binds for this caller instead of ending unwanted.
+        let _waiting = self.shared.waiting_for_link();
         let (tx, rx) = oneshot::channel();
         if self.shared.demand.send(Some(tx)).is_err() {
             return Err(ConnectFailure::Local("the connector has stopped".into()));
@@ -3090,9 +3114,22 @@ async fn run(
                 pauses = seen.map(|seen| seen.pauses);
                 // The gate may have moved the sandbox to a new address.
                 let target = shared.target();
+                // A wake-up is only a nudge: what it was for shows in
+                // `wants_link`. A caller waiting for this dial's answer is
+                // in `waiters`.
+                let answering = !waiters.is_empty();
                 let next_hello = || {
                     let lease = lease.clone();
-                    async move { lease.next_hello(ingested).await }
+                    let shared = shared.clone();
+                    async move {
+                        // A route can answer long after the dial began (a
+                        // machine that drops connects instead of refusing
+                        // them): bind only if the link is still wanted.
+                        if !answering && !shared.wants_link() {
+                            return Err(crate::connect::unwanted_hello());
+                        }
+                        lease.next_hello(ingested).await
+                    }
                 };
                 let tuning = &shared.tuning.connect;
                 let version = version.as_deref();
@@ -3138,6 +3175,12 @@ async fn run(
             route,
         } = match connected {
             Ok(connected) => connected,
+            // Nothing bound and nothing failed: park until the link is
+            // wanted again.
+            Err(ConnectFailure::Unwanted) => {
+                retry = false;
+                continue;
+            }
             Err(failure) => {
                 tracing::warn!(machine = %target.id, failure = ?failure, "remote machine: cannot connect");
                 if let ConnectFailure::Cloud { message, data, .. } = &failure {

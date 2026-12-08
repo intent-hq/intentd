@@ -53,12 +53,12 @@ const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// The runner's socket in its folder.
 const SOCKET: &str = "intentd.sock";
 /// This daemon's own files, socket, port, credentials and supervisor: the
-/// runner must not inherit them.
+/// runner must not inherit them. `INTENTD_SECRETS_FILE` stays: without it
+/// the runner reads the user's default store, not this backend's.
 const OWN_ENV: &[&str] = &[
     "INTENTD_CONFIG",
     "INTENTD_SOCKET",
     "INTENTD_TCP_PORT",
-    "INTENTD_SECRETS_FILE",
     "INTENTD_UPDATE_RESTART",
     "INTENTD_SITTER_IDLE_RESTART",
     "INTENTD_SHUTDOWN_EXPECTED_PID",

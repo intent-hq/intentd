@@ -445,7 +445,8 @@ async fn wss_linked_skills_byte_budget_counts_invalid_utf8_and_recovers() {
 #[intent_test_macros::daemon_test]
 async fn wss_linked_skills_custom_config_directory_and_empty_fallback() {
     use std::process::Stdio;
-    let temp = common::test_tempdir("linked-skills-config-");
+    // Short root: each daemon's socket must fit macOS's 104-byte limit.
+    let temp = common::test_tempdir_in("/tmp", "linked-skills-config-");
     let mut evidence = Vec::new();
     for mode in ["linked", "missing", "empty"] {
         let data = temp.path().join(mode);
