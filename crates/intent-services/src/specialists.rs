@@ -329,6 +329,45 @@ pub(crate) const EMBEDDED_BUNDLED_V3_19: &[(&str, &str)] = &[
     EMBEDDED_BUNDLED_V3_18[7],
 ];
 
+/// The v3.23 embedded specialist bundle: the v3.19 set with a PR Reviewer
+/// that ends its review with a GitHub verdict (approve, request changes or
+/// comment) instead of comments only.
+pub(crate) const EMBEDDED_BUNDLED_V3_23: &[(&str, &str)] = &[
+    EMBEDDED_BUNDLED_V3_19[0],
+    EMBEDDED_BUNDLED_V3_19[1],
+    (
+        "pr-reviewer",
+        include_str!("../resources/specialists/v3.23/pr-reviewer.md"),
+    ),
+    EMBEDDED_BUNDLED_V3_19[3],
+    EMBEDDED_BUNDLED_V3_19[4],
+    EMBEDDED_BUNDLED_V3_19[5],
+    EMBEDDED_BUNDLED_V3_19[6],
+    EMBEDDED_BUNDLED_V3_19[7],
+];
+
+/// A plain folder has no pull request to approve: drop the v3.23 reviewer's
+/// "GitHub Review" section and the steps that point at it.
+fn without_github_review(body: &str) -> String {
+    let mut out = Vec::new();
+    let mut in_section = false;
+    for line in body.lines() {
+        if line.starts_with("# ") {
+            in_section = line == "# GitHub Review";
+        }
+        if in_section || line.starts_with("4. Submit a GitHub review") {
+            continue;
+        }
+        out.push(line);
+    }
+    out.join("\n")
+        .replace(", and approve the PR on GitHub", "")
+        .replace(
+            "; when they resolve every 🔴 issue, approve the PR on GitHub",
+            "",
+        )
+}
+
 /// The empty embedded floor used when [`REPLACEMENT_DIR_ENV`] replaces the
 /// base tier: no shipped specialist survives the replacement.
 const EMPTY_BUNDLE: &[(&str, &str)] = &[];
@@ -2040,8 +2079,8 @@ impl SpecialistsService {
         self.resolve_prompt_injection_in(id, workspace_path, false)
     }
 
-    /// Apply plain-folder doctrine only to the shipped v3.8 prompts and the
-    /// v3.18 and v3.19 Developers. File overrides and older session-pinned
+    /// Apply plain-folder doctrine only to the shipped v3.8 prompts, the
+    /// v3.18 and v3.19 Developers and the v3.23 PR Reviewer. File overrides and older session-pinned
     /// bundles retain their authored text.
     pub(crate) fn resolve_prompt_injection_in(
         &self,
@@ -2055,6 +2094,7 @@ impl SpecialistsService {
                 .iter()
                 .chain(&EMBEDDED_BUNDLED_V3_18[1..2])
                 .chain(&EMBEDDED_BUNDLED_V3_19[1..2])
+                .chain(&EMBEDDED_BUNDLED_V3_23[2..3])
             {
                 if !matches!(*candidate, "developer" | "pr-reviewer") {
                     continue;
@@ -2073,13 +2113,14 @@ impl SpecialistsService {
                         .collect::<Vec<_>>()
                         .join("\n")
                 } else {
-                    body.replace(
-                        "PR review specialist conducting a code review for a pull request",
-                        "review specialist reviewing changes in this folder",
-                    )
-                    .replace("PR changes", "changes")
-                    .replace("locations in the PR", "locations in the changes")
-                    .replace("PR Review #[PR_NUMBER]", "Review findings")
+                    without_github_review(&body)
+                        .replace(
+                            "PR review specialist conducting a code review for a pull request",
+                            "review specialist reviewing changes in this folder",
+                        )
+                        .replace("PR changes", "changes")
+                        .replace("locations in the PR", "locations in the changes")
+                        .replace("PR Review #[PR_NUMBER]", "Review findings")
                 };
                 def["behaviorPrompt"] = json!(body);
                 if *candidate == "pr-reviewer" && def["name"] == meta["name"] {
