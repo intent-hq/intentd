@@ -481,14 +481,16 @@ jobs:
           }
 
           # Strict allowlist of paths that cannot affect the shipped daemon,
-          # sitter, Windows/macOS builds, packaging, or installers. Anything
-          # under crates/ (including embedded markdown resources), Cargo.*,
+          # sitter, Windows/macOS builds, packaging, installers, or CI/release
+          # workflows. Anything under crates/ (including embedded markdown
+          # resources), .github/workflows/, .github/actions/, Cargo.*,
           # packaging/, dist-workspace.toml, rust-toolchain.toml, Makefile,
           # and non-test scripts/ is always treated as runtime-affecting.
           is_non_runtime_path() {
             case "$1" in
               README.md | AGENTS.md | CHANGELOG.md | LICENSE | NOTICE | .gitignore | .gitattributes) return 0 ;;
-              docs/* | .github/*) return 0 ;;
+              docs/*) return 0 ;;
+              .github/ISSUE_TEMPLATE/* | .github/PULL_REQUEST_TEMPLATE* | .github/CODEOWNERS | .github/dependabot.yml | .github/actionlint.yaml) return 0 ;;
               scripts/test-* | scripts/test_* | scripts/*.test.*) return 0 ;;
               *) return 1 ;;
             esac
@@ -821,8 +823,10 @@ jobs:
             # stale baseRefOid) needs a successful latest push-event ci.yml
             # run — or, when the tip is still missing/in-progress/cancelled
             # and every commit since the latest runtime-affecting ancestor
-            # touched only non-runtime files (docs, workflows, test scripts),
-            # a successful push-event ci.yml run on that runtime ancestor.
+            # touched only non-runtime files (docs, repo templates, test
+            # scripts — never executable workflows/actions), a successful
+            # push-event ci.yml run on that runtime ancestor that executed
+            # build and Windows post-merge jobs.
             # Any real failure on main's tip always blocks. Pending waits
             # within the CI budget (not started at all: the short grace); any
             # other conclusion blocks the cut until a fix or re-run turns it

@@ -894,19 +894,19 @@ path.write_text(json.dumps(s))
         return self.git('rev-parse', 'HEAD')
 
     def test_non_runtime_tail_accepts_green_runtime_ancestor_ci(self):
-        # Two consecutive non-runtime commits (docs/workflow/test script) atop
-        # a runtime commit whose push CI already succeeded: missing, running,
-        # or cancelled tip CI must not starve the cut.
+        # Two consecutive non-runtime commits (docs/repo metadata/test script)
+        # atop a runtime commit whose push CI already succeeded: missing,
+        # running, or cancelled tip CI must not starve the cut.
         docs_tip = self.commit_on_main(self.base, {'README.md': 'updated\n', 'docs/note.md': 'hi\n'}, 'docs: update')
-        ci_tip = self.commit_on_main(docs_tip, {'.github/workflows/ci.yml': 'name: CI\n', 'scripts/test-foo.py': '# ok\n'}, 'ci: tweak')
-        refreshed = self.refresh_head(ci_tip)
+        meta_tip = self.commit_on_main(docs_tip, {'.github/CODEOWNERS': '* @intent-hq\n', 'scripts/test-foo.py': '# ok\n'}, 'chore: update test')
+        refreshed = self.refresh_head(meta_tip)
         for tip_runs in ([], [self.main_run(8, 'in_progress', None)], [self.main_run(9, 'completed', 'cancelled')]):
             with self.subTest(tip_runs=tip_runs):
                 self.reset()
-                self.state['main_tip'] = ci_tip
+                self.state['main_tip'] = meta_tip
                 self.state['detail']['headRefOid'] = refreshed
                 self.state['main_runs_by_sha'] = {
-                    ci_tip: tip_runs,
+                    meta_tip: tip_runs,
                     self.base: [self.main_run(1, 'completed', 'success')],
                 }
                 output = self.run_workflow(EVENT_NAME='workflow_run', AUTO_CUT_CI_WAIT_MINUTES='0')
@@ -979,11 +979,19 @@ path.write_text(json.dumps(s))
                 self.assertEqual(self.merge_calls(), [])
                 self.assertEqual(self.last_decision, ('defer', 'main-ci-pending'))
 
-    def test_embedded_crate_docs_and_runtime_scripts_are_never_treated_as_non_runtime(self):
+    def test_embedded_crate_docs_workflows_and_runtime_scripts_are_never_treated_as_non_runtime(self):
         # crates/intent-services/resources/assistant-app-guide.md is embedded
-        # into the binary via include_str!, and non-test scripts/ may run in
-        # CI/packaging; neither may bypass main's post-merge CI gate.
-        for path in ('crates/intent-services/resources/assistant-app-guide.md', 'scripts/helper.sh', 'dist-workspace.toml'):
+        # into the binary via include_str!, executable workflows/actions define
+        # builds and Windows validation, and non-test scripts/ may run in
+        # CI/packaging; none may bypass main's post-merge CI gate.
+        for path in (
+            'crates/intent-services/resources/assistant-app-guide.md',
+            '.github/workflows/ci.yml',
+            '.github/workflows/v-release.yml',
+            '.github/actions/setup/action.yml',
+            'scripts/helper.sh',
+            'dist-workspace.toml',
+        ):
             with self.subTest(path=path):
                 self.reset()
                 tip = self.commit_on_main(self.base, {path: 'changed\n'}, f'feat: touch {path}')
