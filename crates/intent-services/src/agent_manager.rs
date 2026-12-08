@@ -10536,6 +10536,12 @@ impl AgentManager {
         if self.is_busy(&agent_id) {
             return;
         }
+        // Keep queued follow-up work parked while a remote node-restart
+        // interruption is waiting for its continuation prompt (and tail recap)
+        // to be admitted.
+        if self.services.is_node_restart_drain_parked(&agent_id) {
+            return;
+        }
         // Only claim the in-flight slot when at least one ready-to-send (not
         // under edit) message is waiting — an editing-only queue must stay
         // idle (PROTOCOL §5.5/§6.5 invariant: idle is permitted iff every
@@ -17342,6 +17348,8 @@ async fn run_message_worker(
                 // A compaction turn settles its notice and falls through to
                 // the end-of-turn drain, which delivers its `thenMessage`
                 // (intent-hq/intent#10787): no completion, retry or requeue.
+                let compaction_node_restart = options.compaction.is_some()
+                    && matches!(&turn_result, Err(e) if node_restart_interrupt_error(e));
                 let turn_result = if options.compaction.take().is_some() {
                     boxed_await(|| {
                         compaction::finish_compaction_turn(&mgr, &agent_id, &turn_result)
@@ -17354,6 +17362,18 @@ async fn run_message_worker(
                 } else {
                     Some(turn_result)
                 };
+                if compaction_node_restart && mgr.services.is_node_restart_drain_parked(&agent_id) {
+                    mgr.clear_worker(&agent_id);
+                    boxed_await(|| mgr.end_turn(&agent_id, admission)).await;
+                    if !mgr.services.is_node_restart_drain_parked(&agent_id) {
+                        boxed_await(|| {
+                            mgr.clone()
+                                .try_drain_queue(agent_id.clone(), workspace_id.clone())
+                        })
+                        .await;
+                    }
+                    return;
+                }
                 match turn_result {
                     None => {}
                     Some(Ok(stop_reason)) => {
@@ -17817,6 +17837,38 @@ async fn run_message_worker(
                             .await;
                             mgr.release_in_flight_slot(&agent_id, admission);
                             break 'outer;
+                        } else if node_restart_interrupt_error(&e) {
+                            // Remote node shutdown/restart: `run_prompt_turn`
+                            // already enrolled the turn as interrupted and
+                            // emitted the interrupted `agent:stream:end`.
+                            // Suppress terminal failure and silent redrive,
+                            // drop the dead runtime handle, and leave queued
+                            // messages parked while the `node_restart` row is
+                            // still pending so we never drain them into the
+                            // down node (or ahead of the reconnect resume).
+                            tracing::info!(
+                                agent = %agent_id,
+                                error = %e,
+                                "turn interrupted by node shutdown — enrolled for reconnect resume, suppressing terminal failure"
+                            );
+                            boxed_await(|| mgr.kill_child_only(&agent_id)).await;
+                            if mgr.services.is_node_restart_drain_parked(&agent_id) {
+                                mgr.clear_worker(&agent_id);
+                                boxed_await(|| mgr.end_turn(&agent_id, admission)).await;
+                                // Close the continuation-admission window: if
+                                // reconnect resume admitted the continuation
+                                // and cleared the park between the check above
+                                // and `end_turn`, kick the queue now so nothing
+                                // is stranded.
+                                if !mgr.services.is_node_restart_drain_parked(&agent_id) {
+                                    boxed_await(|| {
+                                        mgr.clone()
+                                            .try_drain_queue(agent_id.clone(), workspace_id.clone())
+                                    })
+                                    .await;
+                                }
+                                return;
+                            }
                         } else if suspend_interrupt_error(&e) {
                             // Sleep-induced interruption (Task C):
                             // `run_prompt_turn` already enrolled the turn as
@@ -21027,6 +21079,16 @@ fn suspend_interrupt_error(err: &Error) -> bool {
         err,
         Error::Internal(msg)
             if msg.starts_with(crate::agent_session::PROMPT_SUSPEND_INTERRUPT_PREFIX)
+    )
+}
+
+/// Whether a `run_turn` error carries the node-shutdown interrupt marker from
+/// `run_prompt_turn` ([`crate::agent_session::PROMPT_NODE_RESTART_INTERRUPT_PREFIX`]).
+fn node_restart_interrupt_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Internal(msg)
+            if msg.starts_with(crate::agent_session::PROMPT_NODE_RESTART_INTERRUPT_PREFIX)
     )
 }
 

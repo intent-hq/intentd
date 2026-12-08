@@ -108,6 +108,25 @@ pub trait NodeInbound: Send + Sync + 'static {
     /// its homes again and send its pending home stops, on a task.
     fn homes_after_bind(&self, link: Arc<dyn LinkView>);
 
+    /// Whether the machine has remote agents interrupted by a node shutdown
+    /// waiting for it to reconnect so the connector keeps redialing.
+    fn has_pending_node_resumes(&self, machine_id: &str) -> bool {
+        let _ = machine_id;
+        false
+    }
+
+    /// Drop any pending node-restart resumes tracked for `machine_id` (e.g.
+    /// after credential revocation or orchestrator transition).
+    fn clear_pending_node_resumes_for_machine(&self, machine_id: &str) {
+        let _ = machine_id;
+    }
+
+    /// A link to the machine behind `link` finished replay after binding:
+    /// resume any remote agents interrupted by its prior shutdown.
+    fn node_after_bind(&self, link: Arc<dyn LinkView>) {
+        let _ = link;
+    }
+
     /// A journal record of one of the machine's homes, in order.
     fn home_record<'a>(
         &'a self,

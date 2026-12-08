@@ -1863,6 +1863,10 @@ pub struct Services {
     workspace_mutations: workspace_mutations::WorkspaceMutations,
     in_flight_workspace_ids: ProcessLocal<Arc<Mutex<HashSet<WorkspaceId>>>>,
     startup_resume_candidates: ProcessLocal<Arc<Mutex<HashSet<AgentId>>>>,
+    /// Agents whose queue drain is parked after a remote `node-shutting-down`
+    /// interruption until their reconnect resume continuation is actually
+    /// admitted (or the interruption is abandoned/cleared).
+    node_restart_drain_parked: ProcessLocal<Arc<Mutex<HashSet<AgentId>>>>,
     #[cfg(test)]
     interrupted_list_park: Option<Arc<runtime_config::SupervisePark>>,
     #[cfg(test)]
@@ -2674,6 +2678,10 @@ impl Services {
             in_flight_workspace_ids: ProcessLocal::new("in_flight_workspace_ids", Arc::default()),
             startup_resume_candidates: ProcessLocal::new(
                 "startup_resume_candidates",
+                Arc::default(),
+            ),
+            node_restart_drain_parked: ProcessLocal::new(
+                "node_restart_drain_parked",
                 Arc::default(),
             ),
             #[cfg(test)]

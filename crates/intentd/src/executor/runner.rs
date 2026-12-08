@@ -74,7 +74,7 @@ pub(super) mod codes {
     /// The turn failed.
     pub const TURN: &str = "node-turn-failed";
     /// The node is shutting down and starts no more agents.
-    pub const SHUTTING_DOWN: &str = "node-shutting-down";
+    pub const SHUTTING_DOWN: &str = intent_core::node_link::NODE_SHUTTING_DOWN_CODE;
 }
 
 /// How long a prompt that arrives while a cancelled turn is ending waits
@@ -391,6 +391,10 @@ struct Inner {
     /// The repositories whose warm template is being built: one build per
     /// repository at a time.
     warm_builds: Mutex<std::collections::HashSet<String>>,
+    /// Highest journal sequence acknowledged by the bound backend, so shutdown
+    /// can wait briefly for `Exited` records to be delivered before closing
+    /// the link.
+    acked: watch::Sender<NodeCounter>,
 }
 
 /// The longest a provider's first start after a link binds may take to
@@ -700,8 +704,8 @@ struct Agent {
     /// ran here: its first turn's notice says what was kept and lost.
     resumed_from_disk: bool,
     /// Whether this launch still tries to load the recorded provider
-    /// session (a disk resume): once only, so the start retried after a
-    /// provider that died loading it opens a new session.
+    /// session: once only, so the start retried after a provider that died
+    /// loading it opens a new session.
     load_recorded: std::sync::atomic::AtomicBool,
     /// The provider session `_meta` head sent (nodeProtocol 21), passed on
     /// `session/new` and `session/load`.
@@ -739,6 +743,9 @@ struct Agent {
     /// [`FINAL_PUSH_TIMEOUT`] and reported in `final_push`.
     final_stop: std::sync::atomic::AtomicBool,
     final_push: Mutex<Option<FinalPush>>,
+    /// Stopped by node daemon shutdown (not a head-requested stop): journals
+    /// `node-shutting-down` so the head can resume the agent on reconnect.
+    shutdown_stop: std::sync::atomic::AtomicBool,
     stop: Mutex<Option<oneshot::Sender<()>>>,
     /// Whether the agent's exit record reached the journal.
     journaled: watch::Receiver<ExitRecord>,
@@ -1411,6 +1418,7 @@ impl Runner {
                 home_relay: std::sync::atomic::AtomicBool::new(false),
                 home_stops: tokio::sync::Mutex::new(()),
                 warm_builds: Mutex::new(std::collections::HashSet::new()),
+                acked: watch::channel(NodeCounter(0)).0,
             }),
         }
     }
@@ -2153,9 +2161,20 @@ impl Runner {
             worktree: Mutex::new(None),
             tmp: Mutex::new(None),
             notice: Mutex::new(None),
-            new_machine: new_machine.map(|machine| machine.0),
+            new_machine: new_machine.as_ref().map(|machine| machine.0.clone()),
             resumed_from_disk,
-            load_recorded: std::sync::atomic::AtomicBool::new(resumed_from_disk),
+            load_recorded: std::sync::atomic::AtomicBool::new(
+                resumed_from_disk
+                    || (new_machine.is_none()
+                        && session_meta.as_ref().is_none_or(|meta| {
+                            meta.load.is_some()
+                                || meta
+                                    .new
+                                    .as_ref()
+                                    .and_then(|v| v.get("claudeCode"))
+                                    .is_none()
+                        })),
+            ),
             session_meta: session_meta.unwrap_or_default(),
             skills_catalog: Mutex::new(None),
             wip: self.push_lock(checkout_of.as_ref().unwrap_or(&agent_id)),
@@ -2163,6 +2182,7 @@ impl Runner {
             home,
             final_stop: std::sync::atomic::AtomicBool::new(false),
             final_push: Mutex::new(None),
+            shutdown_stop: std::sync::atomic::AtomicBool::new(false),
             stop: Mutex::new(Some(stop_tx)),
             journaled: journaled_rx,
             ready: ready_rx,
@@ -2767,6 +2787,18 @@ impl Runner {
                 drop(bridge);
                 result
             }
+        };
+        let error = if error.is_none()
+            && agent
+                .shutdown_stop
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            Some(format!(
+                "{}: the node is shutting down",
+                codes::SHUTTING_DOWN
+            ))
+        } else {
+            error
         };
         let detail = exit_detail(exit_code, error.as_deref());
         *lock(&agent.exit_detail) = Some(detail.clone());
@@ -3976,11 +4008,20 @@ impl Runner {
         // caller-binding: allow — node-local ACP turn; the node has no service layer
         tokio::spawn(async move {
             let (stop_reason, error) = run_turn(&agent, &turn_id, prompt, accepted).await;
-            let _ = agent.marks.send(Mark::TurnEnded {
-                turn_id,
-                stop_reason,
-                error,
-            });
+            // When node daemon shutdown interrupted this turn, suppress the
+            // error TurnEnded so run_agent's final WIP push and Exited
+            // (`node-shutting-down`) record end the turn on head instead.
+            if !(error.is_some()
+                && agent
+                    .shutdown_stop
+                    .load(std::sync::atomic::Ordering::SeqCst))
+            {
+                let _ = agent.marks.send(Mark::TurnEnded {
+                    turn_id,
+                    stop_reason,
+                    error,
+                });
+            }
             agent
                 .cancelled
                 .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -4552,6 +4593,51 @@ impl Runner {
         }
     }
 
+    /// Stop a running agent because the node daemon is shutting down, leaving
+    /// any prior head-requested stop untouched.
+    fn stop_for_shutdown(&self, agent_id: &AgentId) {
+        let agent = lock(&self.inner.state).agents.get(agent_id).cloned();
+        if let Some(agent) = agent {
+            if let Some(stop) = lock(&agent.stop).take() {
+                agent
+                    .shutdown_stop
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = stop.send(());
+            }
+        }
+    }
+
+    /// Synchronize the in-memory acknowledged sequence from the journal
+    /// (handles both monotonic ACKs and `use_lease` sequence resets).
+    pub(super) fn sync_acked(&self, seq: NodeCounter) {
+        self.inner.acked.send_if_modified(|current| {
+            if seq == *current {
+                false
+            } else {
+                *current = seq;
+                true
+            }
+        });
+    }
+
+    /// Wait up to `bound` for the bound backend to acknowledge every journal
+    /// record appended so far (used during shutdown so `node-shutting-down`
+    /// exits reach head before the link closes).
+    pub(super) async fn wait_acked(&self, bound: Duration) {
+        let Ok((target, current)) = self
+            .with_journal(|journal| Ok((journal.last_seq(), journal.acked_seq())))
+            .await
+        else {
+            return;
+        };
+        self.sync_acked(current);
+        if target.0 == 0 || current >= target {
+            return;
+        }
+        let mut acked = self.inner.acked.subscribe();
+        let _ = tokio::time::timeout(bound, acked.wait_for(|seq| *seq >= target)).await;
+    }
+
     /// End every script run, then stop every agent and wait until each
     /// one's last push is done and its queued output and exit are
     /// journaled, and until every final stop's cleanup already under way
@@ -4575,7 +4661,7 @@ impl Runner {
         // still writes to a checkout while its agent's last work is pushed.
         self.inner.scripts.stop_all().await;
         for id in running {
-            self.stop(&id);
+            self.stop_for_shutdown(&id);
         }
         let left = SHUTDOWN_WAIT.saturating_sub(started.elapsed());
         let drained = tokio::time::timeout(left, async {
@@ -4875,6 +4961,16 @@ async fn run_turn(
             None,
         ),
         Err(error) => {
+            if agent
+                .shutdown_stop
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return failed(format!(
+                    "{}: {}: the node is shutting down",
+                    codes::NOT_RUNNING,
+                    codes::SHUTTING_DOWN
+                ));
+            }
             agent.note_auth_failure(&error);
             failed(format!("{}: {error}", codes::TURN))
         }

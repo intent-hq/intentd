@@ -184,6 +184,10 @@ pub const NODE_HOME_UNKNOWN: &str = "node-home-unknown";
 /// prompt redriven for this reason is expected.
 pub const DISK_RESUME_TRANSPORT_CLOSED: &str = "the machine started again from its disk";
 
+/// Machine exit code when the node daemon is shutting down (or restarted
+/// before an exit record was journaled).
+pub const NODE_SHUTTING_DOWN_CODE: &str = "node-shutting-down";
+
 /// `homeOpen` on a machine that may not hold homes
 /// (`remoteAgents.allowHomes` off).
 pub const NODE_HOME_UNSUPPORTED: &str = "node-home-unsupported";

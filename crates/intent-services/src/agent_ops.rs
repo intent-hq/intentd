@@ -24187,11 +24187,17 @@ impl Services {
     /// Returns a store error if the candidate query fails; no reservations are
     /// installed in that case, so manual recovery remains available.
     pub async fn prepare_startup_resume(&self) -> Result<StartupResumeCandidates> {
+        // `node_restart` rows wait for their execution node to reconnect via
+        // `resume_exposed_machines` + `node_after_bind`; claiming them at head
+        // startup while the node is offline would fail them into Error.
         let ids: Vec<_> = self
             .store
             .list_interrupted_agents()
             .await?
             .into_iter()
+            .filter(|row| {
+                row.reason.as_deref() != Some(crate::agent_session::NODE_RESTART_INTERRUPTED_REASON)
+            })
             .map(|row| row.agent_id)
             .collect();
         self.startup_resume_candidates
@@ -24206,6 +24212,30 @@ impl Services {
 }
 
 impl Services {
+    /// Park automatic queue draining for `agent_id` after a remote node
+    /// shutdown until its reconnect continuation is admitted (or the
+    /// interruption is abandoned/cleared).
+    pub fn park_node_restart_drain(&self, agent_id: &AgentId) {
+        self.node_restart_drain_parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(agent_id.clone());
+    }
+
+    pub(crate) fn unpark_node_restart_drain(&self, agent_id: &AgentId) {
+        self.node_restart_drain_parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent_id);
+    }
+
+    pub(crate) fn is_node_restart_drain_parked(&self, agent_id: &AgentId) -> bool {
+        self.node_restart_drain_parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(agent_id)
+    }
+
     /// Wake-triggered auto-resume sweep (sleep-resume Task D): on a host wake the
     /// daemon's resume orchestrator calls this to resume every turn Task C
     /// enrolled as `system_suspend`-interrupted. It enumerates ONLY pending
@@ -24314,6 +24344,148 @@ impl Services {
         }
         if resumed > 0 {
             tracing::info!(resumed, "wake-resume: sweep complete");
+        }
+        resumed
+    }
+
+    /// Reconnect-triggered auto-resume sweep for a remote execution node:
+    /// resumes every pending `interrupted_agent` row tagged
+    /// [`crate::agent_session::NODE_RESTART_INTERRUPTED_REASON`] whose agent is
+    /// placed on `machine_id`, via [`Self::resume_interrupted_agent`]. Rows
+    /// pending for other reasons or on other machines are left untouched.
+    pub async fn resume_node_interrupted_agents(&self, machine_id: &str) -> usize {
+        let services = self.clone();
+        let machine_id = machine_id.to_owned();
+        let Some(owner) = self.settings_tasks.spawn_draining(async move {
+            services
+                .resume_node_interrupted_agents_owned(&machine_id)
+                .await
+        }) else {
+            return 0;
+        };
+        match owner.await {
+            Ok(resumed) => resumed,
+            Err(error) => {
+                tracing::error!(%error, "node-restart resume owner failed");
+                0
+            }
+        }
+    }
+
+    async fn resume_node_interrupted_agents_owned(&self, machine_id: &str) -> usize {
+        let rows = match self.store.list_interrupted_agents().await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!(
+                    machine = %machine_id,
+                    error = %e,
+                    "node-restart resume: failed to list interrupted agents"
+                );
+                return 0;
+            }
+        };
+        let node_reason = crate::agent_session::NODE_RESTART_INTERRUPTED_REASON;
+        let mut resumed = 0usize;
+        for interrupted in rows {
+            if self.settings_tasks.is_closed() {
+                break;
+            }
+            if interrupted.reason.as_deref() != Some(node_reason) {
+                continue;
+            }
+            let agent_id = interrupted.agent_id.clone();
+            let session = match self.store.get_agent_session_summary(&agent_id).await {
+                Ok(session) => session,
+                Err(Error::NotFound(_)) => {
+                    self.unpark_node_restart_drain(&agent_id);
+                    self.feature_remote_launch_port()
+                        .clear_node_restart_interrupted(self, &agent_id);
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        machine = %machine_id,
+                        error = %e,
+                        "node-restart resume: session lookup failed; leaving row pending"
+                    );
+                    continue;
+                }
+            };
+            let placed_node = intent_core::remote_launch::RemotePlacementView::from_metadata(
+                session.metadata.as_ref(),
+            )
+            .map(|view| view.node_id);
+            let placed_node = match placed_node {
+                Some(node) => Some(node),
+                None => self
+                    .store
+                    .get_remote_agent(&agent_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|record| record.node_id),
+            };
+            if placed_node.as_deref() != Some(machine_id) {
+                self.feature_remote_launch_port()
+                    .clear_node_restart_interrupted_on_machine(self, machine_id, &agent_id);
+                continue;
+            }
+            if session.retired_at.is_some()
+                || matches!(
+                    session.status,
+                    intent_core::AgentStatus::Deleted | intent_core::AgentStatus::Completed
+                )
+            {
+                self.unpark_node_restart_drain(&agent_id);
+                self.feature_remote_launch_port()
+                    .clear_node_restart_interrupted(self, &agent_id);
+                continue;
+            }
+            if self
+                .store
+                .get_workspace(&interrupted.workspace_id)
+                .await
+                .is_ok_and(|ws| {
+                    ws.is_retired() || ws.status == intent_core::WorkspaceStatus::Archived
+                })
+            {
+                self.unpark_node_restart_drain(&agent_id);
+                self.feature_remote_launch_port()
+                    .clear_node_restart_interrupted_on_machine(self, machine_id, &agent_id);
+                continue;
+            }
+            if let Some(reason) = self.unattended_resume_hold(&agent_id).await {
+                tracing::info!(
+                    agent_id = %agent_id,
+                    machine = %machine_id,
+                    reason,
+                    "node-restart resume: provider cannot run; leaving pending"
+                );
+                continue;
+            }
+            match self.resume_interrupted_agent(&agent_id).await {
+                Ok(()) => {
+                    tracing::info!(
+                        agent_id = %agent_id,
+                        workspace = %interrupted.workspace_id,
+                        machine = %machine_id,
+                        "node-restart resume: resumed interrupted remote agent"
+                    );
+                    resumed += 1;
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        agent_id = %agent_id,
+                        machine = %machine_id,
+                        error = %e,
+                        "node-restart resume: resume skipped (already resolved or transient failure)"
+                    );
+                }
+            }
+        }
+        if resumed > 0 {
+            tracing::info!(machine = %machine_id, resumed, "node-restart resume: sweep complete");
         }
         resumed
     }
@@ -24616,9 +24788,12 @@ impl Services {
         }
         let send_result = match self.agent_manager() {
             Some(manager) => {
+                let interrupt_priority = interrupted.reason.as_deref()
+                    == Some(crate::agent_session::NODE_RESTART_INTERRUPTED_REASON);
                 let options = match recap {
                     Some(recap) => crate::agent_manager::TurnOptions {
                         reject_on_shutdown: true,
+                        interrupt_priority,
                         prepend_delivery_groups: recap.delivery_groups,
                         prepend_content: Some(recap.text),
                         prepend_image_blocks: recap.image_blocks,
@@ -24629,6 +24804,7 @@ impl Services {
                     },
                     None => crate::agent_manager::TurnOptions {
                         reject_on_shutdown: true,
+                        interrupt_priority,
                         message_metadata: Some(continuation_metadata.clone()),
                         origin: intent_core::MessageOrigin::Automatic,
                         ..crate::agent_manager::TurnOptions::default()
@@ -24667,6 +24843,17 @@ impl Services {
             return Err(e);
         }
 
+        self.feature_remote_launch_port()
+            .clear_node_restart_interrupted(self, agent_id);
+        let was_parked = self.is_node_restart_drain_parked(agent_id);
+        self.unpark_node_restart_drain(agent_id);
+        if was_parked {
+            if let Some(manager) = self.agent_manager() {
+                manager
+                    .try_drain_queue(agent_id.clone(), workspace_id.clone())
+                    .await;
+            }
+        }
         Ok(())
     }
 
@@ -24726,6 +24913,17 @@ impl Services {
             }
         };
         self.invalidate_agent_list_cache(&workspace_id);
+        self.feature_remote_launch_port()
+            .clear_node_restart_interrupted(self, agent_id);
+        let was_parked = self.is_node_restart_drain_parked(agent_id);
+        self.unpark_node_restart_drain(agent_id);
+        if was_parked {
+            if let Some(manager) = self.agent_manager() {
+                manager
+                    .try_drain_queue(agent_id.clone(), workspace_id.clone())
+                    .await;
+            }
+        }
 
         // Rehydrate delegation groups for this workspace (idempotent, best-effort).
         let _ = self.rehydrate_delegation_groups(&workspace_id).await;

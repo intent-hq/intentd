@@ -246,7 +246,11 @@ impl ExecutorLinks {
                     // revocation either sees this connection or fences it.
                     let mut current = self.current.lock().await;
                     match current.get_mut(&credential.id) {
-                        Some(entry) if entry.binding == binding && self.epoch() == epoch => {
+                        Some(entry)
+                            if entry.binding == binding
+                                && self.epoch() == epoch
+                                && self.host.ready() =>
+                        {
                             entry.gits.retain(|g| !g.is_closed());
                             entry.gits.push(closer.clone());
                             self.host.accept(credential, NodeConnection::Git(git));
@@ -301,7 +305,11 @@ impl ExecutorLinks {
                     // revocation either sees this link or fences it.
                     let mut current = self.current.lock().await;
                     match current.get_mut(&credential.id) {
-                        Some(entry) if entry.binding == hello.binding && self.epoch() == epoch => {
+                        Some(entry)
+                            if entry.binding == hello.binding
+                                && self.epoch() == epoch
+                                && self.host.ready() =>
+                        {
                             entry.link = Some(link.clone());
                             self.host.accept(
                                 credential,
@@ -373,7 +381,7 @@ impl ExecutorLinks {
         let node_id = self.host.node_id();
         {
             let mut current = self.current.lock().await;
-            if self.epoch() != epoch {
+            if self.epoch() != epoch || !self.host.ready() {
                 drop(current);
                 reject(socket, codes::UNAVAILABLE).await;
                 return Err(super::unavailable());

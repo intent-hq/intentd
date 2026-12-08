@@ -59,6 +59,7 @@ mod machine_order;
 mod machine_strategy;
 mod machine_transfer;
 mod node_invite;
+mod node_restart;
 mod orchestrator;
 mod orchestrator_switch;
 mod push_on_commit;

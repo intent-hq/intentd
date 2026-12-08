@@ -4571,6 +4571,129 @@ mod home_stops {
         assert_eq!(home.state, intent_core::HomeState::Detached);
     }
 
+    /// If a node restarts abruptly without journaling `Exited` and reconnects
+    /// with `runningAgents: []`, `ReplayComplete` ends any still-live pre-bind
+    /// sink with `node-shutting-down` and records a prior generation so
+    /// enrollment knows the node has already reconnected. Pending node resumes
+    /// also keep `link_wanted()` true so the connector keeps redialing.
+    #[tokio::test]
+    async fn replay_complete_ends_orphaned_sinks_and_pending_resumes_keep_link_wanted() {
+        use intent_core::agent_runtime::AgentRuntime as _;
+        let backend = Backend::new().await;
+        let mut machine = backend.machine().await;
+        let node = backend.expose(&mut machine).await;
+        let repo = tempfile::tempdir().unwrap();
+        workspace_at(&backend, repo.path()).await;
+        node.connect().await.unwrap();
+        let link1 = machine.accept().await;
+        link1.replay_complete(0).await;
+        bound(&node).await;
+
+        let agent_id = AgentId::from("agent-orphan-restart");
+        let runtime = node
+            .launch(super::stop_acks::launch_of(&agent_id))
+            .await
+            .unwrap();
+        let activity = intent_acp::session::ActivityTracker::new();
+        let prompt_task = tokio::spawn({
+            let runtime = runtime.clone();
+            async move {
+                runtime
+                    .prompt("s1", super::text_prompt("work"), &activity)
+                    .await
+            }
+        });
+        // Close link 1 without journaling `Exited` (simulates SIGKILL / crash).
+        link1.link.close();
+
+        // Node restarts and binds link 2 with `running_agents: []`.
+        let link2 = machine.accept().await;
+        let gen2 = link2.hello.binding.generation.0;
+        assert!(gen2 >= 2, "expected second link generation, got {gen2}");
+        link2.replay_complete(0).await;
+
+        let err = tokio::time::timeout(wait(), prompt_task)
+            .await
+            .expect("orphaned prompt ends at ReplayComplete")
+            .unwrap()
+            .expect_err("orphaned prompt fails with node-shutting-down");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("node-agent-not-running: node-shutting-down"),
+            "expected node-shutting-down error, got: {msg}"
+        );
+        let exit_gen = node
+            .take_shutdown_exit_generation(&agent_id)
+            .expect("shutdown exit generation recorded");
+        assert!(
+            exit_gen < gen2,
+            "orphan exit generation ({exit_gen}) must be strictly less than new link generation ({gen2})"
+        );
+
+        // Pending node resumes keep `link_wanted()` true even with 0 live agents.
+        drop(runtime);
+        let feature = backend.services.remote_feature().unwrap();
+        feature.note_pending_node_resume(&machine.id(), &agent_id);
+        assert!(
+            node.link_wanted(),
+            "pending node resume must keep link wanted"
+        );
+        feature.clear_pending_node_resume(&agent_id);
+        node.shutdown();
+    }
+
+    /// A fresh `RemoteNode::launch` attaches its sink before `link_within`
+    /// resolves. When the link binds and sends `ReplayComplete` with
+    /// `runningAgents: []`, the freshly launched runtime must NOT be killed by
+    /// orphan detection.
+    #[tokio::test]
+    async fn fresh_launch_attached_before_link_binds_survives_replay_complete() {
+        let backend = Backend::new().await;
+        let mut machine = backend.machine().await;
+        let node = backend.expose(&mut machine).await;
+        let repo = tempfile::tempdir().unwrap();
+        workspace_at(&backend, repo.path()).await;
+
+        let agent_id = AgentId::from("agent-fresh-cold-launch");
+        let launch_task = tokio::spawn({
+            let node = node.clone();
+            let agent_id = agent_id.clone();
+            async move { node.launch(super::stop_acks::launch_of(&agent_id)).await }
+        });
+
+        let mut link = machine.accept().await;
+        // Send ReplayComplete with `running_agents: []` right as the cold
+        // launch is waiting to send `Launch` on this newly published link.
+        link.replay_complete(0).await;
+
+        let runtime = tokio::time::timeout(wait(), launch_task)
+            .await
+            .expect("cold launch finishes")
+            .unwrap()
+            .expect("cold launch succeeds");
+
+        let launched = link
+            .expect(|frame| match frame {
+                LinkFrame::Launch(cmd) if cmd.agent_id == agent_id => Some(()),
+                _ => None,
+            })
+            .await;
+        assert_eq!(launched, ());
+        // Allow any ReplayComplete processing to settle, then confirm the fresh
+        // launch was not killed as an orphan.
+        link.journal(super::note(1, &agent_id, "alive")).await;
+        link.acked(1).await;
+        assert!(
+            runtime.is_running(),
+            "fresh launch attached before bind must survive ReplayComplete"
+        );
+        assert!(
+            node.take_shutdown_exit_generation(&agent_id).is_none(),
+            "fresh launch must not record a shutdown exit generation"
+        );
+        node.shutdown();
+    }
+
     /// intent-hq/intent#10944: ending remote agents without a `JournalBody::Exited`
     /// record (`processes_lost`, `final_stop`) still notifies `agent_worker_exited`
     /// so `AgentWorkers` entries never leak and permanently block idle updates.

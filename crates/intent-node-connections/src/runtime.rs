@@ -75,6 +75,12 @@ impl RemoteAgentRuntime {
         }
     }
 
+    /// Record the link generation on which `Launch` was sent so reconnect
+    /// orphan detection ignores fresh launches that have not yet been sent.
+    pub(crate) fn mark_launched(&self, generation: u64) {
+        self.sink.mark_launched(generation);
+    }
+
     /// The launch carries the agent's instructions in the provider session.
     pub fn set_session_prompt(&self) {
         self.session_prompt.store(true, Ordering::SeqCst);
@@ -291,6 +297,13 @@ async fn next_refusal(refusals: &mut tokio::sync::watch::Receiver<Option<String>
 
 fn outcome(end: TurnEnd) -> Result<PromptOutcome, AcpError> {
     if let Some(error) = end.error {
+        if error
+            .strip_prefix("node-agent-not-running: ")
+            .unwrap_or(&error)
+            .starts_with(intent_core::node_link::NODE_SHUTTING_DOWN_CODE)
+        {
+            return Err(transport(&error));
+        }
         return Err(AcpError::Rpc(JsonRpcError {
             code: TURN_FAILED_CODE,
             message: error,

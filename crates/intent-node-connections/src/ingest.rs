@@ -67,6 +67,12 @@ impl Ingest {
         self.replaying = false;
     }
 
+    /// Whether the current link is still replaying pre-bind journal records.
+    #[must_use]
+    pub fn is_replaying(&self) -> bool {
+        self.replaying
+    }
+
     /// Classify `seq`, advancing the ingested sequence when it is ingested.
     pub fn accept(&mut self, seq: NodeCounter) -> Step {
         match JournalOrder::classify(self.ingested, seq) {

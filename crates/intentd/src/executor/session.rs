@@ -75,11 +75,15 @@ async fn adopt(
             if journal.use_lease(&lease_id)? {
                 tracing::info!("node: new lease; journal sequence restarted");
             }
-            journal.acknowledge(acked)
+            journal.acknowledge(acked)?;
+            Ok(journal.acked_seq())
         })
         .await;
     match result {
-        Ok(()) => Adopted::Ready,
+        Ok(synced) => {
+            runner.sync_acked(synced);
+            Adopted::Ready
+        }
         Err(error) => Adopted::Refused(error.to_string()),
     }
 }
@@ -189,12 +193,18 @@ async fn apply(
             });
         }
         LinkFrame::Ack { seq } => {
-            if let Err(error) = runner
-                .with_journal(move |journal| journal.acknowledge(seq))
+            match runner
+                .with_journal(move |journal| {
+                    journal.acknowledge(seq)?;
+                    Ok(journal.acked_seq())
+                })
                 .await
             {
-                tracing::warn!(%error, "node: closing link after a bad acknowledgement");
-                return Applied::Close;
+                Ok(synced) => runner.sync_acked(synced),
+                Err(error) => {
+                    tracing::warn!(%error, "node: closing link after a bad acknowledgement");
+                    return Applied::Close;
+                }
             }
         }
         other => {

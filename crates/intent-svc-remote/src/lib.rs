@@ -32,6 +32,7 @@
 //! the model is told about remote placement only while a machine is
 //! exposed to this backend. In node mode no connector ever starts.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -131,6 +132,10 @@ pub struct RemoteFeature {
     /// The second intentd on this computer that gives isolated agents their
     /// own checkout (nodes.md "Local runners").
     pub(crate) local_runner: local_runner::LocalRunner,
+    /// Remote agents interrupted by a node shutdown (`node_restart`), keyed by
+    /// `node_id`: keeps the machine's connector redialing until it reconnects
+    /// and resumes them.
+    pending_node_resumes: Mutex<HashMap<String, HashSet<intent_core::AgentId>>>,
 }
 
 /// [`RemoteFeature::background_tasks`]: how many tasks
@@ -250,6 +255,53 @@ impl RemoteFeature {
         self.connections.0.running(machine_id)
     }
 
+    pub(crate) fn note_pending_node_resume(
+        &self,
+        machine_id: &str,
+        agent_id: &intent_core::AgentId,
+    ) {
+        lock(&self.pending_node_resumes)
+            .entry(machine_id.to_owned())
+            .or_default()
+            .insert(agent_id.clone());
+    }
+
+    pub(crate) fn clear_pending_node_resume(&self, agent_id: &intent_core::AgentId) {
+        let mut map = lock(&self.pending_node_resumes);
+        map.retain(|_, agents| {
+            agents.remove(agent_id);
+            !agents.is_empty()
+        });
+    }
+
+    pub(crate) fn clear_pending_node_resume_on_machine(
+        &self,
+        machine_id: &str,
+        agent_id: &intent_core::AgentId,
+    ) {
+        let mut map = lock(&self.pending_node_resumes);
+        if let Some(agents) = map.get_mut(machine_id) {
+            agents.remove(agent_id);
+            if agents.is_empty() {
+                map.remove(machine_id);
+            }
+        }
+    }
+
+    pub(crate) fn clear_pending_node_resumes_for_machine(&self, machine_id: &str) {
+        lock(&self.pending_node_resumes).remove(machine_id);
+    }
+
+    pub(crate) fn has_pending_node_resumes(&self, machine_id: &str) -> bool {
+        lock(&self.pending_node_resumes)
+            .get(machine_id)
+            .is_some_and(|agents| !agents.is_empty())
+    }
+
+    pub(crate) fn machines_with_pending_node_resumes(&self) -> Vec<String> {
+        lock(&self.pending_node_resumes).keys().cloned().collect()
+    }
+
     /// Every running connector.
     #[must_use]
     pub fn running_nodes(&self) -> Vec<Node> {
@@ -263,6 +315,7 @@ impl RemoteFeature {
     }
 
     pub(crate) fn take_node(&self, machine_id: &str) -> Option<Node> {
+        self.clear_pending_node_resumes_for_machine(machine_id);
         self.connections.0.take(machine_id)
     }
 
@@ -505,13 +558,78 @@ async fn resume_exposed_machines(svc: &Services) -> Vec<String> {
         return Vec::new();
     }
     cloud::spawn_supervisor(svc);
-    let candidates = match machines_with_live_records(svc).await {
+    if let Ok(rows) = svc.store().list_interrupted_agents().await {
+        for row in rows {
+            if row.reason.as_deref()
+                != Some(
+                    intent_services::feature_api::agent_session::NODE_RESTART_INTERRUPTED_REASON,
+                )
+            {
+                continue;
+            }
+            let Ok(session) = svc.store().get_agent_session_summary(&row.agent_id).await else {
+                continue;
+            };
+            if session.retired_at.is_some()
+                || matches!(
+                    session.status,
+                    intent_core::AgentStatus::Deleted | intent_core::AgentStatus::Completed
+                )
+            {
+                continue;
+            }
+            if svc
+                .store()
+                .get_workspace(&row.workspace_id)
+                .await
+                .is_ok_and(|ws| {
+                    ws.is_retired() || ws.status == intent_core::WorkspaceStatus::Archived
+                })
+            {
+                continue;
+            }
+            let node_id = intent_core::remote_launch::RemotePlacementView::from_metadata(
+                session.metadata.as_ref(),
+            )
+            .map(|view| view.node_id);
+            let node_id = match node_id {
+                Some(node) => Some(node),
+                None => svc
+                    .store()
+                    .get_remote_agent(&row.agent_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|record| record.node_id),
+            };
+            if let Some(node_id) = node_id {
+                svc.park_node_restart_drain(&row.agent_id);
+                feature.note_pending_node_resume(&node_id, &row.agent_id);
+            }
+        }
+    }
+    let mut candidates = match machines_with_live_records(svc).await {
         Ok(candidates) => candidates,
         Err(error) => {
             tracing::warn!(%error, "remote machines: could not read the recorded agents at start");
             return Vec::new();
         }
     };
+    for machine_id in feature.machines_with_pending_node_resumes() {
+        if candidates.contains(&machine_id) {
+            continue;
+        }
+        match svc.store().get_exposed_machine(&machine_id).await {
+            Ok(Some(row))
+                if !row.cloud.as_ref().is_some_and(|cloud| {
+                    cloud.state != intent_core::machines::CloudSandboxState::Running
+                }) =>
+            {
+                candidates.push(machine_id);
+            }
+            _ => {}
+        }
+    }
     let mut started = Vec::new();
     for machine_id in candidates {
         match feature.node(svc, &machine_id).await {
@@ -546,6 +664,8 @@ async fn resume_exposed_machines(svc: &Services) -> Vec<String> {
                             tracing::info!(%error, "remote machine: a home's machine is not reachable yet");
                         }
                     });
+                } else if feature.has_pending_node_resumes(&machine_id) {
+                    node.wake();
                 }
                 started.push(machine_id);
             }
