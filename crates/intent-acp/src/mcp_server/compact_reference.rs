@@ -133,11 +133,11 @@ fn hot_line(path: &str, condensed: &str) -> String {
 }
 
 /// The placement options `agent.delegate` takes that its frozen shared
-/// line leaves out. Only the `ws.help` page (and so the usage line an
-/// argument error appends) lists them; the hot set keeps its bytes.
+/// line leaves out. Only the `ws.help` page and the usage line an argument
+/// error appends list them; the hot set keeps its bytes.
 const DELEGATE_PLACEMENT: (&str, &str) = ("behaviorPrompt?", ", placement?, isolated?");
 
-fn with_delegate_placement(line: &str) -> String {
+pub(crate) fn with_delegate_placement(line: &str) -> String {
     let (after, options) = DELEGATE_PLACEMENT;
     if line.contains("placement?") {
         return line.to_owned();

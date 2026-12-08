@@ -262,3 +262,79 @@ async fn a_sandbox_agents_sub_agents_share_its_sandbox_or_start_their_own() {
         .await;
     }
 }
+
+/// A local parent's isolated sub-agent on a new sandbox starts from the
+/// parent's work as it was when the sub-agent was created, not when its
+/// sandbox came up: an edit the parent makes right after the create stays
+/// out (the intent1 re-test saw a later commit and stash leak in).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_parents_cloud_child_starts_from_its_work_at_create() {
+    let fixture = format!(
+        "{}/tests/fixtures/node-test-agent.mjs",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    // A local mock reaches `ws.*` only through `session/new`'s
+    // `mcpServers`, which it gets with this flag.
+    let Some(mut backend) = CloudBackend::start(
+        "itd-e2b-copy-",
+        &[
+            ("MOCK_AGENT_SCRIPT_PATH", fixture.as_str()),
+            ("MOCK_AGENT_SESSION_MCP", "1"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let ws_id = backend.ws_id.clone();
+    let keyed_ref = backend.keyed_ref.clone();
+    let mut events = connect(backend.port, backend.cfg.clone()).await;
+    ok(
+        &mut events,
+        5,
+        "events.subscribe",
+        json!({ "eventTypes": ["agent:*"], "workspaceId": ws_id }),
+    )
+    .await;
+    let parent = ok(
+        &mut backend.rpc_ws,
+        10,
+        "agent.create",
+        json!({ "workspaceId": ws_id, "name": "Local parent", "model": "default", "provider": "mock" }),
+    )
+    .await;
+    let parent_id = parent["agent"]["id"].as_str().unwrap().to_owned();
+    assert!(parent["agent"]["nodeId"].is_null(), "{parent}");
+
+    let child_prompt = r#"wsapi const p = await ws.file.read("parent.txt"); return JSON.stringify({ marker: "child-1", p });"#;
+    let code = format!(
+        r#"wsapi await ws.file.write("parent.txt", "at create"); const c = await ws.agent.create("Cloud child", {child_prompt:?}, {{ provider: {keyed_ref:?}, model: "default", isolated: true, placement: {{ target: "e2b" }} }}); await ws.file.write("parent.txt", "after create"); return JSON.stringify({{ marker: "parent-1", c }});"#
+    );
+    let reply = wsapi_turn(
+        &mut backend.rpc_ws,
+        &mut events,
+        (&ws_id, &parent_id),
+        &code,
+        "parent-1",
+        40,
+    )
+    .await;
+    let made = wsapi_value(&reply);
+    assert!(
+        made["c"]
+            .to_string()
+            .contains("saved when the agent was created"),
+        "the notice says the copy is taken at create: {made}"
+    );
+
+    let child_id = agent_named(&mut backend.rpc_ws, &ws_id, "Cloud child", 100).await;
+    let seen = reply_containing(&mut backend.rpc_ws, (&ws_id, &child_id), "child-1", 200).await;
+    assert!(
+        seen.contains("at create"),
+        "starts from the parent's work at create: {seen}"
+    );
+    assert!(
+        !seen.contains("after create"),
+        "the parent's later edit stays out: {seen}"
+    );
+}

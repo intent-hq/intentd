@@ -1,0 +1,108 @@
+//! A starting local runner's quick report, filled from this daemon's own
+//! model catalog until the runner's full report is in.
+
+use intent_core::machines::{ExposedMachine, RemoteMachineState};
+use intent_core::node_link::{ProviderCapability, ProviderStatus};
+use intent_services::feature_api::model_catalog::source_for;
+
+use super::*;
+use crate::local_runner::seed_from_own_catalog;
+
+const RUNNER: &str = "runner-1";
+
+/// The runner's row with one `codex` entry, models `stale` or listed.
+async fn runner_row(backend: &Backend, stale: bool) {
+    let mut caps = capabilities(0);
+    caps.providers = vec![ProviderCapability {
+        id: "codex".into(),
+        visible: true,
+        status: ProviderStatus::Unknown,
+        models: if stale {
+            Vec::new()
+        } else {
+            vec!["gpt-9".into()]
+        },
+        model_labels: std::collections::BTreeMap::new(),
+        models_stale: stale,
+    }];
+    let row = ExposedMachine {
+        id: RUNNER.into(),
+        name: "This computer (isolated)".into(),
+        hosts: vec!["127.0.0.1".into()],
+        port: 7443,
+        tc_address: None,
+        fingerprint: "cd".repeat(32),
+        credential_id: ExecutorCredentialId::new(),
+        platform: Some(caps.platform),
+        observed_at: Some(caps.observed_at.clone()),
+        capabilities: Some(caps),
+        state: RemoteMachineState::Unreachable,
+        added_at: intent_core::now_iso(),
+        last_connected_at: None,
+        node_protocol: Some(16),
+        cloud: None,
+    };
+    backend
+        .store()
+        .save_exposed_machine(&row)
+        .await
+        .expect("saved");
+}
+
+fn own_catalog(backend: &Backend, models: &[&str]) {
+    let source = source_for("codex").expect("codex has a model source");
+    backend.services.models_catalog_for_test().store_for_test(
+        "codex",
+        &(source.version_key)(),
+        models
+            .iter()
+            .map(|id| json!({ "id": id, "provider": "codex" }))
+            .collect(),
+    );
+}
+
+async fn runner_models(backend: &Backend) -> Vec<String> {
+    let row = backend
+        .store()
+        .get_exposed_machine(RUNNER)
+        .await
+        .unwrap()
+        .unwrap();
+    row.capabilities.unwrap().providers[0].models.clone()
+}
+
+#[tokio::test]
+async fn a_model_this_daemon_lists_is_listed_on_the_starting_runner() {
+    let backend = Backend::new().await;
+    runner_row(&backend, true).await;
+    own_catalog(&backend, &["gemini-4-neon", "gpt-9"]);
+
+    assert!(seed_from_own_catalog(&backend.services, RUNNER, "codex", Some("gemini-4-neon")).await);
+    assert_eq!(runner_models(&backend).await, ["gemini-4-neon"]);
+}
+
+#[tokio::test]
+async fn the_row_is_kept_when_the_own_catalog_cannot_answer() {
+    let backend = Backend::new().await;
+    runner_row(&backend, true).await;
+    own_catalog(&backend, &["gpt-9"]);
+
+    // A model this daemon does not list, or no model asked for.
+    assert!(!seed_from_own_catalog(&backend.services, RUNNER, "codex", Some("unknown-1")).await);
+    assert!(!seed_from_own_catalog(&backend.services, RUNNER, "codex", None).await);
+    // A provider the runner does not offer (switched off there).
+    assert!(!seed_from_own_catalog(&backend.services, RUNNER, "claude-code", Some("gpt-9")).await);
+    assert!(runner_models(&backend).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_full_report_answers_for_itself() {
+    let backend = Backend::new().await;
+    runner_row(&backend, false).await;
+    own_catalog(&backend, &["gemini-4-neon"]);
+
+    assert!(
+        !seed_from_own_catalog(&backend.services, RUNNER, "codex", Some("gemini-4-neon")).await
+    );
+    assert_eq!(runner_models(&backend).await, ["gpt-9"]);
+}

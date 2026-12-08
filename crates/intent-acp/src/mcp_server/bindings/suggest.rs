@@ -487,6 +487,10 @@ pub(crate) fn with_signature(
         .into_iter()
         .find(|e| e.name == name)
     {
+        Some(e) if method == "agent.delegate" => format!(
+            "{err}\nUsage: {}",
+            crate::mcp_server::compact_reference::with_delegate_placement(&e.line)
+        ),
         Some(e) => format!("{err}\nUsage: {}", e.line),
         None => err,
     }
@@ -518,6 +522,20 @@ mod tests {
             closest("frobnicateEverything", &["commit", "listRoots"]),
             None
         );
+    }
+
+    /// The intent1 re-test: an argument error on `ws.agent.delegate`
+    /// printed a usage line without the placement options.
+    #[test]
+    fn the_delegate_usage_line_lists_its_placement_options() {
+        let usage = with_signature(
+            false,
+            &AgentFeaturesSettings::default(),
+            false,
+            "agent.delegate",
+            "invalid params: `isolated` must be a boolean".into(),
+        );
+        assert!(usage.contains("placement?, isolated?"), "{usage}");
     }
 
     #[test]

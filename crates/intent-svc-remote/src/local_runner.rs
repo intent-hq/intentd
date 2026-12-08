@@ -424,7 +424,7 @@ async fn await_report(
     ) {
         return false;
     }
-    if reported().await {
+    if reported().await || seed_from_own_catalog(svc, node_id, provider, model).await {
         return true;
     }
     let _ = tokio::time::timeout_at(deadline, node.refresh_capabilities()).await;
@@ -443,6 +443,62 @@ async fn await_report(
         // pushes it; nothing signals it here.
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// Until the runner's first full report, list `model` of `provider` on its
+/// row when this daemon's own catalog lists it: the runner runs on this
+/// computer, with its home and provider CLIs, so it offers the same models,
+/// and a provider whose model listing outlasts a create's budget still
+/// places there. Cache-only: no provider starts. Whether the row lists it
+/// now. A report recorded meanwhile (a full one) is kept as it is.
+pub(crate) async fn seed_from_own_catalog(
+    svc: &Services,
+    node_id: &str,
+    provider: &str,
+    model: Option<&str>,
+) -> bool {
+    let Some(model) = model else {
+        return false;
+    };
+    if svc.cached_models().cached_catalog_claims(provider, model) != Some(true) {
+        return false;
+    }
+    let read = || async {
+        svc.store()
+            .get_exposed_machine(node_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| row.capabilities)
+    };
+    let Some(mut report) = read().await else {
+        return false;
+    };
+    let observed = report.observed_at.clone();
+    let Some(listed) = report
+        .providers
+        .iter_mut()
+        .find(|listed| listed.id == provider && listed.models_stale)
+    else {
+        return false;
+    };
+    if !listed
+        .models
+        .iter()
+        .any(|id| intent_core::machine_selection::model_listed(id, model))
+    {
+        listed.models.push(model.to_owned());
+    }
+    if read()
+        .await
+        .is_none_or(|current| current.observed_at != observed)
+    {
+        return false;
+    }
+    svc.store()
+        .record_exposed_machine_capabilities(node_id, &report)
+        .await
+        .unwrap_or(false)
 }
 
 /// Whether `report` says what the runner offers of `provider`: with no

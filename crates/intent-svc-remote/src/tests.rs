@@ -44,6 +44,7 @@ use crate::RemoteServicesExt as _;
 mod cloud;
 mod forge_token;
 mod launch;
+mod local_runner;
 mod methods;
 #[cfg(unix)]
 mod resume_dial;
