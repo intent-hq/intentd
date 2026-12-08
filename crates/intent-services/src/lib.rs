@@ -367,6 +367,7 @@ mod waiting_reasons;
 mod workspace_branch;
 mod workspace_check_cadence;
 mod workspace_status;
+pub use delivery_tasks::{ShutdownStepBudget, StoreWritersShutdownReport};
 pub mod workspace_vocabulary;
 
 #[cfg(test)]
@@ -8511,6 +8512,214 @@ impl Services {
         // Finite parents (including those awaiting group acknowledgements)
         // must settle before the ordered persistence lane closes admission.
         self.shutdown_group_persistence().await;
+    }
+
+    /// Shut down every store writer in the same order as
+    /// [`Self::shutdown_store_writers`], giving each step its own budget inside
+    /// `total_budget`. If a step times out, any stuck tasks in that step are
+    /// aborted and joined, the overrun is logged, and the remaining steps still
+    /// run to completion.
+    pub async fn shutdown_store_writers_with_budget(
+        &self,
+        total_budget: std::time::Duration,
+    ) -> StoreWritersShutdownReport {
+        const TOTAL_STEPS: usize = 11;
+        let budget = ShutdownStepBudget::new(total_budget, TOTAL_STEPS);
+        let mut report = StoreWritersShutdownReport::default();
+
+        let step_budget = budget.next_step(11);
+        let aborted = self
+            .provider_preparation
+            .shutdown_with_budget(step_budget)
+            .await;
+        if aborted > 0 {
+            tracing::warn!(
+                step = "provider_preparation",
+                aborted,
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; aborted stuck tasks and continuing"
+            );
+            report.timed_out_steps.push("provider_preparation");
+            report.aborted_tasks += aborted;
+        }
+
+        let step_budget = budget.next_step(10);
+        self.begin_settings_shutdown();
+        let aborted = self
+            .settings_tasks
+            .drain_finite_with_budget(step_budget)
+            .await;
+        if aborted > 0 {
+            tracing::warn!(
+                step = "settings_tasks",
+                aborted,
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; aborted stuck tasks and continuing"
+            );
+            report.timed_out_steps.push("settings_tasks");
+            report.aborted_tasks += aborted;
+        }
+
+        let step_budget = budget.next_step(9);
+        let aborted = self
+            .pending_delete_tasks
+            .shutdown_with_budget(step_budget)
+            .await;
+        if aborted > 0 {
+            tracing::warn!(
+                step = "pending_delete_tasks",
+                aborted,
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; aborted stuck tasks and continuing"
+            );
+            report.timed_out_steps.push("pending_delete_tasks");
+            report.aborted_tasks += aborted;
+        }
+
+        let step_budget = budget.next_step(8);
+        if tokio::time::timeout(step_budget, async {
+            self.github_auth_flow.lock().await.take();
+        })
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                step = "github_auth_flow",
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; continuing"
+            );
+            report.timed_out_steps.push("github_auth_flow");
+        }
+
+        let step_budget = budget.next_step(7);
+        if tokio::time::timeout(step_budget, self.provider_auth_flow.shutdown())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                step = "provider_auth_flow",
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; continuing"
+            );
+            report.timed_out_steps.push("provider_auth_flow");
+        }
+
+        let step_budget = budget.next_step(6);
+        if tokio::time::timeout(step_budget, async {
+            let mut gitlab = self.gitlab_auth.lock().await;
+            gitlab.starting = None;
+            gitlab.flow = None;
+        })
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                step = "gitlab_auth",
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; continuing"
+            );
+            report.timed_out_steps.push("gitlab_auth");
+        }
+
+        let step_budget = budget.next_step(5);
+        if tokio::time::timeout(step_budget, self.shutdown_collaboration_flows())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                step = "collaboration_flows",
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; continuing"
+            );
+            report.timed_out_steps.push("collaboration_flows");
+        }
+
+        let step_budget = budget.next_step(4);
+        let aborted = self.store_tasks.drain_finite_with_budget(step_budget).await;
+        if aborted > 0 {
+            tracing::warn!(
+                step = "store_tasks",
+                aborted,
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; aborted stuck tasks and continuing"
+            );
+            report.timed_out_steps.push("store_tasks");
+            report.aborted_tasks += aborted;
+        }
+
+        let step_budget = budget.next_step(3);
+        let aborted = self
+            .secrets
+            .shutdown_mutations_with_budget(step_budget)
+            .await;
+        if aborted > 0 {
+            tracing::warn!(
+                step = "secrets_mutations",
+                aborted,
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; aborted stuck tasks and continuing"
+            );
+            report.timed_out_steps.push("secrets_mutations");
+            report.aborted_tasks += aborted;
+        }
+
+        let step_budget = budget.next_step(2);
+        let aborted = self
+            .terminal_tasks
+            .drain_finite_with_budget(step_budget)
+            .await;
+        if aborted > 0 {
+            tracing::warn!(
+                step = "terminal_tasks",
+                aborted,
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; aborted stuck tasks and continuing"
+            );
+            report.timed_out_steps.push("terminal_tasks");
+            report.aborted_tasks += aborted;
+        }
+
+        let step_budget = budget.next_step(1);
+        if self
+            .shutdown_group_persistence_with_budget(step_budget)
+            .await
+        {
+            tracing::warn!(
+                step = "group_persistence",
+                budget_ms = step_budget.as_millis(),
+                "store writer shutdown step timed out; aborted worker and continuing"
+            );
+            report.timed_out_steps.push("group_persistence");
+            report.aborted_tasks += 1;
+        }
+
+        report
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn spawn_store_task_for_test(
+        &self,
+        future: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        self.store_tasks.spawn_draining(future)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn store_tasks_closed(&self) -> bool {
+        self.store_tasks.is_closed()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn secret_mutations_closed(&self) -> bool {
+        self.secrets.mutations_closed()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn terminal_tasks_closed(&self) -> bool {
+        self.terminal_tasks.is_closed()
     }
 
     /// Stop and drain automatic delivery work without retiring its durable

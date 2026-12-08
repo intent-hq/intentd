@@ -570,6 +570,18 @@ impl AsyncSecretStore {
         self.mutation_tasks.drain_finite().await;
     }
 
+    pub(crate) async fn shutdown_mutations_with_budget(
+        &self,
+        budget: std::time::Duration,
+    ) -> usize {
+        self.mutation_tasks.drain_finite_with_budget(budget).await
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn mutations_closed(&self) -> bool {
+        self.mutation_tasks.is_closed()
+    }
+
     fn acknowledge(&self, record: &SecretMutation) {
         // Only the originating operation may retire a finalized receipt.
         debug_assert_eq!(record.owner, self.mutation_owner);

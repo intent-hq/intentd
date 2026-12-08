@@ -124,6 +124,33 @@ impl GroupPersistLane {
         }
         worker.take();
     }
+
+    async fn shutdown_with_budget(&self, budget: std::time::Duration) -> bool {
+        self.sender.lock().unwrap().take();
+        let mut worker = self.worker.lock().await;
+        let Some(handle) = worker.as_mut() else {
+            return false;
+        };
+        if let Ok(result) = tokio::time::timeout(budget, &mut *handle).await {
+            if let Err(error) = result {
+                tracing::error!(%error, "delegation_group persistence worker failed");
+            }
+            worker.take();
+            return false;
+        }
+        handle.abort();
+        let _ = (&mut *handle).await;
+        worker.take();
+        true
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn is_closed(&self) -> bool {
+        self.sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+    }
 }
 
 /// The lane worker: drains ops strictly in enqueue order, one at a time.
@@ -1675,6 +1702,21 @@ impl Services {
     pub async fn shutdown_group_persistence(&self) {
         // Initialize even an unused lane so later calls cannot reopen admission.
         self.group_persist_lane().shutdown().await;
+    }
+
+    pub(crate) async fn shutdown_group_persistence_with_budget(
+        &self,
+        budget: std::time::Duration,
+    ) -> bool {
+        // Initialize even an unused lane so later calls cannot reopen admission.
+        self.group_persist_lane().shutdown_with_budget(budget).await
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn group_persistence_closed(&self) -> bool {
+        self.group_persist_lane
+            .get()
+            .is_some_and(GroupPersistLane::is_closed)
     }
 
     /// Fire-and-forget lane enqueue; a closed lane is logged.

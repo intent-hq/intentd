@@ -171,6 +171,10 @@ impl Preparation {
     pub(crate) async fn shutdown(&self) {
         self.tasks.shutdown().await;
     }
+
+    pub(crate) async fn shutdown_with_budget(&self, budget: Duration) -> usize {
+        self.tasks.shutdown_with_budget(budget).await
+    }
 }
 
 fn eligible(provider: &ProviderConfig, settings: &SettingsFile) -> bool {
