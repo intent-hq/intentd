@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.383] - 2026-12-08
+
+### 🚀 Features
+
+- Run PR monitors as keyed jobs ([#4247](https://github.com/intent-hq/intentd/pull/4247))
+
+### 🐛 Bug Fixes
+
+- *(agents)* Stamp steer submission correlation and emit queue:processing before agent:message ([#4249](https://github.com/intent-hq/intentd/pull/4249))
+
+
 ## [0.11.382] - 2026-12-08
 
 ### 📚 Documentation
