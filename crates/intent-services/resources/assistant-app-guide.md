@@ -605,11 +605,15 @@ Manager starts a top-level Developer to implement it (this uses **Top-level agen
 spawning & retirement**, on by default). Maintainer keeps a steady
 pipeline of small maintenance PRs (bugs and issues, dependency and security alerts,
 CI failures and flaky tests), each reviewed and green; it never merges without the
-user's explicit permission. A new harness version
+user's explicit permission. PR Reviewer ends each review with a GitHub review: it
+approves when it finds no high-severity issues, requests changes when it finds one, and
+otherwise comments. It comments instead of approving when asked for comments only or when
+GitHub refuses self-approval. An approval is not merge permission; older versions may only
+comment. A new harness version
 applies to new sessions; existing sessions keep their captured behavior, and
 custom specialist instructions can override the defaults.
 
-<!-- Sources: packages/intentd/crates/intent-services/resources/specialists/{v3.8,v3.9,v3.10,v3.15}/; packages/intentd/crates/intent-services/src/{specialists.rs,harness/v3_8.rs,harness/v3_9.rs,harness/v3_10.rs,harness/v3_12.rs,harness/v3_15.rs}. -->
+<!-- Sources: packages/intentd/crates/intent-services/resources/specialists/{v3.8,v3.9,v3.10,v3.15,v3.23}/; packages/intentd/crates/intent-services/src/{specialists.rs,harness/v3_8.rs,harness/v3_9.rs,harness/v3_10.rs,harness/v3_12.rs,harness/v3_15.rs,harness/v3_23.rs}. -->
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/agent-feature-definitions.ts; src/lib/components/chat/secrets/SecretRequestCards.svelte; src/routes/(app)/settings/+page.svelte (Agent defaults Advanced disclosure). Daemon: packages/intentd/crates/intent-acp/src/mcp_server/bindings/secret.rs. -->
 
