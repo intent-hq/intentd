@@ -896,6 +896,57 @@ async fn a_late_steer_cleanup_keeps_a_relaunched_agents_route() {
     assert!(!mgr.services.agent_steer().steerable(&id));
 }
 
+/// Review of intentd#4232: the old clean-up clears its route, the
+/// relaunch reports a new one, then the old clean-up publishes. The last
+/// `steerable` event still says `true`, as the route does.
+#[tokio::test]
+async fn a_stale_steer_publication_never_hides_a_relaunched_route() {
+    let ws = WorkspaceId::from("ws-remote-steer-publish");
+    let id = AgentId::from("agent-remote-steer-publish");
+    let fake = FakeRuntime::new();
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
+    mgr.ensure_started(&id, &ws).await.unwrap();
+    mgr.services.remote_agent_steering(&id, true).await;
+    let old = mgr.services.agent_steer().generation(&id).unwrap();
+    let mut sub = mgr
+        .services
+        .event_bus
+        .as_ref()
+        .unwrap()
+        .subscribe(crate::events::SubscriptionFilter::default());
+    // The old clean-up's clear, then the relaunch's report, then the old
+    // clean-up's delayed publication.
+    assert!(mgr.services.agent_steer().clear(&id, old));
+    mgr.services.remote_agent_steering(&id, true).await;
+    mgr.services.publish_steerable_changed(&ws, &id).await;
+
+    let mut last = None;
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(200)),
+        sub.recv(),
+    )
+    .await
+    {
+        for ev in batch {
+            if ev.event_type == intent_core::events::AGENT_UPDATED
+                && ev.data.get("steerable").is_some()
+            {
+                last = Some(ev.data["steerable"].clone());
+            }
+        }
+    }
+    assert_eq!(
+        last,
+        Some(serde_json::json!(true)),
+        "the last steerable event matches the live route"
+    );
+    assert!(mgr.services.agent_steer().steerable(&id));
+}
+
 /// With no node to run it, a placed agent's turn fails; it never falls
 /// back to a local process.
 #[tokio::test]

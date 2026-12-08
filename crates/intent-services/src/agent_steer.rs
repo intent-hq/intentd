@@ -63,6 +63,9 @@ pub(crate) struct AgentSteer {
     /// The split-request channel of each open prompt turn: (token, sender).
     splits: Mutex<HashMap<AgentId, (u64, mpsc::UnboundedSender<SplitRequest>)>>,
     next_generation: AtomicU64,
+    /// Serializes `steerable` publications, so the last one sent always
+    /// carries the route state at its send time.
+    publish: tokio::sync::Mutex<()>,
 }
 
 /// The background tasks attributed to a steer.
@@ -332,7 +335,7 @@ impl Drop for SteerLease {
         // Daemon work: the provider process stopped, no request caused it.
         intent_core::spawn_daemon(async move {
             services
-                .publish_steerable_changed(&workspace_id, &agent_id, false)
+                .publish_steerable_changed(&workspace_id, &agent_id)
                 .await;
         });
     }
@@ -392,13 +395,18 @@ impl crate::Services {
         self.agent_steer.holds_turn(agent_id, running)
     }
 
-    /// `agent:updated { agentId, steerable }` (PROTOCOL §6, agent steer).
+    /// Publish the agent's current `steerable` value as `agent:updated`.
+    /// The value is read from the registry under the publication lock, never
+    /// passed in: a stale clean-up that runs after a newer route was
+    /// installed then publishes `true`, and no older value can follow a
+    /// newer one.
     pub(crate) async fn publish_steerable_changed(
         &self,
         workspace_id: &WorkspaceId,
         agent_id: &AgentId,
-        steerable: bool,
     ) {
+        let _ordered = self.agent_steer.publish.lock().await;
+        let steerable = self.agent_steer.steerable(agent_id);
         self.invalidate_agent_list_cache(workspace_id);
         self.publish_agent_mutation_event(
             workspace_id,

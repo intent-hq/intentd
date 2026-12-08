@@ -127,7 +127,7 @@ impl AgentManager {
         drop(displaced);
         if changed {
             self.services
-                .publish_steerable_changed(workspace_id, agent_id, method.is_some())
+                .publish_steerable_changed(workspace_id, agent_id)
                 .await;
         }
     }
@@ -163,7 +163,7 @@ impl AgentManager {
         drop(displaced);
         if changed {
             self.services
-                .publish_steerable_changed(workspace_id, agent_id, supported)
+                .publish_steerable_changed(workspace_id, agent_id)
                 .await;
         }
     }

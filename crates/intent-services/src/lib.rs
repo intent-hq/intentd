@@ -16961,7 +16961,7 @@ impl Services {
                 return;
             };
             services
-                .publish_steerable_changed(&session.workspace_id, &agent_id, false)
+                .publish_steerable_changed(&session.workspace_id, &agent_id)
                 .await;
         }
     }
