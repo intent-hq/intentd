@@ -661,20 +661,19 @@ impl NodeGitAccess for HeadGitAccess {
                 {
                     return Err(denied());
                 }
-                // A deleted workspace's refs are gone, and a revived workspace's
-                // agents have restarted from its fresh checkout: accept the
-                // machine's late final push into a disposable sink so it cleans
-                // up its old checkout without recreating orphaned or stale refs.
+                // A deleted workspace's refs are gone, and a revived workspace
+                // atomically clears `repo_path` on pending `WorkspaceRetired`
+                // final stops so late pushes land in a disposable sink without
+                // recreating stale refs — while a pre-retire drain or still-retired
+                // workspace keeps its real `repo_path` and preserves remote work.
                 let discard = match stop.reason {
                     FinalStopReason::WorkspaceDeleted => true,
-                    FinalStopReason::WorkspaceRetired => {
-                        match self.shared.store.get_workspace(&stop.workspace_id).await {
-                            Ok(workspace) => !workspace.is_retired(),
-                            Err(Error::NotFound(_)) => true,
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    _ => false,
+                    FinalStopReason::WorkspaceRetired if stop.repo_path.is_empty() => true,
+                    _ => match self.shared.store.get_workspace(&stop.workspace_id).await {
+                        Ok(workspace) => workspace.status == intent_core::WorkspaceStatus::Deleted,
+                        Err(Error::NotFound(_)) => true,
+                        Err(error) => return Err(error),
+                    },
                 };
                 if discard {
                     return new_sink();

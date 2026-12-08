@@ -20358,27 +20358,36 @@ impl Services {
                         }
                     }
                 }
-                if recreated.is_none() {
-                    if let Some(repo_dir) = repo_for_ref_cleanup.filter(|p| p.exists()) {
-                        let ws_id = id_bg.0.clone();
-                        let repo = repo_dir.clone();
-                        worktree_locks_bg
-                            .with_lock(&repo_dir, move || async move {
-                                let ws_id_for_log = ws_id.clone();
-                                let res = tokio::task::spawn_blocking(move || {
-                                    intent_git::node_git::delete_workspace_refs(&repo, &ws_id)
-                                })
-                                .await;
-                                if let Ok(Err(error)) = res {
-                                    tracing::debug!(
-                                        workspace = %ws_id_for_log,
-                                        error = %error,
-                                        "workspace.delete: could not prune workspace remote refs"
-                                    );
-                                }
+                if let Some(repo_dir) = repo_for_ref_cleanup.filter(|p| p.exists()) {
+                    let ws_id = id_bg.clone();
+                    let repo = repo_dir.clone();
+                    let store_for_refs = store_bg.clone();
+                    worktree_locks_bg
+                        .with_lock(&repo_dir, move || async move {
+                            // Re-check under the repo lock right before pruning:
+                            // fail closed on DB errors and never wipe refs if a
+                            // same-slug workspace was recreated during trash removal.
+                            if !matches!(
+                                store_for_refs.get_workspace(&ws_id).await,
+                                Err(Error::NotFound(_))
+                            ) {
+                                return;
+                            }
+                            let ws_id_str = ws_id.0.clone();
+                            let ws_id_for_log = ws_id.0;
+                            let res = tokio::task::spawn_blocking(move || {
+                                intent_git::node_git::delete_workspace_refs(&repo, &ws_id_str)
                             })
                             .await;
-                    }
+                            if let Ok(Err(error)) = res {
+                                tracing::debug!(
+                                    workspace = %ws_id_for_log,
+                                    error = %error,
+                                    "workspace.delete: could not prune workspace remote refs"
+                                );
+                            }
+                        })
+                        .await;
                 }
                 // Final sweep of the daemon-owned workspace directory
                 // (`<parent>/<id>/`). The worktree cleanup's best-effort

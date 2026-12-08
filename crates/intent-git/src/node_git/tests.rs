@@ -1656,14 +1656,51 @@ fn delete_workspace_refs_prunes_superproject_and_submodules_only_for_that_worksp
     commit_file(repo_dir.path(), "a.txt", "one\n");
     let head = git(repo_dir.path(), &["rev-parse", "HEAD"]);
 
-    // Seed a submodule git dir under .git/modules/sub.
+    // Seed real bare-style submodule git dirs under .git/modules/sub and nested
+    // .git/modules/sub/modules/deep (matching git's actual module layout).
     let sub_git = repo_dir.path().join(".git/modules/sub");
     std::fs::create_dir_all(&sub_git).unwrap();
-    git(&sub_git, &["init", "-b", "main"]);
-    git(&sub_git, &["config", "user.name", "Test"]);
-    git(&sub_git, &["config", "user.email", "test@example.com"]);
-    commit_file(&sub_git, "s.txt", "sub\n");
-    let sub_head = git(&sub_git, &["rev-parse", "HEAD"]);
+    git(&sub_git, &["init", "--bare", "-b", "main"]);
+    let sub_src = init_repo("del-ws-sub-src");
+    commit_file(sub_src.path(), "s.txt", "sub\n");
+    let sub_head = git(sub_src.path(), &["rev-parse", "HEAD"]);
+    git(
+        sub_src.path(),
+        &["push", sub_git.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+
+    let deep_git = sub_git.join("modules/deep");
+    std::fs::create_dir_all(&deep_git).unwrap();
+    git(&deep_git, &["init", "--bare", "-b", "main"]);
+    git(
+        sub_src.path(),
+        &["push", deep_git.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+
+    // An external bare repo linked via a symlink under .git/modules must NEVER
+    // be traversed or modified.
+    let outside = tempfile::tempdir().unwrap();
+    let outside_git = outside.path().join("outside.git");
+    std::fs::create_dir_all(&outside_git).unwrap();
+    git(&outside_git, &["init", "--bare", "-b", "main"]);
+    git(
+        sub_src.path(),
+        &[
+            "push",
+            outside_git.to_str().unwrap(),
+            "HEAD:refs/heads/main",
+        ],
+    );
+    git(
+        &outside_git,
+        &[
+            "update-ref",
+            "refs/intent/ws/ws-del/agents/a1/head",
+            &sub_head,
+        ],
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_git, repo_dir.path().join(".git/modules/escaped")).unwrap();
 
     for r in [
         "refs/intent/ws/ws-del/agents/a1/base",
@@ -1681,10 +1718,11 @@ fn delete_workspace_refs_prunes_superproject_and_submodules_only_for_that_worksp
         "refs/intent/ws/ws-keep/agents/a1/head",
     ] {
         git(&sub_git, &["update-ref", r, &sub_head]);
+        git(&deep_git, &["update-ref", r, &sub_head]);
     }
 
     let deleted = delete_workspace_refs(repo_dir.path(), "ws-del").unwrap();
-    assert_eq!(deleted, 7);
+    assert_eq!(deleted, 9);
     for r in [
         "refs/intent/ws/ws-del/agents/a1/base",
         "refs/intent/ws/ws-del/agents/a1/head",
@@ -1699,17 +1737,24 @@ fn delete_workspace_refs_prunes_superproject_and_submodules_only_for_that_worksp
         Some(head.clone()),
         "other workspace refs stay"
     );
+    for module_git in [&sub_git, &deep_git] {
+        assert_eq!(
+            try_ref(module_git, "refs/intent/ws/ws-del/agents/a1/base"),
+            None
+        );
+        assert_eq!(
+            try_ref(module_git, "refs/intent/ws/ws-del/agents/a1/head"),
+            None
+        );
+        assert_eq!(
+            try_ref(module_git, "refs/intent/ws/ws-keep/agents/a1/head"),
+            Some(sub_head.clone())
+        );
+    }
     assert_eq!(
-        try_ref(&sub_git, "refs/intent/ws/ws-del/agents/a1/base"),
-        None
-    );
-    assert_eq!(
-        try_ref(&sub_git, "refs/intent/ws/ws-del/agents/a1/head"),
-        None
-    );
-    assert_eq!(
-        try_ref(&sub_git, "refs/intent/ws/ws-keep/agents/a1/head"),
-        Some(sub_head)
+        try_ref(&outside_git, "refs/intent/ws/ws-del/agents/a1/head"),
+        Some(sub_head),
+        "symlinked modules/ entry outside repo must never be traversed"
     );
     assert!(delete_workspace_refs(repo_dir.path(), "../bad").is_err());
 }

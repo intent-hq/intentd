@@ -602,49 +602,75 @@ async fn reset_revived_workspace_agents(
     checkout: &Path,
     base_commit_sha: &str,
 ) -> Result<()> {
-    let checkout_for_pins = checkout.to_path_buf();
-    let pins = blocking(move || node_git::submodule_pins(&checkout_for_pins)).await?;
     let sessions = svc
         .store()
         .list_agent_session_summaries(workspace_id)
         .await?;
-    let git = crate::git_storage(svc);
-    for session in sessions {
-        let Some(view) = RemotePlacementView::from_metadata(session.metadata.as_ref()) else {
-            continue;
-        };
-        if view.home_checkout.is_none() {
-            let remote = AgentRemote::new(workspace_id.as_str(), session.id.as_str())?;
-            let git_for_agent = git.clone();
-            let checkout_for_agent = checkout.to_path_buf();
-            let commit = base_commit_sha.to_owned();
-            let pins_for_agent = pins.clone();
-            blocking(move || -> Result<()> {
-                let _ = node_git::delete_agent_work_refs(&checkout_for_agent, &remote);
-                write_base_refs(
-                    git_for_agent.as_ref(),
-                    &checkout_for_agent,
-                    &remote,
-                    &commit,
-                    &pins_for_agent,
-                )
-            })
-            .await?;
-        }
-        let new_commit = base_commit_sha.to_owned();
-        let new_pins = pins.clone();
-        if crate::view::update(svc.store(), workspace_id, &session.id, move |current| {
-            current.base_commit = new_commit;
-            current.submodules = Some(new_pins);
-            current.setup = None;
-            current.parent_work = None;
-            current.placement_error = None;
+    let remote_sessions: Vec<_> = sessions
+        .into_iter()
+        .filter_map(|session| {
+            let view = RemotePlacementView::from_metadata(session.metadata.as_ref())?;
+            Some((session.id.clone(), view))
         })
-        .await?
-        {
-            svc.publish_agent_placement_changed(workspace_id, &session.id)
-                .await;
+        .collect();
+    if remote_sessions.is_empty() {
+        return Ok(());
+    }
+    let checkout_for_pins = checkout.to_path_buf();
+    let pins = blocking(move || node_git::submodule_pins(&checkout_for_pins)).await?;
+    let git = crate::git_storage(svc);
+    let mut first_error: Option<Error> = None;
+    for (agent_id, view) in remote_sessions {
+        let reset_result: Result<()> = async {
+            if view.home_checkout.is_none() && view.shared_checkout_of.is_none() {
+                let remote = AgentRemote::new(workspace_id.as_str(), agent_id.as_str())?;
+                let git_for_agent = git.clone();
+                let checkout_for_agent = checkout.to_path_buf();
+                let commit = base_commit_sha.to_owned();
+                let pins_for_agent = pins.clone();
+                blocking(move || -> Result<()> {
+                    node_git::delete_agent_work_refs(&checkout_for_agent, &remote)?;
+                    write_base_refs(
+                        git_for_agent.as_ref(),
+                        &checkout_for_agent,
+                        &remote,
+                        &commit,
+                        &pins_for_agent,
+                    )
+                })
+                .await?;
+            }
+            let new_commit = base_commit_sha.to_owned();
+            let new_pins = pins.clone();
+            if crate::view::update(svc.store(), workspace_id, &agent_id, move |current| {
+                current.base_commit = new_commit;
+                current.submodules = Some(new_pins);
+                current.setup = None;
+                current.parent_work = None;
+                current.placement_error = None;
+            })
+            .await?
+            {
+                svc.publish_agent_placement_changed(workspace_id, &agent_id)
+                    .await;
+            }
+            Ok(())
         }
+        .await;
+        if let Err(error) = reset_result {
+            tracing::warn!(
+                workspace = %workspace_id.as_str(),
+                agent = %agent_id.as_str(),
+                error = %error,
+                "revive: failed to reset remote agent placement state"
+            );
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
     }
     Ok(())
 }

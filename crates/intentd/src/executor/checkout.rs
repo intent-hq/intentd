@@ -800,6 +800,7 @@ impl GitCheckouts {
         }
         let _ = std::fs::remove_file(pins_file(worktree));
         let _ = std::fs::remove_file(base_file(worktree));
+        let _ = std::fs::remove_dir_all(super::setup::excludes_dir(worktree));
         if let Err(error) = self.cache.prune().await {
             tracing::warn!(%error, "node: could not prune the checkout caches");
         }

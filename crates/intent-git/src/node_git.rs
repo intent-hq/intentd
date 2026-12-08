@@ -725,12 +725,18 @@ pub fn read_agent_ref(
         .map_err(crate::map_git_err)
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+}
+
 /// Collect `repository`'s common git directory plus every submodule git
 /// directory stored under its `modules/` tree (recursively for nested
-/// submodules), deduplicated by canonical path.
+/// submodules), deduplicated by canonical path and without following symlinks.
 fn repo_and_submodule_git_dirs(repository: &Path) -> Result<Vec<PathBuf>> {
     let repo = git2::Repository::open(repository).map_err(crate::map_git_err)?;
     let common = repo.commondir().to_path_buf();
+    let repo_dir = repo.path().to_path_buf();
     let mut dirs = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut push_unique = |path: PathBuf| {
@@ -740,28 +746,41 @@ fn repo_and_submodule_git_dirs(repository: &Path) -> Result<Vec<PathBuf>> {
         }
     };
     push_unique(common.clone());
-    let mut stack = vec![common.join("modules")];
+    let mut stack = Vec::new();
+    let common_modules = common.join("modules");
+    if is_real_dir(&common_modules) {
+        stack.push(common_modules);
+    }
+    if repo_dir != common {
+        let local_modules = repo_dir.join("modules");
+        if is_real_dir(&local_modules) {
+            stack.push(local_modules);
+        }
+    }
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if !is_real_dir(&path) {
                 continue;
             }
-            if path.join("HEAD").is_file() && git2::Repository::open(&path).is_ok() {
-                push_unique(path.clone());
-                let nested = path.join("modules");
-                if nested.is_dir() {
-                    stack.push(nested);
+            if path.join("HEAD").is_file() {
+                if let Ok(opened) = git2::Repository::open_ext(
+                    &path,
+                    git2::RepositoryOpenFlags::NO_SEARCH,
+                    std::iter::empty::<&Path>(),
+                ) {
+                    push_unique(opened.commondir().to_path_buf());
+                    let nested = path.join("modules");
+                    if is_real_dir(&nested) {
+                        stack.push(nested);
+                    }
+                    continue;
                 }
-            } else {
-                stack.push(path);
             }
+            stack.push(path);
         }
     }
     Ok(dirs)

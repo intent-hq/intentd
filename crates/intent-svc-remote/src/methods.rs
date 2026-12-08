@@ -52,7 +52,6 @@ pub(crate) fn machine_json(row: &ExposedMachine, live: Option<&dyn LinkView>) ->
     // so older desktop builds do not drop standby rows; `remoteMachines.models`
     // emits `"standby"` directly.
     machine.insert("state".into(), json!(state.legacy_wire_str()));
-    let connected = live.is_some_and(LinkView::is_connected);
     let attached = live.map_or(0, LinkView::live_agents);
     machine.insert("runningAgents".into(), json!(attached));
     if let Some(capabilities) = &row.capabilities {
