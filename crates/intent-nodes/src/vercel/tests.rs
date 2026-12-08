@@ -92,12 +92,39 @@ struct ShellHost {
     seen: Mutex<Vec<CommandStart>>,
 }
 
+/// Stock macOS has no GNU `timeout`; strip `timeout [--foreground] [-k <grace>] <secs>`
+/// so `ShellHost` runs the inner command locally after recording the raw wire request.
+fn host_command<'a>(command: &'a str, args: &'a [String]) -> (&'a str, &'a [String]) {
+    if !cfg!(target_os = "macos") || command != "timeout" {
+        return (command, args);
+    }
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--foreground" => i += 1,
+            "-k" | "--kill-after" => i += 2,
+            s if s.starts_with('-') => i += 1,
+            _ => {
+                // Skip the duration argument; the next token is the wrapped command.
+                i += 1;
+                break;
+            }
+        }
+    }
+    if i < args.len() {
+        (&args[i], &args[i + 1..])
+    } else {
+        (command, args)
+    }
+}
+
 impl Host for ShellHost {
     fn run(&self, start: CommandStart) -> Pin<Box<dyn Future<Output = Ran> + Send + '_>> {
         self.seen.lock().unwrap().push(start.clone());
         Box::pin(async move {
-            let mut command = tokio::process::Command::new(&start.command);
-            command.args(&start.args).envs(start.env.clone());
+            let (program, args) = host_command(&start.command, &start.args);
+            let mut command = tokio::process::Command::new(program);
+            command.args(args).envs(start.env.clone());
             if let Some(cwd) = &start.cwd {
                 command.current_dir(cwd);
             }

@@ -220,10 +220,19 @@ impl FakeAgent37 {
         async move {
             std::fs::create_dir_all(&root).unwrap();
             std::fs::create_dir_all(&shim_dir).unwrap();
-            let shim = shim_dir.join("setsid");
-            std::fs::write(&shim, SETSID_SHIM).unwrap();
-            std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            let mut shims = vec![("setsid", SETSID_SHIM)];
+            if cfg!(target_os = "macos") {
+                shims.push(("timeout", TIMEOUT_SHIM));
+            }
+            for (name, body) in shims {
+                let shim = shim_dir.join(name);
+                std::fs::write(&shim, body).unwrap();
+                std::fs::set_permissions(
+                    &shim,
+                    std::os::unix::fs::PermissionsExt::from_mode(0o755),
+                )
                 .unwrap();
+            }
             let host = Arc::new(LocalHost {
                 root,
                 shim_dir,

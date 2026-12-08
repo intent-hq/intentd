@@ -152,7 +152,17 @@ impl Host for LocalHost {
             self.machines()
                 .commands
                 .push((start.sandbox.clone(), start.clone()));
-            let output = tokio::process::Command::new(&start.command)
+            let program = if start.command.contains('/') {
+                std::path::PathBuf::from(&start.command)
+            } else {
+                let shimmed = self.shim_dir.join(&start.command);
+                if shimmed.exists() {
+                    shimmed
+                } else {
+                    std::path::PathBuf::from(&start.command)
+                }
+            };
+            let output = tokio::process::Command::new(&program)
                 .args(&start.args)
                 .current_dir(start.cwd.as_deref().map_or(home.clone(), Into::into))
                 .env_clear()
@@ -227,10 +237,16 @@ impl FakeVercel {
         let shim_dir = scratch.path().join("vc-bin");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&shim_dir).unwrap();
-        let shim = shim_dir.join("setsid");
-        std::fs::write(&shim, SETSID_SHIM).unwrap();
-        std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        let mut shims = vec![("setsid", SETSID_SHIM)];
+        if cfg!(target_os = "macos") {
+            shims.push(("timeout", TIMEOUT_SHIM));
+        }
+        for (name, body) in shims {
+            let shim = shim_dir.join(name);
+            std::fs::write(&shim, body).unwrap();
+            std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        }
         let host = Arc::new(LocalHost {
             root,
             shim_dir,

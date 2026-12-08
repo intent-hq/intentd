@@ -132,6 +132,21 @@ fn manifest(sizes: &[&str]) -> Value {
 /// sandbox's group and out of every teardown's reach.
 const SETSID_SHIM: &str = "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in -*) shift ;; *) break ;; esac\ndone\nexec \"$@\"\n";
 
+/// GNU `timeout [--foreground] [-k <grace>] <secs> <cmd> ...` shim for stock
+/// macOS hosts without GNU coreutils; real Linux cloud sandboxes ship GNU
+/// `timeout`.
+const TIMEOUT_SHIM: &str = "#!/bin/sh\n\
+while [ $# -gt 0 ]; do\n\
+  case \"$1\" in\n\
+    --foreground) shift ;;\n\
+    -k|--kill-after) shift 2 ;;\n\
+    -k*|--kill-after=*) shift ;;\n\
+    -*) shift ;;\n\
+    *) shift; break ;;\n\
+  esac\n\
+done\n\
+exec \"$@\"\n";
+
 /// The fake E2B API and envd on one loopback port.
 ///
 /// It owns the test's scratch dir, and its `Drop` ends every sandbox's
