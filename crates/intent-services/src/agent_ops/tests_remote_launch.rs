@@ -1172,6 +1172,12 @@ async fn a_remote_agents_batch_runs_on_another_machine() {
     for placement in admitted {
         assert_eq!(placement.node_id.as_deref(), Some("node-2"));
     }
+    // Each started row carries its agent's start notice, as the
+    // single-task form does (the intent1 test found it missing).
+    for task in [&first, &second] {
+        let notice = row(&result, task)["notice"].as_str().unwrap_or_default();
+        assert!(notice.contains("starts from"), "{result}");
+    }
 }
 
 /// G2: `placement: { target: "local" }` on a batch runs every task on the
@@ -1209,6 +1215,7 @@ async fn a_remote_agents_batch_runs_on_the_backend_with_target_local() {
         let agent = child(&svc, &ws, row(&result, task)).await;
         assert!(agent.node_id.is_none(), "{agent:?}");
         assert!(agent.placement.is_none(), "{agent:?}");
+        assert!(row(&result, task).get("notice").is_none(), "{result}");
     }
 }
 

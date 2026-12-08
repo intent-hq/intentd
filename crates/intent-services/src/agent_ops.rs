@@ -16100,6 +16100,12 @@ impl Services {
                             obj.insert("disposition".into(), json!("started"));
                             obj.insert("agentId".into(), res["agentId"].clone());
                             obj.insert("agentName".into(), res["name"].clone());
+                            // A placed or isolated agent's start notice
+                            // (its head ref to merge), as on the
+                            // single-task form.
+                            if let Some(notice) = res.get("notice").filter(|v| v.is_string()) {
+                                obj.insert("notice".into(), notice.clone());
+                            }
                             started_ids.push(id.clone());
                         }
                         Err(e) => {
