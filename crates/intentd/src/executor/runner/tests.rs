@@ -1891,10 +1891,13 @@ async fn node_runner_without_a_profile_keeps_the_node_login_environment() {
     h.runner.launch(launch("a1")).await;
     let env = agent_env(&h.storage, "a1").await;
     // TMPDIR / TMP / TEMP are the agent's own temp folder (set on every Mac).
+    // XPC_FLAGS is stripped by intent-acp so launchd's value never leaks into children.
+    assert_eq!(env.get(intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV), None);
     for (key, value) in std::env::vars() {
         if key != "PATH"
             && !key.starts_with("NODE_")
             && key != RUN_MARKER_ENV
+            && key != intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV
             && !["TMPDIR", "TMP", "TEMP"].contains(&key.as_str())
         {
             assert_eq!(
