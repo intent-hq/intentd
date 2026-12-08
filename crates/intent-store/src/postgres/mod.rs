@@ -62,6 +62,7 @@ pub use lease::{
     LEASE_FENCE_MARGIN, LEASE_TTL,
 };
 pub use neki_topology::{neki_topology_gap, NekiTopologyGap};
+pub(crate) use notes::PgNoteWriteTx;
 pub use secrets::{SecretKeyring, TenantSecretStore, SECRET_KEY_LEN};
 pub use tenant_config::{ConfigWrite, StoredConfig, TenantConfigStore};
 

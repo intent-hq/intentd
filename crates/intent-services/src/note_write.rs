@@ -14,7 +14,7 @@ use intent_core::{
     now_iso, AgentId, BoxFuture, Comment, Note, NoteId, NoteSetContentResult, NoteVersionAuthor,
     WorkspaceId,
 };
-use intent_store::{NoteWriteLock, Store};
+use intent_store::{NoteWriteLock, NoteWriteTx, Store};
 
 use crate::{
     fetch_note_peer, note_change_event, note_merge, note_ops, publish_event, Error, Result,
@@ -265,21 +265,27 @@ pub(crate) async fn persist_note_content_with_children(
         .map(|(rev, _)| rev)
 }
 
-/// [`persist_note_content`] without a caller `expectedVersion` that returns
-/// the new version number instead of the `rev` (`note.restoreVersion`
-/// reports which snapshot the restore created). On Postgres the write still
-/// compares against `note.rev`, the revision read under the lane; the
-/// caller retries that `Conflict` ([`retry_metadata_conflict`]).
-pub(crate) async fn persist_note_content_new_version(
-    store: &Store,
-    lock: &NoteWriteLock,
+/// [`persist_note_content`] inside an already-open [`NoteWriteTx`].
+pub(crate) async fn persist_note_content_in_tx(
+    tx: &mut NoteWriteTx<'_>,
     note: &Note,
+    expected_version: Option<i64>,
     author: &NoteVersionAuthor,
 ) -> Result<i64> {
-    store
-        .update_note_with_version(lock, note, None, author, &note.updated_at)
+    tx.update_note_with_version(note, expected_version, author, &note.updated_at)
         .await
-        .map(|(_, version)| version)
+        .map(|(rev, _)| rev)
+}
+
+/// [`persist_note_content_in_tx`] without a caller `expectedVersion`,
+/// returning `(new_rev, new_version)` (`note.restoreVersion` reports both).
+pub(crate) async fn persist_note_content_new_version_in_tx(
+    tx: &mut NoteWriteTx<'_>,
+    note: &Note,
+    author: &NoteVersionAuthor,
+) -> Result<(i64, i64)> {
+    tx.update_note_with_version(note, None, author, &note.updated_at)
+        .await
 }
 
 /// [`persist_new_note`] with the daemon-internal system author, for
@@ -394,11 +400,53 @@ async fn merge_set_content(
             })
         }
     };
-    let current = current.content.as_str();
-    match store
+    let base = store
         .get_note_version_content_by_rev(workspace_id, note_id, stale)
-        .await?
-    {
+        .await?;
+    Ok(finish_merge_set_content(
+        current.content.as_str(),
+        incoming,
+        base,
+    ))
+}
+
+async fn merge_set_content_in_tx(
+    tx: &mut NoteWriteTx<'_>,
+    current: &Note,
+    incoming: &str,
+    expected_version: Option<i64>,
+) -> Result<SetContentMerge> {
+    let stale = match expected_version {
+        Some(v) if v > current.rev => {
+            let current = serde_json::to_value(current)
+                .map_err(|e| Error::Internal(format!("encode current note failed: {e}")))?;
+            return Err(Error::Conflict { current });
+        }
+        Some(v) if v < current.rev => v,
+        _ => {
+            return Ok(SetContentMerge {
+                text: incoming.to_string(),
+                base: None,
+                outcome: "exact",
+                conflicting_spans: 0,
+                repaired_markers: 0,
+            })
+        }
+    };
+    let base = tx.get_note_version_content_by_rev(stale).await?;
+    Ok(finish_merge_set_content(
+        current.content.as_str(),
+        incoming,
+        base,
+    ))
+}
+
+fn finish_merge_set_content(
+    current: &str,
+    incoming: &str,
+    base: Option<String>,
+) -> SetContentMerge {
+    match base {
         Some(base) => {
             let merged = note_merge::three_way_merge(&base, current, incoming);
             // Only a conflicting span can concatenate two marker variants;
@@ -409,21 +457,21 @@ async fn merge_set_content(
             } else {
                 (merged.text, 0)
             };
-            Ok(SetContentMerge {
+            SetContentMerge {
                 text,
                 base: Some(base),
                 outcome: "merged",
                 conflicting_spans: merged.conflicting_spans,
                 repaired_markers,
-            })
+            }
         }
-        None => Ok(SetContentMerge {
+        None => SetContentMerge {
             text: incoming.to_string(),
             base: None,
             outcome: "lww-no-base",
             conflicting_spans: 0,
             repaired_markers: 0,
-        }),
+        },
     }
 }
 
@@ -604,9 +652,33 @@ pub(crate) async fn persist_merged_content(
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let mut note = match seed.take() {
-            Some(note) => note,
-            None => fetch_note_peer(store, workspace_id, note_id).await?,
+        // Optimistic fast path on attempt 1: run read + three-way merge +
+        // comment re-anchor outside Postgres's `tenant_writer` lock so
+        // uncontended large-note merges never hold the tenant writer lock.
+        // On a CAS loss (attempt >= 2), switch to `NoteWriteTx` (Postgres
+        // `begin_write()` + `SELECT ... FOR UPDATE` on the note row) so the
+        // retry serializes deterministically across processes instead of
+        // risking retry exhaustion.
+        let mut locked_tx = if attempt > 1 {
+            Some(store.begin_note_write(lock).await?)
+        } else {
+            None
+        };
+        let mut note = if let Some(tx) = locked_tx.as_mut() {
+            if tx.locks_note_row() {
+                let _ = seed.take();
+                fetch_note_peer_in_tx(tx, note_id).await?
+            } else {
+                match seed.take() {
+                    Some(note) => note,
+                    None => fetch_note_peer(store, workspace_id, note_id).await?,
+                }
+            }
+        } else {
+            match seed.take() {
+                Some(note) => note,
+                None => fetch_note_peer(store, workspace_id, note_id).await?,
+            }
         };
         let old_content = note.content.clone();
         let current_rev = note.rev;
@@ -620,15 +692,19 @@ pub(crate) async fn persist_merged_content(
                 resolved_base_bytes: Some(u64::try_from(old_content.len()).unwrap_or(u64::MAX)),
             });
         }
-        let merge = merge_set_content(
-            store,
-            workspace_id,
-            note_id,
-            &note,
-            merge_input,
-            expected_version,
-        )
-        .await?;
+        let merge = if let Some(tx) = locked_tx.as_mut() {
+            merge_set_content_in_tx(tx, &note, merge_input, expected_version).await?
+        } else {
+            merge_set_content(
+                store,
+                workspace_id,
+                note_id,
+                &note,
+                merge_input,
+                expected_version,
+            )
+            .await?
+        };
         if let Some(expected) = base_content_bytes {
             check_content_base(expected, &merge, &old_content)?;
         }
@@ -660,12 +736,30 @@ pub(crate) async fn persist_merged_content(
             repaired_markers = merge.repaired_markers,
             "note content merge"
         );
-        let mut plan = reanchor_note_comments(store, workspace_id, note_id, text).await?;
+        let mut plan = if let Some(tx) = locked_tx.as_mut() {
+            reanchor_note_comments_in_tx(tx, note_id, text).await?
+        } else {
+            reanchor_note_comments(store, workspace_id, note_id, text).await?
+        };
         let content = std::mem::take(&mut plan.content);
         note.content = content.clone();
         let now = now_iso();
         note.updated_at = now.clone();
-        match persist_note_content(store, lock, &note, Some(current_rev), author).await {
+        let persisted = if let Some(mut tx) = locked_tx {
+            match tx
+                .update_note_with_version(&note, Some(current_rev), author, &now)
+                .await
+            {
+                Ok((rev, _)) => {
+                    tx.commit().await?;
+                    Ok(rev)
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            persist_note_content(store, lock, &note, Some(current_rev), author).await
+        };
+        match persisted {
             Ok(rev) => {
                 plan.apply_orphaned(store, workspace_id).await?;
                 return Ok(MergedContentWrite {
@@ -701,6 +795,17 @@ pub(crate) async fn persist_merged_content(
 /// The lookup is scoped to `workspace_id` because `note_id` (e.g. the
 /// well-known `spec` id) is not globally unique — see
 /// `comment_repo::list_comments_in_workspace`.
+pub(crate) async fn fetch_note_peer_in_tx(
+    tx: &mut NoteWriteTx<'_>,
+    note_id: &NoteId,
+) -> Result<Note> {
+    match tx.get_note().await {
+        Ok(n) => Ok(n),
+        Err(Error::NotFound(_)) => Err(Error::Internal(format!("Note not found: {note_id}"))),
+        Err(e) => Err(e),
+    }
+}
+
 pub(crate) async fn reanchor_note_comments(
     store: &Store,
     workspace_id: &WorkspaceId,
@@ -714,13 +819,30 @@ pub(crate) async fn reanchor_note_comments(
     let comments = store
         .list_comments_in_workspace(workspace_id, note_id)
         .await?;
+    Ok(reanchor_note_comments_with(note_id, &comments, content))
+}
+
+pub(crate) async fn reanchor_note_comments_in_tx(
+    tx: &mut NoteWriteTx<'_>,
+    note_id: &NoteId,
+    content: String,
+) -> Result<ReanchorPlan> {
+    let comments = tx.list_comments_in_workspace().await?;
+    Ok(reanchor_note_comments_with(note_id, &comments, content))
+}
+
+fn reanchor_note_comments_with(
+    note_id: &NoteId,
+    comments: &[Comment],
+    content: String,
+) -> ReanchorPlan {
     // Ids that legitimately own markers after this pass; comments flipped to
     // orphaned below are removed so the final scrub treats their markers as
     // debris too.
-    let mut live_ids = live_comment_ids(&comments);
+    let mut live_ids = live_comment_ids(comments);
     let mut current = content;
     let mut orphaned: Vec<String> = Vec::new();
-    for comment in &comments {
+    for comment in comments {
         // Only root-level anchored comments carry markers; replies inherit the
         // parent's anchor and never inject their own into the note body.
         if comment.parent_id.is_some() {
@@ -772,11 +894,11 @@ pub(crate) async fn reanchor_note_comments(
     // every mutation. Non-UUID marker-lookalikes (documentation literals)
     // are user content and are never touched.
     current = note_ops::scrub_phantom_anchor_markers(&current, &live_ids);
-    Ok(ReanchorPlan {
+    ReanchorPlan {
         content: current,
         note_id: note_id.clone(),
         orphaned,
-    })
+    }
 }
 
 /// Ids of comment rows not flagged `is_orphaned` — the keep-set for

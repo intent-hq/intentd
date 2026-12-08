@@ -17,9 +17,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use intent_core::{Error, Note, NoteId, Result, WorkspaceId};
+use intent_core::{
+    AgentId, Comment, Error, Note, NoteId, NoteVersion, NoteVersionAuthor, Result, WorkspaceId,
+};
 
-use crate::Store;
+use crate::{Backend, SqliteStore, Store};
 
 type NoteKey = (WorkspaceId, NoteId);
 
@@ -137,9 +139,9 @@ impl NoteWriteLock {
         &self.slot.key.1
     }
 
-    /// Refuse a write of `note` unless this lock was taken from `store`'s
-    /// registry for exactly that note.
-    pub(crate) fn ensure_covers(&self, lanes: &Arc<NoteWriteLanes>, note: &Note) -> Result<()> {
+    /// Refuse a transaction unless this lock was taken from `store`'s
+    /// registry.
+    pub(crate) fn ensure_store(&self, lanes: &Arc<NoteWriteLanes>) -> Result<()> {
         if !Arc::ptr_eq(&self.slot.registry, lanes) {
             return Err(Error::Internal(format!(
                 "note write lock for {}/{} was taken from another store",
@@ -147,6 +149,13 @@ impl NoteWriteLock {
                 self.note_id().0
             )));
         }
+        Ok(())
+    }
+
+    /// Refuse a write of `note` unless this lock was taken from `store`'s
+    /// registry for exactly that note.
+    pub(crate) fn ensure_covers(&self, lanes: &Arc<NoteWriteLanes>, note: &Note) -> Result<()> {
+        self.ensure_store(lanes)?;
         if self.workspace_id() != &note.workspace_id || self.note_id() != &note.id {
             return Err(Error::Internal(format!(
                 "note write lock for {}/{} cannot write note {}/{}",
@@ -171,6 +180,45 @@ impl Store {
         note_id: &NoteId,
     ) -> NoteWriteLock {
         dispatch!(self, backend => backend.lock_note_content(workspace_id, note_id).await)
+    }
+
+    /// Open a cross-process serialized note write transaction under `lock`.
+    ///
+    /// On Postgres this opens a single write transaction (`begin_write()`),
+    /// and [`NoteWriteTx::get_note`] locks the note row `FOR UPDATE`, so
+    /// read→merge/mutate→persist cannot lose a compare-and-swap race to
+    /// another process. On `SQLite` (already single-writer with an in-process
+    /// [`NoteWriteLock`]) this is a zero-cost passthrough.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Internal`] if `lock` belongs to a different store, or
+    /// any Postgres transaction-open error (`StoreBusy`, `NotOwner`, etc.).
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(clippy::unused_async, reason = "async on the postgres backend")
+    )]
+    pub async fn begin_note_write<'a>(
+        &'a self,
+        lock: &'a NoteWriteLock,
+    ) -> Result<NoteWriteTx<'a>> {
+        match &self.backend {
+            Backend::Sqlite(sqlite) => {
+                lock.ensure_store(&sqlite.note_write_lanes)?;
+                Ok(NoteWriteTx {
+                    lock,
+                    inner: NoteWriteTxInner::Sqlite(sqlite),
+                })
+            }
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(pg) => {
+                let tx = crate::postgres::boxed_call(|| pg.begin_note_write(lock)).await?;
+                Ok(NoteWriteTx {
+                    lock,
+                    inner: NoteWriteTxInner::Postgres(tx),
+                })
+            }
+        }
     }
 
     /// Callers holding or awaiting `note_id`'s content-write lock. A test
@@ -210,5 +258,294 @@ impl crate::SqliteStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn note_content_locks_idle(&self) -> bool {
         self.note_write_lanes.is_empty()
+    }
+}
+
+/// Cross-process serialized read-modify-write handle for one note, opened from
+/// [`Store::begin_note_write`] under a [`NoteWriteLock`].
+///
+/// On Postgres, holds a single `WriteTx` (`begin_write()`) and locks the note
+/// row `FOR UPDATE` on [`Self::get_note`]. On `SQLite`, forwards directly to
+/// the store with no behavior change.
+pub struct NoteWriteTx<'a> {
+    lock: &'a NoteWriteLock,
+    inner: NoteWriteTxInner<'a>,
+}
+
+enum NoteWriteTxInner<'a> {
+    Sqlite(&'a SqliteStore),
+    #[cfg(feature = "postgres")]
+    Postgres(crate::postgres::PgNoteWriteTx<'a>),
+}
+
+impl NoteWriteTx<'_> {
+    /// `true` when [`Self::get_note`] acquires a cross-process row lock
+    /// (Postgres) so callers should always read fresh under the lock instead
+    /// of reusing a pre-lock seed.
+    #[must_use]
+    pub fn locks_note_row(&self) -> bool {
+        match &self.inner {
+            NoteWriteTxInner::Sqlite(_) => false,
+            #[cfg(feature = "postgres")]
+            NoteWriteTxInner::Postgres(_) => true,
+        }
+    }
+
+    /// Read the locked note row (on Postgres, with `SELECT ... FOR UPDATE`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the note does not exist, or
+    /// [`Error::Internal`] on a store failure.
+    pub async fn get_note(&mut self) -> Result<Note> {
+        match &mut self.inner {
+            NoteWriteTxInner::Sqlite(sqlite) => {
+                sqlite
+                    .get_note(self.lock.workspace_id(), self.lock.note_id())
+                    .await
+            }
+            #[cfg(feature = "postgres")]
+            NoteWriteTxInner::Postgres(tx) => crate::postgres::boxed_call(|| tx.get_note()).await,
+        }
+    }
+
+    /// Read the locked note's metadata without loading its `content` body
+    /// (on Postgres, with `SELECT ... FOR UPDATE`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the note does not exist, or
+    /// [`Error::Internal`] on a store failure.
+    pub async fn get_note_metadata(&mut self) -> Result<Note> {
+        match &mut self.inner {
+            NoteWriteTxInner::Sqlite(sqlite) => {
+                sqlite
+                    .get_note_metadata(self.lock.workspace_id(), self.lock.note_id())
+                    .await
+            }
+            #[cfg(feature = "postgres")]
+            NoteWriteTxInner::Postgres(tx) => {
+                crate::postgres::boxed_call(|| tx.get_note_metadata()).await
+            }
+        }
+    }
+
+    /// Look up `agent_id`'s linked `task_note_id` inside this transaction
+    /// without opening a second pool connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Internal`] on a store failure.
+    pub async fn get_agent_session_task_note_id(
+        &mut self,
+        agent_id: &AgentId,
+    ) -> Result<Option<NoteId>> {
+        match &mut self.inner {
+            NoteWriteTxInner::Sqlite(sqlite) => Ok(sqlite
+                .get_agent_session_summary(agent_id)
+                .await
+                .ok()
+                .and_then(|s| s.task_note_id.clone())),
+            #[cfg(feature = "postgres")]
+            NoteWriteTxInner::Postgres(tx) => {
+                crate::postgres::boxed_call(|| tx.get_agent_session_task_note_id(agent_id)).await
+            }
+        }
+    }
+
+    /// Read another note in the same workspace inside this transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the note does not exist, or
+    /// [`Error::Internal`] on a store failure.
+    pub async fn get_note_by_id(&mut self, id: &NoteId) -> Result<Note> {
+        match &mut self.inner {
+            NoteWriteTxInner::Sqlite(sqlite) => sqlite.get_note(self.lock.workspace_id(), id).await,
+            #[cfg(feature = "postgres")]
+            NoteWriteTxInner::Postgres(tx) => {
+                crate::postgres::boxed_call(|| tx.get_note_by_id(id)).await
+            }
+        }
+    }
+
+    /// Read a specific version snapshot of the locked note inside this
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the version does not exist, or
+    /// [`Error::Internal`] on a store failure.
+    pub async fn get_note_version(&mut self, v: i64) -> Result<NoteVersion> {
+        match &mut self.inner {
+            NoteWriteTxInner::Sqlite(sqlite) => {
+                sqlite
+                    .get_note_version(self.lock.workspace_id(), self.lock.note_id(), v)
+                    .await
+            }
+            #[cfg(feature = "postgres")]
+            NoteWriteTxInner::Postgres(tx) => {
+                crate::postgres::boxed_call(|| tx.get_note_version(v)).await
+            }
+        }
+    }
+
+    /// Look up the merge-base version content at or before `rev` inside this
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Internal`] on a store failure.
+    pub async fn get_note_version_content_by_rev(&mut self, rev: i64) -> Result<Option<String>> {
+        match &mut self.inner {
+            NoteWriteTxInner::Sqlite(sqlite) => {
+                sqlite
+                    .get_note_version_content_by_rev(
+                        self.lock.workspace_id(),
+                        self.lock.note_id(),
+                        rev,
+                    )
+                    .await
+            }
+            #[cfg(feature = "postgres")]
+            NoteWriteTxInner::Postgres(tx) => {
+                crate::postgres::boxed_call(|| tx.get_note_version_content_by_rev(rev)).await
+            }
+        }
+    }
+
+    /// List all comments on the locked note inside this transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Internal`] on a store failure.
+    pub async fn list_comments_in_workspace(&mut self) -> Result<Vec<Comment>> {
+        match &mut self.inner {
+            NoteWriteTxInner::Sqlite(sqlite) => {
+                sqlite
+                    .list_comments_in_workspace(self.lock.workspace_id(), self.lock.note_id())
+                    .await
+            }
+            #[cfg(feature = "postgres")]
+            NoteWriteTxInner::Postgres(tx) => {
+                crate::postgres::boxed_call(|| tx.list_comments_in_workspace()).await
+            }
+        }
+    }
+
+    /// Persist a full-row content update and its version snapshot inside this
+    /// transaction. Returns `(new_rev, new_version)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Conflict`] on an `expected_version` mismatch,
+    /// [`Error::NotFound`] if the note was deleted, or [`Error::Internal`] on
+    /// a store failure.
+    pub async fn update_note_with_version(
+        &mut self,
+        note: &Note,
+        expected_version: Option<i64>,
+        author: &NoteVersionAuthor,
+        date: &str,
+    ) -> Result<(i64, i64)> {
+        match &mut self.inner {
+            NoteWriteTxInner::Sqlite(sqlite) => {
+                sqlite
+                    .update_note_with_version(self.lock, note, expected_version, author, date)
+                    .await
+            }
+            #[cfg(feature = "postgres")]
+            NoteWriteTxInner::Postgres(tx) => {
+                crate::postgres::boxed_call(|| {
+                    tx.update_note_with_version(note, expected_version, author, date)
+                })
+                .await
+            }
+        }
+    }
+
+    /// Persist a metadata-only note update inside this transaction. Returns
+    /// the new `rev`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Conflict`] on an `expected_version` mismatch,
+    /// [`Error::NotFound`] if the note was deleted, or [`Error::Internal`] on
+    /// a store failure.
+    pub async fn update_note_metadata_versioned(
+        &mut self,
+        note: &Note,
+        expected_version: Option<i64>,
+    ) -> Result<i64> {
+        match &mut self.inner {
+            NoteWriteTxInner::Sqlite(sqlite) => {
+                sqlite
+                    .update_note_metadata_versioned(self.lock, note, expected_version)
+                    .await
+            }
+            #[cfg(feature = "postgres")]
+            NoteWriteTxInner::Postgres(tx) => {
+                crate::postgres::boxed_call(|| {
+                    tx.update_note_metadata_versioned(note, expected_version)
+                })
+                .await
+            }
+        }
+    }
+
+    /// Persist a metadata-only note update gated on `expected_version` and an
+    /// active `agent_id` session link inside this transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Internal`] on a store failure.
+    pub async fn update_note_metadata_if_agent_linked(
+        &mut self,
+        note: &Note,
+        expected_version: i64,
+        agent_id: &AgentId,
+    ) -> Result<Option<i64>> {
+        match &mut self.inner {
+            NoteWriteTxInner::Sqlite(sqlite) => {
+                sqlite
+                    .update_note_metadata_if_agent_linked(
+                        self.lock,
+                        note,
+                        expected_version,
+                        agent_id,
+                    )
+                    .await
+            }
+            #[cfg(feature = "postgres")]
+            NoteWriteTxInner::Postgres(tx) => {
+                crate::postgres::boxed_call(|| {
+                    tx.update_note_metadata_if_agent_linked(note, expected_version, agent_id)
+                })
+                .await
+            }
+        }
+    }
+
+    /// Commit the transaction (no-op on `SQLite`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Internal`] if the Postgres commit fails.
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(clippy::unused_async, reason = "async on the postgres backend")
+    )]
+    pub async fn commit(self) -> Result<()> {
+        match self.inner {
+            NoteWriteTxInner::Sqlite(_) => Ok(()),
+            #[cfg(feature = "postgres")]
+            NoteWriteTxInner::Postgres(tx) => crate::postgres::boxed_call(|| tx.commit()).await,
+        }
+    }
+
+    /// Release the transaction without committing (rolling back on Postgres)
+    /// so the caller can drop the parent [`NoteWriteLock`].
+    pub fn rollback(self) {
+        let _ = self.inner;
     }
 }

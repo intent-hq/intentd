@@ -467,11 +467,12 @@ pub use events::{
 pub use intent_acp::{PermissionOutcome, PermissionPolicy, PermissionRequestData};
 pub use note_write::persist_system_new_note;
 pub(crate) use note_write::{
-    live_comment_ids, new_note_content, persist_merged_content, persist_new_note,
-    persist_note_content, persist_note_content_new_version, persist_note_content_with_children,
-    reanchor_note_comments, resolve_note_version_author, retry_metadata_conflict,
-    system_version_author, user_version_author, ContentWrite, ContentWritePolicy,
-    MergedContentWrite, ReanchorPlan, SET_CONTENT_MAX_ATTEMPTS,
+    fetch_note_peer_in_tx, live_comment_ids, new_note_content, persist_merged_content,
+    persist_new_note, persist_note_content, persist_note_content_in_tx,
+    persist_note_content_new_version_in_tx, persist_note_content_with_children,
+    reanchor_note_comments, reanchor_note_comments_in_tx, resolve_note_version_author,
+    retry_metadata_conflict, system_version_author, user_version_author, ContentWrite,
+    ContentWritePolicy, MergedContentWrite, ReanchorPlan, SET_CONTENT_MAX_ATTEMPTS,
 };
 pub use pr_ops::PrRefreshOutcome;
 #[cfg(test)]
@@ -12574,28 +12575,47 @@ impl Services {
         // and no laned text writer sees the rev move under it. Released
         // before materialization, which takes each parent's lane.
         let write_lane = self.lock_note_content(workspace_id, note_id).await;
-        // Another process's write between this read and the write is
-        // re-read and retried (`retry_metadata_conflict`). A caller's
-        // `expectedVersion`, and recovery's link guard, are never retried.
+        // On Postgres `begin_note_write` locks the note row `FOR UPDATE` inside
+        // one write transaction so another process cannot interleave between
+        // read and write. A caller's `expectedVersion`, and recovery's link
+        // guard, are never retried.
         let caller_versioned = expected_version.is_some() || required_link.is_some();
         let mut attempt = 0;
         let (note, previous_status, now) = loop {
             attempt += 1;
-            let mut note = fetch_note(store, workspace_id, note_id).await?;
+            self.park_note_metadata_write(attempt).await;
+            let mut tx = store.begin_note_write(&write_lane).await?;
+            let mut note = tx.get_note().await?;
             let Some(mut task) = note.metadata.task.clone() else {
                 return Err(Error::Internal(
                     "Note is not a task. Use markAsTask() first.".to_string(),
                 ));
             };
             let previous_status = task.status;
-            if self
-                .terminal_guard_blocks(&task, &note.id, new_status, caller_agent_id.as_ref())
-                .await
+            let terminal_blocked = if task.status != new_status
+                && matches!(task.status, TaskStatus::Complete | TaskStatus::Cancelled)
             {
+                match caller_agent_id.as_ref() {
+                    None => false,
+                    Some(agent_id) if task.assigned_agent_ids.contains(agent_id) => true,
+                    Some(agent_id) => {
+                        tx.get_agent_session_task_note_id(agent_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .as_ref()
+                            == Some(&note.id)
+                    }
+                }
+            } else {
+                false
+            };
+            if terminal_blocked {
                 let word = match previous_status {
                     TaskStatus::Cancelled => "cancelled",
                     _ => "complete",
                 };
+                tx.rollback();
                 drop(write_lane);
                 self.materialize_linked_checkboxes(&note.workspace_id, &note.id)
                     .await;
@@ -12618,10 +12638,11 @@ impl Services {
                 let rev = expected_version.ok_or_else(|| {
                     Error::Internal("linked task recovery requires an observed revision".into())
                 })?;
-                let Some(new_rev) = store
-                    .update_note_metadata_if_agent_linked(&write_lane, &note, rev, agent_id)
+                let Some(new_rev) = tx
+                    .update_note_metadata_if_agent_linked(&note, rev, agent_id)
                     .await?
                 else {
+                    tx.rollback();
                     drop(write_lane);
                     // A changed note or session link is an ordinary race: no task
                     // events, checkbox materialization, or side effects may fire.
@@ -12641,15 +12662,16 @@ impl Services {
                         ),
                     });
                 };
+                tx.commit().await?;
                 note.rev = new_rev;
                 break (note, previous_status, now);
             }
-            self.park_note_metadata_write(attempt).await;
-            match store
-                .update_note_metadata_versioned(&write_lane, &note, expected_version)
+            match tx
+                .update_note_metadata_versioned(&note, expected_version)
                 .await
             {
                 Ok(new_rev) => {
+                    tx.commit().await?;
                     note.rev = new_rev;
                     break (note, previous_status, now);
                 }
@@ -15035,14 +15057,21 @@ impl Services {
         const MAX_ATTEMPTS: usize = 3;
         let write_lane = self.lock_note_content(workspace_id, note_id).await;
         for attempt in 1..=MAX_ATTEMPTS {
-            let mut note = match self.store.get_note(workspace_id, note_id).await {
+            let mut tx = match self.store.begin_note_write(&write_lane).await {
+                Ok(tx) => tx,
+                Err(e) => {
+                    tracing::warn!(note = %note_id.0, task = %task_id.0, error = %e, "materialize linked checkboxes: begin write failed");
+                    return;
+                }
+            };
+            let mut note = match tx.get_note().await {
                 Ok(note) => note,
                 Err(e) => {
                     tracing::warn!(note = %note_id.0, task = %task_id.0, error = %e, "materialize linked checkboxes: read failed");
                     return;
                 }
             };
-            let status = match self.store.get_note(workspace_id, task_id).await {
+            let status = match tx.get_note_by_id(task_id).await {
                 Ok(task) => match task.metadata.task.as_ref() {
                     Some(task) => task.status,
                     None => return,
@@ -15059,18 +15088,23 @@ impl Services {
             else {
                 return;
             };
+            let read_rev = note.rev;
             note.content = content;
             note.updated_at = now_iso();
-            match persist_note_content(
-                &self.store,
-                &write_lane,
+            match persist_note_content_in_tx(
+                &mut tx,
                 &note,
-                Some(note.rev),
+                Some(read_rev),
                 &system_version_author(),
             )
             .await
             {
-                Ok(_) => {}
+                Ok(_) => {
+                    if let Err(e) = tx.commit().await {
+                        tracing::warn!(note = %note.id.0, task = %task_id.0, attempt, error = %e, "materialize linked checkboxes: commit failed");
+                        return;
+                    }
+                }
                 Err(Error::Conflict { .. }) if attempt < MAX_ATTEMPTS => continue,
                 Err(e) => {
                     tracing::warn!(note = %note.id.0, task = %task_id.0, attempt, error = %e, "materialize linked checkboxes: update failed");
@@ -27559,15 +27593,18 @@ impl WorkspaceApi for Services {
             // outside the lane could be reverted by a whole-row writer's
             // older copy or burn a laned writer's bounded retries.
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
-            let mut note = fetch_note(&store, &workspace_id, &note_id).await?;
             let mut reanchor_plan: Option<ReanchorPlan> = None;
-            // Without `expectedVersion`, another process's write of the note
-            // between the read and the write is re-read and the write run
-            // again on top (`retry_metadata_conflict`); a caller's
-            // `expectedVersion` stays a compare-and-swap.
-            let mut attempt = 1;
-            if let Some(content) = input.content.as_deref() {
+            // On Postgres `begin_note_write` locks the note row `FOR UPDATE`
+            // inside one write transaction so another process cannot
+            // interleave between read and write; a caller's `expectedVersion`
+            // stays a compare-and-swap.
+            let mut attempt = 0;
+            let mut note = if let Some(content) = input.content.as_deref() {
                 loop {
+                    attempt += 1;
+                    self.park_note_content_write(attempt).await;
+                    let mut tx = store.begin_note_write(&write_lane).await?;
+                    let mut note = tx.get_note().await?;
                     let mut expected_version = caller_expected_version;
                     if let Some(base) = input.base_content_bytes {
                         // Truncated-read write guard, after the strict
@@ -27599,17 +27636,14 @@ impl WorkspaceApi for Services {
                     // surviving-partial anchors are repaired and
                     // unrecoverable ones are stripped + flipped to orphaned.
                     let mut plan =
-                        reanchor_note_comments(&store, &workspace_id, &note_id, content.to_owned())
-                            .await?;
+                        reanchor_note_comments_in_tx(&mut tx, &note_id, content.to_owned()).await?;
                     note.content = std::mem::take(&mut plan.content);
                     note.updated_at = now_iso();
-                    self.park_note_content_write(attempt).await;
                     // FE-only `note.update`: no caller-agent context on this
                     // arm (transport router path), so the version author is
                     // the user.
-                    match persist_note_content(
-                        &store,
-                        &write_lane,
+                    match persist_note_content_in_tx(
+                        &mut tx,
                         &note,
                         expected_version,
                         &user_version_author(),
@@ -27617,8 +27651,10 @@ impl WorkspaceApi for Services {
                     .await
                     {
                         Ok(_) => {
+                            let committed = tx.get_note().await?;
+                            tx.commit().await?;
                             reanchor_plan = Some(plan);
-                            break;
+                            break committed;
                         }
                         Err(e)
                             if retry_metadata_conflict(
@@ -27627,11 +27663,7 @@ impl WorkspaceApi for Services {
                                 attempt,
                                 "note.update",
                                 &note_id,
-                            ) =>
-                        {
-                            attempt += 1;
-                            note = fetch_note(&store, &workspace_id, &note_id).await?;
-                        }
+                            ) => {}
                         // A guarded write the caller sent without
                         // `expectedVersion` that still lost the rev gate
                         // after its retries reports a base mismatch, as it
@@ -27655,16 +27687,23 @@ impl WorkspaceApi for Services {
                 }
             } else {
                 // Metadata-scoped: never rewrites the stored content, and
-                // the lane keeps any text writer out until the re-fetch.
-                apply_title_and_tags(&mut note, input.title.as_ref(), input.tags.as_ref());
-                note.updated_at = now_iso();
+                // the lane + transaction lock keep any writer out until commit.
                 loop {
+                    attempt += 1;
                     self.park_note_metadata_write(attempt).await;
-                    match store
-                        .update_note_metadata_versioned(&write_lane, &note, caller_expected_version)
+                    let mut tx = store.begin_note_write(&write_lane).await?;
+                    let mut note = tx.get_note().await?;
+                    apply_title_and_tags(&mut note, input.title.as_ref(), input.tags.as_ref());
+                    note.updated_at = now_iso();
+                    match tx
+                        .update_note_metadata_versioned(&note, caller_expected_version)
                         .await
                     {
-                        Ok(_) => break,
+                        Ok(_) => {
+                            let committed = tx.get_note().await?;
+                            tx.commit().await?;
+                            break committed;
+                        }
                         Err(e)
                             if retry_metadata_conflict(
                                 &e,
@@ -27672,25 +27711,11 @@ impl WorkspaceApi for Services {
                                 attempt,
                                 "note.update",
                                 &note_id,
-                            ) =>
-                        {
-                            attempt += 1;
-                            note = fetch_note(&store, &workspace_id, &note_id).await?;
-                            apply_title_and_tags(
-                                &mut note,
-                                input.title.as_ref(),
-                                input.tags.as_ref(),
-                            );
-                            note.updated_at = now_iso();
-                        }
+                            ) => {}
                         Err(e) => return Err(e),
                     }
                 }
-            }
-            // Return the row as committed — the bumped `rev` and the stored
-            // `updated_at` — rather than the pre-write copy
-            // (intent-hq/intent#5589).
-            note = fetch_note(&store, &workspace_id, &note_id).await?;
+            };
             if let Some(plan) = reanchor_plan {
                 plan.apply_orphaned(&store, &workspace_id).await?;
             }
@@ -28237,17 +28262,22 @@ impl WorkspaceApi for Services {
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             // The spec may be renamed: callers find it by its fixed id.
             let mut attempt = 0;
-            loop {
+            let note = loop {
                 attempt += 1;
-                let mut note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
+                self.park_note_metadata_write(attempt).await;
+                let mut tx = store.begin_note_write(&write_lane).await?;
+                let mut note = fetch_note_peer_in_tx(&mut tx, &note_id).await?;
                 apply_title_and_tags(&mut note, title.as_ref(), tags.as_ref());
                 note.updated_at = now_iso();
-                self.park_note_metadata_write(attempt).await;
-                match store
-                    .update_note_metadata_versioned(&write_lane, &note, expected_version)
+                match tx
+                    .update_note_metadata_versioned(&note, expected_version)
                     .await
                 {
-                    Ok(_) => break,
+                    Ok(_) => {
+                        let committed = fetch_note_peer_in_tx(&mut tx, &note_id).await?;
+                        tx.commit().await?;
+                        break committed;
+                    }
                     Err(e)
                         if retry_metadata_conflict(
                             &e,
@@ -28258,10 +28288,7 @@ impl WorkspaceApi for Services {
                         ) => {}
                     Err(e) => return Err(e),
                 }
-            }
-            // Report the row as committed (intent-hq/intent#5589): the
-            // bumped `rev` and stored `updated_at`, not the pre-write copy.
-            let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
+            };
             drop(write_lane);
             publish_event(
                 bus.as_ref(),
@@ -28609,39 +28636,35 @@ impl WorkspaceApi for Services {
             // Resolved before taking the lane: it does not depend on the note.
             let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
-            // The restore carries no caller version, so another process's
-            // write of the note between this read and the write is re-read
-            // and the restore applied on top (`retry_metadata_conflict`).
             let mut attempt = 0;
             let mut version = None;
             let (note, new_v, plan) = loop {
                 attempt += 1;
-                let mut note = fetch_note(&store, &workspace_id, &note_id).await?;
+                self.park_note_content_write(attempt).await;
+                let mut tx = store.begin_note_write(&write_lane).await?;
+                let mut note = tx.get_note().await?;
                 // Read once: a retry restores the same snapshot even if
                 // version pruning drops it meanwhile.
                 let version = match &version {
                     Some(version) => version,
-                    None => {
-                        version.insert(store.get_note_version(&workspace_id, &note_id, v).await?)
-                    }
+                    None => version.insert(tx.get_note_version(v).await?),
                 };
                 note.title.clone_from(&version.title);
                 // The restored text runs through the same comment-anchor pass
                 // as every other text write: a comment anchored after version
                 // `v` loses its markers and is flagged orphaned, and markers of
                 // a comment deleted since are scrubbed rather than brought back.
-                let mut plan = reanchor_note_comments(
-                    &store,
-                    &workspace_id,
-                    &note_id,
-                    version.content.clone(),
-                )
-                .await?;
+                let mut plan =
+                    reanchor_note_comments_in_tx(&mut tx, &note_id, version.content.clone())
+                        .await?;
                 note.content = std::mem::take(&mut plan.content);
                 note.updated_at = now_iso();
-                self.park_note_content_write(attempt).await;
-                match persist_note_content_new_version(&store, &write_lane, &note, &author).await {
-                    Ok(new_v) => break (note, new_v, plan),
+                match persist_note_content_new_version_in_tx(&mut tx, &note, &author).await {
+                    Ok((new_rev, new_v)) => {
+                        tx.commit().await?;
+                        note.rev = new_rev;
+                        break (note, new_v, plan);
+                    }
                     Err(e)
                         if retry_metadata_conflict(
                             &e,
