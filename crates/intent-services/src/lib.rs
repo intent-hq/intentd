@@ -12548,16 +12548,6 @@ impl Services {
         let _mutation = self.workspace_mutations.enter(workspace_id)?;
         let store = &self.store;
         let bus = self.event_bus.as_ref();
-        // Pre-fetch the caller's linked task id before opening `NoteWriteTx`
-        // so the terminal guard check needs no second pool checkout on Postgres.
-        let caller_linked_task_id = match caller_agent_id.as_ref() {
-            Some(agent_id) => store
-                .get_agent_session_summary(agent_id)
-                .await
-                .ok()
-                .and_then(|s| s.task_note_id.clone()),
-            None => None,
-        };
         // The task note's lane covers this read through the metadata write,
         // so no whole-row writer can revert the status from an older copy
         // and no laned text writer sees the rev move under it. Released
@@ -12580,12 +12570,24 @@ impl Services {
                 ));
             };
             let previous_status = task.status;
-            let terminal_blocked = task.status != new_status
+            let terminal_blocked = if task.status != new_status
                 && matches!(task.status, TaskStatus::Complete | TaskStatus::Cancelled)
-                && caller_agent_id.as_ref().is_some_and(|agent_id| {
-                    task.assigned_agent_ids.contains(agent_id)
-                        || caller_linked_task_id.as_ref() == Some(&note.id)
-                });
+            {
+                match caller_agent_id.as_ref() {
+                    None => false,
+                    Some(agent_id) if task.assigned_agent_ids.contains(agent_id) => true,
+                    Some(agent_id) => {
+                        tx.get_agent_session_task_note_id(agent_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .as_ref()
+                            == Some(&note.id)
+                    }
+                }
+            } else {
+                false
+            };
             if terminal_blocked {
                 let word = match previous_status {
                     TaskStatus::Cancelled => "cancelled",

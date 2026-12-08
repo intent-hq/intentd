@@ -309,6 +309,50 @@ impl NoteWriteTx<'_> {
         }
     }
 
+    /// Read the locked note's metadata without loading its `content` body
+    /// (on Postgres, with `SELECT ... FOR UPDATE`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the note does not exist, or
+    /// [`Error::Internal`] on a store failure.
+    pub async fn get_note_metadata(&mut self) -> Result<Note> {
+        match &mut self.inner {
+            NoteWriteTxInner::Sqlite(sqlite) => {
+                sqlite
+                    .get_note_metadata(self.lock.workspace_id(), self.lock.note_id())
+                    .await
+            }
+            #[cfg(feature = "postgres")]
+            NoteWriteTxInner::Postgres(tx) => {
+                crate::postgres::boxed_call(|| tx.get_note_metadata()).await
+            }
+        }
+    }
+
+    /// Look up `agent_id`'s linked `task_note_id` inside this transaction
+    /// without opening a second pool connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Internal`] on a store failure.
+    pub async fn get_agent_session_task_note_id(
+        &mut self,
+        agent_id: &AgentId,
+    ) -> Result<Option<NoteId>> {
+        match &mut self.inner {
+            NoteWriteTxInner::Sqlite(sqlite) => Ok(sqlite
+                .get_agent_session_summary(agent_id)
+                .await
+                .ok()
+                .and_then(|s| s.task_note_id.clone())),
+            #[cfg(feature = "postgres")]
+            NoteWriteTxInner::Postgres(tx) => {
+                crate::postgres::boxed_call(|| tx.get_agent_session_task_note_id(agent_id)).await
+            }
+        }
+    }
+
     /// Read another note in the same workspace inside this transaction.
     ///
     /// # Errors

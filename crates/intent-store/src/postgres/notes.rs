@@ -1059,6 +1059,41 @@ impl PgNoteWriteTx<'_> {
         }
     }
 
+    pub(crate) async fn get_note_metadata(&mut self) -> Result<Note> {
+        let columns = NOTE_COLUMNS.replace(" content,", " '' AS content,");
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {columns} FROM note \
+             WHERE tenant_id = $1 AND id = $2 AND workspace_id = $3 FOR UPDATE"
+        )))
+        .bind(self.store.tenant())
+        .bind(self.lock.note_id().as_str())
+        .bind(self.lock.workspace_id().as_str())
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(internal("get note metadata for update failed"))?;
+        match row {
+            Some(r) => map_note_row(&r),
+            None => Err(Error::NotFound(format!("note {}", self.lock.note_id()))),
+        }
+    }
+
+    pub(crate) async fn get_agent_session_task_note_id(
+        &mut self,
+        agent_id: &AgentId,
+    ) -> Result<Option<NoteId>> {
+        let task_note_id: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT task_note_id FROM agent_session WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(self.store.tenant())
+        .bind(agent_id.as_str())
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(internal(
+            "get agent session task_note_id in write tx failed",
+        ))?;
+        Ok(task_note_id.flatten().map(NoteId))
+    }
+
     pub(crate) async fn get_note_by_id(&mut self, id: &NoteId) -> Result<Note> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {NOTE_COLUMNS} FROM note \

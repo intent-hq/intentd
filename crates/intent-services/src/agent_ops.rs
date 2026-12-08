@@ -19856,7 +19856,7 @@ impl Services {
                 attempt += 1;
                 self.park_note_metadata_write(attempt).await;
                 let mut tx = self.store.begin_note_write(&write_lane).await?;
-                let mut note = match tx.get_note().await {
+                let mut note = match tx.get_note_metadata().await {
                     Ok(note) => note,
                     Err(intent_core::Error::NotFound(_)) => break None,
                     Err(e) => return Err(e),
@@ -19960,7 +19960,7 @@ impl Services {
                 attempt += 1;
                 self.park_note_metadata_write(attempt).await;
                 let mut tx = self.store.begin_note_write(&write_lane).await?;
-                let mut note = match tx.get_note().await {
+                let mut note = match tx.get_note_metadata().await {
                     Ok(note) => note,
                     Err(intent_core::Error::NotFound(_)) => break None,
                     Err(e) => return Err(e),
