@@ -31,6 +31,7 @@ pub fn harness_records_prompt_breakdown(harness_version: &str) -> bool {
             | "3.20"
             | "3.21"
             | "3.22"
+            | "3.23"
     )
 }
 
@@ -250,11 +251,12 @@ mod tests {
         assert!(harness_records_prompt_breakdown("3.20"));
         assert!(harness_records_prompt_breakdown("3.21"));
         assert!(harness_records_prompt_breakdown("3.22"));
+        assert!(harness_records_prompt_breakdown("3.23"));
         assert!(harness_records_prompt_breakdown(
             crate::CURRENT_HARNESS_VERSION
         ));
         for version in [
-            "3.9", "3.11", "3.23", "4.0", "garbage", "3", " 3.10", "3.12 ",
+            "3.9", "3.11", "3.24", "4.0", "garbage", "3", " 3.10", "3.12 ",
         ] {
             assert!(!harness_records_prompt_breakdown(version), "{version}");
         }
