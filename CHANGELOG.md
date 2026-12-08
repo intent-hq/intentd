@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.378] - 2026-12-08
+
+### 🐛 Bug Fixes
+
+- *(agents)* A batch delegate started row carries its agent's start notice ([#4238](https://github.com/intent-hq/intentd/pull/4238))
+- *(store,services)* Serialize cross-process note writes in NoteWriteTx ([#4229](https://github.com/intent-hq/intentd/pull/4229))
+- *(agents)* Isolated sub-agents place on a fresh runner and copy cloud work at create ([#4231](https://github.com/intent-hq/intentd/pull/4231))
+
+### 🔧 Refactor
+
+- *(remote)* Make recorded session reload explicit on LaunchCommand ([#4235](https://github.com/intent-hq/intentd/pull/4235))
+
+### 📚 Documentation
+
+- *(guide)* Document chat selection quote-by-typing ([#4237](https://github.com/intent-hq/intentd/pull/4237))
+
+
 ## [0.11.377] - 2026-12-08
 
 ### 🐛 Bug Fixes
