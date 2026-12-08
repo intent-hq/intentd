@@ -203,6 +203,11 @@ pub trait NodeInbound: Send + Sync + 'static {
     /// record, `false` when the provider exited.
     fn agent_steering<'a>(&'a self, agent_id: &'a AgentId, supported: bool) -> BoxFuture<'a, ()>;
 
+    /// A remote agent's provider ended with no exit record coming
+    /// (nodeProtocol 27): capture its current steer route now and return the
+    /// clean-up that clears only that route, so a relaunch keeps its own.
+    fn agent_steering_lost(&self, agent_id: &AgentId) -> BoxFuture<'static, ()>;
+
     /// The machine now runs as an orchestrator and refused `refused_token`.
     fn machine_became_orchestrator(&self, machine_id: String, refused_token: String);
 

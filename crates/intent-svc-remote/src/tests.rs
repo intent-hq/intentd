@@ -1778,6 +1778,14 @@ impl intent_node_connections::NodeInbound for Recording {
         Box::pin(async {})
     }
 
+    fn agent_steering_lost(&self, agent_id: &AgentId) -> intent_core::BoxFuture<'static, ()> {
+        self.steering
+            .lock()
+            .unwrap()
+            .push((agent_id.clone(), false));
+        Box::pin(async {})
+    }
+
     fn machine_became_orchestrator(&self, _: String, _: String) {}
 
     fn homes_enabled(&self) -> bool {

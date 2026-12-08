@@ -110,6 +110,15 @@ impl AgentSteer {
         false
     }
 
+    /// The generation of the agent's current route, if any.
+    pub(crate) fn generation(&self, agent_id: &AgentId) -> Option<u64> {
+        self.routes
+            .lock()
+            .unwrap()
+            .get(agent_id)
+            .map(|r| r.generation)
+    }
+
     /// How the agent's live provider session takes a steer.
     pub(crate) fn method(&self, agent_id: &AgentId) -> Option<SteerMethod> {
         self.routes.lock().unwrap().get(agent_id).map(|r| r.method)

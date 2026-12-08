@@ -1564,30 +1564,42 @@ impl Shared {
     /// End every live agent sink with `error` and notify `inbound` that each
     /// ended agent's remote worker connection is gone.
     pub(crate) fn end_all_agents(&self, error: &str) -> usize {
+        let ended = self.end_all_agent_sinks(error);
+        self.clear_steering(&ended);
+        ended.len()
+    }
+
+    /// End every live agent sink and notify `inbound` of each worker loss;
+    /// the ended agents.
+    fn end_all_agent_sinks(&self, error: &str) -> Vec<AgentId> {
         let ended = self.agents.end_all(error);
         if let Some(inbound) = &self.inbound {
             for agent_id in &ended {
                 inbound.agent_worker_exited(agent_id);
             }
         }
-        self.clear_steering(&ended);
-        ended.len()
+        ended
     }
 
     /// `agents`' providers are gone with no exit record coming: drop their
     /// steer routes (nodeProtocol 27) so they stop showing as steerable.
+    /// Each route is captured here, before any relaunch can report a new
+    /// one, so the deferred clean-up never clears a newer session's route.
     fn clear_steering(&self, agents: &[AgentId]) {
-        let Some(inbound) = self.inbound.clone() else {
+        let Some(inbound) = &self.inbound else {
             return;
         };
         if agents.is_empty() || tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        let agents = agents.to_vec();
-        // caller-binding: allow — clears the steer routes of agents this link ended
+        let cleanups: Vec<_> = agents
+            .iter()
+            .map(|agent_id| inbound.agent_steering_lost(agent_id))
+            .collect();
+        // caller-binding: allow — clears the captured steer routes of agents this link ended
         tokio::spawn(async move {
-            for agent_id in &agents {
-                inbound.agent_steering(agent_id, false).await;
+            for cleanup in cleanups {
+                cleanup.await;
             }
         });
     }
@@ -1606,13 +1618,18 @@ impl Shared {
             }
         }
         self.stops_changed.send_modify(|n| *n += 1);
-        self.end_all_agents(error);
+        let mut ended = self.end_all_agent_sinks(error);
         if let Some(inbound) = &self.inbound {
             for agent_id in agents {
                 inbound.agent_worker_exited(agent_id);
             }
         }
-        self.clear_steering(agents);
+        for agent_id in agents {
+            if !ended.contains(agent_id) {
+                ended.push(agent_id.clone());
+            }
+        }
+        self.clear_steering(&ended);
     }
 
     /// A new process of `agent_id` is launched here: the mark of one lost

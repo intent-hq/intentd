@@ -867,6 +867,35 @@ async fn stopping_a_remote_agent_clears_its_steer_route() {
     assert!(!mgr.services.agent_steer().steerable(&id));
 }
 
+/// Review of intentd#4232: a lost agent's deferred steer clean-up clears
+/// only the route it captured, never the route of a relaunch that reported
+/// in before the clean-up ran.
+#[tokio::test]
+async fn a_late_steer_cleanup_keeps_a_relaunched_agents_route() {
+    let ws = WorkspaceId::from("ws-remote-steer-late");
+    let id = AgentId::from("agent-remote-steer-late");
+    let fake = FakeRuntime::new();
+    let port = Arc::new(RemoteRuntimes {
+        runtime: Some(fake.clone()),
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
+    mgr.ensure_started(&id, &ws).await.unwrap();
+    mgr.services.remote_agent_steering(&id, true).await;
+    assert!(mgr.services.agent_steer().steerable(&id));
+    let old_cleanup = mgr.services.remote_agent_steering_lost(&id);
+    // The relaunch reports its own route before the old clean-up runs.
+    mgr.services.remote_agent_steering(&id, true).await;
+    old_cleanup.await;
+    assert!(
+        mgr.services.agent_steer().steerable(&id),
+        "the relaunch's route survives the old clean-up"
+    );
+    // A clean-up captured now clears that route.
+    mgr.services.remote_agent_steering_lost(&id).await;
+    assert!(!mgr.services.agent_steer().steerable(&id));
+}
+
 /// With no node to run it, a placed agent's turn fails; it never falls
 /// back to a local process.
 #[tokio::test]
