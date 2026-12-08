@@ -426,6 +426,18 @@ impl Store {
         dispatch!(self, backend => backend.load_active_qualified_pr_monitors().await)
     }
 
+    /// Load every active, target-resolved PR monitor whose canonical job key
+    /// (`pr_monitor_job_key`) equals `key`, oldest first.
+    ///
+    /// # Errors
+    /// Returns `Internal` for a database failure or malformed stored row.
+    pub async fn load_active_pr_monitors_for_key(
+        &self,
+        key: &str,
+    ) -> Result<Vec<QualifiedPrMonitor>> {
+        dispatch!(self, backend => backend.load_active_pr_monitors_for_key(key).await)
+    }
+
     /// List an agent's rows with their original target evidence, including history.
     /// This supplies provenance for projection, never provider read authority.
     ///
@@ -529,6 +541,28 @@ impl crate::SqliteStore {
             .fetch_all(self.read_pool()).await
             .map_err(|e| intent_core::Error::Internal(format!("load qualified monitors: {e}")))?
             .iter().map(qualified_from_row).collect()
+    }
+
+    pub async fn load_active_pr_monitors_for_key(
+        &self,
+        key: &str,
+    ) -> Result<Vec<QualifiedPrMonitor>> {
+        let sql = format!(
+            "SELECT {COLUMNS}, {TARGET_COLUMNS} FROM pr_monitor \
+             WHERE state = 'active' AND target_provenance != 'unresolved' \
+               AND (target_provider || ':' || target_instance_base_url || '/' || \
+                 (CASE WHEN target_provider = 'github' THEN lower(target_project_path) ELSE target_project_path END) || \
+                 '#' || pr_number) = ? \
+             ORDER BY created_at, monitor_id"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(key)
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(|e| intent_core::Error::Internal(format!("load monitors for key: {e}")))?
+            .iter()
+            .map(qualified_from_row)
+            .collect()
     }
 
     pub async fn list_qualified_pr_monitors_by_agent(

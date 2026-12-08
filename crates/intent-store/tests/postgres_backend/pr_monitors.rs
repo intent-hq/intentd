@@ -456,6 +456,23 @@ async fn decoy_rows(store: &Store, tenant: &str, db: Option<&TestDb>) {
         )
         .await
         .unwrap());
+    // The subject qualifies `m-a` (#2) and re-arms `m-Z` (#1), which fire the
+    // `pr.monitor` trigger; leave decoy job rows with those keys for the
+    // tenant-isolation trap to guard.
+    for key in [
+        "github:https://github.com/org/repo#1",
+        "github:https://github.com/org/repo#2",
+    ] {
+        store
+            .ensure_keyed_job(
+                intent_store::PR_MONITOR_JOB_KIND,
+                key,
+                std::time::Duration::ZERO,
+                Some(intent_store::PR_MONITOR_JOB_PERIOD),
+            )
+            .await
+            .unwrap();
+    }
 }
 
 parity_test!(

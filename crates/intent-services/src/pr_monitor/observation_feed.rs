@@ -100,6 +100,7 @@ impl ObservationFeed {
     }
 
     /// Whether `key` is marked changed.
+    #[cfg(test)]
     pub(crate) fn is_changed(&self, key: &PrKey) -> bool {
         self.changed.contains(key)
     }
@@ -118,6 +119,7 @@ impl ObservationFeed {
     }
 
     /// Forget PRs no active monitor watches any more.
+    #[cfg(test)]
     pub(crate) fn retain(&mut self, monitored: &HashSet<PrKey>) {
         self.seen.retain(|key, _| monitored.contains(key));
         self.changed.retain(|key| monitored.contains(key));

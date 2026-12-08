@@ -84,6 +84,8 @@ mod nodes;
 mod notes;
 #[path = "support/postgres_schema.rs"]
 mod postgres_schema;
+#[path = "postgres_backend/pr_monitor_jobs.rs"]
+mod pr_monitor_jobs;
 #[path = "postgres_backend/pr_monitors.rs"]
 mod pr_monitors;
 #[path = "postgres_backend/pr_refresh_jobs.rs"]

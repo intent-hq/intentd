@@ -104,13 +104,6 @@ pub(crate) async fn flush(
     };
     let source = EventSource::capture(recipient.clone())?;
     let projection = Projection::new(recipient, admissions);
-    let sender = services
-        .review_monitor_controls
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(unavailable)?;
-    let permit = sender.try_reserve().map_err(|_| unavailable())?;
     let (reply, receive) = tokio::sync::oneshot::channel();
     let mut command = Some(Command {
         original,
@@ -121,12 +114,12 @@ pub(crate) async fn flush(
         check,
         reply,
     });
-    let mut permit = Some(permit);
     projection.with_current(&mut || {
-        permit
-            .take()
-            .ok_or_else(unavailable)?
-            .send(command.take().ok_or_else(unavailable)?);
+        let cmd = command.take().ok_or_else(unavailable)?;
+        services
+            .store_tasks
+            .spawn_draining(async move { cmd.run().await })
+            .ok_or_else(unavailable)?;
         Ok(())
     })?;
     let flushed = receive.await.map_err(|_| unavailable())??;

@@ -308,7 +308,8 @@ async fn ancestry_persisted_pending_is_suppressed_on_restart_and_flush() {
         for mixed in [false, true] {
             let (_db, _root, svc, _forge, ws, owner) = setup().await;
             let monitor = register(&svc, &ws, &owner).await;
-            let mut baseline = snapshot(|_| {});
+            let mut baseline: PrMonitorSnapshot =
+                serde_json::from_str(monitor.last_snapshot.as_deref().unwrap()).unwrap();
             baseline.requirements.ancestry = known(1);
             let mut last = baseline.clone();
             last.requirements.ancestry = known(2);
@@ -343,7 +344,7 @@ async fn ancestry_persisted_pending_is_suppressed_on_restart_and_flush() {
                 .await
                 .unwrap());
             if restart {
-                assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 1);
+                svc.poll_pr_monitors().await;
             } else {
                 assert_eq!(
                     svc.pr_monitor_flush_op(&ws, &monitor.monitor_id, false)
@@ -417,7 +418,7 @@ async fn ancestry_coalesced_pending_recomputes_downtime_changes_before_waking() 
             .await
             .unwrap());
         forge.edit(|s| s.conversation_comments = comments_after_restart);
-        assert_eq!(svc.rehydrate_pr_monitors().await.unwrap(), 1);
+        backdate(&svc, &monitor.monitor_id, "2020-01-01T00:00:00Z").await;
         assert!(
             !owner_messages(&svc, &owner).await.contains("PR monitor"),
             "a coalesced row must await the current forge state"

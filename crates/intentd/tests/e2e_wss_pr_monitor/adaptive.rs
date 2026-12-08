@@ -26,7 +26,7 @@ async fn idle_for(fx: &Fixture, seconds: i64) {
         .unwrap();
 }
 
-async fn polled_ago(fx: &Fixture, id: &intent_core::PrMonitorId, seconds: i64) {
+async fn polled_ago(fx: &Fixture, id: &intent_core::PrMonitorId, seconds: i64, tier_interval: u64) {
     let row = fx.services.store().get_pr_monitor(id).await.unwrap();
     assert!(fx
         .services
@@ -47,6 +47,28 @@ async fn polled_ago(fx: &Fixture, id: &intent_core::PrMonitorId, seconds: i64) {
         )
         .await
         .unwrap());
+    let key = intent_store::legacy_github_pr_monitor_job_key(
+        &row.repo_owner,
+        &row.repo_name,
+        row.pr_number.cast_unsigned(),
+    );
+    let elapsed = u64::try_from(seconds).unwrap_or(0);
+    let due_in = std::time::Duration::from_secs(tier_interval.saturating_sub(elapsed));
+    fx.services
+        .store()
+        .delete_keyed_job(intent_services::pr_monitor_job::PR_MONITOR_JOB, &key)
+        .await
+        .unwrap();
+    fx.services
+        .store()
+        .ensure_keyed_job(
+            intent_services::pr_monitor_job::PR_MONITOR_JOB,
+            &key,
+            due_in,
+            Some(intent_store::PR_MONITOR_JOB_PERIOD),
+        )
+        .await
+        .unwrap();
 }
 
 async fn call(fx: &Fixture, method: &str, mut params: Value) -> Value {
@@ -113,6 +135,7 @@ async fn adaptive_monitor_tiers_and_content_activity_over_wss() {
             &fx,
             &monitor.monitor_id,
             i64::try_from(interval / 2).unwrap(),
+            interval,
         )
         .await;
         let listed = call(&fx, "prMonitor.list", json!({})).await;
@@ -125,10 +148,25 @@ async fn adaptive_monitor_tiers_and_content_activity_over_wss() {
             &fx,
             &monitor.monitor_id,
             i64::try_from(interval).unwrap() + 1,
+            interval,
         )
         .await;
         fx.services.poll_due_pr_monitors().await;
         assert_eq!(fx.forge.fetches(), before + 1, "idle {idle}: due");
+        let key = intent_store::legacy_github_pr_monitor_job_key("o", "r", 42);
+        let status = fx
+            .services
+            .store()
+            .job_status(intent_services::pr_monitor_job::PR_MONITOR_JOB, &key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            status.due_in >= std::time::Duration::from_secs(interval.saturating_sub(5))
+                && status.due_in <= std::time::Duration::from_secs(interval + 5),
+            "idle {idle}: handler scheduled next due at tier {interval}s, got {:?}",
+            status.due_in
+        );
         let changed = next_event(&mut sub, "prMonitor:changed").await;
         assert_eq!(changed["data"]["monitorId"], monitor.monitor_id.as_str());
         let listed = call(&fx, "prMonitor.list", json!({})).await;
@@ -145,7 +183,7 @@ async fn adaptive_monitor_tiers_and_content_activity_over_wss() {
         assert_eq!(owner_messages(&fx).await, "[]", "debounce still holds");
     }
 
-    polled_ago(&fx, &monitor.monitor_id, 61).await;
+    polled_ago(&fx, &monitor.monitor_id, 61, 900).await;
     let before = fx.forge.fetches();
     fx.services.poll_due_pr_monitors().await;
     assert_eq!(
@@ -154,11 +192,25 @@ async fn adaptive_monitor_tiers_and_content_activity_over_wss() {
         "polling did not reset idle activity"
     );
     create_note(&fx).await;
+    polled_ago(&fx, &monitor.monitor_id, 61, 60).await;
     fx.services.poll_due_pr_monitors().await;
     assert_eq!(
         fx.forge.fetches(),
         before + 1,
         "wire note restores active cadence"
+    );
+    let key = intent_store::legacy_github_pr_monitor_job_key("o", "r", 42);
+    let status = fx
+        .services
+        .store()
+        .job_status(intent_services::pr_monitor_job::PR_MONITOR_JOB, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        status.due_in <= std::time::Duration::from_secs(65),
+        "wire note restored 60 s active cadence, got {:?}",
+        status.due_in
     );
 }
 

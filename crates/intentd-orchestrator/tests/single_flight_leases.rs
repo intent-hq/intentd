@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use intent_core::{AgentId, AgentSession, AgentStatus, Workspace, WorkspaceId};
 use intent_services::jobs::{JobContext, JobFuture, JobHandler, JobLimits, JobSpec};
+use intent_services::pr_monitor_job::{PrMonitorPollJob, PR_MONITOR_JOB};
 use intent_services::pr_refresh_job::{PrRefreshJob, PR_REFRESH_JOB};
 use intent_services::test_support::stub_forge::{GetPrPark, StubForge};
 use intent_services::Services;
@@ -373,6 +374,154 @@ async fn a_background_pr_refresh_that_lost_its_job_lease_writes_nothing() {
     assert_eq!(now.updated_at, before.updated_at, "nothing landed late");
     let status = other
         .job_status(PR_REFRESH_JOB, ws.as_str())
+        .await
+        .unwrap()
+        .expect("the row stays");
+    assert!(!status.finished, "the lost run records no result");
+    runner.abort();
+}
+
+/// Runs the `pr.monitor` job after another process took its job lease:
+/// Wraps `PrMonitorPollJob` to signal once its run finishes.
+struct PrMonitorNotifyOnEnd {
+    ended: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl JobHandler for PrMonitorNotifyOnEnd {
+    fn spec(&self) -> JobSpec {
+        PrMonitorPollJob.spec()
+    }
+
+    fn run(&self, ctx: JobContext) -> JobFuture {
+        use std::sync::atomic::Ordering;
+        let ended = Arc::clone(&self.ended);
+        let job = PrMonitorPollJob.run(ctx);
+        Box::pin(async move {
+            let result = job.await;
+            ended.fetch_add(1, Ordering::SeqCst);
+            result
+        })
+    }
+}
+
+/// A background `pr.monitor` run keeps its job lease's write guard: a run
+/// whose lease another process took mid-fetch writes no monitor state
+/// (`LeaseLost`) and records no result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_background_pr_monitor_that_lost_its_job_lease_writes_nothing() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("pr-monitor-job-lost");
+    let store_a = open(&pool, &tenant, "process-a").await;
+    let other = open(&pool, &tenant, "process-b").await;
+    let ws = seed_workspace(&store_a).await;
+    let owner = AgentId("owner-lost".into());
+    let now = intent_core::now_iso();
+    store_a
+        .insert_agent_session(&AgentSession {
+            id: owner.clone(),
+            workspace_id: ws.clone(),
+            name: "Owner".into(),
+            name_explicitly_set: true,
+            status: AgentStatus::Active,
+            created_at: now.clone(),
+            updated_at: now,
+            ..AgentSession::default()
+        })
+        .await
+        .expect("seed the owner");
+    let (monitor, _) = Services::new_isolated(store_a.clone())
+        .with_source_control(Arc::new(StubForge::default()))
+        .pr_monitor_register(&ws, &owner, "o", "r", 42)
+        .await
+        .expect("register monitor");
+    // Age `last_polled_at` past the poll interval so the run fetches the PR
+    // rather than debouncing on the registration poll.
+    sqlx::query(
+        "UPDATE pr_monitor SET last_polled_at = '2020-01-01T00:00:00Z' \
+         WHERE tenant_id = $1 AND monitor_id = $2",
+    )
+    .bind(&tenant)
+    .bind(&monitor.monitor_id.0)
+    .execute(&pool)
+    .await
+    .expect("age monitor last_polled_at");
+    let key = intent_store::legacy_github_pr_monitor_job_key("o", "r", 42);
+    store_a.wake_job(PR_MONITOR_JOB, &key).await.unwrap();
+    let before = store_a.get_pr_monitor(&monitor.monitor_id).await.unwrap();
+
+    // The PR is merged, so a run that writes would complete the monitor.
+    let park = Arc::new(GetPrPark::default());
+    let forge = Arc::new(StubForge {
+        get_pr_park: Some(Arc::clone(&park)),
+        merged_linked: true,
+        ..StubForge::default()
+    });
+    let a = Services::new_isolated(store_a.clone()).with_source_control(forge.clone());
+    let ended = Arc::new(AtomicU32::new(0));
+    let limits = JobLimits {
+        caps: intent_services::jobs::JobCaps::all(2),
+        poll_min: Duration::from_millis(10),
+        poll_max: Duration::from_millis(50),
+        stop_grace: Duration::from_secs(5),
+    };
+    let runner = a
+        .spawn_job_runner(
+            vec![Arc::new(PrMonitorNotifyOnEnd {
+                ended: Arc::clone(&ended),
+            })],
+            limits,
+        )
+        .unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(30)),
+        park.pause.wait_reached(),
+    )
+    .await
+    .expect("the run reaches the forge read");
+    // Lapse the run's job lease while it is parked in the forge read and let
+    // another process acquire it before the fetch returns.
+    sqlx::query(
+        "UPDATE lease SET expires_at = clock_timestamp() - interval '1 second' \
+         WHERE tenant_id = $1 AND scope = 'job.pr.monitor' AND lease_key = $2",
+    )
+    .bind(&tenant)
+    .bind(&key)
+    .execute(&pool)
+    .await
+    .expect("lapse the run's job lease");
+    let lease = other
+        .acquire_job_lease(PR_MONITOR_JOB, &key, Duration::from_secs(3600), 2)
+        .await
+        .expect("acquire the lapsed lease")
+        .expect("the lapsed lease is free");
+    assert!(lease.token() >= 2, "a newer holder");
+    park.pause.release();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(30)),
+        async {
+            while ended.load(Ordering::SeqCst) == 0 {
+                // timing-guard: poll interval while waiting for the runner
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("the run ends");
+    assert!(
+        !forge.seen_get_pr.lock().unwrap().is_empty(),
+        "the run read the PR"
+    );
+    let after = other.get_pr_monitor(&monitor.monitor_id).await.unwrap();
+    assert_eq!(
+        after.state,
+        intent_core::PrMonitorState::Active,
+        "a run that lost its job lease does not complete the monitor"
+    );
+    assert_eq!(after.updated_at, before.updated_at, "nothing landed late");
+    let status = other
+        .job_status(PR_MONITOR_JOB, &key)
         .await
         .unwrap()
         .expect("the row stays");

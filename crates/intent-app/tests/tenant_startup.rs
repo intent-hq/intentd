@@ -155,6 +155,7 @@ fn the_shared_jobs_are_upkeep_and_orchestration_work() {
             intent_services::git_root_maintenance::GIT_ROOT_MAINTENANCE_JOB,
             intent_services::jobs::RECONCILE_KEYED_JOB,
             intent_services::pr_refresh_job::PR_REFRESH_JOB,
+            intent_services::pr_monitor_job::PR_MONITOR_JOB,
             intent_store::HOOK_JOB_KIND,
             intent_svc_runtime::hook_jobs::HOOK_WAKE_OUTBOX_JOB,
         ]
@@ -186,8 +187,10 @@ fn the_shared_jobs_are_upkeep_and_orchestration_work() {
     assert_eq!(specs[6].first_delay, std::time::Duration::ZERO);
     assert!(specs[7].keyed, "a PR refresh row per workspace");
     assert_eq!(specs[7].class, intent_services::jobs::JobClass::Forge);
-    assert_eq!(specs[8].period, None, "a hook run is keyed, not periodic");
-    assert_eq!(specs[9].period, Some(std::time::Duration::from_secs(300)));
+    assert!(specs[8].keyed, "a PR monitor row per PR");
+    assert_eq!(specs[8].class, intent_services::jobs::JobClass::Forge);
+    assert_eq!(specs[9].period, None, "a hook run is keyed, not periodic");
+    assert_eq!(specs[10].period, Some(std::time::Duration::from_secs(300)));
 }
 
 /// The desktop daemon's job runner runs the token-usage scan: a scan job

@@ -174,6 +174,7 @@ mod note_write_lock;
 pub use note_write_lock::{NoteWriteLock, NoteWriteTx};
 mod orchestrator_only;
 pub use orchestrator_only::OrchestratorOnly;
+mod pr_monitor_job_repo;
 mod pr_monitor_repo;
 pub use intent_core::tenant_fence::TenantFence;
 mod invite_nonce_repo;
@@ -284,6 +285,10 @@ pub use node_invite_repo::{NodeInvite, NodeInviteRefusal, NodeInviteRevocation};
 pub use note_search_repo::{NoteFtsCursor, NoteFtsMatch, NoteFtsOptions};
 #[cfg(test)]
 pub(crate) use note_version_repo::MAX_NOTE_VERSIONS;
+pub use pr_monitor_job_repo::{
+    legacy_github_pr_monitor_job_key, pr_monitor_job_key, qualified_pr_monitor_job_key,
+    PR_MONITOR_JOB_KIND, PR_MONITOR_JOB_PERIOD, PR_MONITOR_KEYED_KIND,
+};
 pub use pr_monitor_repo::{
     pr_monitor_pause_error, MonitorQualificationOutcome, MonitorTargetProvenance,
     MonitorTargetUnresolvedReason, PersistedMonitorTarget, PrMonitorListEntry, PrMonitorPollUpdate,

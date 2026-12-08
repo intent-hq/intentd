@@ -195,12 +195,17 @@ async fn a_failing_listing_is_read_once_per_sweep() {
     let (_db, _root, svc, forge, ws, owner) = setup().await;
     forge.edit_quiet(|s| s.fail_open_prs = true);
     register(&svc, &ws, &owner).await;
-    svc.pr_monitor_register(&ws, &owner, "o", "r", 43)
+    let (ws2, owner2) = sibling_workspace(&svc, "agent-overlap-sibling").await;
+    svc.pr_monitor_register(&ws2, &owner2, "o", "r", 42)
         .await
         .unwrap();
     let (reads, listings) = (forge.fetches(), forge.sub_fetches("open_pr_files"));
     svc.poll_pr_monitors().await;
-    assert_eq!(forge.fetches() - reads, 2, "both PRs were polled");
+    assert_eq!(
+        forge.fetches() - reads,
+        1,
+        "sibling monitors share one PR fetch"
+    );
     assert_eq!(forge.sub_fetches("open_pr_files") - listings, 1);
 }
 

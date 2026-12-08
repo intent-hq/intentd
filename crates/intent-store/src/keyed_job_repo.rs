@@ -71,6 +71,7 @@ pub struct KeyedKind {
 /// added with its first keyed handler.
 pub const KEYED_KINDS: &[KeyedKind] = &[
     crate::hook_job_repo::HOOK_KEYED_KIND,
+    crate::pr_monitor_job_repo::PR_MONITOR_KEYED_KIND,
     crate::pr_refresh_job_repo::PR_REFRESH_KEYED_KIND,
 ];
 
