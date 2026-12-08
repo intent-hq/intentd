@@ -2718,7 +2718,7 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "Ask before a message re-sends a large conversation whose prompt cache has expired, \
              and offer to compact it or hand it off first (read by the app)",
             "agents",
-            true,
+            false,
         ),
         number(
             "agents.resumePromptThresholdTokens",
@@ -7806,7 +7806,7 @@ mod tests {
         let svc = SettingsService::new(&store, &secrets, Some(&registry));
 
         for (path, value) in [
-            ("agents.resumePromptEnabled", json!(true)),
+            ("agents.resumePromptEnabled", json!(false)),
             ("agents.resumePromptThresholdTokens", json!(200_000.0)),
             ("agents.autoCompactEnabled", json!(false)),
             ("agents.autoCompactThresholdTokens", json!(200_000.0)),
