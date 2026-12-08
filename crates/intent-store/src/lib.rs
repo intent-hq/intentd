@@ -144,6 +144,7 @@ mod host_membership_repo;
 mod idempotency_repo;
 mod job_repo;
 mod keyed_job_repo;
+mod pr_refresh_job_repo;
 pub use forge_budget_repo::{
     forge_pause_deadline_rfc3339, ForgeBudgetPolicy, ForgeBudgetStatus, ForgeGrant,
     ForgePauseChange, ForgeProbe, ForgeWaitingTake, FORGE_BUDGET_MAX_PAUSE, FORGE_BUDGET_MAX_WAIT,
@@ -287,6 +288,9 @@ pub use pr_monitor_repo::{
     pr_monitor_pause_error, MonitorQualificationOutcome, MonitorTargetProvenance,
     MonitorTargetUnresolvedReason, PersistedMonitorTarget, PrMonitorListEntry, PrMonitorPollUpdate,
     PreparedMonitorWrite, QualifiedPrMonitor, WorkspacePrMonitorReads, PR_MONITOR_PAUSE_MARKER,
+};
+pub use pr_refresh_job_repo::{
+    PR_REFRESH_JOB_KIND, PR_REFRESH_JOB_PERIOD, PR_REFRESH_KEYED_KIND, PR_REFRESH_RECONCILE_SPREAD,
 };
 pub use principal_repo::{
     ArchivedGuestSweep, CollaboratorAddOutcome, EffectiveWorkspaceMember, GuestCapFromSettings,

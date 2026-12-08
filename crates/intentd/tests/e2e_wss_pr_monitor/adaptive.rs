@@ -1,6 +1,7 @@
 //! Adaptive checks through the production TLS, bearer and Origin-checked transport.
-//! Persisted wall clocks control monitor due selection; Tokio's test clock controls
-//! automatic admission/cache expiry. No production clock or security bypass.
+//! Persisted wall clocks control monitor due selection and automatic admission (the
+//! workspace's `pr.refresh` job row); Tokio's test clock controls cache expiry, so
+//! [`advance`] moves both. No production clock or security bypass.
 use super::*;
 
 const TIERS: [(i64, u64); 5] = [
@@ -161,6 +162,21 @@ async fn adaptive_monitor_tiers_and_content_activity_over_wss() {
     );
 }
 
+/// Lets `by` pass for an automatic refresh: Tokio's clock for the discovery
+/// cache, and the workspace's `pr.refresh` row (its due time and last run,
+/// on the store's clock) for the job's admission.
+async fn advance(fx: &Fixture, by: Duration) {
+    tokio::time::advance(by).await;
+    assert!(
+        fx.services
+            .store()
+            .age_job(intent_store::PR_REFRESH_JOB_KIND, fx.ws_id.as_str(), by)
+            .await
+            .unwrap(),
+        "the workspace has a pr.refresh row"
+    );
+}
+
 /// Paused Tokio time must not auto-jump to transport/database deadlines while
 /// real socket or `SQLite` I/O is pending. Keep one runnable task until test drop;
 /// only explicit `advance()` changes the clock, including on assertion failure.
@@ -200,7 +216,7 @@ async fn adaptive_automatic_refresh_tiers_and_explicit_bypass_over_wss() {
         assert_eq!(first["prNumber"], 42, "{first}");
         assert_ne!(first["outcome"], "skipped");
         assert_eq!(fx.forge.fetches(), 1);
-        tokio::time::advance(Duration::from_secs(interval - 1)).await;
+        advance(&fx, Duration::from_secs(interval - 1)).await;
         for _ in 0..2 {
             let skipped = call(&fx, "pr.refresh", json!({"automatic":true})).await;
             assert_eq!(skipped["outcome"], "skipped", "idle {idle}: {skipped}");
@@ -208,7 +224,7 @@ async fn adaptive_automatic_refresh_tiers_and_explicit_bypass_over_wss() {
             assert_eq!(skipped["pullRequests"], first["pullRequests"]);
             assert_eq!(fx.forge.fetches(), 1, "reconnect cannot bypass admission");
         }
-        tokio::time::advance(Duration::from_secs(1)).await;
+        advance(&fx, Duration::from_secs(1)).await;
         let due = call(&fx, "pr.refresh", json!({"automatic":true})).await;
         assert_ne!(due["outcome"], "skipped", "idle {idle}: {due}");
         assert_eq!(fx.forge.fetches(), 2, "exactly due after {interval}s");
@@ -225,7 +241,7 @@ async fn adaptive_automatic_refresh_tiers_and_explicit_bypass_over_wss() {
         assert_eq!(fx.forge.fetches(), 4);
 
         if idle == 86_400 {
-            tokio::time::advance(Duration::from_secs(60)).await;
+            advance(&fx, Duration::from_secs(60)).await;
             let suppressed = call(&fx, "pr.refresh", json!({"automatic":true})).await;
             assert_eq!(suppressed["outcome"], "skipped");
             create_note(&fx).await;

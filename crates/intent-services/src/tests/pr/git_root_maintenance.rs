@@ -22,7 +22,8 @@ impl Services {
         }
         if let Some(sc) = sc {
             let mut deferrals = crate::pr_discovery::DeferralTally::default();
-            self.sweep_workspace_git_roots_tallied(ws, sc, interval_secs, &mut deferrals)
+            let roots = self.store.list_workspace_git_roots(&ws.id).await.unwrap();
+            self.sweep_workspace_git_roots_tallied(ws, roots, sc, interval_secs, &mut deferrals)
                 .await;
             deferrals.log(&self.pr_discovery);
         }
@@ -99,11 +100,11 @@ async fn maintained(svc: &Services, ws: &WorkspaceId, fixture: &Fixture) -> bool
     auto
 }
 
-/// The PR refresh sweep does no local root maintenance: after a full
-/// sweep with a forge, the submodule is not registered, the gone root is
+/// The PR refresh job does no local root maintenance: after a run with a
+/// forge, the submodule is not registered, the gone root is
 /// not pruned and the NULL commit SHA stays NULL.
 #[tokio::test]
-async fn the_pr_refresh_sweep_does_no_local_root_maintenance() {
+async fn the_pr_refresh_job_does_no_local_root_maintenance() {
     let parent = SweepRepo::init("main", None);
     let (_t, svc, ws) = sweep_setup(&parent.dir).await;
     let forge = Arc::new(StubForge::default());
@@ -111,7 +112,7 @@ async fn the_pr_refresh_sweep_does_no_local_root_maintenance() {
     let fixture = seed(&svc, &ws, &parent).await;
     active_at(&svc, &ws.id, time::OffsetDateTime::now_utc()).await;
 
-    svc.refresh_all_workspace_prs().await;
+    svc.run_due_pr_refresh_jobs().await;
 
     assert!(!maintained(&svc, &ws.id, &fixture).await);
 }

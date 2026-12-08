@@ -24,11 +24,12 @@
 //! prune every root as gone, so it needs gating first, and a full-run count
 //! shared by alternating processes would then belong in the job's state.
 //!
-//! The per-root PR refresh (forge work) stays in the PR refresh sweep
-//! (`Services::sweep_workspace_git_roots_tallied`), so disk and forge work
-//! are apart. Every step is fail-soft per root and idempotent, so a repeated
-//! run is harmless. One run at a time per tenant across processes (the job
-//! lease); a run whose lease was lost stops before the next workspace.
+//! The per-root PR refresh (forge work) runs in each workspace's
+//! `pr.refresh` job (`Services::sweep_workspace_git_roots_tallied`), so disk
+//! and forge work are apart. Every step is fail-soft per root and
+//! idempotent, so a repeated run is harmless. One run at a time per tenant
+//! across processes (the job lease); a run whose lease was lost stops
+//! before the next workspace.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

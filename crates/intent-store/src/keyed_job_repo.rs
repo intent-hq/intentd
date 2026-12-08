@@ -69,7 +69,10 @@ pub struct KeyedKind {
 
 /// Every keyed kind the `jobs.reconcile-keyed` job reconciles. A kind is
 /// added with its first keyed handler.
-pub const KEYED_KINDS: &[KeyedKind] = &[crate::hook_job_repo::HOOK_KEYED_KIND];
+pub const KEYED_KINDS: &[KeyedKind] = &[
+    crate::hook_job_repo::HOOK_KEYED_KIND,
+    crate::pr_refresh_job_repo::PR_REFRESH_KEYED_KIND,
+];
 
 /// What a reconcile changed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -237,6 +240,18 @@ impl Store {
     #[cfg(any(test, feature = "test-support"))]
     pub async fn delete_keyed_job(&self, kind: &str, key: &str) -> Result<bool> {
         dispatch!(self, backend => backend.delete_keyed_job(kind, key).await)
+    }
+
+    /// Moves job (`kind`, `key`) `by` into the past: its due time and its
+    /// last run's start and finish, as if the run had ended that much
+    /// earlier. `false` when there is no row. For tests of cadences.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::wake_job`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn age_job(&self, kind: &str, key: &str, by: Duration) -> Result<bool> {
+        dispatch!(self, backend => backend.age_job(kind, key, by).await)
     }
 }
 
@@ -420,6 +435,29 @@ impl crate::SqliteStore {
             tx.commit()
                 .await
                 .map_err(internal("ensure keyed job commit"))
+        })
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn age_job(&self, kind: &str, key: &str, by: Duration) -> Result<bool> {
+        let pool = self.write_pool().clone();
+        crate::with_write_txn_retry(|| async {
+            let by = millis(by);
+            let aged = sqlx::query(
+                "UPDATE job SET due_at = due_at - ?1, \
+                 last_started_at = last_started_at - ?1, \
+                 last_finished_at = last_finished_at - ?1 \
+                 WHERE kind = ?2 AND job_key = ?3",
+            )
+            .bind(by)
+            .bind(kind)
+            .bind(key)
+            .execute(&pool)
+            .await
+            .map_err(internal("age job"))?
+            .rows_affected();
+            Ok(aged > 0)
         })
         .await
     }

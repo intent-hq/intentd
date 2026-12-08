@@ -12,6 +12,8 @@
 use std::sync::Arc;
 
 use intent_core::{AgentId, AgentSession, AgentStatus, Workspace, WorkspaceId};
+use intent_services::jobs::{JobContext, JobFuture, JobHandler, JobLimits, JobSpec};
+use intent_services::pr_refresh_job::{PrRefreshJob, PR_REFRESH_JOB};
 use intent_services::test_support::stub_forge::{GetPrPark, StubForge};
 use intent_services::Services;
 use intent_store::postgres::{self, PgPool, PostgresOptions, TenantId};
@@ -89,7 +91,7 @@ fn get_pr_calls(forge: &StubForge) -> usize {
 }
 
 /// Both processes start one workspace's automatic PR refresh together:
-/// one takes the refresh lease and calls the forge; the other skips with
+/// one takes the `pr.refresh` job lease and calls the forge; the other skips with
 /// no forge call while it runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_processes_never_refresh_one_workspace_at_once() {
@@ -163,7 +165,7 @@ async fn a_refresh_that_lost_its_lease_writes_nothing_late() {
     // A's holder stops renewing long enough for the lease to lapse.
     sqlx::query(
         "UPDATE lease SET expires_at = clock_timestamp() \
-         WHERE tenant_id = $1 AND scope = 'pr-refresh' AND lease_key = $2",
+         WHERE tenant_id = $1 AND scope = 'job.pr.refresh' AND lease_key = $2",
     )
     .bind(&tenant)
     .bind(ws.as_str())
@@ -247,4 +249,133 @@ async fn two_processes_never_poll_one_monitor_at_once() {
     winner_park.pause.release();
     winner.await.unwrap();
     assert_eq!(get_pr_calls(&forge_a) + get_pr_calls(&forge_b), 1);
+}
+
+/// Runs the `pr.refresh` job after another process took its job lease:
+/// lapses the run's lease and acquires it on `other` before the job's
+/// first await, so the job's writes run under a lease it no longer holds.
+struct PrRefreshAfterLosingTheLease {
+    pool: PgPool,
+    tenant: String,
+    other: Store,
+    taken: Arc<std::sync::atomic::AtomicU32>,
+    ended: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl JobHandler for PrRefreshAfterLosingTheLease {
+    fn spec(&self) -> JobSpec {
+        PrRefreshJob.spec()
+    }
+
+    fn run(&self, ctx: JobContext) -> JobFuture {
+        use std::sync::atomic::Ordering;
+        let (pool, tenant, other) = (self.pool.clone(), self.tenant.clone(), self.other.clone());
+        let (taken, ended) = (Arc::clone(&self.taken), Arc::clone(&self.ended));
+        let key = ctx.run().key.clone();
+        let job = PrRefreshJob.run(ctx);
+        Box::pin(async move {
+            sqlx::query(
+                "UPDATE lease SET expires_at = clock_timestamp() - interval '1 second' \
+                 WHERE tenant_id = $1 AND scope = 'job.pr.refresh' AND lease_key = $2",
+            )
+            .bind(&tenant)
+            .bind(&key)
+            .execute(&pool)
+            .await
+            .expect("lapse the run's job lease");
+            let lease = other
+                .acquire_job_lease(
+                    PR_REFRESH_JOB,
+                    &key,
+                    std::time::Duration::from_secs(3600),
+                    2,
+                )
+                .await
+                .expect("acquire the lapsed lease")
+                .expect("the lapsed lease is free");
+            assert!(lease.token() >= 2, "a newer holder");
+            taken.fetch_add(1, Ordering::SeqCst);
+            let result = job.await;
+            ended.fetch_add(1, Ordering::SeqCst);
+            result
+        })
+    }
+}
+
+/// A background `pr.refresh` run keeps its job lease's write guard: a run
+/// whose lease another process took writes no PR state (`LeaseLost`) and
+/// records no result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_background_pr_refresh_that_lost_its_job_lease_writes_nothing() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("pr-refresh-job-lost");
+    let store_a = open(&pool, &tenant, "process-a").await;
+    let other = open(&pool, &tenant, "process-b").await;
+    let ws = seed_workspace(&store_a).await;
+    // The PR is merged, so a run that writes changes the workspace's link.
+    let forge = Arc::new(StubForge {
+        merged_linked: true,
+        ..StubForge::default()
+    });
+    let before = store_a.get_workspace(&ws).await.unwrap();
+    let a = Services::new_isolated(store_a.clone()).with_source_control(forge.clone());
+    let (taken, ended) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    let limits = JobLimits {
+        caps: intent_services::jobs::JobCaps::all(2),
+        poll_min: Duration::from_millis(10),
+        poll_max: Duration::from_millis(50),
+        stop_grace: Duration::from_secs(5),
+    };
+    let runner = a
+        .spawn_job_runner(
+            vec![Arc::new(PrRefreshAfterLosingTheLease {
+                pool: pool.clone(),
+                tenant: tenant.clone(),
+                other: other.clone(),
+                taken: Arc::clone(&taken),
+                ended: Arc::clone(&ended),
+            })],
+            limits,
+        )
+        .unwrap();
+    let until = |what: &'static str, n: &Arc<AtomicU32>| {
+        let n = Arc::clone(n);
+        async move {
+            tokio::time::timeout(
+                intentd_test_support::test_timeout(Duration::from_secs(30)),
+                async {
+                    while n.load(Ordering::SeqCst) == 0 {
+                        // timing-guard: poll interval while waiting for the runner
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                },
+            )
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+        }
+    };
+    until("the run to lose its lease", &taken).await;
+    until("the run to end", &ended).await;
+    assert!(
+        !forge.seen_get_pr.lock().unwrap().is_empty(),
+        "the run read the PR"
+    );
+    let now = other.get_workspace(&ws).await.unwrap();
+    // A run that kept its lease unlinks the merged PR 42 here (pr_number
+    // None) and bumps updated_at; the lost run must leave both as seeded.
+    assert_eq!(
+        now.pr_number,
+        Some(42),
+        "a run that lost its job lease writes no PR state"
+    );
+    assert_eq!(now.updated_at, before.updated_at, "nothing landed late");
+    let status = other
+        .job_status(PR_REFRESH_JOB, ws.as_str())
+        .await
+        .unwrap()
+        .expect("the row stays");
+    assert!(!status.finished, "the lost run records no result");
+    runner.abort();
 }

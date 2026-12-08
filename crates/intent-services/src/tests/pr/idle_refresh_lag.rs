@@ -1,4 +1,6 @@
 //! Regression: a lagged event bus must not drop an `agent:idle` PR refresh.
+//! The idle loop's nudge makes the workspace's `pr.refresh` job row due (the
+//! job runner refreshes it), so the replayed idle must pull that row due.
 use super::*;
 
 fn idle_new_event(ws: &WorkspaceId, agent: &str) -> intent_store::NewEvent {
@@ -46,6 +48,48 @@ async fn a_lagged_bus_does_not_drop_an_idle_pr_refresh() {
         .with_event_bus(bus.clone())
         .with_source_control(forge.clone());
 
+    // A run finished ten minutes ago (past the idle gate) and set the next
+    // one an hour out, so only the idle nudge makes the row due now.
+    let hour = std::time::Duration::from_secs(3600);
+    let lease = svc
+        .store()
+        .acquire_job_lease(
+            crate::pr_refresh_job::PR_REFRESH_JOB,
+            ws_id.as_str(),
+            hour,
+            u32::MAX,
+        )
+        .await
+        .unwrap()
+        .expect("the job lease is free");
+    svc.store()
+        .start_job(&lease, hour)
+        .await
+        .unwrap()
+        .expect("start");
+    svc.store()
+        .finish_job(&lease, intent_store::JobResult::Done { next: Some(hour) })
+        .await
+        .unwrap();
+    svc.store().release_lease(lease).await.unwrap();
+    svc.store()
+        .age_job(
+            crate::pr_refresh_job::PR_REFRESH_JOB,
+            ws_id.as_str(),
+            std::time::Duration::from_secs(600),
+        )
+        .await
+        .unwrap();
+    let due_in = || async {
+        svc.store()
+            .job_status(crate::pr_refresh_job::PR_REFRESH_JOB, ws_id.as_str())
+            .await
+            .unwrap()
+            .expect("the workspace's pr.refresh row")
+            .due_in
+    };
+    assert!(!due_in().await.is_zero(), "not due before the idle");
+
     let task = svc.spawn_idle_pr_refresh_loop();
     tokio::time::timeout(
         intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
@@ -76,34 +120,16 @@ async fn a_lagged_bus_does_not_drop_an_idle_pr_refresh() {
     tokio::time::timeout(
         intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
         async {
-            while svc
-                .store()
-                .get_workspace(&ws_id)
-                .await
-                .unwrap()
-                .pr_number
-                .is_none()
-            {
+            while !due_in().await.is_zero() {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         },
     )
     .await
-    .expect("lagged idle PR refresh must still link the PR");
-
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert_eq!(
-        forge.seen_pr_queries.lock().unwrap().len(),
-        1,
-        "one discovery for the recovered idle"
-    );
-    assert_eq!(
-        svc.store()
-            .events_by_type(&ws_id, "pr:linked", 10)
-            .await
-            .unwrap()
-            .len(),
-        1
+    .expect("the lagged idle must still pull the pr.refresh row due");
+    assert!(
+        forge.seen_pr_queries.lock().unwrap().is_empty(),
+        "the nudge itself makes no forge call; the job run does"
     );
     task.abort();
     svc.shutdown_store_writers().await;

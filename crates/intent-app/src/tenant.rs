@@ -19,6 +19,7 @@ use intent_services::auto_archive::AutoArchiveJob;
 use intent_services::auto_retire::AutoRetireJob;
 use intent_services::git_root_maintenance::GitRootMaintenanceJob;
 use intent_services::jobs::JobHandler;
+use intent_services::pr_refresh_job::PrRefreshJob;
 use intent_services::primary_identity_refresh::PrimaryIdentityRefreshJob;
 use intent_services::retention::{EventRetentionJob, IdempotencyReapJob, TenantSweepTiming};
 use intent_services::token_usage_scan::TokenUsageScanJob;
@@ -76,18 +77,8 @@ struct BackgroundLoop {
 /// [`TENANT_LOOPS`] are derived from this list so adding or removing a loop
 /// updates the counts automatically.
 const BACKGROUND_LOOPS: &[BackgroundLoop] = &[
-    // Background PR refresh (§7.6): periodically re-fetch linked PRs (and
-    // discover/link PRs for workspaces without one), persist any change, and
-    // emit `pr:*` events so clients update without polling.
-    // Forge work only, admitted per workspace on the shared idle cadence
-    // (§7.7); local git-root maintenance is the `git.root-maintenance` job.
-    // Safe when source control is unconfigured (the sweep logs and returns).
-    // Aborted on clean shutdown.
-    BackgroundLoop {
-        name: "pr_refresh",
-        gate: LoopGate::Orchestration,
-        start: |services| services.spawn_pr_refresh_loop(Duration::from_secs(60)),
-    },
+    // Background PR refresh (§7.6) runs as the keyed `pr.refresh` job (one
+    // row per workspace): see `shared_jobs`.
     // Centralized PR-monitor loop (`ws.pr.monitor`): every `[prMonitor]
     // pollSeconds` (read live, floor 10s), poll the due active monitors —
     // each PR on an effective interval stretched to fit the `[prMonitor]
@@ -128,10 +119,10 @@ const BACKGROUND_LOOPS: &[BackgroundLoop] = &[
         gate: LoopGate::Orchestration,
         start: Services::spawn_push_publisher,
     },
-    // Idle PR refresh worker: on `agent:idle`, check that workspace's branch
-    // PR, git roots, and stale PR monitors once, through the same automatic
-    // admission, rate-limit pause, and budgets as the 60 s sweep. No-op-safe
-    // without an event bus. Aborted on clean shutdown.
+    // Idle PR nudge worker: on `agent:idle`, make that workspace's
+    // `pr.refresh` job due now (unless it ran within the idle gate) and poll
+    // its stale PR monitors once, through the shared forge budget and pause.
+    // No-op-safe without an event bus. Aborted on clean shutdown.
     BackgroundLoop {
         name: "idle_pr_refresh",
         gate: LoopGate::Orchestration,
@@ -407,7 +398,11 @@ pub fn start_background(
 /// - The git-root maintenance ([`GitRootMaintenanceJob`], every three
 ///   minutes: submodule auto-detect, prune and commit-SHA backfill, active
 ///   workspaces each run and all of them every tenth): orchestration work,
-///   as the PR refresh loop it moved out of is, so none in node mode.
+///   as the PR refresh it moved out of is, so none in node mode.
+/// - The background PR refresh ([`PrRefreshJob`]): the keyed `pr.refresh`
+///   kind (class forge, one row per workspace the refresh serves, due at the
+///   workspace's check interval): orchestration work, as the loop it
+///   replaces was.
 /// - The keyed-job reconcile
 ///   ([`ReconcileKeyedJobsJob`](intent_services::jobs::reconcile::ReconcileKeyedJobsJob),
 ///   hourly, first at once): repairs the rows of the keyed kinds, which are
@@ -449,6 +444,7 @@ pub fn shared_jobs(
                 intent_services::jobs::reconcile::RECONCILE_KEYED_PERIOD,
             ),
         ));
+        jobs.push(Arc::new(PrRefreshJob));
         jobs.extend(intent_svc_runtime::hook_job_handlers());
     }
     jobs

@@ -137,7 +137,10 @@ const STATUS_SQL: &str = "SELECT state, period_ms, attempt, last_error, last_tok
      GREATEST(0, CEIL(EXTRACT(EPOCH FROM (due_at - clock_timestamp())) * 1000))::bigint \
        AS due_in_ms, \
      last_started_at IS NOT NULL AS started, \
-     (last_started_at IS NOT NULL AND last_finished_at IS NOT NULL) AS finished \
+     (last_started_at IS NOT NULL AND last_finished_at IS NOT NULL) AS finished, \
+     CASE WHEN last_finished_at IS NULL THEN NULL ELSE \
+       GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - last_finished_at)) * 1000))::bigint \
+     END AS since_finished_ms \
      FROM job WHERE tenant_id = $1 AND kind = $2 AND job_key = $3";
 
 fn internal(what: &'static str) -> impl Fn(sqlx::Error) -> intent_core::Error {
@@ -351,6 +354,9 @@ impl PgStore {
                 last_token: token_of(r.get("last_token")),
                 started: r.get("started"),
                 finished: r.get::<Option<bool>, _>("finished").unwrap_or(false),
+                since_finished: r
+                    .get::<Option<i64>, _>("since_finished_ms")
+                    .map(from_millis),
             })
         })
         .transpose()
