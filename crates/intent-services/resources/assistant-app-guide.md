@@ -445,7 +445,7 @@ dictation providers you have added. **Add provider** offers the ones not added y
 (ElevenLabs, OpenAI, fal.ai, and **Local Whisper**) and opens a dialog for the API key
 and model. Each provider's **⋯** menu has **Set as default**, **Edit**, and **Remove**;
 removing a cloud provider deletes its key, and removing Local Whisper deletes its
-downloaded models. On macOS, **OS dictation** is listed too, with **Set as default** only.
+downloaded models. On macOS, **OS dictation** is listed too, with **Set as default** only, when it can run on that Mac; if it cannot, it is hidden and dictation uses the default provider.
 Local Whisper transcribes on the
 computer running Intent's background service, with no API key, and the audio never
 leaves that computer. In its dialog, pick a model and select **Download** first: **Base** (148 MB)
