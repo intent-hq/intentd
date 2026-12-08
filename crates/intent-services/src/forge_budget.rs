@@ -741,4 +741,110 @@ mod tests {
             (3000, 300, 20)
         );
     }
+
+    /// Replaces the deleted cadence-planner quota math tests: verifies that
+    /// the shared `forge_budget` bucket slows its refill rate monotonically
+    /// as probed remaining quota drops, defers when remaining quota is zero,
+    /// clamps out-of-range share/rate settings, and falls back to the hourly
+    /// budget rate when the probe has no future reset window.
+    #[tokio::test]
+    async fn probed_remaining_quota_slows_refill_monotonically_and_clamps_settings() {
+        assert_eq!(
+            forge_budget_policy(1500, 0).share_percent,
+            MIN_PR_MONITOR_QUOTA_SHARE_PERCENT
+        );
+        assert_eq!(
+            forge_budget_policy(1500, 250).share_percent,
+            MAX_PR_MONITOR_QUOTA_SHARE_PERCENT
+        );
+        assert_eq!(
+            forge_budget_policy(0, 50).rate_per_hour,
+            MIN_PR_MONITOR_HOURLY_REQUEST_BUDGET
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("budget.db"))
+            .await
+            .unwrap();
+        let policy = forge_budget_policy(1500, 50);
+        let wait_for_probe = |key: &str, probe: Option<ForgeProbe>| {
+            let store = store.clone();
+            let key = key.to_string();
+            async move {
+                // Drain the bucket completely first so the next take returns Wait.
+                assert!(matches!(
+                    store
+                        .take_forge_budget(&key, policy.capacity, &policy)
+                        .await
+                        .unwrap(),
+                    ForgeGrant::Granted { .. }
+                ));
+                if let Some(p) = probe {
+                    store.record_forge_probe(&key, &p, &policy).await.unwrap();
+                }
+                match store
+                    .take_forge_budget(&key, PR_MONITOR_POLL_COST, &policy)
+                    .await
+                    .unwrap()
+                {
+                    ForgeGrant::Wait(wait) => wait,
+                    other => panic!("expected Wait on empty bucket, got {other:?}"),
+                }
+            }
+        };
+
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let reset_in_half_hour = now_secs + 1_800;
+        let baseline_wait = wait_for_probe("github:baseline", None).await;
+        // A probe whose reset is already in the past falls back to hourly budget alone.
+        let past_reset_wait = wait_for_probe(
+            "github:past-reset",
+            Some(ForgeProbe {
+                remaining: Some(10),
+                limit: Some(5000),
+                reset_at: Some(now_secs - 10),
+            }),
+        )
+        .await;
+        assert!(
+            past_reset_wait.abs_diff(baseline_wait) <= Duration::from_secs(1),
+            "past reset falls back to hourly rate: past={past_reset_wait:?}, baseline={baseline_wait:?}"
+        );
+
+        // Monotone non-increasing wait as remaining quota grows (0 -> 4000),
+        // and low remaining quota stretches the wait beyond the hourly budget.
+        let mut prev_wait = Duration::MAX;
+        for (idx, remaining) in [0_u64, 6, 30, 300, 4000].into_iter().enumerate() {
+            let wait = wait_for_probe(
+                &format!("github:rem-{idx}"),
+                Some(ForgeProbe {
+                    remaining: Some(remaining),
+                    limit: Some(5000),
+                    reset_at: Some(reset_in_half_hour),
+                }),
+            )
+            .await;
+            assert!(
+                wait <= prev_wait.saturating_add(Duration::from_millis(50)),
+                "remaining {remaining} waited {wait:?} > previous {prev_wait:?}"
+            );
+            prev_wait = wait;
+        }
+        let low_wait = wait_for_probe(
+            "github:low-300",
+            Some(ForgeProbe {
+                remaining: Some(300),
+                limit: Some(5000),
+                reset_at: Some(reset_in_half_hour),
+            }),
+        )
+        .await;
+        assert!(
+            low_wait > baseline_wait * 3,
+            "300 remaining / 50% / 1800s must slow refill well past hourly budget: low={low_wait:?}, baseline={baseline_wait:?}"
+        );
+    }
 }

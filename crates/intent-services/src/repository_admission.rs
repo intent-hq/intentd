@@ -39,6 +39,7 @@ use intent_core::{
 pub(crate) enum AdmissionError {
     Denied,
     Unavailable,
+    InProgress,
     Retired,
     BindingChanged,
     InvalidPlan,

@@ -20,6 +20,18 @@ const RETIRED: &[&str] = &[
     "\"pr-monitor-poll\"",
     "take_monitor_poll_lease",
     "acquire_monitor_poll_lease",
+    "effective_pr_monitor_interval_secs",
+    "plan_quota_cadence",
+    "pr_monitor_fetches_per_tick",
+    "QuotaWindow",
+    "QuotaCadence",
+    "LoggedCadence",
+    "pr_monitor_logged_interval",
+    "note_pr_monitor_cadence",
+    "note_pr_monitor_deferral",
+    "pr_monitor_quota_window",
+    "DueCandidate",
+    "select_due_pr_monitors",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

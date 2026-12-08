@@ -405,3 +405,135 @@ async fn registering_in_active_workspace_pulls_shared_dormant_job_forward() {
         status.due_in
     );
 }
+
+/// Check/Flush controls run inline under the PR key's `job.pr.monitor` lease:
+/// when another poll holds the lease, both `pr_monitor_check_and_flush` and
+/// `pr_monitor_flush` wait until the lease is released, then run and release
+/// the lease afterwards.
+#[tokio::test]
+async fn flush_and_check_wait_for_held_job_lease_and_release_after() {
+    let (_db, _root, svc, forge, ws, owner) = setup().await;
+    let svc = svc.with_pr_monitor_debounce_seconds(3600);
+    let monitor = register(&svc, &ws, &owner).await;
+    let key = legacy_github_pr_monitor_job_key("o", "r", 42);
+
+    // 1. Checked flush (`check: true`) waits for a held job lease, then polls
+    //    and emits once released, leaving the lease free afterwards.
+    forge.edit(|s| s.conversation_comments = 1);
+    let before = forge.fetches();
+    let held = svc
+        .store()
+        .acquire_job_lease(PR_MONITOR_JOB, &key, Duration::from_secs(600), u32::MAX)
+        .await
+        .unwrap()
+        .expect("hold pr.monitor job lease");
+
+    let check_task = tokio::spawn({
+        let (svc, ws, id) = (svc.clone(), ws.clone(), monitor.monitor_id.clone());
+        async move { svc.pr_monitor_check_and_flush(&ws, &id).await }
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !check_task.is_finished(),
+        "pr_monitor_check_and_flush must wait while the PR key's job lease is held"
+    );
+    assert_eq!(
+        forge.fetches(),
+        before,
+        "no forge fetch while another holder owns the PR key's job lease"
+    );
+
+    svc.store().release_lease(held).await.unwrap();
+    let checked = check_task.await.unwrap().expect("checked flush succeeds");
+    assert!(checked, "checked flush delivered the new comment");
+    assert_eq!(forge.fetches(), before + 1);
+    let free = svc
+        .store()
+        .acquire_job_lease(PR_MONITOR_JOB, &key, Duration::from_secs(600), u32::MAX)
+        .await
+        .unwrap()
+        .expect("checked flush released the job lease");
+    svc.store().release_lease(free).await.unwrap();
+
+    // 2. Unchecked flush (`check: false`) also waits for a held job lease,
+    //    then delivers pending changes once released and releases the lease.
+    forge.edit(|s| s.conversation_comments = 2);
+    svc.poll_pr_monitors().await;
+    let row = svc
+        .store()
+        .get_pr_monitor(&monitor.monitor_id)
+        .await
+        .unwrap();
+    assert!(!row.pending_changes.is_empty());
+
+    let held = svc
+        .store()
+        .acquire_job_lease(PR_MONITOR_JOB, &key, Duration::from_secs(600), u32::MAX)
+        .await
+        .unwrap()
+        .expect("hold pr.monitor job lease");
+    let flush_task = tokio::spawn({
+        let (svc, ws, id) = (svc.clone(), ws.clone(), monitor.monitor_id.clone());
+        async move { svc.pr_monitor_flush(&ws, &id).await }
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !flush_task.is_finished(),
+        "pr_monitor_flush must wait while the PR key's job lease is held"
+    );
+
+    svc.store().release_lease(held).await.unwrap();
+    let flushed = flush_task.await.unwrap().expect("unchecked flush succeeds");
+    assert!(flushed, "unchecked flush delivered pending changes");
+    let free = svc
+        .store()
+        .acquire_job_lease(PR_MONITOR_JOB, &key, Duration::from_secs(600), u32::MAX)
+        .await
+        .unwrap()
+        .expect("unchecked flush released the job lease");
+    svc.store().release_lease(free).await.unwrap();
+}
+
+/// When the PR key's `job.pr.monitor` lease stays held past the flush wait
+/// timeout, both Check and Flush report "in progress" (`Error::StoreBusy`)
+/// without issuing a forge call or delivering a wake.
+#[tokio::test]
+async fn flush_and_check_report_in_progress_when_job_lease_stays_held() {
+    let (_db, _root, svc, forge, ws, owner) = setup().await;
+    let svc = svc.with_pr_monitor_debounce_seconds(3600);
+    svc.set_pr_monitor_flush_lease_timeout(Duration::from_millis(100));
+    let monitor = register(&svc, &ws, &owner).await;
+    let key = legacy_github_pr_monitor_job_key("o", "r", 42);
+
+    forge.edit(|s| s.conversation_comments = 1);
+    svc.poll_pr_monitors().await;
+    let before = forge.fetches();
+
+    let held = svc
+        .store()
+        .acquire_job_lease(PR_MONITOR_JOB, &key, Duration::from_secs(600), u32::MAX)
+        .await
+        .unwrap()
+        .expect("hold pr.monitor job lease");
+
+    let check_err = svc
+        .pr_monitor_check_and_flush(&ws, &monitor.monitor_id)
+        .await
+        .expect_err("checked flush must report in progress while lease stays held");
+    assert!(
+        matches!(check_err, Error::StoreBusy(ref msg) if msg.contains("in progress")),
+        "expected StoreBusy(\"in progress\"), got {check_err:?}"
+    );
+    assert_eq!(forge.fetches(), before, "no forge fetch on timeout");
+
+    let flush_err = svc
+        .pr_monitor_flush(&ws, &monitor.monitor_id)
+        .await
+        .expect_err("unchecked flush must report in progress while lease stays held");
+    assert!(
+        matches!(flush_err, Error::StoreBusy(ref msg) if msg.contains("in progress")),
+        "expected StoreBusy(\"in progress\"), got {flush_err:?}"
+    );
+
+    svc.store().release_lease(held).await.unwrap();
+}

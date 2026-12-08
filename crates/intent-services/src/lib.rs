@@ -1787,10 +1787,6 @@ pub struct Services {
     /// from the settings registry; values outside [floor, ceiling] are
     /// clamped at read time.
     pr_monitor_quota_share_percent: Option<u64>,
-    /// The last cadence (effective per-PR poll interval, or a quota
-    /// deferral) the monitor loop logged, so a cadence change is logged
-    /// once — never per tick. Shared across clones.
-    pr_monitor_logged_interval: ProcessLocal<Arc<Mutex<Option<pr_monitor::LoggedCadence>>>>,
     /// Explicit override for the debounce quiet window (seconds) before a
     /// changed PR's consolidated wake is delivered. `None` — the production
     /// wiring — reads `prMonitor.debounceSeconds` live from the settings
@@ -1816,6 +1812,10 @@ pub struct Services {
     test_review_monitoring_recipient: bool,
     #[cfg(test)]
     test_review_monitor_write_ready: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+    /// Test-only: compress how long PR-monitor Check/Flush controls wait for a
+    /// held `job.pr.monitor` lease before reporting "in progress".
+    #[cfg(test)]
+    test_pr_monitor_flush_lease_timeout: Arc<Mutex<Option<std::time::Duration>>>,
     /// Upper bound on one shared forge fetch within a PR-monitor sweep (60 s
     /// in production) — defense in depth above the client-level network
     /// timeouts, so a hung connection can never wedge the sweep loop. Tests
@@ -2608,10 +2608,6 @@ impl Services {
             pr_monitor_poll_seconds: None,
             pr_monitor_hourly_request_budget: None,
             pr_monitor_quota_share_percent: None,
-            pr_monitor_logged_interval: ProcessLocal::new(
-                "pr_monitor_logged_interval",
-                Arc::new(Mutex::new(None)),
-            ),
             pr_monitor_debounce_seconds: None,
             pr_monitors_max_per_agent: None,
             pr_monitor_registration: ProcessLocal::new("pr_monitor_registration", Arc::default()),
@@ -2627,6 +2623,8 @@ impl Services {
             test_review_monitoring_recipient: false,
             #[cfg(test)]
             test_review_monitor_write_ready: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_pr_monitor_flush_lease_timeout: Arc::new(Mutex::new(None)),
             pr_monitor_fetch_timeout: pr_monitor::PR_MONITOR_FETCH_TIMEOUT,
             pr_refresh_fetch_timeout: PR_REFRESH_FETCH_TIMEOUT,
             forge_pause_seen: ProcessLocal::new(
@@ -2821,6 +2819,13 @@ impl Services {
     pub(crate) fn with_pr_monitor_fetch_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.pr_monitor_fetch_timeout = timeout;
         self
+    }
+
+    /// Test-only: override how long PR-monitor Check/Flush controls wait for a
+    /// held `job.pr.monitor` lease before reporting "in progress".
+    #[cfg(test)]
+    pub(crate) fn set_pr_monitor_flush_lease_timeout(&self, timeout: std::time::Duration) {
+        *self.test_pr_monitor_flush_lease_timeout.lock().unwrap() = Some(timeout);
     }
 
     /// Test-only: compress the per-workspace timeout of the PR-refresh sweep
