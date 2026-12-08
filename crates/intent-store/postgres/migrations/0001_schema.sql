@@ -2406,6 +2406,54 @@ $$;
 CREATE OR REPLACE TRIGGER agent_session_stats_after_payload_update AFTER UPDATE OF body ON agent_message_payload
     FOR EACH ROW EXECUTE FUNCTION trg_agent_session_stats_after_payload_update();
 
+-- PR refresh as a keyed job (`pr_refresh_job_repo.rs`): the workspace's own
+-- write keeps its `pr.refresh` job row. An insert or a change that makes the
+-- workspace served writes the row due now; a change that makes it not served,
+-- and its delete, remove it. The period (900000 ms) only caps a failed run's
+-- retry.
+-- sqlite: 0219_pr_refresh_job.sql
+CREATE OR REPLACE FUNCTION trg_pr_refresh_job_workspace_ai() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF new.archived = 0 AND new.is_remote = 0 AND new.plain_folder = 0 AND new.status NOT IN ('Archived', 'Retired', 'Deleted')
+        AND new.id <> '__chief__' AND substr(new.id, 1, 9) <> '__home__:' THEN
+        INSERT INTO job (tenant_id, kind, job_key, period_ms, due_at, created_at)
+        VALUES (new.tenant_id, 'pr.refresh', new.id, 900000, clock_timestamp(), clock_timestamp())
+        ON CONFLICT (tenant_id, kind, job_key) DO NOTHING;
+    END IF;
+    RETURN NULL;
+END
+$$;
+CREATE OR REPLACE TRIGGER pr_refresh_job_workspace_ai AFTER INSERT ON workspace
+    FOR EACH ROW EXECUTE FUNCTION trg_pr_refresh_job_workspace_ai();
+
+CREATE OR REPLACE FUNCTION trg_pr_refresh_job_workspace_au() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT (new.archived = 0 AND new.is_remote = 0 AND new.plain_folder = 0 AND new.status NOT IN ('Archived', 'Retired', 'Deleted')) THEN
+        DELETE FROM job WHERE kind = 'pr.refresh' AND job_key = new.id AND job.tenant_id = new.tenant_id;
+    ELSIF NOT (old.archived = 0 AND old.is_remote = 0 AND old.plain_folder = 0 AND old.status NOT IN ('Archived', 'Retired', 'Deleted'))
+        AND new.id <> '__chief__' AND substr(new.id, 1, 9) <> '__home__:' THEN
+        INSERT INTO job (tenant_id, kind, job_key, period_ms, due_at, created_at)
+        VALUES (new.tenant_id, 'pr.refresh', new.id, 900000, clock_timestamp(), clock_timestamp())
+        ON CONFLICT (tenant_id, kind, job_key) DO NOTHING;
+        UPDATE job SET due_at = LEAST(due_at, clock_timestamp()),
+            wake_due_at = LEAST(COALESCE(wake_due_at, clock_timestamp()), clock_timestamp())
+        WHERE kind = 'pr.refresh' AND job_key = new.id AND state = 'scheduled' AND job.tenant_id = new.tenant_id;
+    END IF;
+    RETURN NULL;
+END
+$$;
+CREATE OR REPLACE TRIGGER pr_refresh_job_workspace_au AFTER UPDATE OF archived, status, is_remote, plain_folder ON workspace
+    FOR EACH ROW EXECUTE FUNCTION trg_pr_refresh_job_workspace_au();
+
+CREATE OR REPLACE FUNCTION trg_pr_refresh_job_workspace_ad() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM job WHERE kind = 'pr.refresh' AND job_key = old.id AND job.tenant_id = old.tenant_id;
+    RETURN NULL;
+END
+$$;
+CREATE OR REPLACE TRIGGER pr_refresh_job_workspace_ad AFTER DELETE ON workspace
+    FOR EACH ROW EXECUTE FUNCTION trg_pr_refresh_job_workspace_ad();
+
 CREATE OR REPLACE FUNCTION trg_host_member_added_ai() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     UPDATE host_membership_state SET revision = revision + 1, member_count = member_count + 1 WHERE id = 1 AND host_membership_state.tenant_id = new.tenant_id;

@@ -7085,7 +7085,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_pr_committed_delta_survives_refresh_loop_abort() {
+    async fn workspace_pr_committed_delta_survives_job_runner_abort() {
         use crate::periodic_shutdown_tests::{drain_held, entered, hold};
         let (db, _root, svc, _forge, ws, _owner) = setup().await;
         let svc = svc.with_pr_refresh_fetch_timeout(Duration::from_millis(100));
@@ -7096,7 +7096,16 @@ mod tests {
         workspace.pr_number = Some(42);
         svc.store().update_workspace(&workspace).await.unwrap();
         let commit = hold(&svc, "pr");
-        let task = svc.spawn_pr_refresh_loop(Duration::from_millis(1));
+        let task = svc
+            .spawn_job_runner(
+                vec![std::sync::Arc::new(crate::pr_refresh_job::PrRefreshJob)],
+                crate::jobs::JobLimits {
+                    poll_min: Duration::from_millis(1),
+                    poll_max: Duration::from_millis(10),
+                    ..crate::jobs::JobLimits::default()
+                },
+            )
+            .expect("an owner runs jobs");
         entered(&commit).await;
         tokio::time::sleep(Duration::from_millis(150)).await;
         // The held commit still owns its clone of the pause point: a fetch
@@ -14930,7 +14939,7 @@ mod tests {
             .await
             .unwrap();
         forge.edit(|s| s.rate_limit_get_pr = true);
-        svc.refresh_all_workspace_prs().await;
+        svc.run_due_pr_refresh_jobs().await;
         assert!(
             svc.sweeps_rate_limited().await,
             "the PR-refresh sweep opened the global pause"

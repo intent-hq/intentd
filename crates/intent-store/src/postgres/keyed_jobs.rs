@@ -184,4 +184,26 @@ impl PgStore {
         tx.commit().await.map_err(db)?;
         Ok(deleted)
     }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn age_job(&self, kind: &str, key: &str, by: Duration) -> Result<bool> {
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        let by_ms = i64::try_from(by.as_millis()).unwrap_or(i64::MAX);
+        let aged = sqlx::query(
+            "UPDATE job SET due_at = due_at - $4 * interval '1 millisecond', \
+             last_started_at = last_started_at - $4 * interval '1 millisecond', \
+             last_finished_at = last_finished_at - $4 * interval '1 millisecond' \
+             WHERE tenant_id = $1 AND kind = $2 AND job_key = $3",
+        )
+        .bind(self.tenant())
+        .bind(kind)
+        .bind(key)
+        .bind(by_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal("age job"))?
+        .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(aged > 0)
+    }
 }

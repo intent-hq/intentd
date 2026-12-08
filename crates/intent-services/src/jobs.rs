@@ -82,7 +82,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use intent_core::Result;
-use intent_store::{job_retry_delay, JobRun, JobSeed, LeaseFence, JOB_DELAY_MAX};
+use intent_store::{
+    job_retry_delay, JobCap, JobRun, JobSeed, JobState, LeaseFence, LeaseKeeper, JOB_DELAY_MAX,
+};
 
 use crate::Services;
 
@@ -433,7 +435,7 @@ pub(crate) fn jittered(delay: Duration, unit: f64) -> Duration {
 }
 
 /// A uniform number in 0..=1; 0.5 (no jitter) if the OS has no randomness.
-fn unit_random() -> f64 {
+pub(crate) fn unit_random() -> f64 {
     let mut bytes = [0_u8; 4];
     if getrandom::fill(&mut bytes).is_err() {
         return 0.5;
@@ -487,6 +489,111 @@ impl Services {
             self.job_wake.notify_one();
         }
         Ok(pulled)
+    }
+
+    /// Runs job (`kind`, `key`) here and now, as a runner would, when `ready`
+    /// says so of its row: under its job lease (counted against `class`'s
+    /// default cap for `kind`), with `run`'s store writes guarding the lease,
+    /// then records the result and the next due time as the runner does
+    /// ([`JobNext`]; an error is a failed attempt). A row `ready` accepts
+    /// before its due time is made due under the lease first. For work a
+    /// request runs inline whose result it needs (`pr.refreshAutomatic`).
+    /// `run` gets the lease's fence and returns the next due time and its
+    /// output.
+    ///
+    /// `Ok(None)` (and `run` never runs) when the row is missing or dead,
+    /// `ready` refuses it, its lease is held, or the class is full; also
+    /// when the lease is lost during the run, whose result is then not
+    /// recorded. `keyed` says whether the run may remove the row
+    /// ([`JobNext::Remove`]).
+    ///
+    /// # Errors
+    ///
+    /// A store error before the run; the run's own error, after it was
+    /// recorded as a failed attempt.
+    pub(crate) async fn run_job_now<T, F>(
+        &self,
+        kind: &str,
+        key: &str,
+        class: JobClass,
+        keyed: bool,
+        ready: impl FnOnce(&intent_store::JobStatus) -> bool,
+        run: impl FnOnce(LeaseFence) -> F,
+    ) -> Result<Option<T>>
+    where
+        F: Future<Output = Result<(JobNext, T)>>,
+    {
+        let store = self.store();
+        let Some(status) = store.job_status(kind, key).await? else {
+            return Ok(None);
+        };
+        if status.state != JobState::Scheduled || !ready(&status) {
+            return Ok(None);
+        }
+        let kinds = [kind];
+        let cap = JobCap {
+            kinds: &kinds,
+            cap: JobCaps::default().get(class),
+        };
+        let Some(lease) = store
+            .acquire_class_job_lease(kind, key, DEFAULT_LEASE_TTL, cap)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let keeper = LeaseKeeper::keep(store.clone(), lease);
+        let retry_after = job_retry_after(status.attempt.saturating_add(1), status.period);
+        let started = {
+            let held = keeper.lease().await;
+            match held.as_ref() {
+                Some(lease) => {
+                    // Under the lease no runner starts the row between the
+                    // pull and the start; the start clears the pull's wake.
+                    let due = if status.due_in.is_zero() {
+                        Ok(true)
+                    } else {
+                        store.pull_job_due(kind, key, Duration::ZERO).await
+                    };
+                    match due {
+                        Ok(true) => store.start_job(lease, retry_after).await,
+                        Ok(false) => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Ok(None),
+            }
+        };
+        let started = match started {
+            Ok(Some(started)) => started,
+            Ok(None) => {
+                keeper.release(store).await;
+                return Ok(None);
+            }
+            Err(e) => {
+                keeper.release(store).await;
+                return Err(e);
+            }
+        };
+        let ran = tokio::select! {
+            biased;
+            () = keeper.fired() => {
+                tracing::info!(kind, key, "job run now: the job lease was lost; the run records nothing");
+                return Ok(None);
+            }
+            ran = keeper.guard_writes(run(keeper.fence())) => ran,
+        };
+        let rules = runner::RunRules {
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+            keyed,
+            next_min: JobLimits::default().poll_min,
+        };
+        let result = runner::result_of(ran.as_ref().map(|(next, _)| *next), &started, rules);
+        runner::finish(store, &keeper, kind, result).await;
+        keeper.release(store).await;
+        // The row's next due time moved: a runner sleeping on the old one
+        // reads it again.
+        self.job_wake.notify_one();
+        ran.map(|(_, out)| Some(out))
     }
 
     /// Wakes this process's runner to read the due rows again: after a

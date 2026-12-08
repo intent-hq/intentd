@@ -12,10 +12,11 @@
 //!   `prMonitor.quotaSharePercent` of the probed `remaining` until its
 //!   reset. Capacity is a tenth of the hourly rate, at least
 //!   [`FORGE_BUDGET_MIN_CAPACITY`].
-//! - **Costs.** Reserved before a run and settled after it with the run's
-//!   counted requests: a PR monitor poll [`PR_MONITOR_POLL_COST`], a
-//!   workspace refresh [`workspace_refresh_cost`], a repository list
-//!   [`REPOSITORY_LIST_COST`].
+//! - **Costs.** Reserved before a forge read and settled after it with the
+//!   read's counted requests: a PR monitor poll [`PR_MONITOR_POLL_COST`], a
+//!   PR record read [`RECORD_READ_COST`], a repository list
+//!   [`REPOSITORY_LIST_COST`]. A background PR refresh run
+//!   (`crate::pr_refresh_job`) is charged through the reads it makes.
 //! - **Lists are not starved.** A denied repository list marks the bucket
 //!   as waiting; until it is served (or its mark expires,
 //!   [`FORGE_LIST_HOLD_TTL`] after its wait), smaller takes leave its cost
@@ -67,26 +68,11 @@ pub(crate) const FORGE_LIST_HOLD_TTL: Duration =
 /// One PR monitor poll: the PR read, its reviews and its comments.
 pub(crate) const PR_MONITOR_POLL_COST: u64 = crate::pr_monitor::PR_MONITOR_REQUESTS_PER_POLL;
 
-/// A workspace refresh's own reads, and those of each git root with a PR.
-pub(crate) const WORKSPACE_REFRESH_COST: u64 = 4;
-pub(crate) const ROOT_REFRESH_COST: u64 = 4;
-
 /// One background PR record read (the record, plus retry and redirect hops).
 pub(crate) const RECORD_READ_COST: u64 = 4;
 
 /// A capped repository-wide PR list (every page).
 pub(crate) const REPOSITORY_LIST_COST: u64 = crate::pr_discovery::LIST_RESERVATION as u64;
-
-/// The cost of refreshing a workspace with `roots_with_pr` git roots that
-/// carry a PR.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the PR refresh job reserves it (slice 3b)")
-)]
-pub(crate) fn workspace_refresh_cost(roots_with_pr: usize) -> u64 {
-    let roots = u64::try_from(roots_with_pr).unwrap_or(u64::MAX);
-    WORKSPACE_REFRESH_COST.saturating_add(roots.saturating_mul(ROOT_REFRESH_COST))
-}
 
 /// The bucket of a forge instance: `<provider>:<instance base URL>`, the
 /// provider and the URL's scheme and host lowercased, without a trailing
@@ -696,17 +682,11 @@ mod tests {
 
     #[test]
     fn every_job_cost_fits_the_smallest_bucket() {
-        for cost in [
-            PR_MONITOR_POLL_COST,
-            REPOSITORY_LIST_COST,
-            workspace_refresh_cost(1),
-        ] {
+        for cost in [PR_MONITOR_POLL_COST, REPOSITORY_LIST_COST, RECORD_READ_COST] {
             assert!(cost <= FORGE_BUDGET_MIN_CAPACITY, "cost {cost}");
         }
         assert_eq!(PR_MONITOR_POLL_COST, 3);
         assert_eq!(REPOSITORY_LIST_COST, 40);
-        assert_eq!(workspace_refresh_cost(0), 4);
-        assert_eq!(workspace_refresh_cost(3), 16);
     }
 
     // Only a repository list marks the budget as waiting; every smaller
@@ -717,11 +697,7 @@ mod tests {
     fn small_background_takes_hold_back_for_a_waiting_list() {
         let policy = forge_budget_policy(MIN_PR_MONITOR_HOURLY_REQUEST_BUDGET, 50);
         assert_eq!(policy.hold_min_cost, REPOSITORY_LIST_COST);
-        for small in [
-            PR_MONITOR_POLL_COST,
-            RECORD_READ_COST,
-            workspace_refresh_cost(1),
-        ] {
+        for small in [PR_MONITOR_POLL_COST, RECORD_READ_COST] {
             assert!(small < policy.hold_min_cost, "cost {small}");
             assert!(
                 small + REPOSITORY_LIST_COST <= policy.capacity,

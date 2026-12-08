@@ -567,18 +567,18 @@ impl JobRunner {
 
 /// The rules a run's result follows.
 #[derive(Clone, Copy)]
-struct RunRules {
+pub(super) struct RunRules {
     /// A one-shot job goes dead after this many attempts.
-    max_attempts: u32,
+    pub(super) max_attempts: u32,
     /// Whether the job is keyed: only then may a run remove its row.
-    keyed: bool,
+    pub(super) keyed: bool,
     /// The floor on a handler's next delay.
-    next_min: Duration,
+    pub(super) next_min: Duration,
 }
 
 /// The result `ran` records for `run` under `rules`.
-fn result_of(
-    ran: Result<JobNext, Error>,
+pub(super) fn result_of(
+    ran: Result<JobNext, &Error>,
     run: &intent_store::JobRun,
     rules: RunRules,
 ) -> JobResult {
@@ -607,7 +607,7 @@ fn result_of(
             failed("a job the runner seeds cannot remove its row".to_owned())
         }
         Err(e) => {
-            if expected(&e) {
+            if expected(e) {
                 tracing::info!(kind = run.kind, key = run.key, attempt = run.attempt, error = %e, "job run stopped");
             } else {
                 tracing::warn!(kind = run.kind, key = run.key, attempt = run.attempt, error = %e, "job run failed");
@@ -644,12 +644,12 @@ async fn run_one(
         keeper.release(&store).await;
         return;
     };
-    let result = result_of(ran, &run, rules);
+    let result = result_of(ran.as_ref().copied(), &run, rules);
     finish(&store, &keeper, &run.kind, result).await;
     keeper.release(&store).await;
 }
 
-async fn finish(store: &Store, keeper: &LeaseKeeper, kind: &str, result: JobResult) {
+pub(super) async fn finish(store: &Store, keeper: &LeaseKeeper, kind: &str, result: JobResult) {
     let finished = {
         let held = keeper.lease().await;
         match held.as_ref() {

@@ -1185,7 +1185,7 @@ async fn shared_discovery_redirected_quota_admission_opens_sweep_pause() {
             .is_none());
         assert_eq!(counts(&traffic), (1, 0, 0));
         let first = consumer(&svc, "feature", "r").await;
-        svc.refresh_all_workspace_prs().await;
+        svc.run_due_pr_refresh_jobs().await;
         assert_eq!(
             counts(&traffic),
             (1, 4, 0),
@@ -1208,7 +1208,7 @@ async fn shared_discovery_redirected_quota_admission_opens_sweep_pause() {
         let checkout = SweepRepo::init("later", Some("https://github.com/o/other.git"));
         let root = sweep_root(&later.id, &checkout.dir, Some(("o", "other")));
         svc.store().upsert_workspace_git_root(&root).await.unwrap();
-        svc.refresh_all_workspace_prs().await;
+        svc.run_due_pr_refresh_jobs().await;
         assert!(svc.shared_pr_record(sc.as_ref(), &repo, 43).await.is_err());
         assert_eq!(counts(&traffic), (1, 4, 0));
         assert_eq!(
@@ -1827,7 +1827,7 @@ async fn automatic_http_admission_and_cache_use_each_workspace_tier() {
         // admission, and the exact active/idle interval admits fresh HTTP.
         svc.pr_discovery
             .age_entries(std::time::Duration::from_secs(interval));
-        svc.age_automatic_pr_refresh(&ws, interval - 10);
+        svc.age_pr_refresh_job(&ws, interval - 10).await;
         intent_core::with_caller(
             owner_caller(&svc).await,
             svc.pr_refresh_automatic(ws.clone()),
@@ -1835,7 +1835,7 @@ async fn automatic_http_admission_and_cache_use_each_workspace_tier() {
         .await
         .unwrap();
         assert_eq!(api.requests.lock().unwrap().len(), 2);
-        svc.age_automatic_pr_refresh(&ws, 10);
+        svc.age_pr_refresh_job(&ws, 10).await;
         intent_core::with_caller(owner_caller(&svc).await, svc.pr_refresh_automatic(ws))
             .await
             .unwrap();
@@ -1867,7 +1867,7 @@ async fn budget_deferral_logs_one_summary_per_repository_not_per_root() {
     with_traffic(traffic.clone(), async {
         svc.exhaust_forge_budget().await;
         let guard = warnings.install();
-        svc.refresh_all_workspace_prs().await;
+        svc.run_due_pr_refresh_jobs().await;
         drop(guard);
     })
     .await;
@@ -1896,6 +1896,18 @@ async fn budget_deferral_logs_one_summary_per_repository_not_per_root() {
         summary.contains(&format!("deferred_reads={}", ROOTS + 1)),
         "one fresh denial plus every slot-shared copy: {summary}"
     );
+    // The deferral is not a job failure either: the run finished, with no
+    // attempt counted and no error, and comes back at its interval.
+    let status = svc
+        .store()
+        .job_status(crate::pr_refresh_job::PR_REFRESH_JOB, ws_id.as_str())
+        .await
+        .unwrap()
+        .expect("the workspace's pr.refresh row");
+    assert!(status.finished);
+    assert_eq!(status.attempt, 0, "not a failure");
+    assert!(status.last_error.is_none(), "{:?}", status.last_error);
+    assert!(!status.due_in.is_zero(), "due again later");
 }
 
 /// The lease can also run out mid-listing (here: redirect hops spend all 40
@@ -1919,7 +1931,7 @@ async fn mid_listing_lease_denial_is_summarized_like_an_up_front_deferral() {
     let warnings = Warnings::default();
     with_traffic(traffic.clone(), async {
         let guard = warnings.install();
-        svc.refresh_all_workspace_prs().await;
+        svc.run_due_pr_refresh_jobs().await;
         drop(guard);
     })
     .await;
@@ -1962,7 +1974,7 @@ async fn relink_discovery_deferral_is_counted_in_the_summary() {
             .unwrap();
         svc.exhaust_forge_budget().await;
         let guard = warnings.install();
-        svc.refresh_all_workspace_prs().await;
+        svc.run_due_pr_refresh_jobs().await;
         drop(guard);
     })
     .await;
@@ -2007,7 +2019,7 @@ async fn non_deferral_root_failures_still_warn_per_root() {
     }
     let warnings = Warnings::default();
     let guard = warnings.install();
-    svc.refresh_all_workspace_prs().await;
+    svc.run_due_pr_refresh_jobs().await;
     drop(guard);
     assert_eq!(
         warnings.containing("root refresh failed").len(),

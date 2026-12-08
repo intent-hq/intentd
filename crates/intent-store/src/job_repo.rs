@@ -168,6 +168,9 @@ pub struct JobStatus {
     pub started: bool,
     /// Whether the last started run recorded a result.
     pub finished: bool,
+    /// Time since the last started run recorded its result; `None` while a
+    /// run is in flight or before the first run finished.
+    pub since_finished: Option<Duration>,
 }
 
 /// The default retry delay before attempt `attempt + 1`: 30 s, doubling
@@ -755,7 +758,8 @@ impl crate::SqliteStore {
         let row = sqlx::query(
             "SELECT state, period_ms, due_at, attempt, last_error, last_token, \
              last_started_at IS NOT NULL AS started, \
-             (last_started_at IS NOT NULL AND last_finished_at IS NOT NULL) AS finished \
+             (last_started_at IS NOT NULL AND last_finished_at IS NOT NULL) AS finished, \
+             last_finished_at \
              FROM job WHERE kind = ? AND job_key = ?",
         )
         .bind(kind)
@@ -774,6 +778,9 @@ impl crate::SqliteStore {
                 last_token: token_of(r.get("last_token")),
                 started: r.get("started"),
                 finished: r.get::<Option<bool>, _>("finished").unwrap_or(false),
+                since_finished: r
+                    .get::<Option<i64>, _>("last_finished_at")
+                    .map(|at| from_millis(now.saturating_sub(at))),
             })
         })
         .transpose()

@@ -177,6 +177,7 @@ pub mod host_exec_stream;
 mod installed_cli;
 pub mod jobs;
 mod pending_delete_sweep;
+pub mod pr_refresh_job;
 pub mod replica;
 pub mod self_fence;
 pub mod settings_store_follower;
@@ -269,7 +270,6 @@ mod repository_read_policy;
 mod repository_read_source;
 
 mod agent_list_cache;
-mod automatic_pr_refresh;
 pub mod checkpoint;
 pub mod cursor_cli;
 pub mod dedupe_keys;
@@ -280,6 +280,7 @@ mod harness;
 mod history_xml;
 #[cfg(test)]
 mod human_attribution_tests;
+mod idle_pr_refresh;
 mod image_dimensions;
 mod invite_ops;
 mod issue_cache;
@@ -1751,7 +1752,6 @@ pub struct Services {
     /// read within `prCache.maxAgeSeconds` (see [`pr_monitor::PrCache`]).
     /// In-memory only; shared across clones.
     pr_cache: ProcessLocal<pr_monitor::PrCache>,
-    automatic_pr_refresh: ProcessLocal<Arc<Mutex<automatic_pr_refresh::Admission>>>,
     pr_discovery: ProcessLocal<pr_discovery::Discovery>,
     /// Agent-created PRs being listed on their git root
     /// ([`Services::spawn_link_created_prs`]), so a second report of one
@@ -1918,21 +1918,21 @@ pub struct Services {
 }
 
 /// Pause inserted between per-workspace iterations of the background sweeps
-/// ([`Services::refresh_all_workspace_prs`] / [`Services::scan_all_token_usage`])
+/// (the git-root maintenance job / [`Services::scan_all_token_usage`])
 /// so a single sweep never monopolizes `SQLite` pool slots: a real sleep (not a
 /// bare `yield_now`) lets queued interactive acquires win the slot between
 /// workspaces (intent-hq/monorepo#703).
 pub(crate) const SWEEP_INTER_WORKSPACE_PAUSE: std::time::Duration =
     std::time::Duration::from_millis(50);
 
-/// Upper bound on one workspace's PR refresh within the background sweep
-/// ([`Services::refresh_all_workspace_prs`]) — defense in depth above the
+/// Upper bound on one workspace's PR refresh within a background run
+/// (the `pr.refresh` job, [`pr_refresh_job`]) — defense in depth above the
 /// client-level network timeouts, mirroring the PR-monitor sweep's
 /// [`pr_monitor::PR_MONITOR_FETCH_TIMEOUT`] (intent-hq/monorepo#1988
 /// lineage), so a forge call that pends indefinitely (e.g. a TCP connection
-/// that went dark) surfaces as a logged per-workspace warning while the sweep
-/// proceeds to the next workspace, instead of permanently wedging the single
-/// serialized [`Services::spawn_pr_refresh_loop`] task for every workspace.
+/// that went dark) surfaces as a logged per-workspace warning while the
+/// run goes on to the workspace's roots, instead of holding the job lease
+/// (and a forge-class place) indefinitely.
 ///
 /// This is an *aggregate* budget over one workspace's whole refresh (the
 /// linked-PR re-fetch plus, when that PR ended, relink discovery via
@@ -2627,10 +2627,6 @@ impl Services {
             ),
             job_wake: ProcessLocal::new("job_wake", Arc::new(tokio::sync::Notify::new())),
             pr_cache: ProcessLocal::new("pr_cache", Arc::new(Mutex::new(HashMap::new()))),
-            automatic_pr_refresh: ProcessLocal::new(
-                "automatic_pr_refresh",
-                Arc::new(Mutex::new(automatic_pr_refresh::Admission::default())),
-            ),
             pr_discovery: ProcessLocal::new("pr_discovery", pr_discovery::Discovery::default()),
             created_pr_retries: ProcessLocal::new("created_pr_retries", Arc::default()),
             issue_cache: ProcessLocal::new("issue_cache", Arc::new(Mutex::new(HashMap::new()))),
@@ -5679,6 +5675,8 @@ impl Services {
         }
 
         if transitioned {
+            // The workspace's PR check interval drops to the active one.
+            self.pull_pr_refresh_on_activity(workspace_id);
             publish_event(
                 self.event_bus.as_ref(),
                 activity_changed_event(workspace_id, WorkspaceActivity::AgentRunning),
@@ -6895,24 +6893,26 @@ impl Services {
     }
 
     /// Refresh one workspace's tracked git roots' PR linkage (monorepo#2053),
-    /// run by the background PR-refresh sweep after the workspace's own PR
-    /// refresh: each root whose automatic refresh is admitted is refreshed
-    /// by its current branch against its detected repo
-    /// ([`Services::refresh_git_root_pr`]). A root whose path is gone is
-    /// skipped without a forge call. Forge work only: the local
-    /// maintenance (submodule auto-detect, prune, commit-SHA backfill) runs
-    /// as the `git.root-maintenance` job ([`git_root_maintenance`]).
+    /// in the workspace's `pr.refresh` job run after the workspace's own PR
+    /// refresh ([`pr_refresh_job`]): each of `roots` is refreshed by its
+    /// current branch against its detected repo
+    /// ([`Services::refresh_git_root_pr`]), under the run's job lease. A root
+    /// whose path is gone is skipped without a forge call. Forge work only:
+    /// the local maintenance (submodule auto-detect, prune, commit-SHA
+    /// backfill) runs as the `git.root-maintenance` job
+    /// ([`git_root_maintenance`]).
     ///
     /// Fail-soft per root: every per-root error is logged and never aborts
-    /// the sweep, so a bad root never fails the workspace refresh. A
+    /// the run, so a bad root never fails the workspace refresh. A
     /// request-budget deferral is not a per-root failure: it is counted into
-    /// the caller's per-sweep `deferrals`, which
-    /// [`pr_discovery::DeferralTally::log`] reports once per repository
-    /// (intent-hq/intent#7264). Each per-root forge refresh is bounded by
-    /// [`PR_REFRESH_FETCH_TIMEOUT`] like the workspace refresh itself.
+    /// the caller's `deferrals`, which [`pr_discovery::DeferralTally::log`]
+    /// reports once per repository (intent-hq/intent#7264). Each per-root
+    /// forge refresh is bounded by [`PR_REFRESH_FETCH_TIMEOUT`] like the
+    /// workspace refresh itself.
     async fn sweep_workspace_git_roots_tallied(
         &self,
         ws: &Workspace,
+        roots: Vec<intent_core::WorkspaceGitRoot>,
         sc: &Arc<dyn intent_sourcecontrol::SourceControl>,
         interval_secs: u64,
         deferrals: &mut pr_discovery::DeferralTally,
@@ -6920,17 +6920,6 @@ impl Services {
         if ws.is_remote || ws.archived || ws.plain_folder {
             return;
         }
-        let roots = match self.store.list_workspace_git_roots(&ws.id).await {
-            Ok(roots) => roots,
-            Err(e) => {
-                tracing::warn!(
-                    workspace = %ws.id.as_str(),
-                    error = %e,
-                    "git root sweep: listing roots failed"
-                );
-                return;
-            }
-        };
         for root in roots {
             // A forge whose quota is exhausted is skipped for the remaining
             // roots (monorepo#2961).
@@ -6947,23 +6936,13 @@ impl Services {
                     continue;
                 }
             }
-            let Some(permit) =
-                self.admit_automatic_pr_refresh(&ws.id, Some(root.id.as_str()), interval_secs)
-            else {
-                continue;
-            };
             let root_id = root.id.clone();
             let root_repo = root.repo();
-            // `None`: another process is refreshing this root now.
-            let Some(refreshed) = permit
-                .run(pr_discovery::automatically_refresh(
-                    interval_secs,
-                    self.refresh_git_root_pr(root, sc),
-                ))
-                .await
-            else {
-                continue;
-            };
+            let refreshed = pr_discovery::automatically_refresh(
+                interval_secs,
+                self.refresh_git_root_pr(root, sc),
+            )
+            .await;
             match refreshed {
                 Err(Error::RateLimited(detail)) => {
                     intent_sourcecontrol::traffic::with_caller(
@@ -6973,7 +6952,7 @@ impl Services {
                     .await;
                 }
                 // The repository's shared slot hands the same deferral to
-                // every root: summarized once per repository per sweep.
+                // every root: summarized once per repository per run.
                 Err(e) if pr_discovery::is_budget_deferral(&e) => {
                     tracing::debug!(
                         workspace = %ws.id.as_str(),
@@ -8007,213 +7986,6 @@ impl Services {
                 .await;
         }
         Ok(())
-    }
-
-    /// Refresh active workspaces' PR linkage: existing links are re-fetched
-    /// (persisting deltas + emitting `pr:updated`/`pr:unlinked`), and unlinked
-    /// workspaces discover a matching open PR by head ref or baseRef
-    /// (per §7.6 — `pr.head.ref == workspace.branch` OR
-    /// [`pr_ops::matches_base_ref`]), persisting the
-    /// link + emitting `pr:linked` on first match. Remote/archived workspaces and
-    /// those lacking repo/branch info are skipped. Errors are logged per
-    /// workspace and never abort the sweep.
-    ///
-    /// Forge admission follows the shared meaningful-work idle cadence and
-    /// remembers failed attempts. Frontend automatic commands use the same
-    /// reservation; local git-root maintenance runs as the `git.root-maintenance`
-    /// job ([`git_root_maintenance`]).
-    ///
-    /// The sweep operates on the workspace snapshot taken at sweep start
-    /// (`list_workspaces`); each workspace is passed into the refresh path
-    /// as-is instead of being re-read per iteration, and the sweep pauses
-    /// [`SWEEP_INTER_WORKSPACE_PAUSE`] between workspaces so it never
-    /// monopolizes `SQLite` pool slots (intent-hq/monorepo#703).
-    ///
-    /// Each per-workspace refresh is bounded by [`PR_REFRESH_FETCH_TIMEOUT`]
-    /// so a hung forge call maps into the existing log-and-continue error
-    /// path instead of wedging the loop (intent-hq/monorepo#1988 lineage).
-    async fn refresh_all_workspace_prs(&self) {
-        let services = self.clone();
-        if let Some(owner) =
-            self.store_tasks
-                .spawn_draining(intent_sourcecontrol::traffic::inherit_context(async move {
-                    services.refresh_all_workspace_prs_owned().await;
-                }))
-        {
-            if let Err(error) = owner.await {
-                tracing::error!(%error, "PR refresh sweep failed");
-            }
-        }
-    }
-
-    async fn refresh_all_workspace_prs_owned(&self) {
-        // Plain folders have no PRs or git roots (§5.1): they never enter the
-        // sweep, so it spends no forge budget or local git work on them.
-        let workspaces = match self
-            .store
-            .list_workspaces(intent_core::WorkspaceListFilter::ACTIVE)
-            .await
-        {
-            Ok(mut list) => {
-                list.retain(|ws| !ws.plain_folder);
-                list
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "pr refresh: listing workspaces failed");
-                return;
-            }
-        };
-        let ids: Vec<_> = workspaces.iter().map(|ws| ws.id.clone()).collect();
-        self.automatic_pr_refresh
-            .lock()
-            .unwrap()
-            .retain_workspaces(&ids);
-        let intervals = match self
-            .workspace_automatic_check_intervals(&ids, time::OffsetDateTime::now_utc())
-            .await
-        {
-            Ok(intervals) => intervals,
-            Err(error) => {
-                tracing::warn!(%error, "PR refresh: activity projection failed");
-                return;
-            }
-        };
-        // Resolve the SourceControl provider once per sweep to avoid spamming
-        // warnings when unconfigured and hitting keychain/gh on the blocking pool
-        // once per workspace (Copilot review comment on PR #131). Forge work
-        // is admitted per workspace/root below.
-        if workspaces.is_empty() {
-            return;
-        }
-        // An unavailable provider (no credentials / gh setup) ends the sweep:
-        // it does forge work only (local root maintenance is the
-        // `git.root-maintenance` job's).
-        let sc = match pr_ops::resolve_source_control(
-            self.source_control.clone(),
-            self.github_api_base_uri.as_deref(),
-            &self.secret_source(),
-        )
-        .await
-        {
-            Ok(sc) => sc,
-            Err(e) => {
-                tracing::warn!(error = %e, "pr refresh: source control unavailable, skipping PR refresh");
-                return;
-            }
-        };
-        // A paused tick consults the shared quota probe here: the pause
-        // lifts early once the quota has recovered (monorepo#2961).
-        intent_sourcecontrol::traffic::with_caller(
-            intent_sourcecontrol::traffic::Caller::WorkspaceRefresh,
-            self.maybe_lift_rate_limit_pause(&sc),
-        )
-        .await;
-        let mut deferrals = pr_discovery::DeferralTally::default();
-        for ws in workspaces {
-            if self.settings_tasks.is_closed() {
-                break;
-            }
-            // STAB-3 fix: refresh all workspaces (discovery + update), not just
-            // those already linked. `refresh_workspace_pr_with_sc` skips
-            // ineligible workspaces internally.
-            let ws_id = ws.id.clone();
-            let interval = intervals.get(&ws_id).copied().unwrap_or(60);
-            // Forge reads share a deadline inside the refresh. Its admitted
-            // store/event continuation remains owned after that deadline.
-            //
-            // The rate-limit gate is re-checked per workspace (not once per
-            // sweep) so a limit hit mid-sweep stops the remaining forge
-            // calls immediately instead of burning them into the exhausted
-            // quota (monorepo#2961).
-            let paused = self.sweeps_rate_limited().await;
-            let admitted = (!paused)
-                .then(|| self.admit_automatic_pr_refresh(&ws_id, None, interval))
-                .flatten()
-                .map(|permit| (&sc, permit));
-            let refreshed = match admitted {
-                // `None` from `run`: another process is refreshing it now.
-                Some((sc, permit)) => permit
-                    .run(pr_discovery::automatically_refresh(
-                        interval,
-                        self.refresh_workspace_pr_with_sc(ws.clone(), sc),
-                    ))
-                    .await
-                    .map(|refreshed| (sc, refreshed)),
-                None => None,
-            };
-            if let Some((sc, refreshed)) = refreshed {
-                match refreshed {
-                    Err(Error::RateLimited(detail)) => {
-                        intent_sourcecontrol::traffic::with_caller(
-                            intent_sourcecontrol::traffic::Caller::WorkspaceRefresh,
-                            self.pause_sweeps_for_rate_limit(sc, &detail),
-                        )
-                        .await;
-                    }
-                    Err(e) if pr_discovery::is_budget_deferral(&e) => {
-                        tracing::debug!(
-                            workspace = %ws_id.as_str(),
-                            "pr refresh: workspace refresh deferred by request budget"
-                        );
-                        deferrals.workspace(ws.repo());
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            workspace = %ws_id.as_str(),
-                            error = %e,
-                            "pr refresh: workspace refresh failed"
-                        );
-                    }
-                    Ok(_) => {}
-                }
-            }
-            // After the workspace's own refresh, refresh its tracked git
-            // roots' PRs (monorepo#2053). Fail-soft internally, per-root
-            // timeouts inside. Their local maintenance is the
-            // `git.root-maintenance` job's.
-            self.sweep_workspace_git_roots_tallied(&ws, &sc, interval, &mut deferrals)
-                .await;
-            // Release the SQLite pool slot between workspaces so queued
-            // interactive acquires win it (intent-hq/monorepo#703).
-            tokio::time::sleep(SWEEP_INTER_WORKSPACE_PAUSE).await;
-        }
-        deferrals.log(&self.pr_discovery);
-    }
-
-    /// Spawn the background PR refresh loop (§7.6): every `interval` (60 s at
-    /// the composition root) it sweeps active workspaces — discovering open PRs
-    /// by head-ref or baseRef match for unlinked workspaces (emitting
-    /// `pr:linked`) and updating linked PRs (emitting
-    /// `pr:updated`/`pr:unlinked`). The first sweep runs after one `interval`
-    /// and admits each workspace immediately after restart; thereafter the
-    /// shared idle cadence gates forge work. Each sweep pauses [`SWEEP_INTER_WORKSPACE_PAUSE`]
-    /// between workspaces so it never monopolizes `SQLite` pool slots. Missed
-    /// ticks are skipped (no pile-up). No-op-safe when source control is
-    /// unconfigured: the sweep logs and does nothing. Local git-root
-    /// maintenance is the `git.root-maintenance` job
-    /// ([`git_root_maintenance`]).
-    /// Returns the task handle so the composition root can
-    /// hold/abort it.
-    #[must_use]
-    pub fn spawn_pr_refresh_loop(
-        &self,
-        interval: std::time::Duration,
-    ) -> tokio::task::JoinHandle<()> {
-        let services = self.clone();
-        intent_core::spawn_daemon(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Consume the immediate first tick so the loop waits one interval.
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    biased;
-                    () = services.settings_tasks.closed() => break,
-                    _ = ticker.tick() => {}
-                }
-                services.refresh_all_workspace_prs().await;
-            }
-        })
     }
 
     /// **Reconciliation** pass for one workspace's durable `tokenUsage`

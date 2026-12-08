@@ -89,7 +89,7 @@ fn get_pr_calls(forge: &StubForge) -> usize {
 }
 
 /// Both processes start one workspace's automatic PR refresh together:
-/// one takes the refresh lease and calls the forge; the other skips with
+/// one takes the `pr.refresh` job lease and calls the forge; the other skips with
 /// no forge call while it runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_processes_never_refresh_one_workspace_at_once() {
@@ -163,7 +163,7 @@ async fn a_refresh_that_lost_its_lease_writes_nothing_late() {
     // A's holder stops renewing long enough for the lease to lapse.
     sqlx::query(
         "UPDATE lease SET expires_at = clock_timestamp() \
-         WHERE tenant_id = $1 AND scope = 'pr-refresh' AND lease_key = $2",
+         WHERE tenant_id = $1 AND scope = 'job.pr.refresh' AND lease_key = $2",
     )
     .bind(&tenant)
     .bind(ws.as_str())

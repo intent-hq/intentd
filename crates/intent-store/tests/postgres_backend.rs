@@ -86,6 +86,8 @@ mod notes;
 mod postgres_schema;
 #[path = "postgres_backend/pr_monitors.rs"]
 mod pr_monitors;
+#[path = "postgres_backend/pr_refresh_jobs.rs"]
+mod pr_refresh_jobs;
 #[path = "postgres_backend/presence_focus.rs"]
 mod presence_focus;
 #[path = "postgres_backend/principals.rs"]
