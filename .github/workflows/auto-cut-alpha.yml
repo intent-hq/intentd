@@ -8,7 +8,7 @@
 # promotions stay manual (promote-beta.yml / promote-stable.yml) — this
 # workflow only affects the alpha cut.
 #
-# Triggers — event-chained cut plus an hourly cron backstop:
+# Triggers — event-chained cut plus a 10-minute cron backstop:
 # - push to main: a merged change chains straight into a cut instead of
 #   waiting for the next cron tick. Push-triggered runs poll (30s interval,
 #   up to 15 min total) for release-plz to refresh the Release PR to
@@ -19,26 +19,31 @@
 #       recognized up front by its commit-message shape — the squash commit
 #       keeps release-plz's `chore(...): release vX.Y.Z` message — and
 #       exits before any polling, so a cut never chains into another cut;
-#     * the 60-minute throttle below silences anything that slips past the
-#       message check (belt and braces against self-retrigger loops).
-# - Hourly cron at :00: the backstop for pushes whose chained run timed out
-#   (e.g. slow CI on the refreshed head) or was throttled. Cron and manual
-#   runs check other conditions once, but every run waits (up to
+#     * the configurable throttle below (default 15 minutes) silences
+#       anything that slips past the message check (belt and braces against
+#       self-retrigger loops).
+# - workflow_run (CI / Release-plz completed successfully on main or
+#   release-plz-*): reacts immediately the moment post-merge CI, Release-plz,
+#   or the Release PR's own CI Gate finishes, instead of waiting for the next
+#   cron tick.
+# - 10-minute cron: the backstop for pushes whose chained run timed out
+#   (e.g. slow CI on the refreshed head) or was throttled. Cron, workflow_run
+#   and manual runs check other conditions once, but every run waits (up to
 #   AUTO_CUT_CI_WAIT_MINUTES, 25 by default) while the Release PR's CI Gate
-#   is still running: release PRs run the ~13 min Linux check and changed
-#   tests, and a check-once cron kept finding that CI pending after each
-#   release-plz refresh (v0.11.8 stalled ~7 h).
+#   or main's post-merge CI is still running: release PRs run the ~13 min
+#   Linux check and changed tests, and a check-once cron kept finding that CI
+#   pending after each release-plz refresh (v0.11.8 stalled ~7 h).
 #
-# Throttle — at most one cut per hour from automated runs: before merging,
-# cron and push runs read the latest vX.Y.Z tag's commit timestamp (when
-# the last release was cut) and exit quietly when it is younger than 60
-# minutes; the next cron tick retries, so a deferred change still ships
-# within ~1h ("always cut if there's a change and it's been an hour since
-# the last cut"). workflow_dispatch BYPASSES the throttle — manual dispatch
-# means a human wants the cut now — and keeps the dry_run input. The
-# throttle fails OPEN (unreadable tags must never block releases) and is
-# checked again right before the merge, so a push run that spent minutes
-# polling cannot slip a second cut inside the window.
+# Throttle — at most one cut per AUTO_CUT_THROTTLE_MINUTES (default 15) from
+# automated runs: before merging, cron, push, and workflow_run runs read the
+# latest vX.Y.Z tag's commit timestamp (when the last release was cut) and
+# exit quietly when it is younger than the throttle window; the next run
+# retries, so a deferred change still ships promptly. workflow_dispatch
+# BYPASSES the throttle — manual dispatch means a human wants the cut now —
+# and keeps the dry_run input. The throttle fails OPEN (unreadable tags must
+# never block releases) and is checked again right before the merge, so a
+# push run that spent minutes polling cannot slip a second cut inside the
+# window.
 #
 # Guardrails:
 # - The `hold-release` label on the Release PR pauses auto-merge (skip with
@@ -95,13 +100,19 @@ permissions: {}
 
 on:
   schedule:
-    # Hourly at :00 (backstop); each run is a short API check that either
-    # squash-merges a green Release PR or exits quietly — or, while the
-    # Release PR's CI Gate is still running, waits up to
-    # AUTO_CUT_CI_WAIT_MINUTES for it.
-    - cron: "0 * * * *"
+    # Every 10 minutes (backstop for throttled or timed-out runs); each run is
+    # a short API check that either squash-merges a green Release PR or exits
+    # quietly — or, while the Release PR's CI Gate or main's post-merge CI is
+    # still running, waits up to AUTO_CUT_CI_WAIT_MINUTES for it.
+    - cron: "*/10 * * * *"
   push:
     branches: [main]
+  workflow_run:
+    # Chain straight into a cut the moment post-merge CI, Release-plz, or the
+    # Release PR's CI Gate finishes successfully, instead of waiting for cron.
+    workflows: ["CI", "Release-plz"]
+    types: [completed]
+    branches: [main, "release-plz-*"]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -110,23 +121,15 @@ on:
         default: false
         type: boolean
 
-# Serialize runs so scheduled, push-triggered, and manually dispatched runs
-# can never race a merge of the same Release PR. `cancel-in-progress: false`
-# because a run that has already decided to merge must not be cancelled
-# mid-merge.
+# Serialize runs so scheduled, push-triggered, workflow_run, and manually
+# dispatched runs can never race a merge of the same Release PR.
+# `cancel-in-progress: false` because a run that has already decided to merge
+# must not be cancelled mid-merge.
 concurrency:
   group: auto-cut-alpha
   cancel-in-progress: false
 
 jobs:
-  runner-route:
-    uses: ./.github/workflows/runner-route.yml
-    permissions:
-      contents: read
-      actions: read
-    secrets:
-      CI_QUEUE_READ_TOKEN: ${{ secrets.CI_QUEUE_READ_TOKEN }}
-
   # Read-only queries authenticate with the implicit GITHUB_TOKEN, so the
   # job grants it exactly the read scopes those queries need (top-level
   # permissions stay `{}`); the RELEASE_PLZ_TOKEN PAT is used only for the
@@ -135,11 +138,17 @@ jobs:
     name: Auto-merge green Release PR
     # Lightweight job (seconds when nothing is pending; up to ~25 min while it
     # waits for the Release PR's CI or, on push runs, for its refresh):
-    # pinned to ubuntu-24.04 (same rationale as
-    # ci.yml's pr-title/gate jobs — a self-hosted slot would be wasted on it).
-    needs: [runner-route]
-    runs-on: ${{ fromJSON(needs.runner-route.outputs.runners || '{}')['ubuntu-24.04'] || fromJSON('["ubuntu-24.04"]') }}
-    if: ${{ github.repository_owner == 'intent-hq' }}
+    # pinned directly to the free GitHub-hosted ubuntu-24.04 label (same
+    # rationale as release-plz-rerun.yml — no runner-route hop or self-hosted
+    # slot needed).
+    runs-on: ubuntu-24.04
+    if: >-
+      ${{ github.repository_owner == 'intent-hq'
+          && (github.event_name != 'workflow_run'
+              || (github.event.workflow_run.conclusion == 'success'
+                  && github.event.workflow_run.head_repository.full_name == github.repository
+                  && (github.event.workflow_run.head_branch == 'main'
+                      || startsWith(github.event.workflow_run.head_branch, 'release-plz-')))) }}
     # Covers the 25-min CI wait (push runs: 15-min refresh polling within it)
     # plus headroom; runs with nothing pending still finish in seconds.
     timeout-minutes: 35
@@ -186,6 +195,7 @@ jobs:
           # empty and this renders "false".
           DRY_RUN: ${{ inputs.dry_run == true }}
           EVENT_NAME: ${{ github.event_name }}
+          AUTO_CUT_THROTTLE_MINUTES: ${{ vars.AUTO_CUT_THROTTLE_MINUTES || '15' }}
           AUTO_CUT_CI_WAIT_MINUTES: '25'
           AUTO_CUT_CI_RESTART_MINUTES: '10'
           # Push events only; used to recognize the cut's own merge push.
@@ -230,15 +240,25 @@ jobs:
             esac
           fi
 
-          # 60-minute throttle (cron and push runs; workflow_dispatch
-          # bypasses it — manual dispatch means a human wants the cut now):
-          # the latest vX.Y.Z tag's commit timestamp is when the last
-          # release was cut. Younger than 60 minutes → exit quietly; the
-          # next cron tick retries, so a deferred change still ships within
-          # ~1h. Every lookup failure fails OPEN (proceed): unreadable tags
-          # must never block releases.
+          # Configurable throttle (default 15 minutes; applies to cron, push,
+          # and workflow_run — workflow_dispatch bypasses it because manual
+          # dispatch means a human wants the cut now): the latest vX.Y.Z tag's
+          # commit timestamp is when the last release was cut. Younger than
+          # AUTO_CUT_THROTTLE_MINUTES → exit quietly; the next run retries.
+          # Every lookup failure fails OPEN (proceed): unreadable tags must
+          # never block releases.
+          throttle_minutes=${AUTO_CUT_THROTTLE_MINUTES:-15}
+          if [[ ! "$throttle_minutes" =~ ^[0-9]+$ ]]; then
+            echo "::warning::invalid AUTO_CUT_THROTTLE_MINUTES '$throttle_minutes'; defaulting to 15"
+            throttle_minutes=15
+          else
+            throttle_minutes=$((10#$throttle_minutes))
+          fi
           throttle() {
             if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              return 0
+            fi
+            if (( throttle_minutes == 0 )); then
               return 0
             fi
             local tag tag_date tag_epoch age_min
@@ -261,8 +281,8 @@ jobs:
               return 0
             fi
             age_min=$(( ($(date +%s) - tag_epoch) / 60 ))
-            if (( age_min < 60 )); then
-              decide throttle recent-cut "Last cut ($tag) was ${age_min} min ago (<60 min); throttled — the next cron tick retries."
+            if (( age_min < throttle_minutes )); then
+              decide throttle recent-cut "Last cut ($tag) was ${age_min} min ago (<${throttle_minutes} min); throttled — the next run retries."
             fi
             echo "Last cut ($tag) was ${age_min} min ago; throttle passes."
           }
@@ -458,6 +478,77 @@ jobs:
             ci_restart="restarted CI: $what, so this run closed and reopened it"
             echo "::notice::$what; closed and reopened it to restart CI."
             return 0
+          }
+
+          # Strict allowlist of paths that cannot affect the shipped daemon,
+          # sitter, Windows/macOS builds, packaging, installers, or CI/release
+          # workflows. Anything under crates/ (including embedded markdown
+          # resources), .github/workflows/, .github/actions/, Cargo.*,
+          # packaging/, dist-workspace.toml, rust-toolchain.toml, Makefile,
+          # and non-test scripts/ is always treated as runtime-affecting.
+          is_non_runtime_path() {
+            case "$1" in
+              README.md | AGENTS.md | CHANGELOG.md | LICENSE | NOTICE | .gitignore | .gitattributes) return 0 ;;
+              docs/*) return 0 ;;
+              .github/ISSUE_TEMPLATE/* | .github/PULL_REQUEST_TEMPLATE* | .github/CODEOWNERS | .github/dependabot.yml | .github/actionlint.yaml) return 0 ;;
+              scripts/test-* | scripts/test_* | scripts/*.test.*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          # Walk back at most 10 first-parent commits from main's live tip
+          # while every touched file matches is_non_runtime_path, returning
+          # the latest runtime-affecting commit (or the tip itself on any
+          # lookup failure or empty diff).
+          latest_runtime_sha() {
+            local tip=$1 cur=$1 parent path non_runtime saw_path steps=0
+            git cat-file -e "$tip^{commit}" 2>/dev/null \
+              || git fetch --no-tags origin "$tip" >/dev/null 2>&1 \
+              || { echo "$tip"; return 0; }
+            while (( steps < 10 )); do
+              parent=$(git rev-parse --verify "${cur}^1" 2>/dev/null) || break
+              non_runtime=1
+              saw_path=0
+              while IFS= read -r path; do
+                [[ -n "$path" ]] || continue
+                saw_path=1
+                if ! is_non_runtime_path "$path"; then
+                  non_runtime=0
+                  break
+                fi
+              done < <(git -c core.quotePath=false diff-tree --no-commit-id --name-only -r -m --first-parent "$cur" 2>/dev/null)
+              if (( saw_path == 0 || non_runtime == 0 )); then
+                break
+              fi
+              cur=$parent
+              (( steps += 1 ))
+            done
+            echo "$cur"
+          }
+
+          main_ci_state() {
+            # The single-quoted --jq program binds its own $r.
+            # shellcheck disable=SC2016
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$1&event=push&per_page=100" \
+              --jq '([.workflow_runs[]?] | max_by(.id)) as $r
+                | if $r == null then "missing"
+                  else [($r.status // "pending"), ($r.conclusion // "none"), (($r.id // 0) | tostring), ($r.html_url // "no-url")] | join(" ")
+                  end'
+          }
+
+          # Verify a push ci.yml run actually executed and passed both the
+          # macOS release build and every Windows post-merge leg (a superseded
+          # or release_push run skips both while CI Gate still succeeds).
+          run_has_full_post_merge_proof() {
+            local run_id=$1
+            [[ "$run_id" =~ ^[0-9]+$ && "$run_id" != "0" ]] || return 1
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" \
+              --jq '[.jobs[]? | {name, status, conclusion}]' 2>/dev/null \
+              | jq -s -e 'add as $jobs
+                | [$jobs[] | select(.name | startswith("build ("))] as $builds
+                | [$jobs[] | select(.name | startswith("Windows post-merge"))] as $win
+                | ($builds | length > 0) and ($builds | all(.status == "completed" and .conclusion == "success"))
+                and ($win | length > 0) and ($win | all(.status == "completed" and .conclusion == "success"))' >/dev/null 2>&1
           }
 
           while :; do
@@ -730,22 +821,37 @@ jobs:
             # live tip (which the head was just proven to contain, so it is
             # the main commit being released — never the PR's possibly
             # stale baseRefOid) needs a successful latest push-event ci.yml
-            # run. Pending waits within the CI budget (not started at
-            # all: the short grace); any other conclusion — failure,
-            # cancelled (e.g. superseded), timed out — blocks the cut until a
-            # fix or re-run turns it green. A human merging the Release PR by
-            # hand is the deliberate override.
-            # The single-quoted --jq program binds its own $r.
-            # shellcheck disable=SC2016
-            if ! main_ci=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$main_sha&event=push&per_page=100" \
-              --jq '([.workflow_runs[]?] | max_by(.id)) as $r
-                | if $r == null then "missing"
-                  else [($r.status // "pending"), ($r.conclusion // "none"), ($r.html_url // "no-url")] | join(" ")
-                  end'); then
+            # run — or, when the tip is still missing/in-progress/cancelled
+            # and every commit since the latest runtime-affecting ancestor
+            # touched only non-runtime files (docs, repo templates, test
+            # scripts — never executable workflows/actions), a successful
+            # push-event ci.yml run on that runtime ancestor that executed
+            # build and Windows post-merge jobs.
+            # Any real failure on main's tip always blocks. Pending waits
+            # within the CI budget (not started at all: the short grace); any
+            # other conclusion blocks the cut until a fix or re-run turns it
+            # green. A human merging the Release PR by hand is the deliberate
+            # override.
+            if ! main_ci=$(main_ci_state "$main_sha"); then
               transient api-error "main's post-merge CI lookup failed for $main_sha (transient API error?)"
               sleep 30; continue
             fi
-            read -r main_status main_conclusion main_url <<<"$main_ci"
+            read -r main_status main_conclusion _main_run_id main_url <<<"$main_ci"
+            if [[ "$main_status" != "completed" || "$main_conclusion" == "cancelled" ]]; then
+              runtime_sha=$(latest_runtime_sha "$main_sha")
+              if [[ "$runtime_sha" != "$main_sha" ]]; then
+                if runtime_ci=$(main_ci_state "$runtime_sha" 2>/dev/null); then
+                  read -r runtime_status runtime_conclusion runtime_run_id runtime_url <<<"$runtime_ci"
+                  if [[ "$runtime_status" == "completed" && "$runtime_conclusion" == "success" ]] \
+                    && run_has_full_post_merge_proof "$runtime_run_id"; then
+                    echo "main's live tip $main_sha adds only non-runtime changes over $runtime_sha, whose post-merge CI passed ($runtime_url)."
+                    main_status="completed"
+                    main_conclusion="success"
+                    main_url="$runtime_url"
+                  fi
+                fi
+              fi
+            fi
             if [[ "$main_status" == "missing" ]]; then
               ci_pending main-ci-pending "main's post-merge CI has not started on $main_sha yet" "$missing_deadline"
               sleep 30; continue
