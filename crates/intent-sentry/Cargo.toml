@@ -1,6 +1,6 @@
 [package]
 name = "intent-sentry"
-version = "0.11.373"
+version = "0.11.374"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
