@@ -4069,8 +4069,12 @@ impl Runner {
             return false;
         }
         if let Some(home) = &agent.home {
-            self.request_home_backup(home);
-            return true;
+            if self.request_home_backup(home) {
+                return true;
+            }
+            // If the home was already closed by `home_stop` (not daemon
+            // shutdown), `home_stop` owns its final push.
+            return !lock(&self.inner.state).closing;
         }
         let mut state = lock(&agent.turn_push);
         if state.turn_seq == 0 {
@@ -4152,6 +4156,10 @@ impl Runner {
         };
         let final_stop = agent.final_stop.load(std::sync::atomic::Ordering::SeqCst);
         let closing = lock(&self.inner.state).closing;
+        if closing && agent.home.is_some() && !final_stop {
+            // Machine shutdown drains open home backups after agents exit.
+            return;
+        }
         if let Push::TurnEnd(seq) = kind {
             if closing && !lock(&agent.turn_push).claim_deferred_exit(seq) {
                 return;
@@ -4792,15 +4800,23 @@ impl Runner {
         let started = tokio::time::Instant::now();
         // Close admission first, under the same lock launches are admitted
         // under, so no agent can start after the stop below.
-        let running: Vec<AgentId> = {
+        let (running, running_homes): (Vec<AgentId>, HashSet<intent_core::HomeId>) = {
             let mut state = lock(&self.inner.state);
             state.closing = true;
-            state.agents.keys().cloned().collect()
+            let running = state.agents.keys().cloned().collect();
+            let running_homes = state
+                .agents
+                .values()
+                .filter_map(|agent| agent.home.as_ref().map(|home| home.home_id.clone()))
+                .collect();
+            (running, running_homes)
         };
         // An ordinary push under way gives way to each agent's last one.
         self.inner.closing_signal.send_replace(true);
         // Home checkouts stay on disk; their setup, watcher and terminals end.
-        self.close_homes();
+        // Any home with a pending backup or running agent is drained below
+        // after agents stop, within the shutdown budget.
+        let pending_home_backups = self.close_homes_for_shutdown(&running_homes);
         self.inner.terminals.close();
         // Script runs end first (bounded by their reap wait), so nothing
         // still writes to a checkout while its agent's last work is pushed.
@@ -4828,6 +4844,26 @@ impl Runner {
                 for pump in pumps {
                     let _ = pump.await;
                 }
+            }
+            // Drain pending home backups once sharing agents and scripts have
+            // stopped so nothing still writes to those home checkouts.
+            let mut home_pushes = Vec::with_capacity(pending_home_backups.len());
+            for home in pending_home_backups {
+                let runner = self.clone();
+                // caller-binding: allow — shutdown drain of a pending home backup
+                home_pushes.push(tokio::spawn(async move {
+                    let deadline = tokio::time::Instant::now() + FINAL_PUSH_TIMEOUT;
+                    if let Err(error) = runner.push_home_now(&home, deadline).await {
+                        tracing::warn!(
+                            home = %home.of.home_id,
+                            error = %format!("{error:#}"),
+                            "node: shutdown home backup push failed"
+                        );
+                    }
+                }));
+            }
+            for push in home_pushes {
+                let _ = push.await;
             }
         })
         .await;

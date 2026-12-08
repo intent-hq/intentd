@@ -1557,6 +1557,73 @@ async fn node_runner_plain_stop_of_home_agent_skips_blocking_home_push() {
     drop(held);
 }
 
+/// Regression: plain-stopping a home-sharing agent followed immediately by
+/// daemon shutdown (before the home watcher's debounce tick fires) still
+/// drains the scheduled home backup before `shutdown()` returns.
+#[tokio::test]
+async fn node_runner_shutdown_drains_a_scheduled_home_backup_after_plain_stop() {
+    use intent_core::node_link::{
+        CheckoutOf, HomeOpen, HomeOpenOutcome, HomeRef, LinkId, PreparedCheckout, StopOutcome,
+    };
+    let Some(h) = harness(1, &[]) else { return };
+    let ws = WorkspaceId::from("ws-1");
+    let home_id = intent_core::HomeId::from("home-shutdown-1");
+    let home_ref = HomeRef {
+        workspace_id: ws.clone(),
+        home_id: home_id.clone(),
+    };
+    let reply = h
+        .runner
+        .home_open(HomeOpen {
+            request_id: LinkId::new_v4(),
+            workspace_id: ws.clone(),
+            home_id: home_id.clone(),
+            base_commit: "base".into(),
+            repo_key: "repo".into(),
+            checkout: PreparedCheckout {
+                submodules: Vec::new(),
+                setup: None,
+            },
+            restore: None,
+        })
+        .await;
+    assert_eq!(reply.outcome, HomeOpenOutcome::Ready, "{reply:?}");
+
+    let opened = h
+        .runner
+        .leased_home(&home_ref.workspace_id, &home_ref.home_id)
+        .expect("home opened");
+    let mut setup_done = opened.setup_done.subscribe();
+    let _ = setup_done.wait_for(|done| *done).await;
+
+    let mut cmd = launch("a1");
+    cmd.checkout_of = Some(CheckoutOf::Home(home_ref.clone()));
+    h.runner.launch(cmd).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+
+    *lock(&opened.wip_due) = None;
+    let outcome = tokio::time::timeout(wait(), h.runner.stop(&AgentId::from("a1")).wait())
+        .await
+        .expect("home-sharing agent plain stop timed out");
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+    assert!(
+        lock(&opened.wip_due).is_some(),
+        "plain stop scheduled a home backup before shutdown"
+    );
+
+    // Shut down immediately before watch_home's 2s debounce fires.
+    tokio::time::timeout(wait(), h.runner.shutdown())
+        .await
+        .expect("shutdown hung draining scheduled home backup");
+
+    let all = records(&h.runner).await;
+    assert!(
+        all.iter()
+            .any(|r| matches!(r.body, JournalBody::HomePushed { .. })),
+        "shutdown did not drain the scheduled home backup: {all:#?}"
+    );
+}
+
 /// A checkout head cannot serve ends the launch with `node-checkout-failed`
 /// and no `Started`, and frees the slot.
 #[tokio::test]

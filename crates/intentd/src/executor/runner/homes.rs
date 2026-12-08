@@ -603,11 +603,23 @@ impl Runner {
     }
 
     /// Schedule a background backup push of `home` on the home watcher without
-    /// blocking on the home's push lock.
-    pub(super) fn request_home_backup(&self, home: &HomeRef) {
-        if let Some(opened) = self.leased_home(&home.workspace_id, &home.home_id) {
-            *lock(&opened.wip_due) = Some(Instant::now());
+    /// blocking on the home's push lock. Returns `false` if the home is no
+    /// longer open (for example, `close_homes` already drained it during
+    /// daemon shutdown).
+    pub(super) fn request_home_backup(&self, home: &HomeRef) -> bool {
+        let homes = lock(&self.inner.homes);
+        if !homes.lease.contains(&home.home_id) {
+            return false;
         }
+        let Some(opened) = homes
+            .open
+            .get(&home.home_id)
+            .filter(|opened| opened.of.workspace_id == home.workspace_id)
+        else {
+            return false;
+        };
+        *lock(&opened.wip_due) = Some(Instant::now());
+        true
     }
 
     /// Resend the kept setup output of every home whose setup still runs.
@@ -626,18 +638,35 @@ impl Runner {
     }
 
     /// Stop every home's setup and watcher (machine shutdown).
+    #[cfg(test)]
     pub(in crate::executor) fn close_homes(&self) {
+        let _ = self.close_homes_for_shutdown(&HashSet::new());
+    }
+
+    /// Stop every home's setup and watcher for machine shutdown, returning any
+    /// homes with a pending backup (`wip_due`) or a running sharing agent
+    /// (`running_homes`) so shutdown can drain them after agents exit.
+    pub(super) fn close_homes_for_shutdown(
+        &self,
+        running_homes: &HashSet<HomeId>,
+    ) -> Vec<Arc<Home>> {
         let homes: Vec<Arc<Home>> = lock(&self.inner.homes)
             .open
             .drain()
             .map(|(_, h)| h)
             .collect();
+        let mut pending_backups = Vec::new();
         for home in homes {
             lock(&home.setup_stop).take();
             // Its record stays: the home reopens with it after a restart.
             home.closed.send_replace(true);
             lock(&home.events_watch).take();
+            let had_pending = lock(&home.wip_due).take().is_some();
+            if had_pending || running_homes.contains(&home.of.home_id) {
+                pending_backups.push(home);
+            }
         }
+        pending_backups
     }
 
     fn open_state(&self, home: &HomeRef) -> OpenState {
@@ -903,25 +932,25 @@ impl Runner {
                 let head = runner.inner.checkouts.head_commit(&home.worktree).await;
                 let moved = head.is_some() && head != home.last_head().await;
                 let due = lock(&home.wip_pushed_at).elapsed() >= WIP_INTERVAL;
-                // A writing home call asked for a push of `home/wip`.
-                let written = {
-                    let mut wip_due = lock(&home.wip_due);
-                    let elapsed = wip_due.is_some_and(|at| at.elapsed() >= WIP_DEBOUNCE);
-                    if elapsed {
-                        *wip_due = None;
-                    }
-                    elapsed
-                };
-                if !(moved || due || written) {
+                // A writing home call or plain-stopped agent asked for a push
+                // of `home/wip`. Keep `wip_due` set until the push succeeds so
+                // a concurrent shutdown still drains it.
+                let written = lock(&home.wip_due).filter(|at| at.elapsed() >= WIP_DEBOUNCE);
+                if !(moved || due || written.is_some()) {
                     continue;
                 }
                 let deadline = tokio::time::Instant::now() + PUSH_TIMEOUT;
-                if let Err(error) = runner.push_home_now(&home, deadline).await {
-                    tracing::info!(home = %home.of.home_id, %error, "node: home backup push failed; retrying");
-                    // A write's push is tried again on the next tick, not
-                    // only at the next WIP_INTERVAL.
-                    if written {
-                        lock(&home.wip_due).get_or_insert_with(Instant::now);
+                match runner.push_home_now(&home, deadline).await {
+                    Ok(_) => {
+                        if let Some(at) = written {
+                            let mut wip_due = lock(&home.wip_due);
+                            if *wip_due == Some(at) {
+                                *wip_due = None;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::info!(home = %home.of.home_id, %error, "node: home backup push failed; retrying");
                     }
                 }
             }
