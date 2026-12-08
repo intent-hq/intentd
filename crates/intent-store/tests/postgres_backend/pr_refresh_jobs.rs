@@ -157,7 +157,7 @@ parity_test!(the_pr_refresh_reconcile_creates_and_deletes, |store| {
     assert!(row(&store, "ws-remote").await.is_none());
     let kept = row(&store, "ws-kept").await.unwrap();
     assert!(
-        kept.due_in > hour - Duration::from_secs(60),
+        kept.due_in > hour.saturating_sub(Duration::from_secs(60)),
         "kept its schedule"
     );
 
