@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.376] - 2026-12-08
+
+### 🐛 Bug Fixes
+
+- *(services)* Flush debouncers on shutdown instead of sleeping out windows ([#4223](https://github.com/intent-hq/intentd/pull/4223))
+
+
 ## [0.11.375] - 2026-12-08
 
 ### 🐛 Bug Fixes
