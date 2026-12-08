@@ -530,8 +530,23 @@ jobs:
             gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$1&event=push&per_page=100" \
               --jq '([.workflow_runs[]?] | max_by(.id)) as $r
                 | if $r == null then "missing"
-                  else [($r.status // "pending"), ($r.conclusion // "none"), ($r.html_url // "no-url")] | join(" ")
+                  else [($r.status // "pending"), ($r.conclusion // "none"), (($r.id // 0) | tostring), ($r.html_url // "no-url")] | join(" ")
                   end'
+          }
+
+          # Verify a push ci.yml run actually executed and passed both the
+          # macOS release build and every Windows post-merge leg (a superseded
+          # or release_push run skips both while CI Gate still succeeds).
+          run_has_full_post_merge_proof() {
+            local run_id=$1
+            [[ "$run_id" =~ ^[0-9]+$ && "$run_id" != "0" ]] || return 1
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" \
+              --jq '[.jobs[]? | {name, status, conclusion}]' 2>/dev/null \
+              | jq -s -e 'add as $jobs
+                | [$jobs[] | select(.name | startswith("build ("))] as $builds
+                | [$jobs[] | select(.name | startswith("Windows post-merge"))] as $win
+                | ($builds | length > 0) and ($builds | all(.status == "completed" and .conclusion == "success"))
+                and ($win | length > 0) and ($win | all(.status == "completed" and .conclusion == "success"))' >/dev/null 2>&1
           }
 
           while :; do
@@ -817,13 +832,14 @@ jobs:
               transient api-error "main's post-merge CI lookup failed for $main_sha (transient API error?)"
               sleep 30; continue
             fi
-            read -r main_status main_conclusion main_url <<<"$main_ci"
+            read -r main_status main_conclusion _main_run_id main_url <<<"$main_ci"
             if [[ "$main_status" != "completed" || "$main_conclusion" == "cancelled" ]]; then
               runtime_sha=$(latest_runtime_sha "$main_sha")
               if [[ "$runtime_sha" != "$main_sha" ]]; then
                 if runtime_ci=$(main_ci_state "$runtime_sha" 2>/dev/null); then
-                  read -r runtime_status runtime_conclusion runtime_url <<<"$runtime_ci"
-                  if [[ "$runtime_status" == "completed" && "$runtime_conclusion" == "success" ]]; then
+                  read -r runtime_status runtime_conclusion runtime_run_id runtime_url <<<"$runtime_ci"
+                  if [[ "$runtime_status" == "completed" && "$runtime_conclusion" == "success" ]] \
+                    && run_has_full_post_merge_proof "$runtime_run_id"; then
                     echo "main's live tip $main_sha adds only non-runtime changes over $runtime_sha, whose post-merge CI passed ($runtime_url)."
                     main_status="completed"
                     main_conclusion="success"

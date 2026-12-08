@@ -58,6 +58,18 @@ elif a[:2] in (['pr', 'close'], ['pr', 'reopen']):
     if a[1] == 'reopen':
         s['reopened'] = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     path.write_text(json.dumps(s))
+elif a[:1] == ['api'] and '/actions/runs/' in ' '.join(a) and '/jobs?' in ' '.join(a):
+    if s.get('run_jobs_error'): sys.exit(1)
+    url = next(x for x in a[1:] if '/actions/runs/' in x)
+    run_id = url.split('/actions/runs/', 1)[1].split('/jobs', 1)[0]
+    default_jobs = [
+        {'name': 'build (aarch64-apple-darwin)', 'status': 'completed', 'conclusion': 'success'},
+        {'name': 'Windows post-merge (x86_64-pc-windows-msvc, unit)', 'status': 'completed', 'conclusion': 'success'},
+        {'name': 'Windows post-merge (x86_64-pc-windows-msvc, integration)', 'status': 'completed', 'conclusion': 'success'},
+        {'name': 'Windows post-merge (x86_64-pc-windows-msvc, e2e)', 'status': 'completed', 'conclusion': 'success'},
+    ]
+    jobs = s.get('run_jobs_by_id', {}).get(run_id, default_jobs)
+    emit({'total_count': len(jobs), 'jobs': jobs})
 elif a[:1] == ['api'] and '/actions/runs?' in a[1]:
     # Every workflow run on the Release PR head, of any workflow or event.
     if s.get('head_runs_error'): sys.exit(1)
@@ -926,6 +938,46 @@ path.write_text(json.dumps(s))
         self.run_workflow(EVENT_NAME='schedule', AUTO_CUT_CI_WAIT_MINUTES='0')
         self.assertEqual(self.merge_calls(), [])
         self.assertEqual(self.last_decision, ('defer', 'main-ci-pending'))
+
+    def test_non_runtime_tail_rejects_superseded_ancestor_where_windows_or_build_was_skipped(self):
+        # A superseded (or release_push) run on the runtime ancestor skips
+        # `build` and `Windows post-merge` while CI Gate still reports success.
+        # The ancestor fallback must refuse such a run and keep waiting on tip.
+        docs_tip = self.commit_on_main(self.base, {'README.md': 'updated\n'}, 'docs: update')
+        refreshed = self.refresh_head(docs_tip)
+        cases = [
+            ('both skipped (superseded)', [
+                {'name': 'matrix.name', 'status': 'completed', 'conclusion': 'skipped'},
+                {'name': 'Windows post-merge (${{ matrix.target }}, ${{ matrix.leg }})', 'status': 'completed', 'conclusion': 'skipped'},
+                {'name': 'CI Gate', 'status': 'completed', 'conclusion': 'success'},
+            ]),
+            ('windows leg skipped', [
+                {'name': 'build (aarch64-apple-darwin)', 'status': 'completed', 'conclusion': 'success'},
+                {'name': 'Windows post-merge (x86_64-pc-windows-msvc, unit)', 'status': 'completed', 'conclusion': 'success'},
+                {'name': 'Windows post-merge (x86_64-pc-windows-msvc, e2e)', 'status': 'completed', 'conclusion': 'skipped'},
+            ]),
+            ('build skipped', [
+                {'name': 'build (aarch64-apple-darwin)', 'status': 'completed', 'conclusion': 'skipped'},
+                {'name': 'Windows post-merge (x86_64-pc-windows-msvc, unit)', 'status': 'completed', 'conclusion': 'success'},
+            ]),
+            ('jobs lookup error', None),
+        ]
+        for label, jobs in cases:
+            with self.subTest(label=label):
+                self.reset()
+                self.state['main_tip'] = docs_tip
+                self.state['detail']['headRefOid'] = refreshed
+                self.state['main_runs_by_sha'] = {
+                    docs_tip: [self.main_run(15, 'in_progress', None)],
+                    self.base: [self.main_run(1, 'completed', 'success')],
+                }
+                if jobs is None:
+                    self.state['run_jobs_error'] = True
+                else:
+                    self.state['run_jobs_by_id'] = {'1': jobs}
+                self.run_workflow(EVENT_NAME='schedule', AUTO_CUT_CI_WAIT_MINUTES='0')
+                self.assertEqual(self.merge_calls(), [])
+                self.assertEqual(self.last_decision, ('defer', 'main-ci-pending'))
 
     def test_embedded_crate_docs_and_runtime_scripts_are_never_treated_as_non_runtime(self):
         # crates/intent-services/resources/assistant-app-guide.md is embedded
