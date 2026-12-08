@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 /// A 1×1 PNG: real image bytes the provider accepts.
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
+#[track_caller]
 fn ok(envelope: &Value, what: &str) -> Value {
     assert!(envelope.get("error").is_none(), "{what}: {envelope}");
     envelope["result"].clone()
