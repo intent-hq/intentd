@@ -1332,7 +1332,8 @@ Archived and purged workspaces keep their Home pill; deleted ones are left out.
 when at least one workspace has a parent or children. It draws those workspaces as
 board cards in sideways trees, with each parent to the left of its children;
 workspaces without a parent or children are left out. Filters and search apply, and
-the parent of a matching workspace stays visible but faded. Cards behave as on the
+the ancestors and descendants of a matching workspace stay visible but faded (older
+versions show only ancestors). Cards behave as on the
 board: click to open the preview, double-click to open the workspace. Drag the
 background or a card, or use the arrow keys, to pan.
 
