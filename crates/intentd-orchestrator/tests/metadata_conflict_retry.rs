@@ -445,6 +445,53 @@ async fn task_status_retry_reruns_the_terminal_guard() {
     assert_eq!(status_of(&rig.stored(&id).await), TaskStatus::Complete);
 }
 
+/// The terminal guard reads the caller's session link inside `NoteWriteTx`,
+/// not before waiting for the note lane and tenant writer: if the caller is
+/// relinked to a completed task during that wait (without being in
+/// `assigned_agent_ids`), the guard sees the fresh link and refuses the reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_status_terminal_guard_sees_session_relink_during_wait() {
+    let Some(pool) = pool().await else { return };
+    let rig = rig(&pool, "meta-status-relink-guard").await;
+    let caller = agent();
+    let mut session = fixtures::session(&caller, &rig.ws);
+    session.task_note_id = None;
+    rig.b
+        .insert_agent_session(&session)
+        .await
+        .expect("insert unlinked session");
+    let id = rig.insert("t1", Some(task(TaskStatus::Complete))).await;
+
+    let a = rig.a.clone();
+    let (ws, note) = (rig.ws.clone(), id.clone());
+    let caller_for_call = caller.clone();
+    let mut op = tokio::spawn(with_caller(Caller::Daemon, async move {
+        a.task_update_note_status(ws, note, "in_progress".into(), None, Some(caller_for_call))
+            .await
+    }));
+    assert!(
+        rig.park.reached(&mut op).await.is_none(),
+        "A ended before its write"
+    );
+    session.task_note_id = Some(id.clone());
+    rig.b
+        .update_agent_session(&session)
+        .await
+        .expect("relink session during wait");
+    rig.park.release();
+    let done = op
+        .await
+        .expect("A's task")
+        .expect("the guarded write answers with an advisory");
+
+    assert_eq!(done.status, TaskStatus::Complete);
+    assert!(
+        done.advisory.is_some(),
+        "reopen refused after session relink during wait: {done:?}"
+    );
+    assert_eq!(status_of(&rig.stored(&id).await), TaskStatus::Complete);
+}
+
 /// The retry re-runs the occupancy guard: B assigns a live agent while A's
 /// unforced assignment of another agent is parked, so the retry refuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
