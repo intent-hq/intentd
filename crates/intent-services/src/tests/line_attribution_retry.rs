@@ -246,3 +246,100 @@ async fn a_metadata_write_during_a_recompute_does_not_drop_it() {
         ws.as_str()
     );
 }
+
+#[intent_test_macros::daemon_test]
+async fn line_attribution_debounce_flushes_promptly_on_shutdown() {
+    let (_tmp, services, bus, ws, _other_ws, id) = setup().await;
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        workspace_id: Some(ws.to_string()),
+        ..Default::default()
+    });
+    services.schedule_line_attribution_recompute(&ws, &id);
+    // LINE_ATTRIBUTION_DEBOUNCE is 5 s; shutdown must flush without waiting it out.
+    tokio::time::timeout(Duration::from_secs(1), services.shutdown_store_writers())
+        .await
+        .expect("shutdown_store_writers must not wait out LINE_ATTRIBUTION_DEBOUNCE");
+
+    let snapshot = services
+        .store
+        .get_note_line_attribution(&ws, &id)
+        .await
+        .unwrap()
+        .expect("line attribution persisted during shutdown flush");
+    assert_eq!(
+        snapshot.attributions["1"].author.as_ref().unwrap().id,
+        ws.as_str()
+    );
+    let event = attribution_event(&mut sub).await;
+    assert_eq!(event["data"]["workspaceId"], ws.as_str());
+    assert_eq!(event["data"]["noteId"], id.as_str());
+}
+
+#[intent_test_macros::daemon_test]
+async fn last_activity_debounce_flushes_promptly_on_shutdown() {
+    let (_tmp, services, bus, ws, _other_ws, _id) = setup().await;
+    // Give the note a newer updated_at than the workspace's last_activity so
+    // derive_last_activity produces a change to persist and emit.
+    let newer_ts = "2099-01-01T00:00:00Z";
+    sqlx::query("UPDATE note SET updated_at = ? WHERE workspace_id = ?")
+        .bind(newer_ts)
+        .bind(ws.as_str())
+        .execute(services.store.write_pool())
+        .await
+        .unwrap();
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        workspace_id: Some(ws.to_string()),
+        ..Default::default()
+    });
+    services.schedule_last_activity_event(ws.clone());
+    // LAST_ACTIVITY_DEBOUNCE_MS is 3 s; shutdown must flush without waiting it out.
+    tokio::time::timeout(Duration::from_secs(1), services.shutdown_store_writers())
+        .await
+        .expect("shutdown_store_writers must not wait out LAST_ACTIVITY_DEBOUNCE_MS");
+
+    let updated = services.store.get_workspace(&ws).await.unwrap();
+    assert_eq!(
+        updated.last_activity.as_deref(),
+        Some(newer_ts),
+        "lastActivity persisted during shutdown flush"
+    );
+    let events = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("workspace:updated emitted during shutdown flush")
+        .expect("subscription open");
+    assert!(
+        events.iter().any(|e| {
+            let v = serde_json::to_value(e).unwrap();
+            v["type"] == intent_core::events::WORKSPACE_UPDATED
+                && v["data"]["changes"]["lastActivity"] == newer_ts
+        }),
+        "expected workspace:updated with lastActivity={newer_ts}, got {events:?}"
+    );
+}
+
+#[intent_test_macros::daemon_test]
+async fn idle_debounce_flushes_promptly_on_shutdown() {
+    let (_tmp, services, bus, ws, _other_ws, _id) = setup().await;
+    let mut sub = bus.subscribe(SubscriptionFilter {
+        workspace_id: Some(ws.to_string()),
+        ..Default::default()
+    });
+    services.schedule_idle_debounce(ws.clone());
+    // WORKSPACE_IDLE_DEBOUNCE_MS is 3 s; shutdown must flush without waiting it out.
+    tokio::time::timeout(Duration::from_secs(1), services.shutdown_store_writers())
+        .await
+        .expect("shutdown_store_writers must not wait out WORKSPACE_IDLE_DEBOUNCE_MS");
+
+    let events = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("workspace:activityChanged emitted during shutdown flush")
+        .expect("subscription open");
+    assert!(
+        events.iter().any(|e| {
+            let v = serde_json::to_value(e).unwrap();
+            v["type"] == intent_core::events::WORKSPACE_ACTIVITY_CHANGED
+                && v["data"]["activity"] == "idle"
+        }),
+        "expected workspace:activityChanged(idle), got {events:?}"
+    );
+}
