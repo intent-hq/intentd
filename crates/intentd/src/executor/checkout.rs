@@ -25,6 +25,10 @@ pub(super) const WIP_PUSH_TIMEOUT: Duration = Duration::from_secs(120);
 /// Longest a final stop's push may take (nodeProtocol 9).
 pub(super) const FINAL_PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Longest a plain stop's exit push (including lock wait) may take so it
+/// cannot stall `StopAck` past head's stop-wait budget.
+pub(super) const PLAIN_EXIT_PUSH_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// An agent's prepared working directory.
 #[derive(Debug)]
 pub(super) struct Prepared {

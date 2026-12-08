@@ -228,7 +228,7 @@ impl Default for Tuning {
             stop_resend: Backoff::new(Duration::from_secs(5), Duration::from_secs(60)),
             remove_timeout: Duration::from_secs(30),
             final_remove_timeout: Duration::from_secs(90),
-            stop_wait: Duration::from_secs(30),
+            stop_wait: Duration::from_secs(90),
             final_stop_bound: intent_core::remote_launch::FINAL_STOP_BOUND,
             legacy_push_grace: Duration::from_secs(120),
             final_stop_check: Duration::from_secs(60 * 60),
@@ -1402,11 +1402,13 @@ impl Shared {
 
     /// No launch or prompt goes out behind an unacknowledged stop of the
     /// same agent, so a resent stop can never stop a newer process. Waits up
-    /// to [`Tuning::remove_timeout`].
+    /// to [`Tuning::stop_wait`].
     ///
     /// # Errors
     ///
-    /// `node-link-unavailable` when the stop is still unacknowledged.
+    /// `node-stop-timeout` when the machine is connected but has not
+    /// acknowledged the stop in time; `node-link-unavailable` when no link is
+    /// up.
     pub async fn no_stop_pending(&self, agent_id: &AgentId) -> Result<()> {
         let deadline = Instant::now() + self.tuning.stop_wait;
         if self.stop_queued(agent_id) {
@@ -1420,9 +1422,13 @@ impl Shared {
                 .await
                 .is_empty()
         {
-            return Err(Error::Internal(format!(
-                "{}: the machine has not acknowledged this agent's earlier stop",
+            let code = if self.current_link().is_some() {
+                intent_core::node_link::NODE_STOP_TIMEOUT_CODE
+            } else {
                 link::codes::UNAVAILABLE
+            };
+            return Err(Error::Internal(format!(
+                "{code}: the machine has not acknowledged this agent's earlier stop"
             )));
         }
         self.wait_stop_exit(agent_id, deadline).await;

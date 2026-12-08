@@ -71,7 +71,7 @@ pub(super) struct Home {
     pub(super) wip_due: Mutex<Option<Instant>>,
     /// The last `home/head` and `home/wip` this machine pushed; a push holds
     /// it, so the checkout's pushes run one at a time.
-    pushed: tokio::sync::Mutex<Option<Pushed>>,
+    pub(super) pushed: tokio::sync::Mutex<Option<Pushed>>,
     /// When `home/wip` was last pushed.
     wip_pushed_at: Mutex<Instant>,
     /// `true` once the checkout's setup has finished (or was skipped).
@@ -600,6 +600,14 @@ impl Runner {
             .ok_or_else(|| anyhow::anyhow!("this machine holds no home {}", home.home_id))?;
         let deadline = tokio::time::Instant::now() + timeout;
         self.push_home_now(&opened, deadline).await.map(|_| ())
+    }
+
+    /// Schedule a background backup push of `home` on the home watcher without
+    /// blocking on the home's push lock.
+    pub(super) fn request_home_backup(&self, home: &HomeRef) {
+        if let Some(opened) = self.leased_home(&home.workspace_id, &home.home_id) {
+            *lock(&opened.wip_due) = Some(Instant::now());
+        }
     }
 
     /// Resend the kept setup output of every home whose setup still runs.

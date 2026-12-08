@@ -902,6 +902,10 @@ fn each_non_account_start_failure_names_its_own_cause() {
         ),
         ("node-shutting-down: stopping", "Mac is shutting down"),
         (
+            "internal error: node-stop-timeout: the machine has not acknowledged this agent's earlier stop",
+            "Mac took too long to stop the previous provider process",
+        ),
+        (
             "transport closed: node-link-closed",
             "the connection to Mac was lost",
         ),
@@ -911,6 +915,12 @@ fn each_non_account_start_failure_names_its_own_cause() {
             remote_backup_failed_text("claude-code", "claude-code@pb1", "Mac", reason, &saved());
         assert!(text.contains(cause), "{cause:?} missing from {text:?}");
         assert!(!text.contains("Sign in"), "{text}");
+        if reason.contains("node-stop-timeout") {
+            assert!(
+                !text.contains("the connection to Mac was lost"),
+                "stop-ack timeout must not blame lost connection: {text}"
+            );
+        }
     }
 }
 
