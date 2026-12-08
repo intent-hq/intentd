@@ -96,6 +96,7 @@ pub trait MachineAgents: Send + Sync {
     ) -> BoxFuture<'a, bool>;
     fn defer_home_stop(&self, home_id: HomeId) -> u64;
     fn clear_deferred_home_stop(&self, home_id: &HomeId);
+    fn release_deferred_home_stop(&self, home_id: &HomeId, token: u64);
     fn is_home_stop_deferred(&self, home_id: &HomeId) -> bool;
     fn await_turn_before_home_stop<'a>(
         &'a self,
@@ -300,6 +301,9 @@ impl MachineAgents for RemoteNode {
     }
     fn clear_deferred_home_stop(&self, home_id: &HomeId) {
         RemoteNode::clear_deferred_home_stop(self, home_id);
+    }
+    fn release_deferred_home_stop(&self, home_id: &HomeId, token: u64) {
+        RemoteNode::release_deferred_home_stop(self, home_id, token);
     }
     fn is_home_stop_deferred(&self, home_id: &HomeId) -> bool {
         RemoteNode::is_home_stop_deferred(self, home_id)

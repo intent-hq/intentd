@@ -42660,6 +42660,16 @@ impl Services {
                     .await?;
             }
             lifecycle_fence::park(lifecycle_fence::steps::ARCHIVE_BEFORE_COMMIT, id.as_str()).await;
+            // Register any self-archive `HomeStop` deferral BEFORE the DB
+            // transaction commits the `home_stop` row, so a concurrent resend
+            // worker or bind on the same machine cannot pick up and send the
+            // new stop during the commit-to-send gap. Dropping `home_stop_hold`
+            // on a refused/failed archive releases the deferral immediately.
+            let home_stop_hold = this
+                .ports
+                .remote_launch()
+                .prepare_self_archive_home_stop(&this, &id, caller_agent_id.as_ref())
+                .await;
             let guest_sweep = if automatic {
                 fence.check()?;
                 match fence
@@ -42706,7 +42716,7 @@ impl Services {
                     fence.guard_writes(this.ports.remote_launch().send_home_stops(
                         &this,
                         &id,
-                        caller_agent_id.as_ref(),
+                        home_stop_hold,
                     )),
                 )
                 .await;

@@ -374,13 +374,22 @@ pub(crate) async fn open_home(svc: &Services, workspace_id: &WorkspaceId) -> Res
 }
 
 /// Ensure `home_id` of `workspace_id` is open on `node` (already resolved by
-/// the caller, avoiding re-acquiring the node's lifecycle lock).
+/// the caller, avoiding re-acquiring the node's lifecycle lock). Skips homes
+/// that are no longer current or are currently moving away.
 pub(crate) async fn open_home_on_node(
     svc: &Services,
     node: &crate::Node,
     workspace_id: &WorkspaceId,
     home_id: &HomeId,
 ) -> Result<()> {
+    if svc
+        .store()
+        .get_workspace_home(workspace_id)
+        .await?
+        .is_none_or(|home| home.home_id != *home_id || home.state == HomeState::Moving)
+    {
+        return Ok(());
+    }
     // nodes.md "Opening the home": a home whose open failed reports again.
     if svc.home_setups().reopening(workspace_id, home_id) {
         svc.publish_workspace_home_changed(workspace_id).await;
@@ -896,11 +905,41 @@ pub(crate) async fn wait_retired_workspace_stops(svc: &Services, workspace_id: &
     }
 }
 
+/// See [`intent_services::feature_api::feature_ports::RemoteLaunchPort::prepare_self_archive_home_stop`].
+pub(crate) async fn prepare_self_archive_home_stop(
+    svc: &Services,
+    workspace_id: &WorkspaceId,
+    caller_agent_id: Option<&AgentId>,
+) -> Option<intent_services::feature_api::feature_ports::SelfArchiveHomeStopHold> {
+    let (caller, caller_node, caller_home_id) =
+        caller_sharing_home(svc, workspace_id, caller_agent_id).await?;
+    let current = svc.store().get_workspace_home(workspace_id).await.ok()??;
+    if current.home_id != caller_home_id || current.node_id.as_deref() != Some(caller_node.as_str())
+    {
+        return None;
+    }
+    let feature = svc.remote_feature()?;
+    let node = feature.node(svc, &caller_node).await.ok()?;
+    node.view().set_holds_homes(true);
+    let token = node.defer_home_stop(caller_home_id.clone());
+    let release_node = node;
+    let release_home = caller_home_id.clone();
+    Some(
+        intent_services::feature_api::feature_ports::SelfArchiveHomeStopHold::new(
+            caller_node,
+            caller_home_id,
+            caller,
+            token,
+            move || release_node.release_deferred_home_stop(&release_home, token),
+        ),
+    )
+}
+
 /// See [`intent_services::feature_api::feature_ports::RemoteLaunchPort::send_home_stops`].
 pub(crate) async fn send_workspace_stops(
     svc: &Services,
     workspace_id: &WorkspaceId,
-    caller_agent_id: Option<&AgentId>,
+    mut hold: Option<intent_services::feature_api::feature_ports::SelfArchiveHomeStopHold>,
 ) {
     let stops = match svc.store().list_workspace_home_stops(workspace_id).await {
         Ok(stops) => stops,
@@ -912,7 +951,6 @@ pub(crate) async fn send_workspace_stops(
     let Some(feature) = svc.remote_feature() else {
         return;
     };
-    let caller_home = caller_sharing_home(svc, workspace_id, caller_agent_id).await;
     for stop in stops {
         let node = match feature.node(svc, &stop.node_id).await {
             Ok(node) => node,
@@ -921,39 +959,31 @@ pub(crate) async fn send_workspace_stops(
                 continue;
             }
         };
-        if let Some((caller, caller_node, caller_home_id)) = caller_home.as_ref() {
-            if *caller_node == stop.node_id && *caller_home_id == stop.home_id {
-                // Defer synchronously before returning so neither bind nor
-                // resend sends `HomeStop` while the calling agent's turn is
-                // still awaiting its `ws.workspace.archive()` tool result.
-                node.view().set_holds_homes(true);
-                let token = node.defer_home_stop(stop.home_id.clone());
-                let svc = svc.clone();
-                let home_id = stop.home_id.clone();
-                let caller = caller.clone();
-                crate::spawn_until_closed(svc.clone(), async move {
-                    if !node
-                        .await_turn_before_home_stop(
-                            &home_id,
-                            &caller,
-                            token,
-                            SELF_ARCHIVE_TURN_BOUND,
-                        )
-                        .await
-                    {
-                        return;
+        if hold
+            .as_ref()
+            .is_some_and(|h| h.matches(&stop.node_id, &stop.home_id))
+        {
+            let (_, home_id, caller, token) = hold.take().expect("checked is_some").disarm();
+            node.view().set_holds_homes(true);
+            let svc = svc.clone();
+            crate::spawn_until_closed(svc.clone(), async move {
+                if !node
+                    .await_turn_before_home_stop(&home_id, &caller, token, SELF_ARCHIVE_TURN_BOUND)
+                    .await
+                {
+                    return;
+                }
+                match svc.store().get_home_stop(&home_id).await {
+                    Ok(Some(stop)) => dispatch_home_stop(node, &stop).await,
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(home = %home_id, %error, "could not re-read deferred home stop");
                     }
-                    match svc.store().get_home_stop(&home_id).await {
-                        Ok(Some(stop)) => dispatch_home_stop(node, &stop).await,
-                        Ok(None) => {}
-                        Err(error) => {
-                            tracing::warn!(home = %home_id, %error, "could not re-read deferred home stop");
-                        }
-                    }
-                });
-                continue;
-            }
-        } else {
+                }
+            });
+            continue;
+        }
+        if hold.is_none() {
             node.clear_deferred_home_stop(&stop.home_id);
         }
         dispatch_home_stop(node, &stop).await;

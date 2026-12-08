@@ -990,16 +990,30 @@ impl RemoteLaunchPort for RemoteLaunch {
         Box::pin(crate::homes::open_home(svc, workspace_id))
     }
 
-    fn send_home_stops<'a>(
+    fn prepare_self_archive_home_stop<'a>(
         &'a self,
         svc: &'a Services,
         workspace_id: &'a WorkspaceId,
         caller_agent_id: Option<&'a AgentId>,
+    ) -> BoxFuture<'a, Option<intent_services::feature_api::feature_ports::SelfArchiveHomeStopHold>>
+    {
+        Box::pin(crate::homes::prepare_self_archive_home_stop(
+            svc,
+            workspace_id,
+            caller_agent_id,
+        ))
+    }
+
+    fn send_home_stops<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+        hold: Option<intent_services::feature_api::feature_ports::SelfArchiveHomeStopHold>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             // An archive or delete may have ended a move calls wait on.
             crate::cloud::home::changed(svc);
-            crate::homes::send_workspace_stops(svc, workspace_id, caller_agent_id).await;
+            crate::homes::send_workspace_stops(svc, workspace_id, hold).await;
         })
     }
 

@@ -2717,6 +2717,11 @@ impl RemoteNode {
         lock(&self.shared.deferred_home_stops).remove(home_id);
     }
 
+    /// Release `home_id`'s deferral only if it still carries `token`.
+    pub fn release_deferred_home_stop(&self, home_id: &intent_core::HomeId, token: u64) {
+        self.shared.release_home_stop_deferral(home_id, token);
+    }
+
     /// Whether `home_id`'s `HomeStop` is currently deferred for a self-archiving
     /// agent's active turn.
     #[must_use]

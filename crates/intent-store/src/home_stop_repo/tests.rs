@@ -200,13 +200,37 @@ async fn orphan_retired_workspace_home_stops_converts_only_non_discard_retired_r
     let (_dir, store) = open().await;
     let ws = WorkspaceId::from("ws-1");
     let other_ws = WorkspaceId::from("ws-2");
-    let retired = HomeStopRecord::new(
-        ws.clone(),
-        HomeId::from("h-retired"),
-        "node-a".into(),
-        HomeStopReason::Retired,
-        "2026-11-14T14:00:00Z",
-    );
+    // Archiving mid-move creates a non-discard retired stop for `h-retired`
+    // and a `discard_push = 1` retired stop for the move target `h-discard`.
+    store
+        .set_workspace_home(&ws, &home("h-retired", "node-a"))
+        .await
+        .unwrap();
+    store
+        .begin_home_move(&crate::HomeMove {
+            workspace_id: ws.clone(),
+            target: home("h-discard", "node-a"),
+            from_home_id: HomeId::from("h-retired"),
+            from_state: HomeState::Attached,
+            from_since: "2026-11-14T13:00:00Z".into(),
+            pushed: false,
+            started_at: "2026-11-14T13:30:00Z".into(),
+        })
+        .await
+        .unwrap();
+    store
+        .archive_workspace_detaching_guests(&ws, "2026-11-14T14:00:00Z")
+        .await
+        .unwrap();
+    assert!(store
+        .home_stop_discards_push(&HomeId::from("h-discard"))
+        .await
+        .unwrap());
+    assert!(!store
+        .home_stop_discards_push(&HomeId::from("h-retired"))
+        .await
+        .unwrap());
+
     let already_moved = HomeStopRecord::new(
         ws.clone(),
         HomeId::from("h-moved"),
@@ -221,7 +245,6 @@ async fn orphan_retired_workspace_home_stops_converts_only_non_discard_retired_r
         HomeStopReason::Retired,
         "2026-11-14T14:00:00Z",
     );
-    store.record_home_stop(&retired).await.unwrap();
     store.record_home_stop(&already_moved).await.unwrap();
     store.record_home_stop(&other).await.unwrap();
 
@@ -232,12 +255,19 @@ async fn orphan_retired_workspace_home_stops_converts_only_non_discard_retired_r
     assert_eq!(updated, 1);
 
     let converted = store
-        .get_home_stop(&retired.home_id)
+        .get_home_stop(&HomeId::from("h-retired"))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(converted.reason, HomeStopReason::Moved);
     assert_eq!(converted.orphaned_at.as_deref(), Some("20261114T150102Z"));
+    let discarded = store
+        .get_home_stop(&HomeId::from("h-discard"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(discarded.reason, HomeStopReason::Retired);
+    assert_eq!(discarded.orphaned_at, None);
     assert_eq!(
         store
             .get_home_stop(&already_moved.home_id)
