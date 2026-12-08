@@ -64,7 +64,12 @@ elif a[:1] == ['api'] and '/actions/runs?' in a[1]:
     emit({'total_count': s.get('head_runs', 1), 'workflow_runs': []})
 elif a[:1] == ['api'] and '/actions/workflows/ci.yml/runs' in ' '.join(a):
     if s.get('main_runs_error'): sys.exit(1)
-    emit({'total_count': len(s['main_runs']), 'workflow_runs': s['main_runs']})
+    by_sha = s.get('main_runs_by_sha')
+    runs = s['main_runs']
+    if by_sha is not None and 'head_sha=' in a[1]:
+        sha = a[1].split('head_sha=', 1)[1].split('&', 1)[0]
+        runs = by_sha.get(sha, [])
+    emit({'total_count': len(runs), 'workflow_runs': runs})
 elif a[:1] == ['api'] and a[1].endswith('/git/ref/heads/main'):
     if s.get('main_error'): sys.exit(1)
     emit({'object': {'sha': s['main_tip']}})
@@ -794,6 +799,152 @@ path.write_text(json.dumps(s))
         self.state['last_cut'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         self.run_workflow(EVENT_NAME='schedule')
         self.assertEqual(self.merge_calls(), [])
+
+    def test_throttle_defaults_to_15_minutes_and_is_configurable(self):
+        # 14 min ago throttles under default 15 min; 16 min ago passes.
+        self.state['last_cut'] = self.minutes_ago(14)
+        output = self.run_workflow(EVENT_NAME='schedule')
+        self.assertEqual(self.merge_calls(), [])
+        self.assertEqual(self.last_decision, ('throttle', 'recent-cut'))
+        self.assertIn('<15 min', output)
+
+        self.reset()
+        self.state['last_cut'] = self.minutes_ago(16)
+        self.run_workflow(EVENT_NAME='schedule')
+        self.assertEqual(len(self.merge_calls()), 1)
+
+        # AUTO_CUT_THROTTLE_MINUTES='0' disables the throttle on automated runs.
+        self.reset()
+        self.state['last_cut'] = self.minutes_ago(1)
+        self.run_workflow(EVENT_NAME='schedule', AUTO_CUT_THROTTLE_MINUTES='0')
+        self.assertEqual(len(self.merge_calls()), 1)
+
+        # Custom throttle window is enforced; workflow_dispatch still bypasses it.
+        self.reset()
+        self.state['last_cut'] = self.minutes_ago(20)
+        output = self.run_workflow(EVENT_NAME='workflow_run', AUTO_CUT_THROTTLE_MINUTES='30')
+        self.assertEqual(self.merge_calls(), [])
+        self.assertEqual(self.last_decision, ('throttle', 'recent-cut'))
+        self.assertIn('<30 min', output)
+
+        self.reset()
+        self.state['last_cut'] = self.minutes_ago(20)
+        self.run_workflow(EVENT_NAME='workflow_dispatch', AUTO_CUT_THROTTLE_MINUTES='30')
+        self.assertEqual(len(self.merge_calls()), 1)
+
+        # Leading-zero values parse as base 10 (never bash octal).
+        self.reset()
+        self.state['last_cut'] = self.minutes_ago(7)
+        self.run_workflow(EVENT_NAME='schedule', AUTO_CUT_THROTTLE_MINUTES='08')
+        self.assertEqual(self.merge_calls(), [])
+        self.assertEqual(self.last_decision, ('throttle', 'recent-cut'))
+
+        # Invalid value warns and falls back to 15 minutes (never blocks cuts).
+        self.reset()
+        self.state['last_cut'] = self.minutes_ago(16)
+        output = self.run_workflow(EVENT_NAME='schedule', AUTO_CUT_THROTTLE_MINUTES='bogus')
+        self.assertIn('invalid AUTO_CUT_THROTTLE_MINUTES', output)
+        self.assertEqual(len(self.merge_calls()), 1)
+
+    def test_workflow_run_trigger_and_schedule_contract(self):
+        workflow = (ROOT / '.github/workflows/auto-cut-alpha.yml').read_text()
+        self.assertIn('- cron: "*/10 * * * *"', workflow)
+        self.assertIn('workflows: ["CI", "Release-plz"]', workflow)
+        self.assertIn('branches: [main, "release-plz-*"]', workflow)
+        self.assertIn("github.event.workflow_run.conclusion == 'success'", workflow)
+        self.assertIn('github.event.workflow_run.head_repository.full_name == github.repository', workflow)
+        self.assertIn("AUTO_CUT_THROTTLE_MINUTES: ${{ vars.AUTO_CUT_THROTTLE_MINUTES || '15' }}", workflow)
+
+        # Runtime behavior for workflow_run: merges when green, obeys throttle,
+        # waits for pending CI, and does not busy-poll pr-stale.
+        self.run_workflow(EVENT_NAME='workflow_run', AUTO_CUT_THROTTLE_MINUTES='15')
+        self.assertEqual(len(self.merge_calls()), 1)
+
+        self.reset()
+        self.pending_ci()
+        self.finish_ci_after_polls(2)
+        self.run_workflow(EVENT_NAME='workflow_run', AUTO_CUT_THROTTLE_MINUTES='15')
+        self.assertEqual(self.state.get('polls'), 2)
+        self.assertEqual(len(self.merge_calls()), 1)
+
+        self.reset()
+        self.state['main_tip'] = self.advance_main()
+        self.run_workflow(EVENT_NAME='workflow_run', AUTO_CUT_THROTTLE_MINUTES='15')
+        self.assertEqual(self.merge_calls(), [])
+        self.assertEqual(self.last_decision, ('defer', 'pr-stale'))
+
+    def commit_on_main(self, base, files, msg):
+        self.git('checkout', '-q', base)
+        for rel, content in files.items():
+            self.write(rel, content)
+            self.git('add', rel)
+        self.git('commit', '-qm', msg)
+        return self.git('rev-parse', 'HEAD')
+
+    def test_non_runtime_tail_accepts_green_runtime_ancestor_ci(self):
+        # Two consecutive non-runtime commits (docs/workflow/test script) atop
+        # a runtime commit whose push CI already succeeded: missing, running,
+        # or cancelled tip CI must not starve the cut.
+        docs_tip = self.commit_on_main(self.base, {'README.md': 'updated\n', 'docs/note.md': 'hi\n'}, 'docs: update')
+        ci_tip = self.commit_on_main(docs_tip, {'.github/workflows/ci.yml': 'name: CI\n', 'scripts/test-foo.py': '# ok\n'}, 'ci: tweak')
+        refreshed = self.refresh_head(ci_tip)
+        for tip_runs in ([], [self.main_run(8, 'in_progress', None)], [self.main_run(9, 'completed', 'cancelled')]):
+            with self.subTest(tip_runs=tip_runs):
+                self.reset()
+                self.state['main_tip'] = ci_tip
+                self.state['detail']['headRefOid'] = refreshed
+                self.state['main_runs_by_sha'] = {
+                    ci_tip: tip_runs,
+                    self.base: [self.main_run(1, 'completed', 'success')],
+                }
+                output = self.run_workflow(EVENT_NAME='workflow_run', AUTO_CUT_CI_WAIT_MINUTES='0')
+                self.assertEqual(len(self.merge_calls()), 1)
+                self.assertIn(f'non-runtime changes over {self.base}', output)
+
+    def test_non_runtime_tail_still_fails_closed_on_tip_failure_or_red_ancestor(self):
+        docs_tip = self.commit_on_main(self.base, {'README.md': 'updated\n'}, 'docs: update')
+        refreshed = self.refresh_head(docs_tip)
+        # Real failure on tip ALWAYS blocks even for a non-runtime commit.
+        self.state['main_tip'] = docs_tip
+        self.state['detail']['headRefOid'] = refreshed
+        self.state['main_runs_by_sha'] = {
+            docs_tip: [self.main_run(10, 'completed', 'failure')],
+            self.base: [self.main_run(1, 'completed', 'success')],
+        }
+        self.run_workflow(EVENT_NAME='schedule', AUTO_CUT_CI_WAIT_MINUTES='0')
+        self.assertEqual(self.merge_calls(), [])
+        self.assertEqual(self.last_decision, ('skip', 'main-ci-failed'))
+
+        # Non-runtime tip with a non-green runtime ancestor must NOT cut.
+        self.reset()
+        self.state['main_tip'] = docs_tip
+        self.state['detail']['headRefOid'] = refreshed
+        self.state['main_runs_by_sha'] = {
+            docs_tip: [self.main_run(11, 'in_progress', None)],
+            self.base: [self.main_run(1, 'completed', 'failure')],
+        }
+        self.run_workflow(EVENT_NAME='schedule', AUTO_CUT_CI_WAIT_MINUTES='0')
+        self.assertEqual(self.merge_calls(), [])
+        self.assertEqual(self.last_decision, ('defer', 'main-ci-pending'))
+
+    def test_embedded_crate_docs_and_runtime_scripts_are_never_treated_as_non_runtime(self):
+        # crates/intent-services/resources/assistant-app-guide.md is embedded
+        # into the binary via include_str!, and non-test scripts/ may run in
+        # CI/packaging; neither may bypass main's post-merge CI gate.
+        for path in ('crates/intent-services/resources/assistant-app-guide.md', 'scripts/helper.sh', 'dist-workspace.toml'):
+            with self.subTest(path=path):
+                self.reset()
+                tip = self.commit_on_main(self.base, {path: 'changed\n'}, f'feat: touch {path}')
+                refreshed = self.refresh_head(tip)
+                self.state['main_tip'] = tip
+                self.state['detail']['headRefOid'] = refreshed
+                self.state['main_runs_by_sha'] = {
+                    tip: [self.main_run(12, 'in_progress', None)],
+                    self.base: [self.main_run(1, 'completed', 'success')],
+                }
+                self.run_workflow(EVENT_NAME='schedule', AUTO_CUT_CI_WAIT_MINUTES='0')
+                self.assertEqual(self.merge_calls(), [])
+                self.assertEqual(self.last_decision, ('defer', 'main-ci-pending'))
 
     def test_release_push_does_not_retrigger(self):
         self.run_workflow(EVENT_NAME='push', HEAD_COMMIT_MSG='chore: release v0.9.135')
