@@ -1450,7 +1450,7 @@ print(json.dumps({"reason": "build-finished", "success": True}))
                 result, _, _ = self.probe(mode, timeout_probe=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("TimeoutExpired", result.stderr)
-        self.assertEqual(self.step["timeout-minutes"], 20)
+        self.assertEqual(self.step["timeout-minutes"], 45)
 
 
 class CallbackDiscoveryTests(unittest.TestCase):

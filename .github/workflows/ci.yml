@@ -1037,7 +1037,7 @@ jobs:
             exit 0
           fi
           match_status=0
-          grep -z -E '^(crates/|vendor/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/|\.github/workflows/ci\.yml$|scripts/(fetch-locked-crates|setup-sccache|ensure-cmake)\.py$|scripts/apt-retry\.sh$)' "$changed" >/dev/null || match_status=$?
+          grep -z -E '^(crates/|vendor/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.?clippy\.toml$|\.cargo/|\.github/workflows/ci\.yml$|scripts/(fetch-locked-crates|setup-sccache|ensure-cmake|download_retry)\.py$|scripts/apt-retry\.sh$)' "$changed" >/dev/null || match_status=$?
           if [ "$match_status" -eq 1 ]; then
             echo "No Rust workspace inputs changed on this PR; skipping Windows cross lint."
             echo "needed=false" >> "$GITHUB_OUTPUT"
@@ -1166,7 +1166,7 @@ jobs:
             exit 0
           fi
           match_status=0
-          grep -z -E '^(crates/|vendor/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/|\.github/workflows/ci\.yml$|scripts/(fetch-locked-crates|setup-sccache|ensure-cmake)\.py$|scripts/(apt-retry|macos-lint-cc)\.sh$)' "$changed" >/dev/null || match_status=$?
+          grep -z -E '^(crates/|vendor/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.?clippy\.toml$|\.cargo/|\.github/workflows/ci\.yml$|scripts/(fetch-locked-crates|setup-sccache|ensure-cmake|download_retry)\.py$|scripts/(apt-retry|macos-lint-cc)\.sh$)' "$changed" >/dev/null || match_status=$?
           if [ "$match_status" -eq 1 ]; then
             echo "No Rust workspace inputs changed on this PR; skipping macOS cross lint."
             echo "needed=false" >> "$GITHUB_OUTPUT"
@@ -1451,7 +1451,9 @@ jobs:
       # macOS; listen backlog saturation cannot guarantee a pending connect.
       - name: Tunnel deadline and TLS controls (macOS runtime)
         if: needs.release-fast-path.outputs.fast_path != 'true' && github.event_name == 'merge_group' && runner.os == 'macOS'
-        timeout-minutes: 20
+        # First Cargo step in `build` now that Check/Clippy moved to Linux;
+        # allow cold-compile headroom while each test remains bounded to 30s.
+        timeout-minutes: 45
         shell: bash
         env:
           INTENTD_ASSERT_BOUND_CALLER: "1"

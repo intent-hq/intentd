@@ -1964,6 +1964,8 @@ class NativeRoutingTests(unittest.TestCase):
                     self.assertEqual(check_diff("crates/intent-services/src/lib.rs"), "needed=true")
                     self.assertEqual(check_diff("crates/intent-services/resources/assistant-app-guide.md"), "needed=true")
                     self.assertEqual(check_diff("Cargo.lock"), "needed=true")
+                    self.assertEqual(check_diff("clippy.toml"), "needed=true")
+                    self.assertEqual(check_diff("scripts/download_retry.py"), "needed=true")
                     self.assertEqual(check_diff(".github/workflows/ci.yml"), "needed=true")
                     expected_stub = "needed=true" if job_id == "macos-cross-lint" else "needed=false"
                     self.assertEqual(check_diff("scripts/macos-lint-cc.sh"), expected_stub)
