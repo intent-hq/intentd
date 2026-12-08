@@ -194,3 +194,60 @@ async fn recording_keeps_the_first_stop_and_machine_removal_drops_them() {
     assert!(store.list_home_stops("node-a").await.unwrap().is_empty());
     assert_eq!(store.list_home_stops("node-b").await.unwrap(), vec![other]);
 }
+
+#[tokio::test]
+async fn orphan_retired_workspace_home_stops_converts_only_non_discard_retired_rows() {
+    let (_dir, store) = open().await;
+    let ws = WorkspaceId::from("ws-1");
+    let other_ws = WorkspaceId::from("ws-2");
+    let retired = HomeStopRecord::new(
+        ws.clone(),
+        HomeId::from("h-retired"),
+        "node-a".into(),
+        HomeStopReason::Retired,
+        "2026-11-14T14:00:00Z",
+    );
+    let already_moved = HomeStopRecord::new(
+        ws.clone(),
+        HomeId::from("h-moved"),
+        "node-a".into(),
+        HomeStopReason::Moved,
+        "2026-11-14T13:00:00Z",
+    );
+    let other = HomeStopRecord::new(
+        other_ws,
+        HomeId::from("h-other"),
+        "node-a".into(),
+        HomeStopReason::Retired,
+        "2026-11-14T14:00:00Z",
+    );
+    store.record_home_stop(&retired).await.unwrap();
+    store.record_home_stop(&already_moved).await.unwrap();
+    store.record_home_stop(&other).await.unwrap();
+
+    let updated = store
+        .orphan_retired_workspace_home_stops(&ws, "2026-11-14T15:01:02Z")
+        .await
+        .unwrap();
+    assert_eq!(updated, 1);
+
+    let converted = store
+        .get_home_stop(&retired.home_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(converted.reason, HomeStopReason::Moved);
+    assert_eq!(converted.orphaned_at.as_deref(), Some("20261114T150102Z"));
+    assert_eq!(
+        store
+            .get_home_stop(&already_moved.home_id)
+            .await
+            .unwrap()
+            .unwrap(),
+        already_moved
+    );
+    assert_eq!(
+        store.get_home_stop(&other.home_id).await.unwrap().unwrap(),
+        other
+    );
+}

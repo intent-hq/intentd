@@ -18,7 +18,7 @@ use intent_core::node_link::{
 };
 use intent_core::placement::{AgentPlacement, PlacementUnavailable, PlacementUnavailableReason};
 use intent_core::remote_launch::{RemotePlacementView, RemoteSetupState};
-use intent_core::{Error, HomeId, HomeState, Result, WorkspaceHome, WorkspaceId};
+use intent_core::{AgentId, Error, HomeId, HomeState, Result, WorkspaceHome, WorkspaceId};
 use intent_git::hub::AgentRef;
 use intent_git::node_git::{self, AgentRemote};
 use intent_git::ref_storage::{GitStorage, RefExpect};
@@ -366,15 +366,30 @@ pub(crate) async fn open_home(svc: &Services, workspace_id: &WorkspaceId) -> Res
     if home.state == HomeState::Moving {
         return Ok(());
     }
+    let feature = svc
+        .remote_feature()
+        .ok_or_else(|| Error::Internal("no remote machine feature".into()))?;
+    let node = feature.node(svc, &node_id).await?;
+    open_home_on_node(svc, &node, workspace_id, &home.home_id).await
+}
+
+/// Ensure `home_id` of `workspace_id` is open on `node` (already resolved by
+/// the caller, avoiding re-acquiring the node's lifecycle lock).
+pub(crate) async fn open_home_on_node(
+    svc: &Services,
+    node: &crate::Node,
+    workspace_id: &WorkspaceId,
+    home_id: &HomeId,
+) -> Result<()> {
     // nodes.md "Opening the home": a home whose open failed reports again.
-    if svc.home_setups().reopening(workspace_id, &home.home_id) {
+    if svc.home_setups().reopening(workspace_id, home_id) {
         svc.publish_workspace_home_changed(workspace_id).await;
     }
-    let opened = match send_open(svc, workspace_id, &home.home_id, &node_id, None).await {
-        Ok(reply) => settle_open(svc, workspace_id, &home.home_id, reply).await,
+    let opened = match send_open_on_node(svc, node, workspace_id, home_id, None).await {
+        Ok(reply) => settle_open(svc, workspace_id, home_id, reply).await,
         Err(error) => Err(error),
     };
-    if opened.is_ok() && svc.home_setups().opened(workspace_id, &home.home_id) {
+    if opened.is_ok() && svc.home_setups().opened(workspace_id, home_id) {
         svc.publish_workspace_home_changed(workspace_id).await;
     }
     if let Err(error) = &opened {
@@ -387,7 +402,7 @@ pub(crate) async fn open_home(svc: &Services, workspace_id: &WorkspaceId) -> Res
         };
         if svc
             .home_setups()
-            .open_failed(workspace_id, &home.home_id, &reason)
+            .open_failed(workspace_id, home_id, &reason)
         {
             svc.publish_workspace_home_changed(workspace_id).await;
         }
@@ -448,6 +463,17 @@ pub(crate) async fn send_open(
     let feature = svc
         .remote_feature()
         .ok_or_else(|| Error::Internal("no remote machine feature".into()))?;
+    let node = feature.node(svc, node_id).await?;
+    send_open_on_node(svc, &node, workspace_id, home_id, restore).await
+}
+
+async fn send_open_on_node(
+    svc: &Services,
+    node: &crate::Node,
+    workspace_id: &WorkspaceId,
+    home_id: &HomeId,
+    restore: Option<HomeRestore>,
+) -> Result<HomeReply> {
     let restore = match restore {
         Some(restore) => Some(restore),
         None if svc
@@ -462,7 +488,6 @@ pub(crate) async fn send_open(
         }
         None => None,
     };
-    let node = feature.node(svc, node_id).await?;
     node.view().set_holds_homes(true);
     let mut frame = home_open_frame(svc, workspace_id, home_id).await?;
     frame.restore = restore;
@@ -790,8 +815,93 @@ pub(crate) async fn switch_home(
         .await
 }
 
+/// How long a self-archiving remote agent's active turn may delay its home's
+/// `HomeStop`, matching `SELF_RETIRE_TURN_BOUND`.
+const SELF_ARCHIVE_TURN_BOUND: Duration = Duration::from_secs(30 * 60);
+
+/// If `caller_agent_id` is a remote agent of `workspace_id` working in one of
+/// its home checkouts, return `(caller_agent_id, node_id, home_id)`.
+async fn caller_sharing_home(
+    svc: &Services,
+    workspace_id: &WorkspaceId,
+    caller_agent_id: Option<&AgentId>,
+) -> Option<(AgentId, String, HomeId)> {
+    let caller = caller_agent_id?;
+    let record = svc.store().get_remote_agent(caller).await.ok()??;
+    if record.workspace_id != *workspace_id {
+        return None;
+    }
+    let session = svc.store().get_agent_session_summary(caller).await.ok()?;
+    let view = RemotePlacementView::from_metadata(session.metadata.as_ref())?;
+    let home_id = view.home_checkout?;
+    Some((caller.clone(), record.node_id, home_id))
+}
+
+/// Dispatch one pending `HomeStop` to `node` now, or connect in the background
+/// so its next bind sends it.
+async fn dispatch_home_stop(node: crate::Node, stop: &intent_core::node_link::HomeStopRecord) {
+    node.view().set_holds_homes(true);
+    if node.current_link().is_some() {
+        node.view().send_home_stop(stop).await;
+        node.view().resend_home_stops();
+        return;
+    }
+    // The bind sends it.
+    // caller-binding: allow — dials the machine owing a home stop; the connector retries with backoff
+    tokio::spawn(async move {
+        if let Err(error) = node.connect().await {
+            tracing::info!(%error, "remote machine: a stopped home's machine is not reachable yet");
+        }
+    });
+}
+
+/// How long unarchive waits for an active, in-flight `retired` home stop on a
+/// connected machine to finish its final backup push before opening a new home.
+const UNARCHIVE_STOP_WAIT: Duration = Duration::from_secs(15);
+
+/// See [`intent_services::feature_api::feature_ports::RemoteLaunchPort::wait_retired_home_stops`].
+pub(crate) async fn wait_retired_workspace_stops(svc: &Services, workspace_id: &WorkspaceId) {
+    let Some(feature) = svc.remote_feature() else {
+        return;
+    };
+    let deadline = tokio::time::Instant::now() + UNARCHIVE_STOP_WAIT;
+    loop {
+        let Ok(stops) = svc.store().list_workspace_home_stops(workspace_id).await else {
+            return;
+        };
+        let mut active_in_flight = false;
+        for stop in stops {
+            if stop.reason != HomeStopReason::Retired {
+                continue;
+            }
+            if svc
+                .store()
+                .home_stop_discards_push(&stop.home_id)
+                .await
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Ok(node) = feature.node(svc, &stop.node_id).await {
+                if node.current_link().is_some() && !node.is_home_stop_deferred(&stop.home_id) {
+                    active_in_flight = true;
+                    break;
+                }
+            }
+        }
+        if !active_in_flight || tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// See [`intent_services::feature_api::feature_ports::RemoteLaunchPort::send_home_stops`].
-pub(crate) async fn send_workspace_stops(svc: &Services, workspace_id: &WorkspaceId) {
+pub(crate) async fn send_workspace_stops(
+    svc: &Services,
+    workspace_id: &WorkspaceId,
+    caller_agent_id: Option<&AgentId>,
+) {
     let stops = match svc.store().list_workspace_home_stops(workspace_id).await {
         Ok(stops) => stops,
         Err(error) => {
@@ -802,6 +912,7 @@ pub(crate) async fn send_workspace_stops(svc: &Services, workspace_id: &Workspac
     let Some(feature) = svc.remote_feature() else {
         return;
     };
+    let caller_home = caller_sharing_home(svc, workspace_id, caller_agent_id).await;
     for stop in stops {
         let node = match feature.node(svc, &stop.node_id).await {
             Ok(node) => node,
@@ -810,19 +921,42 @@ pub(crate) async fn send_workspace_stops(svc: &Services, workspace_id: &Workspac
                 continue;
             }
         };
-        node.view().set_holds_homes(true);
-        if node.current_link().is_some() {
-            node.view().send_home_stop(&stop).await;
-            node.view().resend_home_stops();
-            continue;
-        }
-        // The bind sends it.
-        // caller-binding: allow — dials the machine owing a home stop; the connector retries with backoff
-        tokio::spawn(async move {
-            if let Err(error) = node.connect().await {
-                tracing::info!(%error, "remote machine: a stopped home's machine is not reachable yet");
+        if let Some((caller, caller_node, caller_home_id)) = caller_home.as_ref() {
+            if *caller_node == stop.node_id && *caller_home_id == stop.home_id {
+                // Defer synchronously before returning so neither bind nor
+                // resend sends `HomeStop` while the calling agent's turn is
+                // still awaiting its `ws.workspace.archive()` tool result.
+                node.view().set_holds_homes(true);
+                let token = node.defer_home_stop(stop.home_id.clone());
+                let svc = svc.clone();
+                let home_id = stop.home_id.clone();
+                let caller = caller.clone();
+                crate::spawn_until_closed(svc.clone(), async move {
+                    if !node
+                        .await_turn_before_home_stop(
+                            &home_id,
+                            &caller,
+                            token,
+                            SELF_ARCHIVE_TURN_BOUND,
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                    match svc.store().get_home_stop(&home_id).await {
+                        Ok(Some(stop)) => dispatch_home_stop(node, &stop).await,
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!(home = %home_id, %error, "could not re-read deferred home stop");
+                        }
+                    }
+                });
+                continue;
             }
-        });
+        } else {
+            node.clear_deferred_home_stop(&stop.home_id);
+        }
+        dispatch_home_stop(node, &stop).await;
     }
 }
 

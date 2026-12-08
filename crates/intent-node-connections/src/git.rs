@@ -489,7 +489,20 @@ impl NodeGitAccess for HeadGitAccess {
                     return Ok(hold(None, Some(at)));
                 }
                 Some(_) if is_sink(repository) => return Ok(hold(None, None)),
-                Some(_) => {}
+                Some(stop) => {
+                    // An unarchive may have already assigned a new home while
+                    // this retired push was in flight: refuse overwriting the
+                    // restored home's refs so the machine retries as `moved`.
+                    if self
+                        .shared
+                        .store
+                        .get_workspace_home(&stop.workspace_id)
+                        .await?
+                        .is_some_and(|current| current.home_id != stop.home_id)
+                    {
+                        return Err(unavailable("the workspace has a new home"));
+                    }
+                }
                 None => {
                     // Switched away meanwhile: not this home's to write.
                     let (_, _, target) = self.home_checkout(binding, remote).await?;

@@ -3897,7 +3897,7 @@ mod home_stops {
             .archive_workspace_detaching_guests(&workspace(), &intent_core::now_iso())
             .await
             .unwrap();
-        crate::homes::send_workspace_stops(&backend.services, &workspace()).await;
+        crate::homes::send_workspace_stops(&backend.services, &workspace(), None).await;
         let stop = backend
             .store()
             .get_home_stop(&HomeId::from("h1"))

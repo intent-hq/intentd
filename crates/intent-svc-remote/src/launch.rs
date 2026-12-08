@@ -994,12 +994,24 @@ impl RemoteLaunchPort for RemoteLaunch {
         &'a self,
         svc: &'a Services,
         workspace_id: &'a WorkspaceId,
+        caller_agent_id: Option<&'a AgentId>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             // An archive or delete may have ended a move calls wait on.
             crate::cloud::home::changed(svc);
-            crate::homes::send_workspace_stops(svc, workspace_id).await;
+            crate::homes::send_workspace_stops(svc, workspace_id, caller_agent_id).await;
         })
+    }
+
+    fn wait_retired_home_stops<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(crate::homes::wait_retired_workspace_stops(
+            svc,
+            workspace_id,
+        ))
     }
 
     fn set_home<'a>(
@@ -1699,6 +1711,18 @@ impl RemoteLaunchPort for RemoteLaunch {
             // A sub-agent sharing its parent's checkout (nodeProtocol 13)
             // gets no checkout of its own.
             let home = crate::homes::current_home_checkout(svc, &record, &view).await?;
+            if let Some(home_ref) = &home {
+                // Ensure the home checkout exists on the machine before the
+                // launch asks `home_checkout_for` for it (e.g. immediately
+                // after `workspace.create` or an auto-unarchive re-homing).
+                crate::homes::open_home_on_node(
+                    svc,
+                    &node,
+                    &record.workspace_id,
+                    &home_ref.home_id,
+                )
+                .await?;
+            }
             if home.is_none() && view.home_checkout.is_some() {
                 crate::homes::leave_moved_home(svc, &record, &mut view).await?;
             }

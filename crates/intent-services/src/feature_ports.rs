@@ -1714,8 +1714,24 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
 
     /// Send the pending home stops of `workspace_id` (node-link.md "Home
     /// final stop") to their machines now, connecting first; a machine not
-    /// reachable gets them after its next bind. A no-op by default.
+    /// reachable gets them after its next bind. When `caller_agent_id` is a
+    /// remote agent sharing one of those homes, its home stop waits for the
+    /// calling agent's current turn to finish before going out. A no-op by
+    /// default.
     fn send_home_stops<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+        caller_agent_id: Option<&'a AgentId>,
+    ) -> BoxFuture<'a, ()> {
+        let _ = (svc, workspace_id, caller_agent_id);
+        Box::pin(async {})
+    }
+
+    /// Wait briefly for any active, non-deferred `retired` home stops of
+    /// `workspace_id` on connected machines to finish pushing and acknowledge
+    /// before unarchive opens a restored home from `home/head` and `home/wip`.
+    fn wait_retired_home_stops<'a>(
         &'a self,
         svc: &'a Services,
         workspace_id: &'a WorkspaceId,

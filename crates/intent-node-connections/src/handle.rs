@@ -94,6 +94,16 @@ pub trait MachineAgents: Send + Sync {
         id: &'a AgentId,
         bound: Duration,
     ) -> BoxFuture<'a, bool>;
+    fn defer_home_stop(&self, home_id: HomeId) -> u64;
+    fn clear_deferred_home_stop(&self, home_id: &HomeId);
+    fn is_home_stop_deferred(&self, home_id: &HomeId) -> bool;
+    fn await_turn_before_home_stop<'a>(
+        &'a self,
+        home_id: &'a HomeId,
+        agent_id: &'a AgentId,
+        token: u64,
+        bound: Duration,
+    ) -> BoxFuture<'a, bool>;
     fn stop_all(&self) -> BoxFuture<'_, Vec<AgentId>>;
     fn wait_stops<'a>(
         &'a self,
@@ -284,6 +294,26 @@ impl MachineAgents for RemoteNode {
         bound: Duration,
     ) -> BoxFuture<'a, bool> {
         Box::pin(RemoteNode::await_turn_before_final_stop(self, id, bound))
+    }
+    fn defer_home_stop(&self, home_id: HomeId) -> u64 {
+        RemoteNode::defer_home_stop(self, home_id)
+    }
+    fn clear_deferred_home_stop(&self, home_id: &HomeId) {
+        RemoteNode::clear_deferred_home_stop(self, home_id);
+    }
+    fn is_home_stop_deferred(&self, home_id: &HomeId) -> bool {
+        RemoteNode::is_home_stop_deferred(self, home_id)
+    }
+    fn await_turn_before_home_stop<'a>(
+        &'a self,
+        home_id: &'a HomeId,
+        agent_id: &'a AgentId,
+        token: u64,
+        bound: Duration,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(RemoteNode::await_turn_before_home_stop(
+            self, home_id, agent_id, token, bound,
+        ))
     }
     fn stop_all(&self) -> BoxFuture<'_, Vec<AgentId>> {
         Box::pin(RemoteNode::stop_all(self))

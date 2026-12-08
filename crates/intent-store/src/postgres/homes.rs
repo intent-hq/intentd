@@ -496,6 +496,27 @@ impl PgStore {
         tx.commit().await.map_err(db)?;
         Ok(done.rows_affected())
     }
+
+    pub async fn orphan_retired_workspace_home_stops(
+        &self,
+        workspace_id: &WorkspaceId,
+        now: &str,
+    ) -> Result<u64> {
+        let at = intent_core::node_link::orphaned_at_of(now);
+        let mut tx = self.begin_write().await?;
+        let done = sqlx::query(
+            "UPDATE home_stop SET reason = 'moved', orphaned_at = $3 \
+             WHERE tenant_id = $1 AND workspace_id = $2 AND reason = 'retired' AND discard_push = 0",
+        )
+        .bind(self.tenant())
+        .bind(&workspace_id.0)
+        .bind(&at)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(done.rows_affected())
+    }
 }
 
 // ---- home_rebuild_repo --------------------------------------------------------

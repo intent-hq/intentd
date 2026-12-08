@@ -350,7 +350,7 @@ async fn steps(svc: &Services, home_move: &HomeMove) -> Result<()> {
                         .await;
                 });
             }
-            crate::homes::send_workspace_stops(svc, workspace_id).await;
+            crate::homes::send_workspace_stops(svc, workspace_id, None).await;
         }
     }
     Ok(())
@@ -391,7 +391,7 @@ async fn rollback(svc: &Services, home_move: &HomeMove) {
             svc.publish_workspace_home_changed(workspace_id).await;
             // The target may have opened although its reply was lost: its
             // stop ends its setup and backups and removes the checkout.
-            crate::homes::send_workspace_stops(svc, workspace_id).await;
+            crate::homes::send_workspace_stops(svc, workspace_id, None).await;
             // An old home whose machine was removed meanwhile (it became an
             // orchestrator) is restored detached: that removal set the move's
             // restored state.

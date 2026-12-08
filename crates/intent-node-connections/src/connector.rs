@@ -341,6 +341,11 @@ pub struct Shared {
     /// Agents that retired themselves during a turn, whose final stop
     /// waits for that turn to end: a bind leaves them running meanwhile.
     deferred_finals: Mutex<std::collections::HashSet<AgentId>>,
+    /// Retired workspace homes whose `HomeStop` waits for a self-archiving
+    /// remote agent's turn to end, keyed by `HomeId` with a generation token
+    /// so a stale cleanup never clears a newer deferral.
+    pub(crate) deferred_home_stops: Mutex<HashMap<intent_core::HomeId, u64>>,
+    next_home_stop_deferral: std::sync::atomic::AtomicU64,
     /// This connector's own handle, for tasks that must not keep it alive.
     self_ref: Mutex<std::sync::Weak<Shared>>,
     /// The protocol the current (or last) link negotiated.
@@ -2010,6 +2015,8 @@ impl RemoteNode {
             in_grace: Mutex::new(std::collections::HashSet::new()),
             settled_finals: Mutex::new(std::collections::HashSet::new()),
             deferred_finals: Mutex::new(std::collections::HashSet::new()),
+            deferred_home_stops: Mutex::new(HashMap::new()),
+            next_home_stop_deferral: std::sync::atomic::AtomicU64::new(1),
             setup_outputs: Mutex::default(),
             self_ref: Mutex::new(std::sync::Weak::new()),
             protocol: std::sync::atomic::AtomicU32::new(0),
@@ -2688,6 +2695,68 @@ impl RemoteNode {
             self.shared.store.get_final_stop(agent_id).await,
             Ok(Some(_))
         )
+    }
+
+    /// Hold `home_id`'s `HomeStop` from going out on the link (including bind
+    /// and timer resends) until [`Self::await_turn_before_home_stop`] or
+    /// [`Self::clear_deferred_home_stop`] releases it. Returns a token for
+    /// that deferral.
+    #[must_use]
+    pub fn defer_home_stop(&self, home_id: intent_core::HomeId) -> u64 {
+        let token = self
+            .shared
+            .next_home_stop_deferral
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        lock(&self.shared.deferred_home_stops).insert(home_id, token);
+        token
+    }
+
+    /// Release any deferred `HomeStop` for `home_id` immediately (for example
+    /// on workspace delete, which interrupts all agents).
+    pub fn clear_deferred_home_stop(&self, home_id: &intent_core::HomeId) {
+        lock(&self.shared.deferred_home_stops).remove(home_id);
+    }
+
+    /// Whether `home_id`'s `HomeStop` is currently deferred for a self-archiving
+    /// agent's active turn.
+    #[must_use]
+    pub fn is_home_stop_deferred(&self, home_id: &intent_core::HomeId) -> bool {
+        self.shared.is_home_stop_deferred(home_id)
+    }
+
+    /// Wait up to `bound` for `agent_id`'s in-flight turn to end, then release
+    /// `token`'s deferral of `home_id`. Returns `true` when this deferral was
+    /// still active (so the caller should now send the stop).
+    pub async fn await_turn_before_home_stop(
+        &self,
+        home_id: &intent_core::HomeId,
+        agent_id: &AgentId,
+        token: u64,
+        bound: Duration,
+    ) -> bool {
+        struct ReleaseGuard {
+            shared: Arc<Shared>,
+            home_id: intent_core::HomeId,
+            token: u64,
+            armed: bool,
+        }
+        impl Drop for ReleaseGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.shared
+                        .release_home_stop_deferral(&self.home_id, self.token);
+                }
+            }
+        }
+        let mut guard = ReleaseGuard {
+            shared: self.shared.clone(),
+            home_id: home_id.clone(),
+            token,
+            armed: true,
+        };
+        let _ = tokio::time::timeout(bound, self.shared.agents.turns_over(agent_id)).await;
+        guard.armed = false;
+        self.shared.release_home_stop_deferral(home_id, token)
     }
 
     /// Agents head counts as running on the machine.
