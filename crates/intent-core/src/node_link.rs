@@ -1267,21 +1267,16 @@ impl std::fmt::Display for ProtocolRange {
 /// The link frame types a backend holding an executor credential may send
 /// to the machine on `/node/link`, by their wire `type` tag: binding,
 /// liveness, agent control, journal acks, the capabilities request,
-/// responses to the machine's forwarded `workspace.call` requests, and
-/// starting and stopping script runs (protocol 8), the skills query
-/// (protocol 12), the push request (protocol 13), the agent secret
-/// frames (protocol 14), the forge token (protocol 15), checkout reads
-/// (protocol 16), quick actions (protocol 18) and the home and terminal
-/// frames (protocol 19). Nothing else is
-/// admitted
-/// from an executor credential; the machine-to-backend frames (`welcome`,
-/// `journal`, `replayComplete`, `request`, `capabilitiesReply`, `stopAck`,
-/// `scriptStarted`, `scriptOutput`, `scriptExited`, `skillsReply`, `secretReply`,
-/// `forgeTokenReply`, `checkoutReadReply`, `oneShotReply`, `homeOpenReply`,
-/// `homePushReply`, `homeStopAck`, `ptyOutput`, `ptyExited`, `homeCallReply`) and
-/// `cancelRequest` are
-/// refused. Git sessions use the
-/// separate `/node/git` connection, admitted per binding. Sorted;
+/// responses to the machine's forwarded `workspace.call` requests, starting
+/// and stopping script runs (protocol 8), the skills query (protocol 12),
+/// the push request (protocol 13), the agent secret frames (protocol 14),
+/// the forge token (protocol 15), checkout reads (protocol 16), quick
+/// actions (protocol 18), the home and terminal frames (protocol 19),
+/// setup retry (protocol 22), delegated node invites (protocol 25), and
+/// stopping provider background workers (protocol 26). Nothing else is
+/// admitted from an executor credential; machine-to-backend frames and
+/// `cancelRequest` are refused. Git sessions use the separate `/node/git`
+/// connection, admitted per binding. Sorted;
 /// [`LinkFrame::admitted_from_executor`] is the typed form.
 pub const EXECUTOR_LINK_REQUESTS: &[&str] = &[
     "ack",
@@ -1298,6 +1293,7 @@ pub const EXECUTOR_LINK_REQUESTS: &[&str] = &[
     "homePush",
     "homeStop",
     "launch",
+    "nodeInvite",
     "oneShot",
     "oneShotCancel",
     "prompt",
