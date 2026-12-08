@@ -255,7 +255,7 @@ async fn line_attribution_debounce_flushes_promptly_on_shutdown() {
         ..Default::default()
     });
     services.schedule_line_attribution_recompute(&ws, &id);
-    // LINE_ATTRIBUTION_DEBOUNCE is 5 s; shutdown must flush without waiting it out.
+    // fixed-deadline: allow — stays under LINE_ATTRIBUTION_DEBOUNCE (5 s)
     tokio::time::timeout(Duration::from_secs(1), services.shutdown_store_writers())
         .await
         .expect("shutdown_store_writers must not wait out LINE_ATTRIBUTION_DEBOUNCE");
@@ -292,7 +292,7 @@ async fn last_activity_debounce_flushes_promptly_on_shutdown() {
         ..Default::default()
     });
     services.schedule_last_activity_event(ws.clone());
-    // LAST_ACTIVITY_DEBOUNCE_MS is 3 s; shutdown must flush without waiting it out.
+    // fixed-deadline: allow — stays under LAST_ACTIVITY_DEBOUNCE_MS (3 s)
     tokio::time::timeout(Duration::from_secs(1), services.shutdown_store_writers())
         .await
         .expect("shutdown_store_writers must not wait out LAST_ACTIVITY_DEBOUNCE_MS");
@@ -303,10 +303,13 @@ async fn last_activity_debounce_flushes_promptly_on_shutdown() {
         Some(newer_ts),
         "lastActivity persisted during shutdown flush"
     );
-    let events = tokio::time::timeout(Duration::from_secs(2), sub.recv())
-        .await
-        .expect("workspace:updated emitted during shutdown flush")
-        .expect("subscription open");
+    let events = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        sub.recv(),
+    )
+    .await
+    .expect("workspace:updated emitted during shutdown flush")
+    .expect("subscription open");
     assert!(
         events.iter().any(|e| {
             let v = serde_json::to_value(e).unwrap();
@@ -325,15 +328,18 @@ async fn idle_debounce_flushes_promptly_on_shutdown() {
         ..Default::default()
     });
     services.schedule_idle_debounce(ws.clone());
-    // WORKSPACE_IDLE_DEBOUNCE_MS is 3 s; shutdown must flush without waiting it out.
+    // fixed-deadline: allow — stays under WORKSPACE_IDLE_DEBOUNCE_MS (3 s)
     tokio::time::timeout(Duration::from_secs(1), services.shutdown_store_writers())
         .await
         .expect("shutdown_store_writers must not wait out WORKSPACE_IDLE_DEBOUNCE_MS");
 
-    let events = tokio::time::timeout(Duration::from_secs(2), sub.recv())
-        .await
-        .expect("workspace:activityChanged emitted during shutdown flush")
-        .expect("subscription open");
+    let events = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        sub.recv(),
+    )
+    .await
+    .expect("workspace:activityChanged emitted during shutdown flush")
+    .expect("subscription open");
     assert!(
         events.iter().any(|e| {
             let v = serde_json::to_value(e).unwrap();
