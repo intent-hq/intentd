@@ -626,49 +626,22 @@ async fn assistant_rpc_replaces_the_older_bindings_over_wss() {
     }
 }
 
-/// Find the persisted proposal payload JSON for `proposal_id` across tool-result blocks.
+/// Find the persisted proposal payload JSON for `proposal_id` across resource blocks.
 async fn find_proposal_payload(ws: &mut Ws, id: i64, agent_id: &str, proposal_id: &str) -> Value {
-    let conversation = rpc(
-        ws,
-        id,
-        "agent.getConversation",
-        json!({ "agentId": agent_id }),
-    )
-    .await;
-    let mut next_id = id + 1;
-    for msg in conversation["messages"].as_array().into_iter().flatten() {
-        for block in msg["contentBlocks"].as_array().into_iter().flatten() {
-            if block["type"] != "tool_result" {
-                continue;
-            }
-            let (Some(message_id), Some(block_id)) = (msg["id"].as_str(), block["id"].as_str())
-            else {
-                continue;
-            };
-            next_id += 1;
-            let full = rpc(
-                ws,
-                next_id,
-                "agent.getMessageBlock",
-                json!({ "agentId": agent_id, "messageId": message_id, "blockId": block_id }),
-            )
-            .await;
-            for item in full["block"]["output"].as_array().into_iter().flatten() {
-                if item["type"] != "resource" {
-                    continue;
-                }
-                let Some(raw) = item["resource"]["text"].as_str() else {
-                    continue;
-                };
-                if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
-                    if parsed["applyToolCallId"] == proposal_id {
-                        return parsed;
-                    }
-                }
-            }
-        }
-    }
-    panic!("proposal {proposal_id} resource block not found");
+    poll_conversation(ws, id, agent_id, "proposal resource block", |messages| {
+        messages
+            .as_array()?
+            .iter()
+            .filter_map(|m| m["contentBlocks"].as_array())
+            .flatten()
+            .filter(|b| {
+                b["type"] == "resource"
+                    && b["resource"]["mimeType"] == "application/vnd.intent.proposal+json"
+            })
+            .filter_map(|b| serde_json::from_str::<Value>(b["resource"]["text"].as_str()?).ok())
+            .find(|p| p["applyToolCallId"] == proposal_id)
+    })
+    .await
 }
 
 #[tokio::test]
