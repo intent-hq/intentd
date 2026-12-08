@@ -4722,8 +4722,15 @@ impl Services {
             .unwrap_or(LAST_ACTIVITY_DEBOUNCE_MS);
 
         // Spawn a task that sleeps for the debounce window, then derives + emits.
+        // Shutdown (`settings_tasks.closed()`) skips the remaining wait and flushes
+        // immediately so `shutdown_store_writers()` does not block for the full
+        // debounce window while still persisting `lastActivity` and emitting.
         let Some(handle) = self.store_tasks.spawn_draining(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(debounce_ms)).await;
+            tokio::select! {
+                biased;
+                () = this.settings_tasks.closed() => {}
+                () = tokio::time::sleep(std::time::Duration::from_millis(debounce_ms)) => {}
+            }
 
             // Inner block so the gen-guarded self-removal below runs on every
             // exit path — an early return here must not strand this task's
@@ -5758,8 +5765,15 @@ impl Services {
             .unwrap_or(WORKSPACE_IDLE_DEBOUNCE_MS);
 
         // Spawn a task that sleeps for the debounce window, then emits idle.
+        // Shutdown (`settings_tasks.closed()`) skips the remaining wait and flushes
+        // immediately so `shutdown_store_writers()` does not block for the full
+        // debounce window while still emitting idle + displayStatus updates.
         let Some(handle) = self.store_tasks.spawn_draining(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(debounce_ms)).await;
+            tokio::select! {
+                biased;
+                () = this.settings_tasks.closed() => {}
+                () = tokio::time::sleep(std::time::Duration::from_millis(debounce_ms)) => {}
+            }
 
             // Guard emission: verify debouncer still current AND count still zero.
             let should_emit = {
@@ -12432,7 +12446,15 @@ impl Services {
         let services = self.clone();
         let key_for_task = key.clone();
         let Some(handle) = self.store_tasks.spawn_draining(async move {
-            tokio::time::sleep(LINE_ATTRIBUTION_DEBOUNCE).await;
+            // Shutdown (`settings_tasks.closed()`) skips the remaining debounce
+            // wait and flushes immediately so `shutdown_store_writers()` (and a
+            // replica's 2 s stop budget) does not block for 5 s while still
+            // persisting attribution when the store is writable.
+            tokio::select! {
+                biased;
+                () = services.settings_tasks.closed() => {}
+                () = tokio::time::sleep(LINE_ATTRIBUTION_DEBOUNCE) => {}
+            }
             let (ws, nid) = key_for_task;
             if let Err(err) = services
                 .compute_and_persist_line_attribution(&ws, &nid)
