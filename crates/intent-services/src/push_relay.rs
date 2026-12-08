@@ -11,15 +11,15 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use intent_core::events::{
     AGENT_DELETED, AGENT_IDLE, AGENT_RENAMED, AGENT_STARTED, AGENT_STATUS_CHANGED,
-    SETTINGS_CHANGED, WORKSPACE_ACTIVITY_CHANGED, WORKSPACE_ATTENTION_CHANGED, WORKSPACE_CREATED,
-    WORKSPACE_DELETED, WORKSPACE_DISPLAY_STATUS_CHANGED, WORKSPACE_UPDATED,
+    PRESENCE_CHANGED, SETTINGS_CHANGED, WORKSPACE_ACTIVITY_CHANGED, WORKSPACE_ATTENTION_CHANGED,
+    WORKSPACE_CREATED, WORKSPACE_DELETED, WORKSPACE_DISPLAY_STATUS_CHANGED, WORKSPACE_UPDATED,
 };
 use intent_core::{
     AgentId, Caller, Error, HostRole, PrincipalId, Result, WorkspaceActivity, WorkspaceApi as _,
@@ -29,10 +29,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
+use crate::presence::Desk;
 use crate::{EventBus, Services, SubscriptionFilter};
 use client::{LinkCounts, RelayClient, RelayError};
 use proof::DaemonKey;
-use state::{Facts, IdleAgent, Notice, Pending, Settled, WorkspaceState};
+use state::{DesktopActivity, Facts, IdleAgent, Notice, Pending, Settled, WorkspaceState};
 
 const KEY_ACCOUNT: &str = "push.relay.daemonKey";
 const STATE_ACCOUNT: &str = "push.relay.state";
@@ -63,6 +64,7 @@ const EVENT_TYPES: &[&str] = &[
     AGENT_RENAMED,
     AGENT_DELETED,
     SETTINGS_CHANGED,
+    PRESENCE_CHANGED,
 ];
 
 /// Link bookkeeping kept in the secret store next to the key.
@@ -229,6 +231,21 @@ impl Services {
             *current = next;
         }
         Ok(out)
+    }
+
+    /// Whether a linked person is at a computer with Intent open.
+    async fn push_desk(&self) -> Desk {
+        let principals = self
+            .push_persisted(|p| {
+                p.principals
+                    .iter()
+                    .filter(|(subject, _)| p.links.contains(*subject))
+                    .map(|(_, id)| PrincipalId::from(id.as_str()))
+                    .collect::<HashSet<_>>()
+            })
+            .await
+            .unwrap_or_default();
+        self.presence_desk(&principals)
     }
 
     async fn push_ensure_registered(
@@ -648,6 +665,9 @@ impl Services {
             if let Some((at, _)) = revocation_retry {
                 wake = wake.min(at);
             }
+            if let Some(at) = publisher.desktop.expires_at() {
+                wake = wake.min(at);
+            }
             tokio::select! {
                 biased;
                 () = self.settings_tasks.closed() => return PublisherStop::Shutdown,
@@ -655,8 +675,8 @@ impl Services {
                 events = sub.recv() => {
                     let Some(events) = events else { return PublisherStop::Shutdown };
                     if active && publisher.online {
-                        for event in events {
-                            publisher.note(&event, Instant::now());
+                        for event in events.iter().filter(|e| e.event_type != PRESENCE_CHANGED) {
+                            publisher.note(event, Instant::now());
                         }
                     }
                 }
@@ -733,6 +753,10 @@ impl Services {
                 self.push_relay.publishing.store(false, Ordering::Relaxed);
                 continue;
             }
+            let desk = self.push_desk().await;
+            if publisher.desktop.observe(desk, Instant::now()) && publisher.online {
+                publisher.republish_running(Instant::now());
+            }
             if !publisher.online {
                 if publisher.next_sync.is_none_or(|at| Instant::now() >= at) {
                     match self
@@ -802,6 +826,7 @@ impl Services {
                 Vec::new()
             };
             let mut state = state::build_state(ws, &agents, &now);
+            state.desktop_active = publisher.desktop.active();
             state.running = publisher.settled.running(
                 &ws.id,
                 state.running,
@@ -854,6 +879,7 @@ impl Services {
         let agents = self.agent_list(workspace.clone()).await.unwrap_or_default();
         let now = intent_core::now_iso();
         let mut next = state::build_state(&ws, &agents, &now);
+        next.desktop_active = publisher.desktop.active();
         let facts = Facts::of(&ws);
         let transition =
             state::transition_notice(publisher.facts.insert(workspace.clone(), facts), facts);
@@ -939,6 +965,7 @@ struct Publisher {
     /// Last published state per workspace, without its notice.
     sent: HashMap<WorkspaceId, WorkspaceState>,
     settled: Settled,
+    desktop: DesktopActivity,
 }
 
 impl Publisher {
@@ -947,6 +974,17 @@ impl Publisher {
         self.backoff = backoff;
         self.next_sync = Some(Instant::now() + backoff);
         self.pending.clear();
+    }
+
+    /// Publish every running workspace again, so the relay sees the new
+    /// `desktopActive`. Idle rows get it with their next change, and the
+    /// phone only reads it on running rows and notices.
+    fn republish_running(&mut self, now: Instant) {
+        for (workspace, state) in &self.sent {
+            if state.running {
+                self.pending.note(workspace.clone(), now, None);
+            }
+        }
     }
 
     fn note(&mut self, event: &intent_core::Event, now: Instant) {

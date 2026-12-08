@@ -71,6 +71,17 @@ use crate::{publish_event_transient, Services};
 /// (principal, note): ≤10 deliveries per second.
 pub const CURSOR_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Whether someone is at a computer with Intent open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Desk {
+    /// A window is visible and the computer is in use.
+    InUse,
+    /// A window is visible, but nobody has used the computer for a while.
+    Idle,
+    /// No window is visible.
+    Away,
+}
+
 /// What a [`CursorThrottle::offer`] decided for the offered caret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Offer {
@@ -210,6 +221,9 @@ struct Conn {
     /// Discussion activity counter, never reset on clearing or workspace changes.
     discussion_typing_pulses: u64,
     focus: Vec<Focus>,
+    /// The client reports nobody at the computer: no input for a while, or
+    /// a locked screen. Never shown on the roster.
+    idle: bool,
     typing: Option<Typing>,
     discussion_typing: Option<DiscussionTyping>,
     /// Note-presence leases held by this connection: lease id → note.
@@ -236,6 +250,7 @@ impl Conn {
             typing_pulses: 0,
             discussion_typing_pulses: 0,
             focus: Vec::new(),
+            idle: false,
             typing: None,
             discussion_typing: None,
             leases: HashMap::new(),
@@ -825,6 +840,15 @@ impl Services {
         let principal = wire_principal("presence.update")?;
         let (focus, typing) = parse_update(&params)?;
         let discussion_typing = parse_discussion_typing(&params)?;
+        let idle = match params.get("idle") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(idle)) => *idle,
+            Some(_) => {
+                return Err(Error::InvalidParams(
+                    "presence.update: idle must be a boolean".into(),
+                ))
+            }
+        };
         let hello = self
             .presence
             .lock()
@@ -870,6 +894,7 @@ impl Services {
             };
             let before = conn.workspaces();
             conn.set_focus(focus, tick);
+            conn.idle = idle;
             conn.typing = typing.map(|(agent, workspace)| {
                 // Every update naming a typing agent is a keystroke pulse:
                 // it bumps this connection's `pulse` (the receiver's
@@ -911,6 +936,25 @@ impl Services {
             self.emit_presence_changed(&workspace_id).await;
         }
         Ok(json!({ "ok": true, "typingSource": typing_source }))
+    }
+
+    /// Whether any of `principals` is at a computer with Intent open. Only
+    /// desktop and web clients send `presence.update`; they clear focus
+    /// while hidden and set `idle` once nobody is using the computer.
+    pub(crate) fn presence_desk(&self, principals: &HashSet<PrincipalId>) -> Desk {
+        let state = self.presence.lock();
+        let visible = state
+            .conns
+            .values()
+            .filter(|c| c.hello && !c.focus.is_empty() && principals.contains(&c.principal));
+        let mut desk = Desk::Away;
+        for conn in visible {
+            if !conn.idle {
+                return Desk::InUse;
+            }
+            desk = Desk::Idle;
+        }
+        desk
     }
 
     /// See [`intent_core::WorkspaceApi::presence_bind_client`].
