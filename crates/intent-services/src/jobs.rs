@@ -329,6 +329,9 @@ pub struct JobContext {
     services: Services,
     run: JobRun,
     fence: LeaseFence,
+    /// The test seam behind [`Self::lease_loss`].
+    #[cfg(any(test, feature = "test-hooks"))]
+    loss: Arc<intent_store::LeaseLoss>,
 }
 
 impl JobContext {
@@ -348,6 +351,18 @@ impl JobContext {
     #[must_use]
     pub fn fence(&self) -> &LeaseFence {
         &self.fence
+    }
+
+    /// Test seam: loses this run's job lease on demand, as if another
+    /// process took it. `take` hands the lease to a new holder (on Postgres
+    /// the run's guarded writes then fail with `LeaseLost`), `fire` fires
+    /// [`Self::fence`] (the runner then drops the run, recording nothing),
+    /// and `lose` does both. Clones share the lease; keep one past the
+    /// handler's `run` to lose the lease at a later point of the run.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn lease_loss(&self) -> Arc<intent_store::LeaseLoss> {
+        Arc::clone(&self.loss)
     }
 }
 

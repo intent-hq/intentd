@@ -214,6 +214,8 @@ pub use workspace_home_repo::{backup_warning_in, BACKUP_WARNING_AFTER};
 mod lease_keeper;
 mod lease_repo;
 mod lease_write_guard;
+#[cfg(any(test, feature = "test-support"))]
+pub use lease_keeper::LeaseLoss;
 pub use lease_keeper::{LeaseFence, LeaseKeeper};
 mod lifecycle_leases;
 pub use lease_write_guard::{inherit_lease_write_guards, LeaseWriteGuards};
