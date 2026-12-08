@@ -268,6 +268,28 @@ impl PgStore {
             .collect()
     }
 
+    pub async fn load_active_pr_monitors_for_key(
+        &self,
+        key: &str,
+    ) -> Result<Vec<QualifiedPrMonitor>> {
+        let sql = format!(
+            "SELECT {COLUMNS}, {TARGET_COLUMNS} FROM pr_monitor \
+             WHERE tenant_id = $1 AND state = 'active' AND target_provenance != 'unresolved' \
+               AND (target_provider || ':' || target_instance_base_url || '/' || \
+                 (CASE WHEN target_provider = 'github' THEN lower(target_project_path) ELSE target_project_path END) || \
+                 '#' || pr_number::text) = $2 \
+             ORDER BY created_at COLLATE \"C\", monitor_id COLLATE \"C\""
+        );
+        let query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(self.tenant().to_owned())
+            .bind(key.to_owned());
+        self.fetch_monitors(query, "load monitors for key")
+            .await?
+            .iter()
+            .map(qualified_from_row)
+            .collect()
+    }
+
     pub async fn list_qualified_pr_monitors_by_agent(
         &self,
         agent: &AgentId,

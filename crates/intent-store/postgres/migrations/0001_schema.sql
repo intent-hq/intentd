@@ -2454,6 +2454,104 @@ $$;
 CREATE OR REPLACE TRIGGER pr_refresh_job_workspace_ad AFTER DELETE ON workspace
     FOR EACH ROW EXECUTE FUNCTION trg_pr_refresh_job_workspace_ad();
 
+-- sqlite: 0220_pr_monitor_job.sql
+CREATE OR REPLACE FUNCTION trg_pr_monitor_job_ai() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    k text;
+    due timestamptz;
+BEGIN
+    IF new.state = 'active' AND new.target_provenance != 'unresolved' THEN
+        k := new.target_provider || ':' || new.target_instance_base_url || '/' ||
+            (CASE WHEN new.target_provider = 'github' THEN lower(new.target_project_path) ELSE new.target_project_path END) ||
+            '#' || new.pr_number::text;
+        IF new.last_polled_at IS NULL THEN
+            due := clock_timestamp();
+        ELSE
+            due := COALESCE(
+                LEAST(clock_timestamp() + interval '3650 days',
+                    to_timestamp((sqlite_julianday(new.last_polled_at) - 2440587.5) * 86400) + interval '60 seconds'),
+                clock_timestamp()
+            );
+        END IF;
+        INSERT INTO job (tenant_id, kind, job_key, period_ms, due_at, created_at)
+        VALUES (new.tenant_id, 'pr.monitor', k, 60000, due, clock_timestamp())
+        ON CONFLICT (tenant_id, kind, job_key) DO NOTHING;
+    END IF;
+    RETURN NULL;
+END
+$$;
+CREATE OR REPLACE TRIGGER pr_monitor_job_ai AFTER INSERT ON pr_monitor
+    FOR EACH ROW EXECUTE FUNCTION trg_pr_monitor_job_ai();
+
+CREATE OR REPLACE FUNCTION trg_pr_monitor_job_au() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    old_k text;
+    new_k text;
+    due timestamptz;
+BEGIN
+    IF new.state = 'active' AND new.target_provenance != 'unresolved' THEN
+        new_k := new.target_provider || ':' || new.target_instance_base_url || '/' ||
+            (CASE WHEN new.target_provider = 'github' THEN lower(new.target_project_path) ELSE new.target_project_path END) ||
+            '#' || new.pr_number::text;
+        IF new.last_polled_at IS NULL THEN
+            due := clock_timestamp();
+        ELSE
+            due := COALESCE(
+                LEAST(clock_timestamp() + interval '3650 days',
+                    to_timestamp((sqlite_julianday(new.last_polled_at) - 2440587.5) * 86400) + interval '60 seconds'),
+                clock_timestamp()
+            );
+        END IF;
+        INSERT INTO job (tenant_id, kind, job_key, period_ms, due_at, created_at)
+        VALUES (new.tenant_id, 'pr.monitor', new_k, 60000, due, clock_timestamp())
+        ON CONFLICT (tenant_id, kind, job_key) DO NOTHING;
+    END IF;
+    IF old.state = 'active' AND old.target_provenance != 'unresolved' THEN
+        old_k := old.target_provider || ':' || old.target_instance_base_url || '/' ||
+            (CASE WHEN old.target_provider = 'github' THEN lower(old.target_project_path) ELSE old.target_project_path END) ||
+            '#' || old.pr_number::text;
+        IF new_k IS NULL OR new_k != old_k THEN
+            DELETE FROM job
+            WHERE job.tenant_id = new.tenant_id AND job.kind = 'pr.monitor' AND job.job_key = old_k
+              AND NOT EXISTS (
+                SELECT 1 FROM pr_monitor m
+                WHERE m.tenant_id = new.tenant_id AND m.state = 'active' AND m.target_provenance != 'unresolved'
+                  AND (m.target_provider || ':' || m.target_instance_base_url || '/' ||
+                    (CASE WHEN m.target_provider = 'github' THEN lower(m.target_project_path) ELSE m.target_project_path END) ||
+                    '#' || m.pr_number::text) = old_k
+              );
+        END IF;
+    END IF;
+    RETURN NULL;
+END
+$$;
+CREATE OR REPLACE TRIGGER pr_monitor_job_au AFTER UPDATE OF state, target_provenance, target_provider, target_instance_base_url, target_project_path, pr_number ON pr_monitor
+    FOR EACH ROW EXECUTE FUNCTION trg_pr_monitor_job_au();
+
+CREATE OR REPLACE FUNCTION trg_pr_monitor_job_ad() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    old_k text;
+BEGIN
+    IF old.state = 'active' AND old.target_provenance != 'unresolved' THEN
+        old_k := old.target_provider || ':' || old.target_instance_base_url || '/' ||
+            (CASE WHEN old.target_provider = 'github' THEN lower(old.target_project_path) ELSE old.target_project_path END) ||
+            '#' || old.pr_number::text;
+        DELETE FROM job
+        WHERE job.tenant_id = old.tenant_id AND job.kind = 'pr.monitor' AND job.job_key = old_k
+          AND NOT EXISTS (
+            SELECT 1 FROM pr_monitor m
+            WHERE m.tenant_id = old.tenant_id AND m.state = 'active' AND m.target_provenance != 'unresolved'
+              AND (m.target_provider || ':' || m.target_instance_base_url || '/' ||
+                (CASE WHEN m.target_provider = 'github' THEN lower(m.target_project_path) ELSE m.target_project_path END) ||
+                '#' || m.pr_number::text) = old_k
+          );
+    END IF;
+    RETURN NULL;
+END
+$$;
+CREATE OR REPLACE TRIGGER pr_monitor_job_ad AFTER DELETE ON pr_monitor
+    FOR EACH ROW EXECUTE FUNCTION trg_pr_monitor_job_ad();
+
 CREATE OR REPLACE FUNCTION trg_host_member_added_ai() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     UPDATE host_membership_state SET revision = revision + 1, member_count = member_count + 1 WHERE id = 1 AND host_membership_state.tenant_id = new.tenant_id;

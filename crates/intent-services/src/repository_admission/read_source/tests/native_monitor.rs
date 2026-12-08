@@ -346,21 +346,18 @@ async fn native_monitor_check_honours_quota_pause_on_the_provider_clock() {
     );
     provider.status(MR, 200);
     provider.replies.quota_headers.lock().unwrap().remove(MR);
-    // A native Check runs on the monitor loop. Stretch its timer so only the
-    // Check, not a timed sweep, can read the provider during this test.
+    // Stretch the monitor interval so only the native Check reads the provider
+    // during this test.
     f.auth
         .registry
         .apply(&[("prMonitor.pollSeconds".into(), json!(3600))])
         .unwrap();
-    let loop_task = services.spawn_pr_monitor_loop();
     let calls = provider.count();
     let native = NativeRecipient::new(services.clone()).await;
     let checked = native
         .flush(f.git.workspace.id.clone(), id.clone(), true)
         .await
-        .expect("the native Check reaches the monitor loop");
-    loop_task.abort();
-    let _ = loop_task.await;
+        .expect("the native Check runs under the job lease");
     assert_eq!(checked, json!({"ok":true,"flushed":false}));
     assert_eq!(
         provider.count(),

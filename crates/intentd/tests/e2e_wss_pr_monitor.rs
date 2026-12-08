@@ -2750,9 +2750,11 @@ async fn due_sweep_dedups_fetches_and_surfaces_changes_over_wss() {
     fx.services.poll_due_pr_monitors().await;
     assert_eq!(fx.forge.fetches(), before, "fresh monitors are skipped");
 
-    // The PR moves and both monitors go stale (backdated `lastPolledAt`):
-    // the next due sweep fetches ONE shared snapshot for the pair.
+    // The PR moves and both monitors go stale (past the 60 s cadence, within
+    // the 2 * interval catch-up threshold so debounce still holds): the next
+    // due sweep fetches ONE shared snapshot for the pair.
     fx.forge.edit(|s| s.conversation_comments = 1);
+    let stale_stamp = (chrono::Utc::now() - chrono::Duration::seconds(90)).to_rfc3339();
     for monitor in [&first, &second] {
         let row = fx
             .services
@@ -2771,7 +2773,7 @@ async fn due_sweep_dedups_fetches_and_surfaces_changes_over_wss() {
                     pending_changes: &row.pending_changes,
                     pending_since: row.pending_since.as_deref(),
                     last_change_at: row.last_change_at.as_deref(),
-                    last_polled_at: Some("2020-01-01T00:00:00Z"),
+                    last_polled_at: Some(&stale_stamp),
                     last_error: None,
                     updated_at: &now_iso(),
                     expected_updated_at: &row.updated_at,
@@ -2780,6 +2782,16 @@ async fn due_sweep_dedups_fetches_and_surfaces_changes_over_wss() {
             .await
             .expect("backdate lastPolledAt"));
     }
+    let key = intent_store::legacy_github_pr_monitor_job_key("o", "r", 42);
+    fx.services
+        .store()
+        .age_job(
+            intent_services::pr_monitor_job::PR_MONITOR_JOB,
+            &key,
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .expect("age pr.monitor job");
     let before = fx.forge.fetches();
     fx.services.poll_due_pr_monitors().await;
     assert_eq!(

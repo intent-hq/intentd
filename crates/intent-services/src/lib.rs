@@ -177,6 +177,7 @@ pub mod host_exec_stream;
 mod installed_cli;
 pub mod jobs;
 mod pending_delete_sweep;
+pub mod pr_monitor_job;
 pub mod pr_refresh_job;
 pub mod replica;
 pub mod self_fence;
@@ -1727,20 +1728,12 @@ pub struct Services {
     /// ([`pr_monitor::QueuedPrMonitorWake`]). In-memory only; shared across
     /// clones.
     pr_monitor_queued_wakes: ProcessLocal<pr_monitor::PrMonitorQueuedWakes>,
-    /// Monitors whose next poll must deliver without waiting out the debounce
-    /// window (`ws.pr.monitor` restart catch-up). Populated by
-    /// [`Services::rehydrate_pr_monitors`] and consumed by the first poll
-    /// that acts on each entry; shared across clones.
-    pr_monitor_catch_up: ProcessLocal<pr_monitor::PrMonitorCatchUp>,
     /// What each monitored PR looked like at the monitor's last read, and
     /// which PRs another fresh read (workspace PR refresh, on-demand reads)
-    /// has since seen move, so the sweep polls them at once instead of on
-    /// its idle cadence ([`pr_monitor::ObservationFeed`]). Shared across
-    /// clones.
+    /// has since seen move, so the `pr.monitor` job wakes and polls them at
+    /// once instead of on its idle cadence ([`pr_monitor::ObservationFeed`]).
+    /// Shared across clones.
     pr_monitor_feed: ProcessLocal<Arc<Mutex<pr_monitor::ObservationFeed>>>,
-    /// Wakes the monitor loop for an immediate due-sweep when the feed marks
-    /// a PR changed. Shared across clones.
-    pr_monitor_kick: ProcessLocal<Arc<tokio::sync::Notify>>,
     /// Wakes this process's job runner for a pass now, after a write made a
     /// job due ([`Services::wake_job`], [`Services::pull_job_due`]). Another
     /// process's runner sees the row within its `poll_max`. Shared across
@@ -1812,20 +1805,6 @@ pub struct Services {
     review_monitor_authorities: ProcessLocal<
         Arc<
             Mutex<HashMap<intent_core::PrMonitorId, Arc<repository_read_source::MonitorAuthority>>>,
-        >,
-    >,
-    /// GitLab's configured connection has an independent, non-overlapping poll lane.
-    review_monitor_poll_lane: ProcessLocal<Arc<tokio::sync::Mutex<()>>>,
-    /// The legacy PR-monitor sweep's lane: loop ticks wait for it, an
-    /// `agent:idle` nudge skips while it is held, so the two never poll the
-    /// same monitors concurrently.
-    legacy_pr_monitor_poll_lane: ProcessLocal<Arc<tokio::sync::Mutex<()>>>,
-    /// Bounded controls consumed by the existing monitor loop, never a wake queue.
-    review_monitor_controls: ProcessLocal<
-        Arc<
-            Mutex<
-                Option<tokio::sync::mpsc::Sender<repository_native_wire::monitor::flush::Command>>,
-            >,
         >,
     >,
     /// Current original deliveries; never reconstructed from persisted wake metadata.
@@ -2614,17 +2593,9 @@ impl Services {
                 "pr_monitor_queued_wakes",
                 Arc::new(Mutex::new(HashMap::new())),
             ),
-            pr_monitor_catch_up: ProcessLocal::new(
-                "pr_monitor_catch_up",
-                Arc::new(Mutex::new(HashMap::new())),
-            ),
             pr_monitor_feed: ProcessLocal::new(
                 "pr_monitor_feed",
                 Arc::new(Mutex::new(pr_monitor::ObservationFeed::default())),
-            ),
-            pr_monitor_kick: ProcessLocal::new(
-                "pr_monitor_kick",
-                Arc::new(tokio::sync::Notify::new()),
             ),
             job_wake: ProcessLocal::new("job_wake", Arc::new(tokio::sync::Notify::new())),
             pr_cache: ProcessLocal::new("pr_cache", Arc::new(Mutex::new(HashMap::new()))),
@@ -2647,12 +2618,6 @@ impl Services {
                 "review_monitor_authorities",
                 Arc::default(),
             ),
-            review_monitor_poll_lane: ProcessLocal::new("review_monitor_poll_lane", Arc::default()),
-            legacy_pr_monitor_poll_lane: ProcessLocal::new(
-                "legacy_pr_monitor_poll_lane",
-                Arc::default(),
-            ),
-            review_monitor_controls: ProcessLocal::new("review_monitor_controls", Arc::default()),
             review_monitor_deliveries: ProcessLocal::new(
                 "review_monitor_deliveries",
                 Arc::default(),
@@ -5685,6 +5650,7 @@ impl Services {
         if transitioned {
             // The workspace's PR check interval drops to the active one.
             self.pull_pr_refresh_on_activity(workspace_id);
+            self.pull_pr_monitors_on_activity(workspace_id);
             publish_event(
                 self.event_bus.as_ref(),
                 activity_changed_event(workspace_id, WorkspaceActivity::AgentRunning),

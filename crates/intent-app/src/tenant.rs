@@ -19,6 +19,7 @@ use intent_services::auto_archive::AutoArchiveJob;
 use intent_services::auto_retire::AutoRetireJob;
 use intent_services::git_root_maintenance::GitRootMaintenanceJob;
 use intent_services::jobs::JobHandler;
+use intent_services::pr_monitor_job::PrMonitorPollJob;
 use intent_services::pr_refresh_job::PrRefreshJob;
 use intent_services::primary_identity_refresh::PrimaryIdentityRefreshJob;
 use intent_services::retention::{EventRetentionJob, IdempotencyReapJob, TenantSweepTiming};
@@ -77,24 +78,8 @@ struct BackgroundLoop {
 /// [`TENANT_LOOPS`] are derived from this list so adding or removing a loop
 /// updates the counts automatically.
 const BACKGROUND_LOOPS: &[BackgroundLoop] = &[
-    // Background PR refresh (§7.6) runs as the keyed `pr.refresh` job (one
-    // row per workspace): see `shared_jobs`.
-    // Centralized PR-monitor loop (`ws.pr.monitor`): every `[prMonitor]
-    // pollSeconds` (read live, floor 10s), poll the due active monitors —
-    // each PR on an effective interval stretched to fit the `[prMonitor]
-    // hourlyRequestBudget` cost model (a cadence planner, not a request
-    // limiter) and stretched further ahead of exhaustion when the tick's
-    // shared quota probe shows the remaining quota would not cover the
-    // projected spend to reset within `quotaSharePercent`, a capped
-    // oldest-first subset per tick — diff each
-    // against its persisted baseline, and deliver one consolidated wake once
-    // the PR has been quiet for the debounce window. Safe when source control
-    // is unconfigured (the tick logs and returns). Aborted on clean shutdown.
-    BackgroundLoop {
-        name: "pr_monitor",
-        gate: LoopGate::Orchestration,
-        start: Services::spawn_pr_monitor_loop,
-    },
+    // Background PR refresh (§7.6) and PR monitors (`ws.pr.monitor`) run as
+    // keyed jobs (`pr.refresh`, `pr.monitor`): see `shared_jobs`.
     // Completion-delivery worker (AS-3): wake parents holding a
     // completion watch when their delegated child finishes. No-op-safe without
     // an event bus. Held for the process lifetime and aborted on clean shutdown.
@@ -275,21 +260,9 @@ pub async fn restore_registries(services: &Services, orchestration: &impl Admiss
         }
     }
 
-    // Background hooks need no restore: each active hook is a `hook` job row
-    // the job runner runs (`intent_svc_runtime::hook_jobs`).
-
-    // Rehydrate active PR monitors (`ws.pr.monitor`) so watches resume after a
-    // restart; monitors whose owning agent is gone are cancelled. Each resumed
-    // monitor is marked for catch-up, so its first poll delivers any change
-    // detected across the downtime immediately (no debounce). Best-effort: a
-    // failure is logged but never aborts startup.
-    if orchestration.allowed() {
-        match services.rehydrate_pr_monitors().await {
-            Ok(0) => {}
-            Ok(resumed) => tracing::info!(resumed, "rehydrated active PR monitors on startup"),
-            Err(e) => tracing::warn!(error = %e, "PR monitor rehydration failed"),
-        }
-    }
+    // Background hooks and PR monitors need no restore: each active hook is a
+    // `hook` job row and each monitored PR is a `pr.monitor` job row run by
+    // the job runner (`jobs.reconcile-keyed` repairs drift).
 
     // The primary principal's GitHub identity refresh at boot
     // (intent-hq/intent#5534) runs as the one-shot job
@@ -445,6 +418,7 @@ pub fn shared_jobs(
             ),
         ));
         jobs.push(Arc::new(PrRefreshJob));
+        jobs.push(Arc::new(PrMonitorPollJob));
         jobs.extend(intent_svc_runtime::hook_job_handlers());
     }
     jobs

@@ -838,10 +838,25 @@ impl TransferImportExt for Services {
                 tracing::warn!(error = %e, "post-import hook job reconcile failed");
                 0
             });
-        let pr_monitors = self.rehydrate_pr_monitors().await.unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "post-import PR monitor rehydration failed");
-            0
-        });
+        if let Err(e) = self
+            .store()
+            .reconcile_keyed_jobs(&intent_store::PR_MONITOR_KEYED_KIND)
+            .await
+        {
+            tracing::warn!(error = %e, "post-import PR monitor job reconcile failed");
+        }
+        let pr_monitors = match self.store().load_active_pr_monitors().await {
+            Ok(rows) => {
+                if !rows.is_empty() {
+                    self.notify_job_runner();
+                }
+                rows.len()
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "post-import PR monitor count failed");
+                0
+            }
+        };
         serde_json::json!({
             "hooks": hooks,
             "eventSubscriptions": event_subscriptions,

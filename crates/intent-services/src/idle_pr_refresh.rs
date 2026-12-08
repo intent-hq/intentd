@@ -13,7 +13,7 @@ use intent_core::events::AGENT_IDLE;
 use intent_core::{now_iso, WorkspaceId};
 
 use crate::events::SubscriptionFilter;
-use crate::{pr_ops, pr_refresh_job, Services};
+use crate::{pr_refresh_job, Services};
 
 /// The idle gate's floor: an idle nudge never re-checks a workspace or PR
 /// monitor that any automatic path checked less than 60 s ago.
@@ -130,16 +130,6 @@ impl Services {
         let gate = self.idle_pr_refresh_gate_secs();
         self.nudge_pr_refresh_job(&ws.id, Duration::from_secs(gate))
             .await;
-        if pr_ops::resolve_source_control(
-            self.source_control.clone(),
-            self.github_api_base_uri.as_deref(),
-            &self.secret_source(),
-        )
-        .await
-        .is_err()
-        {
-            return;
-        }
         self.nudge_workspace_pr_monitors(&ws.id, gate).await;
     }
 }
