@@ -127,7 +127,7 @@ impl InstallSource {
     pub fn detect() -> Self {
         let exe = std::env::current_exe()
             .ok()
-            .map(|exe| std::fs::canonicalize(&exe).unwrap_or(exe));
+            .map(|exe| dunce::canonicalize(&exe).unwrap_or(exe));
         let Some(exe) = exe else {
             return Self::Unknown;
         };

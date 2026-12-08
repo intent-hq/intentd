@@ -96,8 +96,7 @@ const TOKEN_READER_FNS: [&str; 1] = ["tokens"];
 const TOKEN_READER_TYPES: [&str; 3] = ["Tok", "Token", "TokenKind"];
 
 fn workspace_root() -> PathBuf {
-    intentd_test_support::source_lint::workspace_root()
-        .canonicalize()
+    intent_core::canonicalize(intentd_test_support::source_lint::workspace_root())
         .expect("canonicalize workspace root")
 }
 
@@ -168,7 +167,7 @@ fn lint_target_sources(root: &Path) -> BTreeSet<PathBuf> {
         })
         .filter(|t| t["name"].as_str().is_some_and(|n| n.ends_with(LINT_SUFFIX)))
         .filter_map(|t| t["src_path"].as_str())
-        .map(|src| fs::canonicalize(src).unwrap_or_else(|_| PathBuf::from(src)))
+        .map(|src| intent_core::canonicalize(src).unwrap_or_else(|_| PathBuf::from(src)))
         .collect()
 }
 
@@ -311,7 +310,7 @@ fn undiscovered_lints(root: &Path) -> Vec<String> {
         .into_iter()
         .filter(|rel| {
             let abs = root.join(rel);
-            !targets.contains(&fs::canonicalize(&abs).unwrap_or(abs))
+            !targets.contains(&intent_core::canonicalize(&abs).unwrap_or(abs))
         })
         .map(|rel| {
             format!(

@@ -17012,7 +17012,7 @@ pub fn publish_event_transient(bus: Option<&EventBus>, event: &NewEvent) -> Opti
 /// segments don't cause a false miss. Includes archived rows so a pull inside
 /// an archived workspace's worktree still resolves.
 async fn find_workspace_by_worktree_path(store: &Store, repo_path: &str) -> Option<Workspace> {
-    let canon_target = std::fs::canonicalize(repo_path).ok()?;
+    let canon_target = intent_core::canonicalize(repo_path).ok()?;
     let workspaces = store
         .list_workspaces(intent_core::WorkspaceListFilter::WITH_ARCHIVED)
         .await
@@ -17020,7 +17020,7 @@ async fn find_workspace_by_worktree_path(store: &Store, repo_path: &str) -> Opti
     workspaces.into_iter().find(|ws| {
         ws.worktree_path
             .as_deref()
-            .and_then(|p| std::fs::canonicalize(p).ok())
+            .and_then(|p| intent_core::canonicalize(p).ok())
             .is_some_and(|p| p == canon_target)
     })
 }
@@ -25581,7 +25581,7 @@ impl WorkspaceApi for Services {
                     // resolves now): the data-safety guard then never depends
                     // on an alias that may later become unresolvable.
                     if let Some(target) = &plain_target {
-                        match std::fs::canonicalize(target.path()) {
+                        match intent_core::canonicalize(target.path()) {
                             Ok(canonical) => {
                                 ws.repository_path = Some(canonical.to_string_lossy().into_owned());
                             }
@@ -26674,7 +26674,7 @@ impl WorkspaceApi for Services {
             let root = if requested.is_absolute() {
                 requested
             } else {
-                match std::fs::canonicalize(&requested) {
+                match intent_core::canonicalize(&requested) {
                     Ok(p) => p,
                     Err(_) => match std::env::current_dir() {
                         Ok(cwd) => cwd.join(&requested),
@@ -30960,7 +30960,7 @@ impl WorkspaceApi for Services {
             // Canonicalize next — registration is idempotent by canonical
             // path, and the path may live anywhere on the host (no worktree
             // containment, monorepo#2053).
-            let canonical = tokio::fs::canonicalize(&requested)
+            let canonical = intent_core::canonicalize_async(&requested)
                 .await
                 .map_err(|_| Error::InvalidParams(format!("Path does not exist: {trimmed}")))?;
             // A repo root has a `.git` entry — a directory for a normal
@@ -30974,7 +30974,7 @@ impl WorkspaceApi for Services {
             // The workspace's own primary root is tracked implicitly; only
             // secondary roots are registrable.
             if let Some(primary) = git_ops::worktree_path(&ws) {
-                if let Ok(primary) = tokio::fs::canonicalize(&primary).await {
+                if let Ok(primary) = intent_core::canonicalize_async(&primary).await {
                     if primary == canonical {
                         return Err(Error::InvalidParams(
                             "The workspace's primary git root is tracked implicitly; \
@@ -31056,7 +31056,7 @@ impl WorkspaceApi for Services {
             // Canonicalize when the directory still exists so the same
             // spelling that registered the root resolves; fall back to the
             // raw path for roots whose directory is already gone.
-            let lookup = match tokio::fs::canonicalize(&requested).await {
+            let lookup = match intent_core::canonicalize_async(&requested).await {
                 Ok(p) => p.to_string_lossy().into_owned(),
                 Err(_) => trimmed.to_string(),
             };

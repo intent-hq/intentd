@@ -20855,7 +20855,7 @@ pub(crate) mod pr {
         intent_core::WorkspaceGitRoot {
             id: intent_core::WorkspaceGitRootId::new(),
             workspace_id: ws_id.clone(),
-            path: std::fs::canonicalize(dir)
+            path: intent_core::canonicalize(dir)
                 .unwrap()
                 .to_string_lossy()
                 .into_owned(),
@@ -26265,9 +26265,7 @@ mod file_tracking {
         assert!(msg.contains("did not match any files"), "got: {msg}");
         assert!(
             msg.contains(
-                &secondary
-                    .dir
-                    .canonicalize()
+                &intent_core::canonicalize(&secondary.dir)
                     .unwrap()
                     .to_string_lossy()
                     .to_string()
@@ -26291,7 +26289,9 @@ mod file_tracking {
         // Mixed set: a relative file that exists in the root plus an absolute
         // path that exists but is outside it — no hint (the old join-based
         // check matched the absolute path against any root).
-        let outside = repo.dir.canonicalize().unwrap().join("README.md");
+        let outside = intent_core::canonicalize(&repo.dir)
+            .unwrap()
+            .join("README.md");
         std::fs::write(&outside, "outside the root\n").unwrap();
         let err = svc
             .git_agent_commit(
@@ -26314,7 +26314,9 @@ mod file_tracking {
 
         // An absolute path inside the root counts via containment, so the
         // hint still fires for a mixed relative + in-root-absolute set.
-        let inside = secondary.dir.canonicalize().unwrap().join("root-only.txt");
+        let inside = intent_core::canonicalize(&secondary.dir)
+            .unwrap()
+            .join("root-only.txt");
         let err = svc
             .git_agent_commit(
                 ws,
@@ -27964,7 +27966,7 @@ mod file_tracking {
         assert_eq!(row["workspaceId"], ws_id.0);
         assert_eq!(
             row["path"],
-            std::fs::canonicalize(&secondary.dir)
+            intent_core::canonicalize(&secondary.dir)
                 .unwrap()
                 .to_string_lossy()
                 .into_owned()
@@ -28031,7 +28033,7 @@ mod file_tracking {
             .unwrap();
         assert_eq!(
             row["path"],
-            std::fs::canonicalize(&nested)
+            intent_core::canonicalize(&nested)
                 .unwrap()
                 .to_string_lossy()
                 .into_owned(),
@@ -34590,7 +34592,7 @@ mod file_ops_service {
         let ws = WorkspaceId::new();
 
         let dir_guard = test_tempdir("intentd-fileapi-");
-        let dir = std::fs::canonicalize(dir_guard.path()).unwrap();
+        let dir = intent_core::canonicalize(dir_guard.path()).unwrap();
         let mut w = workspace(&ws);
         w.worktree_path = Some(dir.to_string_lossy().into_owned());
         store.insert_workspace(&w).await.expect("ws");
@@ -34643,7 +34645,7 @@ mod file_ops_service {
         let chief = WorkspaceId::from_string(intent_core::CHIEF_WORKSPACE_ID);
 
         let data_guard = test_tempdir("intentd-chief-files-");
-        let data_dir = std::fs::canonicalize(data_guard.path()).unwrap();
+        let data_dir = intent_core::canonicalize(data_guard.path()).unwrap();
         let chief_root = intent_core::chief_cwd_root(&data_dir);
         assert!(!chief_root.exists(), "created on demand");
 
@@ -34717,7 +34719,7 @@ mod file_ops_service {
         let ws = WorkspaceId::new();
 
         let dir_guard = test_tempdir("intentd-placeatt-");
-        let dir = std::fs::canonicalize(dir_guard.path()).unwrap();
+        let dir = intent_core::canonicalize(dir_guard.path()).unwrap();
         git2::Repository::init(&dir).unwrap();
         let mut w = workspace(&ws);
         w.worktree_path = Some(dir.to_string_lossy().into_owned());
@@ -34841,7 +34843,7 @@ mod file_ops_service {
         let store = Store::open(&tmp.path).await.expect("open store");
         let ws = WorkspaceId::new();
         let dir_guard = test_tempdir("intentd-attinfo-");
-        let dir = std::fs::canonicalize(dir_guard.path()).unwrap();
+        let dir = intent_core::canonicalize(dir_guard.path()).unwrap();
         let mut w = workspace(&ws);
         w.worktree_path = Some(dir.to_string_lossy().into_owned());
         store.insert_workspace(&w).await.expect("ws");
@@ -34902,9 +34904,9 @@ mod file_ops_service {
         let ws = WorkspaceId::new();
         let other_ws = WorkspaceId::new();
         let dir_guard = test_tempdir("intentd-attidem-");
-        let dir = std::fs::canonicalize(dir_guard.path()).unwrap();
+        let dir = intent_core::canonicalize(dir_guard.path()).unwrap();
         let other_guard = test_tempdir("intentd-attidem-other-");
-        let other_dir = std::fs::canonicalize(other_guard.path()).unwrap();
+        let other_dir = intent_core::canonicalize(other_guard.path()).unwrap();
         let mut w = workspace(&ws);
         w.worktree_path = Some(dir.to_string_lossy().into_owned());
         store.insert_workspace(&w).await.expect("ws");
@@ -35211,7 +35213,7 @@ mod file_ops_service {
         let store = Store::open(&tmp.path).await.expect("open store");
         let ws = WorkspaceId::new();
         let dir_guard = test_tempdir("intentd-attidem-race-");
-        let dir = std::fs::canonicalize(dir_guard.path()).unwrap();
+        let dir = intent_core::canonicalize(dir_guard.path()).unwrap();
         let mut w = workspace(&ws);
         w.worktree_path = Some(dir.to_string_lossy().into_owned());
         store.insert_workspace(&w).await.expect("ws");
@@ -35290,7 +35292,7 @@ mod file_ops_service {
         let store = Store::open(&tmp.path).await.expect("open store");
         let ws = WorkspaceId::new();
         let dir_guard = test_tempdir("intentd-attget-");
-        let dir = std::fs::canonicalize(dir_guard.path()).unwrap();
+        let dir = intent_core::canonicalize(dir_guard.path()).unwrap();
         let mut w = workspace(&ws);
         w.worktree_path = Some(dir.to_string_lossy().into_owned());
         store.insert_workspace(&w).await.expect("ws");
@@ -35387,7 +35389,7 @@ mod file_ops_service {
         let store = Store::open(&tmp.path).await.expect("open store");
         let ws = WorkspaceId::new();
         let dir_guard = test_tempdir("intentd-attcap-");
-        let dir = std::fs::canonicalize(dir_guard.path()).unwrap();
+        let dir = intent_core::canonicalize(dir_guard.path()).unwrap();
         let mut w = workspace(&ws);
         w.worktree_path = Some(dir.to_string_lossy().into_owned());
         store.insert_workspace(&w).await.expect("ws");
@@ -35460,7 +35462,7 @@ mod file_ops_service {
         let base = test_tempdir("intentd-atttamper-");
         let dir = base.path().join("ws");
         std::fs::create_dir_all(&dir).unwrap();
-        let dir = std::fs::canonicalize(&dir).unwrap();
+        let dir = intent_core::canonicalize(&dir).unwrap();
         let mut w = workspace(&ws);
         w.worktree_path = Some(dir.to_string_lossy().into_owned());
         store.insert_workspace(&w).await.expect("ws");

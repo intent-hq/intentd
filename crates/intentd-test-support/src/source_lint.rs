@@ -2860,7 +2860,7 @@ use some::module;
         let ws = other.path().join("checkout-b");
         fs::create_dir_all(ws.join("crates/intentd-test-support")).expect("mkdir");
         fs::write(ws.join("Cargo.toml"), "[workspace]\n").expect("write");
-        let ws = ws.canonicalize().expect("canonicalize");
+        let ws = dunce::canonicalize(&ws).expect("canonicalize");
         let member = ws.join("crates/intentd-test-support");
         let module = module_path!().split_once("::").map_or("", |(_, rest)| rest);
         let child = format!("{module}::print_workspace_root_for_parent");

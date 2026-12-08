@@ -180,7 +180,7 @@ pub(crate) fn discover_skills_sync(
     workspace_path: Option<&Path>,
     home_override: Option<PathBuf>,
 ) -> Vec<SkillMetadata> {
-    let workspace = workspace_path.and_then(|path| path.canonicalize().ok());
+    let workspace = workspace_path.and_then(|path| intent_core::canonicalize(path).ok());
     let workspace = workspace.as_ref().map(|path| path.to_string_lossy());
     scan_skills_sync(workspace.as_deref(), home_override).skills
 }
@@ -204,7 +204,7 @@ pub fn discover_on_machine(
     checkout: Option<&Path>,
     home: Option<PathBuf>,
 ) -> Vec<intent_core::node_link::MachineSkill> {
-    let checkout = checkout.and_then(|path| path.canonicalize().ok());
+    let checkout = checkout.and_then(|path| intent_core::canonicalize(path).ok());
     let checkout = checkout.as_ref().map(|path| path.to_string_lossy());
     let mut skills = scan_skills_sync(checkout.as_deref(), home).skills;
     skills.sort_by(|a, b| a.name.cmp(&b.name));
@@ -297,7 +297,7 @@ fn normalize_workspace_path(workspace_path: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    std::fs::canonicalize(trimmed)
+    intent_core::canonicalize(trimmed)
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
 }
@@ -675,7 +675,7 @@ impl ScanState {
 /// and atomic replacement of a file target with an arbitrary filename. A broken
 /// target watches only its nearest existing ancestor until it can be resolved.
 fn observe_link(path: &Path, state: &mut ScanState) {
-    let canonical = std::fs::canonicalize(path).ok();
+    let canonical = intent_core::canonicalize(path).ok();
     if canonical.as_deref() == Some(path)
         || (canonical.is_none() && !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()))
     {
@@ -686,7 +686,7 @@ fn observe_link(path: &Path, state: &mut ScanState) {
     for _ in 0..40 {
         let mut alias = link.as_path();
         while let Some(parent) = alias.parent() {
-            if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            if let Ok(canonical_parent) = intent_core::canonicalize(parent) {
                 let unchanged = canonical_parent == parent;
                 state.watch_directory(canonical_parent);
                 if unchanged {
@@ -710,7 +710,7 @@ fn observe_link(path: &Path, state: &mut ScanState) {
         let target = path.parent().unwrap_or(path).join(target);
         let mut ancestor = target.as_path();
         while let Some(parent) = ancestor.parent() {
-            if let Ok(canonical) = std::fs::canonicalize(parent) {
+            if let Ok(canonical) = intent_core::canonicalize(parent) {
                 state.watch_directory(canonical);
                 break;
             }
@@ -748,7 +748,7 @@ fn walk_directory(
     if scan_state.scanned_directories >= MAX_SCANNED_DIRECTORIES {
         return;
     }
-    let Ok(canonical) = std::fs::canonicalize(current_path) else {
+    let Ok(canonical) = intent_core::canonicalize(current_path) else {
         return;
     };
     if scan_state
@@ -792,7 +792,7 @@ fn walk_directory(
         let skill_path = current_path.join(SKILL_FILENAME);
         observed_paths.insert(skill_path.clone());
         observe_link(&skill_path, scan_state);
-        if let Ok(canonical) = std::fs::canonicalize(&skill_path) {
+        if let Ok(canonical) = intent_core::canonicalize(&skill_path) {
             if std::fs::metadata(&skill_path).is_ok_and(|m| m.is_file())
                 && scan_state.files.insert(canonical)
             {
@@ -1048,8 +1048,7 @@ fn parse_skill_file(skill_path: &Path, state: &mut ScanState) -> Option<ParsedSk
             name,
             description,
             location: skill_path.to_string_lossy().into_owned(),
-            resource_directory: skill_path
-                .canonicalize()
+            resource_directory: intent_core::canonicalize(skill_path)
                 .ok()
                 .and_then(|path| path.parent().map(Path::to_path_buf))
                 .filter(|parent| Some(parent.as_path()) != skill_path.parent())
@@ -1263,7 +1262,7 @@ fn get_path_fingerprint(path: &Path) -> PathFingerprint {
                 exists: true,
                 mtime_ns,
                 length: metadata.len(),
-                canonical: std::fs::canonicalize(path).ok(),
+                canonical: intent_core::canonicalize(path).ok(),
                 #[cfg(unix)]
                 change_identity: {
                     use std::os::unix::fs::MetadataExt;
@@ -1431,7 +1430,7 @@ mod tests {
         assert_eq!(skills[0].description, "Valid skill description");
         assert_eq!(
             PathBuf::from(&skills[0].location),
-            std::fs::canonicalize(&skill_path).unwrap()
+            intent_core::canonicalize(&skill_path).unwrap()
         );
     }
 
@@ -1561,7 +1560,7 @@ mod tests {
         assert_eq!(skills[0].description, "Project-level description");
         assert_eq!(
             PathBuf::from(&skills[0].location),
-            std::fs::canonicalize(&project_skill_path).unwrap()
+            intent_core::canonicalize(&project_skill_path).unwrap()
         );
     }
 
@@ -1601,7 +1600,7 @@ mod tests {
         assert_eq!(skills[0].description, "Intent app-owned description");
         assert_eq!(
             PathBuf::from(&skills[0].location),
-            std::fs::canonicalize(&intent_skill_path).unwrap()
+            intent_core::canonicalize(&intent_skill_path).unwrap()
         );
     }
 
@@ -1869,10 +1868,8 @@ mod tests {
         assert_eq!(skill.metadata.scope, "user");
         let dir = root.join("intent-app");
         assert_eq!(
-            PathBuf::from(&skill.metadata.location)
-                .canonicalize()
-                .unwrap(),
-            dir.join("SKILL.md").canonicalize().unwrap()
+            intent_core::canonicalize(&skill.metadata.location).unwrap(),
+            intent_core::canonicalize(dir.join("SKILL.md")).unwrap()
         );
         for file in [
             "templates/quick-call/intent-app.json",

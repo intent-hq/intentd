@@ -98,7 +98,7 @@ fn clear_stale_at(path: &Path, now_ms: u64, wait: Duration) -> std::io::Result<b
 
 fn rewrite_locked(path: &Path, now_ms: u64, lock: &ConfigLock) -> std::io::Result<bool> {
     // Claude Code may have saved while this waited: decide on the current file.
-    let target = std::fs::canonicalize(path)?;
+    let target = intent_core::canonicalize(path)?;
     let text = std::fs::read_to_string(&target)?;
     if stale_days(&text, now_ms).is_none() {
         return Ok(false);

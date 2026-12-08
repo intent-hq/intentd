@@ -7154,7 +7154,7 @@ async fn collaborator_steer_runs_host_exec_through_bound_bridge_over_wss() {
     let mut lines = stdout.lines();
     assert_eq!(lines.next(), Some("steered"), "{body}");
     let printed = lines.next().expect("pwd line");
-    let canonical = std::fs::canonicalize(&checkout).unwrap_or_else(|_| checkout.clone());
+    let canonical = intent_core::canonicalize(&checkout).unwrap_or_else(|_| checkout.clone());
     assert!(
         Path::new(printed) == checkout || Path::new(printed) == canonical,
         "host.exec must run in the workspace checkout ({}), got {printed}",

@@ -383,7 +383,7 @@ pub fn to_repo_relative(workdir: Option<&Path>, raw: &str, ignore_case: bool) ->
     if let Some(rest) = strip_prefix_components(p, workdir, ignore_case) {
         return rest.to_string_lossy().to_string();
     }
-    if let (Ok(w), Some(full)) = (std::fs::canonicalize(workdir), canonical_ish(p)) {
+    if let (Ok(w), Some(full)) = (intent_core::canonicalize(workdir), canonical_ish(p)) {
         if let Some(rest) = strip_prefix_components(&full, &w, ignore_case) {
             return rest.to_string_lossy().to_string();
         }
@@ -400,13 +400,13 @@ fn canonical_ish(p: &Path) -> Option<std::path::PathBuf> {
     let is_terminal_symlink =
         std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
     if !is_terminal_symlink {
-        if let Ok(full) = std::fs::canonicalize(p) {
+        if let Ok(full) = intent_core::canonicalize(p) {
             return Some(full);
         }
     }
     let parent = p.parent()?;
     let name = p.file_name()?;
-    std::fs::canonicalize(parent).ok().map(|c| c.join(name))
+    intent_core::canonicalize(parent).ok().map(|c| c.join(name))
 }
 
 fn read_stderr(child: &mut std::process::Child) -> String {
@@ -595,7 +595,7 @@ mod tests {
     fn to_repo_relative_canonicalizes_symlinked_worktree() {
         let dir = init_repo("to-repo-relative-symlink");
         std::fs::create_dir_all(dir.path().join("sub")).unwrap();
-        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let canonical = intent_core::canonicalize(dir.path()).unwrap();
         let abs = canonical.join("sub").join("gone.txt");
         assert_eq!(
             to_repo_relative(Some(dir.path()), &abs.to_string_lossy(), false),
@@ -614,7 +614,7 @@ mod tests {
             dir.path().join("link.txt"),
         )
         .unwrap();
-        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let canonical = intent_core::canonicalize(dir.path()).unwrap();
         let abs_link = canonical.join("link.txt");
         assert_eq!(
             to_repo_relative(Some(dir.path()), &abs_link.to_string_lossy(), false),

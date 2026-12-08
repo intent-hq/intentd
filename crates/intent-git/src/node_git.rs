@@ -658,9 +658,7 @@ pub fn repo_key(repository: &Path) -> Result<String> {
 fn key_of(repo: &git2::Repository) -> Result<String> {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
-    let common = repo
-        .commondir()
-        .canonicalize()
+    let common = intent_core::canonicalize(repo.commondir())
         .map_err(|e| Error::Internal(format!("node git: resolve the repository: {e}")))?;
     let digest = Sha256::digest(common.as_os_str().as_encoded_bytes());
     let mut key = String::from("repo-");
@@ -761,8 +759,8 @@ fn is_gitlink(repo: &git2::Repository, rel: &str) -> bool {
 fn open_populated(dir: &Path) -> Option<git2::Repository> {
     std::fs::symlink_metadata(dir.join(".git")).ok()?;
     let repo = git2::Repository::open(dir).ok()?;
-    let workdir = repo.workdir()?.canonicalize().ok()?;
-    (workdir == dir.canonicalize().ok()?).then_some(repo)
+    let workdir = intent_core::canonicalize(repo.workdir()?).ok()?;
+    (workdir == intent_core::canonicalize(dir).ok()?).then_some(repo)
 }
 
 /// Head side, when an agent is placed: every submodule populated in
@@ -902,9 +900,8 @@ pub fn module_repository(
 ) -> std::result::Result<ModuleRepository, ModuleRefusal> {
     let parts = module_components(path).ok_or(ModuleRefusal::Denied)?;
     let unavailable = |what: &str| ModuleRefusal::Unavailable(format!("{path}: {what}"));
-    let root = checkout
-        .canonicalize()
-        .map_err(|_| unavailable("the checkout is gone"))?;
+    let root =
+        intent_core::canonicalize(checkout).map_err(|_| unavailable("the checkout is gone"))?;
     let mut repo = git2::Repository::open(&root).map_err(|_| unavailable("no repository"))?;
     let mut dir = root.clone();
     let mut start = 0;
@@ -926,9 +923,7 @@ pub fn module_repository(
     if key_of(&repo).ok().as_deref() != Some(module_key) {
         return Err(ModuleRefusal::Denied);
     }
-    let git_dir = repo
-        .commondir()
-        .canonicalize()
+    let git_dir = intent_core::canonicalize(repo.commondir())
         .map_err(|_| unavailable("its repository is gone"))?;
     Ok(ModuleRepository {
         worktree: dir,
@@ -1908,7 +1903,10 @@ impl CheckoutCache {
             )
             .await?;
         let cache = self.module_cache(repo_key, module_key)?;
-        let same = match (Path::new(&common).canonicalize(), cache.canonicalize()) {
+        let same = match (
+            intent_core::canonicalize(&common),
+            intent_core::canonicalize(cache),
+        ) {
             (Ok(common), Ok(cache)) => common == cache,
             _ => false,
         };

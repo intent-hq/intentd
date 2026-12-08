@@ -105,7 +105,10 @@ fn normalize_stage_rel(workdir: &Path, requested_root: &Path, raw: &str) -> Stri
         if let Ok(rel) = path.strip_prefix(requested_root) {
             return drop_curdir(rel);
         }
-        if let (Ok(path), Ok(root)) = (path.canonicalize(), workdir.canonicalize()) {
+        if let (Ok(path), Ok(root)) = (
+            intent_core::canonicalize(path),
+            intent_core::canonicalize(workdir),
+        ) {
             if let Ok(rel) = path.strip_prefix(root) {
                 return drop_curdir(rel);
             }

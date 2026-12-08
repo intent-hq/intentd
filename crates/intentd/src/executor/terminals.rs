@@ -136,8 +136,8 @@ fn resolve_cwd(checkout: &Path, cwd: Option<&str>) -> Option<PathBuf> {
     {
         return None;
     }
-    let root = std::fs::canonicalize(checkout).ok()?;
-    let resolved = std::fs::canonicalize(checkout.join(rel)).ok()?;
+    let root = intent_core::canonicalize(checkout).ok()?;
+    let resolved = intent_core::canonicalize(checkout.join(rel)).ok()?;
     resolved.starts_with(&root).then_some(resolved)
 }
 

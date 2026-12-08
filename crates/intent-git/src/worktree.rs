@@ -304,14 +304,15 @@ pub fn is_registered_worktree(repo_path: &Path, worktree_path: &Path) -> bool {
     let Ok(names) = repo.worktrees() else {
         return false;
     };
-    let wanted = std::fs::canonicalize(worktree_path).ok();
+    let wanted = intent_core::canonicalize(worktree_path).ok();
     for i in 0..names.len() {
         let Ok(Some(n)) = names.get(i) else { continue };
         let Ok(wt) = repo.find_worktree(n) else {
             continue;
         };
         let path = wt.path();
-        if path == worktree_path || (wanted.is_some() && std::fs::canonicalize(path).ok() == wanted)
+        if path == worktree_path
+            || (wanted.is_some() && intent_core::canonicalize(path).ok() == wanted)
         {
             return true;
         }

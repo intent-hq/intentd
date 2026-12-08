@@ -1102,7 +1102,7 @@ pub(crate) fn resolve_within_root(
     {
         return None;
     }
-    let root = std::fs::canonicalize(root).ok()?;
+    let root = intent_core::canonicalize(root).ok()?;
     let mut existing = path;
     let mut missing = Vec::new();
     // `symlink_metadata`: a dangling symlink counts as present, so its
@@ -1112,7 +1112,7 @@ pub(crate) fn resolve_within_root(
         missing.push(existing.file_name()?);
         existing = existing.parent()?;
     }
-    let mut resolved = std::fs::canonicalize(existing).ok()?;
+    let mut resolved = intent_core::canonicalize(existing).ok()?;
     for name in missing.into_iter().rev() {
         resolved.push(name);
     }

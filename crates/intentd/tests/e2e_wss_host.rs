@@ -931,7 +931,7 @@ async fn host_exec_over_wss() {
     let printed = inside["stdout"].as_str().unwrap().trim();
     // macOS `/tmp` resolves through a `/private` symlink; the daemon's lexical
     // guard operates on the resolved path so we accept either prefix here.
-    let canonical = std::fs::canonicalize(&root)
+    let canonical = intent_core::canonicalize(&root)
         .unwrap_or_else(|_| root.clone())
         .to_string_lossy()
         .into_owned();

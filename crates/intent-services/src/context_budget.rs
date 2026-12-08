@@ -237,7 +237,7 @@ fn materialize(fixture: &Fixture) -> Materialized {
             .into_iter()
             .map(SkillMetadata::from_machine)
             .collect();
-    let canonical = root.canonicalize().expect("canonical root");
+    let canonical = intent_core::canonicalize(&root).expect("canonical root");
     for skill in &mut skills {
         skill.location = normalize(&skill.location, &root, &canonical);
         skill.resource_directory = skill
@@ -441,7 +441,7 @@ async fn measure(
     } else {
         entry.harness.join_prompt_layers(&[prompt, skills])
     };
-    let canonical = fixture.root.canonicalize().expect("canonical root");
+    let canonical = intent_core::canonicalize(&fixture.root).expect("canonical root");
     Surfaces {
         tool: server.workspace_api_tool_description(),
         prompt: normalize(

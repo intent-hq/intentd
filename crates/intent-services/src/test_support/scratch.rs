@@ -13,14 +13,7 @@
 /// without introducing a Windows `\\?\` verbatim prefix that breaks Node.js
 /// `fs.realpathSync`.
 fn canonical_root(root: &std::path::Path) -> std::path::PathBuf {
-    #[cfg(windows)]
-    {
-        dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
-    }
-    #[cfg(not(windows))]
-    {
-        std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
-    }
+    intent_core::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
 fn keep_tmp() -> bool {

@@ -90,7 +90,7 @@ fn repo_config_lock(repo_path: &Path) -> std::sync::Arc<tokio::sync::Mutex<()>> 
     use std::sync::{Arc, Mutex, OnceLock};
 
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
-    let key = std::fs::canonicalize(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+    let key = intent_core::canonicalize(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
     let mut map = LOCKS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()

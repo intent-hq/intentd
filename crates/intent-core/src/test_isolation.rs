@@ -188,7 +188,7 @@ fn normalize(path: &Path) -> PathBuf {
             }
             Component::Normal(name) => {
                 out.push(name);
-                if let Ok(canonical) = std::fs::canonicalize(&out) {
+                if let Ok(canonical) = crate::canonicalize(&out) {
                     out = canonical;
                 }
             }
@@ -272,7 +272,7 @@ mod tests {
     fn normalize_applies_parent_dirs_inside_missing_tails() {
         let dir = std::env::temp_dir().join(format!("intent-core-iso-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("intent").join("workspaces")).unwrap();
-        let canonical = std::fs::canonicalize(&dir).unwrap();
+        let canonical = crate::canonicalize(&dir).unwrap();
         assert_eq!(
             normalize(
                 &dir.join("intent")
@@ -293,7 +293,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("intent-core-iso-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("real").join("inner")).unwrap();
         std::os::unix::fs::symlink(dir.join("real").join("inner"), dir.join("link")).unwrap();
-        let canonical = std::fs::canonicalize(&dir).unwrap();
+        let canonical = crate::canonicalize(&dir).unwrap();
         assert_eq!(
             normalize(&dir.join("link").join("..").join("x")),
             canonical.join("real").join("x")
@@ -305,7 +305,7 @@ mod tests {
     fn normalize_resolves_existing_prefix_and_keeps_missing_tail() {
         let dir = std::env::temp_dir().join(format!("intent-core-iso-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("a")).unwrap();
-        let canonical = std::fs::canonicalize(&dir).unwrap();
+        let canonical = crate::canonicalize(&dir).unwrap();
         assert_eq!(
             normalize(&dir.join("a").join("..").join("missing").join("x")),
             canonical.join("missing").join("x")

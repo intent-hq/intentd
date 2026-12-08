@@ -120,12 +120,12 @@ fn confined(root: &Path, canonical: &Path) -> bool {
 /// must exist and stay inside it after links are followed.
 fn resolve_source(checkout: &Path, rel: &str) -> Result<(PathBuf, PathBuf)> {
     let parts = plain_parts(rel).ok_or_else(|| outside(rel))?;
-    let root = std::fs::canonicalize(checkout)
+    let root = intent_core::canonicalize(checkout)
         .map_err(|_| refused("source-unavailable", "the agent's checkout is gone"))?;
     let joined = parts
         .iter()
         .fold(root.clone(), |path, part| path.join(part));
-    let Ok(canonical) = std::fs::canonicalize(&joined) else {
+    let Ok(canonical) = intent_core::canonicalize(&joined) else {
         // A broken link reads as missing, wherever it pointed.
         return Err(refused("not-found", rel));
     };
@@ -447,7 +447,7 @@ fn open_confined(root: &Path, canonical: &Path, shown: &str) -> Result<std::fs::
         options.custom_flags(libc::O_NOFOLLOW);
     }
     let file = options.open(canonical).map_err(|_| outside(shown))?;
-    let again = std::fs::canonicalize(canonical).map_err(|_| outside(shown))?;
+    let again = intent_core::canonicalize(canonical).map_err(|_| outside(shown))?;
     if again != canonical || !confined(root, &again) {
         return Err(outside(shown));
     }
@@ -626,7 +626,7 @@ impl<W: std::io::Write> Packer<W> {
         names.sort();
         for name in names {
             let entry_rel = rel.join(&name);
-            let resolved = std::fs::canonicalize(dir.join(&name)).ok();
+            let resolved = intent_core::canonicalize(dir.join(&name)).ok();
             let Some(canonical) =
                 resolved.filter(|canonical| !is_git(&name) && confined(&self.root, canonical))
             else {
@@ -768,7 +768,7 @@ fn resolve_destination(dest_root: &Path, to: &str) -> Result<Destination> {
                 .is_some_and(|first| !first.eq_ignore_ascii_case(".intent"))
         })
         .ok_or_else(|| outside(to))?;
-    let root = std::fs::canonicalize(dest_root)
+    let root = intent_core::canonicalize(dest_root)
         .map_err(|e| io("the caller's checkout is unavailable", &e))?;
     let dest = parts
         .iter()
@@ -782,7 +782,7 @@ fn resolve_destination(dest_root: &Path, to: &str) -> Result<Destination> {
             _ => return Err(outside(to)),
         }
     }
-    let canonical = std::fs::canonicalize(&anchor).map_err(|_| outside(to))?;
+    let canonical = intent_core::canonicalize(&anchor).map_err(|_| outside(to))?;
     if !confined(&root, &canonical) {
         return Err(outside(to));
     }

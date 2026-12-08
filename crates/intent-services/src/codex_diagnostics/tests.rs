@@ -71,7 +71,7 @@ mod unix {
             #[cfg(target_os = "linux")]
             {
                 let node = intent_providers::find_node().expect("development host requires Node");
-                symlink(std::fs::canonicalize(node).unwrap(), bin.join("node")).unwrap();
+                symlink(intent_core::canonicalize(node).unwrap(), bin.join("node")).unwrap();
             }
             #[cfg(target_os = "macos")]
             executable(&bin.join("node"), "#!/bin/sh\nexit 93\n");

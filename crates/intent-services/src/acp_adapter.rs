@@ -1869,8 +1869,8 @@ exit 0
         assert!(adapter.child.wait().await.expect("wait sh").success());
         let pwd = std::fs::read_to_string(&report).expect("sh reported its cwd");
         assert_eq!(
-            PathBuf::from(pwd.trim()).canonicalize().unwrap(),
-            workspace.canonicalize().unwrap()
+            intent_core::canonicalize(pwd.trim()).unwrap(),
+            intent_core::canonicalize(&workspace).unwrap()
         );
     }
 

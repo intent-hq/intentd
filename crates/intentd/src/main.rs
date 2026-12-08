@@ -4140,7 +4140,7 @@ impl WorkspacesDiskUsage {
 /// `/tmp` root matches its real `/private/tmp` volume; a not-yet-created root
 /// falls back to prefix-matching the raw path). `None` when no mount matches.
 fn workspaces_disk_sample(root: &Path) -> Option<(u64, u64)> {
-    let target = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let target = intent_core::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
     disks
         .iter()

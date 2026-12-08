@@ -395,7 +395,7 @@ fn a_grant_is_a_subset_of_the_request() {
 #[expect(clippy::many_single_char_names, reason = "short fixture names")]
 fn fs_grants_are_canonical_roots_of_the_request() {
     let dir = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let base = intent_core::canonicalize(dir.path()).unwrap();
     std::fs::create_dir_all(base.join("home/Notes")).unwrap();
     std::fs::create_dir_all(base.join("picked")).unwrap();
     std::fs::create_dir_all(base.join("data/apps")).unwrap();
@@ -491,7 +491,7 @@ fn absolute_path_syntax_is_platform_independent() {
 #[test]
 fn fs_grants_take_requested_entries_as_written_and_empty_picks() {
     let dir = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let base = intent_core::canonicalize(dir.path()).unwrap();
     std::fs::create_dir_all(base.join("home/Notes")).unwrap();
     let p = PathPolicy::new(&[], Some(base.join("home")));
     let req = parse(

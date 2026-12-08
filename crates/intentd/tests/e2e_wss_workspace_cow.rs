@@ -738,7 +738,7 @@ async fn delegate_with_cow_isolation_setting_works_in_workspace_checkout() {
     let mut rpc = connect_ws(port, cfg).await;
     write_retired_cow_isolation(&mut rpc, 1).await;
     let ws_id = create_direct_workspace(&mut rpc, 2, &repo).await;
-    let expected = std::fs::canonicalize(&repo).expect("repo exists");
+    let expected = intent_core::canonicalize(&repo).expect("repo exists");
 
     for (id, isolation) in [(3, None), (4, Some("shared"))] {
         let mut params = json!({
@@ -758,7 +758,7 @@ async fn delegate_with_cow_isolation_setting_works_in_workspace_checkout() {
         let agent_id = delegated["agentId"].as_str().expect("agentId").to_string();
 
         let echoed = poll_echoed_cwd(&mut rpc, id * 1000, &agent_id).await;
-        let actual = std::fs::canonicalize(&echoed).unwrap_or_else(|_| PathBuf::from(&echoed));
+        let actual = intent_core::canonicalize(&echoed).unwrap_or_else(|_| PathBuf::from(&echoed));
         assert_eq!(
             actual, expected,
             "the child works in the workspace checkout, got {echoed}"

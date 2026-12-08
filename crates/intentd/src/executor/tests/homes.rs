@@ -579,7 +579,7 @@ async fn a_home_terminal_runs_in_the_home_checkout_and_takes_input() {
         .unwrap();
     replay_complete(&mut dialed).await;
     opened_home(&mut dialed, &h1).await;
-    let checkout = std::fs::canonicalize(worktree(dir.path(), &h1)).unwrap();
+    let checkout = intent_core::canonicalize(worktree(dir.path(), &h1)).unwrap();
 
     dialed
         .link
@@ -1181,7 +1181,7 @@ async fn a_home_run_runs_in_the_home_checkout_and_reports_its_exit() {
     intentd_test_support::assert_link_supports(dialed.link.protocol(), HOMES_PROTOCOL);
     replay_complete(&mut dialed).await;
     opened_home(&mut dialed, &h1).await;
-    let checkout = std::fs::canonicalize(worktree(dir.path(), &h1)).unwrap();
+    let checkout = intent_core::canonicalize(worktree(dir.path(), &h1)).unwrap();
     std::fs::create_dir_all(checkout.join("web")).unwrap();
 
     dialed

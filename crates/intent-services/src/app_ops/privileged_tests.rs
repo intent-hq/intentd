@@ -966,7 +966,7 @@ async fn a_sensitive_or_broad_session_grant_needs_a_risk_acknowledgement() {
     let home = f.root.join("home");
     std::fs::create_dir_all(home.join(".ssh")).unwrap();
     std::fs::create_dir_all(home.join("docs")).unwrap();
-    let home = std::fs::canonicalize(&home).unwrap();
+    let home = intent_core::canonicalize(&home).unwrap();
     f.svc.apps.set_policy(super::paths::PathPolicy::new(
         &[f.dir.path().join("data")],
         Some(home.clone()),

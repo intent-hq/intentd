@@ -992,7 +992,7 @@ async fn remote_hooks_questions_and_client_calls(
     stream_end(events, agent_id).await;
     let woke = reply_containing(rpc_ws, (ws_id, agent_id), "hook-woke-remote", 710).await;
     assert!(woke.contains("echo: [Background hook"), "{woke}");
-    let repo = std::fs::canonicalize(repo).unwrap();
+    let repo = intent_core::canonicalize(repo).unwrap();
     assert!(
         woke.contains(repo.to_str().unwrap()),
         "the hook's host.exec runs in head's worktree: {woke}"
@@ -2755,7 +2755,7 @@ async fn seed_git_roots(store: &intent_store::Store, ws_id: &str, paths: &[std::
             .upsert_workspace_git_root(&WorkspaceGitRoot {
                 id: WorkspaceGitRootId::new(),
                 workspace_id: intent_core::WorkspaceId::from(ws_id),
-                path: std::fs::canonicalize(path)
+                path: intent_core::canonicalize(path)
                     .unwrap()
                     .to_string_lossy()
                     .into_owned(),

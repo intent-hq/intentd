@@ -230,7 +230,7 @@ pub fn standalone_work(
     if matches!(scan_root.try_exists(), Ok(false)) {
         return Ok(None);
     }
-    let root = std::fs::canonicalize(scan_root).map_err(|e| io_err(scan_root, &e))?;
+    let root = intent_core::canonicalize(scan_root).map_err(|e| io_err(scan_root, &e))?;
     let mut stack = vec![root.clone()];
     let mut visited = 0usize;
     while let Some(dir) = stack.pop() {
@@ -322,7 +322,7 @@ fn evaluate_repo(
     let modules = repo.commondir().join("modules");
     if !bare
         && modules.is_dir()
-        && std::fs::canonicalize(&modules).is_ok_and(|m| m.starts_with(root))
+        && intent_core::canonicalize(&modules).is_ok_and(|m| m.starts_with(root))
     {
         return evaluate_module_gitdirs(&modules, root, merged_heads, remote);
     }
@@ -549,7 +549,7 @@ fn has_external_worktree(repo: &Repository, root: &Path) -> Result<bool> {
         let Ok(worktree) = repo.find_worktree(name) else {
             continue;
         };
-        let Ok(path) = std::fs::canonicalize(worktree.path()) else {
+        let Ok(path) = intent_core::canonicalize(worktree.path()) else {
             continue;
         };
         if !path.starts_with(root) {
@@ -708,7 +708,7 @@ mod tests {
             scan(&l),
             Some(StandaloneWork {
                 kind: StandaloneWorkKind::Unpushed,
-                repo: std::fs::canonicalize(dev.join("clone")).unwrap(),
+                repo: intent_core::canonicalize(dev.join("clone")).unwrap(),
             })
         );
         std::fs::remove_dir_all(dev.join("clone")).unwrap();

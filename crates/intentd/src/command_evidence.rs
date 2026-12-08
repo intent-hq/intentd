@@ -184,7 +184,7 @@ fn launch(args: &RunArgs) -> Result<()> {
         .mode(0o700)
         .create(&dir)
         .context("reserve invocation directory (an existing ID cannot be reused)")?;
-    let dir = fs::canonicalize(dir)?;
+    let dir = intent_core::canonicalize(dir)?;
     let invocation = Invocation {
         version: 1,
         id: args.invocation.clone(),

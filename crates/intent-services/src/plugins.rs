@@ -132,8 +132,7 @@ pub(crate) fn load_plugin(root: &Path, data_dir: &Path) -> Result<LoadedPlugin, 
         root: root.to_path_buf(),
         reason,
     };
-    let canonical_root = root
-        .canonicalize()
+    let canonical_root = intent_core::canonicalize(root)
         .map_err(|e| reject(format!("plugin directory is not readable: {e}")))?;
     if !canonical_root.is_dir() {
         return Err(reject("plugin path is not a directory".into()));
@@ -280,8 +279,7 @@ fn contained_file(root: &Path, relative: &str) -> Result<Option<PathBuf>, String
 
 /// Canonicalize `path` and require it to stay inside the (canonical) `root`.
 fn contained(root: &Path, path: &Path) -> Result<PathBuf, String> {
-    let resolved = path
-        .canonicalize()
+    let resolved = intent_core::canonicalize(path)
         .map_err(|e| format!("cannot resolve `{}`: {e}", path.display()))?;
     if resolved.starts_with(root) {
         Ok(resolved)

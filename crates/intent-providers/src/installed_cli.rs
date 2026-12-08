@@ -228,7 +228,7 @@ impl InstalledCliRuntime {
                 "installed CLI is no longer executable",
             ));
         }
-        let target = std::fs::canonicalize(&self.path)?;
+        let target = intent_core::canonicalize(&self.path)?;
         let metadata = std::fs::metadata(&target)?;
         #[cfg(unix)]
         let unix_identity = {

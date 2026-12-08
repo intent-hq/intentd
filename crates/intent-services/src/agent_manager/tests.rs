@@ -17859,12 +17859,13 @@ async fn flush_persist_failure_for_vanished_session_drops_whole_batch() {
 /// can exercise a REAL successful turn (node child, ACP handshake, default
 /// "Mock agent completed." response) through the drain paths.
 fn mock_agent_script() -> String {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../intentd/tests/fixtures/mock-acp-agent.mjs")
-        .canonicalize()
-        .expect("mock-acp-agent.mjs fixture exists")
-        .display()
-        .to_string()
+    intent_core::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../intentd/tests/fixtures/mock-acp-agent.mjs"),
+    )
+    .expect("mock-acp-agent.mjs fixture exists")
+    .display()
+    .to_string()
 }
 
 /// Which delivery front door a cross-workspace activation takes:
@@ -18209,23 +18210,23 @@ async fn assert_cross_workspace_send_binds_to_session_workspace(
     // A chief-homed target resolves to the isolated chief cwd root, created
     // on demand by the spawn — never the sender's checkout or `/tmp`.
     let expected = match home {
-        TargetHome::Ordinary => std::fs::canonicalize(home_dir.path()).expect("home checkout"),
+        TargetHome::Ordinary => intent_core::canonicalize(home_dir.path()).expect("home checkout"),
         TargetHome::Chief => {
             assert!(
                 chief_root.is_dir(),
                 "via {route:?}: the chief spawn created its cwd root on demand"
             );
-            std::fs::canonicalize(&chief_root).expect("chief cwd root")
+            intent_core::canonicalize(&chief_root).expect("chief cwd root")
         }
     };
-    let actual = std::fs::canonicalize(&echoed).unwrap_or_else(|_| PathBuf::from(&echoed));
+    let actual = intent_core::canonicalize(&echoed).unwrap_or_else(|_| PathBuf::from(&echoed));
     assert_eq!(
         actual, expected,
         "via {route:?} ({home:?} home): the woken agent spawns in ITS session workspace's cwd, not the sender's ({echoed})"
     );
     assert_ne!(
         actual,
-        std::fs::canonicalize(sender_dir.path()).expect("sender checkout"),
+        intent_core::canonicalize(sender_dir.path()).expect("sender checkout"),
         "via {route:?}: the woken agent must not spawn in the sender's checkout"
     );
 

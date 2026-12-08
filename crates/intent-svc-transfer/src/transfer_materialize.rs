@@ -432,11 +432,9 @@ fn hydrate_submodule(
 /// Canonicalize `path` and require it to stay under the canonicalized
 /// `checkout_dir` — the materialized tree may commit symlinks anywhere.
 fn confined_to_checkout(checkout_dir: &Path, path: &Path) -> std::result::Result<PathBuf, String> {
-    let root = checkout_dir
-        .canonicalize()
+    let root = intent_core::canonicalize(checkout_dir)
         .map_err(|e| format!("canonicalize checkout {}: {e}", checkout_dir.display()))?;
-    let resolved = path
-        .canonicalize()
+    let resolved = intent_core::canonicalize(path)
         .map_err(|e| format!("canonicalize {}: {e}", path.display()))?;
     if !resolved.starts_with(&root) {
         return Err(format!(

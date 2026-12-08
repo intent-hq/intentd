@@ -943,7 +943,7 @@ async fn spawn_provider_npx_launch_is_isolated_from_the_launch_roots_ancestors()
     let (npx_cwd, entries) = read_npx_report(&report).await;
     let status = agent.child_mut().wait().await.expect("wait fake npx");
     assert!(
-        npx_cwd.starts_with(launch_root.canonicalize().unwrap()),
+        npx_cwd.starts_with(intent_core::canonicalize(&launch_root).unwrap()),
         "npx cwd {} is not under the launch root {}",
         npx_cwd.display(),
         launch_root.display()
@@ -1078,7 +1078,7 @@ async fn spawn_provider_real_npx_ignores_matching_ancestor_workspaces_and_siblin
                 .unwrap_or_else(|| panic!("{label} launch: unexpected report {started:?}")),
         );
         assert!(
-            cwd.starts_with(launch_root.canonicalize().unwrap()),
+            cwd.starts_with(intent_core::canonicalize(&launch_root).unwrap()),
             "{label} launch: adapter cwd {} is not under the launch root {}",
             cwd.display(),
             launch_root.display()
@@ -1202,7 +1202,7 @@ async fn spawn_provider_real_npx_ignores_inherited_npm_workspace_selectors() {
             .unwrap_or_else(|| panic!("unexpected report {started:?}")),
     );
     assert!(
-        cwd.starts_with(launch_root.canonicalize().unwrap()),
+        cwd.starts_with(intent_core::canonicalize(&launch_root).unwrap()),
         "adapter cwd {} is not under the launch root {}",
         cwd.display(),
         launch_root.display()

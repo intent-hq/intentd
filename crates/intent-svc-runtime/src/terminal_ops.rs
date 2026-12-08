@@ -231,7 +231,7 @@ fn home_relative_cwd(worktree: Option<&std::path::Path>, cwd: &str) -> Result<Op
     let rel = if path.is_absolute() {
         let worktree = worktree.ok_or_else(outside)?;
         let canonical =
-            |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            |p: &std::path::Path| intent_core::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         canonical(path)
             .strip_prefix(canonical(worktree))
             .map_err(|_| outside())?
@@ -2840,7 +2840,7 @@ mod tests {
         cfg.set_str("user.name", "Session Test").unwrap();
         cfg.set_str("user.email", "session@example.com").unwrap();
         drop(cfg);
-        let dir = dir.canonicalize().unwrap();
+        let dir = intent_core::canonicalize(dir).unwrap();
 
         let pty = host();
         let adapter =

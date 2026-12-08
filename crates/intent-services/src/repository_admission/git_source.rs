@@ -120,7 +120,7 @@ impl RootRecord {
         if !lock_path.is_absolute() {
             return Err(AdmissionError::Unavailable);
         }
-        let canonical_path = tokio::fs::canonicalize(&lock_path)
+        let canonical_path = intent_core::canonicalize_async(&lock_path)
             .await
             .map_err(|_| AdmissionError::Unavailable)?;
         Ok(Self {

@@ -782,6 +782,38 @@ pub fn is_executable_file_for(p: &Path, is_windows: bool) -> bool {
     }
 }
 
+/// Canonicalize `path` (resolving symlinks and relative segments), returning a
+/// plain non-verbatim path (`C:\...` rather than `\\?\C:\...`) on Windows
+/// whenever that form names the same path.
+///
+/// Raw `std::fs::canonicalize`, `Path::canonicalize`, and
+/// `tokio::fs::canonicalize` are disallowed workspace-wide via `clippy.toml`
+/// because Windows verbatim prefixes break Node.js (`fs.realpathSync`) and
+/// `SQLite` WAL locking (intentd#4190, intentd#4221).
+///
+/// # Errors
+///
+/// Propagates any `std::io::Error` from canonicalizing `path` (for example,
+/// when `path` does not exist or a component is not a directory).
+pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    dunce::canonicalize(path)
+}
+
+/// Async counterpart to [`canonicalize`], running on Tokio's blocking pool so
+/// async callers do not fall back to raw `tokio::fs::canonicalize` (which
+/// returns Windows `\\?\` verbatim paths).
+///
+/// # Errors
+///
+/// Propagates any `std::io::Error` from canonicalizing `path` or if the
+/// blocking task fails to join.
+pub async fn canonicalize_async(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    let path = path.as_ref().to_path_buf();
+    tokio::task::spawn_blocking(move || canonicalize(&path))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1727,5 +1759,48 @@ mod tests {
             !is_executable_file_for(dir.path(), false),
             "directories never resolve"
         );
+    }
+
+    #[test]
+    fn canonicalize_resolves_existing_paths_and_rejects_missing() {
+        let dir = unique_temp_dir("canon");
+        let nested = dir.path().join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let dotted = nested.join("..").join("sub");
+        let resolved = canonicalize(&dotted).unwrap();
+        assert_eq!(resolved, canonicalize(&nested).unwrap());
+        assert!(resolved.is_absolute());
+        assert!(
+            !resolved.to_string_lossy().starts_with(r"\\?\"),
+            "canonicalize must return a plain non-verbatim path when representable: {}",
+            resolved.display()
+        );
+        assert!(canonicalize(dir.path().join("does-not-exist")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_follows_symlinks() {
+        let dir = unique_temp_dir("canon-link");
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(canonicalize(&link).unwrap(), canonicalize(&real).unwrap());
+    }
+
+    #[tokio::test]
+    async fn canonicalize_async_matches_sync_helper() {
+        let dir = unique_temp_dir("canon-async");
+        let nested = dir.path().join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let dotted = nested.join("..").join("sub");
+        assert_eq!(
+            canonicalize_async(&dotted).await.unwrap(),
+            canonicalize(&nested).unwrap()
+        );
+        assert!(canonicalize_async(dir.path().join("missing"))
+            .await
+            .is_err());
     }
 }

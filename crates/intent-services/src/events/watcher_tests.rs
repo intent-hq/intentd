@@ -1073,11 +1073,11 @@ async fn queued_exclude_edit_is_applied_before_workspace_events_already_ready() 
 
     let base = TempDir::new("gi-wt-order");
     let (main, worktree) = linked_worktree(&base.path, "wt-order-branch");
-    let exclude = std::fs::canonicalize(main.join(".git/info"))
+    let exclude = intent_core::canonicalize(main.join(".git/info"))
         .expect("canonical info dir")
         .join("exclude");
     std::fs::write(&exclude, "unrelated.txt\n").expect("write exclude");
-    let root = std::fs::canonicalize(&worktree).expect("canonical worktree");
+    let root = intent_core::canonicalize(&worktree).expect("canonical worktree");
 
     let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
     let (exclude_tx, exclude_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1145,8 +1145,8 @@ async fn linked_worktree_exclude_watch_adds_no_descriptor_outside_the_root() {
     let base = TempDir::new("gi-wt-census");
     let (main, worktree) = linked_worktree(&base.path, "census-branch");
     std::fs::create_dir_all(worktree.join("src/nested")).expect("mk src");
-    let common = std::fs::canonicalize(main.join(".git")).expect("canonical common dir");
-    let worktree = std::fs::canonicalize(&worktree).expect("canonical worktree");
+    let common = intent_core::canonicalize(main.join(".git")).expect("canonical common dir");
+    let worktree = intent_core::canonicalize(&worktree).expect("canonical worktree");
 
     // What the git metadata watcher holds for this worktree in production.
     let hub = SharedWatchHub::new();

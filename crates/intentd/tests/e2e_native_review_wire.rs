@@ -1625,7 +1625,10 @@ fn driver_descriptor_phase(
         parent.as_os_str().len() <= 64,
         "owned Unix socket path bound"
     );
-    anyhow::ensure!(std::fs::canonicalize(parent)? == parent, "symlink parent");
+    anyhow::ensure!(
+        intent_core::canonicalize(parent)? == parent,
+        "symlink parent"
+    );
     let directory = std::fs::symlink_metadata(parent)?;
     let file = std::fs::symlink_metadata(path)?;
     // SAFETY: geteuid takes no pointers and has no preconditions.
@@ -1694,7 +1697,7 @@ fn driver_descriptor_phase(
         if child && name == "tls" {
             if tls_created {
                 anyhow::ensure!(
-                    std::fs::canonicalize(parent.join(name))? == parent.join(name),
+                    intent_core::canonicalize(parent.join(name))? == parent.join(name),
                     "owned TLS path"
                 );
             } else {
@@ -4731,7 +4734,7 @@ mod startup_milestones {
                 return Self(false);
             }
             let opened = (|| -> std::io::Result<std::fs::File> {
-                if !path.is_absolute() || std::fs::canonicalize(path)? != path {
+                if !path.is_absolute() || intent_core::canonicalize(path)? != path {
                     return Err(std::io::ErrorKind::PermissionDenied.into());
                 }
                 let directory = std::fs::OpenOptions::new()
@@ -5949,7 +5952,7 @@ mod startup_failure_evidence {
     ) -> Value {
         // Only this fresh private fixture directory is a source. No parent-link
         // traversal or broad directory scan is allowed, including on failure.
-        let private = std::fs::canonicalize(root).is_ok_and(|p| p == root)
+        let private = intent_core::canonicalize(root).is_ok_and(|p| p == root)
             && std::fs::symlink_metadata(root).is_ok_and(|m| {
                 // SAFETY: geteuid has no preconditions.
                 m.is_dir() && m.mode() & 0o777 == 0o700 && m.uid() == unsafe { libc::geteuid() }
@@ -6024,7 +6027,7 @@ mod startup_failure_evidence {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
-        if !root.is_absolute() || std::fs::canonicalize(root)? != root {
+        if !root.is_absolute() || intent_core::canonicalize(root)? != root {
             return Err(ExportError::Unavailable);
         }
         let directory = std::fs::OpenOptions::new()

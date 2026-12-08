@@ -320,7 +320,7 @@ impl HeadCalls {
         let Some(checkout) = checkout else {
             return Value::Array(Vec::new());
         };
-        let canonical = tokio::fs::canonicalize(&checkout).await.ok();
+        let canonical = intent_core::canonicalize_async(&checkout).await.ok();
         let rows = rows
             .into_iter()
             .filter_map(|mut row| {

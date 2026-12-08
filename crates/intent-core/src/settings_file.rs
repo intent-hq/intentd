@@ -1551,7 +1551,7 @@ fn normalize_for_overlap(path: &std::path::Path) -> std::path::PathBuf {
     use std::path::{Component, PathBuf};
 
     if path.exists() {
-        if let Ok(canon) = std::fs::canonicalize(path) {
+        if let Ok(canon) = crate::canonicalize(path) {
             return canon;
         }
     }
@@ -1565,7 +1565,7 @@ fn normalize_for_overlap(path: &std::path::Path) -> std::path::PathBuf {
             other => {
                 resolved.push(other.as_os_str());
                 if resolved.exists() {
-                    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    if let Ok(canon) = crate::canonicalize(&resolved) {
                         resolved = canon;
                     }
                 }

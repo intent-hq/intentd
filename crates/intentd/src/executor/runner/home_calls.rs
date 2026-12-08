@@ -469,14 +469,14 @@ pub(super) fn checkout_path(checkout: &Path, rel: &str) -> Option<PathBuf> {
             _ => return None,
         }
     }
-    let root = std::fs::canonicalize(checkout).ok()?;
+    let root = intent_core::canonicalize(checkout).ok()?;
     // The deepest part that exists decides where the path leads; what does
     // not exist yet (a file a write makes) follows it.
     let mut existing = joined.as_path();
     while std::fs::symlink_metadata(existing).is_err() {
         existing = existing.parent()?;
     }
-    let canonical = std::fs::canonicalize(existing).ok()?;
+    let canonical = intent_core::canonicalize(existing).ok()?;
     let inside = canonical
         .strip_prefix(&root)
         .is_ok_and(|rest| !rest.components().any(|part| is_git(part.as_os_str())));
@@ -788,7 +788,7 @@ pub(super) fn shown_roots(checkout: &Path) -> Vec<Root> {
     let mut roots = Vec::new();
     let mut add = |path: &Path, make: fn(String) -> Root| {
         roots.push(make(path.to_string_lossy().into_owned()));
-        if let Ok(canonical) = std::fs::canonicalize(path) {
+        if let Ok(canonical) = intent_core::canonicalize(path) {
             roots.push(make(canonical.to_string_lossy().into_owned()));
         }
     };
@@ -1066,7 +1066,7 @@ mod tests {
     #[test]
     fn a_linked_worktree_hides_its_git_dirs_too() {
         let dir = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let base = intent_core::canonicalize(dir.path()).unwrap();
         let work = base.join("homes/h1/work");
         let git_dir = base.join("cache/r.git/worktrees/w1");
         std::fs::create_dir_all(&work).unwrap();

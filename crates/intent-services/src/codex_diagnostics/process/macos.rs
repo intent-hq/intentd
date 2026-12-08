@@ -43,7 +43,7 @@ async fn package_metadata(
     adapter: &Path,
     pin: Option<&str>,
 ) -> io::Result<(PathBuf, Option<String>)> {
-    let adapter = tokio::fs::canonicalize(adapter).await?;
+    let adapter = intent_core::canonicalize_async(adapter).await?;
     if !matches!(
         adapter.extension().and_then(|s| s.to_str()),
         Some("js" | "cjs" | "mjs")
@@ -86,7 +86,7 @@ async fn package_metadata(
                 let version = manifest["version"].as_str();
                 if manifest["name"] != "@agentclientprotocol/codex-acp"
                     || pin.is_some_and(|pin| version != Some(pin))
-                    || tokio::fs::canonicalize(root.join(bin)).await? != adapter
+                    || intent_core::canonicalize_async(root.join(bin)).await? != adapter
                 {
                     return Err(invalid_metadata());
                 }
@@ -282,7 +282,7 @@ mod tests {
         std::os::unix::fs::symlink(&fixture.adapter, &link).unwrap();
         assert_eq!(
             package_metadata(&link, None).await.unwrap().0,
-            std::fs::canonicalize(&fixture.adapter).unwrap()
+            intent_core::canonicalize(&fixture.adapter).unwrap()
         );
         std::fs::remove_file(&fixture.manifest).unwrap();
         fifo(&fixture.manifest);

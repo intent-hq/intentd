@@ -176,20 +176,20 @@ fn diagnostic_fixture_is_isolated() {
     let Some(root) = std::env::var_os(ISOLATION_PROBE) else {
         return; // Invoked with the fixture environment before the CLI may run.
     };
-    let root = fs::canonicalize(root).unwrap();
+    let root = intent_core::canonicalize(root).unwrap();
     let config = intent_core::Config::resolve().unwrap();
     assert_eq!(
-        fs::canonicalize(&config.data_dir).unwrap(),
+        intent_core::canonicalize(&config.data_dir).unwrap(),
         root.join("data")
     );
     assert_eq!(config.db_path, config.data_dir.join("intentd.db"));
     assert_eq!(
-        fs::canonicalize(&config.config_path).unwrap(),
+        intent_core::canonicalize(&config.config_path).unwrap(),
         root.join("config.toml")
     );
     let assert_local = |path: PathBuf| {
         assert!(
-            fs::canonicalize(&path)
+            intent_core::canonicalize(&path)
                 .unwrap()
                 .starts_with(root.join("bin")),
             "provider discovery escaped the synthetic fixture: {}",

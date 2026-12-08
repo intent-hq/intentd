@@ -250,7 +250,7 @@ pub use native_review::{
     NativeReviewOutcome, NativeReviewPreparation, NativeReviewPrepareExtension,
     NativeReviewPublication, NativeReviewStage, NativeReviewState, NativeReviewTransport,
 };
-pub use path_utils::prewarm_login_shell_path;
+pub use path_utils::{canonicalize, canonicalize_async, prewarm_login_shell_path};
 pub use repo_ref::RepoRef;
 pub use repository_context::{
     resolve_review_selection, ExecutionScope, HistoricalTargetProvenance, HistoricalTargetSource,

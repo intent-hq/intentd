@@ -63,7 +63,7 @@ async fn a_watched_home_checkout_reaches_the_tap_only() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().unwrap();
-    let work: PathBuf = std::fs::canonicalize(dir.path()).unwrap().join("work");
+    let work: PathBuf = intent_core::canonicalize(dir.path()).unwrap().join("work");
     std::fs::create_dir_all(&work).unwrap();
     git(&work, &["init", "--quiet"]);
     std::fs::write(work.join("README.md"), "base\n").unwrap();

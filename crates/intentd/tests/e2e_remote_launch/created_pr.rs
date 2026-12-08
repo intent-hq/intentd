@@ -169,7 +169,7 @@ async fn a_pr_a_remote_agent_opens_from_a_submodule_branch_is_listed_on_its_root
     // the backend starts: a second writer racing the live daemon fails at
     // random with "database is locked".
     let seed_root = async |store: &intent_store::Store, ws_id: &str| {
-        let lib = std::fs::canonicalize(repo.join("lib")).unwrap();
+        let lib = intent_core::canonicalize(repo.join("lib")).unwrap();
         let pin = git(&lib, &["rev-parse", "HEAD"]);
         let now = intent_core::now_iso();
         store
@@ -223,7 +223,7 @@ async fn a_pr_a_remote_agent_opens_from_a_submodule_branch_is_listed_on_its_root
         seed_root,
     )
     .await;
-    let lib = std::fs::canonicalize(repo.join("lib")).unwrap();
+    let lib = intent_core::canonicalize(repo.join("lib")).unwrap();
     let pin = git(&lib, &["rev-parse", "HEAD"]);
 
     let mut rpc_ws = connect(port, cfg.clone()).await;

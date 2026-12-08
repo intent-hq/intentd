@@ -292,9 +292,9 @@ impl Services {
         let gitmodules = tokio::fs::read_to_string(worktree.join(".gitmodules"))
             .await
             .unwrap_or_default();
-        let primary = tokio::fs::canonicalize(worktree).await.ok();
+        let primary = intent_core::canonicalize_async(worktree).await.ok();
         for rel in git_ops::parse_gitmodules_paths(&gitmodules) {
-            let Ok(canonical) = tokio::fs::canonicalize(worktree.join(&rel)).await else {
+            let Ok(canonical) = intent_core::canonicalize_async(worktree.join(&rel)).await else {
                 continue;
             };
             // Only initialized submodules (a nested `.git` entry) are

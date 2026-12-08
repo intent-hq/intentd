@@ -96,9 +96,14 @@ impl FileService {
                 requested.display()
             ))
         };
+        // Internal-only containment gate: both operands stay verbatim on Windows
+        // so `starts_with` stays consistent across MAX_PATH, and neither
+        // canonical path escapes this function.
+        #[expect(clippy::disallowed_methods)]
         if let Ok(canon_base) = std::fs::canonicalize(&base) {
             let mut probe = resolved.clone();
             let canon_ancestor = loop {
+                #[expect(clippy::disallowed_methods)]
                 if let Ok(canon) = std::fs::canonicalize(&probe) {
                     break canon;
                 }

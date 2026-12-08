@@ -1114,13 +1114,13 @@ impl crate::SqliteStore {
             ));
         }
         let physical = if db_path.exists() {
-            std::fs::canonicalize(db_path)
+            intent_core::canonicalize(db_path)
         } else {
-            db_path
+            let parent = db_path
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or(Path::new("."))
-                .canonicalize()
+                .unwrap_or(Path::new("."));
+            intent_core::canonicalize(parent)
                 .map(|parent| parent.join(db_path.file_name().unwrap_or_default()))
         }
         .map_err(|e| Error::Internal(format!("resolve daemon database path: {e}")))?;

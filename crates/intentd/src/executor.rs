@@ -1372,7 +1372,7 @@ impl runner::HomeRecords for ServicesHomeRecords {
         let record = record.clone();
         let path = path.to_owned();
         Box::pin(async move {
-            let path = tokio::fs::canonicalize(&path)
+            let path = intent_core::canonicalize_async(&path)
                 .await?
                 .to_string_lossy()
                 .into_owned();

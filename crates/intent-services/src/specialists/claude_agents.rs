@@ -125,7 +125,7 @@ impl Scan {
             );
             return;
         }
-        let canonical = match std::fs::canonicalize(path) {
+        let canonical = match intent_core::canonicalize(path) {
             Ok(canonical) => canonical,
             Err(error) => {
                 if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -226,7 +226,7 @@ impl Scan {
                 );
                 continue;
             }
-            let Ok(canonical) = std::fs::canonicalize(&path) else {
+            let Ok(canonical) = intent_core::canonicalize(&path) else {
                 continue;
             };
             if self.files.contains(&canonical) {
@@ -270,7 +270,7 @@ impl Scan {
     fn watch_parent(&mut self, path: &Path) {
         let mut parent = path.parent();
         while let Some(path) = parent {
-            if let Ok(canonical) = std::fs::canonicalize(path) {
+            if let Ok(canonical) = intent_core::canonicalize(path) {
                 self.watches.insert(canonical);
                 break;
             }
@@ -279,14 +279,14 @@ impl Scan {
     }
 
     fn observe_link(&mut self, path: &Path) {
-        if std::fs::canonicalize(path).is_ok_and(|canonical| canonical == path) {
+        if intent_core::canonicalize(path).is_ok_and(|canonical| canonical == path) {
             return;
         }
         let mut link = path.to_path_buf();
         for _ in 0..40 {
             let mut alias = link.as_path();
             while let Some(parent) = alias.parent() {
-                if let Ok(canonical) = std::fs::canonicalize(parent) {
+                if let Ok(canonical) = intent_core::canonicalize(parent) {
                     let unchanged = canonical == parent;
                     self.watches.insert(canonical);
                     if unchanged {
