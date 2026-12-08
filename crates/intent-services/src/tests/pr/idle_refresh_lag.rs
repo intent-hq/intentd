@@ -59,9 +59,9 @@ async fn a_lagged_bus_does_not_drop_an_idle_pr_refresh() {
     .expect("idle PR refresh loop subscribed");
 
     // Persist the target `agent:idle` in the event log (as `EventBus::publish`
-    // does before broadcast), then broadcast it and immediately overflow the
-    // ring in one non-yielding loop so the forwarder task cannot drain before
-    // the ring overwrites the target event.
+    // does before broadcast), then overflow the ring with unrelated filler
+    // events so `Delivery::Lagged` replay is the only way the loop can observe
+    // `ws_id`.
     let target = idle_new_event(&ws_id, "agent-target");
     svc.store()
         .insert_event(&target)
@@ -69,7 +69,6 @@ async fn a_lagged_bus_does_not_drop_an_idle_pr_refresh() {
         .expect("persist target idle");
     let filler_ws = WorkspaceId::new();
     let filler = idle_new_event(&filler_ws, "agent-filler");
-    let _ = bus.publish_transient(&target);
     for _ in 0..OVERFLOW {
         let _ = bus.publish_transient(&filler);
     }
@@ -107,4 +106,5 @@ async fn a_lagged_bus_does_not_drop_an_idle_pr_refresh() {
         1
     );
     task.abort();
+    svc.shutdown_store_writers().await;
 }

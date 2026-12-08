@@ -1662,5 +1662,15 @@ async fn a_lagged_bus_does_not_drop_an_auto_commit() {
         capture.0.lock().unwrap()
     );
 
+    assert!(
+        capture.count(
+            tracing::Level::WARN,
+            "event bus subscriber lagged; replaying events from the event log"
+        ) >= 1,
+        "expected lag replay to fire; logs: {:?}",
+        capture.0.lock().unwrap()
+    );
+
     task.abort();
+    svc.shutdown_store_writers().await;
 }
