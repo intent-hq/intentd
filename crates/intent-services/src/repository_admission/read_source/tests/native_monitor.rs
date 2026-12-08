@@ -375,6 +375,7 @@ async fn native_monitor_check_honours_quota_pause_on_the_provider_clock() {
     );
 }
 
+#[cfg(unix)]
 #[intent_test_macros::daemon_test]
 async fn native_flush_waits_for_held_job_lease_and_reports_in_progress() {
     let provider = ReadServer::new().await;
@@ -412,8 +413,12 @@ async fn native_flush_waits_for_held_job_lease_and_reports_in_progress() {
     assert_eq!(provider.count(), calls, "no provider read while lease held");
     services.store.release_lease(held).await.unwrap();
 
-    // 2. When the lease is released before the timeout, native Check waits and succeeds.
+    // 2. When a held background poll updates the row and leaves a pending
+    //    notification inside the debounce window before releasing its lease,
+    //    a waiting native Flush (`check: false`) sees the fresh row and
+    //    performs the forced delivery (`flushed: true`).
     services.set_pr_monitor_flush_lease_timeout(std::time::Duration::from_secs(5));
+    provider.set_monitor_review("new-head", "opened", 1);
     let held = services
         .store
         .acquire_job_lease(
@@ -427,7 +432,7 @@ async fn native_flush_waits_for_held_job_lease_and_reports_in_progress() {
         .expect("hold qualified pr.monitor job lease");
     let native2 = NativeRecipient::new(services.clone()).await;
     let calls_before = provider.count();
-    let flush_fut = native2.flush(f.git.workspace.id.clone(), id.clone(), true);
+    let flush_fut = native2.flush(f.git.workspace.id.clone(), id.clone(), false);
     let release_fut = async {
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         assert_eq!(
@@ -435,6 +440,30 @@ async fn native_flush_waits_for_held_job_lease_and_reports_in_progress() {
             calls_before,
             "native flush must wait while the PR key's job lease is held"
         );
+        // Simulate a background poll updating `last_polled_at` / `updated_at`
+        // and leaving a pending change inside the debounce window before
+        // releasing the lease.
+        let before_row = services.store.get_pr_monitor(&id).await.unwrap();
+        let next_ts = "2099-01-01T00:00:00Z";
+        let pending = vec!["new commits pushed".to_string()];
+        assert!(services
+            .store
+            .update_pr_monitor_poll(
+                &id,
+                intent_store::PrMonitorPollUpdate {
+                    last_snapshot: before_row.last_snapshot.as_deref(),
+                    baseline_snapshot: before_row.baseline_snapshot.as_deref(),
+                    pending_changes: &pending,
+                    pending_since: Some(next_ts),
+                    last_change_at: Some(next_ts),
+                    last_polled_at: Some(next_ts),
+                    last_error: before_row.last_error.as_deref(),
+                    updated_at: next_ts,
+                    expected_updated_at: &before_row.updated_at,
+                },
+            )
+            .await
+            .unwrap());
         services.store.release_lease(held).await.unwrap();
     };
     let (res, ()) = tokio::join!(flush_fut, release_fut);
@@ -442,7 +471,18 @@ async fn native_flush_waits_for_held_job_lease_and_reports_in_progress() {
     assert_eq!(ok["ok"], json!(true));
     assert!(
         provider.count() > calls_before,
-        "native flush polled after lease release"
+        "native flush polled against fresh row after lease release"
+    );
+    let after_row = services.store.get_pr_monitor(&id).await.unwrap();
+    assert_ne!(
+        after_row.last_polled_at.as_deref(),
+        Some("2099-01-01T00:00:00Z"),
+        "native flush committed a fresh poll via CAS against the updated row"
+    );
+    assert!(
+        !after_row.pending_changes.is_empty(),
+        "fresh poll preserved pending changes for delivery: {:?}",
+        after_row.pending_changes
     );
 }
 

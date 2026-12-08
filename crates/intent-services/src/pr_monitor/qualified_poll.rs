@@ -17,86 +17,6 @@ impl Services {
         control
             .with_current(&mut || Ok(()))
             .map_err(|_| AdmissionError::Retired)?;
-        let current = self
-            .store
-            .get_qualified_pr_monitor(&expected.monitor().monitor_id)
-            .await
-            .map_err(|_| AdmissionError::Unavailable)?;
-        if current.monitor() != expected.monitor() || current.target() != expected.target() {
-            return Ok(false);
-        }
-        let current_authority = self
-            .review_monitor_authorities
-            .lock()
-            .unwrap()
-            .get(&expected.monitor().monitor_id)
-            .cloned();
-        match (&captured_authority, &current_authority) {
-            (Some(expected), Some(current)) if Arc::ptr_eq(expected, current) => {}
-            (None, None) => {}
-            _ => return Ok(false),
-        }
-        let previous = self
-            .review_monitor_deliveries
-            .lock()
-            .unwrap()
-            .get(&expected.monitor().monitor_id)
-            .cloned();
-        if let Some(previous) = previous {
-            if !previous.active() && previous.transferred() {
-                let _ = previous.acknowledge(&intent_core::now_iso()).await;
-            }
-            if previous.acknowledged() || (!previous.active() && !previous.transferred()) {
-                let mut records = self.review_monitor_deliveries.lock().unwrap();
-                if records
-                    .get(&expected.monitor().monitor_id)
-                    .is_some_and(|r| Arc::ptr_eq(r, &previous))
-                {
-                    records.remove(&expected.monitor().monitor_id);
-                }
-            }
-            return Ok(false);
-        }
-        if !check && expected.monitor().pending_changes.is_empty() {
-            return Ok(false);
-        }
-        let authority = match captured_authority.as_ref() {
-            Some(authority) if authority.binding.connection == admitted_connection => {
-                authority.clone()
-            }
-            _ => {
-                let manager = self.agent_manager().ok_or(AdmissionError::Unavailable)?;
-                let recovered = manager
-                    .recover_monitor_authority(&expected, &admitted_connection)
-                    .await
-                    .map_err(|_| AdmissionError::Unavailable)?;
-                let original = recovered.original_services()?;
-                if !Arc::ptr_eq(
-                    &original.review_monitor_authorities,
-                    &self.review_monitor_authorities,
-                ) {
-                    return Err(AdmissionError::BindingChanged);
-                }
-                control
-                    .with_current(&mut || {
-                        let mut authorities = self.review_monitor_authorities.lock().unwrap();
-                        match (
-                            captured_authority.as_ref(),
-                            authorities.get(&expected.monitor().monitor_id),
-                        ) {
-                            (Some(expected), Some(current)) if Arc::ptr_eq(expected, current) => {}
-                            (None, None) => {}
-                            _ => return Err(crate::repository_read_source::refused()),
-                        }
-                        authorities
-                            .insert(expected.monitor().monitor_id.clone(), recovered.clone());
-                        Ok(())
-                    })
-                    .map_err(|_| AdmissionError::Retired)?;
-                recovered
-            }
-        };
-        let original = authority.original_services()?;
         // Single-flight across processes under the PR key's `job.pr.monitor`
         // lease: while another poll or flush holds this PR's lease, wait up to
         // the flush lease timeout and then report "in progress".
@@ -128,31 +48,108 @@ impl Services {
             tokio::time::sleep(super::PR_MONITOR_FLUSH_LEASE_POLL.min(remaining)).await;
         };
         let lease = LeaseKeeper::keep(self.store.clone(), acquired);
-        // The poll judges the stored retryAt against this time; take it from
-        // the clock the original's GitLab clients use.
-        let now = time::OffsetDateTime::from(original.repository_connection_directory().wall_now());
         let flushed = tokio::select! {
             biased;
             () = lease.fired() => Err(AdmissionError::Unavailable),
             res = lease.guard_writes(async {
-                // Re-check after waiting for the lease: if the previous holder
-                // already updated or completed this row, do not re-poll against
-                // a stale `expected`.
-                let fresh_current = self
+                let current = self
                     .store
                     .get_qualified_pr_monitor(&expected.monitor().monitor_id)
                     .await
                     .map_err(|_| AdmissionError::Unavailable)?;
-                if fresh_current.monitor() != expected.monitor()
-                    || fresh_current.target() != expected.target()
+                if current.target() != expected.target()
+                    || current.monitor().state != PrMonitorState::Active
+                    || current.monitor().agent_id != expected.monitor().agent_id
+                    || current.monitor().workspace_id != expected.monitor().workspace_id
                 {
                     return Ok(false);
                 }
+                let current_authority = self
+                    .review_monitor_authorities
+                    .lock()
+                    .unwrap()
+                    .get(&expected.monitor().monitor_id)
+                    .cloned();
+                match (&captured_authority, &current_authority) {
+                    (Some(expected), Some(current)) if Arc::ptr_eq(expected, current) => {}
+                    (None, None) => {}
+                    _ => return Ok(false),
+                }
+                let previous = self
+                    .review_monitor_deliveries
+                    .lock()
+                    .unwrap()
+                    .get(&expected.monitor().monitor_id)
+                    .cloned();
+                if let Some(previous) = previous {
+                    if !previous.active() && previous.transferred() {
+                        let _ = previous.acknowledge(&intent_core::now_iso()).await;
+                    }
+                    if previous.acknowledged() || (!previous.active() && !previous.transferred()) {
+                        let mut records = self.review_monitor_deliveries.lock().unwrap();
+                        if records
+                            .get(&expected.monitor().monitor_id)
+                            .is_some_and(|r| Arc::ptr_eq(r, &previous))
+                        {
+                            records.remove(&expected.monitor().monitor_id);
+                        }
+                    }
+                    return Ok(false);
+                }
+                if !check && current.monitor().pending_changes.is_empty() {
+                    return Ok(false);
+                }
+                let authority = match captured_authority.as_ref() {
+                    Some(authority) if authority.binding.connection == admitted_connection => {
+                        authority.clone()
+                    }
+                    _ => {
+                        let manager = self.agent_manager().ok_or(AdmissionError::Unavailable)?;
+                        let recovered = manager
+                            .recover_monitor_authority(&current, &admitted_connection)
+                            .await
+                            .map_err(|_| AdmissionError::Unavailable)?;
+                        let original = recovered.original_services()?;
+                        if !Arc::ptr_eq(
+                            &original.review_monitor_authorities,
+                            &self.review_monitor_authorities,
+                        ) {
+                            return Err(AdmissionError::BindingChanged);
+                        }
+                        control
+                            .with_current(&mut || {
+                                let mut authorities =
+                                    self.review_monitor_authorities.lock().unwrap();
+                                match (
+                                    captured_authority.as_ref(),
+                                    authorities.get(&expected.monitor().monitor_id),
+                                ) {
+                                    (Some(expected), Some(current))
+                                        if Arc::ptr_eq(expected, current) => {}
+                                    (None, None) => {}
+                                    _ => return Err(crate::repository_read_source::refused()),
+                                }
+                                authorities.insert(
+                                    expected.monitor().monitor_id.clone(),
+                                    recovered.clone(),
+                                );
+                                Ok(())
+                            })
+                            .map_err(|_| AdmissionError::Retired)?;
+                        recovered
+                    }
+                };
+                let original = authority.original_services()?;
+                // The poll judges the stored retryAt against this time; take it from
+                // the clock the original's GitLab clients use.
+                let now = time::OffsetDateTime::from(
+                    original.repository_connection_directory().wall_now(),
+                );
                 // Even plain Flush derives sendable content from a freshly admitted read.
                 // Stored private text never becomes a replacement prompt.
                 let polled = authority
                     .run_poll(Box::pin(original.poll_qualified_monitor(
-                        &expected,
+                        &current,
                         &authority,
                         now,
                         Some(control),
