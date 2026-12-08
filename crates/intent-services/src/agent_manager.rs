@@ -11109,7 +11109,11 @@ impl AgentManager {
         // Skip the transcript append for a terminal-failure requeue whose
         // user row already reached the transcript (STAB-112) — the entry id
         // already names that row.
-        if !entry.persisted {
+        if entry.persisted {
+            self.services
+                .publish_queue_processing(&agent_id, &workspace_id, std::slice::from_ref(&entry))
+                .await;
+        } else {
             #[cfg(test)]
             self.turn_schedule
                 .reach(turn_schedule::TurnStep::UserPersist)
@@ -11152,6 +11156,11 @@ impl AgentManager {
                     return Err(append_err);
                 }
             };
+            // Only a successful append starts processing; emit before `agent:message`
+            // so subscribers observe processing ahead of the persisted user row.
+            self.services
+                .publish_queue_processing(&agent_id, &workspace_id, std::slice::from_ref(&entry))
+                .await;
             // Emit `agent:message` (role=user) with the persisted row id,
             // mirroring the `send_message` direct-send branch (§5.5).
             self.services
@@ -11181,11 +11190,6 @@ impl AgentManager {
                     .await;
             }
         }
-        // Only a successful append (or an already-persisted retry) starts
-        // processing. Lost claims and failed writes restore without this event.
-        self.services
-            .publish_queue_processing(&agent_id, &workspace_id, std::slice::from_ref(&entry))
-            .await;
         drop(draining);
         self.services
             .publish_queue_updated_after_drain_persist(&agent_id, &workspace_id)
