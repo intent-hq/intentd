@@ -78,7 +78,10 @@ pub struct DeliveryTasks(
 struct State {
     closed: bool,
     tasks: Vec<DeliveryTask>,
-    draining: Vec<tokio::task::Id>,
+    /// Abort handles of tasks currently being awaited by an active
+    /// `drain_finite` owner, along with whether a budgeted recovery already
+    /// aborted them.
+    draining: Vec<(AbortHandle, bool)>,
 }
 
 struct DeliveryTask {
@@ -210,7 +213,10 @@ impl DeliveryTasks {
             let state = self.0.lock().unwrap();
             tokio::task::try_id().is_some_and(|current| {
                 state.tasks.iter().any(|task| task.abort.id() == current)
-                    || state.draining.contains(&current)
+                    || state
+                        .draining
+                        .iter()
+                        .any(|(abort, _)| abort.id() == current)
             })
         };
         // Refuse self-join without poisoning the state needed by the real
@@ -238,7 +244,10 @@ impl DeliveryTasks {
                     "finite drain cannot own cancellable schedulers"
                 );
                 let tasks = std::mem::take(&mut state.tasks);
-                state.draining = tasks.iter().map(|task| task.abort.id()).collect();
+                state.draining = tasks
+                    .iter()
+                    .map(|task| (task.abort.clone(), false))
+                    .collect();
                 tasks
             };
             let mut guard = RestoreTasksGuard {
@@ -255,9 +264,9 @@ impl DeliveryTasks {
     }
 
     /// Drain finite tasks for at most `budget`. On timeout, closes admission,
-    /// aborts every remaining task (including `finish_on_shutdown` tasks), and
-    /// awaits their cancellation so no task outlives the call. Returns the
-    /// number of tasks aborted.
+    /// aborts every remaining task — including tasks currently owned by a
+    /// concurrent unbudgeted `drain_finite()` — and awaits their cancellation
+    /// so no task outlives the call. Returns the number of tasks aborted.
     pub(crate) async fn drain_finite_with_budget(&self, budget: Duration) -> usize {
         if tokio::time::timeout(budget, self.drain_finite())
             .await
@@ -265,8 +274,15 @@ impl DeliveryTasks {
         {
             return 0;
         }
+        // Abort both in-flight tasks owned by any concurrent unbudgeted drainer
+        // and any queued tasks BEFORE waiting on `self.3`, so a stuck
+        // concurrent drainer cannot block recovery indefinitely.
+        let aborted = self.abort_remaining().await;
+        // Once every in-flight task is aborted and admission is closed, any
+        // concurrent drainer finishes joining its aborted receivers and
+        // releases `self.3`, ensuring no aborted task outlives this call.
         let _drainer = self.3.lock().await;
-        self.abort_remaining().await
+        aborted + self.abort_remaining().await
     }
 
     /// Close synchronously so recovery can be persisted before any joins.
@@ -329,10 +345,12 @@ impl DeliveryTasks {
         self.abort_remaining().await
     }
 
-    /// Close admission, abort every remaining task (except the caller, if
-    /// tracked), and await their cancellation so no task outlives the call.
+    /// Close admission, abort every remaining task (both queued tasks and any
+    /// tasks currently owned by a concurrent drainer, except the caller if
+    /// tracked), and await cancellation of the tasks we took so no task
+    /// outlives the call.
     async fn abort_remaining(&self) -> usize {
-        let tasks = {
+        let (mut aborted, tasks) = {
             let mut state = self
                 .0
                 .lock()
@@ -341,13 +359,20 @@ impl DeliveryTasks {
             self.2.store(true, std::sync::atomic::Ordering::Relaxed);
             self.1.notify_waiters();
             let current = tokio::task::try_id();
+            let mut aborted_draining = 0;
+            for (abort, already_aborted) in &mut state.draining {
+                if !*already_aborted && Some(abort.id()) != current && !abort.is_finished() {
+                    *already_aborted = true;
+                    aborted_draining += 1;
+                    abort.abort();
+                }
+            }
             let (callers, others): (Vec<_>, Vec<_>) = std::mem::take(&mut state.tasks)
                 .into_iter()
                 .partition(|task| Some(task.abort.id()) == current);
             state.tasks = callers;
-            others
+            (aborted_draining, others)
         };
-        let mut aborted = 0;
         for task in &tasks {
             if !task.abort.is_finished() {
                 aborted += 1;
@@ -677,5 +702,64 @@ mod tests {
             "stuck task must be dropped before shutdown_with_budget returns"
         );
         assert!(handle.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn drain_finite_with_budget_aborts_stuck_child_owned_by_concurrent_unbudgeted_drainer() {
+        let tasks = std::sync::Arc::new(DeliveryTasks::default());
+        let (release_parent, parent_wait) = oneshot::channel::<()>();
+        let (child_started_tx, child_started_rx) = oneshot::channel::<()>();
+        let (child_held, mut child_dropped_rx) = oneshot::channel::<()>();
+        let owner = tasks.clone();
+        tasks
+            .spawn_draining(async move {
+                let _ = parent_wait.await;
+                owner
+                    .spawn_draining(async move {
+                        let _held = child_held;
+                        let _ = child_started_tx.send(());
+                        std::future::pending::<()>().await;
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+
+        // Start an unbudgeted drain_finite() first so it holds the drainer
+        // mutex and takes ownership of the parent and then the stuck child.
+        let unbudgeted = {
+            let tasks = tasks.clone();
+            tokio::spawn(async move {
+                tasks.drain_finite().await;
+            })
+        };
+        release_parent.send(()).unwrap();
+        child_started_rx.await.unwrap();
+        // Yield so the unbudgeted drainer moves the stuck child into `draining`.
+        tokio::task::yield_now().await;
+
+        // A concurrent budgeted drain must still finish within its budget,
+        // abort the stuck child owned by the unbudgeted drainer, and unblock
+        // both drainers with no task outliving the call.
+        // fixed-deadline: allow — intentional short budget to trigger abort
+        let aborted = tokio::time::timeout(
+            Duration::from_secs(2),
+            tasks.drain_finite_with_budget(Duration::from_millis(25)),
+        )
+        .await
+        .expect("budgeted drain must not deadlock on a concurrent unbudgeted drainer");
+
+        assert_eq!(aborted, 1);
+        assert!(tasks.is_closed());
+        assert!(
+            matches!(
+                child_dropped_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ),
+            "stuck child owned by concurrent drainer must be aborted and dropped before budgeted drain returns"
+        );
+        tokio::time::timeout(Duration::from_secs(2), unbudgeted)
+            .await
+            .expect("concurrent unbudgeted drainer must finish once stuck child is aborted")
+            .unwrap();
     }
 }
