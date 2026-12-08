@@ -19835,9 +19835,9 @@ pub(crate) mod pr {
             hang_get_pr: Some(42),
             ..Default::default()
         };
-        // The hung workspace is inserted FIRST so the sweep (created_at
-        // order) hits the hang before the healthy workspace — forward
-        // progress past the hang is exactly what the test proves. It is
+        // The hung workspace's row is made due first (below) so the runs hit
+        // the hang before the healthy workspace — forward progress past the
+        // hang is exactly what the test proves. It is
         // linked to PR #42, whose `get_pr` pends forever; the healthy
         // workspace is unlinked and discovers via `list_prs`, which stays
         // responsive.
@@ -19855,6 +19855,8 @@ pub(crate) mod pr {
         healthy.repository_name = Some("r".into());
         healthy.updated_at = now_iso();
         svc.store().insert_workspace(&healthy).await.expect("ws2");
+        // Due jobs run in due-time order (ties by random workspace id).
+        svc.age_pr_refresh_job(&hung_id, 10).await;
 
         svc.run_due_pr_refresh_jobs().await;
 
@@ -23420,6 +23422,9 @@ pub(crate) mod pr {
             ..Default::default()
         });
         let svc = Services::new_isolated(store).with_source_control(sc.clone());
+        // Due jobs run in due-time order (ties by random workspace id), so
+        // make the first workspace's row due earliest.
+        svc.age_pr_refresh_job(&ids[0], 10).await;
 
         svc.run_due_pr_refresh_jobs().await;
         assert_eq!(
