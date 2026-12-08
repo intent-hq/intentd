@@ -2384,9 +2384,13 @@ For one queued message, use **Edit**, **Send now**, or **Remove** in the queue
 header. While editing, **Save** and **Cancel** stay beside the message. With
 several queued messages, each message has its own controls; the header offers bulk actions.
 The same controls appear on queued messages in a Notch conversation (older versions
-show Notch queued messages read-only).
+show Notch queued messages read-only). When the prompt input is blank, pressing
+**⌘Enter** (or your force-send shortcut) sends ready queued messages immediately
+in chat and Notch conversations, steering them in order if **⌘Enter steers a running
+agent** is on and the agent supports steering, or interrupting otherwise (older
+versions ignore **⌘Enter** on a blank prompt).
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/features/hud/components/DockConversationPanel.svelte; src/lib/components/chat/QueuedMessageList.svelte. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/hud/components/DockConversationPanel.svelte; src/lib/components/chat/ChatPanel.svelte; src/lib/components/chat/QueuedMessageList.svelte; src/lib/components/chat/input/SimpleRichInput.svelte. -->
 
 <!-- Sources: packages/intentd/crates/intent-services/src/agent_manager/steer.rs; packages/intentd/crates/intent-acp/src/steering.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/agent.rs (effective_priority). -->
 
