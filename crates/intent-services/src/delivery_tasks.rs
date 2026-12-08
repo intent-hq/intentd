@@ -757,9 +757,12 @@ mod tests {
             ),
             "stuck child owned by concurrent drainer must be aborted and dropped before budgeted drain returns"
         );
-        tokio::time::timeout(Duration::from_secs(2), unbudgeted)
-            .await
-            .expect("concurrent unbudgeted drainer must finish once stuck child is aborted")
-            .unwrap();
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(2)),
+            unbudgeted,
+        )
+        .await
+        .expect("concurrent unbudgeted drainer must finish once stuck child is aborted")
+        .unwrap();
     }
 }
