@@ -4237,6 +4237,32 @@ impl Runner {
                 Ok(_) = shutting_down.wait_for(|closing| *closing) => None,
             };
             match (raced, kind) {
+                (Some(Ok(())), _) => Ok(()),
+                (Some(Err(error)), Push::TurnEnd(seq))
+                    if lock(&agent.turn_push).claim_deferred_exit(seq) =>
+                {
+                    // A plain stop delegated this agent's exit backup to this
+                    // turn-end push. Retry once with the plain-exit bound (or
+                    // final bound if daemon shutdown starts) without delaying
+                    // `StopAck`, which has already gone out.
+                    tracing::warn!(
+                        agent = %agent.id,
+                        error = %format!("{error:#}"),
+                        "node: WIP push failed; retrying deferred exit backup"
+                    );
+                    if lock(&self.inner.state).closing {
+                        push(FINAL_PUSH_TIMEOUT).await
+                    } else {
+                        let retry = tokio::select! {
+                            pushed = push(PLAIN_EXIT_PUSH_TIMEOUT) => Some(pushed),
+                            Ok(_) = shutting_down.wait_for(|closing| *closing) => None,
+                        };
+                        match retry {
+                            Some(pushed) => pushed,
+                            None => push(FINAL_PUSH_TIMEOUT).await,
+                        }
+                    }
+                }
                 (Some(pushed), _) => pushed,
                 // An exit push is the last one: send it again, bounded.
                 (None, Push::Exit) => push(FINAL_PUSH_TIMEOUT).await,

@@ -1448,6 +1448,76 @@ async fn node_runner_shutdown_completes_a_deferred_plain_stop_backup() {
     );
 }
 
+/// Regression: when a plain stop delegates the agent's exit backup to a held
+/// `Push::TurnEnd` and that turn-end push subsequently fails after `StopAck`
+/// has already been sent, the turn-end task performs a bounded replacement
+/// backup (`PLAIN_EXIT_PUSH_TIMEOUT`) instead of leaving head's refs stale.
+#[tokio::test]
+async fn node_runner_failed_held_turn_end_retries_after_plain_stop() {
+    use crate::executor::checkout::{PLAIN_EXIT_PUSH_TIMEOUT, WIP_PUSH_TIMEOUT};
+    use intent_core::node_link::StopOutcome;
+    let Some(h) = harness(1, &[]) else { return };
+    let id = AgentId::from("a1");
+    h.runner.launch(launch("a1")).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+
+    h.checkouts
+        .fail_pushes
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (entered1_tx, entered1) = tokio::sync::oneshot::channel();
+    let (release1, release1_rx) = tokio::sync::oneshot::channel();
+    *h.checkouts.hold_push.lock().unwrap() = Some((entered1_tx, release1_rx));
+    h.runner.prompt(&id, "t1".into(), text("hello")).await;
+    tokio::time::timeout(wait(), entered1)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Plain stop completes immediately while Push::TurnEnd is still held.
+    let outcome = tokio::time::timeout(wait(), h.runner.stop(&id).wait())
+        .await
+        .expect("plain stop blocked behind held turn-end push");
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+
+    // Arm a second hold so we observe the replacement push deterministically
+    // and let it succeed once the first attempt fails.
+    let (entered2_tx, entered2) = tokio::sync::oneshot::channel();
+    let (release2, release2_rx) = tokio::sync::oneshot::channel();
+    *h.checkouts.hold_push.lock().unwrap() = Some((entered2_tx, release2_rx));
+
+    // Release attempt 1; it fails because fail_pushes is still true.
+    release1.send(()).unwrap();
+    tokio::time::timeout(wait(), entered2)
+        .await
+        .expect("failed deferred turn-end push did not retry a replacement backup")
+        .unwrap();
+
+    h.checkouts
+        .fail_pushes
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    release2.send(()).unwrap();
+    let deadline = tokio::time::Instant::now() + wait();
+    while lock(&h.runner.inner.pumps)
+        .iter()
+        .any(|pump| !pump.is_finished())
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "deferred replacement backup never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(
+        h.checkouts.pushes.lock().unwrap().as_slice(),
+        &[id.clone(), id]
+    );
+    assert_eq!(
+        h.checkouts.push_timeouts.lock().unwrap().as_slice(),
+        &[WIP_PUSH_TIMEOUT, PLAIN_EXIT_PUSH_TIMEOUT]
+    );
+}
+
 /// Regression: when a turn-end push fails, a later plain stop still pushes on
 /// exit, bounded by `PLAIN_EXIT_PUSH_TIMEOUT`.
 #[tokio::test]
