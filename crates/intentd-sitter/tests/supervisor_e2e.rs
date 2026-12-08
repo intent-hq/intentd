@@ -293,9 +293,9 @@ fn args_dump_then_stop_sitter_script() -> String {
     format!(
         "#!/bin/sh\n{PARKED_CHILD_CLEANUP}\
          printf '%s\\n' \"$@\" >> \"${FAKE_DAEMON_LOG}\"\n\
-         trap 'exit 0' TERM INT\n\
          sleep 60 &\n\
          sleep_pid=$!\n\
+         trap 'exit 0' TERM INT\n\
          kill -TERM \"$PPID\"\n\
          wait \"$sleep_pid\"\n\
          sleep_pid=\n\
@@ -323,7 +323,7 @@ fn long_running_pid_script(version: &str) -> String {
 const PARKED_CHILD_CLEANUP: &str = r#"sleep_pid=
 stop_sleep() {
     if [ -n "$sleep_pid" ]; then
-        kill "$sleep_pid" 2>/dev/null || :
+        kill -KILL "$sleep_pid" 2>/dev/null || :
         wait "$sleep_pid" 2>/dev/null || :
         sleep_pid=
     fi
