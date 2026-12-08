@@ -252,7 +252,14 @@ impl RemoteAgentRuntime {
         self.shared
             .no_stop_pending(&self.agent_id)
             .await
-            .map_err(|_| undelivered())?;
+            .map_err(|error| match error {
+                intent_core::Error::Internal(message)
+                    if message.starts_with(intent_core::node_link::NODE_STOP_TIMEOUT_CODE) =>
+                {
+                    transport(&message)
+                }
+                _ => undelivered(),
+            })?;
         link.send(&frame).await.map_err(|_| undelivered())?;
         activity.touch();
         let idle_window = prompt_idle_timeout();

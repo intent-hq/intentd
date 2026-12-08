@@ -92,6 +92,9 @@ impl MachineLaunch for FixtureLaunch {
     fn policy(&self) -> PermissionPolicy {
         PermissionPolicy::AllowAll
     }
+    fn allows_homes(&self) -> bool {
+        true
+    }
 }
 
 struct Harness {
@@ -1330,8 +1333,8 @@ async fn wait_pushes(h: &Harness, count: usize) -> Vec<AgentId> {
 
 /// A launched agent reports `Started` (with the launched commit) once its
 /// checkout and session are ready, before any turn output; its work is
-/// pushed back after every turn and once more when it exits, before head
-/// hears of the exit.
+/// pushed back after every turn, and a plain stop right after a completed
+/// turn-end push skips the redundant exit push.
 #[tokio::test]
 async fn node_runner_reports_started_and_pushes_wip_after_turns_and_on_exit() {
     let Some(h) = harness(2, &[]) else { return };
@@ -1360,8 +1363,335 @@ async fn node_runner_reports_started_and_pushes_wip_after_turns_and_on_exit() {
     wait_for(&h.runner, "exit", exited("a1")).await;
     assert_eq!(
         h.checkouts.pushes.lock().unwrap().len(),
-        2,
-        "the exit push happens before the exit is journaled"
+        1,
+        "a plain stop after a completed turn-end push skips the redundant exit push"
+    );
+}
+
+/// Regression: a plain stop right after a turn ends (such as remote quota
+/// failover) must not block `StopWait` / `Exited` behind an in-flight
+/// `Push::TurnEnd`, nor queue a second redundant exit push behind it.
+#[tokio::test]
+async fn node_runner_plain_stop_does_not_block_on_in_flight_turn_end_push() {
+    use intent_core::node_link::StopOutcome;
+    let Some(h) = harness(1, &[]) else { return };
+    let id = AgentId::from("a1");
+    h.runner.launch(launch("a1")).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *h.checkouts.hold_push.lock().unwrap() = Some((entered_tx, release_rx));
+    h.runner.prompt(&id, "t1".into(), text("hello")).await;
+    tokio::time::timeout(wait(), entered)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Stop while Push::TurnEnd is still holding the push lock.
+    let outcome = tokio::time::timeout(wait(), h.runner.stop(&id).wait())
+        .await
+        .expect("plain stop blocked behind an in-flight turn-end push");
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+    assert!(records(&h.runner).await.iter().any(exited("a1")));
+
+    release.send(()).unwrap();
+    // timing-guard: short settle window to confirm no second exit push runs
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        h.checkouts.pushes.lock().unwrap().as_slice(),
+        &[id],
+        "only the in-flight turn-end push ran"
+    );
+}
+
+/// Regression: when a plain stop delegates the agent's exit backup to an
+/// in-flight `Push::TurnEnd` and daemon shutdown then runs before that held
+/// push finishes, shutdown cancels the held push, rebounds it to a bounded
+/// `FINAL_PUSH_TIMEOUT` backup, and waits for it before returning.
+#[tokio::test]
+async fn node_runner_shutdown_completes_a_deferred_plain_stop_backup() {
+    use crate::executor::checkout::{FINAL_PUSH_TIMEOUT, WIP_PUSH_TIMEOUT};
+    use intent_core::node_link::StopOutcome;
+    let Some(h) = harness(1, &[]) else { return };
+    let id = AgentId::from("a1");
+    h.runner.launch(launch("a1")).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    // Never released: only shutdown can cancel this held turn-end push.
+    let (_release, release_rx) = tokio::sync::oneshot::channel::<()>();
+    *h.checkouts.hold_push.lock().unwrap() = Some((entered_tx, release_rx));
+    h.runner.prompt(&id, "t1".into(), text("hello")).await;
+    tokio::time::timeout(wait(), entered)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Plain stop completes immediately while delegating backup to TurnEnd.
+    let outcome = tokio::time::timeout(wait(), h.runner.stop(&id).wait())
+        .await
+        .expect("plain stop blocked behind held turn-end push");
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+    assert!(h.runner.running().is_empty());
+
+    // Shutdown without releasing the held push must still complete a bounded
+    // final backup before returning.
+    tokio::time::timeout(wait(), h.runner.shutdown())
+        .await
+        .expect("shutdown hung on deferred plain-stop backup");
+    assert_eq!(
+        h.checkouts.pushes.lock().unwrap().as_slice(),
+        &[id.clone(), id],
+        "shutdown ran the replacement final backup for the deferred turn-end push"
+    );
+    assert_eq!(
+        h.checkouts.push_timeouts.lock().unwrap().as_slice(),
+        &[WIP_PUSH_TIMEOUT, FINAL_PUSH_TIMEOUT]
+    );
+}
+
+/// Regression: when a plain stop delegates the agent's exit backup to a held
+/// `Push::TurnEnd` and that turn-end push subsequently fails after `StopAck`
+/// has already been sent, the turn-end task performs a bounded replacement
+/// backup (`PLAIN_EXIT_PUSH_TIMEOUT`) instead of leaving head's refs stale.
+#[tokio::test]
+async fn node_runner_failed_held_turn_end_retries_after_plain_stop() {
+    use crate::executor::checkout::{PLAIN_EXIT_PUSH_TIMEOUT, WIP_PUSH_TIMEOUT};
+    use intent_core::node_link::StopOutcome;
+    let Some(h) = harness(1, &[]) else { return };
+    let id = AgentId::from("a1");
+    h.runner.launch(launch("a1")).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+
+    h.checkouts
+        .fail_pushes
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (entered1_tx, entered1) = tokio::sync::oneshot::channel();
+    let (release1, release1_rx) = tokio::sync::oneshot::channel();
+    *h.checkouts.hold_push.lock().unwrap() = Some((entered1_tx, release1_rx));
+    h.runner.prompt(&id, "t1".into(), text("hello")).await;
+    tokio::time::timeout(wait(), entered1)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Plain stop completes immediately while Push::TurnEnd is still held.
+    let outcome = tokio::time::timeout(wait(), h.runner.stop(&id).wait())
+        .await
+        .expect("plain stop blocked behind held turn-end push");
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+
+    // Arm a second hold so we observe the replacement push deterministically
+    // and let it succeed once the first attempt fails.
+    let (entered2_tx, entered2) = tokio::sync::oneshot::channel();
+    let (release2, release2_rx) = tokio::sync::oneshot::channel();
+    *h.checkouts.hold_push.lock().unwrap() = Some((entered2_tx, release2_rx));
+
+    // Release attempt 1; it fails because fail_pushes is still true.
+    release1.send(()).unwrap();
+    tokio::time::timeout(wait(), entered2)
+        .await
+        .expect("failed deferred turn-end push did not retry a replacement backup")
+        .unwrap();
+
+    h.checkouts
+        .fail_pushes
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    release2.send(()).unwrap();
+    let deadline = tokio::time::Instant::now() + wait();
+    while lock(&h.runner.inner.pumps)
+        .iter()
+        .any(|pump| !pump.is_finished())
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "deferred replacement backup never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(
+        h.checkouts.pushes.lock().unwrap().as_slice(),
+        &[id.clone(), id]
+    );
+    assert_eq!(
+        h.checkouts.push_timeouts.lock().unwrap().as_slice(),
+        &[WIP_PUSH_TIMEOUT, PLAIN_EXIT_PUSH_TIMEOUT]
+    );
+}
+
+/// Regression: when a turn-end push fails, a later plain stop still pushes on
+/// exit, bounded by `PLAIN_EXIT_PUSH_TIMEOUT`.
+#[tokio::test]
+async fn node_runner_plain_stop_still_pushes_after_a_failed_turn_end_push() {
+    use crate::executor::checkout::{PLAIN_EXIT_PUSH_TIMEOUT, WIP_PUSH_TIMEOUT};
+    use intent_core::node_link::StopOutcome;
+    let Some(h) = harness(1, &[]) else { return };
+    let id = AgentId::from("a1");
+    h.runner.launch(launch("a1")).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+
+    h.checkouts
+        .fail_pushes
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    h.runner.prompt(&id, "t1".into(), text("hello")).await;
+    wait_for(&h.runner, "turn end", turn_ended("a1", "t1")).await;
+    wait_pushes(&h, 1).await;
+    let deadline = tokio::time::Instant::now() + wait();
+    loop {
+        let settled = lock(&h.runner.inner.state)
+            .agents
+            .get(&id)
+            .is_none_or(|agent| lock(&agent.turn_push).in_flight.is_empty());
+        if settled {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "failed turn-end push never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    h.checkouts
+        .fail_pushes
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let outcome = tokio::time::timeout(wait(), h.runner.stop(&id).wait())
+        .await
+        .unwrap();
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+    assert_eq!(
+        h.checkouts.pushes.lock().unwrap().as_slice(),
+        &[id.clone(), id]
+    );
+    assert_eq!(
+        h.checkouts.push_timeouts.lock().unwrap().as_slice(),
+        &[WIP_PUSH_TIMEOUT, PLAIN_EXIT_PUSH_TIMEOUT]
+    );
+}
+
+/// Regression: a plain stop of a home-sharing agent does not block `StopWait`
+/// behind the home push lock; it schedules a background backup on the home
+/// watcher instead.
+#[tokio::test]
+async fn node_runner_plain_stop_of_home_agent_skips_blocking_home_push() {
+    use intent_core::node_link::{
+        CheckoutOf, HomeOpen, HomeOpenOutcome, HomeRef, LinkId, PreparedCheckout, StopOutcome,
+    };
+    let Some(h) = harness(1, &[]) else { return };
+    let ws = WorkspaceId::from("ws-1");
+    let home_id = intent_core::HomeId::from("home-1");
+    let home_ref = HomeRef {
+        workspace_id: ws.clone(),
+        home_id: home_id.clone(),
+    };
+    let reply = h
+        .runner
+        .home_open(HomeOpen {
+            request_id: LinkId::new_v4(),
+            workspace_id: ws.clone(),
+            home_id: home_id.clone(),
+            base_commit: "base".into(),
+            repo_key: "repo".into(),
+            checkout: PreparedCheckout {
+                submodules: Vec::new(),
+                setup: None,
+            },
+            restore: None,
+        })
+        .await;
+    assert_eq!(reply.outcome, HomeOpenOutcome::Ready, "{reply:?}");
+
+    let opened = h
+        .runner
+        .leased_home(&home_ref.workspace_id, &home_ref.home_id)
+        .expect("home opened");
+    let mut setup_done = opened.setup_done.subscribe();
+    let _ = setup_done.wait_for(|done| *done).await;
+
+    let mut cmd = launch("a1");
+    cmd.checkout_of = Some(CheckoutOf::Home(home_ref.clone()));
+    h.runner.launch(cmd).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+
+    // Hold the home push lock (simulating watch_home or another home push).
+    *lock(&opened.wip_due) = None;
+    let held = opened.pushed.lock().await;
+
+    let outcome = tokio::time::timeout(wait(), h.runner.stop(&AgentId::from("a1")).wait())
+        .await
+        .expect("home-sharing agent plain stop blocked on home push lock");
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+    assert!(
+        lock(&opened.wip_due).is_some(),
+        "plain stop scheduled a background backup on the home watcher"
+    );
+    drop(held);
+}
+
+/// Regression: plain-stopping a home-sharing agent followed immediately by
+/// daemon shutdown (before the home watcher's debounce tick fires) still
+/// drains the scheduled home backup before `shutdown()` returns.
+#[tokio::test]
+async fn node_runner_shutdown_drains_a_scheduled_home_backup_after_plain_stop() {
+    use intent_core::node_link::{
+        CheckoutOf, HomeOpen, HomeOpenOutcome, HomeRef, LinkId, PreparedCheckout, StopOutcome,
+    };
+    let Some(h) = harness(1, &[]) else { return };
+    let ws = WorkspaceId::from("ws-1");
+    let home_id = intent_core::HomeId::from("home-shutdown-1");
+    let home_ref = HomeRef {
+        workspace_id: ws.clone(),
+        home_id: home_id.clone(),
+    };
+    let reply = h
+        .runner
+        .home_open(HomeOpen {
+            request_id: LinkId::new_v4(),
+            workspace_id: ws.clone(),
+            home_id: home_id.clone(),
+            base_commit: "base".into(),
+            repo_key: "repo".into(),
+            checkout: PreparedCheckout {
+                submodules: Vec::new(),
+                setup: None,
+            },
+            restore: None,
+        })
+        .await;
+    assert_eq!(reply.outcome, HomeOpenOutcome::Ready, "{reply:?}");
+
+    let opened = h
+        .runner
+        .leased_home(&home_ref.workspace_id, &home_ref.home_id)
+        .expect("home opened");
+    let mut setup_done = opened.setup_done.subscribe();
+    let _ = setup_done.wait_for(|done| *done).await;
+
+    let mut cmd = launch("a1");
+    cmd.checkout_of = Some(CheckoutOf::Home(home_ref.clone()));
+    h.runner.launch(cmd).await;
+    wait_for(&h.runner, "started", started("a1")).await;
+
+    *lock(&opened.wip_due) = None;
+    let outcome = tokio::time::timeout(wait(), h.runner.stop(&AgentId::from("a1")).wait())
+        .await
+        .expect("home-sharing agent plain stop timed out");
+    assert_eq!(outcome, Some(StopOutcome::Stopped));
+    assert!(
+        lock(&opened.wip_due).is_some(),
+        "plain stop scheduled a home backup before shutdown"
+    );
+
+    // Shut down immediately before watch_home's 2s debounce fires.
+    tokio::time::timeout(wait(), h.runner.shutdown())
+        .await
+        .expect("shutdown hung draining scheduled home backup");
+
+    let all = records(&h.runner).await;
+    assert!(
+        all.iter()
+            .any(|r| matches!(r.body, JournalBody::HomePushed { .. })),
+        "shutdown did not drain the scheduled home backup: {all:#?}"
     );
 }
 
@@ -3250,12 +3580,12 @@ async fn node_runner_shutdown_skips_queued_turn_end_pushes() {
     );
 }
 
-/// An exit push already under way with the ordinary bound when the daemon
+/// An exit push already under way with the plain-exit bound when the daemon
 /// stops is cancelled and sent again with the final bound, so it ends
 /// within the shutdown budget.
 #[tokio::test]
 async fn node_runner_shutdown_rebounds_an_exit_push_in_flight() {
-    use crate::executor::checkout::{FINAL_PUSH_TIMEOUT, WIP_PUSH_TIMEOUT};
+    use crate::executor::checkout::{FINAL_PUSH_TIMEOUT, PLAIN_EXIT_PUSH_TIMEOUT};
     let Some(h) = harness(1, &[]) else { return };
     let id = AgentId::from("a1");
     h.runner.launch(launch("a1")).await;
@@ -3274,7 +3604,7 @@ async fn node_runner_shutdown_rebounds_an_exit_push_in_flight() {
         .expect("shutdown waited on the ordinary exit push");
     assert_eq!(
         h.checkouts.push_timeouts.lock().unwrap().as_slice(),
-        &[WIP_PUSH_TIMEOUT, FINAL_PUSH_TIMEOUT]
+        &[PLAIN_EXIT_PUSH_TIMEOUT, FINAL_PUSH_TIMEOUT]
     );
 }
 

@@ -196,6 +196,10 @@ pub const DISK_RESUME_TRANSPORT_CLOSED: &str = "the machine started again from i
 /// before an exit record was journaled).
 pub const NODE_SHUTTING_DOWN_CODE: &str = "node-shutting-down";
 
+/// Error code when the machine is connected but did not acknowledge an
+/// agent's earlier stop before the stop-wait budget expired.
+pub const NODE_STOP_TIMEOUT_CODE: &str = "node-stop-timeout";
+
 /// `homeOpen` on a machine that may not hold homes
 /// (`remoteAgents.allowHomes` off).
 pub const NODE_HOME_UNSUPPORTED: &str = "node-home-unsupported";

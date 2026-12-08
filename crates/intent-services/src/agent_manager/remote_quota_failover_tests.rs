@@ -1114,6 +1114,55 @@ async fn a_backup_whose_provider_times_out_on_the_node_does_not_ask_for_a_sign_i
     assert!(!reason.contains("Sign in"), "{reason}");
 }
 
+/// Regression: when a remote machine stays connected but fails to acknowledge
+/// the old process's stop within `stop_wait`, quota failover reports the stop
+/// timeout instead of falsely blaming a lost connection or missing sign-in.
+#[intent_test_macros::daemon_test]
+async fn a_backup_blocked_on_stop_ack_timeout_does_not_blame_a_lost_connection() {
+    let ws = WorkspaceId::from("ws-remote-failover-stop-timeout");
+    let id = AgentId::from("agent-remote-failover-stop-timeout");
+    let primary = FakeRuntime::new();
+    primary.quota_failures.store(1, Ordering::SeqCst);
+    let port = ScriptedRemote::new(vec![
+        Launch::Runs(primary.clone()),
+        Launch::Fails(
+            "node-stop-timeout: the machine has not acknowledged this agent's earlier stop",
+        ),
+    ]);
+    let (_tmp, mgr, _backup) = remote_agent_with_backup(port.clone(), &id, &ws).await;
+
+    send(&mgr, &id, &ws, "hello").await;
+    wait_idle(&mgr, &id).await;
+
+    assert_eq!(port.asked.load(Ordering::SeqCst), 2, "no silent retry");
+    let session = mgr
+        .services
+        .store
+        .get_agent_session_with_transcript(&id)
+        .await
+        .unwrap();
+    assert_eq!(session.provider.as_deref(), Some("claude-code"));
+    assert_eq!(session.status, AgentStatus::Error);
+    let reason = session.stop_reason.unwrap_or_default();
+    for needle in [
+        "ran out of quota on Mac",
+        "node-stop-timeout",
+        "Mac took too long to stop the previous provider process",
+        "not a sign-in problem",
+        "Retry the message",
+    ] {
+        assert!(
+            reason.contains(needle),
+            "{needle:?} missing from {reason:?}"
+        );
+    }
+    assert!(
+        !reason.contains("the connection to Mac was lost"),
+        "{reason}"
+    );
+    assert!(!reason.contains("Sign in"), "{reason}");
+}
+
 /// Node "node-1" exposed with `claude-code` signed in and `models` listed.
 async fn expose_claude_node(mgr: &AgentManager, models: &[&str]) {
     use intent_core::node_link::{

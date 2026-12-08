@@ -40,7 +40,10 @@ use intent_core::{AgentId, BoxFuture, WorkspaceId};
 use intent_nodes::journal::{Journal, JournalEntry};
 use intent_providers::ProviderConfig;
 
-use super::checkout::{Checkouts, FreshCheckout, Prepared, FINAL_PUSH_TIMEOUT, WIP_PUSH_TIMEOUT};
+use super::checkout::{
+    Checkouts, FreshCheckout, Prepared, FINAL_PUSH_TIMEOUT, PLAIN_EXIT_PUSH_TIMEOUT,
+    WIP_PUSH_TIMEOUT,
+};
 use super::scripts::ScriptProcesses;
 use super::setup::{self, SetupOutput, SetupStatus, SetupView};
 use super::skills;
@@ -740,6 +743,9 @@ struct Agent {
     /// Serializes the pushes of the agent's checkout, shared with its owner
     /// and every agent sharing it.
     wip: Arc<tokio::sync::Mutex<()>>,
+    /// Tracks turn-end pushes so a plain stop right after a turn does not
+    /// block `StopAck` behind a redundant exit push.
+    turn_push: Mutex<TurnPushState>,
     /// A final stop ends the agent: its exit push is bounded by
     /// [`FINAL_PUSH_TIMEOUT`] and reported in `final_push`.
     final_stop: std::sync::atomic::AtomicBool,
@@ -2245,6 +2251,7 @@ impl Runner {
             session_meta: session_meta.unwrap_or_default(),
             skills_catalog: Mutex::new(None),
             wip: self.push_lock(checkout_of.as_ref().unwrap_or(&agent_id)),
+            turn_push: Mutex::new(TurnPushState::default()),
             checkout_of: checkout_of.clone(),
             home,
             final_stop: std::sync::atomic::AtomicBool::new(false),
@@ -4081,10 +4088,16 @@ impl Runner {
             .cancelled
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let accepted = agent.cancels.load(std::sync::atomic::Ordering::SeqCst);
+        let turn_seq = {
+            let mut state = lock(&agent.turn_push);
+            state.turn_seq += 1;
+            state.turn_seq
+        };
         let runner = self.clone();
         // caller-binding: allow — node-local ACP turn; the node has no service layer
         tokio::spawn(async move {
             let (stop_reason, error) = run_turn(&agent, &turn_id, prompt, accepted).await;
+            let _guard = TurnPushGuard::enter(&agent, turn_seq);
             // When node daemon shutdown interrupted this turn, suppress the
             // error TurnEnded so run_agent's final WIP push and Exited
             // (`node-shutting-down`) record end the turn on head instead.
@@ -4104,7 +4117,7 @@ impl Runner {
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             agent.busy.send_replace(false);
             // The agent is idle: send its work back.
-            runner.push_wip(&agent, Push::TurnEnd).await;
+            runner.push_wip(&agent, Push::TurnEnd(turn_seq)).await;
         });
         None
     }
@@ -4122,26 +4135,143 @@ impl Runner {
         }
     }
 
+    /// Whether a plain-stop or natural-exit push can be skipped without
+    /// blocking `Exited` / `StopAck` (home-sharing agents rely on `watch_home`;
+    /// non-home agents skip when `Push::TurnEnd` already covers the latest
+    /// turn). When skipping for an in-flight `Push::TurnEnd`, transfers
+    /// shutdown ownership to that task so daemon shutdown still drains a
+    /// bounded final backup.
+    fn skip_plain_exit_push(&self, agent: &Agent, final_stop: bool, closing: bool) -> bool {
+        if final_stop || closing {
+            return false;
+        }
+        if let Some(home) = &agent.home {
+            if self.request_home_backup(home) {
+                return true;
+            }
+            // If the home was already closed by `home_stop` (not daemon
+            // shutdown), `home_stop` owns its final push.
+            return !lock(&self.inner.state).closing;
+        }
+        let mut state = lock(&agent.turn_push);
+        if state.turn_seq == 0 {
+            return false;
+        }
+        if state.pushed_seq >= state.turn_seq {
+            return true;
+        }
+        let Some(mut done) = state
+            .in_flight
+            .iter()
+            .find(|(seq, _)| *seq >= state.turn_seq)
+            .map(|(_, rx)| rx.clone())
+        else {
+            return false;
+        };
+        state.exit_deferred_seq = Some(state.turn_seq);
+        drop(state);
+        // caller-binding: allow — shutdown drain waiter for a deferred plain-stop exit push
+        let waiter = tokio::spawn(async move {
+            let _ = done.wait_for(|finished| *finished).await;
+        });
+        let mut pumps = lock(&self.inner.pumps);
+        pumps.retain(|pump| !pump.is_finished());
+        pumps.push(waiter);
+        true
+    }
+
+    /// Acquire `agent.wip`, bounding a plain exit push to `plain_deadline` and
+    /// yielding to daemon shutdown. Returns `None` when the push is skipped.
+    async fn acquire_wip_lock<'a>(
+        &self,
+        agent: &'a Agent,
+        kind: Push,
+        plain_deadline: Option<tokio::time::Instant>,
+        shutting_down: &mut watch::Receiver<bool>,
+    ) -> Option<(tokio::sync::MutexGuard<'a, ()>, bool)> {
+        match kind {
+            Push::Exit if plain_deadline.is_none() => Some((agent.wip.lock().await, false)),
+            Push::Exit => {
+                if let Ok(guard) = agent.wip.try_lock() {
+                    return Some((guard, false));
+                }
+                let deadline = plain_deadline?;
+                let raced = tokio::select! {
+                    acquired = tokio::time::timeout_at(deadline, agent.wip.lock()) => Some(acquired),
+                    Ok(_) = shutting_down.wait_for(|closing| *closing) => None,
+                };
+                match raced {
+                    Some(Ok(guard)) => Some((guard, true)),
+                    Some(Err(_)) => {
+                        tracing::warn!(agent = %agent.id, "node: plain exit WIP push skipped: an earlier push is still in flight");
+                        None
+                    }
+                    None => Some((agent.wip.lock().await, false)),
+                }
+            }
+            Push::TurnEnd(seq) => {
+                let raced = tokio::select! {
+                    serial = agent.wip.lock() => Some(serial),
+                    Ok(_) = shutting_down.wait_for(|closing| *closing) => None,
+                };
+                match raced {
+                    Some(serial) => Some((serial, false)),
+                    None if lock(&agent.turn_push).claim_deferred_exit(seq) => {
+                        Some((agent.wip.lock().await, false))
+                    }
+                    None => None,
+                }
+            }
+        }
+    }
+
     /// Push the agent's work to head, if its checkout was prepared. Failures
     /// are logged: the next push sends the same refs again.
     async fn push_wip(&self, agent: &Agent, kind: Push) {
         let Some(worktree) = lock(&agent.worktree).clone() else {
             return;
         };
+        let final_stop = agent.final_stop.load(std::sync::atomic::Ordering::SeqCst);
+        let closing = lock(&self.inner.state).closing;
+        if closing && agent.home.is_some() && !final_stop {
+            // Machine shutdown drains open home backups after agents exit.
+            return;
+        }
+        if let Push::TurnEnd(seq) = kind {
+            if closing && !lock(&agent.turn_push).claim_deferred_exit(seq) {
+                return;
+            }
+        }
+        if kind == Push::Exit && self.skip_plain_exit_push(agent, final_stop, closing) {
+            return;
+        }
         // Once the daemon is stopping, only the agent's exit push runs: a
         // turn-end push, queued or under way, gives way to it, and the exit
         // push sends everything it would have within the shutdown budget.
         let mut shutting_down = self.inner.closing_signal.subscribe();
-        let _serial = match kind {
-            Push::Exit => agent.wip.lock().await,
-            Push::TurnEnd => tokio::select! {
-                serial = agent.wip.lock() => serial,
-                Ok(_) = shutting_down.wait_for(|closing| *closing) => return,
-            },
+        let plain_deadline = (kind == Push::Exit && !final_stop && !closing)
+            .then(|| tokio::time::Instant::now() + PLAIN_EXIT_PUSH_TIMEOUT);
+        let Some((_serial, waited_for_lock)) = self
+            .acquire_wip_lock(agent, kind, plain_deadline, &mut shutting_down)
+            .await
+        else {
+            return;
         };
         let final_stop = agent.final_stop.load(std::sync::atomic::Ordering::SeqCst);
         let closing = lock(&self.inner.state).closing;
-        if closing && kind == Push::TurnEnd {
+        let deferred_exit = match kind {
+            Push::TurnEnd(seq) if closing => lock(&agent.turn_push).claim_deferred_exit(seq),
+            _ => false,
+        };
+        if closing && matches!(kind, Push::TurnEnd(_)) && !deferred_exit {
+            return;
+        }
+        if let Push::TurnEnd(seq) = kind {
+            if lock(&agent.turn_push).pushed_seq >= seq {
+                return;
+            }
+        }
+        if kind == Push::Exit && self.skip_plain_exit_push(agent, final_stop, closing) {
             return;
         }
         let owner = agent.checkout_owner();
@@ -4155,32 +4285,81 @@ impl Runner {
                 .push_wip(owner, &agent.workspace_id, worktree, timeout)
                 .await
         };
-        let pushed = if kind == Push::Exit && (final_stop || closing) {
+        let pushed = if (kind == Push::Exit && (final_stop || closing)) || deferred_exit {
             // The agent's last push here, bounded like a final stop's.
             push(FINAL_PUSH_TIMEOUT).await
         } else {
-            // Any other push gives way to shutdown: an ordinary one (up to
-            // `WIP_PUSH_TIMEOUT`), or a turn's end during a final stop's
+            // Any other push gives way to shutdown: a turn-end push (up to
+            // `WIP_PUSH_TIMEOUT`), a plain exit push (up to
+            // `PLAIN_EXIT_PUSH_TIMEOUT`), or a turn's end during a final stop's
             // script stop, would hold the lock past the shutdown budget.
             // Head's ref update is atomic: its refs are left old or whole.
-            let timeout = if final_stop {
-                FINAL_PUSH_TIMEOUT
-            } else {
-                WIP_PUSH_TIMEOUT
+            let timeout = match kind {
+                Push::Exit if waited_for_lock => {
+                    let left = plain_deadline.map_or(PLAIN_EXIT_PUSH_TIMEOUT, |deadline| {
+                        deadline.saturating_duration_since(tokio::time::Instant::now())
+                    });
+                    if left.is_zero() {
+                        tracing::warn!(agent = %agent.id, "node: plain exit WIP push skipped: budget exhausted waiting for an earlier push");
+                        return;
+                    }
+                    left
+                }
+                Push::Exit => PLAIN_EXIT_PUSH_TIMEOUT,
+                Push::TurnEnd(_) if final_stop => FINAL_PUSH_TIMEOUT,
+                Push::TurnEnd(_) => WIP_PUSH_TIMEOUT,
             };
             let raced = tokio::select! {
                 pushed = push(timeout) => Some(pushed),
                 Ok(_) = shutting_down.wait_for(|closing| *closing) => None,
             };
             match (raced, kind) {
+                (Some(Ok(())), _) => Ok(()),
+                (Some(Err(error)), Push::TurnEnd(seq))
+                    if lock(&agent.turn_push).claim_deferred_exit(seq) =>
+                {
+                    // A plain stop delegated this agent's exit backup to this
+                    // turn-end push. Retry once with the plain-exit bound (or
+                    // final bound if daemon shutdown starts) without delaying
+                    // `StopAck`, which has already gone out.
+                    tracing::warn!(
+                        agent = %agent.id,
+                        error = %format!("{error:#}"),
+                        "node: WIP push failed; retrying deferred exit backup"
+                    );
+                    if lock(&self.inner.state).closing {
+                        push(FINAL_PUSH_TIMEOUT).await
+                    } else {
+                        let retry = tokio::select! {
+                            pushed = push(PLAIN_EXIT_PUSH_TIMEOUT) => Some(pushed),
+                            Ok(_) = shutting_down.wait_for(|closing| *closing) => None,
+                        };
+                        match retry {
+                            Some(pushed) => pushed,
+                            None => push(FINAL_PUSH_TIMEOUT).await,
+                        }
+                    }
+                }
                 (Some(pushed), _) => pushed,
                 // An exit push is the last one: send it again, bounded.
                 (None, Push::Exit) => push(FINAL_PUSH_TIMEOUT).await,
-                (None, Push::TurnEnd) => return,
+                (None, Push::TurnEnd(seq)) => {
+                    if lock(&agent.turn_push).claim_deferred_exit(seq) {
+                        push(FINAL_PUSH_TIMEOUT).await
+                    } else {
+                        return;
+                    }
+                }
             }
         };
         if let Err(error) = &pushed {
             tracing::warn!(agent = %agent.id, error = %format!("{error:#}"), "node: WIP push failed");
+        } else {
+            let mut state = lock(&agent.turn_push);
+            match kind {
+                Push::TurnEnd(seq) => state.pushed_seq = state.pushed_seq.max(seq),
+                Push::Exit => state.pushed_seq = state.pushed_seq.max(state.turn_seq),
+            }
         }
         if final_stop {
             *lock(&agent.final_push) = Some(if pushed.is_ok() {
@@ -4724,15 +4903,23 @@ impl Runner {
         let started = tokio::time::Instant::now();
         // Close admission first, under the same lock launches are admitted
         // under, so no agent can start after the stop below.
-        let running: Vec<AgentId> = {
+        let (running, running_homes): (Vec<AgentId>, HashSet<intent_core::HomeId>) = {
             let mut state = lock(&self.inner.state);
             state.closing = true;
-            state.agents.keys().cloned().collect()
+            let running = state.agents.keys().cloned().collect();
+            let running_homes = state
+                .agents
+                .values()
+                .filter_map(|agent| agent.home.as_ref().map(|home| home.home_id.clone()))
+                .collect();
+            (running, running_homes)
         };
         // An ordinary push under way gives way to each agent's last one.
         self.inner.closing_signal.send_replace(true);
         // Home checkouts stay on disk; their setup, watcher and terminals end.
-        self.close_homes();
+        // Any home with a pending backup or running agent is drained below
+        // after agents stop, within the shutdown budget.
+        let pending_home_backups = self.close_homes_for_shutdown(&running_homes);
         self.inner.terminals.close();
         // Script runs end first (bounded by their reap wait), so nothing
         // still writes to a checkout while its agent's last work is pushed.
@@ -4761,6 +4948,26 @@ impl Runner {
                     let _ = pump.await;
                 }
             }
+            // Drain pending home backups once sharing agents and scripts have
+            // stopped so nothing still writes to those home checkouts.
+            let mut home_pushes = Vec::with_capacity(pending_home_backups.len());
+            for home in pending_home_backups {
+                let runner = self.clone();
+                // caller-binding: allow — shutdown drain of a pending home backup
+                home_pushes.push(tokio::spawn(async move {
+                    let deadline = tokio::time::Instant::now() + FINAL_PUSH_TIMEOUT;
+                    if let Err(error) = runner.push_home_now(&home, deadline).await {
+                        tracing::warn!(
+                            home = %home.of.home_id,
+                            error = %format!("{error:#}"),
+                            "node: shutdown home backup push failed"
+                        );
+                    }
+                }));
+            }
+            for push in home_pushes {
+                let _ = push.await;
+            }
         })
         .await;
         if drained.is_err() {
@@ -4773,8 +4980,66 @@ impl Runner {
 /// push on this machine).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Push {
-    TurnEnd,
+    TurnEnd(u64),
     Exit,
+}
+
+#[derive(Default)]
+struct TurnPushState {
+    turn_seq: u64,
+    in_flight: Vec<(u64, watch::Receiver<bool>)>,
+    pushed_seq: u64,
+    exit_deferred_seq: Option<u64>,
+}
+
+impl TurnPushState {
+    /// Called by `Push::TurnEnd(seq)` when daemon shutdown fires: if a plain
+    /// stop delegated the agent's exit backup to `seq`, keep ownership so it
+    /// runs a bounded `FINAL_PUSH_TIMEOUT` push; otherwise remove `seq` from
+    /// `in_flight` under the same lock so a racing `Push::Exit` cannot still
+    /// defer to it.
+    fn claim_deferred_exit(&mut self, seq: u64) -> bool {
+        if self
+            .exit_deferred_seq
+            .is_some_and(|deferred| seq >= deferred)
+            && self.pushed_seq < seq
+        {
+            return true;
+        }
+        if let Some(pos) = self.in_flight.iter().position(|(s, _)| *s == seq) {
+            self.in_flight.remove(pos);
+        }
+        false
+    }
+}
+
+struct TurnPushGuard {
+    agent: Arc<Agent>,
+    seq: u64,
+    done: watch::Sender<bool>,
+}
+
+impl TurnPushGuard {
+    fn enter(agent: &Arc<Agent>, seq: u64) -> Self {
+        let (done, done_rx) = watch::channel(false);
+        lock(&agent.turn_push).in_flight.push((seq, done_rx));
+        Self {
+            agent: agent.clone(),
+            seq,
+            done,
+        }
+    }
+}
+
+impl Drop for TurnPushGuard {
+    fn drop(&mut self) {
+        let mut state = lock(&self.agent.turn_push);
+        if let Some(pos) = state.in_flight.iter().position(|(seq, _)| *seq == self.seq) {
+            state.in_flight.remove(pos);
+        }
+        drop(state);
+        self.done.send_replace(true);
+    }
 }
 
 /// How long a provider whose setup failed is given to exit, so an exit at

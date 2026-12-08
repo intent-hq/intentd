@@ -2370,6 +2370,68 @@ mod stop_acks {
         node.shutdown();
     }
 
+    /// Regression: when the link is up but the machine does not acknowledge an
+    /// earlier stop within `stop_wait`, `no_stop_pending` fails with
+    /// `node-stop-timeout` rather than `node-link-unavailable`.
+    #[tokio::test]
+    async fn a_relaunch_while_connected_times_out_with_node_stop_timeout() {
+        let (mut machine, backend, bare) = exposed().await;
+        bare.shutdown();
+        let mut quick = tuning();
+        quick.stop_wait = Duration::from_millis(200);
+        let node = backend.bare_with(&machine, quick).await;
+        let (agent, runtime, mut link) = live(&mut machine, &node).await;
+        runtime.stop().await;
+        let _stop_id = link.stop_for(&agent).await;
+        let err = tokio::time::timeout(wait(), relaunch(&node, &agent))
+            .await
+            .unwrap()
+            .unwrap()
+            .expect_err("relaunch must fail when stop is unacknowledged");
+        let message = err.to_string();
+        assert!(
+            message.contains(intent_core::node_link::NODE_STOP_TIMEOUT_CODE),
+            "expected node-stop-timeout while link is up, got: {message}"
+        );
+        assert!(
+            !message.contains("node-link-unavailable"),
+            "must not report link loss while link is up, got: {message}"
+        );
+        node.shutdown();
+    }
+
+    /// When the link is actually down and an earlier stop is unacknowledged
+    /// past `stop_wait`, `no_stop_pending` still reports `node-link-unavailable`.
+    #[tokio::test]
+    async fn a_relaunch_while_disconnected_times_out_with_node_link_unavailable() {
+        let (mut machine, backend, bare) = exposed().await;
+        bare.shutdown();
+        let mut quick = tuning();
+        quick.stop_wait = Duration::from_millis(200);
+        let node = backend.bare_with(&machine, quick).await;
+        let (agent, runtime, mut link) = live(&mut machine, &node).await;
+        runtime.stop().await;
+        let _stop_id = link.stop_for(&agent).await;
+        machine.stop().await;
+        link.link.close();
+        let deadline = tokio::time::Instant::now() + wait();
+        while node.shared_ref().current_link().is_some() {
+            assert!(tokio::time::Instant::now() < deadline, "link never closed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let err = tokio::time::timeout(wait(), relaunch(&node, &agent))
+            .await
+            .unwrap()
+            .unwrap()
+            .expect_err("relaunch must fail when link is down");
+        let message = err.to_string();
+        assert!(
+            message.contains("node-link-unavailable"),
+            "expected node-link-unavailable while disconnected, got: {message}"
+        );
+        node.shutdown();
+    }
+
     /// A `not-running` ack promises no exit record: the relaunch goes out
     /// at once.
     #[tokio::test]
@@ -3551,7 +3613,7 @@ mod final_stops {
         let defaults = crate::connector::Tuning::default();
         assert_eq!(defaults.remove_timeout, expected.remove_timeout);
         assert_eq!(defaults.final_remove_timeout, expected.final_remove_timeout);
-        assert_eq!(defaults.stop_wait, Duration::from_secs(30));
+        assert_eq!(defaults.stop_wait, Duration::from_secs(90));
         node.shutdown();
     }
 
