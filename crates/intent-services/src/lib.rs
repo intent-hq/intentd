@@ -19994,7 +19994,7 @@ impl Services {
                     services
                         .ports
                         .remote_launch()
-                        .send_home_stops(&services, &id)
+                        .send_home_stops(&services, &id, None)
                         .await;
                 }
                 Err(Error::NotFound(_)) => {
@@ -39220,6 +39220,20 @@ impl Services {
             ws.activity = self.workspace_activity(&ws.id);
             return Ok((ws, None));
         }
+        // On an orchestrator, archiving retired the workspace home. Restore a
+        // home (preferring the triggering agent's machine) and re-bind its
+        // home-sharing agents before draining parked queues or returning.
+        let trigger_agent = auto_unarchive
+            .as_ref()
+            .and_then(|stamp| stamp.get("agentId"))
+            .and_then(serde_json::Value::as_str)
+            .map(AgentId::from);
+        let restored_home = if flipped || auto_unarchive.is_none() {
+            self.restore_unarchived_workspace_home(&id, &ws, trigger_agent.as_ref())
+                .await
+        } else {
+            false
+        };
         // Re-engage queues parked by the archived gates
         // (`try_drain_queue` / `deliver_wake_message`): nothing kicks a
         // background agent's drain organically, so without this a queue
@@ -39287,8 +39301,10 @@ impl Services {
         }
         publish_event(bus.as_ref(), workspace_updated_event(&ws.id, &changes)).await;
         // A revive's fresh checkout never ran setup, so nothing autoStarts.
+        // A newly restored workspace home runs its own setup and triggers
+        // `autoStart` from `SetupFinished`.
         if matches!(outcome, Some(UnarchiveOutcome::Unarchived)) {
-            self.kick_auto_start(&ws.id, false);
+            self.kick_auto_start(&ws.id, restored_home);
         }
         Ok((ws, outcome))
     }
@@ -42644,6 +42660,16 @@ impl Services {
                     .await?;
             }
             lifecycle_fence::park(lifecycle_fence::steps::ARCHIVE_BEFORE_COMMIT, id.as_str()).await;
+            // Register any self-archive `HomeStop` deferral BEFORE the DB
+            // transaction commits the `home_stop` row, so a concurrent resend
+            // worker or bind on the same machine cannot pick up and send the
+            // new stop during the commit-to-send gap. Dropping `home_stop_hold`
+            // on a refused/failed archive releases the deferral immediately.
+            let home_stop_hold = this
+                .ports
+                .remote_launch()
+                .prepare_self_archive_home_stop(&this, &id, caller_agent_id.as_ref())
+                .await;
             let guest_sweep = if automatic {
                 fence.check()?;
                 match fence
@@ -42686,7 +42712,13 @@ impl Services {
             // leave the archive half-finished. The detached tail below
             // likewise inherits none.
             intent_store::LeaseWriteGuards::default()
-                .scope(fence.guard_writes(this.ports.remote_launch().send_home_stops(&this, &id)))
+                .scope(
+                    fence.guard_writes(this.ports.remote_launch().send_home_stops(
+                        &this,
+                        &id,
+                        home_stop_hold,
+                    )),
+                )
                 .await;
             if automatic {
                 match intent_store::LeaseWriteGuards::default()

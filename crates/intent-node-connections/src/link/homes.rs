@@ -18,8 +18,12 @@ pub enum HomeReply {
 }
 
 /// Send `stop` on the machine's current link, when it speaks
-/// nodeProtocol 19; otherwise it goes after the next bind.
+/// nodeProtocol 19; otherwise it goes after the next bind. Skipped while
+/// `stop.home_id` is deferred for a self-archiving agent's active turn.
 pub async fn send_stop(shared: &Shared, stop: &HomeStopRecord) {
+    if shared.is_home_stop_deferred(&stop.home_id) {
+        return;
+    }
     if shared.current_link().is_none() || shared.protocol() < HOMES_PROTOCOL {
         return;
     }
@@ -82,5 +86,33 @@ impl Shared {
     pub fn set_holds_homes(&self, holds: bool) {
         self.holds_homes
             .store(holds, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether `home_id`'s `HomeStop` is currently deferred for a self-archiving
+    /// agent's active turn.
+    pub fn is_home_stop_deferred(&self, home_id: &intent_core::HomeId) -> bool {
+        self.deferred_home_stops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(home_id)
+    }
+
+    /// Release `home_id`'s deferral if it still carries `token`; returns `true`
+    /// when `token` was the active deferral.
+    pub(crate) fn release_home_stop_deferral(
+        &self,
+        home_id: &intent_core::HomeId,
+        token: u64,
+    ) -> bool {
+        let mut map = self
+            .deferred_home_stops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.get(home_id).copied() == Some(token) {
+            map.remove(home_id);
+            true
+        } else {
+            false
+        }
     }
 }

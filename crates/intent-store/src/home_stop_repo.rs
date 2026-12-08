@@ -255,6 +255,23 @@ impl Store {
     pub async fn delete_home_stops_on_machine(&self, node_id: &str) -> Result<u64> {
         dispatch!(self, backend => backend.delete_home_stops_on_machine(node_id).await)
     }
+
+    /// Convert any pending `retired` home stops of `workspace_id` that would
+    /// push to `home/head` and `home/wip` (`discard_push = 0`) into `moved`
+    /// stops with `orphaned_at = orphaned_at_of(now)`. Called when an
+    /// unarchived workspace gets a new home so a late retired stop pushes to
+    /// orphaned refs instead of overwriting the restored home.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Internal` on a database failure.
+    pub async fn orphan_retired_workspace_home_stops(
+        &self,
+        workspace_id: &WorkspaceId,
+        now: &str,
+    ) -> Result<u64> {
+        dispatch!(self, backend => backend.orphan_retired_workspace_home_stops(workspace_id, now).await)
+    }
 }
 
 impl crate::SqliteStore {
@@ -381,6 +398,24 @@ impl crate::SqliteStore {
             .execute(self.write_pool())
             .await
             .map_err(db)?;
+        Ok(done.rows_affected())
+    }
+
+    pub async fn orphan_retired_workspace_home_stops(
+        &self,
+        workspace_id: &WorkspaceId,
+        now: &str,
+    ) -> Result<u64> {
+        let at = intent_core::node_link::orphaned_at_of(now);
+        let done = sqlx::query(
+            "UPDATE home_stop SET reason = 'moved', orphaned_at = ? \
+             WHERE workspace_id = ? AND reason = 'retired' AND discard_push = 0",
+        )
+        .bind(&at)
+        .bind(&workspace_id.0)
+        .execute(self.write_pool())
+        .await
+        .map_err(db)?;
         Ok(done.rows_affected())
     }
 }

@@ -1450,6 +1450,63 @@ pub type RemoteRuntime = dyn AgentRuntime<
 /// [`RemoteLaunchPort::launch`] places it on the node. Its provider process
 /// starts on its first turn, when the agent manager asks for its
 /// [`RemoteLaunchPort::runtime`].
+/// Pre-registered deferral of a self-archiving remote agent's workspace home,
+/// held across the archive DB commit so no concurrent resend or bind can send
+/// the newly inserted `home_stop` before `send_home_stops` hands it off to the
+/// turn-completion waiter. Dropping without calling [`Self::disarm`] releases
+/// the deferral immediately.
+pub struct SelfArchiveHomeStopHold {
+    node_id: String,
+    home_id: intent_core::HomeId,
+    caller_agent_id: AgentId,
+    token: u64,
+    release: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl SelfArchiveHomeStopHold {
+    #[must_use]
+    pub fn new(
+        node_id: String,
+        home_id: intent_core::HomeId,
+        caller_agent_id: AgentId,
+        token: u64,
+        release: impl FnOnce() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            node_id,
+            home_id,
+            caller_agent_id,
+            token,
+            release: Some(Box::new(release)),
+        }
+    }
+
+    #[must_use]
+    pub fn matches(&self, node_id: &str, home_id: &intent_core::HomeId) -> bool {
+        self.node_id == node_id && &self.home_id == home_id
+    }
+
+    /// Take ownership of the deferral token without running the drop cleanup.
+    #[must_use]
+    pub fn disarm(mut self) -> (String, intent_core::HomeId, AgentId, u64) {
+        self.release = None;
+        (
+            std::mem::take(&mut self.node_id),
+            std::mem::replace(&mut self.home_id, intent_core::HomeId(String::new())),
+            std::mem::replace(&mut self.caller_agent_id, AgentId::from("")),
+            self.token,
+        )
+    }
+}
+
+impl Drop for SelfArchiveHomeStopHold {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
 pub trait RemoteLaunchPort: Send + Sync + 'static {
     /// The configured node's supported platforms, and those that can take
     /// an agent now. Nothing when no node is configured.
@@ -1712,10 +1769,42 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// Pre-register a self-archive `HomeStop` deferral BEFORE the archive
+    /// transaction commits `home_stop`, so an already-running resend worker or
+    /// concurrent bind on the same machine cannot read and send the new stop
+    /// during the commit-to-send window. Dropping the returned hold without
+    /// handing it to [`Self::send_home_stops`] releases the deferral at once
+    /// (for example if the archive transaction fails or is refused).
+    fn prepare_self_archive_home_stop<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+        caller_agent_id: Option<&'a AgentId>,
+    ) -> BoxFuture<'a, Option<SelfArchiveHomeStopHold>> {
+        let _ = (svc, workspace_id, caller_agent_id);
+        Box::pin(async { None })
+    }
+
     /// Send the pending home stops of `workspace_id` (node-link.md "Home
     /// final stop") to their machines now, connecting first; a machine not
-    /// reachable gets them after its next bind. A no-op by default.
+    /// reachable gets them after its next bind. When `hold` is present from
+    /// [`Self::prepare_self_archive_home_stop`], the matching home stop stays
+    /// deferred until the calling agent's current turn finishes. A no-op by
+    /// default.
     fn send_home_stops<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+        hold: Option<SelfArchiveHomeStopHold>,
+    ) -> BoxFuture<'a, ()> {
+        let _ = (svc, workspace_id, hold);
+        Box::pin(async {})
+    }
+
+    /// Wait briefly for any active, non-deferred `retired` home stops of
+    /// `workspace_id` on connected machines to finish pushing and acknowledge
+    /// before unarchive opens a restored home from `home/head` and `home/wip`.
+    fn wait_retired_home_stops<'a>(
         &'a self,
         svc: &'a Services,
         workspace_id: &'a WorkspaceId,
