@@ -329,16 +329,17 @@ clean there and still fail Windows Clippy (an import that only `cfg(unix)` code 
 CI's `windows-cross-lint` job runs the same check on every PR and merge-queue entry, on Linux, so
 a local run only saves a push round trip; the push-only `windows` job is the native MSVC check.
 
-macOS works the same way on PRs: CI's `macos-cross-lint` job runs the check and Clippy for
-`aarch64-apple-darwin` on Linux for every PR, with `scripts/macos-lint-cc.sh` standing in for
-the darwin C compiler the -sys build scripts call (check/clippy never link, so empty objects
-suffice). `make check-macos` runs the same thing locally on a Linux host. A macOS-only
-`unused_async` ejected intentd#2910 and intentd#3002 from the queue before this job existed.
-The queue's native macOS check and Clippy remain the final authority (real SDK headers). To
-get that native signal on a PR head before queueing — a change to the -sys crates, build
-scripts or C dependencies, where the stub compiler proves nothing — add the `ci:macos` label
-(or `gh workflow run macos-preflight.yml --ref main -f ref=<branch-or-sha>`): the advisory,
-opt-in (paid minutes) `macOS preflight` workflow runs the queue's macOS check and Clippy.
+macOS works the same way on PRs and in the merge queue: CI's `macos-cross-lint` job runs the check
+and Clippy for `aarch64-apple-darwin` on Linux (routed to self-hosted `intent-cache` slots, like
+`windows-cross-lint`), with `scripts/macos-lint-cc.sh` standing in for the darwin C compiler the
+-sys build scripts call (check/clippy never link, so empty objects suffice). `make check-macos` runs
+the same thing locally on a Linux host. A macOS-only `unused_async` ejected intentd#2910 and
+intentd#3002 from the queue before this job existed. The queue's native macOS `build` job still
+compiles and links the runtime proofs against the real macOS SDK. To get a native macOS check and
+Clippy on a PR head before queueing — a change to the -sys crates, build scripts or C dependencies,
+where the stub compiler proves nothing — add the `ci:macos` label (or
+`gh workflow run macos-preflight.yml --ref main -f ref=<branch-or-sha>`): the advisory, opt-in (paid
+minutes) `macOS preflight` workflow runs native macOS check and Clippy.
 
 The CI `check` job also runs the **source lints**: every `crates/<crate>/tests/*_lint.rs`
 integration test is a source-scanning lint, selected by convention — run them all with

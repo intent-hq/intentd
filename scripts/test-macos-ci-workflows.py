@@ -99,8 +99,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn('macos-preflight', str(ci['gate']['needs']))
 
     def test_preflight_runs_the_queue_compile_and_clippy_commands(self):
-        # The preflight is only useful while it runs what ejects queue entries.
-        build = workflow('ci.yml')['jobs']['build']
+        # The preflight keeps native check + Clippy in sync with macos-cross-lint
+        # and shares `build`'s runner setup, toolchain pin, and env.
+        ci_jobs = workflow('ci.yml')['jobs']
+        build = ci_jobs['build']
+        cross = ci_jobs['macos-cross-lint']
         target = build['strategy']['matrix']['include'][0]['target']
         self.assertEqual(target, 'aarch64-apple-darwin')
 
@@ -108,12 +111,16 @@ class WorkflowTests(unittest.TestCase):
             return {s['name']: s for s in steps if 'name' in s}
 
         queue = by_name(build['steps'])
+        cross_steps = by_name(cross['steps'])
         pre = by_name(workflow('macos-preflight.yml')['jobs']['preflight']['steps'])
-        for name in ('Check (native production configuration)', 'Clippy (target-gated code)',
-                     'Point CARGO_TARGET_DIR outside the work dir (self-hosted)', 'Ensure macOS CI disk headroom',
+        for name in ('Point CARGO_TARGET_DIR outside the work dir (self-hosted)', 'Ensure macOS CI disk headroom',
                      'Resolve pinned Rust channel', 'Configure the self-hosted compiler cache'):
             with self.subTest(step=name):
                 self.assertEqual(pre[name]['run'], queue[name]['run'].replace('${{ matrix.target }}', target))
+        self.assertEqual(pre['Check (native production configuration)']['run'],
+                         cross_steps['Check (macOS production configuration)']['run'])
+        self.assertEqual(pre['Clippy (target-gated code)']['run'],
+                         cross_steps['Clippy (macOS target)']['run'])
         self.assertEqual(pre['Configure the self-hosted compiler cache'].get('env'),
                          queue['Configure the self-hosted compiler cache'].get('env'))
         self.assertIn('-D warnings', pre['Clippy (target-gated code)']['run'])
@@ -124,7 +131,9 @@ class WorkflowTests(unittest.TestCase):
         queue_tc = toolchain(build['steps'])
         pre_tc = toolchain(workflow('macos-preflight.yml')['jobs']['preflight']['steps'])
         self.assertEqual(pre_tc['uses'], queue_tc['uses'])
-        self.assertEqual(pre_tc['with'], {k: v.replace('${{ matrix.target }}', target) for k, v in queue_tc['with'].items()})
+        self.assertEqual(pre_tc['with']['toolchain'], queue_tc['with']['toolchain'])
+        self.assertEqual(pre_tc['with']['targets'], target)
+        self.assertEqual(pre_tc['with']['components'], 'clippy')
         job_env = workflow('macos-preflight.yml')['jobs']['preflight']['env']
         for key, value in build['env'].items():
             self.assertEqual(job_env[key], value)

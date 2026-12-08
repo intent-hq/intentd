@@ -27,10 +27,11 @@ on:
   # `windows-cross-lint` (Windows GNU-target Clippy on Linux),
   # `macos-cross-lint` (macOS-target Clippy on Linux) and
   # `coverage-changed` (the PR's changed tests). The queue reruns `check`,
-  # `windows-cross-lint` and `coverage-changed` on the merged tree and
+  # `windows-cross-lint` and `macos-cross-lint` on the merged tree and
   # adds the Linux/macOS runtime matrices and full
-  # instrumented coverage on the merged tree (no Windows runtime proofs —
-  # see `push` above); CI Gate enforces each
+  # instrumented coverage on the merged tree (`coverage-all` covers the
+  # full workspace and callback fixture, so `coverage-changed` stays PR-only;
+  # no Windows runtime proofs — see `push` above); CI Gate enforces each
   # tier.
   merge_group:
 
@@ -108,9 +109,8 @@ jobs:
           BIGMEM_THRESHOLD: ${{ env.LINUX_BIGMEM_BURST_THRESHOLD }}
           # Pooled jobs that start together once routing finishes; each reads
           # outputs.slots[key] (see runner-route.yml for the fields).
-          # coverage-changed lists pull_request only: the merge queue keeps it
-          # on its burst runner, WarpBuild (on an 8-CPU slot its p90 of 38 min
-          # would outlast coverage-all, which sets the queue's pace).
+          # coverage-changed is PR-only (`coverage-all` runs the full
+          # instrumented suite and callback fixture in the merge queue).
           # coverage-all, coverage-e2e and the Linux daemon-lifecycle leg run
           # only in the queue. coverage-e2e and daemon-lifecycle take a free xl
           # or bigmem slot there, or burst to WarpBuild. coverage-all ranks
@@ -135,7 +135,12 @@ jobs:
           # coverage-changed asks, leaving it a bigmem slot.
           # gitlab-fixtures (the queue-only GitLab feature suite split out of
           # check) ties daemon-lifecycle-linux on minutes and is listed after
-          # it, so it takes a slot last and otherwise bursts to WarpBuild.
+          # it, so it takes a slot last among the 16x jobs and otherwise bursts
+          # to WarpBuild.
+          # windows-cross-lint and macos-cross-lint run on the 8-core heavy
+          # pool (`gh-linux-8x`; the intent-cache image preinstalls MinGW-w64
+          # and libssl-dev). Their ranking weight (3) stays below the 16x
+          # queue jobs (4) so scarce bigmem slots avoid pricier 16x bursts.
           # Minutes are typical PR / merge-queue durations. release-fast-path
           # (release branches only) and the gate keep the `runners` mapping.
           SLOT_JOBS: >-
@@ -151,7 +156,9 @@ jobs:
             {"key":"coverage-all","label":"gh-linux-16x","rust":true,"minutes":22,"events":["merge_group"],"pools":["xl"]},
             {"key":"coverage-e2e","label":"gh-linux-16x","rust":true,"minutes":11,"events":["merge_group"]},
             {"key":"daemon-lifecycle-linux","label":"gh-linux-16x","rust":true,"minutes":4,"events":["merge_group"]},
-            {"key":"gitlab-fixtures","label":"gh-linux-16x","rust":true,"minutes":4,"events":["merge_group"]}
+            {"key":"gitlab-fixtures","label":"gh-linux-16x","rust":true,"minutes":4,"events":["merge_group"]},
+            {"key":"windows-cross-lint","label":"gh-linux-8x","rust":true,"minutes":3,"events":["pull_request","merge_group"]},
+            {"key":"macos-cross-lint","label":"gh-linux-8x","rust":true,"minutes":3,"events":["pull_request","merge_group"]}
             ]
           LINUX_RUNNER_DISABLED: ${{ vars.CI_LINUX_RUNNER_DISABLED }}
           WINDOWS_RUNNER_DISABLED: ${{ vars.CI_WINDOWS_RUNNER_DISABLED }}
@@ -984,13 +991,16 @@ jobs:
   # release build. Local equivalent: `make check-windows` from the monorepo
   # root. Same `if` as `check`: same-repo PRs and the merge queue (route
   # success), skipped on release-metadata PRs.
-  # Runs on the 8-core WarpBuild runner from route's `cloud` mapping, never a
-  # self-hosted slot (the apt install needs sudo, which the slots lack).
+  # Runs on an 8-core self-hosted `intent-cache` slot from route's `slots`
+  # map (the image preinstalls gcc-mingw-w64-x86-64 and libssl-dev), bursting
+  # to WarpBuild 8x when the heavy pool is full. On pull requests whose diff
+  # touches no Rust workspace inputs, skips compilation in seconds (fail-safe:
+  # merge_group and any git diff error always run the full lint).
   windows-cross-lint:
     if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
     needs: [route, release-fast-path]
     name: Windows cross lint (x86_64-pc-windows-gnu)
-    runs-on: ${{ fromJSON(needs.route.outputs.cloud || '{}')['gh-linux-8x'] || fromJSON('["warp-ubuntu-2404-x64-8x"]') }}
+    runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')['windows-cross-lint'] || fromJSON('["warp-ubuntu-2404-x64-8x"]') }}
     # A cold compile (sccache miss, lockfile bump) on 8 cores builds the
     # workspace twice for a new target.
     timeout-minutes: 40
@@ -999,11 +1009,47 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_INCREMENTAL: 0
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: Check for Rust workspace changes
+        id: rust-changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! [[ "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$(git rev-parse -q --verify 'HEAD^2' || true)" != "$PR_HEAD_SHA" ]; then
+            echo "Checkout is not the PR synthetic merge commit; running lint (fail-safe)."
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(mktemp)
+          trap 'rm -f "$changed"' EXIT
+          if ! git diff --name-only -z --no-renames HEAD^1 HEAD > "$changed"; then
+            echo "git diff failed; running lint (fail-safe)."
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          match_status=0
+          grep -z -E '^(crates/|vendor/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/|\.github/workflows/ci\.yml$|scripts/(fetch-locked-crates|setup-sccache|ensure-cmake)\.py$|scripts/apt-retry\.sh$)' "$changed" >/dev/null || match_status=$?
+          if [ "$match_status" -eq 1 ]; then
+            echo "No Rust workspace inputs changed on this PR; skipping Windows cross lint."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-python@v6
+        if: steps.rust-changes.outputs.needed == 'true'
         with:
           python-version: '3.11'
-      - uses: actions/checkout@v7
       - name: Configure the self-hosted compiler cache
+        if: steps.rust-changes.outputs.needed == 'true'
         shell: bash
         env:
           INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
@@ -1011,17 +1057,20 @@ jobs:
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
       - name: Ensure CMake (whisper.cpp build)
+        if: steps.rust-changes.outputs.needed == 'true'
         run: python3 scripts/ensure-cmake.py
       # The host build scripts need OpenSSL headers (as in `check`) and the
-      # target's C compiler. Retries cover concurrent apt runs (see `check`).
+      # target's C compiler. The intent-cache image preinstalls both; burst
+      # runners install any missing package with retries for concurrent apt runs.
       - name: Install MinGW-w64 and libssl-dev if missing
+        if: steps.rust-changes.outputs.needed == 'true'
         run: |
           missing=()
           command -v x86_64-w64-mingw32-gcc >/dev/null || missing+=(gcc-mingw-w64-x86-64)
           pkg-config --exists openssl || missing+=(libssl-dev)
           if [ "${#missing[@]}" -gt 0 ]; then
             if ! sudo -n true 2>/dev/null; then
-              echo "::error::${RUNNER_NAME:-this runner} lacks ${missing[*]} and passwordless sudo to install them; windows-cross-lint needs a runner from route's cloud map (never a self-hosted slot)."
+              echo "::error::${RUNNER_NAME:-this runner} lacks ${missing[*]} and passwordless sudo to install them; roll out the runner image with MinGW-w64 and libssl-dev baked."
               exit 1
             fi
             ./scripts/apt-retry.sh "${missing[@]}"
@@ -1029,11 +1078,13 @@ jobs:
           x86_64-w64-mingw32-gcc --version | head -n1
       - name: Resolve pinned Rust channel
         id: toolchain
+        if: steps.rust-changes.outputs.needed == 'true'
         shell: bash
         run: |
           channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16 (PR 187 env-passed inputs, PR 186 install retry)
+        if: steps.rust-changes.outputs.needed == 'true'
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: x86_64-pc-windows-gnu
@@ -1041,34 +1092,38 @@ jobs:
       # Retried crate download before the first build, as in `check`
       # (`cargo fetch` without --target covers the Windows-only crates too).
       - name: Fetch locked crates (retries crates.io network errors)
+        if: steps.rust-changes.outputs.needed == 'true'
         run: python3 -I -B scripts/fetch-locked-crates.py
       # Non-test production configuration first: --all-targets enables test
       # fixture features and skips their production arms (see the `build`
       # job's comment), so Clippy alone would miss those Windows errors.
       - name: Check (Windows GNU production configuration)
+        if: steps.rust-changes.outputs.needed == 'true'
         run: cargo check --workspace --target x86_64-pc-windows-gnu
       - name: Clippy (Windows GNU target)
+        if: steps.rust-changes.outputs.needed == 'true'
         run: cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
-  # macOS cross lint, pull requests only: the production check and
+  # macOS cross lint, pull requests and merge queue: the production check and
   # target-gated Clippy for aarch64-apple-darwin on a Linux runner, so a
   # macOS-only lint error (clippy::unused_async on a fn whose only await is
   # `#[cfg(target_os = "linux")]`, an import only cfg(macos) code uses) fails
-  # the PR instead of ejecting it from the merge queue (intentd#3002,
-  # merge-group run 41750279308). check/clippy never link, but the -sys build
-  # scripts compile C for the target, which would need the macOS SDK;
-  # scripts/macos-lint-cc.sh stands in for the target C compiler (empty
-  # objects, host preprocessing; see its header). The native
-  # `Clippy (target-gated code)` step in the queue's macOS `build` leg stays
-  # the final authority, so the queue does not repeat this job. Local
-  # equivalent: `make check-macos` from the monorepo root. Same `if` as
-  # `check` minus merge_group: same-repo PRs (route success), skipped on
-  # release-metadata PRs. Runs on route's 8-core cloud Linux runner like
-  # `windows-cross-lint` (the apt fallback needs sudo).
+  # the PR and the merge queue without spending paid macOS runner minutes
+  # (intentd#3002, merge-group run 41750279308). check/clippy never link, but
+  # the -sys build scripts compile C for the target, which would need the
+  # macOS SDK; scripts/macos-lint-cc.sh stands in for the target C compiler
+  # (empty objects, host preprocessing; see its header). The queue's native
+  # macOS `build` job still compiles and links the runtime proofs against the
+  # real macOS SDK (and `macos-preflight.yml` remains available via `ci:macos`
+  # for native C/-sys checks). Local equivalent: `make check-macos` from the
+  # monorepo root. Same `if` as `windows-cross-lint`: same-repo PRs and the
+  # merge queue (route success), skipped on release-metadata PRs. Runs on an
+  # 8-core self-hosted `intent-cache` slot from route's `slots` map, bursting
+  # to WarpBuild 8x when the heavy pool is full.
   macos-cross-lint:
-    if: ${{ !cancelled() && needs.route.result == 'success' && github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true' }}
+    if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
     needs: [route, release-fast-path]
     name: macOS cross lint (aarch64-apple-darwin)
-    runs-on: ${{ fromJSON(needs.route.outputs.cloud || '{}')['gh-linux-8x'] || fromJSON('["warp-ubuntu-2404-x64-8x"]') }}
+    runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')['macos-cross-lint'] || fromJSON('["warp-ubuntu-2404-x64-8x"]') }}
     # A cold compile (sccache miss, lockfile bump) on 8 cores builds the
     # workspace twice for a new target, as in `windows-cross-lint`.
     timeout-minutes: 40
@@ -1083,11 +1138,47 @@ jobs:
       # macOS SDK. Only whisper-rs-sys and whisper-rs read DOCS_RS.
       DOCS_RS: 1
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: Check for Rust workspace changes
+        id: rust-changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! [[ "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$(git rev-parse -q --verify 'HEAD^2' || true)" != "$PR_HEAD_SHA" ]; then
+            echo "Checkout is not the PR synthetic merge commit; running lint (fail-safe)."
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(mktemp)
+          trap 'rm -f "$changed"' EXIT
+          if ! git diff --name-only -z --no-renames HEAD^1 HEAD > "$changed"; then
+            echo "git diff failed; running lint (fail-safe)."
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          match_status=0
+          grep -z -E '^(crates/|vendor/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/|\.github/workflows/ci\.yml$|scripts/(fetch-locked-crates|setup-sccache|ensure-cmake)\.py$|scripts/(apt-retry|macos-lint-cc)\.sh$)' "$changed" >/dev/null || match_status=$?
+          if [ "$match_status" -eq 1 ]; then
+            echo "No Rust workspace inputs changed on this PR; skipping macOS cross lint."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-python@v6
+        if: steps.rust-changes.outputs.needed == 'true'
         with:
           python-version: '3.11'
-      - uses: actions/checkout@v7
       - name: Configure the self-hosted compiler cache
+        if: steps.rust-changes.outputs.needed == 'true'
         shell: bash
         env:
           INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
@@ -1095,14 +1186,17 @@ jobs:
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
       - name: Ensure CMake (whisper.cpp build)
+        if: steps.rust-changes.outputs.needed == 'true'
         run: python3 scripts/ensure-cmake.py
       # The host build scripts need OpenSSL headers (as in `check`); the
       # stub compiler needs the host cc, and openssl-src's build perl and make.
+      # The intent-cache image preinstalls all of them.
       - name: Install libssl-dev if missing
+        if: steps.rust-changes.outputs.needed == 'true'
         run: |
           if ! pkg-config --exists openssl; then
             if ! sudo -n true 2>/dev/null; then
-              echo "::error::${RUNNER_NAME:-this runner} lacks libssl-dev and passwordless sudo to install it; macos-cross-lint needs a runner from route's cloud map (never a self-hosted slot)."
+              echo "::error::${RUNNER_NAME:-this runner} lacks libssl-dev and passwordless sudo to install it; roll out the runner image with libssl-dev baked."
               exit 1
             fi
             ./scripts/apt-retry.sh libssl-dev
@@ -1110,11 +1204,13 @@ jobs:
           for tool in cc ar perl make; do command -v "$tool" >/dev/null || { echo "::error::$tool not found"; exit 1; }; done
       - name: Resolve pinned Rust channel
         id: toolchain
+        if: steps.rust-changes.outputs.needed == 'true'
         shell: bash
         run: |
           channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16 (PR 187 env-passed inputs, PR 186 install retry)
+        if: steps.rust-changes.outputs.needed == 'true'
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: aarch64-apple-darwin
@@ -1122,13 +1218,15 @@ jobs:
       # Download every locked crate once, retrying crates.io blips with
       # backoff, before the first build (see the workflow env comment).
       - name: Fetch locked crates (retries crates.io network errors)
+        if: steps.rust-changes.outputs.needed == 'true'
         run: python3 -I -B scripts/fetch-locked-crates.py
-      # Production configuration first, as in the native `build` leg:
-      # --all-targets enables test fixture features and skips their
-      # production arms.
+      # Production configuration first: --all-targets enables test fixture
+      # features and skips their production arms.
       - name: Check (macOS production configuration)
+        if: steps.rust-changes.outputs.needed == 'true'
         run: cargo check --workspace --target aarch64-apple-darwin
       - name: Clippy (macOS target)
+        if: steps.rust-changes.outputs.needed == 'true'
         run: cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
   # Release metadata classification (intent-hq/monorepo#1374): retain the
   # audited diff-shape output and fail-safe script behavior. Native builds
@@ -1291,11 +1389,11 @@ jobs:
     # Explicit per-entry names keep check history stable across runner changes.
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    # One macOS job carries every queue proof (check, Clippy, tunnel, Codex
-    # diagnostics, capability fixture, daemon lifecycle) so the paid runner sets up
-    # and compiles once per entry instead of three times. A cold run spent
-    # ~37 minutes before the Services tests started, so the combined budget is
-    # 90 minutes; warm entries take ~20.
+    # One macOS job carries every queue runtime proof (tunnel, Codex
+    # diagnostics, capability fixture, daemon lifecycle) so the paid runner
+    # sets up and compiles once per entry instead of three times. Production
+    # check and target-gated Clippy run on Linux in `macos-cross-lint`. A cold
+    # run can spend ~30 minutes before tests start, so keep 90 minutes.
     timeout-minutes: 90
     # Keeps native Clippy/tests free of debuginfo/incremental artifacts
     # (cheaper compile, smaller shared cache). Safe job-wide: the release
@@ -1344,40 +1442,11 @@ jobs:
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: ${{ matrix.target }}
-          # clippy is needed by the target-gated lint step below.
-          components: clippy
-      # Ephemeral GitHub-hosted runners have no persistent target dir, so
-      # use the GH cache there instead (mirrors the `check` job's
-      # burst-runner caching; pure overhead on the self-hosted runners).
-      # Keep the production configuration check separate from all-target
-      # Clippy: intentd's dev-dependency enables repository-test-fixtures in
-      # intent-services under --all-targets, excluding feature-off production
-      # arms. Native --lib tests use cfg(test), so they cannot replace this
-      # non-test check either. Release builds stay push-only; the final check
-      # warms their persistent target dir for the next queue run.
-      - name: Check (native production configuration)
-        if: needs.release-fast-path.outputs.fast_path != 'true' && github.event_name == 'merge_group'
-        run: cargo check --workspace --target ${{ matrix.target }}
-      # Clippy over target-gated code (intent-hq/monorepo#3285): the `check`
-      # job lints on Linux, where `#[cfg(target_os = "macos")]` code is never
-      # compiled, so warnings in target-only code (including outer
-      # `#[allow]`s that only expand there and trip
-      # `clippy::allow_attributes`) land silently and break `make check` on
-      # every macOS dev box. Linting here (same invocation as the check job)
-      # closes the gap. It runs on merge-queue runs, not on push: the queue
-      # tests the actual merged tree, and main's push run builds a tree the
-      # queue already linted. PRs get the same lint earlier from
-      # `macos-cross-lint`, a Linux cross-target run whose stub C compiler
-      # (scripts/macos-lint-cc.sh) satisfies the build scripts without the
-      # macOS SDK; this native step stays the final authority (real SDK
-      # headers, real compiler) and shares this job's warm target dir.
-      # (The Windows equivalent is `windows-cross-lint` on PRs and in the
-      # queue, because the Windows GNU target needs only MinGW-w64.) release-fast-path's
-      # `fast_path` output is pull_request-only, so it is empty on merge_group
-      # and the `!= 'true'` guard lets the step run there.
-      - name: Clippy (target-gated code)
-        if: needs.release-fast-path.outputs.fast_path != 'true' && github.event_name == 'merge_group'
-        run: cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+      # macOS production check and target-gated Clippy run on Linux in
+      # `macos-cross-lint` on PRs and in the merge queue (saving ~7.4 paid
+      # macOS minutes per queue entry). This native job runs the macOS runtime
+      # proofs (compiling and linking against the real macOS SDK) in the queue
+      # and the release build on push.
       # Exercise the deterministic deadline oracle and real TLS controls on
       # macOS; listen backlog saturation cannot guarantee a pending connect.
       - name: Tunnel deadline and TLS controls (macOS runtime)
@@ -1522,9 +1591,8 @@ jobs:
           fi
       # The macOS daemon lifecycle proof (the Linux leg stays in the
       # `daemon-lifecycle` job; Windows runs post-merge in `windows`). It reuses
-      # this job's target dir through CARGO_BUILD_TARGET; the workspace-wide
-      # `Clippy (target-gated code)` above already lints intentd and
-      # intentd-sitter for this target.
+      # this job's target dir through CARGO_BUILD_TARGET; `macos-cross-lint`
+      # lints intentd and intentd-sitter for this target in parallel on Linux.
       - name: Native lifecycle runtime proof (macOS)
         if: needs.release-fast-path.outputs.fast_path != 'true' && github.event_name == 'merge_group' && runner.os == 'macOS'
         shell: bash
@@ -2000,14 +2068,16 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
   # Focused coverage of the diff's changed tests, required on same-repo PRs
-  # and in the queue (against the merged tree), retaining the callback fixture
-  # composition proof and its evidence alongside the full queue-only
-  # instrumented suites. A selection can legitimately be empty (no Rust
-  # changes), so a green run does not by itself mean tests executed.
+  # (retaining the callback fixture composition proof and its evidence). The
+  # merge queue runs `coverage-all` (the entire workspace plus callback
+  # fixture under llvm-cov), so repeating `coverage-changed` there would only
+  # duplicate a subset on a paid burst runner. A PR selection can legitimately
+  # be empty (no Rust changes), so a green run does not by itself mean tests
+  # executed.
   coverage-changed:
     # Skipped on release-metadata PRs for the same reason as `check`.
     needs: [route, release-fast-path]
-    if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
+    if: ${{ !cancelled() && needs.route.result == 'success' && github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true' }}
     runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')['coverage-changed'] || fromJSON('["warp-ubuntu-2404-x64-16x"]') }}
     # A multi-crate selection compiles and runs each scope sequentially.
     # Shared-runner coverage can exceed 30 minutes while still making progress;
@@ -3198,12 +3268,12 @@ jobs:
               require check "${{ needs.check.result }}"
               require gitlab-fixtures "${{ needs.gitlab-fixtures.result }}"
               require windows-cross-lint "${{ needs.windows-cross-lint.result }}"
-              optional macos-cross-lint "${{ needs.macos-cross-lint.result }}"
+              require macos-cross-lint "${{ needs.macos-cross-lint.result }}"
               require build "${{ needs.build.result }}"
               optional windows "${{ needs.windows.result }}"
               require coverage-e2e "${{ needs.coverage-e2e.result }}"
               require coverage-all "${{ needs.coverage-all.result }}"
-              require coverage-changed "${{ needs.coverage-changed.result }}"
+              optional coverage-changed "${{ needs.coverage-changed.result }}"
               optional pr-title "${{ needs.pr-title.result }}"
               optional docs-pr-scope "${{ needs.docs-pr-scope.result }}"
               optional conflict-markers "${{ needs.conflict-markers.result }}"
