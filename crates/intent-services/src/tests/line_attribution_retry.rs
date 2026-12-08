@@ -349,3 +349,50 @@ async fn idle_debounce_flushes_promptly_on_shutdown() {
         "expected workspace:activityChanged(idle), got {events:?}"
     );
 }
+
+#[intent_test_macros::daemon_test]
+async fn stuck_store_write_still_runs_later_shutdown_steps_within_budget_and_aborts_task() {
+    let (_tmp, services, _bus, _ws, _other_ws, _id) = setup().await;
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (held, mut dropped_rx) = tokio::sync::oneshot::channel::<()>();
+    let stuck = services
+        .spawn_store_task_for_test(async move {
+            let _held = held;
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        })
+        .expect("store_tasks open before shutdown");
+    started_rx.await.unwrap();
+
+    // fixed-deadline: allow — verifying bounded per-step shutdown under a stuck write
+    let report = tokio::time::timeout(
+        Duration::from_millis(800),
+        services.shutdown_store_writers_with_budget(Duration::from_millis(200)),
+    )
+    .await
+    .expect("budgeted store-writer shutdown must finish within its budget");
+
+    assert_eq!(report.timed_out_steps, vec!["store_tasks"]);
+    assert_eq!(report.aborted_tasks, 1);
+    assert!(
+        matches!(
+            dropped_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ),
+        "stuck store_tasks future must be aborted and dropped before shutdown returns"
+    );
+    assert!(stuck.await.unwrap_err().is_cancelled());
+    assert!(services.store_tasks_closed(), "store_tasks closed");
+    assert!(
+        services.secret_mutations_closed(),
+        "secrets.shutdown_mutations must still run after store_tasks times out"
+    );
+    assert!(
+        services.terminal_tasks_closed(),
+        "terminal_tasks.drain_finite must still run after store_tasks times out"
+    );
+    assert!(
+        services.group_persistence_closed(),
+        "shutdown_group_persistence must still run after store_tasks times out"
+    );
+}

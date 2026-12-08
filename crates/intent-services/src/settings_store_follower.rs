@@ -129,12 +129,32 @@ impl StoreSettingsFollower {
         self.task.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    /// Stop following and wait for the task to end.
+    /// Stop following and wait for the task to end. Cancel-safe: if dropped
+    /// mid-await, the join handle stays in place for a later shutdown/abort.
     pub async fn shutdown(&mut self) {
         let _ = self.stop.send(true);
-        if let Some(task) = self.task.take() {
+        if let Some(task) = self.task.as_mut() {
             let _ = task.await;
         }
+        self.task = None;
+    }
+
+    /// Stop following within `budget`. On timeout, aborts and joins the
+    /// follower task so it does not outlive the stop. Returns `true` if it
+    /// timed out and was aborted.
+    pub async fn shutdown_with_budget(&mut self, budget: Duration) -> bool {
+        let _ = self.stop.send(true);
+        let Some(task) = self.task.as_mut() else {
+            return false;
+        };
+        if tokio::time::timeout(budget, &mut *task).await.is_ok() {
+            self.task = None;
+            return false;
+        }
+        task.abort();
+        let _ = (&mut *task).await;
+        self.task = None;
+        true
     }
 }
 

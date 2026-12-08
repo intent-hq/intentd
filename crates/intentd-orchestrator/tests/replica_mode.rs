@@ -514,3 +514,60 @@ async fn a_replica_adopts_settings_without_the_owner_hooks() {
     served.shutdown().await;
     owner.fence().fire("test: done");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replica_shutdown_with_stuck_write_runs_all_later_steps_and_aborts_task() {
+    let Some(pool) = pool().await else { return };
+    let run = run_id();
+    let tenant = format!("t-replica-stuck-write-{run}");
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner_store, _owner_lease) =
+        claim_as(&pool, &tenant, &format!("owner-{run}"), LONG_TTL).await;
+    let served = replica(&pool, &tenant, dir.path(), &format!("replica-{run}")).await;
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (held, mut dropped_rx) = tokio::sync::oneshot::channel::<()>();
+    let stuck = served
+        .services()
+        .spawn_store_task_for_test(async move {
+            let _held = held;
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        })
+        .expect("store_tasks open before shutdown");
+    started_rx.await.unwrap();
+
+    // fixed-deadline: allow — verifying bounded per-step replica shutdown
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        served.shutdown_with_budget(Duration::from_millis(400)),
+    )
+    .await
+    .expect("replica shutdown must complete within budget even when a write never finishes");
+
+    assert!(
+        !served.settings_follower_running(),
+        "settings follower stopped"
+    );
+    assert!(
+        matches!(
+            dropped_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ),
+        "stuck store_tasks future must be aborted and dropped before shutdown returns"
+    );
+    assert!(stuck.await.unwrap_err().is_cancelled());
+    assert!(served.services().store_tasks_closed(), "store_tasks closed");
+    assert!(
+        served.services().secret_mutations_closed(),
+        "secrets.shutdown_mutations must still run after store_tasks times out"
+    );
+    assert!(
+        served.services().terminal_tasks_closed(),
+        "terminal_tasks.drain_finite must still run after store_tasks times out"
+    );
+    assert!(
+        served.services().group_persistence_closed(),
+        "shutdown_group_persistence must still run after store_tasks times out"
+    );
+}

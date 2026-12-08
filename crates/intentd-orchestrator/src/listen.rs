@@ -548,10 +548,20 @@ struct Running {
     reverse: Arc<PrimaryReverseRegistry>,
 }
 
+/// Guarantees [`ListenersStop::stopped`] resolves even if the teardown task
+/// unwinds.
+struct NotifyStopped(Arc<tokio::sync::watch::Sender<bool>>);
+
+impl Drop for NotifyStopped {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
 impl ListenersStop {
-    /// Stop accepting on both listeners and close their connections.
-    /// Idempotent: a later call waits until the first one is done.
-    pub async fn stop(&self) {
+    /// Start stopping both listeners without waiting. Idempotent: only the
+    /// first call spawns the teardown task.
+    pub fn begin_stop(&self) {
         let running = self
             .running
             .lock()
@@ -563,16 +573,27 @@ impl ListenersStop {
             reverse,
         }) = running
         else {
-            self.stopped().await;
             return;
         };
-        ws.stop().await;
-        drop(ws);
-        let _ = stop_socket.send(());
-        if let Err(error) = reverse.shutdown_publisher().await {
-            tracing::warn!(%error, "the client-event publisher did not stop cleanly");
-        }
-        self.stopped.send_replace(true);
+        let stopped = self.stopped.clone();
+        tokio::spawn(async move {
+            let _notify = NotifyStopped(stopped);
+            ws.stop().await;
+            drop(ws);
+            let _ = stop_socket.send(());
+            if let Err(error) = reverse.shutdown_publisher().await {
+                tracing::warn!(%error, "the client-event publisher did not stop cleanly");
+            }
+        });
+    }
+
+    /// Stop accepting on both listeners and close their connections.
+    /// Idempotent and cancel-safe: the first call spawns the teardown so
+    /// dropping a caller's future mid-wait cannot abort teardown or leave
+    /// [`Self::stopped`] unresolved.
+    pub async fn stop(&self) {
+        self.begin_stop();
+        self.stopped().await;
     }
 
     /// Wait until [`Self::stop`] ran. Cancel-safe.

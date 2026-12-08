@@ -1,12 +1,70 @@
 //! Shutdown ownership for automatic agent deliveries. Durable watches, hooks,
 //! and queued messages stay in the store for the next daemon.
 
-use std::{future::Future, sync::Mutex};
+use std::{collections::VecDeque, future::Future, sync::Mutex, time::Duration};
 
 use tokio::{
     sync::oneshot,
     task::{AbortHandle, JoinHandle},
 };
+
+/// Per-step budget allocator carved out of an overall shutdown deadline.
+///
+/// Each step gets at most a fraction of the total budget while reserving a
+/// minimum slice for every remaining step so one stuck step never starves
+/// later steps or pushes the sequence past `deadline`.
+#[derive(Debug, Clone, Copy)]
+pub struct ShutdownStepBudget {
+    deadline: tokio::time::Instant,
+    cap: Duration,
+}
+
+impl ShutdownStepBudget {
+    /// Allocate budgets for `total_steps` sequential steps inside `total`.
+    #[must_use]
+    pub fn new(total: Duration, total_steps: usize) -> Self {
+        let count = u32::try_from(total_steps.max(1)).unwrap_or(u32::MAX);
+        let cap = (total / 4).max(total / count);
+        Self {
+            deadline: tokio::time::Instant::now() + total,
+            cap,
+        }
+    }
+
+    /// Time left until the overall deadline.
+    #[must_use]
+    pub fn remaining(&self) -> Duration {
+        self.deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+    }
+
+    /// Budget for the next step when `remaining_steps` steps (including this
+    /// one) remain.
+    #[must_use]
+    pub fn next_step(&self, remaining_steps: usize) -> Duration {
+        let remaining = self.remaining();
+        if remaining.is_zero() {
+            return Duration::ZERO;
+        }
+        let count = u32::try_from(remaining_steps.max(1)).unwrap_or(u32::MAX);
+        let equal_share = remaining / count;
+        let floor = equal_share.min(self.cap / 4);
+        let reserve = floor.saturating_mul(count - 1);
+        remaining
+            .saturating_sub(reserve)
+            .min(self.cap)
+            .max(equal_share)
+    }
+}
+
+/// Outcome of [`crate::Services::shutdown_store_writers_with_budget`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StoreWritersShutdownReport {
+    /// Steps that hit their per-step budget and had stuck work aborted/skipped.
+    pub timed_out_steps: Vec<&'static str>,
+    /// Total background tasks aborted across timed-out steps.
+    pub aborted_tasks: usize,
+}
 
 #[derive(Default)]
 pub struct DeliveryTasks(
@@ -27,6 +85,36 @@ struct DeliveryTask {
     abort: AbortHandle,
     finished: oneshot::Receiver<()>,
     finish_on_shutdown: bool,
+}
+
+/// Restores unfinished tasks (and clears `draining` when draining finitely) if
+/// an awaiting drainer is cancelled mid-loop.
+struct RestoreTasksGuard<'a> {
+    owner: &'a DeliveryTasks,
+    remaining: VecDeque<DeliveryTask>,
+    clear_draining: bool,
+}
+
+impl Drop for RestoreTasksGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .owner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.clear_draining {
+            state.draining.clear();
+        }
+        if !self.remaining.is_empty() {
+            let mut restored: Vec<DeliveryTask> = self
+                .remaining
+                .drain(..)
+                .filter(|task| !task.abort.is_finished())
+                .collect();
+            restored.append(&mut state.tasks);
+            state.tasks = restored;
+        }
+    }
 }
 
 impl DeliveryTasks {
@@ -114,6 +202,9 @@ impl DeliveryTasks {
     /// stopped. Parents may still register children until the final empty check
     /// closes registration under the same lock. Never use this for schedulers
     /// or tasks that await `closed()`; automatic-delivery shutdown is separate.
+    ///
+    /// Cancel-safe: if dropped mid-drain, unfinished tasks are restored to the
+    /// queue and `draining` is cleared so a subsequent drain or abort sees them.
     pub(crate) async fn drain_finite(&self) {
         let is_owned = {
             let state = self.0.lock().unwrap();
@@ -150,11 +241,32 @@ impl DeliveryTasks {
                 state.draining = tasks.iter().map(|task| task.abort.id()).collect();
                 tasks
             };
-            for task in tasks {
-                let _ = task.finished.await;
+            let mut guard = RestoreTasksGuard {
+                owner: self,
+                remaining: tasks.into(),
+                clear_draining: true,
+            };
+            while let Some(task) = guard.remaining.front_mut() {
+                let _ = (&mut task.finished).await;
+                guard.remaining.pop_front();
             }
-            self.0.lock().unwrap().draining.clear();
+            drop(guard);
         }
+    }
+
+    /// Drain finite tasks for at most `budget`. On timeout, closes admission,
+    /// aborts every remaining task (including `finish_on_shutdown` tasks), and
+    /// awaits their cancellation so no task outlives the call. Returns the
+    /// number of tasks aborted.
+    pub(crate) async fn drain_finite_with_budget(&self, budget: Duration) -> usize {
+        if tokio::time::timeout(budget, self.drain_finite())
+            .await
+            .is_ok()
+        {
+            return 0;
+        }
+        let _drainer = self.3.lock().await;
+        self.abort_remaining().await
     }
 
     /// Close synchronously so recovery can be persisted before any joins.
@@ -195,9 +307,64 @@ impl DeliveryTasks {
                 task.abort.abort();
             }
         }
-        for task in tasks {
-            let _ = task.finished.await;
+        let mut guard = RestoreTasksGuard {
+            owner: self,
+            remaining: tasks.into(),
+            clear_draining: false,
+        };
+        while let Some(task) = guard.remaining.front_mut() {
+            let _ = (&mut task.finished).await;
+            guard.remaining.pop_front();
         }
+        drop(guard);
+    }
+
+    /// Shut down for at most `budget`. On timeout, aborts any remaining
+    /// `finish_on_shutdown` tasks and awaits their cancellation. Returns the
+    /// number of tasks aborted.
+    pub(crate) async fn shutdown_with_budget(&self, budget: Duration) -> usize {
+        if tokio::time::timeout(budget, self.shutdown()).await.is_ok() {
+            return 0;
+        }
+        self.abort_remaining().await
+    }
+
+    /// Close admission, abort every remaining task (except the caller, if
+    /// tracked), and await their cancellation so no task outlives the call.
+    async fn abort_remaining(&self) -> usize {
+        let tasks = {
+            let mut state = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.closed = true;
+            self.2.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.1.notify_waiters();
+            let current = tokio::task::try_id();
+            let (callers, others): (Vec<_>, Vec<_>) = std::mem::take(&mut state.tasks)
+                .into_iter()
+                .partition(|task| Some(task.abort.id()) == current);
+            state.tasks = callers;
+            others
+        };
+        let mut aborted = 0;
+        for task in &tasks {
+            if !task.abort.is_finished() {
+                aborted += 1;
+                task.abort.abort();
+            }
+        }
+        let mut guard = RestoreTasksGuard {
+            owner: self,
+            remaining: tasks.into(),
+            clear_draining: false,
+        };
+        while let Some(task) = guard.remaining.front_mut() {
+            let _ = (&mut task.finished).await;
+            guard.remaining.pop_front();
+        }
+        drop(guard);
+        aborted
     }
 }
 
@@ -410,5 +577,105 @@ mod tests {
         assert!(tasks
             .spawn(async { panic!("closed delivery ran") })
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn drain_finite_is_cancel_safe() {
+        let tasks = DeliveryTasks::default();
+        let (release, wait) = oneshot::channel::<()>();
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        tasks
+            .spawn_draining(async move {
+                let _ = started_tx.send(());
+                let _ = wait.await;
+                let _ = done_tx.send(());
+            })
+            .unwrap();
+        started_rx.await.unwrap();
+        // Cancel drain_finite mid-await; it must not poison state or drop the task.
+        // fixed-deadline: allow — intentional cancellation of an in-flight drain
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), tasks.drain_finite())
+                .await
+                .is_err()
+        );
+        assert!(!tasks.is_closed());
+        release.send(()).unwrap();
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
+            tasks.drain_finite(),
+        )
+        .await
+        .expect("second drain_finite completes after prior cancellation");
+        assert!(tasks.is_closed());
+        assert!(done_rx.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn drain_finite_with_budget_aborts_stuck_task_and_closes_admission() {
+        let tasks = DeliveryTasks::default();
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (held, mut dropped_rx) = oneshot::channel::<()>();
+        let handle = tasks
+            .spawn_draining(async move {
+                let _held = held;
+                let _ = started_tx.send(());
+                std::future::pending::<()>().await;
+            })
+            .unwrap();
+        started_rx.await.unwrap();
+
+        // fixed-deadline: allow — intentional short budget to trigger abort
+        let aborted = tasks
+            .drain_finite_with_budget(Duration::from_millis(25))
+            .await;
+        assert_eq!(aborted, 1);
+        assert!(tasks.is_closed());
+        assert!(
+            matches!(
+                dropped_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ),
+            "stuck task must already be dropped before drain_finite_with_budget returns"
+        );
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert!(tasks.spawn_draining(async {}).is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_is_cancel_safe_and_budgeted_aborts_stuck_draining_task() {
+        let tasks = DeliveryTasks::default();
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (held, mut dropped_rx) = oneshot::channel::<()>();
+        let handle = tasks
+            .spawn_draining(async move {
+                let _held = held;
+                let _ = started_tx.send(());
+                std::future::pending::<()>().await;
+            })
+            .unwrap();
+        started_rx.await.unwrap();
+
+        // Cancel shutdown mid-await; the draining task must remain tracked.
+        // fixed-deadline: allow — intentional cancellation of an in-flight shutdown
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), tasks.shutdown())
+                .await
+                .is_err()
+        );
+        // Budgeted shutdown now aborts and joins the restored task.
+        // fixed-deadline: allow — intentional short budget to trigger abort
+        let aborted = tasks.shutdown_with_budget(Duration::from_millis(25)).await;
+        assert_eq!(aborted, 1);
+        assert!(tasks.is_closed());
+        assert!(
+            matches!(
+                dropped_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ),
+            "stuck task must be dropped before shutdown_with_budget returns"
+        );
+        assert!(handle.await.unwrap_err().is_cancelled());
     }
 }

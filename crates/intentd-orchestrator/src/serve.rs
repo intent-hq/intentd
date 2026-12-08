@@ -80,9 +80,23 @@ struct SettingsFollowerSlot(Arc<tokio::sync::Mutex<Option<StoreSettingsFollower>
 impl SettingsFollowerSlot {
     async fn stop(&self) {
         let mut slot = self.0.lock().await;
-        if let Some(mut follower) = slot.take() {
+        if let Some(follower) = slot.as_mut() {
             follower.shutdown().await;
         }
+        *slot = None;
+    }
+
+    async fn stop_with_budget(&self, budget: Duration) -> bool {
+        let Ok(mut slot) = tokio::time::timeout(budget, self.0.lock()).await else {
+            return true;
+        };
+        let timed_out = if let Some(follower) = slot.as_mut() {
+            follower.shutdown_with_budget(budget).await
+        } else {
+            false
+        };
+        *slot = None;
+        timed_out
     }
 
     fn running(&self) -> bool {
@@ -1220,11 +1234,28 @@ impl ServedReplica {
         Ok(listeners)
     }
 
-    /// Stop the replica: stop its client listeners and close their
-    /// connections, stop its settings follower and lease watcher, end its
-    /// PTYs and host commands, then drain its store writers. There is no
-    /// lease to release.
+    /// Default overall budget for [`Self::shutdown`]: leaves a small margin
+    /// inside the orchestrator's 2 s `REPLICA_STOP_BUDGET` so per-step
+    /// timeouts still finish every step and log completion before the outer
+    /// safety timeout.
+    pub const DEFAULT_SHUTDOWN_BUDGET: Duration = Duration::from_millis(1800);
+
+    /// Stop the replica within [`Self::DEFAULT_SHUTDOWN_BUDGET`]: stop its
+    /// client listeners and close their connections, stop its settings
+    /// follower and lease watcher, end its PTYs and host commands, then drain
+    /// its store writers. Each step gets its own budget; a stuck step is
+    /// logged and aborted without skipping later steps. There is no lease to
+    /// release.
     pub fn shutdown(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.shutdown_with_budget(Self::DEFAULT_SHUTDOWN_BUDGET)
+    }
+
+    /// [`Self::shutdown`] with an explicit overall `total_budget` split across
+    /// every step so no single stuck step can skip later steps.
+    pub fn shutdown_with_budget(
+        &self,
+        total_budget: Duration,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
         #[cfg(unix)]
         let listeners: Vec<_> = self
             .listeners
@@ -1238,17 +1269,78 @@ impl ServedReplica {
         let follower = self.settings_follower.clone();
         let watcher = self.watcher.clone();
         async move {
+            let budget = intent_services::ShutdownStepBudget::new(total_budget, 5);
             // No new client once the drain starts.
             #[cfg(unix)]
-            for stop in listeners {
-                stop.stop().await;
+            if !listeners.is_empty() {
+                for stop in &listeners {
+                    stop.begin_stop();
+                }
+                let step_budget = budget.next_step(5);
+                if tokio::time::timeout(step_budget, async {
+                    for stop in &listeners {
+                        stop.stopped().await;
+                    }
+                })
+                .await
+                .is_err()
+                {
+                    tracing::warn!(
+                        tenant,
+                        step = "listeners",
+                        budget_ms = step_budget.as_millis(),
+                        "replica shutdown step timed out; continuing"
+                    );
+                }
             }
             let closed = connections.close_all();
-            follower.stop().await;
+            let step_budget = budget.next_step(4);
+            if follower.stop_with_budget(step_budget).await {
+                tracing::warn!(
+                    tenant,
+                    step = "settings_follower",
+                    budget_ms = step_budget.as_millis(),
+                    "replica shutdown step timed out; aborted follower and continuing"
+                );
+            }
             watcher.abort();
-            services.shutdown_pty_sessions().await;
-            services.host_exec_runtime().shutdown().await;
-            services.shutdown_store_writers().await;
+            let step_budget = budget.next_step(3);
+            if tokio::time::timeout(step_budget, services.shutdown_pty_sessions())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    tenant,
+                    step = "pty_sessions",
+                    budget_ms = step_budget.as_millis(),
+                    "replica shutdown step timed out; continuing"
+                );
+            }
+            let step_budget = budget.next_step(2);
+            if tokio::time::timeout(step_budget, services.host_exec_runtime().shutdown())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    tenant,
+                    step = "host_exec_runtime",
+                    budget_ms = step_budget.as_millis(),
+                    "replica shutdown step timed out; continuing"
+                );
+            }
+            let writers_budget = budget.remaining();
+            let writers = services
+                .shutdown_store_writers_with_budget(writers_budget)
+                .await;
+            if !writers.timed_out_steps.is_empty() {
+                tracing::warn!(
+                    tenant,
+                    timed_out_steps = ?writers.timed_out_steps,
+                    aborted_tasks = writers.aborted_tasks,
+                    budget_ms = writers_budget.as_millis(),
+                    "replica store-writer shutdown aborted stuck steps"
+                );
+            }
             tracing::info!(tenant, closed, "stopped serving the tenant as a replica");
         }
     }
