@@ -27626,11 +27626,11 @@ impl WorkspaceApi for Services {
                     )
                     .await
                     {
-                        Ok(new_rev) => {
+                        Ok(_) => {
+                            let committed = tx.get_note().await?;
                             tx.commit().await?;
-                            note.rev = new_rev;
                             reanchor_plan = Some(plan);
-                            break note;
+                            break committed;
                         }
                         Err(e)
                             if retry_metadata_conflict(
@@ -27675,10 +27675,10 @@ impl WorkspaceApi for Services {
                         .update_note_metadata_versioned(&note, caller_expected_version)
                         .await
                     {
-                        Ok(new_rev) => {
+                        Ok(_) => {
+                            let committed = tx.get_note().await?;
                             tx.commit().await?;
-                            note.rev = new_rev;
-                            break note;
+                            break committed;
                         }
                         Err(e)
                             if retry_metadata_conflict(
@@ -28249,10 +28249,10 @@ impl WorkspaceApi for Services {
                     .update_note_metadata_versioned(&note, expected_version)
                     .await
                 {
-                    Ok(new_rev) => {
+                    Ok(_) => {
+                        let committed = fetch_note_peer_in_tx(&mut tx, &note_id).await?;
                         tx.commit().await?;
-                        note.rev = new_rev;
-                        break note;
+                        break committed;
                     }
                     Err(e)
                         if retry_metadata_conflict(
