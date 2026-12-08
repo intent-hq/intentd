@@ -844,3 +844,202 @@ async fn racing_user_send_queues_behind_wake_turn_over_wss() {
         "transcript order wake({wake_idx}) < user({user_idx}) < racing({racing_idx}): {convo}"
     );
 }
+
+/// WAKE-4 (intent-hq/intent#11011): a `ws.app.question.ask` call executed
+/// during an implicit harness-wake turn (e.g. after a background Bash task
+/// completes) must drain at the end of THAT wake turn — persisting the
+/// trailing question resource block on the wake row, emitting `trailingBlocks`
+/// on the wake turn's `agent:stream:end`, and setting
+/// `pendingQuestionsMessageId` immediately — rather than staying queued in the
+/// turn-attachment registry and appearing one turn late under the next prompt
+/// reply.
+#[tokio::test]
+async fn harness_wake_question_ask_renders_on_wake_turn_not_next_turn_over_wss() {
+    let Some(script) = gate("WSS harness-wake question.ask E2E") else {
+        return;
+    };
+    let behavior = json!({
+        "response": "warmup done",
+        "rules": [
+            {
+                "ifPromptContains": "don't see your questions",
+                "response": "Here is the question in plain text."
+            },
+        ],
+    })
+    .to_string();
+    let mut setup = wake_setup(&script, &behavior).await;
+    let agent_id = setup.agent_id.clone();
+
+    let ask_code = format!(
+        "return await ws.app.question.ask({});",
+        json!({
+            "header": "Scenes",
+            "question": "What should the left button's day and evening scenes be?",
+            "options": [
+                { "label": "By time of day" },
+                { "label": "Cycle off -> day -> evening" },
+            ],
+        })
+    );
+    let tool_call = json!({
+        "name": "workspace_api",
+        "arguments": { "code": ask_code, "summary": "ask scenes question" },
+    });
+    let trigger = format!(
+        "@toolcall {tool_call}\nI have sent a clarifying question about the left button scenes.\n"
+    );
+    write_wake_trigger(&setup.trigger_file, &trigger);
+
+    let mut wake_message_id: Option<String> = None;
+    let mut wake_end_data: Option<Value> = None;
+    let mut saw_wake_idle = false;
+    for _ in 0..300 {
+        let frame = wss_event(&mut setup.sub, 30).await;
+        let event = &frame["params"]["event"];
+        if event["data"]["agentId"].as_str() != Some(agent_id.as_str()) {
+            continue;
+        }
+        match event["type"].as_str() {
+            Some("agent:stream:start") => {
+                assert_eq!(event["data"]["reason"], "harness-wake", "{frame}");
+                wake_message_id = event["data"]["messageId"].as_str().map(String::from);
+            }
+            Some("agent:stream:end") => {
+                wake_end_data = Some(event["data"].clone());
+            }
+            Some("agent:idle") => {
+                assert_eq!(event["data"]["reason"], "harness_wake_complete", "{frame}");
+                saw_wake_idle = true;
+            }
+            Some("agent:failed") => panic!("agent:failed during wake question turn: {frame}"),
+            _ => {}
+        }
+        if saw_wake_idle {
+            break;
+        }
+    }
+    let wake_message_id = wake_message_id.expect("wake stream:start messageId");
+    let wake_end = wake_end_data.expect("wake stream:end observed");
+    assert_eq!(
+        wake_end["messageId"].as_str(),
+        Some(wake_message_id.as_str()),
+        "wake stream:end carries wake messageId: {wake_end}"
+    );
+    let live_trailing = wake_end["trailingBlocks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("wake stream:end must carry trailingBlocks: {wake_end}"));
+    assert_eq!(
+        live_trailing.len(),
+        1,
+        "exactly one trailing question block on wake stream:end: {wake_end}"
+    );
+    assert_eq!(
+        live_trailing[0]["resource"]["mimeType"],
+        "application/vnd.intent.question+json"
+    );
+    assert_eq!(live_trailing[0]["resource"]["name"], "Scenes");
+
+    // The persisted wake row ends with the exact question block emitted live.
+    let convo = wss_rpc(
+        &mut setup.rpc,
+        30,
+        "agent.getConversation",
+        json!({ "workspaceId": setup.ws_id, "agentId": agent_id }),
+    )
+    .await;
+    let messages = convo["messages"].as_array().expect("messages array");
+    let wake_row = messages
+        .iter()
+        .find(|m| m["id"].as_str() == Some(wake_message_id.as_str()))
+        .unwrap_or_else(|| panic!("wake row persisted under {wake_message_id}: {convo}"));
+    let wake_blocks = wake_row["contentBlocks"]
+        .as_array()
+        .expect("wake contentBlocks");
+    let last_wake_block = wake_blocks.last().expect("non-empty wake blocks");
+    assert_eq!(
+        *last_wake_block, live_trailing[0],
+        "wake stream:end trailingBlocks must be byte-identical to persisted wake block"
+    );
+
+    // Session metadata records pendingQuestionsMessageId on the wake row.
+    let got_session = wss_rpc(
+        &mut setup.rpc,
+        31,
+        "agent.getSession",
+        json!({ "workspaceId": setup.ws_id, "agentId": agent_id }),
+    )
+    .await;
+    assert_eq!(
+        got_session["session"]["metadata"]["pendingQuestionsMessageId"].as_str(),
+        Some(wake_message_id.as_str()),
+        "pendingQuestionsMessageId must point to wake row: {got_session}"
+    );
+
+    // Follow-up plain user turn must NOT inherit a stale question block.
+    let sent = wss_rpc(
+        &mut setup.rpc,
+        32,
+        "agent.sendMessage",
+        json!({
+            "workspaceId": setup.ws_id,
+            "agentId": agent_id,
+            "content": "huh, i don't see your questions",
+        }),
+    )
+    .await;
+    assert_eq!(sent["success"], true, "follow-up send ok: {sent}");
+
+    let mut followup_end_data: Option<Value> = None;
+    let mut saw_followup_idle = false;
+    for _ in 0..300 {
+        let frame = wss_event(&mut setup.sub, 30).await;
+        let event = &frame["params"]["event"];
+        if event["data"]["agentId"].as_str() != Some(agent_id.as_str()) {
+            continue;
+        }
+        match event["type"].as_str() {
+            Some("agent:stream:end") => {
+                followup_end_data = Some(event["data"].clone());
+            }
+            Some("agent:idle") => {
+                assert_eq!(event["data"]["reason"], "stream_complete", "{frame}");
+                saw_followup_idle = true;
+            }
+            Some("agent:failed") => panic!("agent:failed during follow-up turn: {frame}"),
+            _ => {}
+        }
+        if saw_followup_idle {
+            break;
+        }
+    }
+    let followup_end = followup_end_data.expect("follow-up stream:end observed");
+    assert!(
+        followup_end.get("trailingBlocks").is_none(),
+        "follow-up turn must not inherit trailingBlocks from the wake turn: {followup_end}"
+    );
+    let followup_mid = followup_end["messageId"]
+        .as_str()
+        .expect("follow-up messageId");
+    let convo2 = wss_rpc(
+        &mut setup.rpc,
+        33,
+        "agent.getConversation",
+        json!({ "workspaceId": setup.ws_id, "agentId": agent_id }),
+    )
+    .await;
+    let followup_row = convo2["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .find(|m| m["id"].as_str() == Some(followup_mid))
+        .expect("follow-up assistant row persisted");
+    assert!(
+        !followup_row["contentBlocks"]
+            .as_array()
+            .expect("follow-up contentBlocks")
+            .iter()
+            .any(|b| b["resource"]["mimeType"] == "application/vnd.intent.question+json"),
+        "follow-up assistant row must not carry the wake turn's question block: {followup_row}"
+    );
+}

@@ -1933,7 +1933,7 @@ if (wakeTriggerFile) {
       clearInterval(poll);
     }
     log(`wake trigger fired: emitting ${lines.length} unsolicited chunk(s)`);
-    for (const line of lines) {
+    const emitLine = (line) => {
       const text = line === '<NEWLINE_ONLY>' ? '\n' : line;
       note('session/update', {
         sessionId: SESSION_ID,
@@ -1941,6 +1941,46 @@ if (wakeTriggerFile) {
           ? JSON.parse(line)
           : { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
       });
+    };
+    if (lines.some((line) => line.startsWith('@toolcall '))) {
+      (async () => {
+        for (const line of lines) {
+          if (line.startsWith('@toolcall ')) {
+            const toolCall = JSON.parse(line.slice('@toolcall '.length));
+            const toolCallId = `tc_wake_${Math.random().toString(36).slice(2, 11)}`;
+            note('session/update', {
+              sessionId: SESSION_ID,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId,
+                title: toolCall.name,
+                name: toolCall.name,
+                kind: 'mcp',
+                status: 'in_progress',
+                rawInput: toolCall.arguments || {},
+              },
+            });
+            const res = await callWorkspaceTool(toolCall);
+            note('session/update', {
+              sessionId: SESSION_ID,
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId,
+                status: res.isError ? 'failed' : 'completed',
+                rawOutput: res.content,
+              },
+            });
+            continue;
+          }
+          emitLine(line);
+        }
+      })().catch((err) => {
+        log(`wake trigger failed: ${err.message}`);
+      });
+    } else {
+      for (const line of lines) {
+        emitLine(line);
+      }
     }
   }, 25);
   poll.unref?.();

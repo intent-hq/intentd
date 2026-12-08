@@ -6990,9 +6990,20 @@ impl Services {
         self.flush_tool_tally_detached(agent_id, workspace_id, transcript.tool_tally.claim());
         self.publish_held_text(workspace_id, agent_id, &mut transcript)
             .await;
+        // §7.1 deterministic attach — turn-end drain: append registered
+        // `AtTurnEnd` attachments (e.g. `ws.app.question.ask`,
+        // `ws.secret.request`) as trailing resource blocks and drop unclaimed
+        // `AtToolResult` leftovers so nothing leaks to a later turn
+        // (intent-hq/intent#11011).
+        let drained_attachments = self.turn_attachments.finish_turn(agent_id);
+        let trailing_count = drained_attachments.len();
+        for attachment in drained_attachments {
+            transcript.push_block(attachment.resource_item());
+        }
         let blocks = transcript.into_blocks();
         let block_count = blocks.len();
         let preview_text_blocks = text_block_strings(&blocks);
+        let trailing_blocks = blocks[blocks.len() - trailing_count..].to_vec();
         let questions_persisted = crate::agent_ops::question_block_count_in(&blocks) > 0;
         let secret_request_ids = crate::secret_requests::secret_request_ids_in(&blocks);
         // Same pre-append proposal-id scan as the prompt-turn persist
@@ -7119,6 +7130,9 @@ impl Services {
         let mut end_data = json!({ "agentId": agent_id.0 });
         if message_persisted {
             end_data["messageId"] = json!(message_id);
+            if !trailing_blocks.is_empty() {
+                end_data["trailingBlocks"] = Value::Array(trailing_blocks);
+            }
         }
         // Final live-preview values, same contract as the prompt-turn
         // terminal `agent:stream:end` above.
