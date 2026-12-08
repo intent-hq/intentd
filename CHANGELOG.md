@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.381] - 2026-12-08
+
+### 🚀 Features
+
+- *(transport)* Advertise chiefAttachments in hello ([#4244](https://github.com/intent-hq/intentd/pull/4244))
+
+
 ## [0.11.380] - 2026-12-08
 
 ### 🐛 Bug Fixes
