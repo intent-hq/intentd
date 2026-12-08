@@ -422,3 +422,23 @@ async fn setup_finishes_without_terminal_client_input() {
     std::fs::write(&artifact, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
     eprintln!("Setup evidence: {}", artifact.display());
 }
+
+#[test]
+fn strip_windows_verbatim_drive_preserves_drive_paths_for_node() {
+    use std::path::PathBuf;
+
+    assert_eq!(
+        common::strip_windows_verbatim_drive(PathBuf::from(
+            r"\\?\C:\Users\runneradmin\AppData\Local\Temp\setup headless"
+        )),
+        PathBuf::from(r"C:\Users\runneradmin\AppData\Local\Temp\setup headless")
+    );
+    assert_eq!(
+        common::strip_windows_verbatim_drive(PathBuf::from(r"\\?\UNC\server\share\dir")),
+        PathBuf::from(r"\\?\UNC\server\share\dir")
+    );
+    assert_eq!(
+        common::strip_windows_verbatim_drive(PathBuf::from("/private/var/folders/tmp")),
+        PathBuf::from("/private/var/folders/tmp")
+    );
+}

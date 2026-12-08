@@ -191,8 +191,27 @@ pub fn test_tempdir_in(base: &str, prefix: &str) -> tempfile::TempDir {
 
 /// `root` with symlinks resolved, so tests see the same paths the daemon
 /// canonicalizes (macOS temp roots sit under the `/var` and `/tmp` symlinks).
+/// On Windows, strips the extended-length `\\?\` drive-letter prefix that
+/// `std::fs::canonicalize` adds, because child tools such as Node.js
+/// `fs.realpathSync` fail with `EISDIR: lstat 'C:'` on verbatim drive paths.
 fn canonical_root(root: &std::path::Path) -> std::path::PathBuf {
-    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    strip_windows_verbatim_drive(canonical)
+}
+
+pub fn strip_windows_verbatim_drive(path: std::path::PathBuf) -> std::path::PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    let Some(rest) = s.strip_prefix(r"\\?\") else {
+        return path;
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        std::path::PathBuf::from(rest)
+    } else {
+        path
+    }
 }
 
 fn keep_tmp_requested() -> bool {

@@ -9,9 +9,18 @@
 //! `-wal` / `-shm` sidecars are swept too.
 
 /// `root` with symlinks resolved, so tests see the same paths the daemon
-/// canonicalizes (macOS temp roots sit under the `/var` and `/tmp` symlinks).
+/// canonicalizes (macOS temp roots sit under the `/var` and `/tmp` symlinks),
+/// without introducing a Windows `\\?\` verbatim prefix that breaks Node.js
+/// `fs.realpathSync`.
 fn canonical_root(root: &std::path::Path) -> std::path::PathBuf {
-    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+    #[cfg(windows)]
+    {
+        dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+    }
 }
 
 fn keep_tmp() -> bool {
