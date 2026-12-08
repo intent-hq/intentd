@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.374] - 2026-12-08
+
+### 🚀 Features
+
+- *(settings)* Default agents.resumePromptEnabled to false ([#4218](https://github.com/intent-hq/intentd/pull/4218))
+
+### 🐛 Bug Fixes
+
+- *(remote)* Defer self-archive HomeStop and restore home on unarchive ([#4220](https://github.com/intent-hq/intentd/pull/4220))
+
+### 📚 Documentation
+
+- *(guide)* Document blank Cmd+Enter queued message send ([#4214](https://github.com/intent-hq/intentd/pull/4214))
+
+
 ## [0.11.373] - 2026-12-08
 
 ### 🚀 Features
