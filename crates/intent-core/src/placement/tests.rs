@@ -551,7 +551,7 @@ fn a_hint_extends_the_message_but_not_the_data() {
     let data = failure.data();
     let plain = failure.message();
     let hinted = failure.with_hint("Run it elsewhere.");
-    assert_eq!(hinted.message(), format!("{plain} Run it elsewhere."));
+    assert_eq!(hinted.message(), format!("{plain}. Run it elsewhere."));
     assert_eq!(hinted.data(), data);
 }
 
