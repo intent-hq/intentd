@@ -196,6 +196,31 @@ impl Orch {
         .unwrap_or_else(|_| panic!("{} never logged {line:?}:\n{}", self.instance, self.text()))
     }
 
+    /// Wait until the log has `line` after the first `after`; the log.
+    async fn logged_after(&self, after: &str, line: &str) -> String {
+        tokio::time::timeout(wait(), async {
+            loop {
+                let text = self.text();
+                if text
+                    .split_once(after)
+                    .is_some_and(|(_, rest)| rest.contains(line))
+                {
+                    return text;
+                }
+                // timing-guard: poll interval while waiting for a log line
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{} never logged {line:?} after {after:?}:\n{}",
+                self.instance,
+                self.text()
+            )
+        })
+    }
+
     #[track_caller]
     fn signal(&self, signal: &str) {
         let status = Command::new("kill")
@@ -1241,11 +1266,23 @@ async fn concurrent_writes_to_one_note(
     .await
     .expect("count the note's events");
     assert_eq!(durable, writes);
+    // An event's `data.note` is the note as read when it is published, not
+    // as its write left it: the other process's write can land in between,
+    // so two events may name the same rev (06-events.md: concurrent
+    // mutations can coalesce to current state; CI run 47944310095 saw
+    // [.., 26, 28, 28, ..]). One rev per write is the note's rev above.
+    // Events name only revs the writes made, and the last one names the
+    // final rev.
     revs.sort_unstable();
+    assert!(
+        revs.iter()
+            .all(|rev| ((created_rev + 1)..=(created_rev + writes)).contains(rev)),
+        "every event names a rev of these writes: {revs:?}"
+    );
     assert_eq!(
-        revs,
-        ((created_rev + 1)..=(created_rev + writes)).collect::<Vec<_>>(),
-        "every write got its own rev"
+        revs.last(),
+        Some(&rev),
+        "an event names the final rev: {revs:?}"
     );
     s.report.step(
         "concurrent note writes",
@@ -1381,6 +1418,7 @@ async fn the_replica_takes_over_a_crashed_owner(
     b: &Orch,
     note: &str,
 ) -> Orch {
+    const CLAIMED: &str = "the replica claimed the tenant: serving it as its owner";
     let ws = s.ws().clone();
     a.signal("-KILL");
     a.exit_code().await;
@@ -1396,11 +1434,16 @@ async fn the_replica_takes_over_a_crashed_owner(
     .rows_affected();
     assert_eq!(lapsed, 1);
     let lapsed_at = Instant::now();
-    let text = b
-        .logged("the replica claimed the tenant: serving it as its owner")
-        .await;
+    b.logged(CLAIMED).await;
     let claim_ms = lapsed_at.elapsed().as_millis();
     assert_eq!(tenant_holder(&s.pool).await.as_deref(), Some("orch-b"));
+    // The claim comes before the handover: B then stops the replica's
+    // listeners, closing their connections, and binds the owner's on the
+    // same socket. A client that connects between the two is closed (CI run
+    // 47944310095 reset one), so wait for the owner's listeners.
+    let text = b
+        .logged_after(CLAIMED, "serving the default tenant's clients")
+        .await;
     assert!(!text.contains(" ERROR "), "{text}");
     // B's clients reconnect; B serves the tenant as its owner now (an
     // owner-only method runs).
