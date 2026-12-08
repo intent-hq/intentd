@@ -9,9 +9,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use intent_core::{
-    AgentId, ContentType, Error, LineAttributionData, Note, NoteId, NoteMetadata, NoteVersion,
-    NoteVersionAuthor, NoteVersionSummary, NoteVisibility, Result, TaskListResult, TaskMetadata,
-    TaskStatus, WorkspaceId, WorkspaceTask, WorkspaceTaskStats,
+    AgentId, Comment, ContentType, Error, LineAttributionData, Note, NoteId, NoteMetadata,
+    NoteVersion, NoteVersionAuthor, NoteVersionSummary, NoteVisibility, Result, TaskListResult,
+    TaskMetadata, TaskStatus, WorkspaceId, WorkspaceTask, WorkspaceTaskStats,
 };
 use sqlx::postgres::PgRow;
 use sqlx::Row;
@@ -818,6 +818,22 @@ impl PgStore {
             .await
     }
 
+    pub(crate) async fn begin_note_write<'a>(
+        &'a self,
+        lock: &'a NoteWriteLock,
+    ) -> Result<PgNoteWriteTx<'a>> {
+        lock.ensure_store(&self.note_write_lanes)?;
+        // Seed task-event baselines BEFORE taking `begin_write()`, because
+        // seeding opens its own read and write transactions.
+        self.prepare_task_events(lock.workspace_id()).await;
+        let tx = self.begin_write().await?;
+        Ok(PgNoteWriteTx {
+            store: self,
+            lock,
+            tx,
+        })
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn note_content_lock_users(&self, workspace_id: &WorkspaceId, note_id: &NoteId) -> usize {
         self.note_write_lanes
@@ -1010,6 +1026,211 @@ impl PgStore {
             self.retired_note_paging_step(batch)
         })
         .await
+    }
+}
+
+/// Cross-process serialized note read-modify-write transaction on Postgres.
+///
+/// Holds one [`WriteTx`] (`begin_write()`, bounded by `WriterLimits` with
+/// `SET LOCAL` timeouts for transaction-mode pooler safety) and locks the
+/// target note row `FOR UPDATE` on read, so no other process can interleave
+/// a write to that note between read and persist.
+pub(crate) struct PgNoteWriteTx<'a> {
+    store: &'a PgStore,
+    lock: &'a NoteWriteLock,
+    tx: WriteTx,
+}
+
+impl PgNoteWriteTx<'_> {
+    pub(crate) async fn get_note(&mut self) -> Result<Note> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {NOTE_COLUMNS} FROM note \
+             WHERE tenant_id = $1 AND id = $2 AND workspace_id = $3 FOR UPDATE"
+        )))
+        .bind(self.store.tenant())
+        .bind(self.lock.note_id().as_str())
+        .bind(self.lock.workspace_id().as_str())
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(internal("get note for update failed"))?;
+        match row {
+            Some(r) => map_note_row(&r),
+            None => Err(Error::NotFound(format!("note {}", self.lock.note_id()))),
+        }
+    }
+
+    pub(crate) async fn get_note_by_id(&mut self, id: &NoteId) -> Result<Note> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {NOTE_COLUMNS} FROM note \
+             WHERE tenant_id = $1 AND id = $2 AND workspace_id = $3"
+        )))
+        .bind(self.store.tenant())
+        .bind(id.as_str())
+        .bind(self.lock.workspace_id().as_str())
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(internal("get note in write tx failed"))?;
+        match row {
+            Some(r) => map_note_row(&r),
+            None => Err(Error::NotFound(format!("note {id}"))),
+        }
+    }
+
+    pub(crate) async fn get_note_version(&mut self, v: i64) -> Result<NoteVersion> {
+        let row = sqlx::query(
+            "SELECT v, date, author_id, author_name, author_type, title, content \
+             FROM note_version WHERE tenant_id = $1 AND note_id = $2 AND workspace_id = $3 AND v = $4",
+        )
+        .bind(self.store.tenant())
+        .bind(self.lock.note_id().as_str())
+        .bind(self.lock.workspace_id().as_str())
+        .bind(v)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(internal("get note_version in write tx failed"))?;
+        let Some(row) = row else {
+            return Err(Error::NotFound(format!(
+                "note version {}@{v}",
+                self.lock.note_id()
+            )));
+        };
+        Ok(NoteVersion {
+            entry_type: "snapshot".to_string(),
+            v: col(&row, "v")?,
+            date: col(&row, "date")?,
+            author: map_author(&row)?,
+            title: col(&row, "title")?,
+            content: col(&row, "content")?,
+        })
+    }
+
+    pub(crate) async fn get_note_version_content_by_rev(
+        &mut self,
+        rev: i64,
+    ) -> Result<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT content FROM note_version \
+             WHERE tenant_id = $1 AND workspace_id = $2 AND note_id = $3 \
+             AND rev IS NOT NULL AND rev <= $4 ORDER BY rev DESC, v DESC LIMIT 1",
+        )
+        .bind(self.store.tenant())
+        .bind(self.lock.workspace_id().as_str())
+        .bind(self.lock.note_id().as_str())
+        .bind(rev)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(internal("get note_version by rev in write tx failed"))
+    }
+
+    pub(crate) async fn list_comments_in_workspace(&mut self) -> Result<Vec<Comment>> {
+        super::comments::list_comments_in_tx(
+            self.store,
+            &mut self.tx,
+            self.lock.workspace_id(),
+            self.lock.note_id(),
+        )
+        .await
+    }
+
+    pub(crate) async fn update_note_with_version(
+        &mut self,
+        note: &Note,
+        expected_version: Option<i64>,
+        author: &NoteVersionAuthor,
+        date: &str,
+    ) -> Result<(i64, i64)> {
+        self.lock
+            .ensure_covers(&self.store.note_write_lanes, note)?;
+        let Some(rev) = exec_update_note(
+            self.store,
+            &mut self.tx,
+            note,
+            cas_rev(note, expected_version),
+            NoteUpdateScope::FullRow,
+            None,
+        )
+        .await?
+        else {
+            return Err(
+                note_miss_in_tx(self.store, &mut self.tx, &note.workspace_id, &note.id).await,
+            );
+        };
+        let v = insert_note_version(self.store, &mut self.tx, note, author, date, rev).await?;
+        Ok((rev, v))
+    }
+
+    pub(crate) async fn update_note_metadata_versioned(
+        &mut self,
+        note: &Note,
+        expected_version: Option<i64>,
+    ) -> Result<i64> {
+        self.lock
+            .ensure_covers(&self.store.note_write_lanes, note)?;
+        let Some(rev) = exec_update_note(
+            self.store,
+            &mut self.tx,
+            note,
+            cas_rev(note, expected_version),
+            NoteUpdateScope::Metadata,
+            None,
+        )
+        .await?
+        else {
+            return Err(
+                note_miss_in_tx(self.store, &mut self.tx, &note.workspace_id, &note.id).await,
+            );
+        };
+        Ok(rev)
+    }
+
+    pub(crate) async fn update_note_metadata_if_agent_linked(
+        &mut self,
+        note: &Note,
+        expected_version: i64,
+        agent_id: &AgentId,
+    ) -> Result<Option<i64>> {
+        self.lock
+            .ensure_covers(&self.store.note_write_lanes, note)?;
+        exec_update_note(
+            self.store,
+            &mut self.tx,
+            note,
+            expected_version,
+            NoteUpdateScope::Metadata,
+            Some(agent_id),
+        )
+        .await
+    }
+
+    pub(crate) async fn commit(self) -> Result<()> {
+        self.tx.commit().await.map_err(db)
+    }
+}
+
+async fn note_miss_in_tx(
+    store: &PgStore,
+    conn: &mut WriteTx,
+    workspace_id: &WorkspaceId,
+    id: &NoteId,
+) -> Error {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {NOTE_COLUMNS} FROM note WHERE tenant_id = $1 AND id = $2 AND workspace_id = $3"
+    )))
+    .bind(store.tenant())
+    .bind(id.as_str())
+    .bind(workspace_id.as_str())
+    .fetch_optional(&mut **conn)
+    .await;
+    match row {
+        Ok(Some(r)) => match map_note_row(&r).and_then(|current| {
+            serde_json::to_value(&current)
+                .map_err(|e| Error::Internal(format!("encode current note failed: {e}")))
+        }) {
+            Ok(current) => Error::Conflict { current },
+            Err(e) => e,
+        },
+        Ok(None) => Error::NotFound(format!("note {id}")),
+        Err(e) => Error::Internal(format!("get note failed: {e}")),
     }
 }
 

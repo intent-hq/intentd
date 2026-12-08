@@ -19854,7 +19854,9 @@ impl Services {
             let mut attempt = 0;
             let note = loop {
                 attempt += 1;
-                let mut note = match self.store.get_note_metadata(workspace_id, &listed.id).await {
+                self.park_note_metadata_write(attempt).await;
+                let mut tx = self.store.begin_note_write(&write_lane).await?;
+                let mut note = match tx.get_note().await {
                     Ok(note) => note,
                     Err(intent_core::Error::NotFound(_)) => break None,
                     Err(e) => return Err(e),
@@ -19876,9 +19878,12 @@ impl Services {
                     });
                 }
                 note.updated_at = now_iso();
-                self.park_note_metadata_write(attempt).await;
-                match self.store.update_note_metadata(&write_lane, &note).await {
-                    Ok(_) => break Some(note),
+                match tx.update_note_metadata_versioned(&note, None).await {
+                    Ok(new_rev) => {
+                        tx.commit().await?;
+                        note.rev = new_rev;
+                        break Some(note);
+                    }
                     Err(e)
                         if crate::retry_metadata_conflict(
                             &e,
@@ -19950,12 +19955,12 @@ impl Services {
                 continue;
             }
             let write_lane = self.lock_note_content(workspace_id, &listed.id).await;
-            // Another process's write between the read and the write is
-            // re-read and the strip re-applied (`retry_metadata_conflict`).
             let mut attempt = 0;
             let note = loop {
                 attempt += 1;
-                let mut note = match self.store.get_note_metadata(workspace_id, &listed.id).await {
+                self.park_note_metadata_write(attempt).await;
+                let mut tx = self.store.begin_note_write(&write_lane).await?;
+                let mut note = match tx.get_note().await {
                     Ok(note) => note,
                     Err(intent_core::Error::NotFound(_)) => break None,
                     Err(e) => return Err(e),
@@ -19967,9 +19972,12 @@ impl Services {
                     task.assigned_agent_ids.retain(|a| !stale.contains(a));
                 }
                 note.updated_at = now_iso();
-                self.park_note_metadata_write(attempt).await;
-                match self.store.update_note_metadata(&write_lane, &note).await {
-                    Ok(_) => break Some(note),
+                match tx.update_note_metadata_versioned(&note, None).await {
+                    Ok(new_rev) => {
+                        tx.commit().await?;
+                        note.rev = new_rev;
+                        break Some(note);
+                    }
                     Err(e)
                         if crate::retry_metadata_conflict(
                             &e,

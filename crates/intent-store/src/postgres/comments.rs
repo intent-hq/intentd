@@ -247,19 +247,9 @@ impl PgStore {
         note_id: &NoteId,
     ) -> Result<Vec<Comment>> {
         let mut tx = self.begin().await?;
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {COMMENT_COLUMNS} FROM comment \
-             WHERE tenant_id = $1 AND note_id = $2 AND workspace_id = $3 \
-             ORDER BY created_at COLLATE \"C\", id COLLATE \"C\""
-        )))
-        .bind(self.tenant())
-        .bind(note_id.as_str())
-        .bind(workspace_id.as_str())
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(internal("list comments failed"))?;
+        let comments = list_comments_in_tx(self, &mut tx, workspace_id, note_id).await?;
         tx.commit().await.map_err(db)?;
-        rows.iter().map(map_comment_row).collect()
+        Ok(comments)
     }
 
     pub async fn set_thread_status(
@@ -477,4 +467,24 @@ fn map_draft_row(row: &PgRow) -> Result<Draft> {
             .transpose()?,
         updated_at: col(row, "updated_at")?,
     })
+}
+
+pub(super) async fn list_comments_in_tx(
+    store: &PgStore,
+    conn: &mut sqlx::PgConnection,
+    workspace_id: &WorkspaceId,
+    note_id: &NoteId,
+) -> Result<Vec<Comment>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COMMENT_COLUMNS} FROM comment \
+         WHERE tenant_id = $1 AND note_id = $2 AND workspace_id = $3 \
+         ORDER BY created_at COLLATE \"C\", id COLLATE \"C\""
+    )))
+    .bind(store.tenant())
+    .bind(note_id.as_str())
+    .bind(workspace_id.as_str())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(internal("list comments failed"))?;
+    rows.iter().map(map_comment_row).collect()
 }
