@@ -285,6 +285,10 @@ impl NodeInbound for ServicesInbound {
         Box::pin(async {})
     }
 
+    fn agent_steering<'a>(&'a self, agent_id: &'a AgentId, supported: bool) -> BoxFuture<'a, ()> {
+        Box::pin(self.services.remote_agent_steering(agent_id, supported))
+    }
+
     fn agent_worker_exited(&self, agent_id: &AgentId) {
         self.services.remote_worker_disconnect(agent_id);
     }

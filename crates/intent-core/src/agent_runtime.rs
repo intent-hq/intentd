@@ -48,6 +48,23 @@ pub trait AgentRuntime: Send + Sync {
         session_id: &'a str,
     ) -> BoxFuture<'a, std::result::Result<(), Self::Error>>;
 
+    /// Add `prompt` to the running turn without cancelling it
+    /// (`_session/steering`). `Ok(true)` when the content joined the turn;
+    /// `Ok(false)` when it did not, so the caller sends it as an ordinary
+    /// prompt. The default runtime cannot steer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the adapter's typed error when the steer cannot be delivered.
+    fn steer<'a>(
+        &'a self,
+        session_id: &'a str,
+        prompt: Self::Prompt,
+    ) -> BoxFuture<'a, std::result::Result<bool, Self::Error>> {
+        let _ = (session_id, prompt);
+        Box::pin(std::future::ready(Ok(false)))
+    }
+
     /// Obtain the runtime's notification stream; consumers serialize access.
     fn notifications(&self) -> Self::Notifications;
 

@@ -178,6 +178,7 @@ impl AgentSink {
             | JournalBody::Skills { .. }
             | JournalBody::WorkerSession { .. }
             | JournalBody::WorkerEvent { .. }
+            | JournalBody::Steering { .. }
             // A home's record; never routed to an agent.
             | JournalBody::HomePushed { .. } => {}
             JournalBody::Notification { notification } => {

@@ -84,16 +84,17 @@ fn is_false(value: &bool) -> bool {
 /// adds the backend's GitLab token and a GitLab `forge`
 /// ([`GITLAB_FORGE_PROTOCOL`]); 25 adds delegated node invites
 /// ([`NODE_INVITE_PROTOCOL`]); 26 adds provider background worker forwarding
-/// ([`AGENT_WORKERS_PROTOCOL`]);
+/// ([`AGENT_WORKERS_PROTOCOL`]); 27 adds steering a remote agent's running
+/// turn ([`STEERING_PROTOCOL`]);
 /// each keeps everything the one before has. Neither 6 nor the single-node
 /// 5 ever shipped, and a protocol-6 peer cannot confirm a stop, so this
-/// build speaks 7 to 26: a backend never takes a stop as confirmed by a machine
+/// build speaks 7 to 27: a backend never takes a stop as confirmed by a machine
 /// that cannot acknowledge it. The
 /// prepared enrollment-based versions 2-4 in monorepo
 /// `docs/protocol/node-link.md` are a different protocol. Within a version,
 /// later additions are optional with defaults, so peers on different builds
 /// interoperate inside their common range.
-pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 26 };
+pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 27 };
 
 /// The first protocol with reads of an agent's checkout files for
 /// `ws.file.pull`: the [`LinkFrame::CheckoutRead`] /
@@ -174,6 +175,13 @@ pub const NODE_INVITE_PROTOCOL: u32 = 25;
 /// `asyncTasks` extension and sends neither journal body, and the backend
 /// sends no `workerStop`.
 pub const AGENT_WORKERS_PROTOCOL: u32 = 26;
+
+/// The first protocol where the backend can steer a remote agent's running
+/// turn: [`JournalBody::Steering`], [`LinkFrame::Steer`] and
+/// [`LinkFrame::SteerReply`]. Below this version the machine does not report
+/// whether its adapter takes a steer, so the backend never marks the agent
+/// steerable and sends no `steer`.
+pub const STEERING_PROTOCOL: u32 = 27;
 
 /// A home frame for a `homeId` the machine does not hold, or that is not in
 /// the bound hello's `leaseHomes`.
@@ -1315,6 +1323,7 @@ pub const EXECUTOR_LINK_REQUESTS: &[&str] = &[
     "secretPut",
     "setupRetry",
     "skills",
+    "steer",
     "stop",
     "workerStop",
 ];
@@ -2950,6 +2959,30 @@ pub struct WorkerStopReply {
     pub error: Option<String>,
 }
 
+/// Backend to machine (nodeProtocol 27): add `prompt` (ACP content blocks) to
+/// the agent's running turn with `_session/steering`, without cancelling it.
+/// The body is closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SteerRequest {
+    pub request_id: LinkId,
+    pub agent_id: AgentId,
+    pub prompt: Vec<Value>,
+}
+
+/// Machine to backend (nodeProtocol 27): the answer to a [`SteerRequest`].
+/// `injected` is true only when the content joined the running turn; when it
+/// is false the backend sends the content as an ordinary prompt instead.
+/// `error` says why nothing was injected. The body is closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SteerReply {
+    pub request_id: LinkId,
+    pub injected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// One frame on the control/journal/RPC connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -3117,6 +3150,10 @@ pub enum LinkFrame {
     WorkerStop(WorkerStop),
     /// Machine to backend (nodeProtocol 26): the answer to a `workerStop`.
     WorkerStopReply(WorkerStopReply),
+    /// Backend to machine (nodeProtocol 27): steer the agent's running turn.
+    Steer(SteerRequest),
+    /// Machine to backend (nodeProtocol 27): the answer to a `steer`.
+    SteerReply(SteerReply),
 }
 
 /// A chunk of an agent's or (nodeProtocol 19) a home's checkout progress
@@ -3294,6 +3331,8 @@ impl LinkFrame {
             | Self::NodeInviteReply(_)
             | Self::WorkerStop(_)
             | Self::WorkerStopReply(_)
+            | Self::Steer(_)
+            | Self::SteerReply(_)
             // Input first: typing works while output floods.
             | Self::PtyOpen(_)
             | Self::PtyInput(_)
@@ -3361,6 +3400,10 @@ impl LinkFrame {
                         .is_some_and(|of| of.home().is_some()) =>
             {
                 HOME_FORGE_PROTOCOL
+            }
+            Self::Steer(_) | Self::SteerReply(_) => STEERING_PROTOCOL,
+            Self::Journal(record) if matches!(record.body, JournalBody::Steering { .. }) => {
+                STEERING_PROTOCOL
             }
             Self::WorkerStop(_) | Self::WorkerStopReply(_) => AGENT_WORKERS_PROTOCOL,
             Self::Journal(record)
@@ -3484,7 +3527,8 @@ impl LinkFrame {
             | Self::HomeCallCancel(_)
             | Self::SetupRetry(_)
             | Self::NodeInvite(_)
-            | Self::WorkerStop(_) => true,
+            | Self::WorkerStop(_)
+            | Self::Steer(_) => true,
             Self::Welcome(_)
             | Self::Journal(_)
             | Self::ReplayComplete { .. }
@@ -3511,7 +3555,8 @@ impl LinkFrame {
             | Self::HomeEvents(_)
             | Self::SetupRetryReply(_)
             | Self::NodeInviteReply(_)
-            | Self::WorkerStopReply(_) => false,
+            | Self::WorkerStopReply(_)
+            | Self::SteerReply(_) => false,
         }
     }
 
@@ -3781,6 +3826,11 @@ pub enum JournalBody {
         update: Value,
         received_at_ms: u64,
     },
+    /// nodeProtocol 27: whether the agent's provider session takes a steer
+    /// (its adapter advertised `_session/steering`). Sent after each
+    /// `started`, and again to a backend that restarted; an `exited` ends it.
+    #[serde(rename_all = "camelCase")]
+    Steering { supported: bool },
 }
 
 /// `exited.failure`: the structured form of an exit error. `data` is

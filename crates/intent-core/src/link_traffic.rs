@@ -851,6 +851,17 @@ fn light_frame(frame: &LinkFrame) -> Value {
             "stopped": reply.stopped,
             "error": reply.error.as_deref().map(field),
         }),
+        LinkFrame::Steer(steer) => json!({
+            "type": "steer",
+            "requestId": steer.request_id,
+            "agentId": agent(&steer.agent_id),
+        }),
+        LinkFrame::SteerReply(reply) => json!({
+            "type": "steerReply",
+            "requestId": reply.request_id,
+            "injected": reply.injected,
+            "error": reply.error.as_deref().map(field),
+        }),
         LinkFrame::PushWip(request) => json!({
             "type": "pushWip",
             "requestId": request.request_id,
@@ -1058,6 +1069,7 @@ fn journal_kind(body: &JournalBody) -> &'static str {
         JournalBody::HomePushed { .. } => "homePushed",
         JournalBody::WorkerSession { .. } => "workerSession",
         JournalBody::WorkerEvent { .. } => "workerEvent",
+        JournalBody::Steering { .. } => "steering",
     }
 }
 

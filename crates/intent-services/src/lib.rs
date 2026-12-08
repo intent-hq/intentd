@@ -16936,6 +16936,25 @@ impl Services {
         }
     }
 
+    /// Record whether a remote agent's provider session takes a steer
+    /// (nodeProtocol 27), from its machine's `steering` report, or clear it
+    /// when the provider exited.
+    #[doc(hidden)]
+    pub async fn remote_agent_steering(&self, agent_id: &AgentId, supported: bool) {
+        let Some(manager) = self.agent_manager() else {
+            return;
+        };
+        if !supported && !self.agent_steer.steerable(agent_id) {
+            return;
+        }
+        let Ok(session) = self.store.get_agent_session_summary(agent_id).await else {
+            return;
+        };
+        manager
+            .set_remote_steer_route(agent_id, &session.workspace_id, supported)
+            .await;
+    }
+
     /// Broadcast a changed `WorkerSnapshot` as the transient
     /// `agent:workers-changed` event (§5.5b): never persisted, never a wake.
     pub(crate) fn publish_workers_snapshot(&self, snapshot: serde_json::Value) {

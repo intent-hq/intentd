@@ -29,8 +29,9 @@ use intent_acp::{
 use intent_core::node_link::{
     CheckoutOf, CheckoutRead, CheckoutReadOutcome, CheckoutReadReply, ExitFailure, FinalPush,
     ForgeFetchLaunch, ForgeLaunch, GitIdentity, JournalBody, JournalRecord, LaunchCommand,
-    LeaseBinding, MachineCapacity, SetupRetry, SetupRetryOutcome, SetupRetryReply, StopOutcome,
-    WorkerStop, WorkerStopReply, AGENT_WORKERS_PROTOCOL, SETUP_RETRY_PROTOCOL, SKILLS_PROTOCOL,
+    LeaseBinding, MachineCapacity, SetupRetry, SetupRetryOutcome, SetupRetryReply, SteerReply,
+    SteerRequest, StopOutcome, WorkerStop, WorkerStopReply, AGENT_WORKERS_PROTOCOL,
+    SETUP_RETRY_PROTOCOL, SKILLS_PROTOCOL, STEERING_PROTOCOL,
 };
 use intent_core::nodes::NodeCounter;
 use intent_core::placement::CapacityRefusal;
@@ -1302,6 +1303,8 @@ enum Keep {
 struct Ready {
     connection: Arc<Connection>,
     session_id: String,
+    /// The adapter advertised `_session/steering` (nodeProtocol 27).
+    steering: bool,
 }
 
 /// What the agent's pump handles after every notification already
@@ -1341,6 +1344,8 @@ enum Mark {
         update: Value,
         received_at_ms: u64,
     },
+    /// nodeProtocol 27: whether the provider session takes a steer.
+    Steering { supported: bool },
     /// Fence: acknowledged once every earlier `WorkerSession` / `WorkerEvent`
     /// mark has been appended to the journal.
     WorkerFlush { ack: oneshot::Sender<()> },
@@ -1558,6 +1563,77 @@ impl Runner {
         }
         for ack in acks {
             let _ = ack.await;
+        }
+    }
+
+    /// Re-emit every ready agent's `steering` report (nodeProtocol 27) into
+    /// its journal and wait until each is appended, so a restarted backend
+    /// knows which agents take a steer even when the original records were
+    /// already acknowledged.
+    pub(super) async fn reemit_agent_steering(&self) {
+        let agents: Vec<Arc<Agent>> = lock(&self.inner.state).agents.values().cloned().collect();
+        let mut acks = Vec::new();
+        for agent in agents {
+            let Some(ready) = agent.ready.borrow().clone() else {
+                continue;
+            };
+            let _ = agent.marks.send(Mark::Steering {
+                supported: ready.steering,
+            });
+            let (tx, rx) = oneshot::channel();
+            if agent.marks.send(Mark::WorkerFlush { ack: tx }).is_ok() {
+                acks.push(rx);
+            }
+        }
+        for ack in acks {
+            let _ = ack.await;
+        }
+    }
+
+    /// Answer a backend's `steer` frame (nodeProtocol 27) by sending
+    /// `_session/steering` to the agent's live provider session. Nothing is
+    /// injected when the agent is not running, its adapter does not take a
+    /// steer, or no turn is running; the backend then queues the content.
+    pub(super) async fn steer(&self, steer: SteerRequest) -> SteerReply {
+        let request_id = steer.request_id;
+        let refuse = |error: String| SteerReply {
+            request_id,
+            injected: false,
+            error: Some(error),
+        };
+        let agent = lock(&self.inner.state).agents.get(&steer.agent_id).cloned();
+        let Some(agent) = agent else {
+            return refuse(format!("{}: the agent is not running", codes::NOT_RUNNING));
+        };
+        let Some(ready) = agent.ready.borrow().clone() else {
+            return refuse(format!(
+                "{}: the agent is still starting",
+                codes::NOT_RUNNING
+            ));
+        };
+        if !ready.steering {
+            return refuse("the agent's provider does not take a steer".into());
+        }
+        if !*agent.busy.borrow() {
+            return refuse("no turn is running".into());
+        }
+        let Ok(prompt) = steer
+            .prompt
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return refuse(format!("{}: invalid steer content", codes::TURN));
+        };
+        agent.activity.touch();
+        match intent_acp::steering::steer(&ready.connection, &ready.session_id, &prompt).await {
+            Ok(intent_acp::steering::SteerOutcome::Injected) => SteerReply {
+                request_id,
+                injected: true,
+                error: None,
+            },
+            Ok(intent_acp::steering::SteerOutcome::PromptRequired(reason)) => refuse(reason),
+            Err(error) => refuse(agent.redactor.text(error.to_string())),
         }
     }
 
@@ -2337,6 +2413,7 @@ impl Runner {
                             },
                         )
                     }
+                    Mark::Steering { supported } => (None, JournalBody::Steering { supported }),
                     Mark::WorkerFlush { ack } => {
                         let _ = ack.send(());
                         continue;
@@ -3648,6 +3725,7 @@ impl Runner {
                     return Err(error);
                 }
             };
+            let steering = intent_acp::steering::advertised(handshake.initialize.meta.as_ref());
             let adapter_info = serde_json::to_value(&handshake.initialize.agent_info).ok();
             let adapter_name = adapter_info
                 .as_ref()
@@ -3679,8 +3757,8 @@ impl Runner {
                             recorded.session_id,
                             options,
                             Some(recorded.effort_default),
-                            adapter_name,
-                            adapter_version,
+                            (adapter_name, adapter_version),
+                            steering,
                         ));
                     }
                     Err(error) => {
@@ -3712,12 +3790,12 @@ impl Runner {
                 session.session_id.to_string(),
                 options,
                 None,
-                adapter_name,
-                adapter_version,
+                (adapter_name, adapter_version),
+                steering,
             ))
         };
         // `loaded` holds a loaded session's recorded default effort.
-        let (session, options, loaded, adapter_name, adapter_version) = tokio::select! {
+        let (session, options, loaded, (adapter_name, adapter_version), steering) = tokio::select! {
             result = setup => match result {
                 Ok(opened) => opened,
                 Err(error) => {
@@ -3891,7 +3969,15 @@ impl Runner {
         ready.send_replace(Some(Arc::new(Ready {
             connection: connection.clone(),
             session_id: session,
+            steering,
         })));
+        // After `ready`, so a steer the backend sends on this report finds
+        // the session.
+        if self.inner.head.last_protocol() >= STEERING_PROTOCOL {
+            let _ = agent.marks.send(Mark::Steering {
+                supported: steering,
+            });
+        }
         tokio::select! {
             status = child.wait() => Outcome::Exited(status.ok().and_then(|s| s.code())),
             _ = &mut *stop => Outcome::Stopped,

@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use intent_acp::session::ContentBlock;
-use intent_acp::steering::{SteerMethod, SteerOutcome};
+use intent_acp::steering::SteerMethod;
 use intent_core::{now_iso, AgentId, Error, Result, WorkspaceId};
 use intent_providers::ProviderConfig;
 use serde_json::{json, Value};
@@ -76,7 +76,11 @@ enum SteerTarget {
 /// The running turn a steer goes to.
 struct LiveSteer {
     method: SteerMethod,
-    connection: Arc<intent_acp::Connection>,
+    /// The live runtime: a local provider connection, or a remote
+    /// machine's link (nodeProtocol 27).
+    runtime: Arc<super::runtime::Runtime<'static>>,
+    /// The local provider connection; a concurrent-prompt steer needs it.
+    connection: Option<Arc<intent_acp::Connection>>,
     session_id: String,
     turn_id: Option<String>,
 }
@@ -128,6 +132,42 @@ impl AgentManager {
         }
     }
 
+    /// Record whether a remote agent's provider session takes a steer, as
+    /// its machine reported (nodeProtocol 27), and publish
+    /// `agent:updated { steerable }` when the value changed. The live remote
+    /// handle holds the lease, so a stop clears the route; with no handle
+    /// yet (the report came first), the machine's `exited` clears it.
+    pub(crate) async fn set_remote_steer_route(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        supported: bool,
+    ) {
+        let method = supported.then_some(SteerMethod::Steering);
+        let registry = self.services.agent_steer().clone();
+        let (generation, changed) = registry.set(agent_id, method);
+        let displaced = method.and_then(|_| {
+            let mut handles = self.handles.lock().unwrap();
+            let handle = handles
+                .get_mut(agent_id)
+                .filter(|handle| handle.execution.local.is_none())?;
+            let lease = SteerLease::new(
+                self.services.clone(),
+                registry.clone(),
+                agent_id.clone(),
+                workspace_id.clone(),
+                generation,
+            );
+            handle.steer_lease.replace(lease)
+        });
+        drop(displaced);
+        if changed {
+            self.services
+                .publish_steerable_changed(workspace_id, agent_id, supported)
+                .await;
+        }
+    }
+
     fn steer_target(&self, agent_id: &AgentId) -> SteerTarget {
         if !self.is_busy(agent_id) {
             return SteerTarget::Idle;
@@ -146,7 +186,12 @@ impl AgentManager {
         if method == SteerMethod::ConcurrentPrompt && prompt_turn.is_none() {
             return SteerTarget::Queue;
         }
-        let LiveCancel::Session { session_id, .. } = self.live_cancel(agent_id) else {
+        let LiveCancel::Session {
+            runtime,
+            session_id,
+            ..
+        } = self.live_cancel(agent_id)
+        else {
             return SteerTarget::Queue;
         };
         let connection = {
@@ -155,11 +200,12 @@ impl AgentManager {
                 .get(agent_id)
                 .and_then(|handle| handle.execution.connection())
         };
-        let Some(connection) = connection else {
+        if method == SteerMethod::ConcurrentPrompt && connection.is_none() {
             return SteerTarget::Unsupported;
-        };
+        }
         SteerTarget::Live(LiveSteer {
             method,
+            runtime,
             connection,
             session_id,
             turn_id: prompt_turn.and_then(|turn| turn.turn_id),
@@ -358,14 +404,13 @@ impl AgentManager {
                 // reports reach the projection on their own path, so a task
                 // reported before the reply resolves is still steer-caused.
                 let running = self.services.agent_workers().running_worker_ids(agent_id);
-                match intent_acp::steering::steer(&live.connection, &live.session_id, &prompt).await
-                {
-                    Ok(SteerOutcome::Injected) => {
+                match live.runtime.steer(&live.session_id, prompt).await {
+                    Ok(true) => {
                         self.services.agent_steer().mark_steered(agent_id, running);
                         Ok(Steered::Delivered)
                     }
-                    Ok(SteerOutcome::PromptRequired(reason)) => {
-                        tracing::debug!(agent = %agent_id, %reason, "steer not injected; delivering as an ordinary send");
+                    Ok(false) => {
+                        tracing::debug!(agent = %agent_id, "steer not injected; delivering as an ordinary send");
                         Ok(Steered::NotDelivered)
                     }
                     Err(error) => {
@@ -377,8 +422,11 @@ impl AgentManager {
             SteerMethod::ConcurrentPrompt => {
                 // Arm the handoff BEFORE the write: the running prompt
                 // resolves within milliseconds of receiving this one.
+                let Some(conn) = live.connection.clone() else {
+                    return Ok(Steered::NotDelivered);
+                };
                 let handoff = self.services.agent_steer().arm_handoff(agent_id);
-                let (conn, session) = (live.connection.clone(), live.session_id.clone());
+                let session = live.session_id.clone();
                 intent_core::spawn_daemon(async move {
                     let result =
                         intent_acp::steering::concurrent_prompt(&conn, &session, prompt).await;

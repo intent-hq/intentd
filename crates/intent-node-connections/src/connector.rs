@@ -438,6 +438,14 @@ pub struct Shared {
             oneshot::Sender<intent_core::node_link::WorkerStopReply>,
         >,
     >,
+    /// Waiting for the machine's `steerReply`, by request id
+    /// (nodeProtocol 27).
+    steer_waiters: Mutex<
+        HashMap<
+            intent_core::node_link::LinkId,
+            oneshot::Sender<intent_core::node_link::SteerReply>,
+        >,
+    >,
     /// `checkoutRead`s waiting for their reply (nodeProtocol 16).
     checkout_waiters: Mutex<
         HashMap<
@@ -663,6 +671,7 @@ impl Shared {
             || !lock(&self.setup_retry_waiters).is_empty()
             || !lock(&self.node_invite_waiters).is_empty()
             || !lock(&self.worker_stop_waiters).is_empty()
+            || !lock(&self.steer_waiters).is_empty()
             || !lock(&self.checkout_waiters).is_empty()
             || !lock(&self.one_shot_waiters).is_empty()
             || !lock(&self.secret_waiters).is_empty()
@@ -692,6 +701,7 @@ impl Shared {
             || !lock(&self.setup_retry_waiters).is_empty()
             || !lock(&self.node_invite_waiters).is_empty()
             || !lock(&self.worker_stop_waiters).is_empty()
+            || !lock(&self.steer_waiters).is_empty()
             || !lock(&self.checkout_waiters).is_empty()
             || !lock(&self.one_shot_waiters).is_empty()
             || !lock(&self.secret_waiters).is_empty()
@@ -1518,6 +1528,39 @@ impl Shared {
         lock(&self.shutdown_exit_generations).remove(agent_id)
     }
 
+    /// Ask the machine to add `prompt` to `agent_id`'s running turn
+    /// (nodeProtocol 27) and wait at most `wait` for its answer.
+    pub(crate) async fn steer(
+        &self,
+        agent_id: &AgentId,
+        prompt: Vec<serde_json::Value>,
+        wait: Duration,
+    ) -> Result<intent_core::node_link::SteerReply> {
+        let request_id = intent_core::node_link::LinkId::new_v4();
+        let (tx, rx) = oneshot::channel();
+        lock(&self.steer_waiters).insert(request_id, tx);
+        let reply = async {
+            self.send(&LinkFrame::Steer(intent_core::node_link::SteerRequest {
+                request_id,
+                agent_id: agent_id.clone(),
+                prompt,
+            }))
+            .await?;
+            tokio::time::timeout(wait, rx)
+                .await
+                .map_err(|_| {
+                    Error::Internal(format!(
+                        "{}: the machine did not answer the steer",
+                        link::codes::TIMEOUT
+                    ))
+                })?
+                .map_err(|_| Error::Internal(link::codes::CLOSED.into()))
+        }
+        .await;
+        lock(&self.steer_waiters).remove(&request_id);
+        reply
+    }
+
     /// End every live agent sink with `error` and notify `inbound` that each
     /// ended agent's remote worker connection is gone.
     pub(crate) fn end_all_agents(&self, error: &str) -> usize {
@@ -2045,6 +2088,7 @@ impl RemoteNode {
             setup_retry_waiters: Mutex::new(HashMap::new()),
             node_invite_waiters: Mutex::new(HashMap::new()),
             worker_stop_waiters: Mutex::new(HashMap::new()),
+            steer_waiters: Mutex::new(HashMap::new()),
             checkout_waiters: Mutex::new(HashMap::new()),
             one_shot_waiters: Mutex::new(HashMap::new()),
             home_waiters: Mutex::new(HashMap::new()),
@@ -3360,6 +3404,7 @@ async fn run(
                 lock(&shared.setup_retry_waiters).clear();
                 lock(&shared.node_invite_waiters).clear();
                 lock(&shared.worker_stop_waiters).clear();
+                lock(&shared.steer_waiters).clear();
                 lock(&shared.checkout_waiters).clear();
                 lock(&shared.one_shot_waiters).clear();
                 lock(&shared.home_waiters).clear();
@@ -3461,6 +3506,7 @@ async fn run(
             lock(&shared.setup_retry_waiters).clear();
             lock(&shared.node_invite_waiters).clear();
             lock(&shared.worker_stop_waiters).clear();
+            lock(&shared.steer_waiters).clear();
             lock(&shared.checkout_waiters).clear();
             lock(&shared.one_shot_waiters).clear();
             lock(&shared.home_waiters).clear();
@@ -3610,6 +3656,7 @@ async fn run(
         lock(&shared.setup_retry_waiters).clear();
         lock(&shared.node_invite_waiters).clear();
         lock(&shared.worker_stop_waiters).clear();
+        lock(&shared.steer_waiters).clear();
         lock(&shared.checkout_waiters).clear();
         lock(&shared.one_shot_waiters).clear();
         lock(&shared.home_waiters).clear();
@@ -3871,6 +3918,12 @@ async fn serve(
                     LinkEvent::Frame(LinkFrame::WorkerStopReply(reply)) => {
                         if let Some(waiter) =
                             lock(&shared.worker_stop_waiters).remove(&reply.request_id)
+                        {
+                            let _ = waiter.send(reply);
+                        }
+                    }
+                    LinkEvent::Frame(LinkFrame::SteerReply(reply)) => {
+                        if let Some(waiter) = lock(&shared.steer_waiters).remove(&reply.request_id)
                         {
                             let _ = waiter.send(reply);
                         }
@@ -4229,9 +4282,16 @@ async fn record_placement(
             }
             return;
         }
+        JournalBody::Steering { supported } => {
+            if let Some(inbound) = shared.inbound() {
+                inbound.agent_steering(agent_id, *supported).await;
+            }
+            return;
+        }
         JournalBody::Exited { .. } => {
             if let Some(inbound) = shared.inbound() {
                 inbound.agent_worker_exited(agent_id);
+                inbound.agent_steering(agent_id, false).await;
             }
         }
         _ => {}

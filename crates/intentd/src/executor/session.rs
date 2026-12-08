@@ -18,10 +18,11 @@ use intent_core::node_link::{
     LaunchCommand, LeaseBinding, LinkChannel, LinkFrame, LinkHello, LinkOutcome, LinkRpcError,
     MachineCapabilities, NodeInviteRequest, OneShot, OneShotCancel, PtyAck, PtyInput, PtyKill,
     PtyOpen, PtyResize, PushWipRequest, PushWipResult, ScriptProcessRef, ScriptStartCommand,
-    SecretForget, SecretList, SecretPut, SetupRetry, SkillsQuery, SkillsReply, StopId, StopOutcome,
-    WorkerStop, AGENT_WORKERS_PROTOCOL, CHECKOUT_FILES_PROTOCOL, FINAL_STOP_PROTOCOL,
-    FORGE_TOKEN_PROTOCOL, HOMES_PROTOCOL, NODE_INVITE_PROTOCOL, NODE_LINK_PROTOCOLS,
-    ONE_SHOT_PROTOCOL, SETUP_RETRY_PROTOCOL, SKILLS_PROTOCOL,
+    SecretForget, SecretList, SecretPut, SetupRetry, SkillsQuery, SkillsReply, SteerRequest,
+    StopId, StopOutcome, WorkerStop, AGENT_WORKERS_PROTOCOL, CHECKOUT_FILES_PROTOCOL,
+    FINAL_STOP_PROTOCOL, FORGE_TOKEN_PROTOCOL, HOMES_PROTOCOL, NODE_INVITE_PROTOCOL,
+    NODE_LINK_PROTOCOLS, ONE_SHOT_PROTOCOL, SETUP_RETRY_PROTOCOL, SKILLS_PROTOCOL,
+    STEERING_PROTOCOL,
 };
 use intent_core::nodes::NodeCounter;
 use intent_core::AgentId;
@@ -149,6 +150,7 @@ enum FencedFrame {
     SetupRetry(SetupRetry),
     NodeInvite(NodeInviteRequest),
     WorkerStop(WorkerStop),
+    Steer(SteerRequest),
     OneShot(OneShot),
     OneShotCancel(OneShotCancel),
     HomeCall(HomeCall),
@@ -181,6 +183,7 @@ impl FencedFrame {
             Self::SetupRetry(_) => "setupRetry",
             Self::NodeInvite(_) => "nodeInvite",
             Self::WorkerStop(_) => "workerStop",
+            Self::Steer(_) => "steer",
             Self::OneShot(_) => "oneShot",
             Self::OneShotCancel(_) => "oneShotCancel",
             Self::HomeCall(_) => "homeCall",
@@ -266,6 +269,13 @@ fn classify_frame(frame: LinkFrame, protocol: u32) -> IncomingFrame {
         LinkFrame::WorkerStop(stop) => {
             if protocol >= AGENT_WORKERS_PROTOCOL {
                 IncomingFrame::Fenced(FencedFrame::WorkerStop(stop))
+            } else {
+                IncomingFrame::Ignored(channel)
+            }
+        }
+        LinkFrame::Steer(steer) => {
+            if protocol >= STEERING_PROTOCOL {
+                IncomingFrame::Fenced(FencedFrame::Steer(steer))
             } else {
                 IncomingFrame::Ignored(channel)
             }
@@ -387,7 +397,8 @@ fn classify_frame(frame: LinkFrame, protocol: u32) -> IncomingFrame {
         | LinkFrame::HomeEvents(_)
         | LinkFrame::SetupRetryReply(_)
         | LinkFrame::NodeInviteReply(_)
-        | LinkFrame::WorkerStopReply(_) => IncomingFrame::Ignored(channel),
+        | LinkFrame::WorkerStopReply(_)
+        | LinkFrame::SteerReply(_) => IncomingFrame::Ignored(channel),
     }
 }
 
@@ -678,6 +689,12 @@ async fn apply_admitted(
                 Some(LinkFrame::WorkerStopReply(runner.stop_worker(stop).await))
             }))
         }
+        FencedFrame::Steer(steer) => {
+            let runner = admitted.release();
+            FencedOutcome::AsyncReply(Box::pin(async move {
+                Some(LinkFrame::SteerReply(runner.steer(steer).await))
+            }))
+        }
         FencedFrame::OneShot(frame) => {
             // Registered under the gate before the task runs, under this link's
             // generation, so this link's end always cancels it and never a newer
@@ -839,6 +856,9 @@ pub(super) async fn serve_link(
                 // backend restores its projection even when original records
                 // were already acknowledged.
                 runner.reemit_agent_workers().await;
+            }
+            if restarted && protocol >= STEERING_PROTOCOL {
+                runner.reemit_agent_steering().await;
             }
             // Terminals from the same backend session resume on this link;
             // a new session (or a link without homes) ends them.
