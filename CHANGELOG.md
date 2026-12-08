@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.382] - 2026-12-08
+
+### 📚 Documentation
+
+- *(guide)* Region screenshots on Windows and Linux ([#4246](https://github.com/intent-hq/intentd/pull/4246))
+
+
 ## [0.11.381] - 2026-12-08
 
 ### 🚀 Features
