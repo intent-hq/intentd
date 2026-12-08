@@ -2771,21 +2771,34 @@ mod reduced_priority_tests {
 
     #[test]
     fn child_of_niced_parent_is_niced_relative_to_it() {
+        use std::os::unix::process::CommandExt;
+
         let exe = std::env::current_exe().expect("test binary path");
         // libtest names omit the crate segment of `module_path!()`.
         let (_, module) = module_path!().split_once("::").expect("crate::module path");
-        let out = std::process::Command::new("nice")
-            .arg("-n")
-            .arg(NICED_PARENT.to_string())
-            .arg(&exe)
-            .args([
-                "--exact",
-                &format!("{module}::niced_parent_inner"),
-                "--ignored",
-                "--nocapture",
-            ])
+        // Set an absolute target nice (>= NICED_PARENT) rather than a relative
+        // `nice -n` delta: CI runners can start with a negative nice (e.g. -10),
+        // where `nice -n 10` lands at 0 instead of >= 10.
+        let target = own_nice().max(NICED_PARENT.min(MAX_NICE));
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args([
+            "--exact",
+            &format!("{module}::niced_parent_inner"),
+            "--ignored",
+            "--nocapture",
+        ]);
+        // SAFETY: `setpriority` is a plain syscall wrapper with no locks or heap state.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setpriority(libc::PRIO_PROCESS, 0, target) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let out = cmd
             .output()
-            .expect("re-exec the test binary under nice(1)");
+            .expect("re-exec the test binary at target nice");
         assert!(
             out.status.success(),
             "niced re-run failed ({}):\nstdout:\n{}\nstderr:\n{}",
