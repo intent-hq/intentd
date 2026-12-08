@@ -1807,7 +1807,9 @@ Accessibility permission, **Command-Tab** also steps through windows. Older vers
 select the window under the pointer. While a browser tab is showing in the workspace, the
 button's menu also offers **Browser**, on every platform, to capture that page instead of
 the screen; with several shown, it captures the one focused last. Older versions may not
-offer it. The
+offer it. On Windows and Linux, the menu offers **Full screen** and **Region** (no
+**Window**): choose **Region**, drag a box over the area to keep, and release; press
+**Escape** or right-click to cancel. Older versions offer full screen only there. The
 screenshot editor opens after capture. Draw boxes, arrows, or freehand marks, add
 text, blur sensitive details, or crop, then choose **Save changes**. Use **Attach**
 to keep the original or the trash button to discard the capture. To edit an attached
