@@ -1062,12 +1062,17 @@ async fn materialize_imported_attachments(
             // and require it inside the canonical root BEFORE creating
             // anything — a symlinked escape fails the commit — and re-verify
             // the created parent afterwards (TOCTOU belt-and-braces).
-            let canon_root = intent_core::canonicalize_async(root)
+            // Keep all operands verbatim on Windows so `starts_with` matches
+            // across MAX_PATH and internal fs writes/copies work on deep
+            // attachment paths; none of these canonical paths escape.
+            #[expect(clippy::disallowed_methods)]
+            let canon_root = tokio::fs::canonicalize(root)
                 .await
                 .map_err(|e| Error::Internal(format!("canonicalize workspace root failed: {e}")))?;
             let mut probe = parent.to_path_buf();
             let existing = loop {
-                match intent_core::canonicalize_async(&probe).await {
+                #[expect(clippy::disallowed_methods)]
+                match tokio::fs::canonicalize(&probe).await {
                     Ok(canon) => break canon,
                     Err(_) => match probe.parent() {
                         Some(p) => probe = p.to_path_buf(),
@@ -1081,7 +1086,8 @@ async fn materialize_imported_attachments(
             tokio::fs::create_dir_all(parent)
                 .await
                 .map_err(|e| Error::Internal(format!("create attachments dir failed: {e}")))?;
-            let parent = intent_core::canonicalize_async(parent).await.map_err(|e| {
+            #[expect(clippy::disallowed_methods)]
+            let parent = tokio::fs::canonicalize(parent).await.map_err(|e| {
                 Error::Internal(format!("canonicalize attachments dir failed: {e}"))
             })?;
             if !parent.starts_with(&canon_root) {

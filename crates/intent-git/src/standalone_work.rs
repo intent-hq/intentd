@@ -322,7 +322,8 @@ fn evaluate_repo(
     let modules = repo.commondir().join("modules");
     if !bare
         && modules.is_dir()
-        && intent_core::canonicalize(&modules).is_ok_and(|m| m.starts_with(root))
+        && intent_core::canonicalize(&modules)
+            .is_ok_and(|m| intent_core::canonical_path_starts_with(&m, root))
     {
         return evaluate_module_gitdirs(&modules, root, merged_heads, remote);
     }
@@ -552,7 +553,7 @@ fn has_external_worktree(repo: &Repository, root: &Path) -> Result<bool> {
         let Ok(path) = intent_core::canonicalize(worktree.path()) else {
             continue;
         };
-        if !path.starts_with(root) {
+        if !intent_core::canonical_path_starts_with(&path, root) {
             return Ok(true);
         }
     }

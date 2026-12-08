@@ -431,11 +431,17 @@ fn hydrate_submodule(
 
 /// Canonicalize `path` and require it to stay under the canonicalized
 /// `checkout_dir` — the materialized tree may commit symlinks anywhere.
+///
+/// Compares both operands in verbatim form so a short checkout root and a long
+/// (over 260-char) descendant stay in the same Windows path form, then
+/// simplifies the returned path for downstream `git` invocations.
 fn confined_to_checkout(checkout_dir: &Path, path: &Path) -> std::result::Result<PathBuf, String> {
-    let root = intent_core::canonicalize(checkout_dir)
+    #[expect(clippy::disallowed_methods)]
+    let root = std::fs::canonicalize(checkout_dir)
         .map_err(|e| format!("canonicalize checkout {}: {e}", checkout_dir.display()))?;
-    let resolved = intent_core::canonicalize(path)
-        .map_err(|e| format!("canonicalize {}: {e}", path.display()))?;
+    #[expect(clippy::disallowed_methods)]
+    let resolved =
+        std::fs::canonicalize(path).map_err(|e| format!("canonicalize {}: {e}", path.display()))?;
     if !resolved.starts_with(&root) {
         return Err(format!(
             "{} resolves to {} outside the checkout {}",
@@ -444,7 +450,7 @@ fn confined_to_checkout(checkout_dir: &Path, path: &Path) -> std::result::Result
             root.display()
         ));
     }
-    Ok(resolved)
+    Ok(intent_core::simplify_path(&resolved).to_path_buf())
 }
 
 /// Resolve an archive entry (`git/submodules/<n>.bundle`) to the file next

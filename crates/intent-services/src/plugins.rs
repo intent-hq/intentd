@@ -281,7 +281,7 @@ fn contained_file(root: &Path, relative: &str) -> Result<Option<PathBuf>, String
 fn contained(root: &Path, path: &Path) -> Result<PathBuf, String> {
     let resolved = intent_core::canonicalize(path)
         .map_err(|e| format!("cannot resolve `{}`: {e}", path.display()))?;
-    if resolved.starts_with(root) {
+    if intent_core::canonical_path_starts_with(&resolved, root) {
         Ok(resolved)
     } else {
         Err(format!(

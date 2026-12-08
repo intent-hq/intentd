@@ -864,7 +864,7 @@ pub(crate) fn read_installed(dir: &Path, path: &str) -> Option<Vec<u8>> {
     // Containment: the resolved file must be under the installed bundle.
     let root = intent_core::canonicalize(dir).ok()?;
     let resolved = intent_core::canonicalize(&target).ok()?;
-    if !resolved.starts_with(&root) {
+    if !intent_core::canonical_path_starts_with(&resolved, &root) {
         return None;
     }
     read_no_follow(&resolved).ok()

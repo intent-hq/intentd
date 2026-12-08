@@ -952,7 +952,7 @@ impl Services {
             };
             let canon = intent_core::canonicalize(&joined)
                 .map_err(|_| path_not_found("the bundle directory does not exist"))?;
-            if !canon.starts_with(&canon_root) {
+            if !intent_core::canonical_path_starts_with(&canon, &canon_root) {
                 return Err(path_not_found("the path is outside the workspace root"));
             }
             if !canon.is_dir() {

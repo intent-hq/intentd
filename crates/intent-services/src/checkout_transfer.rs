@@ -116,16 +116,25 @@ fn confined(root: &Path, canonical: &Path) -> bool {
         .is_ok_and(|rel| !rel.components().any(|part| is_git(part.as_os_str())))
 }
 
+/// Verbatim OS canonicalization for internal containment checks and deep-tree
+/// walking: all operands stay in one Windows path form (`\\?\C:\...`) even when
+/// a short checkout holds a >260-char descendant, and none of these canonical
+/// paths escape to external tools or `SQLite`.
+#[expect(clippy::disallowed_methods)]
+fn canonicalize_confined(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
 /// The canonical checkout and the canonical form of `rel` in it, which
 /// must exist and stay inside it after links are followed.
 fn resolve_source(checkout: &Path, rel: &str) -> Result<(PathBuf, PathBuf)> {
     let parts = plain_parts(rel).ok_or_else(|| outside(rel))?;
-    let root = intent_core::canonicalize(checkout)
+    let root = canonicalize_confined(checkout)
         .map_err(|_| refused("source-unavailable", "the agent's checkout is gone"))?;
     let joined = parts
         .iter()
         .fold(root.clone(), |path, part| path.join(part));
-    let Ok(canonical) = intent_core::canonicalize(&joined) else {
+    let Ok(canonical) = canonicalize_confined(&joined) else {
         // A broken link reads as missing, wherever it pointed.
         return Err(refused("not-found", rel));
     };
@@ -447,7 +456,7 @@ fn open_confined(root: &Path, canonical: &Path, shown: &str) -> Result<std::fs::
         options.custom_flags(libc::O_NOFOLLOW);
     }
     let file = options.open(canonical).map_err(|_| outside(shown))?;
-    let again = intent_core::canonicalize(canonical).map_err(|_| outside(shown))?;
+    let again = canonicalize_confined(canonical).map_err(|_| outside(shown))?;
     if again != canonical || !confined(root, &again) {
         return Err(outside(shown));
     }
@@ -626,7 +635,7 @@ impl<W: std::io::Write> Packer<W> {
         names.sort();
         for name in names {
             let entry_rel = rel.join(&name);
-            let resolved = intent_core::canonicalize(dir.join(&name)).ok();
+            let resolved = canonicalize_confined(&dir.join(&name)).ok();
             let Some(canonical) =
                 resolved.filter(|canonical| !is_git(&name) && confined(&self.root, canonical))
             else {
@@ -768,7 +777,7 @@ fn resolve_destination(dest_root: &Path, to: &str) -> Result<Destination> {
                 .is_some_and(|first| !first.eq_ignore_ascii_case(".intent"))
         })
         .ok_or_else(|| outside(to))?;
-    let root = intent_core::canonicalize(dest_root)
+    let root = canonicalize_confined(dest_root)
         .map_err(|e| io("the caller's checkout is unavailable", &e))?;
     let dest = parts
         .iter()
@@ -782,7 +791,7 @@ fn resolve_destination(dest_root: &Path, to: &str) -> Result<Destination> {
             _ => return Err(outside(to)),
         }
     }
-    let canonical = intent_core::canonicalize(&anchor).map_err(|_| outside(to))?;
+    let canonical = canonicalize_confined(&anchor).map_err(|_| outside(to))?;
     if !confined(&root, &canonical) {
         return Err(outside(to));
     }

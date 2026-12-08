@@ -652,7 +652,9 @@ pub(crate) fn resolve_asset_path(
     let path = canon_ws.join(asset_id);
     let canon_path = intent_core::canonicalize(&path)
         .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-    if !canon_path.starts_with(&canon_ws) || canon_path == canon_ws {
+    if intent_core::strip_canonical_prefix(&canon_path, &canon_ws)
+        .is_none_or(|rel| rel.as_os_str().is_empty())
+    {
         return Err(Error::InvalidParams(
             "Asset path escapes workspace asset directory".to_string(),
         ));

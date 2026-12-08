@@ -1580,7 +1580,7 @@ fn normalize_for_overlap(path: &std::path::Path) -> std::path::PathBuf {
 pub fn path_contains(parent: &std::path::Path, child: &std::path::Path) -> bool {
     let np = normalize_for_overlap(parent);
     let nc = normalize_for_overlap(child);
-    nc.starts_with(&np)
+    crate::canonical_path_starts_with(&nc, &np)
 }
 
 /// Whether `a` and `b` are the same directory or one lies inside the other.

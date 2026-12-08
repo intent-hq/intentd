@@ -136,9 +136,15 @@ fn resolve_cwd(checkout: &Path, cwd: Option<&str>) -> Option<PathBuf> {
     {
         return None;
     }
-    let root = intent_core::canonicalize(checkout).ok()?;
-    let resolved = intent_core::canonicalize(checkout.join(rel)).ok()?;
-    resolved.starts_with(&root).then_some(resolved)
+    // Compare both operands in verbatim form so containment holds across
+    // Windows MAX_PATH, then simplify at the boundary before spawning a shell.
+    #[expect(clippy::disallowed_methods)]
+    let root = std::fs::canonicalize(checkout).ok()?;
+    #[expect(clippy::disallowed_methods)]
+    let resolved = std::fs::canonicalize(checkout.join(rel)).ok()?;
+    resolved
+        .starts_with(&root)
+        .then(|| intent_core::simplify_path(&resolved).to_path_buf())
 }
 
 /// Login arguments for a default interactive shell, as a local terminal.

@@ -1783,7 +1783,7 @@ fn link_walkable(
     let Ok(target) = intent_core::canonicalize(link) else {
         return false;
     };
-    !target.starts_with(root)
+    !intent_core::canonical_path_starts_with(&target, root)
         && seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -248,12 +248,24 @@ pub fn strip_prefix_components(
             (None, _) => return Some(rest.map(std::path::Component::as_os_str).collect()),
             (Some(_), None) => return None,
             (Some(w), Some(t)) => {
-                let eq = if ignore_case {
-                    w.as_os_str().to_string_lossy().to_lowercase()
-                        == t.as_os_str().to_string_lossy().to_lowercase()
-                } else {
-                    w.as_os_str() == t.as_os_str()
-                };
+                #[cfg(windows)]
+                let prefix_eq = matches!(
+                    (w, *t),
+                    (std::path::Component::Prefix(wp), std::path::Component::Prefix(tp))
+                        if intent_core::canonical_path_starts_with(
+                            Path::new(tp.as_os_str()),
+                            Path::new(wp.as_os_str()),
+                        )
+                );
+                #[cfg(not(windows))]
+                let prefix_eq = false;
+                let eq = prefix_eq
+                    || if ignore_case {
+                        w.as_os_str().to_string_lossy().to_lowercase()
+                            == t.as_os_str().to_string_lossy().to_lowercase()
+                    } else {
+                        w.as_os_str() == t.as_os_str()
+                    };
                 if !eq {
                     return None;
                 }

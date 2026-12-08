@@ -1116,7 +1116,9 @@ pub(crate) fn resolve_within_root(
     for name in missing.into_iter().rev() {
         resolved.push(name);
     }
-    (resolved != root && resolved.starts_with(&root)).then_some(resolved)
+    intent_core::strip_canonical_prefix(&resolved, &root)
+        .is_some_and(|rel| !rel.as_os_str().is_empty())
+        .then_some(resolved)
 }
 
 /// Retire is only for daemon-owned checkouts — linked worktrees and
