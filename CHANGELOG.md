@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.380] - 2026-12-08
+
+### 🐛 Bug Fixes
+
+- *(shutdown)* Make task drain, listeners stop, and replica shutdown cancel-safe with per-step budgets ([#4240](https://github.com/intent-hq/intentd/pull/4240))
+- *(remote)* Reconcile plain-stop exit push with stop-ack wait and distinguish stop-ack timeout ([#4225](https://github.com/intent-hq/intentd/pull/4225))
+
+
 ## [0.11.379] - 2026-12-08
 
 ### 🚀 Features
