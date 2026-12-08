@@ -475,7 +475,7 @@ async fn task_status_terminal_guard_sees_session_relink_during_wait() {
     );
     session.task_note_id = Some(id.clone());
     rig.b
-        .update_agent_session(&session)
+        .update_agent_session(&rig.ws, &session)
         .await
         .expect("relink session during wait");
     rig.park.release();
