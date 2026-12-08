@@ -744,8 +744,10 @@ CREATE INDEX IF NOT EXISTS idx_job_kind_due ON job (tenant_id, kind, due_at) WHE
 -- `postgres/forge_budget.rs`): one row per (tenant, forge instance), a
 -- token bucket every background forge job of every process draws from, the
 -- rate-limit pause and the last quota probe. Each write locks the row.
--- tokens may go negative after an overrun.
+-- tokens may go negative after an overrun. waiting_* is a denied list
+-- take's mark (cost, first denial, expiry): smaller takes leave its cost.
 -- sqlite: 0216_forge_budget.sql
+-- sqlite: 0218_forge_budget_waiting.sql
 CREATE TABLE IF NOT EXISTS forge_budget (
     tenant_id text NOT NULL,
     forge_key text NOT NULL,
@@ -758,6 +760,9 @@ CREATE TABLE IF NOT EXISTS forge_budget (
     probe_remaining bigint,
     probe_limit bigint,
     probe_reset_at timestamptz,
+    waiting_cost bigint,
+    waiting_since timestamptz,
+    waiting_until timestamptz,
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (tenant_id, forge_key)
 );

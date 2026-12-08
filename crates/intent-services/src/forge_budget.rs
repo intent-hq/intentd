@@ -16,6 +16,11 @@
 //!   counted requests: a PR monitor poll [`PR_MONITOR_POLL_COST`], a
 //!   workspace refresh [`workspace_refresh_cost`], a repository list
 //!   [`REPOSITORY_LIST_COST`].
+//! - **Lists are not starved.** A denied repository list marks the bucket
+//!   as waiting; until it is served (or its mark expires,
+//!   [`FORGE_LIST_HOLD_TTL`] after its wait), smaller takes leave its cost
+//!   in the bucket. With no list waiting, small takes have the whole
+//!   bucket.
 //! - On-demand (user) forge calls take no tokens. The probe's `remaining`
 //!   counts them, so the refill slows when users spend quota.
 //! - **Pause.** A rate-limited background call closes the bucket
@@ -51,6 +56,13 @@ pub(crate) const FORGE_BUDGET_MIN_CAPACITY: u64 = 50;
 /// runs at most once a minute; a probe older than this no longer describes
 /// the window.
 pub(crate) const FORGE_PROBE_FRESH_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// How long a denied repository list's mark outlives the wait it was told.
+/// A deferred list is retried by a later sweep once its cached deferral
+/// ages out ([`crate::pr_discovery::WINDOW`]), so two windows cover a live
+/// waiter; a waiter that stopped retrying holds small takes back no longer.
+pub(crate) const FORGE_LIST_HOLD_TTL: Duration =
+    Duration::from_secs(2 * crate::pr_discovery::WINDOW.as_secs());
 
 /// One PR monitor poll: the PR read, its reviews and its comments.
 pub(crate) const PR_MONITOR_POLL_COST: u64 = crate::pr_monitor::PR_MONITOR_REQUESTS_PER_POLL;
@@ -111,6 +123,8 @@ pub(crate) fn forge_budget_policy(rate_per_hour: u64, share_percent: u64) -> For
             MAX_PR_MONITOR_QUOTA_SHARE_PERCENT,
         ),
         probe_fresh_for: FORGE_PROBE_FRESH_FOR,
+        hold_min_cost: REPOSITORY_LIST_COST,
+        hold_ttl: FORGE_LIST_HOLD_TTL,
     }
 }
 
@@ -693,6 +707,28 @@ mod tests {
         assert_eq!(REPOSITORY_LIST_COST, 40);
         assert_eq!(workspace_refresh_cost(0), 4);
         assert_eq!(workspace_refresh_cost(3), 16);
+    }
+
+    // Only a repository list marks the budget as waiting; every smaller
+    // background take holds back for it, and the smallest bucket still
+    // fits a list plus the largest small take, so a held take is never
+    // denied forever while the list waits.
+    #[test]
+    fn small_background_takes_hold_back_for_a_waiting_list() {
+        let policy = forge_budget_policy(MIN_PR_MONITOR_HOURLY_REQUEST_BUDGET, 50);
+        assert_eq!(policy.hold_min_cost, REPOSITORY_LIST_COST);
+        for small in [
+            PR_MONITOR_POLL_COST,
+            RECORD_READ_COST,
+            workspace_refresh_cost(1),
+        ] {
+            assert!(small < policy.hold_min_cost, "cost {small}");
+            assert!(
+                small + REPOSITORY_LIST_COST <= policy.capacity,
+                "cost {small}"
+            );
+        }
+        assert!(FORGE_LIST_HOLD_TTL >= 2 * crate::pr_discovery::WINDOW);
     }
 
     #[test]
