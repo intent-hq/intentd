@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.384] - 2026-12-08
+
+### 🚀 Features
+
+- Run PR monitor flush under job lease and delete cadence planner ([#4251](https://github.com/intent-hq/intentd/pull/4251))
+
+
 ## [0.11.383] - 2026-12-08
 
 ### 🚀 Features
