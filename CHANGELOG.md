@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.375] - 2026-12-08
+
+### 🐛 Bug Fixes
+
+- *(events)* Replay missed idle events on lagged bus for auto-commit and PR refresh ([#4224](https://github.com/intent-hq/intentd/pull/4224))
+
+
 ## [0.11.374] - 2026-12-08
 
 ### 🚀 Features
