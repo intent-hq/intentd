@@ -1492,7 +1492,7 @@ watches, its last update on GitHub as of the watch's latest check). Home's short
 keeps unfinished PRs ahead of merged or closed ones; the **+N** count in list view
 includes the other linked PRs, even when their details are not loaded.
 
-<!-- Sources: packages/cloudlands-fe/src/lib/components/workspace/{CompactWorkspaceInitializer,MultiSelectTabbedSidebar,CreateAgentSection}.svelte; packages/cloudlands-fe/src/lib/components/workspace/initializer/{InitialAgentPicker,RepoSelector,BranchSelector,SetupScriptPicker,SetupScriptEditor,StartOnPicker,WorkspaceCreateButton,CreateButtonProgress}.svelte; packages/cloudlands-fe/src/lib/components/modals/SetupScriptModal.svelte; packages/cloudlands-fe/src/store/renderer/slices/workspace-initializer/utils/agent-settings-repo-key.ts; packages/cloudlands-fe/src/features/onboarding/messages/ProjectPickerMessage.svelte; packages/cloudlands-fe/src/features/hardware-console/voice/transcription-service.ts; packages/cloudlands-fe/src/features/voice/components/{DictationStopButton,DictationMeter}.svelte; packages/cloudlands-fe/messages/en.json. -->
+<!-- Sources: packages/cloudlands-fe/src/lib/components/workspace/{CompactWorkspaceInitializer,MultiSelectTabbedSidebar,CreateAgentSection}.svelte; packages/cloudlands-fe/src/lib/components/workspace/initializer/{InitialAgentPicker,RepoSelector,BranchSelector,SetupScriptPicker,SetupScriptEditor,StartOnPicker,WorkspaceCreateButton,CreateButtonProgress}.svelte; packages/cloudlands-fe/src/lib/components/modals/SetupScriptModal.svelte; packages/cloudlands-fe/src/store/renderer/slices/workspace-initializer/utils/agent-settings-repo-key.ts; packages/cloudlands-fe/src/features/onboarding/messages/ProjectPickerMessage.svelte; packages/cloudlands-fe/src/features/hardware-console/voice/transcription-service.ts; packages/cloudlands-fe/src/features/voice/components/{DictationStopButton,DictationMeter}.svelte; packages/cloudlands-fe/src/features/voice/dictation-test.ts; packages/cloudlands-fe/src/lib/components/settings/VoiceDictationTest.svelte; packages/cloudlands-fe/messages/en.json. -->
 
 Open **New workspace** (`/workspace/new`), describe the work in the prompt, and
 choose **Create workspace**. During creation, the button shows the current step
@@ -1520,6 +1520,13 @@ controls and continue using their selected provider.
 **Transcribing…** stays visible while dictation is transcribed. If transcription
 fails, Intent retries up to three times and shows a toast for each retry before
 it reports the failure; a missing or rejected provider key fails right away.
+If the provider returns no text, a **No speech detected.** toast with **Open Settings**
+appears instead of inserting anything. To check a microphone and provider without
+touching a draft, use **Test dictation** in **Settings → Inputs → Voice dictation**
+(`/settings?tab=input#voice`): **Start test** records with the selected microphone and
+shows a live waveform (with a hint when no sound arrives), and **Stop** shows the
+transcript, "No speech detected", or an error with what to fix. Empty results and errors
+show a request ID that also appears in the app and daemon logs for that attempt.
 These controls open a picker or editor and preserve your prompt draft. **Codebase** lists
 your repositories once each, most recently used first, with search at the top;
 the selected codebase is included even if it has not reached your history yet.
