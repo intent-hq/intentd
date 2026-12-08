@@ -97,6 +97,41 @@ pub mod test_block;
 #[cfg(test)]
 mod tests;
 
+/// Test seam: parks [`Services::run_job_now`] for job (`kind`, `key`) after
+/// its first status read and before it takes the job lease, so a test can
+/// change the row in between. One-shot: the park is taken on arrival.
+#[cfg(test)]
+pub(crate) mod run_now_park {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+    use intentd_test_support::PausePoint;
+
+    type Parks = Mutex<HashMap<(String, String), Arc<PausePoint>>>;
+
+    fn parks() -> &'static Parks {
+        static PARKS: OnceLock<Parks> = OnceLock::new();
+        PARKS.get_or_init(Parks::default)
+    }
+
+    /// Parks the next `run_job_now` of (`kind`, `key`).
+    pub(crate) fn add(kind: &str, key: &str) -> Arc<PausePoint> {
+        let park = PausePoint::new(format!("run_job_now {kind} {key}"));
+        parks()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((kind.to_owned(), key.to_owned()), Arc::clone(&park));
+        park
+    }
+
+    pub(super) fn take(kind: &str, key: &str) -> Option<Arc<PausePoint>> {
+        parks()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(kind.to_owned(), key.to_owned()))
+    }
+}
+
 /// The lease TTL of a job run: renewed at half of it, and the bound on how
 /// long a killed runner's job waits before another runner may take it.
 pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(60);
@@ -502,10 +537,10 @@ impl Services {
     /// output.
     ///
     /// `Ok(None)` (and `run` never runs) when the row is missing or dead,
-    /// `ready` refuses it, its lease is held, or the class is full; also
-    /// when the lease is lost during the run, whose result is then not
-    /// recorded. `keyed` says whether the run may remove the row
-    /// ([`JobNext::Remove`]).
+    /// `ready` refuses it (asked before the lease and again under it), its
+    /// lease is held, or the class is full; also when the lease is lost
+    /// during the run, whose result is then not recorded. `keyed` says
+    /// whether the run may remove the row ([`JobNext::Remove`]).
     ///
     /// # Errors
     ///
@@ -517,7 +552,7 @@ impl Services {
         key: &str,
         class: JobClass,
         keyed: bool,
-        ready: impl FnOnce(&intent_store::JobStatus) -> bool,
+        ready: impl Fn(&intent_store::JobStatus) -> bool,
         run: impl FnOnce(LeaseFence) -> F,
     ) -> Result<Option<T>>
     where
@@ -527,8 +562,14 @@ impl Services {
         let Some(status) = store.job_status(kind, key).await? else {
             return Ok(None);
         };
+        // A cheap first look, so a call whose row is not ready writes no
+        // lease; readiness is decided again under the lease below.
         if status.state != JobState::Scheduled || !ready(&status) {
             return Ok(None);
+        }
+        #[cfg(test)]
+        if let Some(park) = run_now_park::take(kind, key) {
+            park.pause().await;
         }
         let kinds = [kind];
         let cap = JobCap {
@@ -542,24 +583,33 @@ impl Services {
             return Ok(None);
         };
         let keeper = LeaseKeeper::keep(store.clone(), lease);
-        let retry_after = job_retry_after(status.attempt.saturating_add(1), status.period);
         let started = {
             let held = keeper.lease().await;
             match held.as_ref() {
-                Some(lease) => {
-                    // Under the lease no runner starts the row between the
-                    // pull and the start; the start clears the pull's wake.
-                    let due = if status.due_in.is_zero() {
-                        Ok(true)
-                    } else {
-                        store.pull_job_due(kind, key, Duration::ZERO).await
-                    };
-                    match due {
-                        Ok(true) => store.start_job(lease, retry_after).await,
-                        Ok(false) => Ok(None),
-                        Err(e) => Err(e),
+                // The first look is stale by now: a run that held the lease
+                // may have finished and released it in between, so its
+                // finish and next due time decide (the review of #4219).
+                Some(lease) => match store.job_status(kind, key).await {
+                    Ok(Some(status)) if status.state == JobState::Scheduled && ready(&status) => {
+                        let retry_after =
+                            job_retry_after(status.attempt.saturating_add(1), status.period);
+                        // Under the lease no runner starts the row between
+                        // the pull and the start; the start clears the
+                        // pull's wake.
+                        let due = if status.due_in.is_zero() {
+                            Ok(true)
+                        } else {
+                            store.pull_job_due(kind, key, Duration::ZERO).await
+                        };
+                        match due {
+                            Ok(true) => store.start_job(lease, retry_after).await,
+                            Ok(false) => Ok(None),
+                            Err(e) => Err(e),
+                        }
                     }
-                }
+                    Ok(_) => Ok(None),
+                    Err(e) => Err(e),
+                },
                 None => Ok(None),
             }
         };

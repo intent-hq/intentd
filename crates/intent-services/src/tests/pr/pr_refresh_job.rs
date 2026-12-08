@@ -182,3 +182,51 @@ async fn an_agent_starting_pulls_the_row_due_within_the_active_interval() {
     .await;
     svc.agent_activity_end(&ws);
 }
+
+/// An automatic refresh decides readiness under the job lease, not only on
+/// the status it read before taking it: a call that read a run in flight
+/// (no finish since its start, so ready), and whose run then finished and
+/// released the lease before this call took it, skips with no forge read
+/// instead of repeating the refresh just done.
+#[tokio::test]
+async fn an_automatic_refresh_rechecks_readiness_under_the_job_lease() {
+    let forge = Arc::new(StubForge::default());
+    let (_t, svc, ws) = setup(forge.clone(), Some(42)).await;
+    let store = svc.store().clone();
+    let hour = std::time::Duration::from_secs(3600);
+    // Another run is in flight: it holds the job lease and started the row.
+    let lease = store
+        .acquire_job_lease(PR_REFRESH_JOB, ws.as_str(), hour, u32::MAX)
+        .await
+        .unwrap()
+        .expect("the job lease is free");
+    store
+        .start_job(&lease, hour)
+        .await
+        .unwrap()
+        .expect("the run starts");
+    let before = row(&svc, &ws).await.unwrap();
+    assert!(before.since_finished.is_none() && !before.due_in.is_zero());
+
+    let park = crate::jobs::run_now_park::add(PR_REFRESH_JOB, ws.as_str());
+    let call = tokio::spawn({
+        let (svc, ws) = (svc.clone(), ws.clone());
+        async move { svc.refresh_workspace_pr_automatically_for_test(&ws).await }
+    });
+    park.wait_reached().await;
+    // The run finishes and frees the lease before the call takes it.
+    store
+        .finish_job(&lease, intent_store::JobResult::Done { next: Some(hour) })
+        .await
+        .unwrap();
+    store.release_lease(lease).await.unwrap();
+    park.release();
+
+    assert_eq!(call.await.unwrap().unwrap(), "skipped");
+    assert!(
+        forge.seen_get_pr.lock().unwrap().is_empty(),
+        "no second forge read inside the interval"
+    );
+    let after = row(&svc, &ws).await.unwrap();
+    assert!(after.finished && !after.due_in.is_zero(), "{after:?}");
+}
