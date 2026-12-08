@@ -332,8 +332,13 @@ pub(crate) async fn resolve_cwd_within_workspace(
 /// accepted residual on the `file.*` path.
 fn enforce_cwd_symlink_containment(root: &str, full: &Path) -> Result<(), HostExecError> {
     let denied = || HostExecError::internal("Access denied: cwd outside workspace");
-    let canon_root = intent_core::canonicalize(root).map_err(|_| denied())?;
-    let canon_full = intent_core::canonicalize(full).map_err(|_| denied())?;
+    // Internal-only containment gate: both operands stay verbatim on Windows so
+    // `starts_with` matches even when a nested path exceeds MAX_PATH, and
+    // neither canonical path escapes this function.
+    #[expect(clippy::disallowed_methods)]
+    let canon_root = std::fs::canonicalize(root).map_err(|_| denied())?;
+    #[expect(clippy::disallowed_methods)]
+    let canon_full = std::fs::canonicalize(full).map_err(|_| denied())?;
     if !cwd_within_root(&canon_root, &canon_full) {
         return Err(denied());
     }

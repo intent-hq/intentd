@@ -469,14 +469,19 @@ pub(super) fn checkout_path(checkout: &Path, rel: &str) -> Option<PathBuf> {
             _ => return None,
         }
     }
-    let root = intent_core::canonicalize(checkout).ok()?;
+    // Internal-only containment gate: both operands stay verbatim on Windows so
+    // `strip_prefix` matches even when a nested path exceeds MAX_PATH, and
+    // neither canonical path escapes this function.
+    #[expect(clippy::disallowed_methods)]
+    let root = std::fs::canonicalize(checkout).ok()?;
     // The deepest part that exists decides where the path leads; what does
     // not exist yet (a file a write makes) follows it.
     let mut existing = joined.as_path();
     while std::fs::symlink_metadata(existing).is_err() {
         existing = existing.parent()?;
     }
-    let canonical = intent_core::canonicalize(existing).ok()?;
+    #[expect(clippy::disallowed_methods)]
+    let canonical = std::fs::canonicalize(existing).ok()?;
     let inside = canonical
         .strip_prefix(&root)
         .is_ok_and(|rest| !rest.components().any(|part| is_git(part.as_os_str())));

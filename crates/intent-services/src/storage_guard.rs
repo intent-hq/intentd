@@ -1519,29 +1519,33 @@ fn linear_regression_consumption_rate(points: &[(f64, f64)]) -> f64 {
     -(num / den)
 }
 
+// Internal-only containment gate: all operands stay verbatim on Windows so
+// `starts_with` / `strip_prefix` match even when a nested path exceeds
+// MAX_PATH, and no canonical path escapes this function.
+#[expect(clippy::disallowed_methods)]
 fn is_path_within_managed_roots(
     target: &Path,
     workspaces_root: Option<&Path>,
     data_dir: &Path,
     temp_roots: &[PathBuf],
 ) -> bool {
-    let Ok(canon) = intent_core::canonicalize(target) else {
+    let Ok(canon) = std::fs::canonicalize(target) else {
         return false;
     };
     if let Some(ws_root) = workspaces_root {
-        if let Ok(ws_canon) = intent_core::canonicalize(ws_root) {
+        if let Ok(ws_canon) = std::fs::canonicalize(ws_root) {
             if canon.starts_with(&ws_canon) && canon != ws_canon {
                 return true;
             }
         }
     }
-    if let Ok(data_canon) = intent_core::canonicalize(data_dir) {
+    if let Ok(data_canon) = std::fs::canonicalize(data_dir) {
         if canon.starts_with(&data_canon) && canon != data_canon {
             return true;
         }
     }
     for tr in temp_roots {
-        if let Ok(tr_canon) = intent_core::canonicalize(tr) {
+        if let Ok(tr_canon) = std::fs::canonicalize(tr) {
             if let Ok(rel) = canon.strip_prefix(&tr_canon) {
                 if let Some(first) = rel.components().next() {
                     let top = first.as_os_str().to_string_lossy();
