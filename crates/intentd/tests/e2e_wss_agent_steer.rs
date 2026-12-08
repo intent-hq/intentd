@@ -690,8 +690,9 @@ async fn steer_mid_turn_keeps_one_turn_over_wss() {
         events.iter().any(|e| e["type"] == "agent:message"
             && e["data"]["role"] == "user"
             && e["data"]["messageId"].as_str().or(e["data"]["id"].as_str())
-                == Some(steer_row_id.as_str())),
-        "the steered row is echoed: {events:?}"
+                == Some(steer_row_id.as_str())
+            && e["data"]["submissionIds"] == json!([steer_row_id])),
+        "the steered row is echoed with submissionIds: {events:?}"
     );
 
     let steers = read_jsonl(&rig.steer_log);
@@ -712,6 +713,11 @@ async fn steer_mid_turn_keeps_one_turn_over_wss() {
         .expect("steer row persisted");
     assert_eq!(steer_row["role"], "user");
     assert_eq!(steer_row["metadata"]["delivery"], "steer", "{steer_row}");
+    assert_eq!(
+        steer_row["metadata"]["submissionIds"],
+        json!([steer_row_id]),
+        "steered row must carry submissionIds for FE correlation: {steer_row}"
+    );
     // The steer split the turn's reply: the output before it, the steered
     // row, then the output after it.
     assert_eq!(
@@ -723,6 +729,113 @@ async fn steer_mid_turn_keeps_one_turn_over_wss() {
             ("assistant", "STEERED:ALSO_PINEAPPLE\n".to_string()),
         ],
         "{messages:?}"
+    );
+}
+
+/// A queued entry steered mid-turn via `agent.sendQueuedMessageNow { mode: "steer" }`
+/// stamps its full `submissionIds` (including merged aliases) onto the persisted
+/// user row, `agent:message` echo, and RPC reply so the renderer retires every
+/// contributing submission.
+#[tokio::test]
+async fn steer_queued_message_persists_submission_ids_over_wss() {
+    let Some(script) = gate("WSS queued steer correlation E2E") else {
+        return;
+    };
+    let behavior = json!({
+        "response": "STEER_QUEUED_REPLY",
+        "agentInfo": claude_info(),
+        "steering": { "advertise": true, "holdOn": "HOLD_FOR_STEER" },
+    });
+    let mut rig = start_rig(&script, &behavior).await;
+    let (ws_id, agent_id) = (rig.ws_id.clone(), rig.agent_id.clone());
+
+    let first = wss_rpc(
+        &mut rig.rpc,
+        20,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": agent_id, "content": "please HOLD_FOR_STEER" }),
+    )
+    .await;
+    assert_eq!(first["queued"], json!(false), "{first}");
+    let _ = await_first_chunk(&mut rig.sub, &agent_id).await;
+
+    let q1 = wss_rpc(
+        &mut rig.rpc,
+        21,
+        "agent.queueMessage",
+        json!({ "workspaceId": ws_id, "agentId": agent_id, "messageId": "sub-queued-1", "content": "FIRST_PART" }),
+    )
+    .await;
+    assert_eq!(q1["success"], json!(true), "{q1}");
+    let q2 = wss_rpc(
+        &mut rig.rpc,
+        22,
+        "agent.queueMessage",
+        json!({ "workspaceId": ws_id, "agentId": agent_id, "messageId": "sub-queued-2", "content": "ALSO_PINEAPPLE" }),
+    )
+    .await;
+    assert_eq!(q2["success"], json!(true), "{q2}");
+    let entry_id = q2["queuedMessage"]["id"]
+        .as_str()
+        .expect("merged queued entry id")
+        .to_string();
+
+    let steered = wss_rpc(
+        &mut rig.rpc,
+        23,
+        "agent.sendQueuedMessageNow",
+        json!({ "workspaceId": ws_id, "agentId": agent_id, "messageId": entry_id, "mode": "steer" }),
+    )
+    .await;
+    assert_eq!(steered["success"], json!(true), "{steered}");
+    assert_eq!(steered["queued"], json!(false), "{steered}");
+    let reply_ids: Vec<&str> = steered["submissionIds"]
+        .as_array()
+        .expect("submissionIds in steer reply")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        reply_ids.contains(&"sub-queued-1") && reply_ids.contains(&"sub-queued-2"),
+        "steer reply must include all merged submissionIds: {steered}"
+    );
+
+    let events = turn_events(&mut rig.sub, &agent_id).await;
+    let echoed = events
+        .iter()
+        .find(|e| {
+            e["type"] == "agent:message"
+                && e["data"]["role"] == "user"
+                && e["data"]["messageId"].as_str().or(e["data"]["id"].as_str())
+                    == Some(entry_id.as_str())
+        })
+        .expect("agent:message echo for steered queued entry");
+    let echoed_ids: Vec<&str> = echoed["data"]["submissionIds"]
+        .as_array()
+        .expect("submissionIds in agent:message")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        echoed_ids.contains(&"sub-queued-1") && echoed_ids.contains(&"sub-queued-2"),
+        "agent:message echo must carry merged submissionIds: {echoed}"
+    );
+
+    let messages = conversation(&mut rig.rpc, 24, &ws_id, &agent_id).await;
+    let steer_row = messages
+        .iter()
+        .find(|m| m["id"] == json!(entry_id))
+        .expect("persisted steered queued row");
+    assert_eq!(steer_row["metadata"]["delivery"], "steer", "{steer_row}");
+    let persisted_ids: Vec<&str> = steer_row["metadata"]["submissionIds"]
+        .as_array()
+        .expect("persisted submissionIds")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        persisted_ids.contains(&"sub-queued-1") && persisted_ids.contains(&"sub-queued-2"),
+        "persisted steered row must carry merged submissionIds: {steer_row}"
     );
 }
 

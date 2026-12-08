@@ -250,6 +250,11 @@ impl AgentManager {
                 .await?
             {
                 let message_id = message_id.unwrap_or_else(new_message_id);
+                let mut options = options;
+                crate::agent_ops::stamp_direct_correlation(
+                    &mut options.message_metadata,
+                    &message_id,
+                );
                 return self
                     .persist_steer_row(
                         &agent_id,
@@ -360,6 +365,9 @@ impl AgentManager {
         self.services
             .commit_provisional_queue_delivery(&agent_id, std::slice::from_ref(&entry));
         self.services.persist_queue_snapshot(&agent_id).await;
+        entry.stamp_correlation();
+        let mut options = options;
+        options.message_metadata = entry.message_metadata.clone();
         let result = self
             .persist_steer_row(
                 &agent_id,
@@ -487,8 +495,14 @@ impl AgentManager {
             "success": true,
             "queued": false,
             "messageId": message.id,
-            "submissionIds": [message.id],
         });
+        if let Some(sources) = metadata.get("recoverySources") {
+            result["recoverySources"] = sources.clone();
+        } else if let Some(ids) = metadata.get("submissionIds") {
+            result["submissionIds"] = ids.clone();
+        } else {
+            result["submissionIds"] = json!([message.id]);
+        }
         if let Some(turn_id) = turn_id {
             result["turnId"] = json!(turn_id);
         }
