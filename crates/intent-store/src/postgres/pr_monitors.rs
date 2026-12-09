@@ -28,9 +28,10 @@ use crate::pr_monitor_repo::{
     check_rearm_compatible, check_replacement_identity, kind_word, monitor_from_row, pending_to_db,
     provider_word, qualified_from_row, state_to_db, target_number, validate_monitor_target,
     workspace_reads_by_workspace_from_rows, workspace_reads_from_rows, MonitorQualificationOutcome,
-    MonitorTargetProvenance, PersistedMonitorTarget, PrMonitorPollUpdate, PreparedMonitorWrite,
-    QualifiedPrMonitor, TargetColumns, WorkspacePrMonitorReads, COLUMNS, LEGACY_LOOKUP,
-    PAUSE_UNTIL_SEPARATOR, PR_MONITOR_PAUSE_MARKER, PR_MONITOR_SWEEP_BATCH, TARGET_COLUMNS,
+    MonitorTargetProvenance, PersistedMonitorTarget, PrMonitorPollUpdate,
+    PrMonitorQueuedWakeRecord, PreparedMonitorWrite, QualifiedPrMonitor, TargetColumns,
+    WorkspacePrMonitorReads, COLUMNS, LEGACY_LOOKUP, PAUSE_UNTIL_SEPARATOR,
+    PR_MONITOR_PAUSE_MARKER, PR_MONITOR_SWEEP_BATCH, TARGET_COLUMNS,
 };
 use crate::subscription_agent_repo::{SubscriptionAgentProjection, IDS_PER_STATEMENT};
 use crate::QuotaWrite;
@@ -219,7 +220,8 @@ impl PgStore {
         now: &str,
     ) -> Result<bool> {
         let sql = format!(
-            "UPDATE pr_monitor SET state = 'cancelled', updated_at = $2 \
+            "UPDATE pr_monitor SET state = 'cancelled', updated_at = $2, \
+             queued_wake_message_id = NULL, queued_wake_baseline = NULL \
              WHERE tenant_id = $1 AND state = 'active' AND {}",
             captured_columns(3)
         );
@@ -712,7 +714,8 @@ impl PgStore {
         let context = "update pr monitor state failed";
         let mut tx = self.begin_write().await?;
         let changed = sqlx::query(
-            "UPDATE pr_monitor SET state = $2, updated_at = $3 \
+            "UPDATE pr_monitor SET state = $2, updated_at = $3, \
+             queued_wake_message_id = NULL, queued_wake_baseline = NULL \
              WHERE tenant_id = $1 AND monitor_id = $4 AND state = 'active'",
         )
         .bind(self.tenant())
@@ -787,6 +790,76 @@ impl PgStore {
         Ok(changed > 0)
     }
 
+    pub async fn get_pr_monitor_queued_wake(
+        &self,
+        monitor_id: &PrMonitorId,
+    ) -> Result<Option<PrMonitorQueuedWakeRecord>> {
+        let context = "get pr monitor queued wake failed";
+        let mut tx = self.begin().await?;
+        let row = sqlx::query(
+            "SELECT queued_wake_message_id, queued_wake_baseline \
+             FROM pr_monitor WHERE tenant_id = $1 AND monitor_id = $2",
+        )
+        .bind(self.tenant())
+        .bind(&monitor_id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| internal(context, e))?;
+        tx.commit().await.map_err(|e| internal(context, e))?;
+        Ok(row.and_then(|r| {
+            let message_id: Option<String> = r.get("queued_wake_message_id");
+            let baseline: Option<String> = r.get("queued_wake_baseline");
+            message_id.map(|message_id| PrMonitorQueuedWakeRecord {
+                message_id,
+                baseline,
+            })
+        }))
+    }
+
+    pub async fn set_pr_monitor_queued_wake(
+        &self,
+        monitor_id: &PrMonitorId,
+        expected_updated_at: &str,
+        message_id: &str,
+        baseline: Option<&str>,
+    ) -> Result<bool> {
+        let context = "set pr monitor queued wake failed";
+        let mut tx = self.begin_write().await?;
+        let changed = sqlx::query(
+            "UPDATE pr_monitor SET queued_wake_message_id = $2, queued_wake_baseline = $3 \
+             WHERE tenant_id = $1 AND monitor_id = $4 AND state = 'active' AND updated_at = $5",
+        )
+        .bind(self.tenant())
+        .bind(message_id)
+        .bind(baseline)
+        .bind(&monitor_id.0)
+        .bind(expected_updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| internal(context, e))?
+        .rows_affected();
+        tx.commit().await.map_err(|e| internal(context, e))?;
+        Ok(changed > 0)
+    }
+
+    pub async fn clear_pr_monitor_queued_wake(&self, monitor_id: &PrMonitorId) -> Result<bool> {
+        let context = "clear pr monitor queued wake failed";
+        let mut tx = self.begin_write().await?;
+        let changed = sqlx::query(
+            "UPDATE pr_monitor SET queued_wake_message_id = NULL, queued_wake_baseline = NULL \
+             WHERE tenant_id = $1 AND monitor_id = $2 \
+             AND (queued_wake_message_id IS NOT NULL OR queued_wake_baseline IS NOT NULL)",
+        )
+        .bind(self.tenant())
+        .bind(&monitor_id.0)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| internal(context, e))?
+        .rows_affected();
+        tx.commit().await.map_err(|e| internal(context, e))?;
+        Ok(changed > 0)
+    }
+
     pub async fn annotate_active_pr_monitors_pause(&self, pause: &str) -> Result<u64> {
         let context = "annotate active pr monitors pause failed";
         let mut tx = self.begin_write().await?;
@@ -814,7 +887,7 @@ impl PgStore {
         let sql = format!(
             "UPDATE pr_monitor SET agent_id = $2, last_snapshot = $3, baseline_snapshot = $4, \
              pending_changes = $5, pending_since = $6, last_change_at = $7, last_polled_at = $8, \
-             last_error = {}, updated_at = $10 \
+             last_error = {}, updated_at = $10, queued_wake_message_id = NULL, queued_wake_baseline = NULL \
              WHERE tenant_id = $1 AND monitor_id = $11 AND agent_id = $12 AND state = 'active' \
              AND updated_at = $13",
             pause_preserving_last_error("$9", "$14", "$10")
@@ -852,7 +925,8 @@ impl PgStore {
         let context = "transfer pr monitors failed";
         let mut tx = self.begin_write().await?;
         let rows = sqlx::query(
-            "UPDATE pr_monitor SET agent_id = $2, updated_at = $3 \
+            "UPDATE pr_monitor SET agent_id = $2, updated_at = $3, \
+             queued_wake_message_id = NULL, queued_wake_baseline = NULL \
              WHERE tenant_id = $1 AND agent_id = $4 AND state = 'active' RETURNING monitor_id",
         )
         .bind(self.tenant())
@@ -982,7 +1056,8 @@ impl PgStore {
         let sql = format!(
             "UPDATE pr_monitor SET agent_id = $2, state = $3, last_snapshot = $4, \
              baseline_snapshot = $5, pending_changes = $6, pending_since = $7, \
-             last_change_at = $8, last_polled_at = $9, last_error = $10, updated_at = $11 \
+             last_change_at = $8, last_polled_at = $9, last_error = $10, updated_at = $11, \
+             queued_wake_message_id = NULL, queued_wake_baseline = NULL \
              WHERE tenant_id = $1 AND state = 'active' AND {}",
             captured_columns(12)
         );
@@ -1014,7 +1089,8 @@ impl PgStore {
         now: &str,
     ) -> Result<PreparedMonitorWrite> {
         let sql = format!(
-            "UPDATE pr_monitor SET state = 'cancelled', updated_at = $2 \
+            "UPDATE pr_monitor SET state = 'cancelled', updated_at = $2, \
+             queued_wake_message_id = NULL, queued_wake_baseline = NULL \
              WHERE tenant_id = $1 AND state = 'active' AND {}",
             captured_columns(3)
         );
@@ -1084,7 +1160,8 @@ impl PgStore {
              updated_at = $5, target_provider = 'github', \
              target_instance_base_url = 'https://github.com', target_project_path = $7, \
              target_kind = 'pull-request', target_provenance = 'legacy-github-writer', \
-             target_unresolved_reason = NULL \
+             target_unresolved_reason = NULL, \
+             queued_wake_message_id = NULL, queued_wake_baseline = NULL \
              WHERE tenant_id = $1 AND monitor_id = $8 AND agent_id = $9 AND workspace_id = $10 \
              AND repo_owner = $11 AND repo_name = $12 AND pr_number = $13 \
              AND state = 'active' AND updated_at = $14 \

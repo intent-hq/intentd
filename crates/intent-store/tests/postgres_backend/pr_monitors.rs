@@ -1922,3 +1922,180 @@ parity_test!(pr_monitor_finished_cleanup, |store, tenant| {
         .is_empty());
     assert_eq!(store.sweep_finished_pr_monitors(T2).await.unwrap(), 0);
 });
+
+parity_test!(
+    pr_monitor_queued_wake_round_trip_and_clears,
+    |store, tenant| {
+        let ws = Workspace {
+            id: wid("ws-qw"),
+            title: format!("{tenant} ws-qw"),
+            branch: "main".into(),
+            created_at: T0.into(),
+            updated_at: T0.into(),
+            ..Default::default()
+        };
+        store.insert_workspace(&ws).await.unwrap();
+        for ag in ["agent-a", "agent-b"] {
+            store
+                .insert_agent_session(&AgentSession {
+                    id: aid(ag),
+                    workspace_id: wid("ws-qw"),
+                    name: format!("{tenant} {ag}"),
+                    created_at: T0.into(),
+                    updated_at: T0.into(),
+                    ..AgentSession::default()
+                })
+                .await
+                .unwrap();
+        }
+        let m1 = monitor(
+            &(
+                "m-qw-1",
+                "agent-a",
+                "ws-qw",
+                "o",
+                "r",
+                10,
+                PrMonitorState::Active,
+                T0,
+                T0,
+            ),
+            tenant,
+        );
+        let m2 = monitor(
+            &(
+                "m-qw-2",
+                "agent-a",
+                "ws-qw",
+                "o",
+                "r",
+                11,
+                PrMonitorState::Active,
+                T0,
+                T0,
+            ),
+            tenant,
+        );
+        let m3 = monitor(
+            &(
+                "m-qw-3",
+                "agent-a",
+                "ws-qw",
+                "o",
+                "r",
+                12,
+                PrMonitorState::Active,
+                T0,
+                T0,
+            ),
+            tenant,
+        );
+        for m in [&m1, &m2, &m3] {
+            assert!(store
+                .insert_qualified_pr_monitor(
+                    m,
+                    &gh("o/r", u64::try_from(m.pr_number).unwrap()),
+                    MonitorTargetProvenance::LegacyGithubWriter,
+                )
+                .await
+                .unwrap());
+        }
+
+        // Initially empty.
+        assert!(store
+            .get_pr_monitor_queued_wake(&m1.monitor_id)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Stale expected_updated_at is rejected.
+        assert!(!store
+            .set_pr_monitor_queued_wake(&m1.monitor_id, T1, "msg-stale", Some("{}"))
+            .await
+            .unwrap());
+        assert!(store
+            .get_pr_monitor_queued_wake(&m1.monitor_id)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Matching expected_updated_at persists message_id and baseline.
+        assert!(store
+            .set_pr_monitor_queued_wake(&m1.monitor_id, T0, "msg-1", Some(r#"{"head":"a"}"#))
+            .await
+            .unwrap());
+        let rec = store
+            .get_pr_monitor_queued_wake(&m1.monitor_id)
+            .await
+            .unwrap()
+            .expect("persisted queued wake");
+        assert_eq!(rec.message_id, "msg-1");
+        assert_eq!(rec.baseline.as_deref(), Some(r#"{"head":"a"}"#));
+
+        // Explicit clear removes both columns.
+        assert!(store
+            .clear_pr_monitor_queued_wake(&m1.monitor_id)
+            .await
+            .unwrap());
+        assert!(!store
+            .clear_pr_monitor_queued_wake(&m1.monitor_id)
+            .await
+            .unwrap());
+        assert!(store
+            .get_pr_monitor_queued_wake(&m1.monitor_id)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Re-arm clears queued wake atomically.
+        assert!(store
+            .set_pr_monitor_queued_wake(&m1.monitor_id, T0, "msg-rearm", Some("{}"))
+            .await
+            .unwrap());
+        assert!(store
+            .rearm_legacy_pr_monitor(&m1, &aid("agent-a"), &gh("o/r", 10), Some("{}"), T1, None,)
+            .await
+            .unwrap());
+        assert!(store
+            .get_pr_monitor_queued_wake(&m1.monitor_id)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Cancel clears queued wake atomically.
+        assert!(store
+            .set_pr_monitor_queued_wake(&m2.monitor_id, T0, "msg-cancel", Some("{}"))
+            .await
+            .unwrap());
+        assert!(store
+            .update_pr_monitor_state(&m2.monitor_id, PrMonitorState::Cancelled, T1)
+            .await
+            .unwrap());
+        assert!(store
+            .get_pr_monitor_queued_wake(&m2.monitor_id)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Transfer clears queued wake atomically.
+        assert!(store
+            .set_pr_monitor_queued_wake(&m3.monitor_id, T0, "msg-xfer", Some("{}"))
+            .await
+            .unwrap());
+        let moved = store
+            .transfer_active_pr_monitors(&aid("agent-a"), &aid("agent-b"), T1)
+            .await
+            .unwrap();
+        assert!(moved.contains(&m3.monitor_id));
+        assert!(store
+            .get_pr_monitor_queued_wake(&m3.monitor_id)
+            .await
+            .unwrap()
+            .is_none());
+
+        // `is_agent_queue_entry_done` returns false for an unknown/pending id
+        // (completed entries are covered in `queued_wake_coalescing.rs` on
+        // SQLite and `single_flight_leases.rs` on Postgres `agent_queue_done`).
+        assert!(!store.is_agent_queue_entry_done("q-done-1").await.unwrap());
+    }
+);

@@ -84,7 +84,8 @@ impl crate::SqliteStore {
              last_error=CASE WHEN target_provenance='unresolved' THEN ?20 ELSE {} END, updated_at=?4,
              target_provider='github', target_instance_base_url='https://github.com',
              target_project_path=?6, target_kind='pull-request',
-             target_provenance='legacy-github-writer', target_unresolved_reason=NULL
+             target_provenance='legacy-github-writer', target_unresolved_reason=NULL,
+             queued_wake_message_id=NULL, queued_wake_baseline=NULL
              WHERE monitor_id=?7 AND agent_id=?8 AND workspace_id=?9
              AND repo_owner=?10 AND repo_name=?11 AND pr_number=?12
              AND state='active' AND updated_at=?13

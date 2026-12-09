@@ -431,6 +431,17 @@ impl Store {
     pub async fn load_all_agent_queues(&self) -> Result<Vec<AgentQueueRow>> {
         dispatch!(self, backend => backend.load_all_agent_queues().await)
     }
+
+    /// Whether `message_id` is already marked done in durable queue history
+    /// (`agent_queue_done` on Postgres, or a completed `agent_queue_admission`
+    /// row on either backend).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database query fails.
+    pub async fn is_agent_queue_entry_done(&self, message_id: &str) -> Result<bool> {
+        dispatch!(self, backend => backend.is_agent_queue_entry_done(message_id).await)
+    }
 }
 
 impl crate::SqliteStore {
@@ -545,5 +556,16 @@ impl crate::SqliteStore {
             .await
             .map_err(|e| Error::Internal(format!("delete agent queue failed: {e}")))?;
         Ok(())
+    }
+
+    pub async fn is_agent_queue_entry_done(&self, message_id: &str) -> Result<bool> {
+        let done: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM agent_queue_admission WHERE id = ?1 AND phase = 'completed')",
+        )
+        .bind(message_id)
+        .fetch_one(self.read_pool())
+        .await
+        .map_err(|e| Error::Internal(format!("check agent queue done failed: {e}")))?;
+        Ok(done)
     }
 }

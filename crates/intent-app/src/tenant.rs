@@ -82,7 +82,8 @@ struct BackgroundLoop {
 const BACKGROUND_LOOPS: &[BackgroundLoop] = &[
     // Background PR refresh (§7.6), PR monitors (`ws.pr.monitor`), and
     // completion delivery (`completion.child`, `completion.group`) run as
-    // keyed jobs: see `shared_jobs`.
+    // keyed jobs: see `shared_jobs`. The `agent:idle` PR nudge runs as a
+    // direct trigger in `Services::agent_completion_triggers`.
     // Auto-commit-on-idle worker (LNI-1, §5.6): subscribe to `agent:idle` and
     // commit each task-linked agent's changes with `Agent-Id:` and
     // `Linked-Note-Id:` trailers via `git_agent_commit`. No-op-safe without an
@@ -99,15 +100,6 @@ const BACKGROUND_LOOPS: &[BackgroundLoop] = &[
         name: "push_publisher",
         gate: LoopGate::Orchestration,
         start: Services::spawn_push_publisher,
-    },
-    // Idle PR nudge worker: on `agent:idle`, make that workspace's
-    // `pr.refresh` job due now (unless it ran within the idle gate) and poll
-    // its stale PR monitors once, through the shared forge budget and pause.
-    // No-op-safe without an event bus. Aborted on clean shutdown.
-    BackgroundLoop {
-        name: "idle_pr_refresh",
-        gate: LoopGate::Orchestration,
-        start: Services::spawn_idle_pr_refresh_loop,
     },
     // Agent-locks recompute worker (§5.19/§6.5): watch agent lifecycle, task
     // status, auto-commit policy, and tracked-change events and publish the

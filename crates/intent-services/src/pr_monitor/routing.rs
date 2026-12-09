@@ -458,7 +458,7 @@ impl Services {
         if !authority.commit(self, write).await? {
             return Ok(None);
         }
-        self.forget_queued_pr_monitor_wake(&monitor.monitor_id);
+        // `prepare_monitor_replace` cleared any persisted queued-wake record.
         Ok(Some(monitor))
     }
 

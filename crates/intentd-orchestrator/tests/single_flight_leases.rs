@@ -815,3 +815,291 @@ async fn a_subscription_catches_up_once_on_owner_takeover() {
         to_seq
     );
 }
+
+/// Slice 4b: persisting or clearing a PR monitor's queued-wake record runs
+/// under the `pr.monitor` job lease's write guard on Postgres; firing the
+/// lease via the [`LeaseLoss`](intent_store::LeaseLoss) seam fences both
+/// writes with `Error::LeaseLost` and leaves the row untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pr_monitor_queued_wake_writes_are_fenced_on_lease_loss() {
+    use std::time::Duration;
+
+    use intent_core::{PrMonitor, PrMonitorId, PrMonitorState};
+    use intent_store::LeaseKeeper;
+
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("pr-monitor-qw-lease");
+    let store = open(&pool, &tenant, "owner-a").await;
+    let ws = seed_workspace(&store).await;
+    let agent = AgentId("agent-qw-fence".into());
+    let now = intent_core::now_iso();
+    store
+        .insert_agent_session(&AgentSession {
+            id: agent.clone(),
+            workspace_id: ws.clone(),
+            name: "QW".into(),
+            name_explicitly_set: true,
+            status: AgentStatus::Idle,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..AgentSession::default()
+        })
+        .await
+        .expect("seed agent");
+    let monitor = PrMonitor {
+        monitor_id: PrMonitorId("pm-qw-fence".into()),
+        workspace_id: ws.clone(),
+        agent_id: agent.clone(),
+        repo_owner: "o".into(),
+        repo_name: "r".into(),
+        pr_number: 42,
+        state: PrMonitorState::Active,
+        last_snapshot: None,
+        baseline_snapshot: None,
+        pending_changes: Vec::new(),
+        pending_since: None,
+        last_change_at: None,
+        last_polled_at: None,
+        last_error: None,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    assert!(store.insert_pr_monitor(&monitor).await.unwrap());
+
+    let lease = store
+        .acquire_job_lease(
+            "pr.monitor",
+            "github:https://github.com/o/r#42",
+            Duration::from_secs(60),
+            u32::MAX,
+        )
+        .await
+        .unwrap()
+        .expect("acquire job lease");
+    let keeper = LeaseKeeper::keep(store.clone(), lease);
+    let loss = keeper.loss_for_tests(&store);
+
+    // While the lease is held, setting the queued-wake record succeeds.
+    assert!(keeper
+        .guard_writes(store.set_pr_monitor_queued_wake(
+            &monitor.monitor_id,
+            &now,
+            "msg-before-loss",
+            Some(r#"{"head":"a"}"#),
+        ))
+        .await
+        .unwrap());
+
+    // Take the lease via LeaseLoss: both set and clear must be fenced.
+    loss.take().await.expect("take job lease");
+    let set_err = keeper
+        .guard_writes(store.set_pr_monitor_queued_wake(
+            &monitor.monitor_id,
+            &now,
+            "msg-after-loss",
+            Some(r#"{"head":"b"}"#),
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(set_err, intent_core::Error::LeaseLost(_)),
+        "set_pr_monitor_queued_wake must fail with LeaseLost, got: {set_err:?}"
+    );
+    let clear_err = keeper
+        .guard_writes(store.clear_pr_monitor_queued_wake(&monitor.monitor_id))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(clear_err, intent_core::Error::LeaseLost(_)),
+        "clear_pr_monitor_queued_wake must fail with LeaseLost, got: {clear_err:?}"
+    );
+
+    // Row still holds the pre-loss record untouched.
+    let rec = store
+        .get_pr_monitor_queued_wake(&monitor.monitor_id)
+        .await
+        .unwrap()
+        .expect("pre-loss record preserved");
+    assert_eq!(rec.message_id, "msg-before-loss");
+    drop(keeper);
+}
+
+/// Slice 4b `DoD`: an `agent:idle` trigger written on process A pulls the
+/// `pr.refresh` job row due in Postgres, and process B's runner acts on it
+/// after takeover; a queued-wake record persisted on process A is still
+/// readable on process B (and `agent_queue_done` blocks replacing a done
+/// entry).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_trigger_and_queued_wake_survive_owner_takeover() {
+    use std::time::Duration;
+
+    use intent_core::{PrMonitor, PrMonitorId, PrMonitorState};
+    use intent_store::PR_REFRESH_JOB_KIND;
+
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("idle-trigger-takeover");
+    let store_a = open(&pool, &tenant, "owner-a").await;
+    let ws = seed_workspace(&store_a).await;
+    let agent = AgentId("agent-idle-takeover".into());
+    let now = intent_core::now_iso();
+    store_a
+        .insert_agent_session(&AgentSession {
+            id: agent.clone(),
+            workspace_id: ws.clone(),
+            name: "Worker".into(),
+            name_explicitly_set: true,
+            status: AgentStatus::Idle,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..AgentSession::default()
+        })
+        .await
+        .expect("seed agent");
+
+    // Seed a `pr.refresh` row due an hour out (finished 10 minutes ago).
+    let hour = Duration::from_secs(3600);
+    store_a
+        .ensure_keyed_job(
+            PR_REFRESH_JOB_KIND,
+            ws.as_str(),
+            hour,
+            Some(intent_store::PR_REFRESH_JOB_PERIOD),
+            None,
+        )
+        .await
+        .unwrap();
+    let lease = store_a
+        .acquire_job_lease(PR_REFRESH_JOB_KIND, ws.as_str(), hour, u32::MAX)
+        .await
+        .unwrap()
+        .expect("acquire pr.refresh lease");
+    store_a.start_job(&lease, hour).await.unwrap().unwrap();
+    store_a
+        .finish_job(&lease, intent_store::JobResult::Done { next: Some(hour) })
+        .await
+        .unwrap();
+    store_a.release_lease(lease).await.unwrap();
+    store_a
+        .age_job(PR_REFRESH_JOB_KIND, ws.as_str(), Duration::from_secs(600))
+        .await
+        .unwrap();
+    assert!(
+        !store_a
+            .job_status(PR_REFRESH_JOB_KIND, ws.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .due_in
+            .is_zero(),
+        "not due before owner A publishes agent:idle"
+    );
+
+    // Persist a PR monitor + queued-wake record on owner A.
+    let monitor = PrMonitor {
+        monitor_id: PrMonitorId("pm-takeover-qw".into()),
+        workspace_id: ws.clone(),
+        agent_id: agent.clone(),
+        repo_owner: "o".into(),
+        repo_name: "r".into(),
+        pr_number: 99,
+        state: PrMonitorState::Active,
+        last_snapshot: None,
+        baseline_snapshot: None,
+        pending_changes: Vec::new(),
+        pending_since: None,
+        last_change_at: None,
+        last_polled_at: None,
+        last_error: None,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    assert!(store_a.insert_pr_monitor(&monitor).await.unwrap());
+    assert!(store_a
+        .set_pr_monitor_queued_wake(&monitor.monitor_id, &now, "wake-from-a", Some(r#"{"a":1}"#))
+        .await
+        .unwrap());
+
+    // Owner A publishes `agent:idle` through the direct trigger choke point
+    // (no idle PR refresh loop), then dies before any runner executes it.
+    let bus_a = intent_services::events::EventBus::new(store_a.clone());
+    let svc_a = Services::new_isolated(store_a.clone()).with_event_bus(bus_a.clone());
+    svc_a.publish_agent_idle_for_test(&ws, &agent).await;
+    drop(svc_a);
+    drop(bus_a);
+    drop(store_a);
+
+    // Owner B takes over and sees the due `pr.refresh` row and the persisted
+    // queued-wake record; its runner executes the due `pr.refresh` job.
+    let store_b = open(&pool, &tenant, "owner-b").await;
+    assert!(
+        store_b
+            .job_status(PR_REFRESH_JOB_KIND, ws.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .due_in
+            .is_zero(),
+        "owner B sees the pr.refresh row pulled due by owner A"
+    );
+    let rec = store_b
+        .get_pr_monitor_queued_wake(&monitor.monitor_id)
+        .await
+        .unwrap()
+        .expect("owner B sees the queued-wake record persisted by owner A");
+    assert_eq!(rec.message_id, "wake-from-a");
+    assert_eq!(rec.baseline.as_deref(), Some(r#"{"a":1}"#));
+    assert!(!store_b
+        .is_agent_queue_entry_done("wake-from-a")
+        .await
+        .unwrap());
+
+    // Marking `wake-from-a` done in Postgres `agent_queue_done` is observed
+    // by `is_agent_queue_entry_done`.
+    sqlx::query(
+        "INSERT INTO agent_queue_done (tenant_id, id, agent_id, done_at) \
+         VALUES ($1, 'wake-from-a', $2, now())",
+    )
+    .bind(&tenant)
+    .bind(&agent.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(store_b
+        .is_agent_queue_entry_done("wake-from-a")
+        .await
+        .unwrap());
+
+    let svc_b = Services::new_isolated(store_b.clone());
+    let limits = JobLimits {
+        caps: intent_services::jobs::JobCaps::all(4),
+        poll_min: Duration::from_millis(10),
+        poll_max: Duration::from_millis(50),
+        stop_grace: Duration::from_secs(5),
+    };
+    let runner = svc_b
+        .spawn_job_runner(
+            vec![Arc::new(intent_services::pr_refresh_job::PrRefreshJob)],
+            limits,
+        )
+        .expect("owner B runs jobs");
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(15)),
+        async {
+            loop {
+                if store_b
+                    .job_status(PR_REFRESH_JOB_KIND, ws.as_str())
+                    .await
+                    .unwrap()
+                    .is_some_and(|s| s.finished && !s.due_in.is_zero())
+                {
+                    break;
+                }
+                // timing-guard: poll interval while waiting for owner B's runner
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("owner B's runner acted on owner A's idle trigger");
+    runner.abort();
+}

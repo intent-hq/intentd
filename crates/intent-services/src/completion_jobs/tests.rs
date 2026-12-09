@@ -767,6 +767,8 @@ fn gone_guards_and_publish_choke_points() {
         "completion_group_delivery_retries",
         "reconcile_startup_completions",
         "fn reconcile_completions",
+        "spawn_idle_pr_refresh_loop",
+        "pr_monitor_queued_wakes",
     ];
 
     let mut violations = Vec::new();

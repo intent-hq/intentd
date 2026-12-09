@@ -39,6 +39,116 @@ fn the_job_is_keyed_and_of_the_forge_class() {
     assert_eq!(spec.placement, JobPlacement::RuntimeHost);
 }
 
+/// Design §5.3 / §8: a runner that does not host runtimes refuses to register
+/// `pr.monitor` (`JobPlacement::RuntimeHost`) and leaves due `pr.monitor` rows
+/// untouched.
+#[tokio::test]
+async fn a_non_host_runner_takes_no_pr_monitor_row() {
+    let (_db, _root, svc, forge, ws, owner) = setup().await;
+    let (_m, _) = svc
+        .pr_monitor_register(&ws, &owner, "o", "r", 42)
+        .await
+        .unwrap();
+    let key = legacy_github_pr_monitor_job_key("o", "r", 42);
+    svc.wake_job(PR_MONITOR_JOB, &key).await.unwrap();
+    let before = forge.fetches();
+
+    let non_host = svc.clone().with_node_mode(true);
+    assert!(!non_host.hosts_runtimes());
+    let runner = non_host
+        .spawn_job_runner(vec![Arc::new(PrMonitorPollJob)], fast())
+        .expect("owner non-host runner starts");
+
+    // timing-guard: give the runner a couple of poll ticks to prove it leaves
+    // the RuntimeHost `pr.monitor` row untouched.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let status = svc
+        .store()
+        .job_status(PR_MONITOR_JOB, &key)
+        .await
+        .unwrap()
+        .expect("pr.monitor row remains intact");
+    assert!(
+        !status.started,
+        "non-host runner must never take a pr.monitor row"
+    );
+    assert_eq!(
+        forge.fetches(),
+        before,
+        "non-host runner must make no forge call"
+    );
+    runner.abort();
+}
+
+/// Slice 4b: publishing `agent:idle` directly triggers `agent_completion_triggers`,
+/// which pulls stale `pr.monitor` job rows in the workspace due immediately
+/// without needing an event-bus loop.
+#[tokio::test]
+async fn agent_idle_direct_trigger_nudges_stale_pr_monitor() {
+    let (_db, _root, svc, forge, ws, owner) = setup().await;
+    let svc = svc.with_pr_monitor_poll_seconds(60);
+    let (m, _) = svc
+        .pr_monitor_register(&ws, &owner, "o", "r", 42)
+        .await
+        .unwrap();
+    let key = legacy_github_pr_monitor_job_key("o", "r", 42);
+
+    // Backdate `last_polled_at` past the 60 s idle gate and push the job due
+    // time far out so only the `agent:idle` direct trigger makes it due now.
+    let stale_ts = "2020-01-01T00:00:00Z";
+    sqlx::query("UPDATE pr_monitor SET last_polled_at = ?1 WHERE monitor_id = ?2")
+        .bind(stale_ts)
+        .bind(&m.monitor_id.0)
+        .execute(svc.store().write_pool())
+        .await
+        .unwrap();
+    svc.store()
+        .delete_keyed_job(PR_MONITOR_JOB, &key)
+        .await
+        .unwrap();
+    svc.store()
+        .ensure_keyed_job(
+            PR_MONITOR_JOB,
+            &key,
+            Duration::from_secs(3600),
+            Some(intent_store::PR_MONITOR_JOB_PERIOD),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !svc.store()
+            .job_status(PR_MONITOR_JOB, &key)
+            .await
+            .unwrap()
+            .unwrap()
+            .due_in
+            .is_zero(),
+        "not due before agent:idle"
+    );
+    let before = forge.fetches();
+
+    svc.publish_agent_event(
+        &ws,
+        &owner,
+        intent_core::events::AGENT_IDLE,
+        json!({ "agentId": owner.0, "finishReason": "end_turn" }),
+    )
+    .await;
+
+    assert!(
+        svc.store()
+            .job_status(PR_MONITOR_JOB, &key)
+            .await
+            .unwrap()
+            .unwrap()
+            .due_in
+            .is_zero(),
+        "agent:idle direct trigger pulled stale pr.monitor row due"
+    );
+    assert_eq!(forge.fetches(), before, "nudge itself makes no forge call");
+}
+
 /// Two sibling monitors on one PR share a single `pr.monitor` job row and a
 /// single forge fetch per run; while changes are debouncing, the next due time
 /// is capped by the debounce deadline; when the PR merges, both complete and

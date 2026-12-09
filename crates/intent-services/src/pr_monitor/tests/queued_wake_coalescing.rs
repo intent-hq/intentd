@@ -382,3 +382,140 @@ async fn rewrite_pending_wake_keeps_the_entry_place() {
     assert_ne!(rows[0]["queuedAt"], json!(entry.queued_at), "re-dated");
     assert_eq!(rows[1]["id"], json!(user.id));
 }
+
+/// Design §10: the queued-wake record lives on `pr_monitor`, so after a
+/// restart (a fresh `Services` over the same store with rehydrated queues) a
+/// newer `changed` wake still replaces the pre-restart queued entry and keeps
+/// its changes, and a `completed` wake replaces it in place.
+#[intent_test_macros::daemon_test]
+async fn a_queued_monitor_wake_is_replaced_after_a_restart() {
+    let (_db, _root, svc1, forge, ws, owner) = setup().await;
+    let _manager1 = busy_owner(&svc1, &ws, &owner).await;
+    let monitor = register(&svc1, &ws, &owner).await;
+
+    forge.edit(|s| s.conversation_comments = 2);
+    flush(&svc1, &ws, &monitor).await;
+    let first = monitor_wakes(&svc1, &owner);
+    assert_eq!(first.len(), 1, "{first:?}");
+    let first_id = first[0]["id"].as_str().unwrap().to_owned();
+    // Ensure the queue snapshot is flushed to the store before simulating a restart.
+    svc1.persist_queue_snapshot(&owner).await;
+    assert_eq!(
+        svc1.store()
+            .get_pr_monitor_queued_wake(&monitor.monitor_id)
+            .await
+            .unwrap()
+            .as_ref()
+            .map(|r| r.message_id.as_str()),
+        Some(first_id.as_str()),
+        "queued wake record persisted on pr_monitor"
+    );
+
+    // Simulate a daemon restart: brand-new Services instance over the same
+    // Store (no shared in-memory state), rehydrating durable queues as boot does.
+    let store = svc1.store().clone();
+    let bus2 = EventBus::new(store.clone());
+    let svc2 = Services::new_isolated(store)
+        .with_event_bus(bus2)
+        .with_source_control(Arc::new(forge.clone()));
+    svc2.rehydrate_agent_queues().await.unwrap();
+    let _manager2 = busy_owner(&svc2, &ws, &owner).await;
+
+    forge.edit(|s| s.head_sha = "bbbbbbbb".into());
+    flush(&svc2, &ws, &monitor).await;
+    let wakes = monitor_wakes(&svc2, &owner);
+    assert_eq!(
+        wakes.len(),
+        1,
+        "pre-restart queued wake was replaced after restart: {wakes:?}"
+    );
+    assert_ne!(wakes[0]["id"], json!(first_id), "replaced at tail");
+    let text = content(&wakes[0]);
+    assert!(text.contains("head is now bbbbbbbb"), "{text}");
+    assert!(
+        text.contains("+2 conversation comments (2 total)"),
+        "pre-restart change preserved across restart: {text}"
+    );
+
+    // A second restart followed by terminal merge replaces the queued wake in place.
+    let second_id = wakes[0]["id"].as_str().unwrap().to_owned();
+    svc2.persist_queue_snapshot(&owner).await;
+    let store3 = svc2.store().clone();
+    let bus3 = EventBus::new(store3.clone());
+    let svc3 = Services::new_isolated(store3)
+        .with_event_bus(bus3)
+        .with_source_control(Arc::new(forge.clone()));
+    svc3.rehydrate_agent_queues().await.unwrap();
+    let _manager3 = busy_owner(&svc3, &ws, &owner).await;
+
+    forge.edit(|s| s.pr_state = PrState::Merged);
+    svc3.pr_monitor_check_and_flush(&ws, &monitor.monitor_id)
+        .await
+        .unwrap();
+    let final_wakes = monitor_wakes(&svc3, &owner);
+    assert_eq!(final_wakes.len(), 1, "{final_wakes:?}");
+    assert_eq!(
+        final_wakes[0]["id"],
+        json!(second_id),
+        "completed wake replaced queued change in place across restart"
+    );
+    assert_eq!(
+        final_wakes[0]["messageMetadata"]["reason"],
+        json!("completed")
+    );
+    assert!(content(&final_wakes[0]).contains("was MERGED"));
+    assert!(content(&final_wakes[0]).contains("+2 conversation comments (2 total)"));
+    assert!(
+        svc3.store()
+            .get_pr_monitor_queued_wake(&monitor.monitor_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "queued wake record cleared after terminal wake"
+    );
+}
+
+/// Design §5.2 / §10: if the recorded `queued_wake_message_id` is already
+/// marked completed in durable queue history, `replace_queued_pr_monitor_wake`
+/// must not replace it and must fall back to delivering the new wake normally.
+#[intent_test_macros::daemon_test]
+async fn a_done_queued_wake_is_not_replaced() {
+    let (_db, _root, svc, forge, ws, owner) = setup().await;
+    let _manager = busy_owner(&svc, &ws, &owner).await;
+    let monitor = register(&svc, &ws, &owner).await;
+
+    forge.edit(|s| s.conversation_comments = 2);
+    flush(&svc, &ws, &monitor).await;
+    let first = monitor_wakes(&svc, &owner);
+    assert_eq!(first.len(), 1);
+    let first_id = first[0]["id"].as_str().unwrap().to_owned();
+
+    // Mark the entry completed in `agent_queue_admission` (done).
+    sqlx::query(
+        "INSERT INTO agent_queue_admission (id, agent_id, workspace_id, turn_id, payload, created_at, phase) \
+         VALUES (?1, ?2, ?3, ?1, '{}', ?4, 'completed')",
+    )
+    .bind(&first_id)
+    .bind(&owner.0)
+    .bind(&ws.0)
+    .bind(now_iso())
+    .execute(svc.store().write_pool())
+    .await
+    .unwrap();
+    assert!(svc
+        .store()
+        .is_agent_queue_entry_done(&first_id)
+        .await
+        .unwrap());
+
+    forge.edit(|s| s.head_sha = "bbbbbbbb".into());
+    flush(&svc, &ws, &monitor).await;
+    let wakes = monitor_wakes(&svc, &owner);
+    assert_eq!(
+        wakes.len(),
+        2,
+        "done entry must not be replaced; both wakes kept: {wakes:?}"
+    );
+    assert_eq!(wakes[0]["id"], json!(first_id));
+    assert!(content(&wakes[1]).contains("head is now bbbbbbbb"));
+}
