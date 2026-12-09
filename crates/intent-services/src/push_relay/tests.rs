@@ -985,11 +985,11 @@ async fn rows_say_when_a_linked_person_is_at_a_computer_with_intent_open() {
     assert_eq!(svc.push_desk().await, Desk::InUse);
 
     relay.take();
-    let published = svc.clone();
+    let services = svc.clone();
     intent_core::spawn_daemon(async move {
         let mut publisher = Publisher::default();
         publisher.desktop.observe(Desk::InUse, Instant::now());
-        published.push_sync_all(&mut publisher).await
+        services.push_sync_all(&mut publisher).await
     })
     .await
     .unwrap()
