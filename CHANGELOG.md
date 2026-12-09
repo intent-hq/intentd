@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.388] - 2026-12-09
+
+### 🚀 Features
+
+- *(push)* Guard push publisher with per-tenant lease and add takeover tests ([#4262](https://github.com/intent-hq/intentd/pull/4262))
+
+
 ## [0.11.387] - 2026-12-09
 
 ### 🚀 Features
