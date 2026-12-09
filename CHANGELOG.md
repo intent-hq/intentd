@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.385] - 2026-12-09
+
+### 🚀 Features
+
+- *(lint)* Disallow raw canonicalize via Clippy and route through dunce helper ([#4236](https://github.com/intent-hq/intentd/pull/4236))
+
+### 🔧 Refactor
+
+- *(agents)* Unify turn-end transcript finalization and stream:end builder ([#4239](https://github.com/intent-hq/intentd/pull/4239))
+
+
 ## [0.11.384] - 2026-12-08
 
 ### 🚀 Features
