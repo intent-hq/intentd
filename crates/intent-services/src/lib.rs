@@ -1697,6 +1697,11 @@ pub struct Services {
     /// instance holds the tenant lease. Set once by
     /// [`Services::with_replica`] before any listener serves.
     replica: Option<replica::ReplicaState>,
+    /// Whether this process hosts agent runtimes and local worktrees
+    /// ([`Services::hosts_runtimes`]). [`jobs::JobPlacement::RuntimeHost`]
+    /// by default; [`jobs::JobPlacement::Any`] on a non-host pool runner
+    /// (`with_runtime_host(false)`).
+    runtime_host: jobs::JobPlacement,
     /// Wall-clock budget for one hook script run (60 s in production). Tests
     /// compress it via the `#[cfg(test)]`-only `with_hook_eval_timeout` so
     /// timeout-eviction coverage completes in milliseconds.
@@ -2584,6 +2589,7 @@ impl Services {
             node_mode: false,
             run_mode: intent_core::settings_file::DaemonMode::Regular,
             replica: None,
+            runtime_host: jobs::JobPlacement::RuntimeHost,
             hook_eval_timeout: runtime_config::HOOK_EVAL_TIMEOUT,
             hook_clock_skew: None,
             hook_store_retry_base: runtime_config::HOOK_STORE_RETRY_BASE,
@@ -2905,6 +2911,31 @@ impl Services {
     #[must_use]
     pub fn is_replica(&self) -> bool {
         self.replica.is_some()
+    }
+
+    /// Declare whether this process hosts agent runtimes and local worktrees
+    /// ([`Self::hosts_runtimes`]). Set to `false` on a non-host runner so
+    /// [`Self::spawn_job_runner`] refuses to register
+    /// [`jobs::JobPlacement::RuntimeHost`] job kinds.
+    #[must_use]
+    pub fn with_runtime_host(mut self, runtime_host: bool) -> Self {
+        self.runtime_host = if runtime_host {
+            jobs::JobPlacement::RuntimeHost
+        } else {
+            jobs::JobPlacement::Any
+        };
+        self
+    }
+
+    /// Whether this process hosts agent runtimes and local worktrees.
+    /// `false` on a replica, in node mode, or when disabled with
+    /// [`Self::with_runtime_host`].
+    #[must_use]
+    pub fn hosts_runtimes(&self) -> bool {
+        self.runtime_host == jobs::JobPlacement::RuntimeHost
+            && !self.is_replica()
+            && !self.node_mode
+            && self.run_mode != intent_core::settings_file::DaemonMode::Node
     }
 
     /// The replica's state; `None` off a replica.

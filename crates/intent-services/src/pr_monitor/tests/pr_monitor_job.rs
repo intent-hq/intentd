@@ -5,7 +5,7 @@
 //! and idle nudges without forge calls.
 
 use super::*;
-use crate::jobs::{JobClass, JobHandler, JobLimits};
+use crate::jobs::{JobClass, JobHandler, JobLimits, JobPlacement};
 use crate::pr_monitor_job::{PrMonitorPollJob, PR_MONITOR_JOB};
 use intent_store::legacy_github_pr_monitor_job_key;
 
@@ -36,6 +36,7 @@ fn the_job_is_keyed_and_of_the_forge_class() {
     assert_eq!(spec.kind, "pr.monitor");
     assert!(spec.keyed);
     assert_eq!(spec.class, JobClass::Forge);
+    assert_eq!(spec.placement, JobPlacement::RuntimeHost);
 }
 
 /// Two sibling monitors on one PR share a single `pr.monitor` job row and a
@@ -314,6 +315,7 @@ async fn idle_nudge_wakes_stale_pr_monitor_job_without_forge_calls() {
             &key,
             Duration::from_secs(900),
             Some(intent_store::PR_MONITOR_JOB_PERIOD),
+            None,
         )
         .await
         .unwrap();
@@ -358,6 +360,7 @@ async fn registering_in_active_workspace_pulls_shared_dormant_job_forward() {
             &key,
             Duration::from_secs(900),
             Some(intent_store::PR_MONITOR_JOB_PERIOD),
+            None,
         )
         .await
         .unwrap();

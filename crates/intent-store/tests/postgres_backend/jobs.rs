@@ -933,6 +933,16 @@ fn the_retry_delay_doubles_from_30_s_up_to_its_cap() {
     assert_eq!(job_retry_delay(3, s(90)), s(90), "capped");
 }
 
+#[test]
+fn the_retry_delay_doubles_from_a_custom_base() {
+    let s = Duration::from_secs;
+    assert_eq!(intent_store::job_retry_delay_from(s(1), 0, HOUR), s(1));
+    assert_eq!(intent_store::job_retry_delay_from(s(1), 1, HOUR), s(1));
+    assert_eq!(intent_store::job_retry_delay_from(s(1), 2, HOUR), s(2));
+    assert_eq!(intent_store::job_retry_delay_from(s(1), 3, HOUR), s(4));
+    assert_eq!(intent_store::job_retry_delay_from(s(1), 4, s(5)), s(5));
+}
+
 /// A store of `tenant` opened as if by another process named `process`.
 async fn open_as_process(db: &TestDb, tenant: &str, process: &str) -> Store {
     Store::open_postgres_as_process(

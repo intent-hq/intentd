@@ -122,6 +122,7 @@ async fn a_run_whose_workspace_is_gone_removes_its_row() {
             gone.as_str(),
             std::time::Duration::ZERO,
             Some(intent_store::PR_REFRESH_JOB_PERIOD),
+            None,
         )
         .await
         .unwrap();
@@ -170,6 +171,7 @@ async fn an_agent_starting_pulls_the_row_due_within_the_active_interval() {
             ws.as_str(),
             std::time::Duration::from_secs(3600),
             Some(intent_store::PR_REFRESH_JOB_PERIOD),
+            None,
         )
         .await
         .unwrap();

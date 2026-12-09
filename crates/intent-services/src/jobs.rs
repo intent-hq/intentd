@@ -83,7 +83,8 @@ use std::time::Duration;
 
 use intent_core::Result;
 use intent_store::{
-    job_retry_delay, JobCap, JobRun, JobSeed, JobState, LeaseFence, LeaseKeeper, JOB_DELAY_MAX,
+    job_retry_delay_from, JobCap, JobRun, JobSeed, JobState, LeaseFence, LeaseKeeper,
+    DEFAULT_RETRY_BASE as STORE_DEFAULT_RETRY_BASE, JOB_DELAY_MAX,
 };
 
 use crate::Services;
@@ -140,6 +141,9 @@ pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(60);
 /// dead.
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 5;
 
+/// The default first retry delay of a job ([`JobSpec::retry_base`]).
+pub const DEFAULT_RETRY_BASE: Duration = STORE_DEFAULT_RETRY_BASE;
+
 /// The retry cap of a one-shot job (a periodic job's is its period).
 const ONE_SHOT_RETRY_CAP: Duration = Duration::from_secs(3600);
 
@@ -156,6 +160,23 @@ pub type JobFuture = Pin<Box<dyn Future<Output = Result<JobNext>> + Send>>;
 /// Whether a runner seeds and runs a handler's job ([`JobHandler::wanted`]).
 pub type WantedFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 
+/// Where a job kind may run: on any runner of the tenant, or only on a
+/// process that hosts agent runtimes and local worktrees.
+///
+/// The guard is registration, not routing: [`Services::spawn_job_runner`]
+/// refuses to register [`Self::RuntimeHost`] kinds when
+/// [`Services::hosts_runtimes`] is `false`, and `due_jobs_fair` reads only
+/// registered kinds. No placement column is stored in the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum JobPlacement {
+    /// Any runner of the tenant may run this kind.
+    #[default]
+    Any,
+    /// Only a process that hosts agent runtimes and local worktrees may run
+    /// this kind.
+    RuntimeHost,
+}
+
 /// What a job's runs share a cap with ([`JobCaps`]): one class's runs never
 /// take another class's places.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -166,10 +187,12 @@ pub enum JobClass {
     Forge,
     /// Background hook runs (`QuickJS` evals of up to a minute).
     Hook,
+    /// Runs that drive agent runtimes (completion delivery, resumes, catch-up).
+    Agent,
 }
 
 impl JobClass {
-    pub const ALL: [Self; 3] = [Self::Upkeep, Self::Forge, Self::Hook];
+    pub const ALL: [Self; 4] = [Self::Upkeep, Self::Forge, Self::Hook, Self::Agent];
 }
 
 /// Concurrent job runs per [`JobClass`], across every process of a tenant
@@ -180,6 +203,7 @@ pub struct JobCaps {
     pub upkeep: u32,
     pub forge: u32,
     pub hook: u32,
+    pub agent: u32,
 }
 
 impl JobCaps {
@@ -190,6 +214,7 @@ impl JobCaps {
             upkeep: cap,
             forge: cap,
             hook: cap,
+            agent: cap,
         }
     }
 
@@ -199,6 +224,7 @@ impl JobCaps {
             JobClass::Upkeep => self.upkeep,
             JobClass::Forge => self.forge,
             JobClass::Hook => self.hook,
+            JobClass::Agent => self.agent,
         }
     }
 }
@@ -206,12 +232,14 @@ impl JobCaps {
 impl Default for JobCaps {
     /// Upkeep 2 (the periodic sweeps), forge 2 (open forge connections; the
     /// forge budget bounds the calls), hook 4 (a slow script must not hold
-    /// up the others).
+    /// up the others), agent 4 (completion wakes and resumes must not wait
+    /// behind long sweeps or forge backlogs).
     fn default() -> Self {
         Self {
             upkeep: 2,
             forge: 2,
             hook: 4,
+            agent: 4,
         }
     }
 }
@@ -231,6 +259,8 @@ pub struct JobSpec {
     pub keyed: bool,
     /// The cap its runs share ([`JobCaps`]).
     pub class: JobClass,
+    /// Where this kind may run ([`JobPlacement`]).
+    pub placement: JobPlacement,
     /// The default time from a success to the next run; `None` for a
     /// one-shot job, whose row goes on success.
     pub period: Option<Duration>,
@@ -239,6 +269,10 @@ pub struct JobSpec {
     pub first_delay: Duration,
     /// The job lease's TTL.
     pub lease_ttl: Duration,
+    /// The first retry delay after a failed or unfinished run (doubles with
+    /// each attempt, capped at the period or an hour, ±10 % jitter). Defaults
+    /// to [`DEFAULT_RETRY_BASE`] (30 s).
+    pub retry_base: Duration,
     /// A one-shot job goes dead once this many runs failed or never
     /// finished (at least 1). A run cancelled by a drain or a lost lease
     /// counts too, so a long one-shot job interrupted by this many restarts
@@ -275,9 +309,11 @@ impl JobSpec {
             key: key.to_owned(),
             keyed: false,
             class: JobClass::Upkeep,
+            placement: JobPlacement::Any,
             period: None,
             first_delay: Duration::ZERO,
             lease_ttl: DEFAULT_LEASE_TTL,
+            retry_base: DEFAULT_RETRY_BASE,
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             payload: None,
             revive_dead: false,
@@ -302,6 +338,18 @@ impl JobSpec {
     #[must_use]
     pub fn with_class(mut self, class: JobClass) -> Self {
         self.class = class;
+        self
+    }
+
+    #[must_use]
+    pub fn with_placement(mut self, placement: JobPlacement) -> Self {
+        self.placement = placement;
+        self
+    }
+
+    #[must_use]
+    pub fn with_retry_base(mut self, retry_base: Duration) -> Self {
+        self.retry_base = retry_base;
         self
     }
 
@@ -454,12 +502,27 @@ impl Default for JobLimits {
 }
 
 /// The retry delay before attempt `attempt + 1` of a job of `period`: the
-/// store's [`job_retry_delay`] capped at the period (an hour for a one-shot
-/// job), with ±10 % jitter.
+/// store's [`intent_store::job_retry_delay`] capped at the period (an hour
+/// for a one-shot job), with ±10 % jitter.
 #[must_use]
 pub fn job_retry_after(attempt: u32, period: Option<Duration>) -> Duration {
+    job_retry_after_from(DEFAULT_RETRY_BASE, attempt, period)
+}
+
+/// The retry delay before attempt `attempt + 1` of a job with `retry_base`
+/// and `period`: [`job_retry_delay_from`] capped at the period (an hour for
+/// a one-shot job), with ±10 % jitter.
+#[must_use]
+pub fn job_retry_after_from(
+    retry_base: Duration,
+    attempt: u32,
+    period: Option<Duration>,
+) -> Duration {
     let cap = period.unwrap_or(ONE_SHOT_RETRY_CAP);
-    jittered(job_retry_delay(attempt, cap), unit_random())
+    jittered(
+        job_retry_delay_from(retry_base, attempt, cap),
+        unit_random(),
+    )
 }
 
 /// `delay` scaled by 0.9 + 0.2 × `unit` (`unit` in 0..=1), at most
@@ -636,6 +699,7 @@ impl Services {
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             keyed,
             next_min: JobLimits::default().poll_min,
+            retry_base: DEFAULT_RETRY_BASE,
         };
         let result = runner::result_of(ran.as_ref().map(|(next, _)| *next), &started, rules);
         runner::finish(store, &keeper, kind, result).await;
@@ -673,6 +737,21 @@ impl Services {
         if self.refuse_owner_start("spawn_job_runner") {
             return None;
         }
+        let hosts_runtimes = self.hosts_runtimes();
+        let handlers: Vec<Arc<dyn JobHandler>> = handlers
+            .into_iter()
+            .filter(|handler| {
+                let spec = handler.spec();
+                if spec.placement == JobPlacement::RuntimeHost && !hosts_runtimes {
+                    tracing::warn!(
+                        kind = spec.kind,
+                        "job runner: refusing to register a RuntimeHost job kind on a non-host process"
+                    );
+                    return false;
+                }
+                true
+            })
+            .collect();
         let runner = runner::JobRunner::new(self.clone(), handlers, limits);
         Some(intent_core::spawn_daemon(runner.run()))
     }

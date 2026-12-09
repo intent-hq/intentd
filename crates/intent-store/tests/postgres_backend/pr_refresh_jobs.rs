@@ -92,6 +92,7 @@ parity_test!(a_pr_refresh_row_follows_its_workspace, |store| {
             "ws-a",
             Duration::ZERO,
             Some(PR_REFRESH_JOB_PERIOD),
+            None,
         )
         .await
         .unwrap();
@@ -128,7 +129,7 @@ parity_test!(the_pr_refresh_reconcile_creates_and_deletes, |store| {
         .unwrap();
     for key in ["ws-gone", "ws-remote"] {
         store
-            .ensure_keyed_job(PR_REFRESH_JOB_KIND, key, Duration::ZERO, None)
+            .ensure_keyed_job(PR_REFRESH_JOB_KIND, key, Duration::ZERO, None, None)
             .await
             .unwrap();
     }
@@ -138,7 +139,7 @@ parity_test!(the_pr_refresh_reconcile_creates_and_deletes, |store| {
         .await
         .unwrap();
     store
-        .ensure_keyed_job(PR_REFRESH_JOB_KIND, "ws-kept", hour, Some(hour))
+        .ensure_keyed_job(PR_REFRESH_JOB_KIND, "ws-kept", hour, Some(hour), None)
         .await
         .unwrap();
 

@@ -469,6 +469,7 @@ async fn decoy_rows(store: &Store, tenant: &str, db: Option<&TestDb>) {
                 key,
                 std::time::Duration::ZERO,
                 Some(intent_store::PR_MONITOR_JOB_PERIOD),
+                None,
             )
             .await
             .unwrap();

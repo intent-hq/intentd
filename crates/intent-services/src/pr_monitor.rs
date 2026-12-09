@@ -12227,6 +12227,7 @@ mod tests {
                 &key,
                 due_in,
                 Some(intent_store::PR_MONITOR_JOB_PERIOD),
+                None,
             )
             .await;
         if elapsed > poll {

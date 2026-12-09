@@ -2887,6 +2887,7 @@ async fn cmd_serve_owned(
         None
     };
     intent_app::tenant::restore_registries(&services, &orchestration).await;
+    intent_app::tenant::seed_startup_jobs(&services, &orchestration).await;
     let mut tenant_background = intent_app::tenant::start_background(
         &services,
         &config.data_dir,

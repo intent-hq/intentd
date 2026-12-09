@@ -151,8 +151,8 @@ pub use forge_budget_repo::{
     FORGE_PROBE_MAX_RESET,
 };
 pub use job_repo::{
-    job_retry_delay, DueJob, JobResult, JobRun, JobSeed, JobState, JobStatus, JOB_DELAY_MAX,
-    JOB_ERROR_MAX_BYTES, JOB_LEASE_SCOPE_PREFIX,
+    job_retry_delay, job_retry_delay_from, DueJob, JobResult, JobRun, JobSeed, JobState, JobStatus,
+    DEFAULT_RETRY_BASE, JOB_DELAY_MAX, JOB_ERROR_MAX_BYTES, JOB_LEASE_SCOPE_PREFIX,
 };
 pub use keyed_job_repo::{JobCap, KeyedKind, KeyedKindSql, KeyedReconcile, KEYED_KINDS};
 mod identity_transition_repo;

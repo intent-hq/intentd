@@ -342,7 +342,7 @@ parity_test!(reconcile_creates_rows_for_pre_upgrade_hooks, |store| {
     }
     for id in ["h-gone", "h-deleted"] {
         store
-            .ensure_keyed_job(HOOK_JOB_KIND, id, Duration::ZERO, Some(HOUR))
+            .ensure_keyed_job(HOOK_JOB_KIND, id, Duration::ZERO, Some(HOUR), None)
             .await
             .unwrap();
     }

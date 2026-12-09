@@ -9,7 +9,7 @@ use intent_store::{DueJob, JobCap, JobResult, LeaseKeeper, Store, JOB_DELAY_MAX}
 use tokio::sync::{oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
-use super::{job_retry_after, JobClass, JobContext, JobHandler, JobLimits, JobNext, JobSpec};
+use super::{job_retry_after_from, JobClass, JobContext, JobHandler, JobLimits, JobNext, JobSpec};
 use crate::Services;
 
 /// What a pass found.
@@ -484,7 +484,8 @@ impl JobRunner {
         let keeper = self
             .pending
             .insert(LeaseKeeper::keep(self.store.clone(), lease));
-        let retry_after = job_retry_after(job.attempt.saturating_add(1), spec.period);
+        let retry_after =
+            job_retry_after_from(spec.retry_base, job.attempt.saturating_add(1), spec.period);
         let started = {
             let held = keeper.lease().await;
             match held.as_ref() {
@@ -539,6 +540,7 @@ impl JobRunner {
         let next_min = self.limits.poll_min;
         let max_attempts = spec.max_attempts;
         let keyed = spec.keyed;
+        let retry_base = spec.retry_base;
         let ended = Ended(Arc::clone(&self.ended));
         // Relies on every settings drain closing the group before it waits
         // (`Services::shutdown_settings`): a run waits on `closed()`.
@@ -550,6 +552,7 @@ impl JobRunner {
                 max_attempts,
                 keyed,
                 next_min,
+                retry_base,
             };
             run_one(services, handler, rules, keeper, ctx, stop).await;
         });
@@ -574,6 +577,8 @@ pub(super) struct RunRules {
     pub(super) keyed: bool,
     /// The floor on a handler's next delay.
     pub(super) next_min: Duration,
+    /// The first retry delay after a failed run.
+    pub(super) retry_base: Duration,
 }
 
 /// The result `ran` records for `run` under `rules`.
@@ -588,7 +593,7 @@ pub(super) fn result_of(
         } else {
             JobResult::Failed {
                 error,
-                retry_after: job_retry_after(run.attempt, run.period),
+                retry_after: job_retry_after_from(rules.retry_base, run.attempt, run.period),
             }
         }
     };

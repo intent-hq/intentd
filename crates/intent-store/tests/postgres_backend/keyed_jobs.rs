@@ -140,7 +140,7 @@ parity_test!(wake_and_pull_only_move_a_row_earlier, |store| {
         .await
         .unwrap());
     store
-        .ensure_keyed_job("test.keyed", "k", HOUR, Some(HOUR))
+        .ensure_keyed_job("test.keyed", "k", HOUR, Some(HOUR), None)
         .await
         .unwrap();
     assert_about(due_in(&store, "test.keyed", "k").await, HOUR, "created");
@@ -168,18 +168,18 @@ parity_test!(wake_and_pull_only_move_a_row_earlier, |store| {
 
 parity_test!(a_keyed_row_is_created_moved_earlier_and_deleted, |store| {
     store
-        .ensure_keyed_job("test.keyed", "a", HOUR, Some(HOUR))
+        .ensure_keyed_job("test.keyed", "a", HOUR, Some(HOUR), None)
         .await
         .unwrap();
     store
-        .ensure_keyed_job("test.keyed", "a", HOUR * 3, Some(HOUR * 2))
+        .ensure_keyed_job("test.keyed", "a", HOUR * 3, Some(HOUR * 2), None)
         .await
         .unwrap();
     let status = store.job_status("test.keyed", "a").await.unwrap().unwrap();
     assert_about(status.due_in, HOUR, "an ensure never moves a row later");
     assert_eq!(status.period, Some(HOUR * 2), "the period follows");
     store
-        .ensure_keyed_job("test.keyed", "a", Duration::ZERO, Some(HOUR))
+        .ensure_keyed_job("test.keyed", "a", Duration::ZERO, Some(HOUR), None)
         .await
         .unwrap();
     assert_eq!(due_in(&store, "test.keyed", "a").await, Duration::ZERO);
@@ -192,7 +192,7 @@ parity_test!(a_keyed_row_is_created_moved_earlier_and_deleted, |store| {
 // that started it.
 parity_test!(remove_deletes_the_runs_row, |store| {
     store
-        .ensure_keyed_job("test.keyed", "gone", Duration::ZERO, Some(HOUR))
+        .ensure_keyed_job("test.keyed", "gone", Duration::ZERO, Some(HOUR), None)
         .await
         .unwrap();
     let lease = store
@@ -230,6 +230,7 @@ parity_test!(the_fair_due_page_takes_each_kind_in_turn, |store| {
                 &format!("k{n:02}"),
                 Duration::ZERO,
                 Some(HOUR),
+                None,
             )
             .await
             .unwrap();
@@ -237,12 +238,12 @@ parity_test!(the_fair_due_page_takes_each_kind_in_turn, |store| {
     // timing-guard: the backlog must be due before the other kinds (SQLite due times are in ms)
     tokio::time::sleep(Duration::from_millis(20)).await;
     store
-        .ensure_keyed_job("test.hook", "h", Duration::ZERO, Some(HOUR))
+        .ensure_keyed_job("test.hook", "h", Duration::ZERO, Some(HOUR), None)
         .await
         .unwrap();
     store.ensure_job(&periodic("test.upkeep")).await.unwrap();
     store
-        .ensure_keyed_job("test.later", "l", HOUR, Some(HOUR))
+        .ensure_keyed_job("test.later", "l", HOUR, Some(HOUR), None)
         .await
         .unwrap();
     let kinds = ["test.backlog", "test.hook", "test.upkeep", "test.later"];
@@ -378,11 +379,11 @@ parity_test!(
                 .unwrap();
         }
         store
-            .ensure_keyed_job("test.keyed", "a", HOUR, Some(HOUR))
+            .ensure_keyed_job("test.keyed", "a", HOUR, Some(HOUR), None)
             .await
             .unwrap();
         store
-            .ensure_keyed_job("test.keyed", "orphan", HOUR, Some(HOUR))
+            .ensure_keyed_job("test.keyed", "orphan", HOUR, Some(HOUR), None)
             .await
             .unwrap();
         assert_eq!(
@@ -431,7 +432,7 @@ async fn finished(store: &Store, lease: intent_store::Lease, result: JobResult) 
 // letting the success delete it.
 parity_test!(a_wake_during_a_one_shot_run_is_not_lost, |store| {
     store
-        .ensure_keyed_job("test.once", "k", Duration::ZERO, None)
+        .ensure_keyed_job("test.once", "k", Duration::ZERO, None, None)
         .await
         .unwrap();
     let lease = started(&store, "test.once", "k").await;
@@ -456,7 +457,7 @@ parity_test!(a_wake_during_a_one_shot_run_is_not_lost, |store| {
 parity_test!(an_ensure_or_pull_during_a_run_is_not_lost, |store| {
     for key in ["ensured", "pulled", "failed"] {
         store
-            .ensure_keyed_job("test.keyed", key, Duration::ZERO, Some(HOUR))
+            .ensure_keyed_job("test.keyed", key, Duration::ZERO, Some(HOUR), None)
             .await
             .unwrap();
     }
@@ -464,7 +465,7 @@ parity_test!(an_ensure_or_pull_during_a_run_is_not_lost, |store| {
     let pulled = started(&store, "test.keyed", "pulled").await;
     let failed = started(&store, "test.keyed", "failed").await;
     store
-        .ensure_keyed_job("test.keyed", "ensured", Duration::ZERO, Some(HOUR))
+        .ensure_keyed_job("test.keyed", "ensured", Duration::ZERO, Some(HOUR), None)
         .await
         .unwrap();
     store
@@ -472,7 +473,13 @@ parity_test!(an_ensure_or_pull_during_a_run_is_not_lost, |store| {
         .await
         .unwrap();
     store
-        .ensure_keyed_job("test.keyed", "failed", Duration::from_secs(60), Some(HOUR))
+        .ensure_keyed_job(
+            "test.keyed",
+            "failed",
+            Duration::from_secs(60),
+            Some(HOUR),
+            None,
+        )
         .await
         .unwrap();
     finished(&store, ensured, JobResult::Done { next: None }).await;
@@ -514,12 +521,12 @@ parity_test!(an_ensure_or_pull_during_a_run_is_not_lost, |store| {
 // asked: the next run re-reads the resource.
 parity_test!(remove_keeps_a_row_written_during_the_run, |store| {
     store
-        .ensure_keyed_job("test.keyed", "back", Duration::ZERO, Some(HOUR))
+        .ensure_keyed_job("test.keyed", "back", Duration::ZERO, Some(HOUR), None)
         .await
         .unwrap();
     let lease = started(&store, "test.keyed", "back").await;
     store
-        .ensure_keyed_job("test.keyed", "back", Duration::ZERO, Some(HOUR))
+        .ensure_keyed_job("test.keyed", "back", Duration::ZERO, Some(HOUR), None)
         .await
         .unwrap();
     finished(&store, lease, JobResult::Remove).await;
@@ -536,7 +543,7 @@ parity_test!(
     a_finish_after_the_resource_deleted_the_row_is_not_found,
     |store| {
         store
-            .ensure_keyed_job("test.keyed", "gone", Duration::ZERO, Some(HOUR))
+            .ensure_keyed_job("test.keyed", "gone", Duration::ZERO, Some(HOUR), None)
             .await
             .unwrap();
         let lease = started(&store, "test.keyed", "gone").await;
@@ -548,3 +555,279 @@ parity_test!(
         store.release_lease(lease).await.unwrap();
     }
 );
+
+// `ensure_keyed_job` stores a payload and replaces it on conflict; a write
+// during a run keeps the row due with the new payload for the next run.
+parity_test!(ensure_keyed_job_stores_and_replaces_payload, |store| {
+    store
+        .ensure_keyed_job(
+            "test.payload",
+            "k1",
+            Duration::ZERO,
+            None,
+            Some(r#"{"v":1}"#),
+        )
+        .await
+        .unwrap();
+    let lease = store
+        .acquire_job_lease("test.payload", "k1", TTL, 8)
+        .await
+        .unwrap()
+        .unwrap();
+    let run = store.start_job(&lease, HOUR).await.unwrap().unwrap();
+    assert_eq!(run.payload.as_deref(), Some(r#"{"v":1}"#));
+
+    // A newer event arrives during the run: payload is replaced and the row
+    // stays due after finish.
+    store
+        .ensure_keyed_job(
+            "test.payload",
+            "k1",
+            Duration::ZERO,
+            None,
+            Some(r#"{"v":2}"#),
+        )
+        .await
+        .unwrap();
+    store
+        .finish_job(&lease, JobResult::Done { next: None })
+        .await
+        .unwrap();
+    store.release_lease(lease).await.unwrap();
+
+    let lease2 = store
+        .acquire_job_lease("test.payload", "k1", TTL, 8)
+        .await
+        .unwrap()
+        .unwrap();
+    let run2 = store.start_job(&lease2, HOUR).await.unwrap().unwrap();
+    assert_eq!(run2.payload.as_deref(), Some(r#"{"v":2}"#));
+
+    // Passing `None` on conflict clears the payload.
+    store
+        .ensure_keyed_job("test.payload", "k1", Duration::ZERO, None, None)
+        .await
+        .unwrap();
+    store
+        .finish_job(&lease2, JobResult::Done { next: None })
+        .await
+        .unwrap();
+    store.release_lease(lease2).await.unwrap();
+
+    let lease3 = store
+        .acquire_job_lease("test.payload", "k1", TTL, 8)
+        .await
+        .unwrap()
+        .unwrap();
+    let run3 = store.start_job(&lease3, HOUR).await.unwrap().unwrap();
+    assert_eq!(run3.payload, None);
+    store
+        .finish_job(&lease3, JobResult::Done { next: None })
+        .await
+        .unwrap();
+    store.release_lease(lease3).await.unwrap();
+});
+
+// `ensure_keyed_job_add_member` creates a one-shot due-now row with a JSON
+// string-array payload, unions new members preserving order without
+// duplicates, handles quotes/backslashes, and keeps the row due if called
+// while a run is in flight.
+parity_test!(
+    ensure_keyed_job_add_member_unions_preserving_order,
+    |store| {
+        assert!(matches!(
+            store.ensure_keyed_job_add_member("", "ws-1", "a").await,
+            Err(Error::InvalidParams(_))
+        ));
+
+        let tricky = r#"agent-"q"\b"#;
+        store
+            .ensure_keyed_job_add_member("git.auto-commit", "ws-1", "agent-1")
+            .await
+            .unwrap();
+        store
+            .ensure_keyed_job_add_member("git.auto-commit", "ws-1", "agent-2")
+            .await
+            .unwrap();
+        store
+            .ensure_keyed_job_add_member("git.auto-commit", "ws-1", "agent-1")
+            .await
+            .unwrap();
+        store
+            .ensure_keyed_job_add_member("git.auto-commit", "ws-1", tricky)
+            .await
+            .unwrap();
+
+        let lease = store
+            .acquire_job_lease("git.auto-commit", "ws-1", TTL, 8)
+            .await
+            .unwrap()
+            .unwrap();
+        let run = store.start_job(&lease, HOUR).await.unwrap().unwrap();
+        assert_eq!(run.period, None, "one-shot job");
+        let members: Vec<String> =
+            serde_json::from_str(run.payload.as_deref().expect("payload")).unwrap();
+        assert_eq!(members, vec!["agent-1", "agent-2", tricky]);
+
+        // A member added during the run keeps the one-shot row due after Done.
+        store
+            .ensure_keyed_job_add_member("git.auto-commit", "ws-1", "agent-3")
+            .await
+            .unwrap();
+        store
+            .finish_job(&lease, JobResult::Done { next: None })
+            .await
+            .unwrap();
+        store.release_lease(lease).await.unwrap();
+
+        assert_eq!(
+            due_in(&store, "git.auto-commit", "ws-1").await,
+            Duration::ZERO,
+            "member added during run keeps the row due"
+        );
+        let lease2 = store
+            .acquire_job_lease("git.auto-commit", "ws-1", TTL, 8)
+            .await
+            .unwrap()
+            .unwrap();
+        let run2 = store.start_job(&lease2, HOUR).await.unwrap().unwrap();
+        let members2: Vec<String> =
+            serde_json::from_str(run2.payload.as_deref().expect("payload")).unwrap();
+        assert_eq!(members2, vec!["agent-1", "agent-2", tricky, "agent-3"]);
+        store
+            .finish_job(&lease2, JobResult::Done { next: None })
+            .await
+            .unwrap();
+        store.release_lease(lease2).await.unwrap();
+    }
+);
+
+// `job_rows_exist` returns the subset of requested keys that currently have
+// a `scheduled` row of `kind`, excluding missing, dead and other-kind rows.
+parity_test!(
+    job_rows_exist_filters_scheduled_rows_by_kind_and_keys,
+    |store| {
+        assert!(matches!(
+            store.job_rows_exist("", &["a"]).await,
+            Err(Error::InvalidParams(_))
+        ));
+        assert!(store
+            .job_rows_exist("agent.resume", &[])
+            .await
+            .unwrap()
+            .is_empty());
+
+        store
+            .ensure_keyed_job("agent.resume", "live-1", Duration::ZERO, None, None)
+            .await
+            .unwrap();
+        store
+            .ensure_keyed_job("agent.resume", "live-2", HOUR, None, None)
+            .await
+            .unwrap();
+        store
+            .ensure_keyed_job("agent.resume", "dead-1", Duration::ZERO, None, None)
+            .await
+            .unwrap();
+        store
+            .ensure_keyed_job("other.kind", "other-1", Duration::ZERO, None, None)
+            .await
+            .unwrap();
+
+        // Mark `dead-1` dead so `job_rows_exist` must exclude it.
+        let lease = store
+            .acquire_job_lease("agent.resume", "dead-1", TTL, 8)
+            .await
+            .unwrap()
+            .unwrap();
+        store.start_job(&lease, HOUR).await.unwrap().unwrap();
+        store
+            .finish_job(
+                &lease,
+                JobResult::Dead {
+                    error: "gave up".into(),
+                },
+            )
+            .await
+            .unwrap();
+        store.release_lease(lease).await.unwrap();
+
+        let found = store
+            .job_rows_exist(
+                "agent.resume",
+                &["live-1", "live-2", "dead-1", "other-1", "missing"],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            found,
+            std::collections::HashSet::from(["live-1".to_owned(), "live-2".to_owned()])
+        );
+    }
+);
+
+// The `agent` job class cap (4) holds across store handles, while leaving
+// other classes' places untouched.
+parity_test!(agent_class_cap_holds_across_handles, |store, tenant, db| {
+    let other = second_handle(&store, tenant, db).await;
+    let agent_kinds = ["completion.child", "agent.resume"];
+    let agent_cap = JobCap {
+        kinds: &agent_kinds,
+        cap: 4,
+    };
+    let upkeep_kinds = ["store.event-retention"];
+    let upkeep_cap = JobCap {
+        kinds: &upkeep_kinds,
+        cap: 2,
+    };
+
+    let mut held = Vec::new();
+    for (handle, kind, key) in [
+        (&store, "completion.child", "c1"),
+        (&other, "completion.child", "c2"),
+        (&store, "agent.resume", "a1"),
+        (&other, "agent.resume", "a2"),
+    ] {
+        let lease = handle
+            .acquire_class_job_lease(kind, key, TTL, agent_cap)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("slot for {kind}/{key}"));
+        held.push((handle, lease));
+    }
+    assert!(
+        store
+            .acquire_class_job_lease("completion.child", "c3", TTL, agent_cap)
+            .await
+            .unwrap()
+            .is_none(),
+        "5th agent lease is refused on handle A"
+    );
+    assert!(
+        other
+            .acquire_class_job_lease("agent.resume", "a3", TTL, agent_cap)
+            .await
+            .unwrap()
+            .is_none(),
+        "5th agent lease is refused on handle B"
+    );
+    let upkeep = other
+        .acquire_class_job_lease("store.event-retention", "", TTL, upkeep_cap)
+        .await
+        .unwrap()
+        .expect("full agent class does not block upkeep");
+    other.release_lease(upkeep).await.unwrap();
+
+    // Releasing one frees a slot for the other handle.
+    let (h, l) = held.pop().unwrap();
+    h.release_lease(l).await.unwrap();
+    let fifth = store
+        .acquire_class_job_lease("completion.child", "c3", TTL, agent_cap)
+        .await
+        .unwrap()
+        .expect("slot freed across handles");
+    store.release_lease(fifth).await.unwrap();
+    for (h, l) in held {
+        h.release_lease(l).await.unwrap();
+    }
+});

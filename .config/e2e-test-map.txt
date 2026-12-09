@@ -210,6 +210,7 @@ crates/*/src/*.rs                                     intent-app::hooks_are_jobs
 crates/*/src/*.rs                                     intent-app::git_root_maintenance_is_a_job
 crates/*/src/*.rs                                     intent-app::pr_monitor_is_a_job
 crates/*/src/*.rs                                     intent-app::pr_refresh_is_a_job
+crates/*/src/*.rs                                     intent-app::job_placement
 crates/intentd/src/main.rs                            intentd-orchestrator::startup_parity
 crates/intent-app/src/lib.rs                          intentd-orchestrator::startup_parity
 crates/intent-app/src/tenant.rs                       intentd-orchestrator::startup_parity

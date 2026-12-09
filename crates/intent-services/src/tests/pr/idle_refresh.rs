@@ -183,6 +183,7 @@ async fn idle_loop_refreshes_once_for_a_burst_of_idle_events() {
             ws.as_str(),
             std::time::Duration::from_secs(3600),
             Some(intent_store::PR_REFRESH_JOB_PERIOD),
+            None,
         )
         .await
         .unwrap();

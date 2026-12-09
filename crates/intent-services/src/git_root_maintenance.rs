@@ -39,7 +39,7 @@ use intent_core::{GitRemoteUrl, Workspace, WorkspaceGitRootId, WorkspaceListFilt
 use intent_store::LeaseFence;
 use time::OffsetDateTime;
 
-use crate::jobs::{JobClass, JobContext, JobFuture, JobHandler, JobNext, JobSpec};
+use crate::jobs::{JobClass, JobContext, JobFuture, JobHandler, JobNext, JobPlacement, JobSpec};
 use crate::{
     git_ops, git_root_changed_event, now_iso, pr_ops, publish_event, Services, GIT_ROOT_UPDATED,
     SWEEP_INTER_WORKSPACE_PAUSE,
@@ -101,6 +101,7 @@ impl JobHandler for GitRootMaintenanceJob {
         JobSpec::periodic(GIT_ROOT_MAINTENANCE_JOB, self.interval)
             .with_class(JobClass::Upkeep)
             .with_first_delay(self.start_delay)
+            .with_placement(JobPlacement::RuntimeHost)
     }
 
     fn run(&self, ctx: JobContext) -> JobFuture {
