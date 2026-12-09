@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.390] - 2026-12-09
+
+### 🐛 Bug Fixes
+
+- *(agents)* Parallelize runner capability probes and stabilize startup report e2e ([#4264](https://github.com/intent-hq/intentd/pull/4264))
+
+
 ## [0.11.389] - 2026-12-09
 
 ### 🚀 Features
