@@ -333,6 +333,10 @@ mod provider_return;
 pub mod provider_test_prompt;
 mod provider_version;
 mod push_relay;
+pub use push_relay::{
+    PUSH_PUBLISHER_LEASE_KEY, PUSH_PUBLISHER_LEASE_RETRY, PUSH_PUBLISHER_LEASE_SCOPE,
+    PUSH_PUBLISHER_LEASE_TTL,
+};
 mod quota_failover;
 mod rate_limit;
 pub mod repo_config;
@@ -8419,6 +8423,13 @@ impl Services {
     /// have settled and before closing the event bus or the store.
     pub fn begin_settings_shutdown(&self) {
         self.settings_tasks.close();
+    }
+
+    /// Whether [`Self::begin_settings_shutdown`] has closed the settings task
+    /// group.
+    #[must_use]
+    pub fn is_settings_shutting_down(&self) -> bool {
+        self.settings_tasks.is_closed()
     }
 
     /// Finish admitted runtime hooks before final listener teardown. Concurrent
