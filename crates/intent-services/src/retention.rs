@@ -296,6 +296,15 @@ pub struct TenantSweepTiming {
     /// ([`crate::git_root_maintenance::DEFAULT_GIT_ROOT_MAINTENANCE_START_DELAY`]
     /// by default).
     pub git_root_maintenance_start_delay: StdDuration,
+    /// The stale tracked-changes sweep's period
+    /// ([`crate::tracked_changes_sweep::DEFAULT_TRACKED_CHANGES_SWEEP_INTERVAL`],
+    /// 30 minutes, by default).
+    pub tracked_changes_sweep_interval: StdDuration,
+    /// The delay before the stale tracked-changes sweep's first run once its
+    /// row is first seeded
+    /// ([`crate::tracked_changes_sweep::DEFAULT_TRACKED_CHANGES_SWEEP_START_DELAY`],
+    /// 120 seconds, by default).
+    pub tracked_changes_sweep_start_delay: StdDuration,
     /// The tenant's job runner limits. A handler's next delay is at least
     /// [`crate::jobs::JobLimits::poll_min`].
     pub limits: crate::jobs::JobLimits,
@@ -319,6 +328,10 @@ impl Default for TenantSweepTiming {
                 crate::git_root_maintenance::DEFAULT_GIT_ROOT_MAINTENANCE_INTERVAL,
             git_root_maintenance_start_delay:
                 crate::git_root_maintenance::DEFAULT_GIT_ROOT_MAINTENANCE_START_DELAY,
+            tracked_changes_sweep_interval:
+                crate::tracked_changes_sweep::DEFAULT_TRACKED_CHANGES_SWEEP_INTERVAL,
+            tracked_changes_sweep_start_delay:
+                crate::tracked_changes_sweep::DEFAULT_TRACKED_CHANGES_SWEEP_START_DELAY,
             limits: crate::jobs::JobLimits::default(),
         }
     }

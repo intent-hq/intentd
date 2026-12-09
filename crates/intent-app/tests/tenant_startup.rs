@@ -120,6 +120,8 @@ fn fast_jobs() -> intent_services::retention::TenantSweepTiming {
         auto_retire_start_delay: std::time::Duration::ZERO,
         git_root_maintenance_interval: std::time::Duration::from_millis(50),
         git_root_maintenance_start_delay: std::time::Duration::ZERO,
+        tracked_changes_sweep_interval: std::time::Duration::from_millis(50),
+        tracked_changes_sweep_start_delay: std::time::Duration::ZERO,
         limits: intent_services::jobs::JobLimits {
             poll_min: std::time::Duration::from_millis(10),
             poll_max: std::time::Duration::from_millis(50),
@@ -153,6 +155,7 @@ fn the_shared_jobs_are_upkeep_and_orchestration_work() {
             intent_services::auto_archive::AUTO_ARCHIVE_JOB,
             intent_services::auto_retire::AUTO_RETIRE_JOB,
             intent_services::git_root_maintenance::GIT_ROOT_MAINTENANCE_JOB,
+            intent_services::tracked_changes_sweep::TRACKED_CHANGES_SWEEP_JOB,
             intent_services::jobs::RECONCILE_KEYED_JOB,
             intent_services::pr_refresh_job::PR_REFRESH_JOB,
             intent_services::pr_monitor_job::PR_MONITOR_JOB,
@@ -183,14 +186,20 @@ fn the_shared_jobs_are_upkeep_and_orchestration_work() {
     assert_eq!(specs[4].first_delay, std::time::Duration::from_secs(120));
     assert_eq!(specs[5].period, Some(std::time::Duration::from_secs(180)));
     assert_eq!(specs[5].first_delay, std::time::Duration::from_secs(60));
-    assert_eq!(specs[6].period, Some(std::time::Duration::from_secs(3600)));
-    assert_eq!(specs[6].first_delay, std::time::Duration::ZERO);
-    assert!(specs[7].keyed, "a PR refresh row per workspace");
-    assert_eq!(specs[7].class, intent_services::jobs::JobClass::Forge);
-    assert!(specs[8].keyed, "a PR monitor row per PR");
+    assert_eq!(specs[6].period, Some(std::time::Duration::from_secs(1800)));
+    assert_eq!(specs[6].first_delay, std::time::Duration::from_secs(120));
+    assert_eq!(
+        specs[6].placement,
+        intent_services::jobs::JobPlacement::RuntimeHost
+    );
+    assert_eq!(specs[7].period, Some(std::time::Duration::from_secs(3600)));
+    assert_eq!(specs[7].first_delay, std::time::Duration::ZERO);
+    assert!(specs[8].keyed, "a PR refresh row per workspace");
     assert_eq!(specs[8].class, intent_services::jobs::JobClass::Forge);
-    assert_eq!(specs[9].period, None, "a hook run is keyed, not periodic");
-    assert_eq!(specs[10].period, Some(std::time::Duration::from_secs(300)));
+    assert!(specs[9].keyed, "a PR monitor row per PR");
+    assert_eq!(specs[9].class, intent_services::jobs::JobClass::Forge);
+    assert_eq!(specs[10].period, None, "a hook run is keyed, not periodic");
+    assert_eq!(specs[11].period, Some(std::time::Duration::from_secs(300)));
 }
 
 /// The desktop daemon's job runner runs the token-usage scan: a scan job
@@ -411,6 +420,18 @@ async fn node_mode_runs_only_the_attachment_sweep_job() {
         "node mode seeds no auto-retire job"
     );
     assert!(
+        services
+            .store()
+            .job_status(
+                intent_services::tracked_changes_sweep::TRACKED_CHANGES_SWEEP_JOB,
+                ""
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "node mode seeds no tracked-changes sweep job"
+    );
+    assert!(
         tenant::start_daemon_job_runner(&services, &Fixed(false), &Fixed(true), fast_jobs())
             .is_none()
     );
@@ -532,4 +553,88 @@ async fn the_daemon_job_runner_purges_overdue_archived_workspaces() {
     assert!(store.get_workspace(&old).await.unwrap().is_retired());
     assert!(!store.get_workspace(&recent).await.unwrap().is_retired());
     assert!(root.join(recent.as_str()).join("leftover.txt").is_file());
+}
+
+/// The desktop daemon's job runner runs the stale tracked-changes sweep: a
+/// working-stage row for a clean path is pruned after two passes, while a
+/// dirty path's row stays.
+#[tokio::test]
+async fn the_daemon_job_runner_runs_the_tracked_changes_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let services = composed(&dir).await;
+    let worktree = tempfile::tempdir().unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(worktree.path())
+        .status()
+        .expect("git init");
+    assert!(init.success(), "git init");
+    std::fs::write(worktree.path().join("dirty.rs"), "modified\n").unwrap();
+
+    let ws = intent_core::WorkspaceId::new();
+    let mut row = intent_services::test_support::fixtures::workspace(&ws);
+    row.worktree_path = Some(worktree.path().to_string_lossy().into_owned());
+    services.store().insert_workspace(&row).await.unwrap();
+    for path in ["dirty.rs", "gone.rs"] {
+        services
+            .store()
+            .upsert_tracked_change(&intent_store::NewTrackedChange {
+                workspace_id: ws.clone(),
+                path: path.to_string(),
+                stage: "unstaged".to_string(),
+                status: "modified".to_string(),
+                agent_id: Some("agent-1".to_string()),
+                session_id: None,
+                turn: None,
+                commit_hash: None,
+                old_blob_sha: None,
+                new_blob_sha: None,
+                additions: 1,
+                deletions: 0,
+            })
+            .await
+            .unwrap();
+    }
+
+    let runner =
+        tenant::start_daemon_job_runner(&services, &Fixed(true), &Fixed(true), fast_jobs())
+            .expect("the daemon starts a job runner");
+    let store = services.store().clone();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(20)),
+        async {
+            loop {
+                let remaining: Vec<String> = store
+                    .list_tracked_changes(&ws)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.path)
+                    .collect();
+                let status = store
+                    .job_status(
+                        intent_services::tracked_changes_sweep::TRACKED_CHANGES_SWEEP_JOB,
+                        "",
+                    )
+                    .await
+                    .unwrap();
+                if remaining == ["dirty.rs"] && status.is_some_and(|s| s.finished) {
+                    break;
+                }
+                // timing-guard: poll until two sweep passes pruned `gone.rs`
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        },
+    )
+    .await
+    .expect("the tracked-changes sweep runs as the daemon's job");
+    assert!(store
+        .job_status(
+            intent_services::tracked_changes_sweep::TRACKED_CHANGES_SWEEP_JOB,
+            ""
+        )
+        .await
+        .unwrap()
+        .is_some_and(|s| s.finished));
+    runner.abort();
 }

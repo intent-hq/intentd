@@ -41310,7 +41310,7 @@ pub mod metrics;
 mod node_mode_tests;
 #[cfg(test)]
 mod settings_store_tests;
-mod tracked_changes_sweep;
+pub mod tracked_changes_sweep;
 
 // Integrations & Ops modules (§19).
 pub mod attachment_idempotency_sweep;

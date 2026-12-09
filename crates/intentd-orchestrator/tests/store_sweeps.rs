@@ -56,6 +56,8 @@ fn fast() -> TenantSweepTiming {
         auto_retire_start_delay: Duration::ZERO,
         git_root_maintenance_interval: Duration::from_millis(100),
         git_root_maintenance_start_delay: Duration::ZERO,
+        tracked_changes_sweep_interval: Duration::from_millis(100),
+        tracked_changes_sweep_start_delay: Duration::ZERO,
         limits: JobLimits {
             poll_min: Duration::from_millis(50),
             poll_max: Duration::from_millis(100),
@@ -205,7 +207,7 @@ async fn the_sweeps_run_as_the_tenants_jobs() {
     let dir = tempfile::tempdir().unwrap();
     let run = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
     let tenant = format!("sweep-jobs-{run}");
-    let served = serve(&pool, &tenant, dir.path(), fast()).await;
+    let served = serve(&pool, &tenant, dir.path(), &fast()).await;
     seed(&pool, &tenant, "r").await;
     until_swept(&pool, &tenant, "r").await;
 
@@ -239,7 +241,7 @@ async fn the_token_usage_scan_runs_as_the_tenants_job() {
     let dir = tempfile::tempdir().unwrap();
     let run = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
     let tenant = format!("scan-job-{run}");
-    let served = serve(&pool, &tenant, dir.path(), fast()).await;
+    let served = serve(&pool, &tenant, dir.path(), &fast()).await;
     let store = served.services().store().clone();
     let ws = intent_core::WorkspaceId::new();
     store
@@ -310,7 +312,7 @@ async fn the_attachment_sweep_runs_as_the_tenants_job() {
     let other = format!("attach-other-{run}");
     seed_attachment_keys(&pool, &tenant).await;
     seed_attachment_keys(&pool, &other).await;
-    let served = serve(&pool, &tenant, dir.path(), fast()).await;
+    let served = serve(&pool, &tenant, dir.path(), &fast()).await;
     let store = served.services().store().clone();
     let kind = intent_services::attachment_idempotency_sweep::ATTACHMENT_IDEMPOTENCY_SWEEP_JOB;
     let finished = tokio::time::timeout(wait(), async {
@@ -345,7 +347,7 @@ async fn the_auto_archive_runs_as_the_tenants_job() {
     let dir = tempfile::tempdir().unwrap();
     let run = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
     let tenant = format!("auto-archive-{run}");
-    let served = serve(&pool, &tenant, dir.path(), fast()).await;
+    let served = serve(&pool, &tenant, dir.path(), &fast()).await;
     let services = served.services();
     let store = services.store().clone();
     let idle = intent_core::WorkspaceId::new();
@@ -407,7 +409,7 @@ async fn the_auto_retire_runs_as_the_tenants_job() {
     let dir = tempfile::tempdir().unwrap();
     let run = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
     let tenant = format!("auto-retire-{run}");
-    let served = serve(&pool, &tenant, dir.path(), fast()).await;
+    let served = serve(&pool, &tenant, dir.path(), &fast()).await;
     let services = served.services();
     let store = services.store().clone();
     // The tenant's workspaces root, under its own data directory.
@@ -459,6 +461,84 @@ async fn the_auto_retire_runs_as_the_tenants_job() {
         "a recently archived workspace is kept"
     );
     assert!(root.join(recent.as_str()).is_dir(), "its folder is kept");
+    assert!(served.fence().fire("test over"));
+}
+
+/// The stale tracked-changes sweep runs as the tenant's
+/// `git.tracked-changes-sweep` job on Postgres: two passes prune a working
+/// row for a clean path and keep a dirty path's row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tracked_changes_sweep_runs_as_the_tenants_job() {
+    let Some(pool) = pool().await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let worktree = tempfile::tempdir().unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(worktree.path())
+        .status()
+        .expect("git init");
+    assert!(init.success(), "git init");
+    std::fs::write(worktree.path().join("dirty.rs"), "modified\n").unwrap();
+
+    let run = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+    let tenant = format!("sweep-tracked-{run}");
+    let served = serve(&pool, &tenant, dir.path(), &fast()).await;
+    let store = served.services().store().clone();
+    let ws = intent_core::WorkspaceId::new();
+    let mut row = intent_services::test_support::fixtures::workspace(&ws);
+    row.worktree_path = Some(worktree.path().to_string_lossy().into_owned());
+    store
+        .insert_workspace(&row)
+        .await
+        .expect("insert workspace");
+    for path in ["dirty.rs", "gone.rs"] {
+        store
+            .upsert_tracked_change(&intent_store::NewTrackedChange {
+                workspace_id: ws.clone(),
+                path: path.to_string(),
+                stage: "unstaged".to_string(),
+                status: "modified".to_string(),
+                agent_id: Some("agent-1".to_string()),
+                session_id: None,
+                turn: None,
+                commit_hash: None,
+                old_blob_sha: None,
+                new_blob_sha: None,
+                additions: 1,
+                deletions: 0,
+            })
+            .await
+            .expect("insert tracked change");
+    }
+
+    let finished = tokio::time::timeout(wait(), async {
+        loop {
+            let remaining: Vec<String> = store
+                .list_tracked_changes(&ws)
+                .await
+                .expect("list tracked changes")
+                .into_iter()
+                .map(|r| r.path)
+                .collect();
+            let status = store
+                .job_status(
+                    intent_services::tracked_changes_sweep::TRACKED_CHANGES_SWEEP_JOB,
+                    "",
+                )
+                .await
+                .expect("read job row");
+            if remaining == ["dirty.rs"] {
+                if let Some(status) = status.filter(|s| s.finished) {
+                    break status;
+                }
+            }
+            // timing-guard: poll until two sweep passes pruned `gone.rs`
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the tracked-changes sweep ran as the tenant's job");
+    assert_eq!(finished.period, Some(Duration::from_millis(100)));
     assert!(served.fence().fire("test over"));
 }
 
@@ -533,7 +613,7 @@ async fn an_overdue_sweep_runs_at_once_on_the_next_start() {
     let dir = tempfile::tempdir().unwrap();
     let run = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
     let tenant = format!("sweep-restart-{run}");
-    let mut first = serve(&pool, &tenant, dir.path(), fast()).await;
+    let mut first = serve(&pool, &tenant, dir.path(), &fast()).await;
     seed(&pool, &tenant, "r").await;
     until_swept(&pool, &tenant, "r").await;
     assert!(first.fence().fire("restart"));
@@ -552,7 +632,7 @@ async fn an_overdue_sweep_runs_at_once_on_the_next_start() {
         retention_start_delay: Duration::from_secs(3600),
         ..fast()
     };
-    let next = serve(&pool, &tenant, dir.path(), late_start).await;
+    let next = serve(&pool, &tenant, dir.path(), &late_start).await;
     let mut expected = kept("r");
     expected.extend(kept("next"));
     expected.sort();
@@ -595,7 +675,7 @@ async fn serve(
     pool: &PgPool,
     tenant: &str,
     dir: &std::path::Path,
-    timing: TenantSweepTiming,
+    timing: &TenantSweepTiming,
 ) -> intentd_orchestrator::serve::ServedTenant {
     let run = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
     serve_tenant_with(
@@ -604,7 +684,7 @@ async fn serve(
         dir,
         &format!("orchestrator-test-{run}"),
         lease_timing(),
-        timing,
+        *timing,
         std::sync::Arc::new(postgres::SecretKeyring::new("test", &[0x5a; 32]).unwrap()),
         OrchestratorOnly::for_tests(),
     )

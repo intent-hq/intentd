@@ -397,13 +397,13 @@ async fn sweep_skips_unscannable_workspaces() {
     track(&svc, &live, "d.rs", "unstaged").await;
 
     let mut memory = std::collections::HashMap::new();
-    assert_eq!(svc.sweep_stale_tracked_changes(&mut memory).await, 0);
+    assert_eq!(svc.sweep_stale_tracked_changes(&mut memory, None).await, 0);
     assert_eq!(
         memory.keys().collect::<Vec<_>>(),
         vec![&live],
         "only the scannable workspace marks rows"
     );
-    assert_eq!(svc.sweep_stale_tracked_changes(&mut memory).await, 1);
+    assert_eq!(svc.sweep_stale_tracked_changes(&mut memory, None).await, 1);
     assert!(memory.is_empty());
     assert_eq!(paths(&svc, &broken).await.len(), 1);
     assert_eq!(paths(&svc, &pathless).await.len(), 1);
@@ -470,4 +470,267 @@ async fn sweep_skips_missing_checkout_and_resumes_when_it_returns() {
     assert_eq!(prune_confirmed(&svc, &ws).await, 1);
     assert!(!svc.worktree_presence().is_missing(&ws));
     assert!(paths(&svc, &ws).await.is_empty());
+}
+
+fn fast_limits() -> crate::jobs::JobLimits {
+    crate::jobs::JobLimits {
+        poll_min: std::time::Duration::from_millis(10),
+        poll_max: std::time::Duration::from_millis(25),
+        ..crate::jobs::JobLimits::default()
+    }
+}
+
+/// An upkeep `RuntimeHost` job every 30 minutes, first 120 seconds after its
+/// row is first seeded (as the loop's first tick was).
+#[test]
+fn the_job_is_upkeep_runtime_host_every_thirty_minutes() {
+    use super::{TrackedChangesSweepJob, TRACKED_CHANGES_SWEEP_JOB};
+    use crate::jobs::{JobClass, JobHandler, JobPlacement};
+
+    let spec = TrackedChangesSweepJob::default().spec();
+    assert_eq!(spec.kind, TRACKED_CHANGES_SWEEP_JOB);
+    assert_eq!(spec.kind, "git.tracked-changes-sweep");
+    assert!(!spec.keyed);
+    assert_eq!(spec.class, JobClass::Upkeep);
+    assert_eq!(spec.placement, JobPlacement::RuntimeHost);
+    assert_eq!(spec.period, Some(std::time::Duration::from_secs(30 * 60)));
+    assert_eq!(spec.first_delay, std::time::Duration::from_secs(120));
+}
+
+/// Running `TrackedChangesSweepJob` through the job runner prunes clean rows
+/// in two passes (mark then confirm) and keeps dirty rows intact.
+#[tokio::test]
+async fn job_runner_prunes_stale_tracked_changes_in_two_passes() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::{TrackedChangesSweepJob, TRACKED_CHANGES_SWEEP_JOB};
+    use crate::jobs::JobHandler;
+
+    let repo = init_repo();
+    write(&repo.dir, "dirty.rs", "changed\n");
+    let (_t, svc, ws) = svc_for(Some(&repo.dir)).await;
+    track(&svc, &ws, "dirty.rs", "unstaged").await;
+    track(&svc, &ws, "gone.rs", "unstaged").await;
+
+    let job: Arc<dyn JobHandler> = Arc::new(TrackedChangesSweepJob::new(
+        Duration::from_millis(30),
+        Duration::ZERO,
+    ));
+    let runner = svc
+        .spawn_job_runner(vec![job], fast_limits())
+        .expect("runtime host spawns job runner");
+
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(15)),
+        async {
+            loop {
+                if paths(&svc, &ws).await == owned(&[("dirty.rs", "unstaged")]) {
+                    break;
+                }
+                // timing-guard: wait for two sweep passes to prune `gone.rs`
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        },
+    )
+    .await
+    .expect("two passes of the job pruned the clean row");
+
+    let status = svc
+        .store()
+        .job_status(TRACKED_CHANGES_SWEEP_JOB, "")
+        .await
+        .unwrap()
+        .expect("job row exists");
+    assert!(status.finished);
+    runner.abort();
+}
+
+/// A non-host runner (`with_runtime_host(false)` or node mode) does not
+/// register `git.tracked-changes-sweep`, seeds no row, and leaves clean rows
+/// untouched; a replica starts no job runner at all.
+#[tokio::test]
+async fn non_host_and_replica_do_not_run_tracked_changes_sweep() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::{TrackedChangesSweepJob, TRACKED_CHANGES_SWEEP_JOB};
+    use crate::jobs::JobHandler;
+
+    for mode in ["non-host", "node-mode"] {
+        let repo = init_repo();
+        let (_t, base, ws) = svc_for(Some(&repo.dir)).await;
+        track(&base, &ws, "gone.rs", "unstaged").await;
+
+        let non_host = match mode {
+            "non-host" => base.clone().with_runtime_host(false),
+            "node-mode" => base.clone().with_node_mode(true),
+            _ => unreachable!(),
+        };
+        let job: Arc<dyn JobHandler> = Arc::new(TrackedChangesSweepJob::new(
+            Duration::from_millis(20),
+            Duration::ZERO,
+        ));
+        let runner = non_host
+            .spawn_job_runner(vec![job], fast_limits())
+            .expect("non-host still spawns a runner");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        runner.abort();
+
+        assert!(
+            non_host
+                .store()
+                .job_status(TRACKED_CHANGES_SWEEP_JOB, "")
+                .await
+                .unwrap()
+                .is_none(),
+            "{mode}: RuntimeHost job must not be seeded"
+        );
+        assert_eq!(
+            paths(&non_host, &ws).await,
+            owned(&[("gone.rs", "unstaged")]),
+            "{mode}: clean row must remain untouched"
+        );
+    }
+
+    let repo = init_repo();
+    let (_t, base, _ws) = svc_for(Some(&repo.dir)).await;
+    let (_holder, watching) = tokio::sync::watch::channel(Some("orch-a".to_owned()));
+    let replica = base.with_replica(crate::replica::ReplicaState::new(watching));
+    let job: Arc<dyn JobHandler> = Arc::new(TrackedChangesSweepJob::new(
+        Duration::from_millis(20),
+        Duration::ZERO,
+    ));
+    assert!(
+        replica.spawn_job_runner(vec![job], fast_limits()).is_none(),
+        "a replica runs no job runner"
+    );
+}
+
+/// Losing the job lease mid-sweep (via the `LeaseLoss` test seam) fences the
+/// current workspace's delete and stops the run before scanning the next
+/// workspace.
+#[tokio::test]
+async fn tracked_changes_sweep_stops_when_job_lease_is_lost() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::{TrackedChangesSweepJob, TRACKED_CHANGES_SWEEP_JOB};
+    use crate::jobs::{JobContext, JobFuture, JobHandler, JobSpec};
+
+    struct HandsOverItsLease {
+        job: Arc<TrackedChangesSweepJob>,
+        loss: Arc<Mutex<Option<Arc<intent_store::LeaseLoss>>>>,
+    }
+
+    impl JobHandler for HandsOverItsLease {
+        fn spec(&self) -> JobSpec {
+            self.job.spec()
+        }
+
+        fn run(&self, ctx: JobContext) -> JobFuture {
+            *self.loss.lock().unwrap() = Some(ctx.lease_loss());
+            self.job.run(ctx)
+        }
+    }
+
+    let repo1 = init_repo();
+    let repo2 = init_repo();
+    let (_t, svc, ws1) = svc_for(Some(&repo1.dir)).await;
+    let ws2 = WorkspaceId::new();
+    let mut row2 = workspace(&ws2);
+    row2.worktree_path = Some(repo2.dir.to_string_lossy().to_string());
+    svc.store().insert_workspace(&row2).await.unwrap();
+    track(&svc, &ws1, "gone1.rs", "unstaged").await;
+    track(&svc, &ws2, "gone2.rs", "unstaged").await;
+
+    // Pre-mark both workspaces in the job's memory so the run would delete both
+    // if its lease were not lost mid-scan.
+    let job = Arc::new(TrackedChangesSweepJob::new(
+        Duration::from_secs(3600),
+        Duration::ZERO,
+    ));
+    {
+        let mut mem = job.memory.lock().await;
+        assert_eq!(svc.sweep_stale_tracked_changes(&mut mem, None).await, 0);
+        assert_eq!(
+            mem.len(),
+            2,
+            "both workspaces marked before the confirming run"
+        );
+    }
+
+    let loss: Arc<Mutex<Option<Arc<intent_store::LeaseLoss>>>> = Arc::default();
+    let loss_for_hook = Arc::clone(&loss);
+    let lost_done = Arc::new(tokio::sync::Notify::new());
+    let lost_done_hook = Arc::clone(&lost_done);
+    let taken_holder: Arc<Mutex<Option<intent_store::Lease>>> = Arc::default();
+    let taken_holder_hook = Arc::clone(&taken_holder);
+
+    // Attach the hook to whichever workspace is scanned first (store order is
+    // not assumed).
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for ws in [&ws1, &ws2] {
+        let loss_h = Arc::clone(&loss_for_hook);
+        let done_h = Arc::clone(&lost_done_hook);
+        let holder_h = Arc::clone(&taken_holder_hook);
+        let fired_h = Arc::clone(&fired);
+        super::set_before_scan_hook(
+            ws,
+            Box::new(move || {
+                Box::pin(async move {
+                    if !fired_h.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let seam = loss_h
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .expect("the run's LeaseLoss seam");
+                        let guard = seam.lose().await.expect("lose the job lease");
+                        *holder_h.lock().unwrap() = Some(guard);
+                        done_h.notify_one();
+                    }
+                })
+            }),
+        );
+    }
+
+    let runner = svc
+        .spawn_job_runner(
+            vec![Arc::new(HandsOverItsLease {
+                job: Arc::clone(&job),
+                loss: Arc::clone(&loss),
+            })],
+            fast_limits(),
+        )
+        .expect("spawn job runner");
+
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(15)),
+        lost_done.notified(),
+    )
+    .await
+    .expect("lease loss fired during first workspace scan");
+
+    // Let any in-flight draining task finish (its delete must be fenced).
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    runner.abort();
+
+    assert_eq!(
+        paths(&svc, &ws1).await,
+        owned(&[("gone1.rs", "unstaged")]),
+        "first workspace delete must be fenced after lease loss"
+    );
+    assert_eq!(
+        paths(&svc, &ws2).await,
+        owned(&[("gone2.rs", "unstaged")]),
+        "second workspace must not be pruned after lease loss"
+    );
+    let status = svc
+        .store()
+        .job_status(TRACKED_CHANGES_SWEEP_JOB, "")
+        .await
+        .unwrap()
+        .expect("job row exists");
+    assert!(!status.finished, "a lost run records no completion");
+    drop(taken_holder);
 }
