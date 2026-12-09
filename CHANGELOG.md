@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.387] - 2026-12-09
+
+### 🚀 Features
+
+- *(jobs)* Add placement guard, Agent class, retry_base, keyed payload helpers, and seed_startup_jobs ([#4257](https://github.com/intent-hq/intentd/pull/4257))
+
+### 📚 Documentation
+
+- *(guide)* Update chat selection quote guide for show-on-select ([#4256](https://github.com/intent-hq/intentd/pull/4256))
+
+
 ## [0.11.386] - 2026-12-09
 
 ### 🐛 Bug Fixes
