@@ -436,6 +436,7 @@ read settings.list
 forbidden-to-agent settings.reset
 forbidden-to-agent settings.update
 read skill.list
+read skill.read
 read sourceControl.authStatus
 forbidden-to-agent sourceControl.cancelAuth
 read sourceControl.checkout.branches

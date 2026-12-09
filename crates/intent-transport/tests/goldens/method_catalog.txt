@@ -453,6 +453,7 @@ router settings.list
 router settings.reset
 router settings.update
 router skill.list
+router skill.read
 router sourceControl.authStatus
 router sourceControl.cancelAuth
 router sourceControl.checkout.branches

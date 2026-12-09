@@ -1939,6 +1939,10 @@ const READ_ONLY_UNRUN: &[(&str, &str)] = &[
     ("sentry.listProjects", "needs a Sentry connection"),
     ("sentry.searchIssues", "needs a Sentry connection"),
     (
+        "skill.read",
+        "needs a listed skill; the seeded workspace has none",
+    ),
+    (
         "sourceControl.gitlab.childGit.get",
         "refused to the test caller (not diagnosed)",
     ),
@@ -1988,7 +1992,6 @@ const READ_ONLY_HANDOFFS: &[(&str, &[&str])] = &[
     ("sentry.listProjects", &["spawn_daemon"]),
     ("settings.list", &["spawn_daemon"]),
     ("skill.list", &["event_writer"]),
-    ("skill.read", &["event_writer"]),
     // Stale-while-revalidate read triggers a single-flight background disk scan.
     ("storage.status", &["spawn_daemon"]),
     (
