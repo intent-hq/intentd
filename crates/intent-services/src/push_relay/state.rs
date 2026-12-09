@@ -12,6 +12,8 @@ use intent_core::{
 use serde::Serialize;
 use tokio::time::Instant;
 
+use crate::presence::Desk;
+
 pub(crate) const DEBOUNCE: Duration = Duration::from_secs(1);
 const MAX_TITLE: usize = 300;
 const MAX_TEXT: usize = 1000;
@@ -47,6 +49,9 @@ pub(crate) struct WorkspaceState {
     pub agent_id: Option<String>,
     pub agent_name: Option<String>,
     pub last_activity: String,
+    /// Someone linked to the relay has an Intent window open on a computer.
+    /// Phones can stay quiet for this workspace while it is set.
+    pub desktop_active: bool,
     pub notice: Option<Notice>,
 }
 
@@ -134,6 +139,7 @@ pub(crate) fn build_state(ws: &Workspace, agents: &[AgentLite], now: &str) -> Wo
         agent_id: agent.map(|a| a.id.0.clone()),
         agent_name: agent.map(|a| truncate(&a.name, MAX_TITLE)),
         last_activity: last_activity.to_string(),
+        desktop_active: false,
         notice: None,
     }
 }
@@ -209,6 +215,47 @@ pub(crate) fn choose_notice(
                 }),
             )
         })
+}
+
+/// How long an Intent window still counts as in use after it was last
+/// visible, so a quick switch to another app does not wake the phone.
+pub(crate) const DESKTOP_GRACE: Duration = Duration::from_secs(120);
+
+/// Whether someone is using Intent on a computer: a window was visible
+/// within [`DESKTOP_GRACE`], and the computer did not report itself idle
+/// since. Idle already means two minutes without input, so it ends the
+/// grace at once.
+#[derive(Debug, Default)]
+pub(crate) struct DesktopActivity {
+    active: bool,
+    last_visible: Option<Instant>,
+}
+
+impl DesktopActivity {
+    /// Record the desk at `now`. Returns `true` when [`Self::active`]
+    /// changed.
+    pub(crate) fn observe(&mut self, desk: Desk, now: Instant) -> bool {
+        match desk {
+            Desk::InUse => self.last_visible = Some(now),
+            Desk::Idle => self.last_visible = None,
+            Desk::Away => {}
+        }
+        let active = self.last_visible.is_some_and(|at| now < at + DESKTOP_GRACE);
+        let changed = active != self.active;
+        self.active = active;
+        changed
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.active
+    }
+
+    /// When the grace window ends, while it is open.
+    pub(crate) fn expires_at(&self) -> Option<Instant> {
+        self.last_visible
+            .filter(|_| self.active)
+            .map(|at| at + DESKTOP_GRACE)
+    }
 }
 
 /// Workspaces whose agents finished while intentd's idle grace window still

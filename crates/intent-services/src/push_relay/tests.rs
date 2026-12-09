@@ -12,10 +12,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
 use super::state::{
-    build_state, choose_notice, idle_alert_allowed, transition_notice, Facts, IdleAgent,
-    NoticeKind, Pending, Settled, DEBOUNCE,
+    build_state, choose_notice, idle_alert_allowed, transition_notice, DesktopActivity, Facts,
+    IdleAgent, NoticeKind, Pending, Settled, DEBOUNCE, DESKTOP_GRACE,
 };
 use super::{proof::DaemonKey, subject_for, Publisher};
+use crate::presence::Desk;
 use crate::test_support::capability_fixtures::host_role::fixture;
 use crate::test_support::fixtures::{session, TempDb};
 use crate::Services;
@@ -917,4 +918,84 @@ async fn reacquiring_the_lease_reloads_links_and_clears_dormant_state() {
 
     svc_a.begin_settings_shutdown();
     let _ = task_a.await;
+}
+
+#[test]
+fn desktop_use_outlasts_a_quick_switch_away_but_not_stepping_away() {
+    let mut desktop = DesktopActivity::default();
+    let t0 = Instant::now();
+    assert!(!desktop.observe(Desk::Away, t0), "nothing seen yet");
+    assert!(desktop.observe(Desk::InUse, t0));
+    assert!(desktop.active());
+    assert!(!desktop.observe(Desk::Away, t0 + DESKTOP_GRACE / 2));
+    assert_eq!(desktop.expires_at(), Some(t0 + DESKTOP_GRACE));
+    assert!(desktop.observe(Desk::Away, t0 + DESKTOP_GRACE));
+    assert!(!desktop.active());
+    assert_eq!(desktop.expires_at(), None);
+
+    assert!(desktop.observe(Desk::InUse, t0 + DESKTOP_GRACE));
+    assert!(
+        desktop.observe(Desk::Idle, t0 + DESKTOP_GRACE),
+        "idle ends it at once"
+    );
+    assert!(!desktop.observe(Desk::Away, t0 + DESKTOP_GRACE));
+}
+
+#[tokio::test]
+async fn rows_say_when_a_linked_person_is_at_a_computer_with_intent_open() {
+    let tmp = TempDb::new();
+    let (svc, owner, member, relay) = linked_services(&tmp, true).await;
+    with_caller(wire(&owner, HostRole::Owner), svc.push_create_link_op())
+        .await
+        .unwrap();
+    let ws = WorkspaceId::new();
+    svc.store
+        .insert_workspace(&crate::test_support::fixtures::workspace(&ws))
+        .await
+        .unwrap();
+    let report = |who: PrincipalId, role: HostRole, params: Value| {
+        let svc = svc.clone();
+        with_caller(wire(&who, role), async move {
+            let conn = who.as_str().to_string();
+            svc.presence_connect_op(conn.clone()).await.unwrap();
+            svc.presence_update_op(conn, params).await.unwrap();
+        })
+    };
+    let open = json!({ "focus": [{ "workspaceId": ws }] });
+
+    assert_eq!(svc.push_desk().await, Desk::Away);
+    report(member, HostRole::Member, open.clone()).await;
+    assert_eq!(
+        svc.push_desk().await,
+        Desk::Away,
+        "only people who linked a phone count"
+    );
+    report(owner.clone(), HostRole::Owner, json!({ "focus": [] })).await;
+    assert_eq!(
+        svc.push_desk().await,
+        Desk::Away,
+        "a hidden window reports no focus"
+    );
+    report(
+        owner.clone(),
+        HostRole::Owner,
+        json!({ "focus": [{ "workspaceId": ws }], "idle": true }),
+    )
+    .await;
+    assert_eq!(svc.push_desk().await, Desk::Idle);
+    report(owner, HostRole::Owner, open).await;
+    assert_eq!(svc.push_desk().await, Desk::InUse);
+
+    relay.take();
+    let services = svc.clone();
+    intent_core::spawn_daemon(async move {
+        let mut publisher = Publisher::default();
+        publisher.desktop.observe(Desk::InUse, Instant::now());
+        services.push_sync_all(&mut publisher).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let (_, _, body) = relay.take().pop().unwrap();
+    assert_eq!(body["workspaces"][ws.as_str()]["desktopActive"], true);
 }
