@@ -11,7 +11,8 @@
 //! - A configuration that sets an account folder is never marked.
 //! - A machine uses its own sign-in when it has one: an unmarked Default
 //!   sends nothing there. Otherwise a remote-compatible profile from this
-//!   backend is sent. E2B has no sign-in, so only a sent profile runs there.
+//!   backend is sent. A cloud machine has no sign-in, so only a sent profile
+//!   runs there.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -49,7 +50,7 @@ pub(crate) struct RemoteChoices {
     defaults: BTreeMap<String, bool>,
 }
 
-/// Where a remote agent runs: an exposed machine, or an E2B sandbox, which
+/// Where a remote agent runs: an exposed machine, or a cloud sandbox, which
 /// has no sign-in of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteTarget {
@@ -316,7 +317,7 @@ fn base_display(base: &str) -> &str {
 /// `profile-not-remote-compatible` (nodes.md "Remote machine errors"):
 /// names the configuration, says why and how to fix it. `-32602`, with the
 /// variable names but never their values. A Default is refused only on
-/// E2B, which has no sign-in of its own.
+/// a cloud machine, which has no sign-in of its own.
 pub(crate) fn not_remote_compatible_error(
     reference: &str,
     name: &str,
@@ -335,10 +336,10 @@ pub(crate) fn not_remote_compatible_error(
             "{name} uses an account folder ({folders}) that only exists on this backend, so it can't run on another machine; pick a configuration that uses an API key or token and is marked for remote machines."
         ),
         (false, false) => format!(
-            "{name} isn't marked for remote machines, and E2B has no sign-in of its own; pick a profile with an API key or token that is marked for remote machines."
+            "{name} isn't marked for remote machines, and a cloud machine has no sign-in of its own; pick a profile with an API key or token that is marked for remote machines."
         ),
         (false, true) => format!(
-            "{name} uses an account folder ({folders}) that only exists on this backend, and E2B has no sign-in of its own; pick a profile with an API key or token that is marked for remote machines."
+            "{name} uses an account folder ({folders}) that only exists on this backend, and a cloud machine has no sign-in of its own; pick a profile with an API key or token that is marked for remote machines."
         ),
     };
     Error::provider_profile(
@@ -471,7 +472,7 @@ impl Services {
     }
 
     /// The first profile of `base`, in the saved profile order, that the
-    /// launch rules let run on `target`; on E2B it must also send a set
+    /// launch rules let run on `target`; on a cloud machine it must also send a set
     /// variable. A plain Default sends it when the machine's own sign-in is
     /// out (nodes.md "Placement across machines").
     pub(crate) async fn first_remote_profile(
