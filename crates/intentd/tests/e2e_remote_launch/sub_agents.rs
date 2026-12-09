@@ -1060,6 +1060,16 @@ async fn an_isolated_create_waits_for_a_starting_runners_report() {
         "{}/tests/fixtures/node-test-agent.mjs",
         env!("CARGO_MANIFEST_DIR")
     );
+    // Keep only `mock` enabled on the runner so its full report waits for the
+    // configured delay rather than also spawning npx probes for unrelated
+    // providers on PATH under load.
+    let runner_dir = head_dir.join("local-runner");
+    std::fs::create_dir_all(&runner_dir).unwrap();
+    std::fs::write(
+        runner_dir.join("config.toml"),
+        "[server]\nbindAddress = \"127.0.0.1\"\n\n[server.wsApi]\nenabled = true\n\n[providers.enabled]\nmock = true\n",
+    )
+    .unwrap();
     // The delay is longer than the backend's 10 s capabilities request and
     // well inside a create's 20 s budget; the runner inherits it.
     let (_head, port, cfg, ws_id) = start_backend_with(

@@ -40,6 +40,10 @@ struct FakeRemote {
     order: Option<Vec<intent_core::machine_order::MachineOrderKey>>,
     /// A `nodeId` whose admission fails inside the backend (not a refusal).
     broken_node: Option<&'static str>,
+    /// Paired local runner id reported by `local_runner_id` / `local_runner`.
+    runner_id: Option<&'static str>,
+    /// When set, `local_runner` refuses with `placement-unavailable`.
+    runner_refuses: bool,
 }
 
 fn view(placement: &AgentPlacement) -> RemotePlacementView {
@@ -76,6 +80,28 @@ impl RemoteLaunchPort for FakeRemote {
             .clone()
             .unwrap_or_else(|| vec![intent_core::machine_order::MachineOrderKey::Local]);
         Box::pin(async move { Ok(order) })
+    }
+
+    fn local_runner<'a>(
+        &'a self,
+        _svc: &'a Services,
+        _provider: &'a str,
+        _model: Option<&'a str>,
+    ) -> BoxFuture<'a, intent_core::Result<Option<String>>> {
+        let runner_id = self.runner_id.map(str::to_owned);
+        let refuses = self.runner_refuses;
+        Box::pin(async move {
+            if refuses {
+                let failure = PlatformAvailability::none(intent_core::now_iso())
+                    .unavailable(AgentPlacement::default());
+                return Err(Error::PlacementUnavailable(Box::new(failure)));
+            }
+            Ok(runner_id)
+        })
+    }
+
+    fn local_runner_id(&self, _svc: &Services) -> Option<String> {
+        self.runner_id.map(str::to_owned)
     }
 
     fn final_stop<'a>(
@@ -2226,4 +2252,69 @@ async fn an_explicit_machine_is_honored_for_a_sub_agent() {
     let admitted = remote.admitted.lock().unwrap()[before..].to_vec();
     assert_eq!(admitted.len(), 1, "{admitted:?}");
     assert_eq!(admitted[0].node_id.as_deref(), Some("node-3"));
+}
+
+/// An isolated create without a parent tries the local runner at most once in
+/// the walk, in either row order: when "This computer" refuses it (e.g. still
+/// starting), the runner's own machine row later in the order is skipped; when
+/// the runner's machine row comes first and is refused, "This computer" skips
+/// trying the runner again.
+#[tokio::test]
+async fn an_isolated_walk_tries_the_local_runner_once() {
+    use intent_core::machine_order::MachineOrderKey;
+    let (_t, svc, ws) = setup().await;
+    let remote = Arc::new(FakeRemote {
+        order: Some(vec![
+            MachineOrderKey::Local,
+            machine_key("runner-1"),
+            machine_key("node-2"),
+        ]),
+        runner_id: Some("runner-1"),
+        runner_refuses: true,
+        ..Default::default()
+    });
+    let svc_local_first = svc.clone().with_remote_launch_port(remote.clone());
+    create(
+        &svc_local_first,
+        &ws,
+        AgentCreateExtra {
+            isolated: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let admitted = remote.admitted.lock().unwrap().clone();
+    assert_eq!(admitted.len(), 1, "runner-1 was skipped: {admitted:?}");
+    assert_eq!(admitted[0].node_id.as_deref(), Some("node-2"));
+
+    let reverse = Arc::new(FakeRemote {
+        order: Some(vec![
+            machine_key("runner-1"),
+            MachineOrderKey::Local,
+            machine_key("node-2"),
+        ]),
+        refuse_node: Some("runner-1"),
+        runner_id: Some("runner-1"),
+        runner_refuses: false,
+        ..Default::default()
+    });
+    let svc_machine_first = svc.with_remote_launch_port(reverse.clone());
+    create(
+        &svc_machine_first,
+        &ws,
+        AgentCreateExtra {
+            isolated: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let admitted = reverse.admitted.lock().unwrap().clone();
+    assert_eq!(
+        admitted.len(),
+        1,
+        "Local skipped runner-1 after Machine(runner-1) refused: {admitted:?}"
+    );
+    assert_eq!(admitted[0].node_id.as_deref(), Some("node-2"));
 }
