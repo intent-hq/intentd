@@ -918,6 +918,8 @@ async fn reacquiring_the_lease_reloads_links_and_clears_dormant_state() {
 
     svc_a.begin_settings_shutdown();
     let _ = task_a.await;
+}
+
 #[test]
 fn desktop_use_outlasts_a_quick_switch_away_but_not_stepping_away() {
     let mut desktop = DesktopActivity::default();
