@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.396] - 2026-12-09
+
+### 🚀 Features
+
+- *(jobs)* Move auto-commit-on-idle onto keyed RuntimeHost job ([#4276](https://github.com/intent-hq/intentd/pull/4276))
+
+
 ## [0.11.395] - 2026-12-09
 
 ### 🚀 Features
