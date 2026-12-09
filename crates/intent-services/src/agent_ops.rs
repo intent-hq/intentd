@@ -7395,7 +7395,7 @@ impl Services {
     ///    back on keeps machines signed out of the provider as candidates.
     /// 2. After the machine is chosen, a machine signed out of the provider
     ///    runs that profile (the first marked one, in profile order).
-    /// 3. On E2B, which has no sign-in, a plain Default the launch rules
+    /// 3. On a cloud machine, which has no sign-in, a plain Default the launch rules
     ///    refuse runs that profile (it must send a set variable).
     ///
     /// With no profile to fall back on, the plain Default's own result
@@ -7465,7 +7465,13 @@ impl Services {
                         let view = admit(picked.clone(), false).await?;
                         Ok((
                             view,
-                            Some(selection(picked, "sandbox-no-sign-in", "E2B".to_owned())),
+                            // Every cloud machine kind refuses it alike, and
+                            // a failed admission names no entry.
+                            Some(selection(
+                                picked,
+                                "sandbox-no-sign-in",
+                                "a cloud machine".to_owned(),
+                            )),
                         ))
                     }
                     _ => Err(error),
@@ -8428,7 +8434,11 @@ impl Services {
             profiles.as_ref().map(|p| p.as_slice()),
         );
         let why = if selection.reason == "sandbox-no-sign-in" {
-            format!("{} has no sign-in of its own", selection.machine)
+            let mut machine = selection.machine.clone();
+            if let Some(first) = machine.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            format!("{machine} has no sign-in of its own")
         } else {
             format!(
                 "{} isn't signed in on {}",

@@ -1819,6 +1819,8 @@ async fn a_plain_default_on_e2b_sends_the_first_marked_profile() {
     let picked = picked.expect("picked");
     assert_eq!(picked.provider_ref, token);
     assert_eq!(picked.reason, "sandbox-no-sign-in");
+    // Any cloud machine kind can pick it, so it names none (intent#11101).
+    assert_eq!(picked.machine, "a cloud machine");
 
     // With no marked profile the refusal stays.
     let (_t2, svc2, ws2) = setup().await;

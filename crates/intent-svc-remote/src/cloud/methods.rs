@@ -329,7 +329,7 @@ fn entry_param(params: &Value, name: &str) -> Result<Option<String>> {
 fn entry_not_found(id: &str, what: &str) -> Error {
     Error::remote_machine(
         false,
-        format!("No E2B entry {id}{what}."),
+        format!("No cloud machine entry {id}{what}."),
         json!({ "code": "not-found" }),
     )
 }
