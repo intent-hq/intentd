@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.400] - 2026-12-09
+
+### 🚀 Features
+
+- *(push)* Mark relay rows while someone is at a computer ([#4253](https://github.com/intent-hq/intentd/pull/4253))
+- *(skills)* Add read-only skill.read for listed skills ([#4286](https://github.com/intent-hq/intentd/pull/4286))
+
+
 ## [0.11.399] - 2026-12-09
 
 ### 🚀 Features
