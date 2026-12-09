@@ -397,9 +397,8 @@ async fn sweep_skips_unscannable_workspaces() {
     track(&svc, &live, "d.rs", "unstaged").await;
 
     let mut memory = std::collections::HashMap::new();
-    let now = tokio::time::Instant::now();
     assert_eq!(
-        svc.sweep_stale_tracked_changes(&mut memory, std::time::Duration::ZERO, now, None)
+        svc.sweep_stale_tracked_changes(&mut memory, std::time::Duration::ZERO, None)
             .await,
         0
     );
@@ -409,7 +408,7 @@ async fn sweep_skips_unscannable_workspaces() {
         "only the scannable workspace marks rows"
     );
     assert_eq!(
-        svc.sweep_stale_tracked_changes(&mut memory, std::time::Duration::ZERO, now, None)
+        svc.sweep_stale_tracked_changes(&mut memory, std::time::Duration::ZERO, None)
             .await,
         1
     );
@@ -672,13 +671,8 @@ async fn tracked_changes_sweep_stops_when_job_lease_is_lost() {
     {
         let mut mem = job.memory.lock().await;
         assert_eq!(
-            svc.sweep_stale_tracked_changes(
-                &mut mem,
-                Duration::from_millis(1),
-                tokio::time::Instant::now(),
-                None,
-            )
-            .await,
+            svc.sweep_stale_tracked_changes(&mut mem, Duration::from_millis(1), None)
+                .await,
             0
         );
         assert_eq!(
@@ -944,9 +938,11 @@ async fn aborted_marking_pass_clears_memory_so_retry_does_not_delete_prematurely
     );
 }
 
-/// Regression (review P2): an early retry (e.g. 30 s after a marking pass
+/// Regression (review P2): an early retry (e.g. shortly after a marking pass
 /// whose `finish_job` write failed transiently) must not confirm and delete
-/// rows before the full configured sweep interval has elapsed, and must
+/// rows before the full configured sweep interval has elapsed since the row's
+/// actual scan completed — even when the marking scan itself was delayed by
+/// more than a full interval relative to the start of the sweep — and must
 /// preserve the original observation instant so the next full-interval pass
 /// confirms them.
 #[tokio::test]
@@ -957,43 +953,62 @@ async fn early_retry_within_interval_does_not_confirm_marked_rows() {
     let (_t, svc, ws) = svc_for(Some(&repo.dir)).await;
     track(&svc, &ws, "stashed.rs", "unstaged").await;
 
-    let interval = Duration::from_secs(30 * 60);
-    let t0 = tokio::time::Instant::now();
+    let interval = Duration::from_millis(80);
+    let sweep_start = tokio::time::Instant::now();
     let mut memory = std::collections::HashMap::new();
 
-    // Pass 1 at t0: marks `stashed.rs` as clean.
+    // Delay this workspace's marking scan by more than a full `interval`
+    // relative to sweep start (simulating earlier workspaces taking 30 min).
+    super::set_before_scan_hook(
+        &ws,
+        Box::new(move || {
+            Box::pin(async move {
+                // timing-guard: simulate a slow earlier-workspace delay exceeding `interval`
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            })
+        }),
+    );
+
+    // Pass 1: marks `stashed.rs` at scan completion (>= sweep_start + 120 ms),
+    // NOT at `sweep_start`.
     assert_eq!(
-        svc.sweep_stale_tracked_changes(&mut memory, interval, t0, None)
+        svc.sweep_stale_tracked_changes(&mut memory, interval, None)
             .await,
         0
     );
     assert_eq!(memory.get(&ws).map(std::collections::HashMap::len), Some(1));
-    let original_seen = *memory.get(&ws).unwrap().values().next().unwrap();
-    assert_eq!(original_seen, t0);
+    let observed_at = *memory.get(&ws).unwrap().values().next().unwrap();
+    assert!(
+        observed_at >= sweep_start + Duration::from_millis(120),
+        "observation timestamp must reflect scan completion, not sweep start"
+    );
 
-    // Early retry at t0 + 30 s (simulating transient `finish_job` failure):
-    // must NOT delete and must keep `original_seen`.
-    let t_retry = t0 + Duration::from_secs(30);
+    // Immediate retry right after the delayed marking scan (simulating
+    // transient `finish_job` failure): more than `interval` has elapsed since
+    // `sweep_start`, but less than `interval` since `observed_at`, so it must
+    // NOT delete and must keep `observed_at`.
     assert_eq!(
-        svc.sweep_stale_tracked_changes(&mut memory, interval, t_retry, None)
+        svc.sweep_stale_tracked_changes(&mut memory, interval, None)
             .await,
         0,
-        "early retry within sweep interval must not confirm or delete"
+        "early retry within sweep interval after delayed scan must not confirm or delete"
     );
     assert_eq!(paths(&svc, &ws).await, owned(&[("stashed.rs", "unstaged")]));
     assert_eq!(
         *memory.get(&ws).unwrap().values().next().unwrap(),
-        t0,
+        observed_at,
         "early retry preserves the original observation instant"
     );
 
-    // Full interval elapsed (t0 + 30 min): now confirmed and deleted.
-    let t_confirm = t0 + interval;
+    // Wait for a full `interval` to elapse since `observed_at`: now confirmed
+    // and deleted.
+    // timing-guard: wait out the configured confirmation interval
+    tokio::time::sleep(interval + Duration::from_millis(20)).await;
     assert_eq!(
-        svc.sweep_stale_tracked_changes(&mut memory, interval, t_confirm, None)
+        svc.sweep_stale_tracked_changes(&mut memory, interval, None)
             .await,
         1,
-        "pass after full interval confirms and deletes"
+        "pass after full interval since observation confirms and deletes"
     );
     assert!(paths(&svc, &ws).await.is_empty());
     assert!(memory.is_empty());

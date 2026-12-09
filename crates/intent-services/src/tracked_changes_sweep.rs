@@ -99,12 +99,7 @@ impl JobHandler for TrackedChangesSweepJob {
             let mut guard = memory.lock().await;
             let deleted = ctx
                 .services()
-                .sweep_stale_tracked_changes(
-                    &mut guard,
-                    min_confirm_age,
-                    Instant::now(),
-                    Some(ctx.fence()),
-                )
+                .sweep_stale_tracked_changes(&mut guard, min_confirm_age, Some(ctx.fence()))
                 .await;
             if deleted > 0 {
                 tracing::info!(deleted, "tracked-changes sweep: pass complete");
@@ -155,7 +150,6 @@ impl Services {
             workspace_id,
             previously_clean,
             Duration::ZERO,
-            Instant::now(),
             None,
         )
         .await
@@ -166,7 +160,6 @@ impl Services {
         workspace_id: &WorkspaceId,
         previously_clean: &CleanRows,
         min_confirm_age: Duration,
-        now: Instant,
         fence: Option<&LeaseFence>,
     ) -> Result<PruneOutcome> {
         let ws = self.store.get_workspace(workspace_id).await?;
@@ -200,6 +193,10 @@ impl Services {
         if let Some(hook) = take_before_scan_hook(workspace_id) {
             hook().await;
         }
+        // Confirm against the start of this scan and stamp newly clean rows at
+        // scan completion so neither time spent on earlier workspaces nor slow
+        // scan duration counts toward `min_confirm_age`.
+        let scan_started_at = Instant::now();
         let scan_root = worktree.clone();
         let states = match tokio::task::spawn_blocking(move || {
             intent_git::attribution::classify_paths(&scan_root, &paths)
@@ -224,6 +221,7 @@ impl Services {
                 return Ok(PruneOutcome::default());
             }
         };
+        let observed_at = Instant::now();
         let mut confirmed = Vec::new();
         let mut clean = CleanRows::new();
         for (row, state) in rows.into_iter().zip(states) {
@@ -233,7 +231,7 @@ impl Services {
             let key = (row.id, row.updated_at);
             match previously_clean.get(&key) {
                 Some(&first_seen)
-                    if now.saturating_duration_since(first_seen) >= min_confirm_age =>
+                    if scan_started_at.saturating_duration_since(first_seen) >= min_confirm_age =>
                 {
                     confirmed.push(key);
                 }
@@ -244,7 +242,7 @@ impl Services {
                     clean.insert(key, first_seen);
                 }
                 None => {
-                    clean.insert(key, now);
+                    clean.insert(key, observed_at);
                 }
             }
         }
@@ -287,7 +285,6 @@ impl Services {
         &self,
         memory: &mut HashMap<WorkspaceId, CleanRows>,
         min_confirm_age: Duration,
-        now: Instant,
         fence: Option<&LeaseFence>,
     ) -> u64 {
         let workspaces = match self
@@ -327,7 +324,6 @@ impl Services {
                                 &id,
                                 &prior,
                                 min_confirm_age,
-                                now,
                                 task_fence.as_ref(),
                             )
                             .await
