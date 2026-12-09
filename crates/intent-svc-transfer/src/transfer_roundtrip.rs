@@ -710,7 +710,7 @@ async fn seed_source(
             exclude_self: true,
             batch_window_ms: 500,
             created_at: t.clone(),
-            delivered_seq: 0,
+            delivered_seq: 42,
         })
         .await
         .expect("subscription");
@@ -1159,6 +1159,17 @@ async fn transfer_round_trip_between_two_stacks() {
     assert_eq!(rows("agent_queue"), 1);
     assert_eq!(rows("hook"), 1);
     assert_eq!(rows("event_subscription"), 1);
+    assert_eq!(
+        target
+            .store()
+            .get_event_subscription("sub-rt")
+            .await
+            .expect("get imported subscription")
+            .expect("imported subscription exists")
+            .delivered_seq,
+        0,
+        "source delivered_seq must be reset to 0 on transfer import"
+    );
     assert_eq!(rows("pr_monitor"), 1);
     assert_eq!(rows("script"), 1);
     assert_eq!(rows("draft"), 0, "drafts never transfer");
