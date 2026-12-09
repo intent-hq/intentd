@@ -542,7 +542,16 @@ async fn custom_retry_base_paces_failed_retries() {
     let handler = logged(
         JobSpec::keyed("test.fast-retry", JobClass::Agent).with_retry_base(Duration::from_secs(1)),
         &log,
-        |_| Box::pin(async { Err(intent_core::Error::Internal("boom".into())) }),
+        |run| {
+            let attempt = run.attempt;
+            Box::pin(async move {
+                if attempt == 1 {
+                    Err(intent_core::Error::Internal("boom".into()))
+                } else {
+                    std::future::pending().await
+                }
+            })
+        },
     );
     let runner = services.spawn_job_runner(vec![handler], fast()).unwrap();
     until("first failed attempt recorded", || {
@@ -561,9 +570,10 @@ async fn custom_retry_base_paces_failed_retries() {
                     .unwrap()
                 {
                     if status.finished {
-                        // 1 s +/- 10% jitter -> must be well under 5 s (not 30 s).
+                        // 1 s +/- 10% jitter (attempt 1) or 2 s +/- 10% (if attempt 2 already
+                        // started under a stall) -> must be well under 10 s (not 27-33 s).
                         assert!(
-                            status.due_in <= Duration::from_secs(2),
+                            status.due_in <= Duration::from_secs(10),
                             "expected ~1 s retry delay, got {:?}",
                             status.due_in
                         );

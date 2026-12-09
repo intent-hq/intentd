@@ -699,6 +699,62 @@ parity_test!(
             .await
             .unwrap();
         store.release_lease(lease2).await.unwrap();
+
+        // Non-array, NULL, and malformed JSON existing payloads are replaced
+        // cleanly without erroring, and a dead one-shot row is revived.
+        for (key, seed_payload) in [
+            ("ws-null", None),
+            ("ws-obj", Some(r#"{"a":1}"#)),
+            ("ws-bad", Some("not-json")),
+        ] {
+            store
+                .ensure_keyed_job("git.auto-commit", key, Duration::ZERO, None, seed_payload)
+                .await
+                .unwrap();
+            store
+                .ensure_keyed_job_add_member("git.auto-commit", key, "agent-x")
+                .await
+                .unwrap();
+            let l = store
+                .acquire_job_lease("git.auto-commit", key, TTL, 8)
+                .await
+                .unwrap()
+                .unwrap();
+            let r = store.start_job(&l, HOUR).await.unwrap().unwrap();
+            let m: Vec<String> =
+                serde_json::from_str(r.payload.as_deref().expect("payload")).unwrap();
+            assert_eq!(m, vec!["agent-x"], "recovered payload for {key}");
+            if key == "ws-bad" {
+                store
+                    .finish_job(
+                        &l,
+                        JobResult::Dead {
+                            error: "dead".into(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                store
+                    .finish_job(&l, JobResult::Done { next: None })
+                    .await
+                    .unwrap();
+            }
+            store.release_lease(l).await.unwrap();
+        }
+        // Reviving the dead row via `ensure_keyed_job_add_member` schedules it again.
+        store
+            .ensure_keyed_job_add_member("git.auto-commit", "ws-bad", "agent-y")
+            .await
+            .unwrap();
+        let revived = store
+            .job_status("git.auto-commit", "ws-bad")
+            .await
+            .unwrap()
+            .expect("revived row");
+        assert_eq!(revived.state, intent_store::JobState::Scheduled);
+        assert_eq!(revived.attempt, 0);
+        assert_eq!(revived.due_in, Duration::ZERO);
     }
 );
 

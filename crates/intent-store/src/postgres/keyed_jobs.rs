@@ -45,7 +45,10 @@ const ENSURE_KEYED_SQL: &str = "INSERT INTO job \
      VALUES ($1, $2, $3, $4, clock_timestamp() + $5::bigint * interval '1 millisecond', \
      $6, clock_timestamp()) \
      ON CONFLICT (tenant_id, kind, job_key) DO UPDATE SET \
-     due_at = LEAST(job.due_at, excluded.due_at), \
+     state = 'scheduled', \
+     attempt = CASE WHEN job.state = 'dead' THEN 0 ELSE job.attempt END, \
+     last_error = CASE WHEN job.state = 'dead' THEN NULL ELSE job.last_error END, \
+     due_at = CASE WHEN job.state = 'dead' THEN excluded.due_at ELSE LEAST(job.due_at, excluded.due_at) END, \
      wake_due_at = LEAST(job.wake_due_at, excluded.due_at), period_ms = excluded.period_ms, \
      payload = excluded.payload";
 
@@ -57,12 +60,17 @@ const ENSURE_KEYED_ADD_MEMBER_SQL: &str = "INSERT INTO job \
      VALUES ($1, $2, $3, NULL, clock_timestamp(), jsonb_build_array($4::text)::text, \
      clock_timestamp()) \
      ON CONFLICT (tenant_id, kind, job_key) DO UPDATE SET \
-     due_at = LEAST(job.due_at, excluded.due_at), \
+     state = 'scheduled', \
+     attempt = CASE WHEN job.state = 'dead' THEN 0 ELSE job.attempt END, \
+     last_error = CASE WHEN job.state = 'dead' THEN NULL ELSE job.last_error END, \
+     due_at = CASE WHEN job.state = 'dead' THEN excluded.due_at ELSE LEAST(job.due_at, excluded.due_at) END, \
      wake_due_at = LEAST(job.wake_due_at, excluded.due_at), \
      payload = CASE \
-       WHEN job.payload IS NULL OR jsonb_typeof(job.payload::jsonb) <> 'array' \
+       WHEN job.payload IS NULL OR NOT pg_input_is_valid(job.payload, 'jsonb') \
+         OR jsonb_typeof(job.payload::jsonb) <> 'array' \
          THEN jsonb_build_array($4::text)::text \
-       WHEN job.payload::jsonb @> jsonb_build_array($4::text) THEN job.payload \
+       WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(job.payload::jsonb) AS e WHERE e = to_jsonb($4::text)) \
+         THEN job.payload \
        ELSE (job.payload::jsonb || jsonb_build_array($4::text))::text \
      END";
 

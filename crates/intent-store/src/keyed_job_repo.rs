@@ -313,7 +313,10 @@ pub(crate) async fn ensure_keyed_job_tx(
         "INSERT INTO job (kind, job_key, period_ms, due_at, payload, created_at) \
          VALUES (?, ?, ?, ?, ?, ?) \
          ON CONFLICT (kind, job_key) DO UPDATE SET \
-         due_at = MIN(job.due_at, excluded.due_at), \
+         state = 'scheduled', \
+         attempt = CASE WHEN job.state = 'dead' THEN 0 ELSE job.attempt END, \
+         last_error = CASE WHEN job.state = 'dead' THEN NULL ELSE job.last_error END, \
+         due_at = CASE WHEN job.state = 'dead' THEN excluded.due_at ELSE MIN(job.due_at, excluded.due_at) END, \
          wake_due_at = MIN(COALESCE(job.wake_due_at, excluded.due_at), excluded.due_at), \
          period_ms = excluded.period_ms, \
          payload = excluded.payload",
@@ -492,10 +495,13 @@ impl crate::SqliteStore {
                 "INSERT INTO job (kind, job_key, period_ms, due_at, payload, created_at) \
                  VALUES (?1, ?2, NULL, ?3, json_array(?4), ?3) \
                  ON CONFLICT (kind, job_key) DO UPDATE SET \
-                 due_at = MIN(job.due_at, excluded.due_at), \
+                 state = 'scheduled', \
+                 attempt = CASE WHEN job.state = 'dead' THEN 0 ELSE job.attempt END, \
+                 last_error = CASE WHEN job.state = 'dead' THEN NULL ELSE job.last_error END, \
+                 due_at = CASE WHEN job.state = 'dead' THEN excluded.due_at ELSE MIN(job.due_at, excluded.due_at) END, \
                  wake_due_at = MIN(COALESCE(job.wake_due_at, excluded.due_at), excluded.due_at), \
                  payload = CASE \
-                   WHEN job.payload IS NULL OR json_type(job.payload) != 'array' THEN json_array(?4) \
+                   WHEN job.payload IS NULL OR NOT json_valid(job.payload) OR json_type(job.payload) != 'array' THEN json_array(?4) \
                    WHEN EXISTS (SELECT 1 FROM json_each(job.payload) WHERE type = 'text' AND value = ?4) THEN job.payload \
                    ELSE json_insert(job.payload, '$[#]', ?4) \
                  END",
