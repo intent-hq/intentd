@@ -608,3 +608,219 @@ async fn publishing_pauses_while_no_phone_can_receive_it() {
         .unwrap();
     assert!(!svc.push_relay.dormant.load(Ordering::Relaxed));
 }
+
+#[tokio::test]
+async fn one_push_publisher_per_tenant() {
+    let tmp = TempDb::new();
+    let (svc_a, owner, _, relay_a) = linked_services(&tmp, true).await;
+    let config = tmp.path.with_extension("toml");
+    let secrets: Arc<dyn crate::settings::SecretStore> =
+        Arc::new(crate::settings::InMemorySecretStore::default());
+    let bus_a = crate::EventBus::new(svc_a.store.clone());
+    let svc_a = svc_a
+        .with_secret_store(Arc::clone(&secrets))
+        .with_event_bus(bus_a);
+    with_caller(wire(&owner, HostRole::Owner), svc_a.push_create_link_op())
+        .await
+        .unwrap();
+    relay_a.take();
+
+    let (relay_b, url_b) = FakeRelay::start().await;
+    let bus_b = crate::EventBus::new(svc_a.store.clone());
+    let svc_b = Services::new_isolated(svc_a.store.clone())
+        .with_settings_registry(Arc::new(crate::SettingsRegistry::load(config).unwrap()))
+        .with_secret_store(secrets)
+        .with_event_bus(bus_b);
+    svc_b.set_push_relay_url_for_test(url_b);
+    svc_a.set_push_publisher_lease_timing_for_test(
+        Duration::from_secs(2),
+        Duration::from_millis(50),
+    );
+    svc_b.set_push_publisher_lease_timing_for_test(
+        Duration::from_secs(2),
+        Duration::from_millis(50),
+    );
+
+    // Publisher A starts first and claims the lease.
+    let task_a = svc_a.spawn_push_publisher();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while !svc_a.is_push_publishing_for_test() {
+                // timing-guard: poll until publisher A completes its initial sync
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("publisher A goes online");
+    assert!(
+        relay_a
+            .take()
+            .iter()
+            .any(|(m, p, _)| m == "PUT" && p.ends_with("/workspaces")),
+        "publisher A published"
+    );
+
+    // Publisher B starts against the same store while A holds the lease:
+    // B must stay offline and send nothing.
+    let task_b = svc_b.spawn_push_publisher();
+    // timing-guard: negative path: give B several retry intervals while A holds the lease
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !svc_b.is_push_publishing_for_test(),
+        "publisher B must not publish while A holds the lease"
+    );
+    assert!(
+        relay_b.take().is_empty(),
+        "publisher B must send nothing while A holds the lease"
+    );
+
+    // Graceful shutdown of A releases the lease at once; B takes over on its next retry.
+    svc_a.begin_settings_shutdown();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        task_a,
+    )
+    .await
+    .expect("publisher A exits cleanly")
+    .unwrap();
+
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while !svc_b.is_push_publishing_for_test() {
+                // timing-guard: poll until publisher B acquires the released lease and syncs
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("publisher B takes over once A releases the lease");
+    assert!(
+        relay_b
+            .take()
+            .iter()
+            .any(|(m, p, _)| m == "PUT" && p.ends_with("/workspaces")),
+        "publisher B published after takeover"
+    );
+
+    svc_b.begin_settings_shutdown();
+    let _ = task_b.await;
+}
+
+#[tokio::test]
+async fn a_push_publisher_that_loses_its_lease_stops_publishing() {
+    let tmp = TempDb::new();
+    let (svc, owner, _, relay) = linked_services(&tmp, true).await;
+    let bus = crate::EventBus::new(svc.store.clone());
+    let svc = svc.with_event_bus(bus.clone());
+    with_caller(wire(&owner, HostRole::Owner), svc.push_create_link_op())
+        .await
+        .unwrap();
+    relay.take();
+    svc.set_push_publisher_lease_timing_for_test(Duration::from_secs(2), Duration::from_millis(50));
+
+    let task = svc.spawn_push_publisher();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while !svc.is_push_publishing_for_test() {
+                // timing-guard: poll until publisher acquires the lease and goes online
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("publisher goes online");
+    relay.take();
+
+    // Force lease loss through the LeaseLoss test seam (takes the lease as
+    // another holder and fires this publisher's fence).
+    let loss = svc
+        .push_publisher_lease_loss_for_test()
+        .expect("active publisher exposes its LeaseLoss seam");
+    let other_holder = loss.lose().await.expect("lose lease");
+
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while svc.is_push_publishing_for_test() {
+                // timing-guard: poll until publisher steps down after lease loss
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("publisher steps down on lease loss");
+
+    // Waking the stepped-down publisher while another holder owns the lease
+    // must produce zero relay requests.
+    svc.push_relay.wake.notify_one();
+    // timing-guard: negative path: give stepped-down publisher time to retry while lease is held
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!svc.is_push_publishing_for_test());
+    assert!(
+        relay.take().is_empty(),
+        "stepped-down publisher sends nothing while another holder owns the lease"
+    );
+
+    // Once the other holder releases the lease, the publisher reacquires it
+    // on its retry and resumes publishing.
+    svc.store.release_lease(other_holder).await.unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while !svc.is_push_publishing_for_test() {
+                // timing-guard: poll until publisher reacquires the released lease
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("publisher resumes after the other holder releases the lease");
+    assert!(
+        relay
+            .take()
+            .iter()
+            .any(|(m, p, _)| m == "PUT" && p.ends_with("/workspaces")),
+        "publisher synced after reacquiring the lease"
+    );
+
+    svc.begin_settings_shutdown();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn a_replica_starts_no_push_publisher() {
+    let tmp = TempDb::new();
+    let (svc, owner, _, relay) = linked_services(&tmp, true).await;
+    let bus = crate::EventBus::new(svc.store.clone());
+    let svc = svc.with_event_bus(bus);
+    with_caller(wire(&owner, HostRole::Owner), svc.push_create_link_op())
+        .await
+        .unwrap();
+    relay.take();
+
+    let (_tx, rx) = tokio::sync::watch::channel(Some("owner-a".to_owned()));
+    let replica_state = crate::replica::ReplicaState::new(rx);
+    let replica = svc.with_replica(replica_state.clone());
+
+    let task = replica.spawn_push_publisher();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        task,
+    )
+    .await
+    .expect("replica spawn_push_publisher returns immediately")
+    .unwrap();
+    assert_eq!(
+        replica_state.refused_starts(),
+        1,
+        "replica refuses to start the push publisher"
+    );
+    assert!(
+        relay.take().is_empty(),
+        "replica must send nothing to the relay"
+    );
+}
