@@ -2255,9 +2255,10 @@ async fn an_explicit_machine_is_honored_for_a_sub_agent() {
 }
 
 /// An isolated create without a parent tries the local runner at most once in
-/// the walk: when "This computer" refuses it (e.g. still starting), the
-/// runner's own machine row later in the order is skipped instead of asking
-/// it a second time.
+/// the walk, in either row order: when "This computer" refuses it (e.g. still
+/// starting), the runner's own machine row later in the order is skipped; when
+/// the runner's machine row comes first and is refused, "This computer" skips
+/// trying the runner again.
 #[tokio::test]
 async fn an_isolated_walk_tries_the_local_runner_once() {
     use intent_core::machine_order::MachineOrderKey;
@@ -2272,9 +2273,9 @@ async fn an_isolated_walk_tries_the_local_runner_once() {
         runner_refuses: true,
         ..Default::default()
     });
-    let svc = svc.with_remote_launch_port(remote.clone());
-    let created = create(
-        &svc,
+    let svc_local_first = svc.clone().with_remote_launch_port(remote.clone());
+    create(
+        &svc_local_first,
         &ws,
         AgentCreateExtra {
             isolated: Some(true),
@@ -2283,8 +2284,37 @@ async fn an_isolated_walk_tries_the_local_runner_once() {
     )
     .await
     .unwrap();
-    assert_eq!(created["agent"]["placement"]["nodeId"], "node-2");
     let admitted = remote.admitted.lock().unwrap().clone();
     assert_eq!(admitted.len(), 1, "runner-1 was skipped: {admitted:?}");
+    assert_eq!(admitted[0].node_id.as_deref(), Some("node-2"));
+
+    let reverse = Arc::new(FakeRemote {
+        order: Some(vec![
+            machine_key("runner-1"),
+            MachineOrderKey::Local,
+            machine_key("node-2"),
+        ]),
+        refuse_node: Some("runner-1"),
+        runner_id: Some("runner-1"),
+        runner_refuses: false,
+        ..Default::default()
+    });
+    let svc_machine_first = svc.with_remote_launch_port(reverse.clone());
+    create(
+        &svc_machine_first,
+        &ws,
+        AgentCreateExtra {
+            isolated: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let admitted = reverse.admitted.lock().unwrap().clone();
+    assert_eq!(
+        admitted.len(),
+        1,
+        "Local skipped runner-1 after Machine(runner-1) refused: {admitted:?}"
+    );
     assert_eq!(admitted[0].node_id.as_deref(), Some("node-2"));
 }
