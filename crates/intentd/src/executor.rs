@@ -1673,6 +1673,89 @@ fn report_due(active: bool, last: Option<std::time::Instant>, now: std::time::In
     active && last.is_none_or(|at| now.saturating_duration_since(at) >= REPORT_INTERVAL)
 }
 
+struct RefreshFlight {
+    epoch: u64,
+    done: tokio::sync::watch::Receiver<Option<bool>>,
+}
+
+#[derive(Default)]
+struct RefreshState {
+    epoch: u64,
+    in_flight: Option<RefreshFlight>,
+}
+
+/// Coalesces concurrent report refreshes onto one in-flight probe while
+/// running a follow-up refresh when inputs were invalidated mid-flight or the
+/// leader was cancelled before completing.
+#[derive(Default)]
+struct RefreshCoalescer {
+    state: Mutex<RefreshState>,
+}
+
+impl RefreshCoalescer {
+    fn invalidate(&self) {
+        let mut state = lock(&self.state);
+        state.epoch = state.epoch.wrapping_add(1);
+    }
+
+    async fn run<F, Fut>(&self, work: F)
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        loop {
+            let role = {
+                let mut state = lock(&self.state);
+                let wanted_epoch = state.epoch;
+                if let Some(flight) = &state.in_flight {
+                    Err((flight.done.clone(), flight.epoch == wanted_epoch))
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    state.in_flight = Some(RefreshFlight {
+                        epoch: wanted_epoch,
+                        done: rx,
+                    });
+                    Ok(tx)
+                }
+            };
+            match role {
+                Ok(tx) => {
+                    struct Guard<'a> {
+                        state: &'a Mutex<RefreshState>,
+                        tx: tokio::sync::watch::Sender<Option<bool>>,
+                        completed: bool,
+                    }
+                    impl Drop for Guard<'_> {
+                        fn drop(&mut self) {
+                            lock(self.state).in_flight = None;
+                            let _ = self.tx.send(Some(self.completed));
+                        }
+                    }
+                    let mut guard = Guard {
+                        state: &self.state,
+                        tx,
+                        completed: false,
+                    };
+                    work().await;
+                    guard.completed = true;
+                    return;
+                }
+                Err((mut done, satisfies)) => {
+                    let finished = done
+                        .wait_for(Option::is_some)
+                        .await
+                        .ok()
+                        .and_then(|v| *v)
+                        .unwrap_or(false);
+                    if finished && satisfies {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The daemon's [`MachineReport`]: its provider capabilities (launch
 /// resolution, `models.list` and sign-in probes) and its listener's routes,
 /// cached.
@@ -1683,8 +1766,8 @@ pub(crate) struct DaemonReport {
     /// When each provider's default account last failed a launch, until a
     /// refresh's newer conclusive sign-in probe clears it.
     auth_failures: Mutex<HashMap<String, std::time::Instant>>,
-    /// Single-flights refreshes.
-    refreshing: tokio::sync::Mutex<()>,
+    /// Coalesces concurrent refreshes into one in-flight probe.
+    refreshing: RefreshCoalescer,
 }
 
 /// Report `id` as `auth-failed`, unless it cannot launch at all.
@@ -1733,46 +1816,50 @@ impl MachineReport for DaemonReport {
     fn refresh(&self) -> intent_core::BoxFuture<'_, ()> {
         Box::pin(async move {
             self.prime();
-            let _single = self.refreshing.lock().await;
-            // Test seam, compiled out of release builds: a full report as
-            // slow as a real provider's sign-in probe and model listing.
-            if let Some(secs) = cfg!(debug_assertions)
-                .then(|| std::env::var("INTENTD_TEST_REPORT_DELAY_SECS").ok())
-                .flatten()
-                .and_then(|secs| secs.parse::<u64>().ok())
-            {
-                // timing-guard: test-only stand-in for slow provider probes.
-                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-            }
-            let seen = lock(&self.auth_failures).clone();
-            let mut providers = self.services.executor_provider_capabilities(&seen).await;
-            // Test seam, compiled out of release builds: `provider=model`
-            // pairs the full report lists, as a real provider's listing would.
-            if let Some(pairs) = cfg!(debug_assertions)
-                .then(|| std::env::var("INTENTD_TEST_REPORT_MODELS").ok())
-                .flatten()
-            {
-                for (id, model) in pairs.split(',').filter_map(|pair| pair.split_once('=')) {
-                    for provider in providers.iter_mut().filter(|p| p.id == id) {
-                        provider.models.push(model.to_owned());
-                        provider.models_stale = false;
+            self.refreshing
+                .run(|| async move {
+                    // Test seam, compiled out of release builds: a full report as
+                    // slow as a real provider's sign-in probe and model listing.
+                    if let Some(secs) = cfg!(debug_assertions)
+                        .then(|| std::env::var("INTENTD_TEST_REPORT_DELAY_SECS").ok())
+                        .flatten()
+                        .and_then(|secs| secs.parse::<u64>().ok())
+                    {
+                        // timing-guard: test-only stand-in for slow provider probes.
+                        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
                     }
-                }
-            }
-            let routes = match &self.routes {
-                Some(source) => source.machine_routes().await.ok(),
-                None => None,
-            };
-            // Failures before cache: the order `launch_auth_failed` takes.
-            let mut failures = lock(&self.auth_failures);
-            settle_auth_failures(&mut providers, &mut failures, &seen);
-            let mut cache = lock(&self.cache);
-            drop(failures);
-            cache.0 = providers;
-            if let Some(routes) = routes {
-                cache.1 = routes.hosts;
-                cache.2 = routes.tc_address;
-            }
+                    let seen = lock(&self.auth_failures).clone();
+                    let mut providers = self.services.executor_provider_capabilities(&seen).await;
+                    // Test seam, compiled out of release builds: `provider=model`
+                    // pairs the full report lists, as a real provider's listing would.
+                    if let Some(pairs) = cfg!(debug_assertions)
+                        .then(|| std::env::var("INTENTD_TEST_REPORT_MODELS").ok())
+                        .flatten()
+                    {
+                        for (id, model) in pairs.split(',').filter_map(|pair| pair.split_once('='))
+                        {
+                            for provider in providers.iter_mut().filter(|p| p.id == id) {
+                                provider.models.push(model.to_owned());
+                                provider.models_stale = false;
+                            }
+                        }
+                    }
+                    let routes = match &self.routes {
+                        Some(source) => source.machine_routes().await.ok(),
+                        None => None,
+                    };
+                    // Failures before cache: the order `launch_auth_failed` takes.
+                    let mut failures = lock(&self.auth_failures);
+                    settle_auth_failures(&mut providers, &mut failures, &seen);
+                    let mut cache = lock(&self.cache);
+                    drop(failures);
+                    cache.0 = providers;
+                    if let Some(routes) = routes {
+                        cache.1 = routes.hosts;
+                        cache.2 = routes.tc_address;
+                    }
+                })
+                .await;
         })
     }
 
@@ -1792,12 +1879,16 @@ impl MachineReport for DaemonReport {
         let mut cache = lock(&self.cache);
         drop(failures);
         mark_auth_failed(&mut cache.0, provider);
+        drop(cache);
+        self.refreshing.invalidate();
     }
 
     fn reconcile(&self) {
         let enabled_now = self.services.executor_provider_launch_statuses();
         let mut cache = lock(&self.cache);
         cache.0 = reconcile_providers(&cache.0, enabled_now);
+        drop(cache);
+        self.refreshing.invalidate();
     }
 
     fn disabled_providers(&self) -> Vec<String> {
@@ -2100,7 +2191,7 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
         routes: parts.routes,
         cache: Mutex::new((Vec::new(), Vec::new(), None)),
         auth_failures: Mutex::new(HashMap::new()),
-        refreshing: tokio::sync::Mutex::new(()),
+        refreshing: RefreshCoalescer::default(),
     });
     let service = match ExecutorService::start(
         ExecutorDeps {

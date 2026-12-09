@@ -3849,4 +3849,173 @@ async fn unreadable_recovery_file_blocks_open_allocation_and_defers_cleanup() {
     );
 }
 
+/// Concurrent refreshes share a single in-flight probe instead of running
+/// back-to-back, while sequential refreshes still run again.
+#[tokio::test]
+async fn refresh_coalescer_shares_an_in_flight_probe() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let coalescer = Arc::new(RefreshCoalescer::default());
+    let runs = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let first = {
+        let coalescer = Arc::clone(&coalescer);
+        let runs = Arc::clone(&runs);
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        tokio::spawn(async move {
+            coalescer
+                .run(|| {
+                    let runs = Arc::clone(&runs);
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    async move {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                })
+                .await;
+        })
+    };
+
+    entered.notified().await;
+
+    let second = {
+        let coalescer = Arc::clone(&coalescer);
+        let runs = Arc::clone(&runs);
+        tokio::spawn(async move {
+            coalescer
+                .run(|| {
+                    let runs = Arc::clone(&runs);
+                    async move {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+                .await;
+        })
+    };
+
+    // Give the second caller a chance to join the in-flight flight before releasing.
+    tokio::task::yield_now().await;
+    release.notify_one();
+
+    first.await.unwrap();
+    second.await.unwrap();
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    // A later sequential call runs a fresh probe.
+    coalescer
+        .run(|| {
+            let runs = Arc::clone(&runs);
+            async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .await;
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+}
+
+/// An invalidation mid-flight (reconcile or auth failure) ensures a caller
+/// arriving after it runs a follow-up refresh rather than reusing the stale
+/// flight; and a cancelled leader hands off to a waiting caller cleanly.
+#[tokio::test]
+async fn refresh_coalescer_handles_invalidation_and_leader_cancellation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Invalidation mid-flight forces one follow-up refresh.
+    let coalescer = Arc::new(RefreshCoalescer::default());
+    let runs = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let leader = {
+        let coalescer = Arc::clone(&coalescer);
+        let runs = Arc::clone(&runs);
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        tokio::spawn(async move {
+            coalescer
+                .run(|| {
+                    let runs = Arc::clone(&runs);
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    async move {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                })
+                .await;
+        })
+    };
+    entered.notified().await;
+    coalescer.invalidate();
+
+    let after_invalidation = {
+        let coalescer = Arc::clone(&coalescer);
+        let runs = Arc::clone(&runs);
+        tokio::spawn(async move {
+            coalescer
+                .run(|| {
+                    let runs = Arc::clone(&runs);
+                    async move {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+                .await;
+        })
+    };
+    tokio::task::yield_now().await;
+    release.notify_one();
+
+    leader.await.unwrap();
+    after_invalidation.await.unwrap();
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+    // 2. Leader cancellation wakes the waiter to run the refresh itself.
+    let coalescer = Arc::new(RefreshCoalescer::default());
+    let completed = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+
+    let cancelled = {
+        let coalescer = Arc::clone(&coalescer);
+        let entered = Arc::clone(&entered);
+        tokio::spawn(async move {
+            coalescer
+                .run(|| {
+                    let entered = Arc::clone(&entered);
+                    async move {
+                        entered.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                })
+                .await;
+        })
+    };
+    entered.notified().await;
+
+    let waiter = {
+        let coalescer = Arc::clone(&coalescer);
+        let completed = Arc::clone(&completed);
+        tokio::spawn(async move {
+            coalescer
+                .run(|| {
+                    let completed = Arc::clone(&completed);
+                    async move {
+                        completed.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+                .await;
+        })
+    };
+    tokio::task::yield_now().await;
+    cancelled.abort();
+    let _ = cancelled.await;
+    waiter.await.unwrap();
+    assert_eq!(completed.load(Ordering::SeqCst), 1);
+}
+
 mod homes;
