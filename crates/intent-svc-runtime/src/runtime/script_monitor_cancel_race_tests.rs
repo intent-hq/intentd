@@ -17,10 +17,10 @@ use std::time::Duration;
 
 use intent_core::events::AGENT_IDLE;
 use intent_core::{
-    now_iso, with_caller, ActorType, AgentCreateExtra, AgentId, Caller, EventActor,
-    ScriptCreateParams, ScriptMode, WorkspaceApi, WorkspaceId,
+    with_caller, AgentCreateExtra, AgentId, Caller, ScriptCreateParams, ScriptMode, WorkspaceApi,
+    WorkspaceId,
 };
-use intent_store::{NewEvent, Store};
+use intent_store::Store;
 use serde_json::{json, Value};
 use tokio::time::timeout;
 
@@ -29,7 +29,7 @@ use crate::script_monitor::ScriptMonitorExt;
 use intent_services::feature_api::test_support::fixtures::{
     test_registry_with_default_provider, workspace, TempDb,
 };
-use intent_services::feature_api::{publish_event, CompletionClassifyPark, EventBus, Services};
+use intent_services::feature_api::{CompletionClassifyPark, EventBus, Services};
 
 fn wait() -> Duration {
     intentd_test_support::test_timeout(Duration::from_secs(5))
@@ -37,10 +37,8 @@ fn wait() -> Duration {
 
 struct Harness {
     svc: Services,
-    bus: EventBus,
+    _bus: EventBus,
     ws: WorkspaceId,
-    observer: AgentId,
-    sentinel: AgentId,
 }
 
 impl Harness {
@@ -77,55 +75,50 @@ impl Harness {
     }
 
     async fn idle(&self, agent: &AgentId, data: Value) {
-        publish_event(
-            Some(&self.bus),
-            NewEvent {
-                workspace_id: self.ws.clone(),
-                timestamp: now_iso(),
-                event_type: AGENT_IDLE.into(),
-                actor: EventActor {
-                    actor_type: ActorType::Agent,
-                    id: Some(agent.0.clone()),
-                    ..Default::default()
-                },
-                session_id: Some(agent.0.clone()),
-                correlation_id: None,
-                parent_event_id: None,
-                metadata: None,
-                data,
-            },
-        )
-        .await;
+        self.svc
+            .publish_agent_event_for_test(&self.ws, agent, AGENT_IDLE, data)
+            .await;
     }
 
-    /// Fence the delivery loop: every idle published before this returns has
-    /// been handled.
-    ///
-    /// With the claim park armed, every terminal delivery parks, the
-    /// sentinel's included, so its wake cannot land. The loop delivers inline,
-    /// so the sentinel reaching the park is the fence; it stays parked until
-    /// the caller notifies `park.release` for it.
-    async fn settle(&self, park: Option<&CompletionClassifyPark>) {
-        let before = messages(&self.svc, &self.observer).await;
-        self.wait_for(&self.observer, &[&self.sentinel], "immediate")
-            .await;
-        self.idle(&self.sentinel, json!({"agentId": self.sentinel}))
-            .await;
-        if let Some(park) = park {
-            park.wait_reached().await;
-            return;
-        }
-        self.wait_observer_past(before).await;
-    }
-
-    async fn wait_observer_past(&self, before: usize) {
+    /// Wait until `agent`'s `completion.child` job row has finished and cleared.
+    async fn wait_child_job_cleared(&self, agent: &AgentId) {
         timeout(wait(), async {
-            while messages(&self.svc, &self.observer).await == before {
+            while self
+                .svc
+                .store()
+                .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &agent.0)
+                .await
+                .unwrap()
+                .is_some()
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("the sentinel idle was delivered");
+        .expect("completion.child job cleared");
+    }
+
+    /// Wait until `agent`'s `completion.child` job row ran and deferred on a
+    /// contended delivery claim (`due_in > 0`).
+    async fn wait_child_job_deferred(&self, agent: &AgentId) {
+        timeout(wait(), async {
+            loop {
+                if let Some(status) = self
+                    .svc
+                    .store()
+                    .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, &agent.0)
+                    .await
+                    .unwrap()
+                {
+                    if status.due_in > Duration::ZERO {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("competing completion.child job deferred on contended claim");
     }
 
     /// The parent's live (in-memory) watches on `child`, counted from the
@@ -205,15 +198,11 @@ async fn script_monitor_cancel_redelivers_a_watched_childs_completion_once() {
         };
         let parent = Harness::agent(&svc, &ws, "Parent").await;
         let child = Harness::agent(&svc, &ws, "Child").await;
-        let observer = Harness::agent(&svc, &ws, "Observer").await;
-        let sentinel = Harness::agent(&svc, &ws, "Sentinel").await;
-        let delivery = svc.spawn_completion_delivery_loop();
+        let delivery = svc.spawn_completion_job_runner_for_test().unwrap();
         let h = Harness {
             svc: svc.clone(),
-            bus,
+            _bus: bus,
             ws: ws.clone(),
-            observer,
-            sentinel,
         };
 
         let script = svc
@@ -255,9 +244,10 @@ async fn script_monitor_cancel_redelivers_a_watched_childs_completion_once() {
         if grouped {
             h.idle(&parent, json!({"agentId": parent})).await;
         }
-        let armed = (!grouped).then_some(park.as_ref());
-        let observed = messages(&svc, &h.observer).await;
-        h.settle(armed).await;
+        h.wait_child_job_cleared(&child).await;
+        if grouped {
+            h.wait_child_job_cleared(&parent).await;
+        }
         assert_eq!(
             messages(&svc, &parent).await,
             0,
@@ -265,11 +255,6 @@ async fn script_monitor_cancel_redelivers_a_watched_childs_completion_once() {
         );
         assert_eq!(h.child_watch_count(&parent, &child).await, 1);
         h.wait_persisted_watches(&parent, 1).await;
-        if armed.is_some() {
-            // Only the sentinel is parked: let its wake land before the race.
-            park.release();
-            h.wait_observer_past(observed).await;
-        }
 
         let cancellation = tokio::spawn({
             let svc = svc.clone();
@@ -285,12 +270,10 @@ async fn script_monitor_cancel_redelivers_a_watched_childs_completion_once() {
             park.wait_reached().await;
             // The competing idle pass must yield to the claimed delivery.
             h.idle(&child, json!({"agentId": child})).await;
-            h.settle(armed).await;
+            h.wait_child_job_deferred(&child).await;
             assert_eq!(h.child_watch_count(&parent, &child).await, 1);
             assert_eq!(messages(&svc, &parent).await, 0);
-            // Release both parked deliveries: the cancellation's claim and
-            // the sentinel's fence.
-            park.release();
+            // Release the cancellation's parked delivery.
             park.release();
         }
         timeout(wait(), cancellation).await.unwrap().unwrap();

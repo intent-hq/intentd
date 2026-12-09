@@ -14,8 +14,7 @@ use intent_services::replica::ReplicaState;
 use intent_services::retention::TenantSweepTiming;
 use intent_services::settings_store_follower::{StoreSettingsFollower, DEFAULT_POLL_INTERVAL};
 use intent_services::{
-    AgentManager, EventBus, Services, SettingsRegistry, StartupCompletionRecovery,
-    StartupResumeCandidates,
+    AgentManager, EventBus, Services, SettingsRegistry, StartupResumeCandidates,
 };
 use intent_store::postgres::{
     LeaseHeld, OpenClaim, PgPool, PostgresOptions, SecretKeyring, TenantId, TenantLeaseKeeper,
@@ -424,12 +423,6 @@ async fn try_serve_tenant_with(
     // Owned, so released once every fence step ran: the stops run
     // concurrently and may still settle machine runs through the hooks.
     runner.own(ReleaseMachineRuns(services.clone()));
-    if let Some(completions) = recovered.completions {
-        // Deliver what finished while no one served the tenant, off the
-        // open path. Machines receive the wakes; no client needs to be
-        // connected for them.
-        runtime.reconcile_completions(&services, completions);
-    }
     if let Some(candidates) = resume {
         runtime.resume_interrupted(&services, candidates);
     }
@@ -462,9 +455,6 @@ struct Recovered {
     /// The tenant's agent manager (the strong handle: `Services` holds a
     /// weak one).
     agents: Arc<AgentManager>,
-    /// The completion bookkeeping to reconcile once the tenant serves;
-    /// `None` once the fence fired.
-    completions: Option<StartupCompletionRecovery>,
 }
 
 /// The agent state a restart left in the tenant's store, restored before
@@ -569,15 +559,10 @@ async fn recover_tenant(
             Err(e) => tracing::warn!(error = %e, "stop-redelivery rehydration failed"),
         }
     }
-    let completions = if live() {
-        Some(services.prepare_startup_completion_recovery().await)
-    } else {
-        None
-    };
-    Ok(Recovered {
-        agents,
-        completions,
-    })
+    if live() {
+        let _ = services.prepare_startup_completion_recovery().await;
+    }
+    Ok(Recovered { agents })
 }
 
 /// The interrupted agents this claim resumes once the tenant serves,

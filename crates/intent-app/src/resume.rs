@@ -33,11 +33,22 @@ pub fn resume_on_claim(setting: ResumeInterruptedOnStart) -> bool {
 pub async fn run_startup_resume_sweep(
     services: &Services,
     candidates: StartupResumeCandidates,
-    stopping: watch::Receiver<bool>,
+    mut stopping: watch::Receiver<bool>,
 ) {
-    #[cfg(unix)]
-    let mut stopping = stopping;
     let ids = candidates.ids().to_vec();
+    // Preserve the startup order (completion recovery before interrupted-agent
+    // resume) until slice 4e moves resumes onto `agent.resume` jobs.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while services.has_pending_startup_completion_jobs().await {
+        if *stopping.borrow() || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = stopping.wait_for(|stop| *stop) => return,
+            () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {},
+        }
+    }
     tracing::info!(
         count = ids.len(),
         "resume-on-start: resuming interrupted agents"

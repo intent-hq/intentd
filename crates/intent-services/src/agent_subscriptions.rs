@@ -335,11 +335,11 @@ pub(crate) fn check_watch_scope(
 
 /// Restored startup bookkeeping awaiting reconciliation after listener readiness.
 /// Contains identifiers only; durable rows remain the recovery record on shutdown.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct StartupCompletionRecovery {
-    groups: Vec<String>,
-    children: Vec<(AgentId, WorkspaceId)>,
-    watch_ids: HashSet<String>,
+    pub(crate) groups: Vec<String>,
+    pub(crate) children: Vec<(AgentId, WorkspaceId)>,
+    pub(crate) watch_ids: HashSet<String>,
 }
 
 impl Services {
@@ -1279,6 +1279,21 @@ impl Services {
         drop(guard);
     }
 
+    /// Whether `parent_id` has an open (unsealed, undelivered) `after_all`
+    /// delegation group. Used by `agent_completion_triggers` and
+    /// `CompletionChildJob` so an `agent:idle` of a delegating parent seals its
+    /// group even when no watcher watches the parent.
+    pub(crate) fn has_open_group_for_parent(&self, parent_id: &AgentId) -> bool {
+        let guard = self
+            .agent_subscriptions
+            .lock()
+            .expect("agent subscription registry poisoned");
+        guard
+            .delegation_groups
+            .iter()
+            .any(|g| &g.parent_agent_id == parent_id && !g.sealed && !g.delivered)
+    }
+
     /// Seal the parent's open group (its delegating turn ended, so the expected
     /// set is final); returns the sealed group id, or `None` if none was open.
     ///
@@ -1836,9 +1851,17 @@ impl Services {
     pub async fn heal_completion_watches_on_startup(&self) -> Result<usize> {
         let recovery = self.restore_completion_watches(&mut HashMap::new()).await?;
         let loaded = recovery.watch_ids.len();
-        let (_stop, stopping) = tokio::sync::watch::channel(false);
-        self.reconcile_startup_completions(recovery, &stopping)
-            .await;
+        for (child, workspace) in recovery.children {
+            let _ = self
+                .reconcile_watch_child_for_watches_inner(
+                    &child,
+                    &workspace,
+                    WatchReconcileCallSite::Rehydration,
+                    Some(&recovery.watch_ids),
+                    false,
+                )
+                .await;
+        }
         Ok(loaded)
     }
 
@@ -1955,8 +1978,13 @@ impl Services {
     }
 
     /// Restore startup groups and watches without delivering any completion.
-    /// Call before listeners open; reconciliation belongs to an owned worker
-    /// after readiness. Parent metadata is read once across the entire pass.
+    /// Call before listeners open; reconciliation belongs to seeded startup
+    /// jobs (`seed_startup_completion_jobs`). Parent metadata is read once
+    /// across the entire pass.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal startup-recovery mutex is poisoned.
     pub async fn prepare_startup_completion_recovery(&self) -> StartupCompletionRecovery {
         let mut recovery = StartupCompletionRecovery::default();
         let mut parents = HashMap::new();
@@ -1988,38 +2016,11 @@ impl Services {
             watches = recovery.watch_ids.len(),
             "restored startup completion bookkeeping"
         );
+        *self
+            .startup_completion_recovery
+            .lock()
+            .expect("startup completion recovery poisoned") = Some(recovery.clone());
         recovery
-    }
-
-    /// Reconcile restored groups first, then individual watched children.
-    /// Stop between operations, draining an admitted wake so its durable
-    /// delivery claim is never stranded. The caller must join this worker
-    /// before shutting down the agent manager or store.
-    pub async fn reconcile_startup_completions(
-        &self,
-        recovery: StartupCompletionRecovery,
-        stopping: &tokio::sync::watch::Receiver<bool>,
-    ) {
-        for group in recovery.groups {
-            if *stopping.borrow() {
-                return;
-            }
-            self.reconcile_group_on_rehydration(&group).await;
-            self.try_fire_group(&group).await;
-        }
-        for (child, workspace) in recovery.children {
-            if *stopping.borrow() {
-                return;
-            }
-            self.reconcile_watch_child_for_watches(
-                &child,
-                &workspace,
-                WatchReconcileCallSite::Rehydration,
-                Some(&recovery.watch_ids),
-            )
-            .await;
-        }
-        tracing::info!("startup completion reconciliation complete");
     }
 
     async fn completion_parent_is_live(
@@ -2078,17 +2079,19 @@ impl Services {
         fallback_ws: &WorkspaceId,
         call_site: WatchReconcileCallSite,
     ) {
-        self.reconcile_watch_child_for_watches(child_id, fallback_ws, call_site, None)
+        let _ = self
+            .reconcile_watch_child_for_watches_inner(child_id, fallback_ws, call_site, None, false)
             .await;
     }
 
-    async fn reconcile_watch_child_for_watches(
+    pub(crate) async fn reconcile_watch_child_for_watches_inner(
         &self,
         child_id: &AgentId,
         fallback_ws: &WorkspaceId,
         call_site: WatchReconcileCallSite,
         watch_ids: Option<&HashSet<String>>,
-    ) {
+        from_job: bool,
+    ) -> crate::CompletionIdleClassification {
         use intent_core::AgentStatus;
 
         // A live request or earlier group settlement may have retired every
@@ -2099,7 +2102,7 @@ impl Services {
                 .iter()
                 .any(|watch| ids.contains(&watch.id))
         }) {
-            return;
+            return crate::CompletionIdleClassification::default();
         }
         let (event_type, event_ws, status_value, completion_report, stop_reason, agent_name) =
             match self.store.get_agent_session_summary(child_id).await {
@@ -2158,7 +2161,7 @@ impl Services {
                             } else {
                                 self.mark_interim_skipped_idle(child_id, None);
                             }
-                            return;
+                            return crate::CompletionIdleClassification::default();
                         } else if reasons.any_external() {
                             // Registration-time external-wait deferral
                             // (monorepo#2532 Gap B; subscriptions added with
@@ -2182,7 +2185,7 @@ impl Services {
                             // deliver at boot — e.g. SUB-1 sender-watches
                             // that get no report-time wake).
                             self.mark_interim_skipped_idle_stale_report(child_id, None);
-                            return;
+                            return crate::CompletionIdleClassification::default();
                         } else {
                             true
                         }
@@ -2203,7 +2206,7 @@ impl Services {
                     } else {
                         // Child still working (or interrupted/healing): the
                         // live event pipeline will deliver its completion.
-                        return;
+                        return crate::CompletionIdleClassification::default();
                     };
                     let status = serde_json::to_value(session.status).unwrap_or_default();
                     (
@@ -2228,7 +2231,7 @@ impl Services {
                         "completion-watch reconciliation: session lookup failed for {}: {e}",
                         child_id.0
                     );
-                    return;
+                    return crate::CompletionIdleClassification::default();
                 }
             };
         let mut data = serde_json::json!({
@@ -2296,8 +2299,10 @@ impl Services {
         // No-advisory variant: registration-time / boot reconciliation must
         // never fire the monitoring-idle advisory — a deferred idle here
         // leaves the watch armed, exactly as before the advisory existed.
-        self.deliver_completion_to_watches_inner(child_id, &event, false, true, watch_ids, None)
-            .await;
+        self.deliver_completion_to_watches_inner(
+            child_id, &event, false, true, watch_ids, None, from_job,
+        )
+        .await
     }
 
     /// Rehydrate undelivered delegation groups on resume (AS-2 rehydration).
@@ -2400,7 +2405,7 @@ impl Services {
     /// For each expected child not already in `completed_agent_ids` or `deleted_agent_ids`,
     /// check if the agent session is idle/completed (or deleted/missing). If so, record
     /// its completion using the persisted `completion_report`.
-    async fn reconcile_group_on_rehydration(&self, group_id: &str) {
+    pub(crate) async fn reconcile_group_on_rehydration(&self, group_id: &str) {
         // Get the list of agents to check (expected but not yet recorded as
         // complete/deleted) plus the group's anchor workspace, used as the
         // fallback for synthetic events whose child session is gone.

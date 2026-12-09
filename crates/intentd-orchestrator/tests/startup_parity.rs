@@ -138,10 +138,6 @@ const STEPS: &[(&str, Step)] = &[
         "services.prepare_startup_completion_recovery",
         Wired("prepare_startup_completion_recovery"),
     ),
-    (
-        "services.reconcile_startup_completions",
-        Wired("reconcile_startup_completions"),
-    ),
     // Shared with `intentd` through `TenantRuntime::start`.
     (
         "intent_app::tenant::restore_registries",
@@ -150,6 +146,10 @@ const STEPS: &[(&str, Step)] = &[
     (
         "intent_app::tenant::seed_startup_jobs",
         Wired("seed_startup_jobs"),
+    ),
+    (
+        "services.seed_startup_completion_jobs",
+        Wired("seed_startup_completion_jobs"),
     ),
     (
         "intent_app::tenant::start_background",

@@ -643,24 +643,27 @@ impl crate::SqliteStore {
             let now = now_ms();
             let matched = match result {
                 JobResult::Done { next } => {
+                    let next_ms = next.map(millis);
                     let periodic = sqlx::query(
-                        "UPDATE job SET due_at = CASE WHEN period_ms IS NULL THEN wake_due_at \
+                        "UPDATE job SET due_at = CASE WHEN COALESCE(?, period_ms) IS NULL THEN wake_due_at \
                          ELSE MIN(? + COALESCE(?, period_ms), \
                          COALESCE(wake_due_at, ? + COALESCE(?, period_ms))) END, attempt = 0, \
                          last_error = NULL, last_finished_at = ? \
                          WHERE kind = ? AND job_key = ? AND last_token = ? AND last_lease_id = ? \
                          AND last_finished_at IS NULL AND state = 'scheduled' \
-                         AND (period_ms IS NOT NULL OR wake_due_at IS NOT NULL)",
+                         AND (period_ms IS NOT NULL OR ? IS NOT NULL OR wake_due_at IS NOT NULL)",
                     )
+                    .bind(next_ms)
                     .bind(now)
-                    .bind(next.map(millis))
+                    .bind(next_ms)
                     .bind(now)
-                    .bind(next.map(millis))
+                    .bind(next_ms)
                     .bind(now)
                     .bind(kind)
                     .bind(key)
                     .bind(token)
                     .bind(lease.lease_id())
+                    .bind(next_ms)
                     .execute(&mut *tx)
                     .await
                     .map_err(internal("finish job"))?

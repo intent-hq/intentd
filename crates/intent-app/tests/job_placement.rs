@@ -35,6 +35,8 @@ const EXPECTED_PLACEMENTS: &[(&str, JobPlacement)] = &[
     ("git.tracked-changes-sweep", JobPlacement::RuntimeHost),
     ("pr.monitor", JobPlacement::RuntimeHost),
     ("event-subscription.catch-up", JobPlacement::RuntimeHost),
+    ("completion.child", JobPlacement::RuntimeHost),
+    ("completion.group", JobPlacement::RuntimeHost),
 ];
 
 /// Every production `JobHandler` struct name across all crates' `src/`.
@@ -42,6 +44,8 @@ const EXPECTED_HANDLER_TYPES: &[&str] = &[
     "AttachmentIdempotencySweepJob",
     "AutoArchiveJob",
     "AutoRetireJob",
+    "CompletionChildJob",
+    "CompletionGroupJob",
     "EventRetentionJob",
     "EventSubscriptionCatchUpJob",
     "GitRootMaintenanceJob",

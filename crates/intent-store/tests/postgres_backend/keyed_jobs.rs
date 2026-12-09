@@ -887,3 +887,330 @@ parity_test!(agent_class_cap_holds_across_handles, |store, tenant, db| {
         h.release_lease(l).await.unwrap();
     }
 });
+
+parity_test!(
+    ensure_completion_child_live_job_preserves_recovery_origin,
+    |store| {
+        let child = "child-rec";
+        let seed_payload =
+            r#"{"origin":"recovery","watchIds":["w-1","w-2"],"fallbackWorkspaceId":"ws-1"}"#;
+        store
+            .ensure_keyed_job(
+                intent_store::COMPLETION_CHILD_JOB_KIND,
+                child,
+                Duration::ZERO,
+                None,
+                Some(seed_payload),
+            )
+            .await
+            .unwrap();
+        let event_json = r#"{"id":"ev-1","eventType":"agent:idle","data":{"agentId":"child-rec"}}"#;
+        store
+            .ensure_completion_child_live_job(child, Duration::ZERO, event_json)
+            .await
+            .unwrap();
+        // A pending-redelivery ensure must preserve the existing scheduled recovery+live payload.
+        store
+            .ensure_completion_child_pending_job(child, Duration::ZERO)
+            .await
+            .unwrap();
+        // A freshly inserted, never-started row (last_started_at IS NULL) must not
+        // accept set_job_payload_if_unwoken.
+        assert!(
+            !store
+                .set_job_payload_if_unwoken(
+                    intent_store::COMPLETION_CHILD_JOB_KIND,
+                    child,
+                    r#"{"origin":"never_started"}"#,
+                )
+                .await
+                .unwrap(),
+            "never-started row must not be overwritten by set_job_payload_if_unwoken"
+        );
+
+        let lease = store
+            .acquire_job_lease(intent_store::COMPLETION_CHILD_JOB_KIND, child, TTL, 4)
+            .await
+            .unwrap()
+            .unwrap();
+        let run = store.start_job(&lease, HOUR).await.unwrap().unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(run.payload.as_deref().expect("payload")).unwrap();
+        assert_eq!(
+            parsed["origin"], "recovery",
+            "live event must not downgrade recovery"
+        );
+        assert_eq!(parsed["watchIds"], serde_json::json!(["w-1", "w-2"]));
+        assert_eq!(parsed["event"]["id"], "ev-1");
+
+        // Updating payload while unwoken succeeds; after a wake arrives, it no-ops.
+        let updated = r#"{"origin":"pending_redelivery","deferAttempt":1}"#;
+        assert!(
+            store
+                .set_job_payload_if_unwoken(intent_store::COMPLETION_CHILD_JOB_KIND, child, updated)
+                .await
+                .unwrap(),
+            "unwoken running row accepts payload update"
+        );
+        let newer_event =
+            r#"{"id":"ev-2","eventType":"agent:failed","data":{"agentId":"child-rec"}}"#;
+        store
+            .ensure_completion_child_live_job(child, Duration::ZERO, newer_event)
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .set_job_payload_if_unwoken(
+                    intent_store::COMPLETION_CHILD_JOB_KIND,
+                    child,
+                    r#"{"origin":"stale"}"#
+                )
+                .await
+                .unwrap(),
+            "woken row must not be overwritten by stale defer update"
+        );
+        store
+            .finish_job(&lease, JobResult::Done { next: None })
+            .await
+            .unwrap();
+        store.release_lease(lease).await.unwrap();
+
+        // The wake kept the row due with the newer live event.
+        let lease2 = store
+            .acquire_job_lease(intent_store::COMPLETION_CHILD_JOB_KIND, child, TTL, 4)
+            .await
+            .unwrap()
+            .unwrap();
+        let run2 = store.start_job(&lease2, HOUR).await.unwrap().unwrap();
+        let parsed2: serde_json::Value =
+            serde_json::from_str(run2.payload.as_deref().expect("payload2")).unwrap();
+        assert_eq!(parsed2["origin"], "live");
+        assert_eq!(parsed2["event"]["id"], "ev-2");
+        store
+            .finish_job(&lease2, JobResult::Done { next: None })
+            .await
+            .unwrap();
+        store.release_lease(lease2).await.unwrap();
+
+        // ensure_completion_child_pending_job inserts {"origin":"pending_redelivery"}
+        // when no row exists, and preserves an existing scheduled group recovery payload.
+        store
+            .ensure_completion_child_pending_job("child-fresh-pending", Duration::ZERO)
+            .await
+            .unwrap();
+        let lease_p = store
+            .acquire_job_lease(
+                intent_store::COMPLETION_CHILD_JOB_KIND,
+                "child-fresh-pending",
+                TTL,
+                4,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let run_p = store.start_job(&lease_p, HOUR).await.unwrap().unwrap();
+        let parsed_p: serde_json::Value =
+            serde_json::from_str(run_p.payload.as_deref().expect("pending payload")).unwrap();
+        assert_eq!(parsed_p["origin"], "pending_redelivery");
+        // A concurrent wake-only update sets wake_due_at while keeping
+        // origin="pending_redelivery"; set_completion_child_retry_payload must
+        // STILL succeed.
+        assert!(store
+            .wake_job(
+                intent_store::COMPLETION_CHILD_JOB_KIND,
+                "child-fresh-pending"
+            )
+            .await
+            .unwrap());
+        assert!(
+            store
+                .set_completion_child_retry_payload(
+                    "child-fresh-pending",
+                    r#"{"origin":"live","event":{"id":"ev-synth"}}"#,
+                )
+                .await
+                .unwrap(),
+            "wake-only update must not block persisting synthesized retry payload"
+        );
+        // Once origin is "live" (superseding event), a stale retry-payload
+        // save returns false and does not overwrite it.
+        assert!(
+            !store
+                .set_completion_child_retry_payload(
+                    "child-fresh-pending",
+                    r#"{"origin":"live","event":{"id":"ev-stale"}}"#,
+                )
+                .await
+                .unwrap(),
+            "superseding live payload must not be overwritten by pending_redelivery retry save"
+        );
+        store
+            .finish_job(&lease_p, JobResult::Done { next: None })
+            .await
+            .unwrap();
+        store.release_lease(lease_p).await.unwrap();
+        // The wake kept the row due with the synthesized live event.
+        let lease_p2 = store
+            .acquire_job_lease(
+                intent_store::COMPLETION_CHILD_JOB_KIND,
+                "child-fresh-pending",
+                TTL,
+                4,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let run_p2 = store.start_job(&lease_p2, HOUR).await.unwrap().unwrap();
+        let parsed_p2: serde_json::Value =
+            serde_json::from_str(run_p2.payload.as_deref().expect("synth payload")).unwrap();
+        assert_eq!(parsed_p2["origin"], "live");
+        assert_eq!(parsed_p2["event"]["id"], "ev-synth");
+        store
+            .finish_job(&lease_p2, JobResult::Done { next: None })
+            .await
+            .unwrap();
+        store.release_lease(lease_p2).await.unwrap();
+
+        store
+            .ensure_completion_group_job("group-rec", Duration::ZERO, true)
+            .await
+            .unwrap();
+        store
+            .ensure_completion_group_job("group-rec", Duration::ZERO, false)
+            .await
+            .unwrap();
+        let lease_g = store
+            .acquire_job_lease(intent_store::COMPLETION_GROUP_JOB_KIND, "group-rec", TTL, 4)
+            .await
+            .unwrap()
+            .unwrap();
+        let run_g = store.start_job(&lease_g, HOUR).await.unwrap().unwrap();
+        let parsed_g: serde_json::Value =
+            serde_json::from_str(run_g.payload.as_deref().expect("group payload")).unwrap();
+        assert_eq!(
+            parsed_g["origin"], "recovery",
+            "live group ensure must not downgrade scheduled recovery payload"
+        );
+        store
+            .finish_job(&lease_g, JobResult::Done { next: None })
+            .await
+            .unwrap();
+        store.release_lease(lease_g).await.unwrap();
+    }
+);
+
+parity_test!(completion_keyed_kinds_reconcile_deletes_orphans, |store| {
+    // Non-orphan completion.child and completion.group rows backed by active
+    // watch/group records are retained by reconcile.
+    let now = intent_core::now_iso();
+    store
+        .insert_workspace(&intent_core::Workspace {
+            id: intent_core::WorkspaceId::from("ws-keep"),
+            title: "Keep".into(),
+            branch: "main".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store
+        .upsert_completion_watch(&intent_store::PersistedCompletionWatch {
+            id: "watch-keep".into(),
+            parent_workspace_id: intent_core::WorkspaceId::from("ws-keep"),
+            child_workspace_id: intent_core::WorkspaceId::from("ws-keep"),
+            parent_agent_id: intent_core::AgentId::from("parent-keep"),
+            parent_agent_name: "Parent".into(),
+            child_agent_id: intent_core::AgentId::from("child-keep"),
+            group_id: None,
+            report_delivered: false,
+            wake_on_attention: false,
+            completion_only: false,
+            created_at: now.clone(),
+        })
+        .await
+        .unwrap();
+    store
+        .upsert_delegation_group(&intent_store::PersistedDelegationGroup {
+            group_id: "group-keep".into(),
+            workspace_id: intent_core::WorkspaceId::from("ws-keep"),
+            parent_agent_id: intent_core::AgentId::from("parent-keep"),
+            await_mode: "after_all".into(),
+            expected_agent_ids: vec![intent_core::AgentId::from("child-keep")],
+            completed_agent_ids: vec![],
+            deleted_agent_ids: vec![],
+            sealed: true,
+            delivered: false,
+            event_summaries: vec![],
+            raw_events_json: vec![],
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    store
+        .ensure_keyed_job(
+            intent_store::COMPLETION_CHILD_JOB_KIND,
+            "child-keep",
+            Duration::ZERO,
+            None,
+            Some(r#"{"origin":"live"}"#),
+        )
+        .await
+        .unwrap();
+    store
+        .ensure_completion_group_job("group-keep", Duration::ZERO, false)
+        .await
+        .unwrap();
+
+    // Orphan completion.child and completion.group rows with no watch/group
+    // are deleted by reconcile; insert_missing is empty (inserts 0).
+    store
+        .ensure_keyed_job(
+            intent_store::COMPLETION_CHILD_JOB_KIND,
+            "orphan-child",
+            Duration::ZERO,
+            None,
+            Some(r#"{"origin":"live"}"#),
+        )
+        .await
+        .unwrap();
+    store
+        .ensure_completion_group_job("orphan-group", Duration::ZERO, true)
+        .await
+        .unwrap();
+
+    let child_rec = store
+        .reconcile_keyed_jobs(&intent_store::COMPLETION_CHILD_KEYED_KIND)
+        .await
+        .unwrap();
+    assert_eq!(child_rec.inserted, 0);
+    assert_eq!(child_rec.deleted, 1);
+    assert!(store
+        .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, "orphan-child")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store
+        .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, "child-keep")
+        .await
+        .unwrap()
+        .is_some());
+
+    let group_rec = store
+        .reconcile_keyed_jobs(&intent_store::COMPLETION_GROUP_KEYED_KIND)
+        .await
+        .unwrap();
+    assert_eq!(group_rec.inserted, 0);
+    assert_eq!(group_rec.deleted, 1);
+    assert!(store
+        .job_status(intent_store::COMPLETION_GROUP_JOB_KIND, "orphan-group")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store
+        .job_status(intent_store::COMPLETION_GROUP_JOB_KIND, "group-keep")
+        .await
+        .unwrap()
+        .is_some());
+});

@@ -160,6 +160,8 @@ fn the_shared_jobs_are_upkeep_and_orchestration_work() {
             intent_services::pr_refresh_job::PR_REFRESH_JOB,
             intent_services::pr_monitor_job::PR_MONITOR_JOB,
             intent_services::event_subscriptions::EVENT_SUBSCRIPTION_CATCH_UP_JOB,
+            intent_store::COMPLETION_CHILD_JOB_KIND,
+            intent_store::COMPLETION_GROUP_JOB_KIND,
             intent_store::HOOK_JOB_KIND,
             intent_svc_runtime::hook_jobs::HOOK_WAKE_OUTBOX_JOB,
         ]
@@ -209,8 +211,12 @@ fn the_shared_jobs_are_upkeep_and_orchestration_work() {
         intent_services::jobs::JobPlacement::RuntimeHost
     );
     assert_eq!(specs[10].retry_base, std::time::Duration::from_secs(1));
-    assert_eq!(specs[11].period, None, "a hook run is keyed, not periodic");
-    assert_eq!(specs[12].period, Some(std::time::Duration::from_secs(300)));
+    assert!(specs[11].keyed, "a completion.child row per child");
+    assert_eq!(specs[11].class, intent_services::jobs::JobClass::Agent);
+    assert!(specs[12].keyed, "a completion.group row per group");
+    assert_eq!(specs[12].class, intent_services::jobs::JobClass::Agent);
+    assert_eq!(specs[13].period, None, "a hook run is keyed, not periodic");
+    assert_eq!(specs[14].period, Some(std::time::Duration::from_secs(300)));
 }
 
 /// The desktop daemon's job runner runs the token-usage scan: a scan job

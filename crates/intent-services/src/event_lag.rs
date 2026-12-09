@@ -12,6 +12,7 @@ use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::ops::ControlFlow;
 
+#[cfg(test)]
 use intent_core::events::{AGENT_DELETED, AGENT_FAILED, AGENT_IDLE, AGENT_RETIRED};
 use intent_core::{now_iso, Event};
 use intent_store::EventQuery;
@@ -19,6 +20,7 @@ use intent_store::EventQuery;
 use crate::{Delivery, Services};
 
 /// Completion event types the completion delivery loop subscribes to and replays.
+#[cfg(test)]
 pub(crate) const COMPLETION_EVENT_TYPES: [&str; 4] =
     [AGENT_IDLE, AGENT_FAILED, AGENT_DELETED, AGENT_RETIRED];
 

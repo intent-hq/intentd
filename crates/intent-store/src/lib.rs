@@ -260,7 +260,9 @@ pub use agent_repo::{
 };
 pub use attachment_repo::{AttachmentIdempotencyBinding, AttachmentRecord};
 pub use completion_watch_repo::{
-    PersistedCompletionWatch, COMPLETION_WATCH_LEASE_SCOPE, DELEGATION_GROUP_LEASE_SCOPE,
+    PersistedCompletionWatch, COMPLETION_CHILD_JOB_KIND, COMPLETION_CHILD_KEYED_KIND,
+    COMPLETION_GROUP_JOB_KIND, COMPLETION_GROUP_KEYED_KIND, COMPLETION_WATCH_LEASE_SCOPE,
+    DELEGATION_GROUP_LEASE_SCOPE,
 };
 pub use delegation_group_repo::PersistedDelegationGroup;
 pub use diagnostics::DiagnosticStore;

@@ -139,6 +139,7 @@ mod clone_ops;
 pub mod codex_diagnostics;
 mod codex_session_title;
 mod complete_ops;
+pub mod completion_jobs;
 #[cfg(test)]
 mod conditional_write_precedence_tests;
 mod config_watcher;
@@ -591,20 +592,6 @@ enum InterimIdleProvenance {
     AdvisoryPending,
 }
 
-/// Retry ownership and watch scope for one child's completion delivery.
-/// Live events cover every watch; deferred startup events cover only restored IDs.
-#[derive(Debug, Default, Clone)]
-struct CompletionDeliveryRetry {
-    generation: u64,
-    attempts: Vec<CompletionRetryAttempt>,
-}
-
-#[derive(Debug, Clone)]
-struct CompletionRetryAttempt {
-    event: Event,
-    watch_ids: Option<HashSet<String>>,
-}
-
 /// Live state of the completion delivery passes over one child
 /// (intent-hq/intent#4367): what overlapping passes share. Which pass
 /// delivers a watch is decided by the watch's delivery claim (a stored
@@ -956,17 +943,13 @@ pub struct Services {
     /// to pending attempts and a schedule generation. Ownership is coalesced per CHILD, not per
     /// watch (intent-hq/intent#3728): one delivery pass processes ALL of the
     /// child's watches, so per-watch tasks would each repeat the same full
-    /// pass (quadratic attempts, synchronized bursts). A transient wake or
-    /// retirement failure keeps the durable watch armed and retries under
-    /// its stable message id without waiting for another event; scheduling
-    /// while a task is live bumps the generation, which the task re-checks
-    /// before exiting so a racing failure never loses its retry owner.
-    completion_delivery_retries: ProcessLocal<Arc<Mutex<HashMap<String, CompletionDeliveryRetry>>>>,
-    /// One bounded-backoff owner per child deferred by a pending script wake
-    /// or an unreadable outbox. Generations prevent losing a racing deferral.
-    pending_completion_retries: ProcessLocal<Arc<Mutex<HashMap<AgentId, u64>>>>,
-    /// Delegation-group ids with an active aggregated-wake retry task.
-    completion_group_delivery_retries: ProcessLocal<Arc<Mutex<HashSet<String>>>>,
+    /// Restored startup completion bookkeeping stashed by
+    /// `prepare_startup_completion_recovery` for `seed_startup_completion_jobs`.
+    startup_completion_recovery: ProcessLocal<Arc<Mutex<Option<StartupCompletionRecovery>>>>,
+    /// Keys of `(completion.group, completion.child)` rows seeded at startup so
+    /// `run_startup_resume_sweep` waits for completion recovery before resuming
+    /// interrupted agents (until slice 4e moves resumes onto jobs).
+    startup_completion_seeded_keys: ProcessLocal<Arc<Mutex<(Vec<String>, Vec<String>)>>>,
     /// Per-agent consecutive-identical-terminal-failure streak (monorepo#840):
     /// `agent_id → (last error text, consecutive count)`. Incremented by the
     /// terminal-failure handler when the same error text repeats back-to-back,
@@ -2208,17 +2191,13 @@ impl Services {
             pending_delete_tasks: ProcessLocal::new("pending_delete_tasks", pending_delete_tasks),
             host_exec_runtime: ProcessLocal::new("host_exec_runtime", Arc::default()),
             provider_preparation: ProcessLocal::new("provider_preparation", Arc::default()),
-            completion_delivery_retries: ProcessLocal::new(
-                "completion_delivery_retries",
-                Arc::new(Mutex::new(HashMap::new())),
+            startup_completion_recovery: ProcessLocal::new(
+                "startup_completion_recovery",
+                Arc::new(Mutex::new(None)),
             ),
-            pending_completion_retries: ProcessLocal::new(
-                "pending_completion_retries",
-                Arc::new(Mutex::new(HashMap::new())),
-            ),
-            completion_group_delivery_retries: ProcessLocal::new(
-                "completion_group_delivery_retries",
-                Arc::new(Mutex::new(HashSet::new())),
+            startup_completion_seeded_keys: ProcessLocal::new(
+                "startup_completion_seeded_keys",
+                Arc::new(Mutex::new((Vec::new(), Vec::new()))),
             ),
             agent_failure_streaks: ProcessLocal::new(
                 "agent_failure_streaks",
@@ -8359,60 +8338,6 @@ impl Services {
         true
     }
 
-    /// Spawn the AS-3 completion-delivery worker: subscribe to the AGENT
-    /// completion event set (agent:idle / agent:failed / agent:deleted /
-    /// agent:retired) across
-    /// every workspace and, on each child completion, wake every parent holding
-    /// a completion watch for that child (the same `agent_send_message_op`
-    /// path reportToParent uses), removing the watch after delivery.
-    /// `after_all` delegation-group watches (`group_id` = Some) are left in place for
-    /// AS-4. When the broadcast ring drops events under this loop, the dropped
-    /// completions are replayed from the event log ([`event_lag`]).
-    /// No-op-safe when no event bus is wired. Returns the task handle so the
-    /// composition root can hold it for the process lifetime.
-    pub fn spawn_completion_delivery_loop(&self) -> tokio::task::JoinHandle<()> {
-        let Some(bus) = self.event_bus.clone() else {
-            tracing::info!("completion delivery loop disabled: no event bus");
-            return intent_core::spawn_daemon(async {});
-        };
-        let services = self.clone();
-        self.delivery_tasks
-            .spawn(async move {
-                // Span every workspace (workspace_id = None) and deliver each matched
-                // event immediately (batch_window = None) so wakes are never coalesced.
-                let filter = SubscriptionFilter {
-                    event_types: event_lag::COMPLETION_EVENT_TYPES
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect(),
-                    ..Default::default()
-                };
-                let mut sub = bus.subscribe(filter);
-                // Stamped after subscribing: a completion published before
-                // this point never reaches the subscription and belongs to
-                // startup recovery, so the replay window must not reach it.
-                let mut lag = event_lag::EventLagState::new(now_iso());
-                while let Some(delivery) = sub.recv_delivery().await {
-                    let _ = services
-                        .deliver_with_lag_replay(
-                            delivery,
-                            &mut lag,
-                            &event_lag::COMPLETION_EVENT_TYPES,
-                            "completion delivery loop",
-                            |event| {
-                                let services = services.clone();
-                                async move {
-                                    services.handle_completion_event(&event).await;
-                                    std::ops::ControlFlow::Continue(())
-                                }
-                            },
-                        )
-                        .await;
-                }
-            })
-            .unwrap_or_else(|| intent_core::spawn_daemon(async {}))
-    }
-
     /// Shared one-shot command owner for the wire and agent-JS surfaces.
     #[must_use]
     pub fn host_exec_runtime(&self) -> Arc<host_exec::HostExecRuntime> {
@@ -8743,12 +8668,6 @@ impl Services {
     /// Panics if an internal mutex is poisoned.
     pub async fn shutdown_agent_deliveries(&self) {
         self.delivery_tasks.shutdown().await;
-        self.completion_delivery_retries.lock().unwrap().clear();
-        self.pending_completion_retries.lock().unwrap().clear();
-        self.completion_group_delivery_retries
-            .lock()
-            .unwrap()
-            .clear();
         self.ports.runtime().clear_hook_tasks(self);
         self.event_subscriptions.lock().unwrap().clear();
     }
@@ -8756,6 +8675,7 @@ impl Services {
     /// Resolve the completed child + workspace from a completion event and fan
     /// the wake out to matching watches. A malformed event (no child id) is
     /// logged and skipped so the worker loop never panics.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) async fn handle_completion_event(&self, event: &Event) {
         let Some(child_id) = completion_event_child_id(event) else {
             tracing::warn!(
@@ -9544,8 +9464,18 @@ impl Services {
     /// this also seals the agent's open `after_all` group — the mutation
     /// removed the redrive whose terminal idle would otherwise have sealed it.
     pub async fn redeliver_completion_after_queue_mutation(&self, child_id: &AgentId) {
+        let _ = self
+            .redeliver_completion_after_queue_mutation_inner(child_id, false)
+            .await;
+    }
+
+    pub(crate) async fn redeliver_completion_after_queue_mutation_inner(
+        &self,
+        child_id: &AgentId,
+        from_job: bool,
+    ) -> crate::completion_jobs::PendingRedeliveryOutcome {
         if !self.has_interim_skipped_idle(child_id) {
-            return;
+            return crate::completion_jobs::PendingRedeliveryOutcome::default();
         }
         let waiting = self
             .agent_waiting_reasons(
@@ -9554,7 +9484,7 @@ impl Services {
             )
             .await;
         if waiting.has(WaitingKind::ReadyToSend) || waiting.has(WaitingKind::Busy) {
-            return;
+            return crate::completion_jobs::PendingRedeliveryOutcome::default();
         }
         // Soft-retire inertness: a retired session's watches settle via its
         // own terminal `agent:retired` emit, never a synthesized
@@ -9568,15 +9498,27 @@ impl Services {
         // watches. Lookup failures fall through (conservative: not retired).
         if let Ok(Some(_)) = self.store.get_agent_session_retired_at(child_id).await {
             self.take_interim_skipped_idle(child_id);
-            return;
+            return crate::completion_jobs::PendingRedeliveryOutcome::default();
         }
         // A terminal monitor can still own an undelivered notification, even
         // though it no longer appears in the active-monitor query below.
         // Check before consuming provenance OR sealing a delegating group.
         // Errors also defer: no row/event need exist to trigger recovery.
         if waiting.has(WaitingKind::PendingScriptWake) {
-            self.schedule_pending_completion_retry(child_id);
-            return;
+            if !from_job {
+                self.enqueue_completion_child_pending_job(
+                    child_id,
+                    std::time::Duration::from_millis(500),
+                )
+                .await;
+            }
+            return crate::completion_jobs::PendingRedeliveryOutcome {
+                classification: CompletionIdleClassification {
+                    pending_script_wake: true,
+                    ..CompletionIdleClassification::default()
+                },
+                synthesized_retry: None,
+            };
         }
         // Idle-visibility deferral: an idle agent still owning active
         // background hooks, active PR monitors, or live event subscriptions
@@ -9625,9 +9567,14 @@ impl Services {
                     .is_some_and(|r| !r.is_empty());
             if !completion_reported {
                 if let Some(gid) = self.seal_group_for_parent(child_id).await {
-                    Box::pin(self.try_fire_group(&gid)).await;
+                    if from_job {
+                        self.enqueue_completion_group_job(&gid, std::time::Duration::ZERO, false)
+                            .await;
+                    } else {
+                        Box::pin(self.try_fire_group(&gid)).await;
+                    }
                 }
-                return;
+                return crate::completion_jobs::PendingRedeliveryOutcome::default();
             }
         }
         // The take clears the stale-report provenance with the marker;
@@ -9636,7 +9583,7 @@ impl Services {
         // Consume the marker only after the guards pass; losing this take to
         // a concurrent mutation path means that path owns the redelivery.
         let Some(turn) = self.take_interim_skipped_idle(child_id) else {
-            return;
+            return crate::completion_jobs::PendingRedeliveryOutcome::default();
         };
         let session = match self.store.get_agent_session_summary(child_id).await {
             Ok(session) => session,
@@ -9659,9 +9606,20 @@ impl Services {
                 } else {
                     self.mark_interim_skipped_idle(child_id, None);
                 }
-                return;
+                return crate::completion_jobs::PendingRedeliveryOutcome {
+                    classification: CompletionIdleClassification {
+                        ungrouped_delivery_failed: from_job,
+                        ..CompletionIdleClassification::default()
+                    },
+                    synthesized_retry: None,
+                };
             }
         };
+        // Restore the interim marker (with its original turn fields and
+        // provenance) when `CompletionChildJob` fails to persist a synthesized
+        // retry payload after consuming the marker, unless a newer marker has
+        // already been recorded.
+        let saved_turn = turn.clone();
         // monorepo#2532 Gap B (PR #1250 review): a stale-provenance marker
         // means the persisted report predates every remaining watcher (they
         // armed AFTER the report) and no child turn ran since — dropping the
@@ -9734,6 +9692,7 @@ impl Services {
             true,
             None,
             Some(provenance),
+            from_job,
         ))
         .await;
         // Real completion: seal the agent's open after_all group and try to
@@ -9750,55 +9709,46 @@ impl Services {
         // deliver_parent_wake → send_message → try_drain_queue).
         if !classification.queue_interim {
             if let Some(gid) = self.seal_group_for_parent(child_id).await {
-                Box::pin(self.try_fire_group(&gid)).await;
+                if from_job {
+                    self.enqueue_completion_group_job(&gid, std::time::Duration::ZERO, false)
+                        .await;
+                } else {
+                    Box::pin(self.try_fire_group(&gid)).await;
+                }
             }
+        }
+        let synthesized_retry = (from_job
+            && !classification.pending_script_wake
+            && (classification.claim_contended || classification.ungrouped_delivery_failed))
+            .then_some(crate::completion_jobs::SynthesizedPendingRetry {
+                event,
+                allow_advisory: advisory_pending,
+                turn: saved_turn,
+                had_stale_report,
+            });
+        crate::completion_jobs::PendingRedeliveryOutcome {
+            classification,
+            synthesized_retry,
         }
     }
 
-    /// Retry pending-notification admission off the delivery stack. Settlement
-    /// normally retries immediately through dispatch/worker-exit; this owner
-    /// also heals query errors with no pending row and classify-to-mark races.
-    /// Duplicate requests only bump a generation, never create another worker.
-    fn schedule_pending_completion_retry(&self, child_id: &AgentId) {
-        if self.delivery_tasks.is_closed() {
+    pub(crate) fn restore_interim_skipped_idle_if_absent(
+        &self,
+        child_id: &AgentId,
+        turn: agent_session::IdleTurnFields,
+        had_stale_report: bool,
+        advisory_pending: bool,
+    ) {
+        if self.has_interim_skipped_idle(child_id) {
             return;
         }
-        {
-            let mut retries = self.pending_completion_retries.lock().unwrap();
-            let already_owned = retries.contains_key(child_id);
-            let generation = retries.entry(child_id.clone()).or_default();
-            *generation = generation.wrapping_add(1);
-            if already_owned {
-                return;
-            }
-        }
-        let services = self.clone();
-        let child = child_id.clone();
-        let task = self.delivery_tasks.spawn(async move {
-            let mut backoff = std::time::Duration::from_millis(500);
-            loop {
-                tokio::time::sleep(backoff).await;
-                let generation = services.pending_completion_retries.lock().unwrap()[&child];
-                Box::pin(services.redeliver_completion_after_queue_mutation(&child)).await;
-                {
-                    let mut retries = services.pending_completion_retries.lock().unwrap();
-                    if retries.get(&child) == Some(&generation) {
-                        retries.remove(&child);
-                        break;
-                    }
-                }
-                // The guard (or a concurrent pass) deferred again. Keep the
-                // same owner, with bounded polling and constant per-child state.
-                backoff = backoff
-                    .saturating_mul(2)
-                    .min(std::time::Duration::from_secs(5));
-            }
-        });
-        if task.is_none() {
-            self.pending_completion_retries
-                .lock()
-                .unwrap()
-                .remove(child_id);
+        self.restore_interim_marker_turn(child_id, turn);
+        if had_stale_report {
+            self.mark_interim_skipped_idle_stale_report(child_id, None);
+        } else if advisory_pending {
+            self.mark_interim_skipped_idle_advisory_pending(child_id, None);
+        } else {
+            self.mark_interim_skipped_idle(child_id, None);
         }
     }
 
@@ -9931,174 +9881,6 @@ impl Services {
         true
     }
 
-    /// Retry failed durable terminal wakes for `child_id` until its
-    /// ungrouped watches retire or a pass completes without a delivery
-    /// failure. Retry ownership is coalesced per child
-    /// (intent-hq/intent#3728): one task owns the child; a second failure
-    /// coalesces its event/scope and bumps the registry generation — the task
-    /// re-checks the generation before exiting, so a failure racing its
-    /// clean pass keeps the task alive for another pass instead of being
-    /// stranded without an owner. A pass that reports no ungrouped
-    /// delivery failure stops the polling: watches it left armed are
-    /// armed on purpose (interim deferral, dedup suppression) and the
-    /// normal event paths own their settlement. The delivery path's
-    /// stable message ids make every attempt idempotent.
-    fn schedule_completion_delivery_retry(
-        &self,
-        child_id: AgentId,
-        event: Event,
-        watch_ids: Option<&HashSet<String>>,
-    ) {
-        if self.delivery_tasks.is_closed() {
-            return;
-        }
-        {
-            let mut retries = self
-                .completion_delivery_retries
-                .lock()
-                .expect("completion delivery retries poisoned");
-            let already_owned = retries.contains_key(&child_id.0);
-            let retry = retries.entry(child_id.0.clone()).or_default();
-            retry.generation = retry.generation.wrapping_add(1);
-            // Coalesce duplicate attempts, never widen a historical boot
-            // event to live watches. A concurrent live event keeps its own
-            // payload and advisory policy under the same per-child worker.
-            if let Some(attempt) = retry.attempts.iter_mut().find(|attempt| {
-                attempt.event.id == event.id && attempt.watch_ids.is_some() == watch_ids.is_some()
-            }) {
-                if let (Some(current), Some(incoming)) = (&mut attempt.watch_ids, watch_ids) {
-                    current.extend(incoming.iter().cloned());
-                }
-            } else {
-                retry.attempts.push(CompletionRetryAttempt {
-                    event,
-                    watch_ids: watch_ids.cloned(),
-                });
-            }
-            if already_owned {
-                return;
-            }
-        }
-
-        let services = self.clone();
-        let retry_key = child_id.0.clone();
-        let task = self.delivery_tasks.spawn(async move {
-            // 500ms initial (monorepo#4183): the old 100ms start burst three
-            // attempts inside the first second on every transient failure;
-            // wakes are not latency-critical enough to justify that.
-            let mut backoff = std::time::Duration::from_millis(500);
-            let max_backoff = std::time::Duration::from_secs(5);
-            loop {
-                tokio::time::sleep(backoff).await;
-                let retry = services
-                    .completion_delivery_retries
-                    .lock()
-                    .expect("completion delivery retries poisoned")
-                    .get(&child_id.0)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut clean = true;
-                for attempt in &retry.attempts {
-                    let ungrouped_armed =
-                        services
-                            .find_watches_for_child(&child_id)
-                            .iter()
-                            .any(|watch| {
-                                watch.group_id.is_none()
-                                    && attempt
-                                        .watch_ids
-                                        .as_ref()
-                                        .is_none_or(|ids| ids.contains(&watch.id))
-                            });
-                    if ungrouped_armed {
-                        clean &= !Box::pin(services.deliver_completion_to_watches_inner(
-                            &child_id,
-                            &attempt.event,
-                            attempt.watch_ids.is_none(),
-                            true,
-                            attempt.watch_ids.as_ref(),
-                            None,
-                        ))
-                        .await
-                        .ungrouped_delivery_failed;
-                    }
-                }
-                if !clean {
-                    backoff = backoff.saturating_mul(2).min(max_backoff);
-                    continue;
-                }
-                let mut retries = services
-                    .completion_delivery_retries
-                    .lock()
-                    .expect("completion delivery retries poisoned");
-                if retries
-                    .get(&child_id.0)
-                    .map_or(retry.generation, |state| state.generation)
-                    == retry.generation
-                {
-                    retries.remove(&child_id.0);
-                    break;
-                }
-                // A racing failure bumped the generation mid-pass; run
-                // another pass so it keeps a retry owner.
-            }
-        });
-        if task.is_none() {
-            self.completion_delivery_retries
-                .lock()
-                .unwrap()
-                .remove(&retry_key);
-        }
-    }
-
-    /// Retry one failed durable aggregated wake until its group settles or is
-    /// removed. The stable group message id makes every attempt idempotent.
-    fn schedule_completion_group_delivery_retry(&self, group_id: String) {
-        if self.delivery_tasks.is_closed() {
-            return;
-        }
-        if !self
-            .completion_group_delivery_retries
-            .lock()
-            .expect("completion group delivery retries poisoned")
-            .insert(group_id.clone())
-        {
-            return;
-        }
-
-        let services = self.clone();
-        let retry_key = group_id.clone();
-        let task = self.delivery_tasks.spawn(async move {
-            // 500ms initial backoff, aligned with the per-child retry task
-            // (monorepo#4183): wakes are not latency-critical enough to
-            // justify bursting attempts inside the first second.
-            let mut backoff = std::time::Duration::from_millis(500);
-            let max_backoff = std::time::Duration::from_secs(5);
-            loop {
-                tokio::time::sleep(backoff).await;
-                if !services.has_delegation_group(&group_id) {
-                    break;
-                }
-                Box::pin(services.try_fire_group(&group_id)).await;
-                if !services.has_delegation_group(&group_id) {
-                    break;
-                }
-                backoff = backoff.saturating_mul(2).min(max_backoff);
-            }
-            services
-                .completion_group_delivery_retries
-                .lock()
-                .expect("completion group delivery retries poisoned")
-                .remove(&group_id);
-        });
-        if task.is_none() {
-            self.completion_group_delivery_retries
-                .lock()
-                .unwrap()
-                .remove(&retry_key);
-        }
-    }
-
     /// Wake every parent whose watch matches `child_id`, then drop that watch:
     /// every ungrouped watch is deliver-once-and-retire. `group_id` = Some
     /// watches defer to the AS-4 delegation-group fan-in and are left
@@ -10201,12 +9983,13 @@ impl Services {
     /// alone, because neither `hook_waiting` nor `pr_monitor_waiting`
     /// (monorepo#1483) nor agent-waiting (not in the snapshot at all) may
     /// block the parent-side seal.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) async fn deliver_completion_to_watches(
         &self,
         child_id: &AgentId,
         event: &Event,
     ) -> CompletionIdleClassification {
-        self.deliver_completion_to_watches_inner(child_id, event, true, true, None, None)
+        self.deliver_completion_to_watches_inner(child_id, event, true, true, None, None, false)
             .await
     }
 
@@ -10222,11 +10005,12 @@ impl Services {
         child_id: &AgentId,
         event: &Event,
     ) -> CompletionIdleClassification {
-        self.deliver_completion_to_watches_inner(child_id, event, true, false, None, None)
+        self.deliver_completion_to_watches_inner(child_id, event, true, false, None, None, false)
             .await
     }
 
-    async fn deliver_completion_to_watches_inner(
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn deliver_completion_to_watches_inner(
         &self,
         child_id: &AgentId,
         event: &Event,
@@ -10234,6 +10018,7 @@ impl Services {
         clear_advisory_markers: bool,
         watch_ids: Option<&HashSet<String>>,
         synthetic_provenance: Option<InterimIdleProvenance>,
+        from_job: bool,
     ) -> CompletionIdleClassification {
         // Queue- and busy-aware completion: an `agent:idle` for a child whose
         // pending message queue still holds ready-to-send entries, OR whose
@@ -10665,6 +10450,7 @@ impl Services {
         // failure below so the returned classification tells the per-child
         // retry task whether this pass genuinely needs another attempt.
         let mut ungrouped_delivery_failed = false;
+        let mut claim_contended = false;
         for watch in watches {
             let parent_ws = watch.parent_workspace_id.clone();
             // intent-hq/monorepo#3906: "Child agent" only when this watcher
@@ -10713,6 +10499,7 @@ impl Services {
                             true,
                             child_of_recipient,
                             &mut ungrouped_delivery_failed,
+                            from_job,
                         )
                         .await;
                     }
@@ -10853,7 +10640,12 @@ impl Services {
                         );
                     }
                 }
-                self.try_fire_group(&gid).await;
+                if from_job {
+                    self.enqueue_completion_group_job(&gid, std::time::Duration::ZERO, false)
+                        .await;
+                } else {
+                    self.try_fire_group(&gid).await;
+                }
                 continue;
             }
             // Interim idle (queue-/busy-/hook-/pr-monitor-/agent-waiting
@@ -10908,6 +10700,7 @@ impl Services {
                         false,
                         child_of_recipient,
                         &mut ungrouped_delivery_failed,
+                        from_job,
                     )
                     .await;
                     continue;
@@ -11002,22 +10795,25 @@ impl Services {
                 // Shared with the wake send, whose durable write guards it.
                 Ok(Some(claim)) => Arc::new(claim),
                 Ok(None) => {
-                    // Another pass or holder delivers, or crashed: retry
-                    // until it retired the watch (the retry then finds it
+                    // Another pass or holder delivers, or crashed: defer
+                    // until it retired the watch (the next run then finds it
                     // gone, the delivery marker or the stable wake id) or
                     // its claim lapsed.
                     tracing::info!(
                         child = %child_id.0,
                         parent = %watch.parent_agent_id.0,
                         watch = %watch.id,
-                        "terminal delivery claimed by another pass or holder; retry scheduled"
+                        "terminal delivery claimed by another pass or holder; retry deferred"
                     );
-                    ungrouped_delivery_failed = true;
-                    self.schedule_completion_delivery_retry(
-                        child_id.clone(),
-                        event.clone(),
-                        watch_ids,
-                    );
+                    claim_contended = true;
+                    if !from_job {
+                        self.enqueue_completion_child_live_job(
+                            child_id,
+                            std::time::Duration::from_secs(1),
+                            event,
+                        )
+                        .await;
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -11028,11 +10824,14 @@ impl Services {
                         "could not claim the watch for terminal delivery; retry scheduled"
                     );
                     ungrouped_delivery_failed = true;
-                    self.schedule_completion_delivery_retry(
-                        child_id.clone(),
-                        event.clone(),
-                        watch_ids,
-                    );
+                    if !from_job {
+                        self.enqueue_completion_child_live_job(
+                            child_id,
+                            std::time::Duration::from_secs(1),
+                            event,
+                        )
+                        .await;
+                    }
                     continue;
                 }
             };
@@ -11066,7 +10865,14 @@ impl Services {
                 );
                 self.release_delivery_claim(claim).await;
                 ungrouped_delivery_failed = true;
-                self.schedule_completion_delivery_retry(child_id.clone(), event.clone(), watch_ids);
+                if !from_job {
+                    self.enqueue_completion_child_live_job(
+                        child_id,
+                        std::time::Duration::from_secs(1),
+                        event,
+                    )
+                    .await;
+                }
                 continue;
             }
             let mut metadata = build_event_notification_metadata(&[event]);
@@ -11215,11 +11021,14 @@ impl Services {
                 }
                 self.release_delivery_claim(claim).await;
                 ungrouped_delivery_failed = true;
-                self.schedule_completion_delivery_retry(
-                    child_id.clone(),
-                    retry_event.clone(),
-                    watch_ids,
-                );
+                if !from_job {
+                    self.enqueue_completion_child_live_job(
+                        child_id,
+                        std::time::Duration::from_secs(1),
+                        &retry_event,
+                    )
+                    .await;
+                }
                 continue;
             }
             let delivered_at = now_iso();
@@ -11245,7 +11054,14 @@ impl Services {
                 );
                 self.release_delivery_claim(claim).await;
                 ungrouped_delivery_failed = true;
-                self.schedule_completion_delivery_retry(child_id.clone(), retry_event, watch_ids);
+                if !from_job {
+                    self.enqueue_completion_child_live_job(
+                        child_id,
+                        std::time::Duration::from_secs(1),
+                        &retry_event,
+                    )
+                    .await;
+                }
                 continue;
             }
             // Retirement deleted the claim's lease row with the watch:
@@ -11304,7 +11120,13 @@ impl Services {
         // slot release observes marker + empty queue + not busy and
         // synthesizes the real completion.
         if pending_script_wake {
-            self.schedule_pending_completion_retry(child_id);
+            if !from_job {
+                self.enqueue_completion_child_pending_job(
+                    child_id,
+                    std::time::Duration::from_millis(500),
+                )
+                .await;
+            }
         } else if seal_interim && !self.has_ready_to_send(child_id) {
             Box::pin(self.redeliver_completion_after_queue_mutation(child_id)).await;
         }
@@ -11333,6 +11155,8 @@ impl Services {
             hook_waiting,
             pr_monitor_waiting,
             ungrouped_delivery_failed,
+            claim_contended,
+            pending_script_wake,
         }
     }
 
@@ -11389,6 +11213,7 @@ impl Services {
         grouped: bool,
         child_of_recipient: bool,
         ungrouped_delivery_failed: &mut bool,
+        from_job: bool,
     ) -> bool {
         // Ask-only watches wait strictly for terminal settlement: no
         // advisory, and no period marker read or written on their behalf.
@@ -11553,7 +11378,14 @@ impl Services {
             );
             if !grouped {
                 *ungrouped_delivery_failed = true;
-                self.schedule_completion_delivery_retry(child_id.clone(), event.clone(), None);
+                if !from_job {
+                    self.enqueue_completion_child_live_job(
+                        child_id,
+                        std::time::Duration::from_secs(1),
+                        event,
+                    )
+                    .await;
+                }
             }
             return false;
         }
@@ -11603,8 +11435,16 @@ impl Services {
     /// complete persisted group remains restart-recoverable until the stable-id
     /// wake is durable and group/watch settlement commits atomically.
     pub(crate) async fn try_fire_group(&self, group_id: &str) {
+        let _ = self.try_fire_group_inner(group_id, false).await;
+    }
+
+    pub(crate) async fn try_fire_group_inner(
+        &self,
+        group_id: &str,
+        from_job: bool,
+    ) -> completion_jobs::GroupFireOutcome {
         let Some(group) = self.take_group_if_ready(group_id) else {
-            return;
+            return completion_jobs::GroupFireOutcome::NotReady;
         };
         // The delivery claim (a lease on the group) orders processes, as
         // for an ungrouped watch; kept until the group settles, which
@@ -11625,11 +11465,18 @@ impl Services {
                 tracing::info!(
                     parent = %group.parent_agent_id.0,
                     group = %group_id,
-                    "aggregated wake claimed by another holder; retry scheduled"
+                    "aggregated wake claimed by another holder; retry deferred"
                 );
                 self.release_group_delivery(group_id);
-                self.schedule_completion_group_delivery_retry(group_id.to_string());
-                return;
+                if !from_job {
+                    self.enqueue_completion_group_job(
+                        group_id,
+                        std::time::Duration::from_secs(1),
+                        false,
+                    )
+                    .await;
+                }
+                return completion_jobs::GroupFireOutcome::ClaimContended;
             }
             Err(e) => {
                 tracing::warn!(
@@ -11639,8 +11486,17 @@ impl Services {
                     "could not claim the group for its aggregated wake; retry scheduled"
                 );
                 self.release_group_delivery(group_id);
-                self.schedule_completion_group_delivery_retry(group_id.to_string());
-                return;
+                if !from_job {
+                    self.enqueue_completion_group_job(
+                        group_id,
+                        std::time::Duration::from_secs(1),
+                        false,
+                    )
+                    .await;
+                }
+                return completion_jobs::GroupFireOutcome::Failed(format!(
+                    "could not claim group {group_id}: {e}"
+                ));
             }
         };
         let workspace_id = &group.workspace_id;
@@ -11697,8 +11553,17 @@ impl Services {
             );
             self.release_delivery_claim(claim).await;
             self.release_group_delivery(group_id);
-            self.schedule_completion_group_delivery_retry(group_id.to_string());
-            return;
+            if !from_job {
+                self.enqueue_completion_group_job(
+                    group_id,
+                    std::time::Duration::from_secs(1),
+                    false,
+                )
+                .await;
+            }
+            return completion_jobs::GroupFireOutcome::Failed(format!(
+                "delivery claim lost before aggregated wake for group {group_id}"
+            ));
         }
         // Debounce combine, grouped mirror of the ungrouped retract in
         // `deliver_completion_to_watches`: a report parked while the child's
@@ -11772,7 +11637,7 @@ impl Services {
                 }
                 self.release_delivery_claim(claim).await;
                 self.release_group_delivery(group_id);
-                return;
+                return completion_jobs::GroupFireOutcome::DroppedGoneParent;
             }
             tracing::warn!(
                 error = %e,
@@ -11794,8 +11659,17 @@ impl Services {
             }
             self.release_delivery_claim(claim).await;
             self.release_group_delivery(group_id);
-            self.schedule_completion_group_delivery_retry(group_id.to_string());
-            return;
+            if !from_job {
+                self.enqueue_completion_group_job(
+                    group_id,
+                    std::time::Duration::from_secs(1),
+                    false,
+                )
+                .await;
+            }
+            return completion_jobs::GroupFireOutcome::Failed(format!(
+                "failed to deliver aggregated wake for group {group_id}: {e}"
+            ));
         }
         // The settlement runs on the group persistence lane, which shares
         // the claim until it acked.
@@ -11813,8 +11687,17 @@ impl Services {
             // delivering; the retry converges on the stable wake id.
             self.release_delivery_claim(claim).await;
             self.release_group_delivery(group_id);
-            self.schedule_completion_group_delivery_retry(group_id.to_string());
-            return;
+            if !from_job {
+                self.enqueue_completion_group_job(
+                    group_id,
+                    std::time::Duration::from_secs(1),
+                    false,
+                )
+                .await;
+            }
+            return completion_jobs::GroupFireOutcome::Failed(format!(
+                "group settlement failed for group {group_id}: {e}"
+            ));
         }
         // Settlement deleted the claim's lease row with the group.
         drop(claim);
@@ -11839,6 +11722,7 @@ impl Services {
         // breaks the try_fire_group → redeliver → deliver → try_fire_group
         // async-recursion cycle this edge closes.
         Box::pin(self.redeliver_completion_after_queue_mutation(&group.parent_agent_id)).await;
+        completion_jobs::GroupFireOutcome::Settled
     }
 
     /// Deliver an internal parent wake through the runtime [`AgentManager`]
@@ -16867,17 +16751,38 @@ impl intent_store::CommittedEvents for PinHandOff {
 /// awaited under deep poll frames (`workspace.create`'s spec seed, agent
 /// delivery), and boxing here keeps every caller's await small.
 pub async fn publish_event(bus: Option<&EventBus>, event: NewEvent) {
-    let Some(bus) = bus else {
-        return;
-    };
-    if let Err(e) = boxed_await(|| bus.publish(&event)).await {
-        if bus.store().refused_by_own_fence(&e) {
-            // Expected after this process stopped serving the tenant; the
-            // bus writer and the fence's fire already logged it.
-            tracing::debug!(error = %e, "change event refused by this process's fired tenant fence");
-        } else {
-            tracing::warn!(error = %e, "failed to publish change event");
+    let _ = publish_event_returning(bus, event).await;
+}
+
+/// Publish `event` onto `bus` when wired and return the resulting [`Event`]
+/// (or a synthetic [`Event`] built from `event` when no bus is wired or the
+/// publish fails, so in-process triggers like completion delivery still fire).
+pub(crate) async fn publish_event_returning(bus: Option<&EventBus>, event: NewEvent) -> Event {
+    if let Some(bus) = bus {
+        match boxed_await(|| bus.publish(&event)).await {
+            Ok(published) => return published,
+            Err(e) => {
+                if bus.store().refused_by_own_fence(&e) {
+                    // Expected after this process stopped serving the tenant; the
+                    // bus writer and the fence's fire already logged it.
+                    tracing::debug!(error = %e, "change event refused by this process's fired tenant fence");
+                } else {
+                    tracing::warn!(error = %e, "failed to publish change event");
+                }
+            }
         }
+    }
+    Event {
+        id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: event.workspace_id,
+        timestamp: event.timestamp,
+        event_type: event.event_type,
+        actor: event.actor,
+        session_id: event.session_id,
+        correlation_id: event.correlation_id,
+        parent_event_id: event.parent_event_id,
+        metadata: event.metadata,
+        data: event.data,
     }
 }
 
@@ -17707,12 +17612,16 @@ pub(crate) struct CompletionIdleClassification {
     /// parent-side `after_all` seal either.
     pub(crate) pr_monitor_waiting: bool,
     /// intent-hq/intent#3728: at least one ungrouped watch's terminal wake
-    /// (or its retirement) FAILED during this pass, so the per-child retry
-    /// task must keep polling. When `false`, any watches the pass left armed
-    /// were left armed on purpose (interim deferral, dedup suppression) and
-    /// the normal event paths own their settlement — the retry task stops
-    /// instead of re-running the pass every backoff tick until retirement.
+    /// (or its retirement) FAILED during this pass, so the completion job
+    /// should retry with backoff.
     pub(crate) ungrouped_delivery_failed: bool,
+    /// At least one ungrouped watch's delivery claim was held by another
+    /// pass or process (`claim_completion_watch` returned `Ok(None)`), so the
+    /// completion job should defer with `After(1 s)`.
+    pub(crate) claim_contended: bool,
+    /// The child has an undelivered `PendingScriptWake`, so the completion job
+    /// should defer with `After(backoff)` (0.5 s doubling to 5 s).
+    pub(crate) pending_script_wake: bool,
 }
 
 /// STAB-129: the group members whose recorded terminal event was
@@ -19919,24 +19828,17 @@ impl Services {
             // agent ahead of `workspace:deleted`. Best-effort: emits when the
             // bus is wired; a `None` bus (read-only wiring) is a quiet no-op.
             for session in &sessions {
-                publish_event(
-                    bus.as_ref(),
-                    NewEvent {
-                        workspace_id: id.clone(),
-                        timestamp: now_iso(),
-                        event_type: AGENT_DELETED.to_string(),
-                        actor: system_actor(),
-                        session_id: Some(session.id.0.clone()),
-                        correlation_id: None,
-                        parent_event_id: None,
-                        metadata: None,
-                        data: serde_json::json!({
+                services
+                    .publish_agent_mutation_event(
+                        &id,
+                        &session.id,
+                        AGENT_DELETED,
+                        serde_json::json!({
                             "agentId": session.id.0,
                             "agentName": session.name,
                         }),
-                    },
-                )
-                .await;
+                    )
+                    .await;
             }
             // Deterministic cross-workspace consumption (monorepo#463): the
             // publishes above are best-effort (`None` bus, logged-and-skipped
