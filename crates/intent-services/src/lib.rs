@@ -21594,6 +21594,26 @@ impl WorkspaceApi for Services {
         Box::pin(self.agent_skill_list(workspace_id, agent_id))
     }
 
+    fn skill_read(
+        &self,
+        workspace_id: WorkspaceId,
+        name: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_member(&workspace_id).await?;
+            let ws = self.store.get_workspace(&workspace_id).await?;
+            let workspace_path = crate::git_ops::worktree_path(&ws).unwrap_or_default();
+            let (skills, changed) =
+                skills::check_skills_changed(&workspace_path.to_string_lossy()).await;
+            if changed {
+                publish_event(self.event_bus.as_ref(), skills_changed_event(&workspace_id)).await;
+            }
+            tokio::task::spawn_blocking(move || skills::read_listed_skill(&skills, &name))
+                .await
+                .map_err(|e| Error::Internal(format!("skill.read task failed: {e}")))?
+        })
+    }
+
     fn specialist_create(
         &self,
         id: String,

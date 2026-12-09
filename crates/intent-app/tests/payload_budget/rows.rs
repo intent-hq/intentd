@@ -1915,6 +1915,15 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
             ],
         ),
         fixed(
+            "skill.read",
+            "One listed skill's SKILL.md, capped at 256 KiB.",
+            vec![v(
+                "default",
+                json!({ "workspaceId": ws, "name": "plugin-000:skill-0" }),
+                Fixed("/content"),
+            )],
+        ),
+        fixed(
             "sourceControl.authStatus",
             "Local credential status flags.",
             vec![

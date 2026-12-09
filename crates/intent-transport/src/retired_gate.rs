@@ -464,6 +464,7 @@ pub(crate) const RETIRED_UNGATED_METHODS: &[&str] = &[
     "settings.get",
     "settings.list",
     "skill.list",
+    "skill.read",
     "sourceControl.authStatus",
     "sourceControl.cancelAuth",
     "sourceControl.checkout.branches",

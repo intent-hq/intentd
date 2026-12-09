@@ -447,6 +447,7 @@ settings.list guest=refused member=refused chat=none
 settings.reset guest=refused member=refused chat=none
 settings.update guest=refused member=refused chat=none
 skill.list guest=allowed member=allowed chat=none
+skill.read guest=allowed member=allowed chat=none
 sourceControl.authStatus guest=refused member=refused chat=none
 sourceControl.cancelAuth guest=refused member=refused chat=none
 sourceControl.checkout.branches guest=allowed member=allowed chat=none

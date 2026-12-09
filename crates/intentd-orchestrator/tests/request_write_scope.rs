@@ -1939,6 +1939,10 @@ const READ_ONLY_UNRUN: &[(&str, &str)] = &[
     ("sentry.listProjects", "needs a Sentry connection"),
     ("sentry.searchIssues", "needs a Sentry connection"),
     (
+        "skill.read",
+        "needs a listed skill; the seeded workspace has none",
+    ),
+    (
         "sourceControl.gitlab.childGit.get",
         "refused to the test caller (not diagnosed)",
     ),

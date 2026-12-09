@@ -7206,6 +7206,16 @@ async fn skill_methods(
                 Err(e) => Err(domain_to_rpc(e)),
             }
         }
+        "skill.read" => {
+            let ws_id = require_workspace_id(params)?;
+            let name = require_str_param(params, "name")?;
+            match api.skill_read(ws_id, name).await {
+                Ok(v) => Ok(v),
+                Err(Error::InvalidParams(m)) => Err(invalid_params(m)),
+                Err(Error::NotFound(m)) => Err(not_found(m)),
+                Err(e) => Err(domain_to_rpc(e)),
+            }
+        }
         _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
     }
 }

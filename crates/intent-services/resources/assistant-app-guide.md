@@ -426,9 +426,11 @@ Check the provider's official setup instructions before choosing a URL or local 
 
 A failed local server start or restart reports `error` with `lastError`. Fix its configuration and retry; the failure remains visible until the server is stopped or another start replaces it.
 
+**Skills in the sidebar.** The workspace sidebar's **Skills** section lists the project's skills first, then two collapsed groups: **Global** (skills the user installed in their home folder) and **Provider** (skills a provider syncs in, such as Claude account skills, plus the skills Intent ships). Clicking a skill opens it. Skills outside the project open read-only; to change one, edit its file in its own folder. Older versions show one flat list and cannot open skills outside the project.
+
 **Skills that need an MCP server.** New agents don't see a skill that names tools from an MCP server that isn't enabled here. They also don't see a skill whose `compatibility` field names other agent products but not Intent or the agent's provider. For Claude Code and Codex, servers set up in the provider's own config also count; for other providers, only Intent's settings do. To bring such a skill back, add or enable its server in **Connections → MCP servers**; the next new agent sees it. Existing agents keep the skills they started with. Long skill lists are shortened: descriptions are trimmed, and the last skills appear by name only. Assistant chat has no project folder, so it gets the user's global skills (`~/.agents/skills`, `~/.claude/skills`, `~/.intent/skills`), plugin skills and the built-in ones; older versions may differ.
 
-<!-- Sources: packages/intentd/crates/intent-services/src/skills.rs; packages/intentd/crates/intent-services/src/harness/v3_10.rs. -->
+<!-- Sources: packages/intentd/crates/intent-services/src/skills.rs; packages/intentd/crates/intent-services/src/harness/v3_10.rs; packages/cloudlands-fe/src/lib/components/workspace/sidebar/SkillsSection.svelte. -->
 
 <!-- Sources: packages/intentd/crates/intent-services/src/plugins.rs; packages/intentd/crates/intent-services/src/plugins/ops.rs; packages/cloudlands-fe/src/lib/components/settings/{PluginsSettings.svelte,plugins/PluginList.svelte}. -->
 
