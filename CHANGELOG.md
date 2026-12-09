@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.386] - 2026-12-09
+
+### 🐛 Bug Fixes
+
+- *(agents)* A stuck local runner's refusal no longer quotes its old log ([#4254](https://github.com/intent-hq/intentd/pull/4254))
+
+
 ## [0.11.385] - 2026-12-09
 
 ### 🚀 Features
