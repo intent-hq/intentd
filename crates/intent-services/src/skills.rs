@@ -484,8 +484,6 @@ fn record_scan(cache_key: &str) {
         .or_default() += 1;
 }
 
-/// Test-only: how many cached-discovery scans have run for a workspace.
-#[cfg(test)]
 /// Largest SKILL.md `skill.read` returns, under the reply payload budget.
 pub(crate) const MAX_READ_BYTES: u64 = 256 * 1024;
 
@@ -523,6 +521,8 @@ pub(crate) fn read_listed_skill(
     }))
 }
 
+/// Test-only: how many cached-discovery scans have run for a workspace.
+#[cfg(test)]
 pub(crate) fn scan_count(workspace_path: &Path) -> usize {
     let key = normalize_workspace_path(&workspace_path.to_string_lossy());
     SCAN_COUNTS
