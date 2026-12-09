@@ -219,7 +219,10 @@ fn the_shared_jobs_are_upkeep_and_orchestration_work() {
         intent_services::jobs::JobPlacement::RuntimeHost
     );
     assert_eq!(specs[11].retry_base, std::time::Duration::from_secs(1));
-    assert!(specs[12].keyed, "one agent.resume row per interrupted agent");
+    assert!(
+        specs[12].keyed,
+        "one agent.resume row per interrupted agent"
+    );
     assert_eq!(specs[12].class, intent_services::jobs::JobClass::Agent);
     assert_eq!(
         specs[12].placement,

@@ -1838,7 +1838,7 @@ pub struct Services {
     node_restart_drain_parked: ProcessLocal<Arc<Mutex<HashSet<AgentId>>>>,
     #[cfg(test)]
     interrupted_list_park: Option<Arc<runtime_config::SupervisePark>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     interrupted_resume_park: Option<Arc<CompletionClassifyPark>>,
     #[cfg(test)]
     workspace_delete_test_gate: tests::workspace_delete::DeleteGate,
@@ -2628,7 +2628,7 @@ impl Services {
             ),
             #[cfg(test)]
             interrupted_list_park: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             interrupted_resume_park: None,
             #[cfg(test)]
             workspace_delete_test_gate: tests::workspace_delete::DeleteGate::default(),
@@ -34852,11 +34852,28 @@ impl WorkspaceApi for Services {
             // pending-row read: if a job claims and finishes during the await,
             // either the re-read excludes it or `reserved` hides it, so a
             // successfully resumed candidate is never exposed as manual work.
-            let reserved = self
+            let mut reserved = self
                 .store
                 .job_rows_exist(crate::agent_resume_job::AGENT_RESUME_JOB, &keys)
                 .await?;
             let mut rows = self.store.list_interrupted_agents().await?;
+            // Close the concurrent-seeding window: if a new `(interrupted_agent,
+            // agent.resume)` pair landed between the initial read and the
+            // re-read (e.g., on a replica during an owner takeover), check those
+            // newly appeared keys as well.
+            let initial_set: HashSet<&str> = keys.iter().copied().collect();
+            let extra_keys: Vec<&str> = rows
+                .iter()
+                .map(|ia| ia.agent_id.0.as_str())
+                .filter(|id| !initial_set.contains(id))
+                .collect();
+            if !extra_keys.is_empty() {
+                reserved.extend(
+                    self.store
+                        .job_rows_exist(crate::agent_resume_job::AGENT_RESUME_JOB, &extra_keys)
+                        .await?,
+                );
+            }
             #[cfg(test)]
             if let Some(park) = &self.interrupted_list_park {
                 park.pause().await;

@@ -24679,7 +24679,7 @@ impl Services {
         // `TurnOptions::prepend_content`; the store-only fallback (no manager
         // attached) keeps the plain trait call — it drives no outbound
         // prompt, so there is no context to repair.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(park) = &self.interrupted_resume_park {
             park.pause().await;
         }

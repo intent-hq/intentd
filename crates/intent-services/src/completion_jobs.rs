@@ -584,6 +584,7 @@ impl Services {
             .expect("startup completion recovery poisoned")
             .take()
         else {
+            self.release_startup_completion_gate();
             return;
         };
         let groups_count = recovery.groups.len();

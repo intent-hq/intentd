@@ -981,12 +981,12 @@ impl crate::SqliteStore {
             "SELECT EXISTS( \
                SELECT 1 FROM job \
                WHERE state = 'scheduled' \
-                 AND ( \
-                   (kind = ?1 AND payload IS NOT NULL AND json_valid(payload) \
-                    AND json_extract(payload, '$.origin') = 'recovery') \
-                   OR (kind = ?2 AND payload IS NOT NULL AND json_valid(payload) \
-                       AND json_extract(payload, '$.origin') = 'recovery') \
-                 ) \
+                 AND kind IN (?1, ?2) \
+                 AND CASE \
+                   WHEN payload IS NOT NULL AND json_valid(payload) \
+                     THEN json_extract(payload, '$.origin') = 'recovery' \
+                   ELSE 0 \
+                 END \
              )",
         )
         .bind(crate::completion_watch_repo::COMPLETION_CHILD_JOB_KIND)

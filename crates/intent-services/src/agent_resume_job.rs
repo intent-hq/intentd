@@ -17,15 +17,18 @@
 //!   `origin = "recovery"` is still scheduled (or while the test completion
 //!   gate is held).
 //! - **Drain safety:** The claimed resume runs inside
-//!   `settings_tasks.spawn_draining` with inherited lease write guards so a
-//!   shutdown never cancels an admitted resume.
+//!   `settings_tasks.spawn_draining` so a shutdown never cancels an admitted
+//!   resume or strands its durable claim (the tenant lease + atomic
+//!   `set_interrupted_resolution` CAS protect the claim and rollback even if
+//!   the job runner releases its job lease on graceful shutdown).
 //! - **Failure handling:** A normal resume failure or unattended hold deletes
 //!   the `agent.resume` row *before* emitting `agent:updated`
 //!   (`startupRecoveryFailed: true`) so clients immediately see the agent in
-//!   `agent.listInterrupted`, and returns `JobNext::Done` (no automatic retry).
-//!   A lease loss (`LeaseLost` / `TenantFenced` / fired fence) returns `Err`
-//!   without deleting the row or emitting `startupRecoveryFailed`, leaving the
-//!   row for the new owner to take over and resume exactly once.
+//!   `agent.listInterrupted`, and returns `JobNext::Period` (one-shot done; no
+//!   automatic retry). A lease/ownership loss (`LeaseLost` / `TenantClosed` /
+//!   `NotOwner` / fired fence) or graceful shutdown returns `Err` without
+//!   deleting the row or emitting `startupRecoveryFailed`, leaving the row for
+//!   the new owner to take over and resume exactly once.
 
 use std::time::Duration;
 
@@ -55,6 +58,12 @@ const TEST_GATE_DEFER_DELAY: Duration = Duration::from_millis(50);
 
 /// Keyed `JobPlacement::RuntimeHost` handler for [`AGENT_RESUME_JOB`].
 pub struct AgentResumeJob;
+
+/// Outcome of one admitted `agent.resume` attempt inside `spawn_draining`.
+pub(crate) enum AgentResumeOutcome {
+    Resumed,
+    FailedLeavePending,
+}
 
 impl JobHandler for AgentResumeJob {
     fn spec(&self) -> JobSpec {
@@ -198,31 +207,84 @@ impl Services {
         }
         let agent_id = AgentId::from(ctx.run().key.clone());
         let this = self.clone();
-        // Run the claimed resume inside `settings_tasks.spawn_draining` with
-        // inherited lease write guards so a stop never cancels an admitted
-        // resume (and its durable claim is never stranded).
-        let Some(handle) =
-            self.settings_tasks
-                .spawn_draining(intent_store::inherit_lease_write_guards(async move {
-                    this.execute_agent_resume_candidate(&agent_id, &fence).await
-                }))
-        else {
+        // Run the claimed resume inside `settings_tasks.spawn_draining` so a
+        // stop never cancels an admitted resume (its durable claim and rollback
+        // stay protected by the tenant lease and atomic `set_interrupted_resolution`
+        // CAS even if the job runner releases its job lease during graceful
+        // shutdown). Only the `delete_keyed_job` write on normal failure
+        // inherits the job-lease write guard.
+        let Some(handle) = self.settings_tasks.spawn_draining(async move {
+            this.execute_agent_resume_candidate(&agent_id, &fence).await
+        }) else {
             // Shutdown already closed admission; keep the row scheduled for
             // the next owner.
             return Ok(JobNext::After(AGENT_RESUME_DEFER_DELAY));
         };
-        handle
+        let outcome = handle
             .await
-            .map_err(|e| Error::Internal(format!("agent.resume task failed to join: {e}")))?
+            .map_err(|e| Error::Internal(format!("agent.resume task failed to join: {e}")))??;
+        if let AgentResumeOutcome::FailedLeavePending = outcome {
+            // Delete the `agent.resume` row under the active job-lease write
+            // guard BEFORE publishing `startupRecoveryFailed: true` so any
+            // client immediately calling `agent.listInterrupted` sees the
+            // pending row, while a fenced holder cannot delete the row or
+            // publish a spurious failure event.
+            match self
+                .store
+                .delete_keyed_job(AGENT_RESUME_JOB, ctx.run().key.as_str())
+                .await
+            {
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e,
+                        Error::LeaseLost(_) | Error::TenantClosed(_) | Error::NotOwner(_)
+                    ) =>
+                {
+                    return Err(e);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        agent_id = %ctx.run().key,
+                        error = %e,
+                        "startup recovery failed to delete agent.resume row before notify"
+                    );
+                }
+            }
+            let agent_id = AgentId::from(ctx.run().key.clone());
+            // Use the durable pending row's workspace, never a caller-supplied
+            // envelope. A concurrent manual winner may already have removed it.
+            match self.store.get_interrupted_agent(&agent_id).await {
+                Ok(Some(pending)) => {
+                    self.publish_agent_mutation_event(
+                        &pending.workspace_id,
+                        &agent_id,
+                        AGENT_UPDATED,
+                        json!({"agentId": agent_id, "startupRecoveryFailed": true}),
+                    )
+                    .await;
+                }
+                Ok(None) => {}
+                Err(lookup_err) => {
+                    tracing::warn!(
+                        %agent_id,
+                        error = %lookup_err,
+                        "startup recovery failure notification lookup failed"
+                    );
+                }
+            }
+        }
+        Ok(JobNext::Period)
     }
 
-    /// Resume one `agent.resume` candidate, then expose and notify normal
-    /// failures while preserving the job row on lease loss.
+    /// Resume one `agent.resume` candidate, distinguishing normal failures
+    /// (left pending for manual recovery) from lease/ownership loss or
+    /// graceful shutdown (row kept for takeover).
     pub(crate) async fn execute_agent_resume_candidate(
         &self,
         agent_id: &AgentId,
         fence: &LeaseFence,
-    ) -> Result<JobNext> {
+    ) -> Result<AgentResumeOutcome> {
         let result = match self.unattended_resume_hold(agent_id).await {
             Some(reason) => Err(Error::InvalidParams(format!(
                 "left pending for manual resume: {reason}"
@@ -232,66 +294,40 @@ impl Services {
         match result {
             Ok(()) => {
                 tracing::info!(%agent_id, "resume-on-start: resumed agent");
-                Ok(JobNext::Period)
+                Ok(AgentResumeOutcome::Resumed)
             }
             Err(error)
-                if matches!(error, Error::LeaseLost(_) | Error::TenantClosed(_))
-                    || fence.is_fired() =>
+                if matches!(
+                    error,
+                    Error::LeaseLost(_) | Error::TenantClosed(_) | Error::NotOwner(_)
+                ) || fence.is_fired()
+                    || self.is_settings_shutting_down() =>
             {
                 tracing::info!(
                     %agent_id,
                     %error,
-                    "resume-on-start: lease lost during resume; leaving row for takeover"
+                    "resume-on-start: lease lost or shutting down during resume; leaving row for takeover"
                 );
                 Err(error)
             }
             Err(error) => {
                 tracing::warn!(%agent_id, %error, "resume-on-start: failed to resume agent");
-                // Delete the `agent.resume` row BEFORE publishing
-                // `startupRecoveryFailed: true` so any client immediately
-                // calling `agent.listInterrupted` sees the pending row.
-                match self
-                    .store
-                    .delete_keyed_job(AGENT_RESUME_JOB, &agent_id.0)
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(e) if matches!(e, Error::LeaseLost(_) | Error::TenantClosed(_)) => {
-                        return Err(e);
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            %agent_id,
-                            error = %e,
-                            "startup recovery failed to delete agent.resume row before notify"
-                        );
-                    }
-                }
-                // Use the durable pending row's workspace, never a
-                // caller-supplied envelope. A concurrent manual winner may
-                // already have removed it.
-                match self.store.get_interrupted_agent(agent_id).await {
-                    Ok(Some(pending)) => {
-                        self.publish_agent_mutation_event(
-                            &pending.workspace_id,
-                            agent_id,
-                            AGENT_UPDATED,
-                            json!({"agentId": agent_id, "startupRecoveryFailed": true}),
-                        )
-                        .await;
-                    }
-                    Ok(None) => {}
-                    Err(lookup_err) => {
-                        tracing::warn!(
-                            %agent_id,
-                            error = %lookup_err,
-                            "startup recovery failure notification lookup failed"
-                        );
-                    }
-                }
-                Ok(JobNext::Period)
+                Ok(AgentResumeOutcome::FailedLeavePending)
             }
         }
+    }
+
+    /// Test helper: attach a pause point inside `resume_interrupted_agent`
+    /// right after `set_interrupted_resolution("resumed")` commits and before
+    /// continuation delivery.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn with_interrupted_resume_park_for_test(
+        mut self,
+        park: std::sync::Arc<crate::CompletionClassifyPark>,
+    ) -> Self {
+        self.interrupted_resume_park = Some(park);
+        self
     }
 
     /// Test helper: spawn a fast in-process job runner wired with

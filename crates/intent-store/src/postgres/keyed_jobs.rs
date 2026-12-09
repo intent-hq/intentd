@@ -490,12 +490,12 @@ impl PgStore {
             "SELECT EXISTS( \
                SELECT 1 FROM job \
                WHERE tenant_id = $1 AND state = 'scheduled' \
-                 AND ( \
-                   (kind = $2 AND payload IS NOT NULL AND pg_input_is_valid(payload, 'jsonb') \
-                    AND payload::jsonb->>'origin' = 'recovery') \
-                   OR (kind = $3 AND payload IS NOT NULL AND pg_input_is_valid(payload, 'jsonb') \
-                       AND payload::jsonb->>'origin' = 'recovery') \
-                 ) \
+                 AND kind IN ($2, $3) \
+                 AND CASE \
+                   WHEN payload IS NOT NULL AND pg_input_is_valid(payload, 'jsonb') \
+                     THEN payload::jsonb->>'origin' = 'recovery' \
+                   ELSE false \
+                 END \
              )",
         )
         .bind(self.tenant())

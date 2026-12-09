@@ -1424,6 +1424,19 @@ parity_test!(
             .unwrap();
         assert!(!store.has_pending_completion_recovery_jobs().await.unwrap());
 
+        // Malformed JSON payloads must be ignored without throwing a cast error.
+        store
+            .ensure_keyed_job(
+                intent_store::COMPLETION_CHILD_JOB_KIND,
+                "child-malformed",
+                Duration::ZERO,
+                None,
+                Some("{not-valid-json"),
+            )
+            .await
+            .unwrap();
+        assert!(!store.has_pending_completion_recovery_jobs().await.unwrap());
+
         // Recovery completion.child counts.
         store
             .ensure_keyed_job(

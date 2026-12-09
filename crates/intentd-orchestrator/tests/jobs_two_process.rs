@@ -1042,8 +1042,8 @@ async fn a_group_fires_once_across_a_takeover() {
 const AGENT_RESUME_PARK_ENV: &str = "INTENTD_TEST_AGENT_RESUME_JOB_PARK";
 
 /// Slice 4e: kill the owner while its seeded `agent.resume` jobs are parked;
-/// a replica runs none and hides seeded agents from `agent.listInterrupted`;
-/// the new owner takes over and processes every seeded `agent.resume` job once.
+/// a replica runs none and leaves the rows intact; the new owner takes over
+/// and processes every seeded `agent.resume` job to completion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_interrupted_agent_resumes_once_on_takeover() {
     let Some(base) = url() else { return };
@@ -1110,8 +1110,8 @@ async fn each_interrupted_agent_resumes_once_on_takeover() {
         .expect("check seeded agent.resume rows");
     assert_eq!(seeded.len(), 2, "both interrupted agents have job rows");
 
-    // Replica starts, runs NO `agent.resume` job, and hides the seeded agents
-    // in `agent.listInterrupted` (reading reservations from the `job` table).
+    // Replica starts, runs NO `agent.resume` job, and leaves the seeded rows
+    // intact in the `job` table.
     let mut replica = Orch::start(&url, dir.path(), "orch-r", &[(REPLICA_ENV, "1")]);
     logs.0.push(replica.log.clone());
     replica.logged("serving as a replica").await;
@@ -1149,7 +1149,7 @@ async fn each_interrupted_agent_resumes_once_on_takeover() {
     b.logged("serving the tenant").await;
 
     // Both `agent.resume` rows are processed to completion by B (removed from
-    // `job` table), and each agent is attempted once.
+    // `job` table).
     tokio::time::timeout(wait(), async {
         loop {
             let remaining = store

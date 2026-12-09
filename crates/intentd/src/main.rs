@@ -3442,10 +3442,10 @@ async fn cmd_serve_owned(
             services.prewarm_repository_metadata().await;
         })
     };
+    #[cfg(unix)]
     let startup_recovery = {
         let services = services.clone();
         let dispatch = bootstrap.dispatch.clone();
-        #[cfg(unix)]
         let resume_gate_enabled = resume_on_start && orchestration.allowed();
         intent_core::spawn_daemon(async move {
             let mut stopping = startup_stopping;
@@ -3454,7 +3454,6 @@ async fn cmd_serve_owned(
                 _ = stopping.wait_for(|stop| *stop) => return,
                 () = dispatch.retired() => {},
             }
-            #[cfg(unix)]
             if let Some(path) = std::env::var_os("INTENTD_TEST_STARTUP_COMPLETION_GATE") {
                 use tokio::io::AsyncReadExt;
                 tokio::select! {
@@ -3467,7 +3466,6 @@ async fn cmd_serve_owned(
                 }
                 services.seed_startup_completion_jobs().await;
             }
-            #[cfg(unix)]
             if resume_gate_enabled {
                 if let Some(path) = std::env::var_os("INTENTD_TEST_STARTUP_RESUME_GATE") {
                     use tokio::io::AsyncReadExt;
@@ -3483,6 +3481,11 @@ async fn cmd_serve_owned(
                 }
             }
         })
+    };
+    #[cfg(not(unix))]
+    let startup_recovery = {
+        let _ = startup_stopping;
+        intent_core::spawn_daemon(async {})
     };
     #[cfg(all(unix, debug_assertions))]
     if let Some(path) = std::env::var_os("INTENTD_TEST_SETTINGS_RESPONSE_GATE") {
