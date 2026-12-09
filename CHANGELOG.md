@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.393] - 2026-12-09
+
+### 🐛 Bug Fixes
+
+- *(remote)* Coalesce concurrent DaemonReport refreshes ([#4265](https://github.com/intent-hq/intentd/pull/4265))
+
+
 ## [0.11.392] - 2026-12-09
 
 ### 🚀 Features
