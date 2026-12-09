@@ -144,3 +144,32 @@ async fn a_conditional_write_keeps_a_report_recorded_since() {
         .unwrap());
     assert_eq!(runner_models(&backend).await, ["gpt-9"]);
 }
+
+/// A runner that was already running and stops answering is refused
+/// without its log: its warnings date from its own start, not this failure
+/// (the intent1 re-test read a stale cgroup warning as the cause). A runner
+/// this create started still quotes its fresh log.
+#[tokio::test]
+async fn only_a_runner_this_create_started_quotes_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("serve.log"),
+        "2026-12-08T20:16:58Z WARN intentd: workload memory containment unavailable\n",
+    )
+    .unwrap();
+    let runner = crate::local_runner::LocalRunner::default();
+    let now = tokio::time::Instant::now();
+
+    let found = crate::local_runner::wait_listening(&runner, dir.path(), now, false)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!found.contains("memory containment"), "{found}");
+    assert!(found.contains("did not answer"), "{found}");
+
+    let started = crate::local_runner::wait_listening(&runner, dir.path(), now, true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(started.contains("memory containment"), "{started}");
+}

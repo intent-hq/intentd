@@ -241,11 +241,11 @@ async fn ready(
             // runner in its folder would only fight it.
             Ok(_) => {
                 runner.mark_started();
-                wait_listening(runner, dir, deadline).await?
+                wait_listening(runner, dir, deadline, false).await?
             }
             Err(_) if socket_accepts(dir) => {
                 runner.mark_started();
-                wait_listening(runner, dir, deadline).await?
+                wait_listening(runner, dir, deadline, false).await?
             }
             Err(_) => {
                 if feature.links_closed() || runner.stopping() {
@@ -269,7 +269,7 @@ async fn ready(
                     }
                     return Err(Error::Internal("this backend is shutting down".into()));
                 }
-                wait_listening(runner, dir, deadline).await?
+                wait_listening(runner, dir, deadline, true).await?
             }
         };
         pair(feature, svc, dir, &status).await
@@ -349,11 +349,14 @@ fn start_wait() -> Duration {
         .map_or(START_WAIT, Duration::from_secs)
 }
 
-/// Poll the runner's `system.status` until its listener has a port.
-async fn wait_listening(
+/// Poll the runner's `system.status` until its listener has a port. Only a
+/// runner `spawned` by this call has a log of this start to quote; one that
+/// was already running logged its warnings when it started.
+pub(crate) async fn wait_listening(
     runner: &LocalRunner,
     dir: &Path,
     deadline: tokio::time::Instant,
+    spawned: bool,
 ) -> Result<Value> {
     loop {
         if dir.join(SOCKET).exists() {
@@ -376,11 +379,18 @@ async fn wait_listening(
             if let Some(child) = crate::lock(&runner.child).as_mut() {
                 let _ = child.start_kill();
             }
-            return Err(Error::Internal(format!(
-                "the runner's intentd did not listen within {}s: {}",
-                start_wait().as_secs(),
-                log_tail(dir)
-            )));
+            return Err(Error::Internal(if spawned {
+                format!(
+                    "the runner's intentd did not listen within {}s: {}",
+                    start_wait().as_secs(),
+                    log_tail(dir)
+                )
+            } else {
+                format!(
+                    "the runner's intentd is running but did not answer within {}s",
+                    start_wait().as_secs()
+                )
+            }));
         }
         // timing-guard: poll interval while the runner starts; it reports
         // readiness only on its own socket.
