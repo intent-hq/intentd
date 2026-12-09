@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.392] - 2026-12-09
+
+### 🚀 Features
+
+- *(jobs)* Move completion delivery and startup recovery onto jobs ([#4261](https://github.com/intent-hq/intentd/pull/4261))
+
+
 ## [0.11.391] - 2026-12-09
 
 ### 🚀 Features
