@@ -85,16 +85,17 @@ fn is_false(value: &bool) -> bool {
 /// ([`GITLAB_FORGE_PROTOCOL`]); 25 adds delegated node invites
 /// ([`NODE_INVITE_PROTOCOL`]); 26 adds provider background worker forwarding
 /// ([`AGENT_WORKERS_PROTOCOL`]); 27 adds steering a remote agent's running
-/// turn ([`STEERING_PROTOCOL`]);
+/// turn ([`STEERING_PROTOCOL`]); 28 adds resending a steer whose answer was
+/// lost ([`STEER_RESEND_PROTOCOL`]);
 /// each keeps everything the one before has. Neither 6 nor the single-node
 /// 5 ever shipped, and a protocol-6 peer cannot confirm a stop, so this
-/// build speaks 7 to 27: a backend never takes a stop as confirmed by a machine
+/// build speaks 7 to 28: a backend never takes a stop as confirmed by a machine
 /// that cannot acknowledge it. The
 /// prepared enrollment-based versions 2-4 in monorepo
 /// `docs/protocol/node-link.md` are a different protocol. Within a version,
 /// later additions are optional with defaults, so peers on different builds
 /// interoperate inside their common range.
-pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 27 };
+pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 28 };
 
 /// The first protocol with reads of an agent's checkout files for
 /// `ws.file.pull`: the [`LinkFrame::CheckoutRead`] /
@@ -182,6 +183,13 @@ pub const AGENT_WORKERS_PROTOCOL: u32 = 26;
 /// whether its adapter takes a steer, so the backend never marks the agent
 /// steerable and sends no `steer`.
 pub const STEERING_PROTOCOL: u32 = 27;
+
+/// The first protocol where the machine answers a `steer` whose `requestId`
+/// it has seen with that steer's first answer, never injecting it again, so
+/// the backend may resend a steer whose answer a link drop or timeout lost.
+/// Below this version the backend sends each steer once and queues the
+/// content when no answer arrives.
+pub const STEER_RESEND_PROTOCOL: u32 = 28;
 
 /// A home frame for a `homeId` the machine does not hold, or that is not in
 /// the bound hello's `leaseHomes`.
