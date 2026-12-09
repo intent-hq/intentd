@@ -775,5 +775,5 @@ async fn wss_skill_read_returns_only_listed_skills() {
 
     let reply = read(&srv, &id, "big").await;
     assert_eq!(reply["error"]["code"], -32602, "{reply}");
-    assert!(reply["error"]["data"].is_null(), "{reply}");
+    assert_eq!(reply["error"]["data"]["code"], "invalid-params", "{reply}");
 }
