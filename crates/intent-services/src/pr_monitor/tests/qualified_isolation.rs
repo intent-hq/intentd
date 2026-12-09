@@ -54,11 +54,40 @@ async fn qualified_scheduler_slow_or_failed_gitlab_preserves_healthy_github_prog
         });
         if failure == "slow" {
             provider.entered().await;
+            let github_key = intent_store::legacy_github_pr_monitor_job_key("group", "project", 4);
+            // Wait for the first sweep's GitHub keyed job to finish and release
+            // its single-flight `pr.monitor` lease before starting the second
+            // sweep: `forge.fetches()` increments at the start of `get_pr`,
+            // while the job still holds its lease through DB persistence and
+            // lease release.
             tokio::time::timeout(
                 intentd_test_support::test_timeout(Duration::from_secs(10)),
                 async {
-                    while forge.fetches() == fetched {
-                        tokio::task::yield_now().await;
+                    loop {
+                        if forge.fetches() > fetched
+                            && service
+                                .store
+                                .job_status(crate::pr_monitor_job::PR_MONITOR_JOB, &github_key)
+                                .await
+                                .unwrap()
+                                .is_some_and(|status| !status.started || status.finished)
+                        {
+                            if let Some(lease) = service
+                                .store
+                                .acquire_job_lease(
+                                    crate::pr_monitor_job::PR_MONITOR_JOB,
+                                    &github_key,
+                                    Duration::from_secs(60),
+                                    u32::MAX,
+                                )
+                                .await
+                                .unwrap()
+                            {
+                                service.store.release_lease(lease).await.unwrap();
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 },
             )
