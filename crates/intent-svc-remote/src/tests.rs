@@ -16,7 +16,7 @@ use intent_core::agent_runtime::AgentRuntime;
 use intent_core::machines::ExecutorCredential;
 use intent_core::node_link::{
     JournalBody, JournalRecord, LaunchCommand, LaunchLabels, LinkFrame, LinkHello, LinkOutcome,
-    LinkWelcome, MachineCapabilities, StopId, StopOutcome,
+    LinkWelcome, MachineCapabilities, SteerReply, StopId, StopOutcome,
 };
 use intent_core::nodes::{NodeArch, NodeCounter, NodeOs};
 use intent_core::placement::AgentPlatform;
@@ -5283,4 +5283,60 @@ mod home_stops {
         );
         node.shutdown();
     }
+}
+
+/// A steer whose answer a link drop lost is resent with the same request id
+/// on the next link, so the machine can answer it once instead of injecting
+/// it again, and the caller gets that answer rather than a failure that
+/// would queue the content a second time.
+#[tokio::test]
+async fn a_steer_lost_to_a_link_drop_is_resent_with_its_request_id() {
+    let (mut machine, _backend, node) = exposed().await;
+    let agent = AgentId::new();
+    let runtime = node.attach(&agent, &workspace());
+    let mut first = machine.accept().await;
+    first.replay_complete(0).await;
+    bound(&node).await;
+
+    let steer = {
+        let runtime = runtime.clone();
+        tokio::spawn(async move { runtime.steer("s", text_prompt("also this")).await })
+    };
+    let sent = first
+        .expect(|frame| match frame {
+            LinkFrame::Steer(request) if request.agent_id == agent => Some(request),
+            _ => None,
+        })
+        .await;
+    // The machine took it, but the link drops before its answer.
+    first.link.close();
+
+    let mut second = machine.accept().await;
+    second.replay_complete(0).await;
+    let resent = second
+        .expect(|frame| match frame {
+            LinkFrame::Steer(request) if request.agent_id == agent => Some(request),
+            _ => None,
+        })
+        .await;
+    assert_eq!(
+        resent, sent,
+        "the same request, so the machine answers it once"
+    );
+    second
+        .link
+        .send(&LinkFrame::SteerReply(SteerReply {
+            request_id: resent.request_id,
+            injected: true,
+            error: None,
+        }))
+        .await
+        .unwrap();
+    let injected = tokio::time::timeout(wait(), steer)
+        .await
+        .expect("the steer is answered")
+        .unwrap()
+        .expect("an answered steer is no failure");
+    assert!(injected, "the caller learns the content was injected");
+    node.shutdown();
 }

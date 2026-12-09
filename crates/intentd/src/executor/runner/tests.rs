@@ -5897,3 +5897,40 @@ async fn idle_purge_notice_survives_failed_first_prompt_for_resume_and_retry() {
         .await
         .unwrap();
 }
+
+/// A steer request id is run once: a resend after a link drop waits for and
+/// gets the first answer, and the ledger forgets the oldest ids past its
+/// bound.
+#[tokio::test]
+async fn a_resent_steer_gets_the_first_answer_without_running_again() {
+    let mut ledger = SteerLedger::default();
+    let id = intent_core::node_link::LinkId::new_v4();
+    let SteerClaim::First(first) = ledger.claim(id) else {
+        panic!("a new request id runs");
+    };
+    let SteerClaim::Seen(mut resent) = ledger.claim(id) else {
+        panic!("a resent request id never runs again");
+    };
+    let answer = SteerReply {
+        request_id: id,
+        injected: true,
+        error: None,
+    };
+    let waiter = tokio::spawn(async move {
+        resent
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|reply| reply.clone())
+    });
+    first.send_replace(Some(answer.clone()));
+    assert_eq!(waiter.await.unwrap(), Some(answer));
+
+    for _ in 0..REMEMBERED_STEERS {
+        let _ = ledger.claim(intent_core::node_link::LinkId::new_v4());
+    }
+    assert!(
+        matches!(ledger.claim(id), SteerClaim::First(_)),
+        "the oldest id is forgotten past the bound"
+    );
+}

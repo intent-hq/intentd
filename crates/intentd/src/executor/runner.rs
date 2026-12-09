@@ -357,8 +357,46 @@ pub(super) struct Runner {
     inner: Arc<Inner>,
 }
 
+/// How many recent steers the machine remembers, so a backend that resends
+/// one after a link drop gets its answer instead of a second injection.
+const REMEMBERED_STEERS: usize = 128;
+
+/// Recent steers by request id: the answer, or `None` while it runs.
+#[derive(Default)]
+struct SteerLedger {
+    answers: HashMap<intent_core::node_link::LinkId, watch::Receiver<Option<SteerReply>>>,
+    order: std::collections::VecDeque<intent_core::node_link::LinkId>,
+}
+
+/// A steer request id's place in the [`SteerLedger`].
+enum SteerClaim {
+    /// First sighting: run the steer and send its answer here.
+    First(watch::Sender<Option<SteerReply>>),
+    /// Seen before: wait here for the first answer.
+    Seen(watch::Receiver<Option<SteerReply>>),
+}
+
+impl SteerLedger {
+    fn claim(&mut self, request_id: intent_core::node_link::LinkId) -> SteerClaim {
+        if let Some(answer) = self.answers.get(&request_id) {
+            return SteerClaim::Seen(answer.clone());
+        }
+        let (tx, rx) = watch::channel(None);
+        self.answers.insert(request_id, rx);
+        self.order.push_back(request_id);
+        while self.order.len() > REMEMBERED_STEERS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.answers.remove(&oldest);
+            }
+        }
+        SteerClaim::First(tx)
+    }
+}
+
 struct Inner {
     one_shot: Option<Arc<dyn MachineOneShot>>,
+    /// Recent steers (nodeProtocol 27), so a resent steer is answered once.
+    steers: Mutex<SteerLedger>,
     node_invite: Option<Arc<dyn MachineNodeInvite>>,
     home_records: Option<Arc<dyn HomeRecords>>,
     /// Running home calls, by request id, with the binding generation of
@@ -1440,6 +1478,7 @@ impl Runner {
         intent_services::checkout_transfer::PieceSource::spawn_sweeper(&pulls);
         Self {
             inner: Arc::new(Inner {
+                steers: Mutex::new(SteerLedger::default()),
                 one_shot: config.one_shot,
                 node_invite: config.node_invite,
                 one_shots: Mutex::new(HashMap::new()),
@@ -1679,11 +1718,38 @@ impl Runner {
         }
     }
 
-    /// Answer a backend's `steer` frame (nodeProtocol 27) by sending
-    /// `_session/steering` to the agent's live provider session. Nothing is
-    /// injected when the agent is not running, its adapter does not take a
-    /// steer, or no turn is running; the backend then queues the content.
+    /// Answer a backend's `steer` frame (nodeProtocol 27). A request id seen
+    /// before is answered with its first answer, waiting for it while it
+    /// runs: a backend resends a steer whose answer a link drop lost, and
+    /// the content must reach the turn once.
     pub(super) async fn steer(&self, steer: SteerRequest) -> SteerReply {
+        let request_id = steer.request_id;
+        let claim = lock(&self.inner.steers).claim(request_id);
+        let mut answer = match claim {
+            SteerClaim::First(tx) => {
+                let reply = self.steer_once(steer).await;
+                tx.send_replace(Some(reply.clone()));
+                return reply;
+            }
+            SteerClaim::Seen(answer) => answer,
+        };
+        let answered = answer
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|reply| reply.clone());
+        answered.unwrap_or_else(|| SteerReply {
+            request_id,
+            injected: false,
+            error: Some(format!("{}: the steer did not finish", codes::TURN)),
+        })
+    }
+
+    /// Send `_session/steering` to the agent's live provider session.
+    /// Nothing is injected when the agent is not running, its adapter does
+    /// not take a steer, or no turn is running; the backend then queues the
+    /// content.
+    async fn steer_once(&self, steer: SteerRequest) -> SteerReply {
         let request_id = steer.request_id;
         let refuse = |error: String| SteerReply {
             request_id,

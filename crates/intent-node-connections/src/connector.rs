@@ -505,6 +505,12 @@ pub struct Shared {
     shutdown: watch::Sender<bool>,
 }
 
+/// How many times a steer whose answer was lost is resent (nodeProtocol 27).
+const STEER_RESENDS: u32 = 2;
+
+/// How long a resent steer waits for a link to come back.
+const STEER_RELINK_GRACE: Duration = Duration::from_secs(10);
+
 impl Shared {
     /// The head's domain, when this connector has it.
     pub fn inbound(&self) -> Option<&Arc<dyn NodeInbound>> {
@@ -1535,36 +1541,64 @@ impl Shared {
     }
 
     /// Ask the machine to add `prompt` to `agent_id`'s running turn
-    /// (nodeProtocol 27) and wait at most `wait` for its answer.
+    /// (nodeProtocol 27), waiting at most `wait` for each answer.
+    ///
+    /// A link drop or a missing answer leaves the outcome unknown: the
+    /// machine may already have injected the content. The same request id
+    /// is then resent on the next link (or again on this one), and the
+    /// machine answers a request id it has seen with its first answer, so
+    /// the content reaches the turn once. Only when every attempt fails is
+    /// the outcome reported as an error, and the caller queues the content.
     pub(crate) async fn steer(
         &self,
         agent_id: &AgentId,
         prompt: Vec<serde_json::Value>,
         wait: Duration,
     ) -> Result<intent_core::node_link::SteerReply> {
-        let request_id = intent_core::node_link::LinkId::new_v4();
-        let (tx, rx) = oneshot::channel();
-        lock(&self.steer_waiters).insert(request_id, tx);
-        let reply = async {
-            self.send(&LinkFrame::Steer(intent_core::node_link::SteerRequest {
-                request_id,
-                agent_id: agent_id.clone(),
-                prompt,
-            }))
-            .await?;
-            tokio::time::timeout(wait, rx)
-                .await
-                .map_err(|_| {
-                    Error::Internal(format!(
-                        "{}: the machine did not answer the steer",
-                        link::codes::TIMEOUT
-                    ))
-                })?
-                .map_err(|_| Error::Internal(link::codes::CLOSED.into()))
+        let request = intent_core::node_link::SteerRequest {
+            request_id: intent_core::node_link::LinkId::new_v4(),
+            agent_id: agent_id.clone(),
+            prompt,
+        };
+        let mut failure = Error::Internal(link::codes::UNAVAILABLE.into());
+        for attempt in 0..=STEER_RESENDS {
+            let link = if attempt == 0 {
+                self.current_link()
+            } else {
+                self.link_within(STEER_RELINK_GRACE).await
+            };
+            let Some(link) = link else {
+                // Never sent: queueing the content cannot repeat it.
+                if attempt == 0 {
+                    return Err(failure);
+                }
+                continue;
+            };
+            let (tx, rx) = oneshot::channel();
+            lock(&self.steer_waiters).insert(request.request_id, tx);
+            let answer = async {
+                link.send(&LinkFrame::Steer(request.clone())).await?;
+                tokio::time::timeout(wait, rx)
+                    .await
+                    .map_err(|_| {
+                        Error::Internal(format!(
+                            "{}: the machine did not answer the steer",
+                            link::codes::TIMEOUT
+                        ))
+                    })?
+                    .map_err(|_| Error::Internal(link::codes::CLOSED.into()))
+            }
+            .await;
+            lock(&self.steer_waiters).remove(&request.request_id);
+            match answer {
+                Ok(reply) => return Ok(reply),
+                Err(error) => {
+                    tracing::debug!(agent = %agent_id, attempt, %error, "remote steer unanswered; resending");
+                    failure = error;
+                }
+            }
         }
-        .await;
-        lock(&self.steer_waiters).remove(&request_id);
-        reply
+        Err(failure)
     }
 
     /// End every live agent sink with `error` and notify `inbound` that each
