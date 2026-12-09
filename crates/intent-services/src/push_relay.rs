@@ -510,10 +510,11 @@ impl Services {
             }
 
             let fence = keeper.fence();
-            // Clear any cached link bookkeeping before starting a fresh lease
-            // session so updates made by a previous holder are read from the
-            // secret store.
+            // Clear any cached link bookkeeping and dormant flag before
+            // starting a fresh lease session so links created or revoked by a
+            // previous holder are read from the secret store and published.
             *self.push_relay.persisted.lock().await = None;
+            self.push_relay.dormant.store(false, Ordering::Relaxed);
             let stop = keeper
                 .guard_writes(self.run_push_publisher_under_lease(bus, &fence))
                 .await;

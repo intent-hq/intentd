@@ -827,3 +827,94 @@ async fn a_replica_starts_no_push_publisher() {
         "replica must send nothing to the relay"
     );
 }
+
+#[tokio::test]
+async fn reacquiring_the_lease_reloads_links_and_clears_dormant_state() {
+    let tmp = TempDb::new();
+    let (svc_a, owner, _, relay_a) = linked_services(&tmp, true).await;
+    let config = tmp.path.with_extension("toml");
+    let secrets: Arc<dyn crate::settings::SecretStore> =
+        Arc::new(crate::settings::InMemorySecretStore::default());
+    let bus_a = crate::EventBus::new(svc_a.store.clone());
+    let svc_a = svc_a
+        .with_secret_store(Arc::clone(&secrets))
+        .with_event_bus(bus_a);
+    svc_a.set_push_publisher_lease_timing_for_test(
+        super::PUSH_PUBLISHER_LEASE_TTL,
+        Duration::from_millis(50),
+    );
+
+    // Start A while no link exists and mark A dormant so both process-local
+    // caches (`persisted` = empty, `dormant` = true) are populated.
+    svc_a.push_relay.dormant.store(true, Ordering::Relaxed);
+    let task_a = svc_a.spawn_push_publisher();
+    let loss = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if let Some(loss) = svc_a.push_publisher_lease_loss_for_test() {
+                    break loss;
+                }
+                // timing-guard: poll until publisher A acquires the lease
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("publisher A acquires the lease");
+    // Give A a pass to load and cache the empty `persisted` state.
+    // timing-guard: let A finish its initial idle check and cache empty links
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!svc_a.is_push_publishing_for_test());
+    assert!(relay_a.take().is_empty());
+
+    // A loses its lease and steps down.
+    let other_holder = loss.lose().await.expect("lose A's lease");
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while svc_a.push_publisher_lease_loss_for_test().is_some() {
+                // timing-guard: poll until publisher A releases its local LeaseLoss slot
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("publisher A stepped down");
+
+    // While A is standing by, B creates a phone link in the shared secret store.
+    let (relay_b, url_b) = FakeRelay::start().await;
+    let svc_b = Services::new_isolated(svc_a.store.clone())
+        .with_settings_registry(Arc::new(crate::SettingsRegistry::load(config).unwrap()))
+        .with_secret_store(secrets);
+    svc_b.set_push_relay_url_for_test(url_b);
+    with_caller(wire(&owner, HostRole::Owner), svc_b.push_create_link_op())
+        .await
+        .unwrap();
+    let _ = relay_b.take();
+
+    // Hand ownership back to A: A must reload links from the secret store,
+    // clear its stale dormant flag, and publish.
+    svc_a.store.release_lease(other_holder).await.unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            while !svc_a.is_push_publishing_for_test() {
+                // timing-guard: poll until publisher A reacquires, reloads links, and syncs
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("publisher A reloads links and publishes after reacquiring the lease");
+    assert!(
+        relay_a
+            .take()
+            .iter()
+            .any(|(m, p, _)| m == "PUT" && p.ends_with("/workspaces")),
+        "publisher A published the newly linked phone's workspaces"
+    );
+
+    svc_a.begin_settings_shutdown();
+    let _ = task_a.await;
+}
