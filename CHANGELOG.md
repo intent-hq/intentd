@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.395] - 2026-12-09
+
+### 🚀 Features
+
+- *(jobs)* Move idle PR refresh trigger and PR-monitor queued-wake record onto jobs ([#4274](https://github.com/intent-hq/intentd/pull/4274))
+
+
 ## [0.11.394] - 2026-12-09
 
 ### 🧪 Testing
