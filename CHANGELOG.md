@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.389] - 2026-12-09
+
+### 🚀 Features
+
+- *(jobs)* Run tracked-changes sweep as a RuntimeHost periodic job ([#4260](https://github.com/intent-hq/intentd/pull/4260))
+
+
 ## [0.11.388] - 2026-12-09
 
 ### 🚀 Features
