@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.391] - 2026-12-09
+
+### 🚀 Features
+
+- *(events)* Add event subscription delivered_seq and startup catch-up job ([#4263](https://github.com/intent-hq/intentd/pull/4263))
+
+
 ## [0.11.390] - 2026-12-09
 
 ### 🐛 Bug Fixes
