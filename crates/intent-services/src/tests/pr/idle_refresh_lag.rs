@@ -90,47 +90,33 @@ async fn a_lagged_bus_does_not_drop_an_idle_pr_refresh() {
     };
     assert!(!due_in().await.is_zero(), "not due before the idle");
 
-    let task = svc.spawn_idle_pr_refresh_loop();
-    tokio::time::timeout(
-        intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
-        async {
-            while bus.subscriber_count() == 0 {
-                tokio::task::yield_now().await;
-            }
-        },
-    )
-    .await
-    .expect("idle PR refresh loop subscribed");
-
-    // Persist the target `agent:idle` in the event log (as `EventBus::publish`
-    // does before broadcast), then overflow the ring with unrelated filler
-    // events so `Delivery::Lagged` replay is the only way the loop can observe
-    // `ws_id`.
-    let target = idle_new_event(&ws_id, "agent-target");
-    svc.store()
-        .insert_event(&target)
-        .await
-        .expect("persist target idle");
+    // Overflow the broadcast ring before and after publishing the target
+    // `agent:idle` through the publish choke point: the direct trigger
+    // (`agent_completion_triggers`) must not depend on the event bus and
+    // must pull the `pr.refresh` row due immediately.
     let filler_ws = WorkspaceId::new();
     let filler = idle_new_event(&filler_ws, "agent-filler");
     for _ in 0..OVERFLOW {
         let _ = bus.publish_transient(&filler);
     }
-
-    tokio::time::timeout(
-        intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
-        async {
-            while !due_in().await.is_zero() {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        },
+    svc.publish_agent_event(
+        &ws_id,
+        &intent_core::AgentId::from("agent-target"),
+        intent_core::events::AGENT_IDLE,
+        json!({ "agentId": "agent-target", "finishReason": "end_turn" }),
     )
-    .await
-    .expect("the lagged idle must still pull the pr.refresh row due");
+    .await;
+    for _ in 0..OVERFLOW {
+        let _ = bus.publish_transient(&filler);
+    }
+
+    assert!(
+        due_in().await.is_zero(),
+        "the direct trigger must pull the pr.refresh row due even when the bus is lagged"
+    );
     assert!(
         forge.seen_pr_queries.lock().unwrap().is_empty(),
         "the nudge itself makes no forge call; the job run does"
     );
-    task.abort();
     svc.shutdown_store_writers().await;
 }

@@ -258,7 +258,6 @@ const SERVICES: &[(&str, Kind)] = &[
     ("hook_store_retry_base", Handle),
     ("hook_store_fault", TestSeam),
     ("suspend_tracker", Wired("the host's suspend tracker")),
-    ("pr_monitor_queued_wakes", Local),
     ("pr_monitor_feed", Local),
     ("job_wake", Local),
     ("pr_cache", Local),

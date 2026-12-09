@@ -432,15 +432,20 @@ pub fn completion_job_handlers() -> Vec<Arc<dyn JobHandler>> {
 impl Services {
     /// Direct trigger point called after publishing any of the four completion
     /// events (`agent:idle`, `agent:failed`, `agent:deleted`, `agent:retired`).
-    /// Writes the keyed `completion.child` row when the child has an armed
-    /// watch or an open unsealed delegation group (as parent on `agent:idle`),
-    /// and wakes the in-process job runner.
+    /// On `agent:idle`, nudges the workspace's `pr.refresh` and stale
+    /// `pr.monitor` job rows. Writes the keyed `completion.child` row when
+    /// the child has an armed watch or an open unsealed delegation group (as
+    /// parent on `agent:idle`), and wakes the in-process job runner.
     pub(crate) async fn agent_completion_triggers(&self, event: &Event) {
         if !is_completion_event_type(&event.event_type) {
             return;
         }
         if self.delivery_tasks.is_closed() {
             return;
+        }
+        if event.event_type == AGENT_IDLE {
+            crate::stack_frame::boxed_await(|| self.refresh_prs_on_agent_idle(&event.workspace_id))
+                .await;
         }
         let Some(child_id) = completion_event_child_id(event) else {
             tracing::warn!(
@@ -712,6 +717,23 @@ impl Services {
             ..crate::jobs::JobLimits::default()
         };
         self.spawn_job_runner(completion_job_handlers(), limits)
+    }
+
+    /// Test helper: publish an `agent:idle` event through the direct publish
+    /// choke point (`publish_agent_event`), firing `agent_completion_triggers`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub async fn publish_agent_idle_for_test(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+    ) {
+        self.publish_agent_event(
+            workspace_id,
+            agent_id,
+            AGENT_IDLE,
+            serde_json::json!({ "agentId": agent_id.0, "finishReason": "end_turn" }),
+        )
+        .await;
     }
 }
 

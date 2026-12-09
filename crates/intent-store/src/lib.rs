@@ -294,7 +294,8 @@ pub use pr_monitor_job_repo::{
 pub use pr_monitor_repo::{
     pr_monitor_pause_error, MonitorQualificationOutcome, MonitorTargetProvenance,
     MonitorTargetUnresolvedReason, PersistedMonitorTarget, PrMonitorListEntry, PrMonitorPollUpdate,
-    PreparedMonitorWrite, QualifiedPrMonitor, WorkspacePrMonitorReads, PR_MONITOR_PAUSE_MARKER,
+    PrMonitorQueuedWakeRecord, PreparedMonitorWrite, QualifiedPrMonitor, WorkspacePrMonitorReads,
+    PR_MONITOR_PAUSE_MARKER,
 };
 pub use pr_refresh_job_repo::{
     PR_REFRESH_JOB_KIND, PR_REFRESH_JOB_PERIOD, PR_REFRESH_KEYED_KIND, PR_REFRESH_RECONCILE_SPREAD,

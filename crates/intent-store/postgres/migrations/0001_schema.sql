@@ -1416,6 +1416,9 @@ CREATE TABLE IF NOT EXISTS pr_monitor (
     target_kind text,
     target_provenance text NOT NULL DEFAULT 'unresolved',
     target_unresolved_reason text DEFAULT 'missing-provenance',
+    -- sqlite: 0222_pr_monitor_queued_wake.sql
+    queued_wake_message_id text,
+    queued_wake_baseline text,
     row_seq bigint NOT NULL,
     PRIMARY KEY (tenant_id, monitor_id),
     CHECK (state IN ('active', 'completed', 'cancelled')),

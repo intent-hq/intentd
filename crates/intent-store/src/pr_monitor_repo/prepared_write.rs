@@ -225,7 +225,8 @@ impl crate::SqliteStore {
             .push(", last_error = ")
             .push_bind(replacement.last_error.clone())
             .push(", updated_at = ")
-            .push_bind(replacement.updated_at.clone());
+            .push_bind(replacement.updated_at.clone())
+            .push(", queued_wake_message_id = NULL, queued_wake_baseline = NULL");
         captured_condition(&mut query, expected);
         self.prepare_monitor_write(query, false).await
     }
@@ -235,8 +236,10 @@ impl crate::SqliteStore {
         expected: &QualifiedPrMonitor,
         now: &str,
     ) -> Result<PreparedMonitorWrite> {
-        let mut query =
-            QueryBuilder::new("UPDATE pr_monitor SET state = 'cancelled', updated_at = ");
+        let mut query = QueryBuilder::new(
+            "UPDATE pr_monitor SET state = 'cancelled', queued_wake_message_id = NULL, \
+             queued_wake_baseline = NULL, updated_at = ",
+        );
         query.push_bind(now.to_owned());
         captured_condition(&mut query, expected);
         self.prepare_monitor_write(query, false).await

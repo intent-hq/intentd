@@ -1716,11 +1716,6 @@ pub struct Services {
     /// / unit-test wiring, or `wakeResume` disabled) keeps today's terminal
     /// behavior for transient upstream disconnects. Shared across clones.
     suspend_tracker: Option<Arc<dyn agent_session::SuspendOverlapQuery>>,
-    /// Each monitor's last `changed` wake still waiting in its owner's
-    /// queue, so a newer wake replaces it instead of queueing behind it
-    /// ([`pr_monitor::QueuedPrMonitorWake`]). In-memory only; shared across
-    /// clones.
-    pr_monitor_queued_wakes: ProcessLocal<pr_monitor::PrMonitorQueuedWakes>,
     /// What each monitored PR looked like at the monitor's last read, and
     /// which PRs another fresh read (workspace PR refresh, on-demand reads)
     /// has since seen move, so the `pr.monitor` job wakes and polls them at
@@ -2579,10 +2574,6 @@ impl Services {
             #[cfg(any(test, feature = "test-hooks"))]
             hook_store_fault: None,
             suspend_tracker: None,
-            pr_monitor_queued_wakes: ProcessLocal::new(
-                "pr_monitor_queued_wakes",
-                Arc::new(Mutex::new(HashMap::new())),
-            ),
             pr_monitor_feed: ProcessLocal::new(
                 "pr_monitor_feed",
                 Arc::new(Mutex::new(pr_monitor::ObservationFeed::default())),

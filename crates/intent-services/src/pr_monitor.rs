@@ -172,39 +172,10 @@ pub(crate) type OverlapListings =
 /// debounce-with-max-wait, so a wake can be late but never starved.
 pub(crate) const PR_MONITOR_DEBOUNCE_MAX_WAIT_FACTOR: i32 = 5;
 
-/// A monitor's last `changed` wake that went into its owner's queue instead
-/// of starting a turn — the one entry a newer wake for the same monitor may
-/// replace ([`Services::replace_queued_pr_monitor_wake`]).
-///
-/// The emit baseline advances when a wake is QUEUED, not when the agent
-/// reads it, so the next wake's own change list only covers what moved
-/// after the queued one. Replacing the queued wake with it would lose the
-/// queued wake's changes; the replacement is instead rendered against
-/// `reported_baseline` — the baseline the queued wake was diffed from, i.e.
-/// the PR state the agent last actually read about.
-///
-/// Anything else that resets the baseline (re-registration, adoption, a
-/// qualified refresh, cancellation) forgets the record
-/// ([`Services::forget_queued_pr_monitor_wake`]): the agent has just read the
-/// PR state, so the queued wake is no longer the last report it saw. A wake
-/// that started a turn directly is delivered and records nothing.
-///
-/// In memory only, shared across [`Services`] clones. After a restart the
-/// rehydrated queue entry has no record, so a newer wake queues behind it
-/// (both delivered, the pre-fix behavior) rather than guessing its baseline.
-#[derive(Debug, Clone)]
-pub(crate) struct QueuedPrMonitorWake {
-    agent_id: AgentId,
-    message_id: String,
-    /// The emit baseline the queued wake was rendered against.
-    reported_baseline: Option<String>,
-}
-
-/// See [`QueuedPrMonitorWake`].
-pub(crate) type PrMonitorQueuedWakes = Arc<Mutex<HashMap<PrMonitorId, QueuedPrMonitorWake>>>;
-
 /// What [`Services::replace_queued_pr_monitor_wake`] did with the
-/// monitor's queued `changed` wake.
+/// monitor's queued `changed` wake (persisted on `pr_monitor` as
+/// `queued_wake_message_id` / `queued_wake_baseline` so replacement survives
+/// restarts and owner takeovers).
 enum QueuedWakeReplacement {
     /// Nothing replaced: deliver the wake as rendered, keeping both.
     None,
@@ -3271,7 +3242,8 @@ impl Services {
         if pause.is_some() {
             self.reconcile_pause_after_monitor_write().await;
         }
-        self.forget_queued_pr_monitor_wake(&m.monitor_id);
+        // `rearm_legacy_pr_monitor_within_quota` cleared any persisted
+        // queued-wake record atomically.
         tracing::info!(
             monitor = %m.monitor_id,
             from = %m.agent_id.0,
@@ -3332,8 +3304,8 @@ impl Services {
         if pause.is_some() {
             self.reconcile_pause_after_monitor_write().await;
         }
-        // The re-register's checklist is the owner's latest read.
-        self.forget_queued_pr_monitor_wake(&m.monitor_id);
+        // The re-register's checklist is the owner's latest read;
+        // `rearm_legacy_pr_monitor` cleared any persisted queued-wake record.
         m.last_snapshot = baseline.clone();
         m.baseline_snapshot = baseline;
         m.pending_changes = Vec::new();
@@ -3521,8 +3493,8 @@ impl Services {
         }
         monitor.state = PrMonitorState::Cancelled;
         monitor.updated_at = now;
-        // A queued change wake stays queued; nothing later replaces it.
-        self.forget_queued_pr_monitor_wake(&monitor.monitor_id);
+        // A queued change wake stays queued; nothing later replaces it
+        // (`update_pr_monitor_state` cleared the persisted queued-wake record).
         self.emit_pr_monitor_event(PR_MONITOR_CANCELLED, &monitor, None)
             .await;
         match settlement {
@@ -4124,11 +4096,13 @@ impl Services {
         let wire = intent_core::caller::current_wire_credential();
         let owner = self
             .store_tasks
-            .spawn_draining(intent_core::with_caller(
-                caller,
-                intent_core::caller::with_wire_credential(wire, async move {
-                    services.emit_pending_changes_owned(&monitor).await
-                }),
+            .spawn_draining(intent_store::inherit_lease_write_guards(
+                intent_core::with_caller(
+                    caller,
+                    intent_core::caller::with_wire_credential(wire, async move {
+                        services.emit_pending_changes_owned(&monitor).await
+                    }),
+                ),
             ))
             .ok_or_else(|| Error::Internal("PR monitor writers are shutting down".into()))?;
         owner
@@ -4218,7 +4192,7 @@ impl Services {
             &snapshot,
             CoalescibleWake::Changed,
         )
-        .await;
+        .await?;
         self.emit_pr_monitor_event(PR_MONITOR_EMITTED, &emitted, None)
             .await;
         Ok(true)
@@ -4245,13 +4219,15 @@ impl Services {
         let wire = intent_core::caller::current_wire_credential();
         let owner = self
             .store_tasks
-            .spawn_draining(intent_core::with_caller(
-                caller,
-                intent_core::caller::with_wire_credential(wire, async move {
-                    services
-                        .complete_pr_monitor_owned(&monitor, &snapshot)
-                        .await
-                }),
+            .spawn_draining(intent_store::inherit_lease_write_guards(
+                intent_core::with_caller(
+                    caller,
+                    intent_core::caller::with_wire_credential(wire, async move {
+                        services
+                            .complete_pr_monitor_owned(&monitor, &snapshot)
+                            .await
+                    }),
+                ),
             ))
             .ok_or_else(|| Error::Internal("PR monitor writers are shutting down".into()))?;
         owner
@@ -4305,7 +4281,7 @@ impl Services {
             snapshot,
             CoalescibleWake::Completed,
         )
-        .await;
+        .await?;
         self.emit_pr_monitor_event(PR_MONITOR_COMPLETED, &completed, None)
             .await;
         // Completion flips the monitor's PR signal from open to merged, so
@@ -4463,7 +4439,7 @@ impl Services {
         message: &str,
         snapshot: &PrMonitorSnapshot,
         wake: CoalescibleWake,
-    ) {
+    ) -> Result<()> {
         let queued = match self
             .replace_queued_pr_monitor_wake(after, snapshot, wake)
             .await
@@ -4479,27 +4455,41 @@ impl Services {
             QueuedWakeReplacement::InPlace => {
                 // The final wake now sits in the queue; same terminal
                 // backstop as the ordinary completed delivery.
-                self.forget_queued_pr_monitor_wake(&after.monitor_id);
+                self.forget_queued_pr_monitor_wake(&after.monitor_id)
+                    .await?;
                 self.resettle_owner_after_pr_monitor_terminal(after).await;
-                return;
+                return Ok(());
             }
         };
-        let mut wakes = self.pr_monitor_queued_wakes.lock().unwrap();
         match (wake, queued) {
             (CoalescibleWake::Changed, Some((message_id, reported_baseline))) => {
-                wakes.insert(
-                    after.monitor_id.clone(),
-                    QueuedPrMonitorWake {
-                        agent_id: after.agent_id.clone(),
-                        message_id,
-                        reported_baseline,
-                    },
-                );
+                match self
+                    .store
+                    .set_pr_monitor_queued_wake(
+                        &after.monitor_id,
+                        &after.updated_at,
+                        &message_id,
+                        reported_baseline.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(Error::LeaseLost(reason)) => return Err(Error::LeaseLost(reason)),
+                    Err(error) => {
+                        tracing::debug!(
+                            monitor = %after.monitor_id.0,
+                            %error,
+                            "pr monitor: persisting queued-wake record failed"
+                        );
+                    }
+                }
             }
             _ => {
-                wakes.remove(&after.monitor_id);
+                self.forget_queued_pr_monitor_wake(&after.monitor_id)
+                    .await?;
             }
         }
+        Ok(())
     }
 
     /// Replace the monitor's still-queued `changed` wake with this one,
@@ -4517,29 +4507,52 @@ impl Services {
     /// queue helpers re-check the entry's metadata.
     ///
     /// Returns [`QueuedWakeReplacement::None`] (nothing touched; the caller
-    /// delivers normally, keeping both) when there is no record, the record
-    /// is for another owner, the entry was already popped for delivery or
-    /// touched since it was queued, or a `changed` replacement would be
-    /// empty because everything since the last report reverted.
+    /// delivers normally, keeping both) when there is no record, the entry is
+    /// already marked done (`agent_queue_done` / completed admission), the
+    /// entry was already popped for delivery or touched since it was queued,
+    /// or a `changed` replacement would be empty because everything since the
+    /// last report reverted.
     async fn replace_queued_pr_monitor_wake(
         &self,
         monitor: &PrMonitor,
         snapshot: &PrMonitorSnapshot,
         wake: CoalescibleWake,
     ) -> QueuedWakeReplacement {
-        let Some(prior) = self
-            .pr_monitor_queued_wakes
-            .lock()
-            .unwrap()
-            .remove(&monitor.monitor_id)
-        else {
-            return QueuedWakeReplacement::None;
+        let prior = match self
+            .store
+            .get_pr_monitor_queued_wake(&monitor.monitor_id)
+            .await
+        {
+            Ok(Some(prior)) => prior,
+            Ok(None) => return QueuedWakeReplacement::None,
+            Err(error) => {
+                tracing::debug!(
+                    monitor = %monitor.monitor_id.0,
+                    %error,
+                    "pr monitor: reading queued-wake record failed; falling back to normal delivery"
+                );
+                return QueuedWakeReplacement::None;
+            }
         };
-        if prior.agent_id != monitor.agent_id {
-            return QueuedWakeReplacement::None;
+        match self
+            .store
+            .is_agent_queue_entry_done(&prior.message_id)
+            .await
+        {
+            Ok(true) => return QueuedWakeReplacement::None,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::debug!(
+                    monitor = %monitor.monitor_id.0,
+                    message_id = %prior.message_id,
+                    %error,
+                    "pr monitor: checking agent_queue_done failed; falling back to normal delivery"
+                );
+                return QueuedWakeReplacement::None;
+            }
         }
         let Some(mut reported) = prior
-            .reported_baseline
+            .baseline
             .as_deref()
             .and_then(|s| serde_json::from_str::<PrMonitorSnapshot>(s).ok())
         else {
@@ -4574,7 +4587,7 @@ impl Services {
                 };
                 QueuedWakeReplacement::Requeued {
                     message_id: queued.id,
-                    reported_baseline: prior.reported_baseline,
+                    reported_baseline: prior.baseline,
                 }
             }
             CoalescibleWake::Completed => {
@@ -4608,14 +4621,21 @@ impl Services {
         replacement
     }
 
-    /// Forget the monitor's queued-wake record ([`QueuedPrMonitorWake`]):
-    /// called wherever the baseline is reset outside a wake, so a later
-    /// wake never re-reports changes the owner has since read.
-    fn forget_queued_pr_monitor_wake(&self, monitor_id: &PrMonitorId) {
-        self.pr_monitor_queued_wakes
-            .lock()
-            .unwrap()
-            .remove(monitor_id);
+    /// Clear the monitor's persisted queued-wake record (`queued_wake_message_id`
+    /// and `queued_wake_baseline`) on the `pr_monitor` row.
+    async fn forget_queued_pr_monitor_wake(&self, monitor_id: &PrMonitorId) -> Result<()> {
+        match self.store.clear_pr_monitor_queued_wake(monitor_id).await {
+            Ok(_) => Ok(()),
+            Err(Error::LeaseLost(reason)) => Err(Error::LeaseLost(reason)),
+            Err(error) => {
+                tracing::debug!(
+                    monitor = %monitor_id.0,
+                    %error,
+                    "pr monitor: clearing queued-wake record failed"
+                );
+                Ok(())
+            }
+        }
     }
 
     /// Wake the FORMER owner of a monitor its parent just took over

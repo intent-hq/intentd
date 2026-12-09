@@ -19,27 +19,14 @@ fn get_pr_calls(forge: &StubForge) -> usize {
     forge.seen_get_pr.lock().unwrap().len()
 }
 
-async fn publish_idle(bus: &crate::EventBus, ws: &WorkspaceId, agent: &str) {
-    bus.publish(&intent_store::NewEvent {
-        workspace_id: ws.clone(),
-        timestamp: now_iso(),
-        event_type: intent_core::events::AGENT_IDLE.to_string(),
-        actor: intent_core::EventActor {
-            actor_type: intent_core::ActorType::System,
-            id: Some("test".into()),
-            name: None,
-            email: None,
-            model: None,
-            metadata: None,
-        },
-        session_id: None,
-        correlation_id: None,
-        parent_event_id: None,
-        metadata: None,
-        data: serde_json::json!({ "agentId": agent, "finishReason": "end_turn" }),
-    })
-    .await
-    .unwrap();
+async fn publish_idle(svc: &Services, ws: &WorkspaceId, agent: &str) {
+    svc.publish_agent_event(
+        ws,
+        &intent_core::AgentId::from(agent),
+        intent_core::events::AGENT_IDLE,
+        serde_json::json!({ "agentId": agent, "finishReason": "end_turn" }),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -197,20 +184,8 @@ async fn idle_loop_refreshes_once_for_a_burst_of_idle_events() {
             },
         )
         .expect("an owner runs jobs");
-    let bus = svc.event_bus.clone().expect("bus");
-    let task = svc.spawn_idle_pr_refresh_loop();
-    tokio::time::timeout(
-        intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
-        async {
-            while bus.subscriber_count() == 0 {
-                tokio::task::yield_now().await;
-            }
-        },
-    )
-    .await
-    .unwrap();
     for agent in ["agent-a", "agent-b", "agent-c"] {
-        publish_idle(&bus, &ws, agent).await;
+        publish_idle(&svc, &ws, agent).await;
     }
     tokio::time::timeout(
         intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
@@ -243,7 +218,6 @@ async fn idle_loop_refreshes_once_for_a_burst_of_idle_events() {
             .len(),
         1
     );
-    task.abort();
     runner.abort();
 }
 
