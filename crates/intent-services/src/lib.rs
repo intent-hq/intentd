@@ -9615,6 +9615,11 @@ impl Services {
                 };
             }
         };
+        // Restore the interim marker (with its original turn fields and
+        // provenance) when `CompletionChildJob` fails to persist a synthesized
+        // retry payload after consuming the marker, unless a newer marker has
+        // already been recorded.
+        let saved_turn = turn.clone();
         // monorepo#2532 Gap B (PR #1250 review): a stale-provenance marker
         // means the persisted report predates every remaining watcher (they
         // armed AFTER the report) and no child turn ran since — dropping the
@@ -9715,10 +9720,35 @@ impl Services {
         let synthesized_retry = (from_job
             && !classification.pending_script_wake
             && (classification.claim_contended || classification.ungrouped_delivery_failed))
-            .then_some((event, advisory_pending));
+            .then_some(crate::completion_jobs::SynthesizedPendingRetry {
+                event,
+                allow_advisory: advisory_pending,
+                turn: saved_turn,
+                had_stale_report,
+            });
         crate::completion_jobs::PendingRedeliveryOutcome {
             classification,
             synthesized_retry,
+        }
+    }
+
+    pub(crate) fn restore_interim_skipped_idle_if_absent(
+        &self,
+        child_id: &AgentId,
+        turn: agent_session::IdleTurnFields,
+        had_stale_report: bool,
+        advisory_pending: bool,
+    ) {
+        if self.has_interim_skipped_idle(child_id) {
+            return;
+        }
+        self.restore_interim_marker_turn(child_id, turn);
+        if had_stale_report {
+            self.mark_interim_skipped_idle_stale_report(child_id, None);
+        } else if advisory_pending {
+            self.mark_interim_skipped_idle_advisory_pending(child_id, None);
+        } else {
+            self.mark_interim_skipped_idle(child_id, None);
         }
     }
 

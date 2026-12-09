@@ -1012,11 +1012,64 @@ parity_test!(
         let parsed_p: serde_json::Value =
             serde_json::from_str(run_p.payload.as_deref().expect("pending payload")).unwrap();
         assert_eq!(parsed_p["origin"], "pending_redelivery");
+        // A concurrent wake-only update sets wake_due_at while keeping
+        // origin="pending_redelivery"; set_completion_child_retry_payload must
+        // STILL succeed.
+        assert!(store
+            .wake_job(
+                intent_store::COMPLETION_CHILD_JOB_KIND,
+                "child-fresh-pending"
+            )
+            .await
+            .unwrap());
+        assert!(
+            store
+                .set_completion_child_retry_payload(
+                    "child-fresh-pending",
+                    r#"{"origin":"live","event":{"id":"ev-synth"}}"#,
+                )
+                .await
+                .unwrap(),
+            "wake-only update must not block persisting synthesized retry payload"
+        );
+        // Once origin is "live" (superseding event), a stale retry-payload
+        // save returns false and does not overwrite it.
+        assert!(
+            !store
+                .set_completion_child_retry_payload(
+                    "child-fresh-pending",
+                    r#"{"origin":"live","event":{"id":"ev-stale"}}"#,
+                )
+                .await
+                .unwrap(),
+            "superseding live payload must not be overwritten by pending_redelivery retry save"
+        );
         store
             .finish_job(&lease_p, JobResult::Done { next: None })
             .await
             .unwrap();
         store.release_lease(lease_p).await.unwrap();
+        // The wake kept the row due with the synthesized live event.
+        let lease_p2 = store
+            .acquire_job_lease(
+                intent_store::COMPLETION_CHILD_JOB_KIND,
+                "child-fresh-pending",
+                TTL,
+                4,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let run_p2 = store.start_job(&lease_p2, HOUR).await.unwrap().unwrap();
+        let parsed_p2: serde_json::Value =
+            serde_json::from_str(run_p2.payload.as_deref().expect("synth payload")).unwrap();
+        assert_eq!(parsed_p2["origin"], "live");
+        assert_eq!(parsed_p2["event"]["id"], "ev-synth");
+        store
+            .finish_job(&lease_p2, JobResult::Done { next: None })
+            .await
+            .unwrap();
+        store.release_lease(lease_p2).await.unwrap();
 
         store
             .ensure_completion_group_job("group-rec", Duration::ZERO, true)

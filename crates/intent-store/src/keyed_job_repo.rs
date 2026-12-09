@@ -331,6 +331,29 @@ impl Store {
         )
     }
 
+    /// Replaces the payload of a currently running (`last_started_at IS NOT NULL
+    /// AND last_finished_at IS NULL`) scheduled `completion.child` job row when
+    /// its current payload still has `origin = "pending_redelivery"`. Unlike
+    /// [`Store::set_job_payload_if_unwoken`], this succeeds even when a
+    /// wake-only update (`wake_job`, `pull_job_due`, or
+    /// `ensure_completion_child_pending_job`) set `wake_due_at`, and returns
+    /// `false` only if a superseding `live` or `recovery` event already
+    /// replaced the payload (or the row is not running/scheduled).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::wake_job`].
+    pub async fn set_completion_child_retry_payload(
+        &self,
+        child_id: &str,
+        payload: &str,
+    ) -> Result<bool> {
+        dispatch!(
+            self,
+            backend => backend.set_completion_child_retry_payload(child_id, payload).await
+        )
+    }
+
     /// Replaces the payload of a currently running (`last_finished_at IS NULL`)
     /// scheduled job row only when no newer wake/ensure arrived during the run
     /// (`wake_due_at IS NULL`). Returns `true` when the row was updated.
@@ -739,6 +762,32 @@ impl crate::SqliteStore {
             .await
             .map_err(internal("ensure completion.group job"))?;
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_completion_child_retry_payload(
+        &self,
+        child_id: &str,
+        payload: &str,
+    ) -> Result<bool> {
+        let pool = self.write_pool().clone();
+        crate::with_write_txn_retry(|| async {
+            let updated = sqlx::query(
+                "UPDATE job SET payload = ?1 \
+                 WHERE kind = ?2 AND job_key = ?3 AND state = 'scheduled' \
+                 AND last_started_at IS NOT NULL AND last_finished_at IS NULL \
+                 AND payload IS NOT NULL AND json_valid(payload) \
+                 AND json_extract(payload, '$.origin') = 'pending_redelivery'",
+            )
+            .bind(payload)
+            .bind(crate::completion_watch_repo::COMPLETION_CHILD_JOB_KIND)
+            .bind(child_id)
+            .execute(&pool)
+            .await
+            .map_err(internal("set completion.child retry payload"))?
+            .rows_affected();
+            Ok(updated > 0)
         })
         .await
     }

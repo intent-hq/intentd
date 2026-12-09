@@ -12629,6 +12629,7 @@ async fn report_to_parent_debounce_send_failure_restores_held_entry_for_retry() 
         &child,
         json!({ "agentId": child.0, "report": "progress" }),
     );
+    let _runner = svc.spawn_completion_job_runner_for_test();
     svc.handle_completion_event(&event).await;
     assert_eq!(parent_message_count(&svc, &parent).await, baseline);
     let restored = svc.queue_snapshot(&parent);
@@ -12647,7 +12648,7 @@ async fn report_to_parent_debounce_send_failure_restores_held_entry_for_retry() 
         .await
         .expect("remove failure trigger");
     timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
         async {
             loop {
                 if parent_message_count(&svc, &parent).await == baseline + 1
@@ -12843,6 +12844,7 @@ async fn flushed_report_send_failure_restores_entry_for_retry() {
         &child,
         json!({ "agentId": child.0, "report": "progress" }),
     );
+    let _runner = svc.spawn_completion_job_runner_for_test();
     svc.handle_completion_event(&event).await;
     assert_eq!(parent_message_count(&svc, &parent).await, baseline);
     let restored = svc.queue_snapshot(&parent);
@@ -12868,7 +12870,7 @@ async fn flushed_report_send_failure_restores_entry_for_retry() {
         .await
         .expect("remove failure trigger");
     timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
         async {
             loop {
                 if parent_message_count(&svc, &parent).await == baseline + 1
@@ -13238,6 +13240,7 @@ async fn failed_terminal_wake_retries_without_another_event() {
     .execute(svc.store().write_pool())
     .await
     .expect("install failure trigger");
+    let _runner = svc.spawn_completion_job_runner_for_test();
     svc.handle_completion_event(&event).await;
     assert_eq!(parent_message_count(&svc, &parent).await, 0);
     assert_eq!(svc.find_watches_for_child(&child).len(), 1);
@@ -13247,7 +13250,7 @@ async fn failed_terminal_wake_retries_without_another_event() {
         .await
         .expect("remove failure trigger");
     timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
         async {
             loop {
                 if parent_message_count(&svc, &parent).await == 1
@@ -13327,6 +13330,7 @@ async fn failed_aggregated_wake_retries_without_another_event() {
         &child,
         json!({ "agentId": child.0, "lastResponseSummary": "done" }),
     );
+    let _runner = svc.spawn_completion_job_runner_for_test();
     svc.handle_completion_event(&event).await;
     assert_eq!(parent_message_count(&svc, &parent).await, 0);
     assert!(svc.delegation_group_for_parent(&parent).is_some());
@@ -13336,7 +13340,7 @@ async fn failed_aggregated_wake_retries_without_another_event() {
         .await
         .expect("remove failure trigger");
     timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
         async {
             loop {
                 if parent_message_count(&svc, &parent).await == 1
@@ -26728,6 +26732,7 @@ async fn failed_advisory_wake_retries_without_another_event() {
     .execute(svc.store().write_pool())
     .await
     .expect("install failure trigger");
+    let _runner = svc.spawn_completion_job_runner_for_test();
     svc.handle_completion_event(&event).await;
     assert_eq!(parent_message_count(&svc, &parent).await, 0);
     assert_eq!(
@@ -26741,7 +26746,7 @@ async fn failed_advisory_wake_retries_without_another_event() {
         .await
         .expect("remove failure trigger");
     timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
         async {
             loop {
                 if parent_message_count(&svc, &parent).await == 1

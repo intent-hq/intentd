@@ -139,6 +139,16 @@ const ENSURE_COMPLETION_GROUP_SQL: &str = "INSERT INTO job \
        ELSE excluded.payload \
      END";
 
+/// Updates payload $4 of running scheduled `completion.child` job ($2 kind,
+/// $3 key) of tenant $1 while its payload still has `origin = "pending_redelivery"`,
+/// succeeding across wake-only updates (`wake_due_at IS NOT NULL`) and returning
+/// 0 rows only when a superseding `live`/`recovery` payload already took over.
+const SET_COMPLETION_CHILD_RETRY_PAYLOAD_SQL: &str = "UPDATE job SET payload = $4 \
+     WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND state = 'scheduled' \
+     AND last_started_at IS NOT NULL AND last_finished_at IS NULL \
+     AND payload IS NOT NULL AND pg_input_is_valid(payload, 'jsonb') \
+     AND payload::jsonb ->> 'origin' = 'pending_redelivery'";
+
 /// Updates payload $4 of running scheduled job ($2 kind, $3 key) of tenant $1
 /// only when no wake/ensure arrived during the run (`wake_due_at IS NULL`).
 const SET_PAYLOAD_IF_UNWOKEN_SQL: &str = "UPDATE job SET payload = $4 \
@@ -357,6 +367,25 @@ impl PgStore {
             .await
             .map_err(internal("ensure completion.group job"))?;
         tx.commit().await.map_err(db)
+    }
+
+    pub async fn set_completion_child_retry_payload(
+        &self,
+        child_id: &str,
+        payload: &str,
+    ) -> Result<bool> {
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        let updated = sqlx::query(SET_COMPLETION_CHILD_RETRY_PAYLOAD_SQL)
+            .bind(self.tenant())
+            .bind(crate::completion_watch_repo::COMPLETION_CHILD_JOB_KIND)
+            .bind(child_id)
+            .bind(payload)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal("set completion.child retry payload"))?
+            .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(updated > 0)
     }
 
     pub async fn set_job_payload_if_unwoken(

@@ -390,6 +390,277 @@ async fn pending_redelivery_preserves_synthesized_event_on_retry() {
     svc.shutdown_settings().await;
 }
 
+/// Regression (PR #4261 follow-up review): if saving the synthesized retry
+/// payload fails after `pending_redelivery` consumes the interim marker, the
+/// handler restores the interim marker so the next retry still delivers and
+/// retires the watch once the fault clears — without another child event.
+#[intent_test_macros::daemon_test]
+async fn pending_redelivery_restores_marker_when_retry_payload_save_fails() {
+    let (_tmp, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "ParentSaveFail").await;
+    let child = create_agent(&svc, &ws, "ChildSaveFail").await;
+    svc.register_completion_watch_durable(
+        &ws,
+        &ws,
+        parent.clone(),
+        "ParentSaveFail".into(),
+        child.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Seed a settled script monitor so `WaitingKind::PendingScriptWake` is true.
+    let mut monitor = intent_core::ScriptMonitor {
+        monitor_id: "mon-save-fail".into(),
+        workspace_id: ws.clone(),
+        agent_id: child.clone(),
+        script_id: "script-save-fail".into(),
+        run_id: "run-save-fail".into(),
+        script_name: "save fail fixture".into(),
+        mode: intent_core::ScriptMode::Command,
+        state: "active".into(),
+        created_at: now_iso(),
+        expires_at: now_iso(),
+        output_pattern: None,
+        line_count: None,
+        settled_at: None,
+        reason: None,
+        result: None,
+        trigger: None,
+    };
+    svc.store().insert_script_monitor(&monitor).await.unwrap();
+    monitor.state = "expired".into();
+    monitor.reason = Some("ttl-expired".into());
+    monitor.settled_at = Some(now_iso());
+    assert!(svc.store().settle_script_monitor(&monitor).await.unwrap());
+
+    let _runner = svc.spawn_completion_job_runner_for_test();
+    svc.publish_agent_event(
+        &ws,
+        &child,
+        AGENT_IDLE,
+        json!({ "agentId": child.0, "lastResponseSummary": "save-fail summary" }),
+    )
+    .await;
+
+    // Wait for the job to defer on `PendingScriptWake` (`origin: "pending_redelivery"`).
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if svc.has_interim_skipped_idle(&child) {
+                    if let Some(status) = svc
+                        .store()
+                        .job_status(COMPLETION_CHILD_JOB_KIND, &child.0)
+                        .await
+                        .unwrap()
+                    {
+                        if status.due_in > Duration::ZERO {
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("completion.child deferred on PendingScriptWake");
+
+    // Inject BOTH a wake-write failure AND a retry-payload UPDATE failure.
+    sqlx::query(
+        "CREATE TRIGGER fail_save_fail_wake BEFORE INSERT ON agent_message BEGIN \
+         SELECT RAISE(FAIL, 'simulated wake write failure'); END",
+    )
+    .execute(svc.store().write_pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_retry_payload_save BEFORE UPDATE OF payload ON job \
+         WHEN NEW.kind = 'completion.child' AND NEW.payload LIKE '%\"origin\":\"live\"%' \
+         BEGIN SELECT RAISE(FAIL, 'simulated retry payload save failure'); END",
+    )
+    .execute(svc.store().write_pool())
+    .await
+    .unwrap();
+
+    // Clear PendingScriptWake and run the deferred job immediately.
+    sqlx::query("DELETE FROM script_notification_job WHERE agent_id = ?")
+        .bind(&child.0)
+        .execute(svc.store().write_pool())
+        .await
+        .unwrap();
+    let _ = svc
+        .store()
+        .age_job(COMPLETION_CHILD_JOB_KIND, &child.0, Duration::from_secs(10))
+        .await
+        .unwrap();
+    let _ = svc.wake_job(COMPLETION_CHILD_JOB_KIND, &child.0).await;
+
+    // Wait for the attempt to fail on retry-payload save AND restore the interim marker.
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if let Some(status) = svc
+                    .store()
+                    .job_status(COMPLETION_CHILD_JOB_KIND, &child.0)
+                    .await
+                    .unwrap()
+                {
+                    if status.attempt >= 1
+                        && status
+                            .last_error
+                            .as_deref()
+                            .is_some_and(|e| e.contains("retry payload save failed"))
+                        && svc.has_interim_skipped_idle(&child)
+                    {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("retry payload save failure restored interim marker and recorded retry");
+
+    // Clear both faults WITHOUT publishing another child event.
+    sqlx::query("DROP TRIGGER fail_retry_payload_save")
+        .execute(svc.store().write_pool())
+        .await
+        .unwrap();
+    sqlx::query("DROP TRIGGER fail_save_fail_wake")
+        .execute(svc.store().write_pool())
+        .await
+        .unwrap();
+
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if parent_message_count(&svc, &parent).await == 1
+                    && svc.find_watches_for_child(&child).is_empty()
+                    && svc
+                        .store()
+                        .job_status(COMPLETION_CHILD_JOB_KIND, &child.0)
+                        .await
+                        .unwrap()
+                        .is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("restored marker delivered completion and retired watch without another event");
+    svc.shutdown_settings().await;
+}
+
+/// Regression (PR #4261 follow-up review): a wake-only update
+/// (`wake_job`/`ensure_completion_child_pending_job` setting `wake_due_at`
+/// while keeping `origin: "pending_redelivery"`) must not block persisting the
+/// synthesized retry payload after marker consumption.
+#[intent_test_macros::daemon_test]
+async fn pending_redelivery_persists_retry_payload_despite_concurrent_wake() {
+    let (_tmp, svc, ws) = setup().await;
+    let park = crate::CompletionClassifyPark::new("concurrent-wake");
+    let svc = svc.with_completion_claim_park_for_test(park.clone());
+    let parent = create_agent(&svc, &ws, "ParentConcWake").await;
+    let child = create_agent(&svc, &ws, "ChildConcWake").await;
+    svc.register_completion_watch_durable(
+        &ws,
+        &ws,
+        parent.clone(),
+        "ParentConcWake".into(),
+        child.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Seed a pending-redelivery job row with the interim marker already armed.
+    svc.mark_interim_skipped_idle(&child, None);
+    svc.store()
+        .ensure_completion_child_pending_job(&child.0, Duration::ZERO)
+        .await
+        .unwrap();
+
+    // Inject a wake-write failure so the parked attempt fails after consuming the marker.
+    sqlx::query(
+        "CREATE TRIGGER fail_conc_wake BEFORE INSERT ON agent_message BEGIN \
+         SELECT RAISE(FAIL, 'simulated wake write failure'); END",
+    )
+    .execute(svc.store().write_pool())
+    .await
+    .unwrap();
+
+    let _runner = svc.spawn_completion_job_runner_for_test();
+    park.wait_reached().await;
+
+    // While the `pending_redelivery` job is mid-run (marker already consumed),
+    // simulate a concurrent wake-only update setting `wake_due_at`.
+    svc.store()
+        .ensure_completion_child_pending_job(&child.0, Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(!svc.has_interim_skipped_idle(&child));
+
+    // Drop the wake-write fault after the first attempt fails.
+    park.open();
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if let Some(status) = svc
+                    .store()
+                    .job_status(COMPLETION_CHILD_JOB_KIND, &child.0)
+                    .await
+                    .unwrap()
+                {
+                    if status.attempt >= 1 && status.last_error.is_some() {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("first attempt failed and persisted synthesized retry payload");
+
+    sqlx::query("DROP TRIGGER fail_conc_wake")
+        .execute(svc.store().write_pool())
+        .await
+        .unwrap();
+
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        async {
+            loop {
+                if parent_message_count(&svc, &parent).await == 1
+                    && svc.find_watches_for_child(&child).is_empty()
+                    && svc
+                        .store()
+                        .job_status(COMPLETION_CHILD_JOB_KIND, &child.0)
+                        .await
+                        .unwrap()
+                        .is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("synthesized payload survived concurrent wake and delivered without another event");
+    svc.shutdown_settings().await;
+}
+
 /// Design §8: a runner that does not host runtimes refuses `RuntimeHost`
 /// completion kinds and leaves their rows untouched.
 #[intent_test_macros::daemon_test]

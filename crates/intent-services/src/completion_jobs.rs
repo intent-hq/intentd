@@ -73,14 +73,24 @@ const fn is_true(b: &bool) -> bool {
     *b
 }
 
+/// Synthesized completion event + marker snapshot returned when
+/// `redeliver_completion_after_queue_mutation_inner` consumed the interim
+/// marker and delivery must retry due to claim contention or transient failure.
+#[derive(Debug)]
+pub(crate) struct SynthesizedPendingRetry {
+    pub(crate) event: Event,
+    pub(crate) allow_advisory: bool,
+    pub(crate) turn: crate::agent_session::IdleTurnFields,
+    pub(crate) had_stale_report: bool,
+}
+
 /// Outcome of `Services::redeliver_completion_after_queue_mutation_inner`.
 #[derive(Debug, Default)]
 pub(crate) struct PendingRedeliveryOutcome {
     pub(crate) classification: crate::CompletionIdleClassification,
-    /// Synthesized `(event, allow_advisory)` to persist into the job row when
-    /// the interim marker was consumed and delivery must retry due to claim
-    /// contention or transient failure.
-    pub(crate) synthesized_retry: Option<(Event, bool)>,
+    /// Synthesized event and marker restore snapshot to persist into the job
+    /// row (or restore the marker if persistence fails).
+    pub(crate) synthesized_retry: Option<SynthesizedPendingRetry>,
 }
 
 /// Payload stored on a `completion.child` job row.
@@ -213,7 +223,7 @@ impl JobHandler for CompletionChildJob {
             let mut claim_contended = false;
             let mut ungrouped_delivery_failed = false;
             let mut recovery_needs_retry = false;
-            let mut payload_needs_persist = false;
+            let mut synthesized_retry = None;
 
             match payload.origin.as_str() {
                 ORIGIN_PENDING_REDELIVERY => {
@@ -223,13 +233,7 @@ impl JobHandler for CompletionChildJob {
                     pending_script_wake |= outcome.classification.pending_script_wake;
                     claim_contended |= outcome.classification.claim_contended;
                     ungrouped_delivery_failed |= outcome.classification.ungrouped_delivery_failed;
-                    if let Some((synthesized_event, allow_advisory)) = outcome.synthesized_retry {
-                        ORIGIN_LIVE.clone_into(&mut payload.origin);
-                        payload.event = Some(synthesized_event);
-                        payload.allow_advisory = allow_advisory;
-                        payload.defer_attempt = 0;
-                        payload_needs_persist = true;
-                    }
+                    synthesized_retry = outcome.synthesized_retry;
                 }
                 ORIGIN_RECOVERY => {
                     let watch_id_set: HashSet<String> = payload.watch_ids.iter().cloned().collect();
@@ -324,20 +328,43 @@ impl JobHandler for CompletionChildJob {
                 }
                 return Ok(JobNext::After(delay));
             }
-            if payload_needs_persist {
-                if let Ok(updated) = serde_json::to_string(&payload) {
-                    if let Err(e) = services
+            if let Some(retry) = synthesized_retry {
+                ORIGIN_LIVE.clone_into(&mut payload.origin);
+                payload.event = Some(retry.event);
+                payload.allow_advisory = retry.allow_advisory;
+                payload.defer_attempt = 0;
+                let persisted = match serde_json::to_string(&payload) {
+                    Ok(updated) => services
                         .store
-                        .set_job_payload_if_unwoken(COMPLETION_CHILD_JOB_KIND, &child.0, &updated)
+                        .set_completion_child_retry_payload(&child.0, &updated)
                         .await
-                    {
-                        tracing::warn!(
-                            child = %child.0,
-                            error = %e,
-                            "completion.child: could not persist synthesized retry payload"
-                        );
-                    }
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                if let Err(err) = persisted {
+                    // Persistence failed after the interim marker was consumed:
+                    // restore the marker so the next `pending_redelivery` run
+                    // retains retry ownership without a new child event.
+                    services.restore_interim_skipped_idle_if_absent(
+                        &child,
+                        retry.turn,
+                        retry.had_stale_report,
+                        retry.allow_advisory,
+                    );
+                    tracing::warn!(
+                        child = %child.0,
+                        error = %err,
+                        "completion.child: failed to persist synthesized retry payload; restored interim marker"
+                    );
+                    return Err(Error::Internal(format!(
+                        "completion retry payload save failed for child {}: {err}",
+                        child.0
+                    )));
                 }
+                // `Ok(true)` durably transferred retry ownership to the
+                // synthesized live payload (even across wake-only updates);
+                // `Ok(false)` means a genuinely superseding `live`/`recovery`
+                // payload already replaced the row.
             }
             if claim_contended {
                 return Ok(JobNext::After(CLAIM_CONTENDED_RETRY));
