@@ -740,7 +740,7 @@ fn repo_and_submodule_git_dirs(repository: &Path) -> Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut push_unique = |path: PathBuf| {
-        let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let key = intent_core::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if seen.insert(key) {
             dirs.push(path);
         }
