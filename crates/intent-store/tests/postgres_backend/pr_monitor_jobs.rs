@@ -245,6 +245,7 @@ parity_test!(the_pr_monitor_reconcile_creates_and_deletes, |store| {
             "github:https://github.com/o/r#999",
             Duration::ZERO,
             Some(PR_MONITOR_JOB_PERIOD),
+            None,
         )
         .await
         .unwrap();
@@ -254,7 +255,7 @@ parity_test!(the_pr_monitor_reconcile_creates_and_deletes, |store| {
         .await
         .unwrap();
     store
-        .ensure_keyed_job(PR_MONITOR_JOB_KIND, &k_kept, hour, Some(hour))
+        .ensure_keyed_job(PR_MONITOR_JOB_KIND, &k_kept, hour, Some(hour), None)
         .await
         .unwrap();
 

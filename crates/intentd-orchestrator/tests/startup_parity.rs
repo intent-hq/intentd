@@ -148,6 +148,10 @@ const STEPS: &[(&str, Step)] = &[
         Wired("restore_registries"),
     ),
     (
+        "intent_app::tenant::seed_startup_jobs",
+        Wired("seed_startup_jobs"),
+    ),
+    (
         "intent_app::tenant::start_background",
         Wired("start_background"),
     ),

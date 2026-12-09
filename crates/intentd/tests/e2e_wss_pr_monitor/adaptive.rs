@@ -66,6 +66,7 @@ async fn polled_ago(fx: &Fixture, id: &intent_core::PrMonitorId, seconds: i64, t
             &key,
             due_in,
             Some(intent_store::PR_MONITOR_JOB_PERIOD),
+            None,
         )
         .await
         .unwrap();

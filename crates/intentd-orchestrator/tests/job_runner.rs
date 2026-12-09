@@ -875,13 +875,14 @@ async fn a_kind_backlog_does_not_hide_other_kinds() {
                 &format!("k{n:03}"),
                 Duration::ZERO,
                 Some(HOUR),
+                None,
             )
             .await
             .unwrap();
     }
     for kind in ["test.forge-other", "test.hook"] {
         a.store()
-            .ensure_keyed_job(kind, "x", Duration::ZERO, Some(HOUR))
+            .ensure_keyed_job(kind, "x", Duration::ZERO, Some(HOUR), None)
             .await
             .unwrap();
     }

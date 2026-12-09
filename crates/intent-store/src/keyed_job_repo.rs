@@ -27,6 +27,7 @@
 //!   live leases of a job class's kinds ([`JobCap`]), so one class's runs
 //!   never take another's places.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use intent_core::{Error, Result};
@@ -211,25 +212,59 @@ impl Store {
         dispatch!(self, backend => backend.reconcile_keyed_jobs(kind).await)
     }
 
-    /// Ensures keyed row (`kind`, `key`) in a write of its own, as a
+    /// Ensures keyed row (`kind`, `key`) in an owner write of its own, as a
     /// resource write does with [`ensure_keyed_job_tx`]: created due in
-    /// `due_in`, or moved earlier to it (never later), taking `period`.
-    /// For tests; a resource writes its row in its own transaction.
+    /// `due_in`, or moved earlier to it (never later, also past the finish of
+    /// a run in flight), taking `period` and replacing `payload` on conflict.
     ///
     /// # Errors
     ///
     /// `Error::InvalidParams` for an empty kind, a zero period or a delay
     /// over [`JOB_DELAY_MAX`]; as [`Store::wake_job`] otherwise.
-    #[cfg(any(test, feature = "test-support"))]
     pub async fn ensure_keyed_job(
         &self,
         kind: &str,
         key: &str,
         due_in: Duration,
         period: Option<Duration>,
+        payload: Option<&str>,
     ) -> Result<()> {
         validate_keyed(kind, due_in, period)?;
-        dispatch!(self, backend => backend.ensure_keyed_job(kind, key, due_in, period).await)
+        dispatch!(self, backend => backend.ensure_keyed_job(kind, key, due_in, period, payload).await)
+    }
+
+    /// Ensures one-shot keyed row (`kind`, `key`) due now and adds `member`
+    /// to its JSON string-array payload (preserving insertion order, without
+    /// duplicates). On conflict, lowers `due_at` and `wake_due_at` to now so
+    /// a member added during a run is not lost. An owner write.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidParams` for an empty kind; as [`Store::wake_job`]
+    /// otherwise.
+    pub async fn ensure_keyed_job_add_member(
+        &self,
+        kind: &str,
+        key: &str,
+        member: &str,
+    ) -> Result<()> {
+        validate_key(kind)?;
+        dispatch!(self, backend => backend.ensure_keyed_job_add_member(kind, key, member).await)
+    }
+
+    /// The subset of `keys` that currently have a `scheduled` job row of
+    /// `kind`. A read (works on every handle, including replicas).
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidParams` for an empty kind; `Error::Internal` if the
+    /// read fails.
+    pub async fn job_rows_exist(&self, kind: &str, keys: &[&str]) -> Result<HashSet<String>> {
+        validate_key(kind)?;
+        if keys.is_empty() {
+            return Ok(HashSet::new());
+        }
+        dispatch!(self, backend => backend.job_rows_exist(kind, keys).await)
     }
 
     /// Deletes keyed row (`kind`, `key`) in a write of its own, as a
@@ -259,8 +294,8 @@ impl Store {
 /// Ensures keyed row (`kind`, `key`) inside the caller's write `conn`
 /// (`SQLite`): created due `due_in` from now, or moved earlier to it (never
 /// later, also past the finish of a run in flight); the period follows
-/// `period`. The caller validates with
-/// [`validate_keyed`].
+/// `period` and `payload` replaces any prior payload on conflict. The caller
+/// validates with [`validate_keyed`].
 ///
 /// # Errors
 ///
@@ -271,19 +306,26 @@ pub(crate) async fn ensure_keyed_job_tx(
     key: &str,
     due_in: Duration,
     period: Option<Duration>,
+    payload: Option<&str>,
 ) -> Result<()> {
     let now = crate::job_repo::now_ms();
     sqlx::query(
-        "INSERT INTO job (kind, job_key, period_ms, due_at, created_at) VALUES (?, ?, ?, ?, ?) \
+        "INSERT INTO job (kind, job_key, period_ms, due_at, payload, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?) \
          ON CONFLICT (kind, job_key) DO UPDATE SET \
-         due_at = MIN(job.due_at, excluded.due_at), \
+         state = 'scheduled', \
+         attempt = CASE WHEN job.state = 'dead' THEN 0 ELSE job.attempt END, \
+         last_error = CASE WHEN job.state = 'dead' THEN NULL ELSE job.last_error END, \
+         due_at = CASE WHEN job.state = 'dead' THEN excluded.due_at ELSE MIN(job.due_at, excluded.due_at) END, \
          wake_due_at = MIN(COALESCE(job.wake_due_at, excluded.due_at), excluded.due_at), \
-         period_ms = excluded.period_ms",
+         period_ms = excluded.period_ms, \
+         payload = excluded.payload",
     )
     .bind(kind)
     .bind(key)
     .bind(period.map(millis))
     .bind(now.saturating_add(millis(due_in)))
+    .bind(payload)
     .bind(now)
     .execute(&mut *conn)
     .await
@@ -418,13 +460,13 @@ impl crate::SqliteStore {
         .await
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub async fn ensure_keyed_job(
         &self,
         kind: &str,
         key: &str,
         due_in: Duration,
         period: Option<Duration>,
+        payload: Option<&str>,
     ) -> Result<()> {
         let pool = self.write_pool().clone();
         crate::with_write_txn_retry(|| async {
@@ -432,12 +474,65 @@ impl crate::SqliteStore {
                 .begin()
                 .await
                 .map_err(internal("ensure keyed job begin"))?;
-            ensure_keyed_job_tx(&mut tx, kind, key, due_in, period).await?;
+            ensure_keyed_job_tx(&mut tx, kind, key, due_in, period, payload).await?;
             tx.commit()
                 .await
                 .map_err(internal("ensure keyed job commit"))
         })
         .await
+    }
+
+    pub async fn ensure_keyed_job_add_member(
+        &self,
+        kind: &str,
+        key: &str,
+        member: &str,
+    ) -> Result<()> {
+        let pool = self.write_pool().clone();
+        crate::with_write_txn_retry(|| async {
+            let now = crate::job_repo::now_ms();
+            sqlx::query(
+                "INSERT INTO job (kind, job_key, period_ms, due_at, payload, created_at) \
+                 VALUES (?1, ?2, NULL, ?3, json_array(?4), ?3) \
+                 ON CONFLICT (kind, job_key) DO UPDATE SET \
+                 state = 'scheduled', \
+                 attempt = CASE WHEN job.state = 'dead' THEN 0 ELSE job.attempt END, \
+                 last_error = CASE WHEN job.state = 'dead' THEN NULL ELSE job.last_error END, \
+                 due_at = CASE WHEN job.state = 'dead' THEN excluded.due_at ELSE MIN(job.due_at, excluded.due_at) END, \
+                 wake_due_at = MIN(COALESCE(job.wake_due_at, excluded.due_at), excluded.due_at), \
+                 payload = CASE \
+                   WHEN job.payload IS NULL OR NOT json_valid(job.payload) OR json_type(job.payload) != 'array' THEN json_array(?4) \
+                   WHEN EXISTS (SELECT 1 FROM json_each(job.payload) WHERE type = 'text' AND value = ?4) THEN job.payload \
+                   ELSE json_insert(job.payload, '$[#]', ?4) \
+                 END",
+            )
+            .bind(kind)
+            .bind(key)
+            .bind(now)
+            .bind(member)
+            .execute(&pool)
+            .await
+            .map_err(internal("ensure keyed job add member"))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn job_rows_exist(&self, kind: &str, keys: &[&str]) -> Result<HashSet<String>> {
+        let rows = sqlx::query(
+            "SELECT job_key FROM job \
+             WHERE kind = ?1 AND state = 'scheduled' \
+             AND job_key IN (SELECT value FROM json_each(?2))",
+        )
+        .bind(kind)
+        .bind(crate::job_repo::kinds_json(keys))
+        .fetch_all(self.read_pool())
+        .await
+        .map_err(internal("check job rows exist"))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| r.get::<String, _>("job_key"))
+            .collect())
     }
 
     #[cfg(any(test, feature = "test-support"))]

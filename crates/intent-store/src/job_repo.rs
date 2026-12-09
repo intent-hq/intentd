@@ -63,8 +63,8 @@ pub const JOB_ERROR_MAX_BYTES: usize = 2048;
 /// delay), so a due time never leaves either backend's range.
 pub const JOB_DELAY_MAX: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 
-/// The first retry delay of [`job_retry_delay`].
-const RETRY_BASE: Duration = Duration::from_secs(30);
+/// The default first retry delay of [`job_retry_delay`].
+pub const DEFAULT_RETRY_BASE: Duration = Duration::from_secs(30);
 
 /// A job to keep scheduled ([`Store::ensure_job`]).
 ///
@@ -178,8 +178,15 @@ pub struct JobStatus {
 /// an hour for a one-shot job). Runners add jitter.
 #[must_use]
 pub fn job_retry_delay(attempt: u32, cap: Duration) -> Duration {
+    job_retry_delay_from(DEFAULT_RETRY_BASE, attempt, cap)
+}
+
+/// The retry delay before attempt `attempt + 1`, starting from `base` and
+/// doubling with each attempt, at most `cap`. Runners add jitter.
+#[must_use]
+pub fn job_retry_delay_from(base: Duration, attempt: u32, cap: Duration) -> Duration {
     let doublings = attempt.saturating_sub(1).min(20);
-    RETRY_BASE.saturating_mul(1 << doublings).min(cap)
+    base.saturating_mul(1 << doublings).min(cap)
 }
 
 /// The job (`kind`, `key`) a job lease names.

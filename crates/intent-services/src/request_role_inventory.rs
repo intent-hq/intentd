@@ -253,6 +253,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("node_mode", Handle),
     ("run_mode", Handle),
     ("replica", PerProcess("this process's view of its replica role: the lease holder its own watcher read and its own counters; it orders no write")),
+    ("runtime_host", Handle),
     ("hook_eval_timeout", Handle),
     ("hook_clock_skew", TestSeam),
     ("hook_store_retry_base", Handle),

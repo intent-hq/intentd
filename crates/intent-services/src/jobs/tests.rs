@@ -653,7 +653,8 @@ fn spec_defaults() {
         super::JobCaps {
             upkeep: 2,
             forge: 2,
-            hook: 4
+            hook: 4,
+            agent: 4,
         }
     );
     assert_eq!(spec.class, super::JobClass::Upkeep);

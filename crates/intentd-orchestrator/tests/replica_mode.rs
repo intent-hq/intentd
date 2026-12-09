@@ -206,9 +206,11 @@ async fn owner_starters_do_nothing_on_a_replica() {
 
     intent_app::tenant::restore_registries(services, &Open).await;
     assert_eq!(state.refused_starts(), 1);
+    intent_app::tenant::seed_startup_jobs(services, &Open).await;
+    assert_eq!(state.refused_starts(), 2);
     let background = intent_app::tenant::start_background(services, dir.path(), &Open, &Open);
     assert_eq!(background.loops_running(), 0);
-    assert_eq!(state.refused_starts(), 2);
+    assert_eq!(state.refused_starts(), 3);
     let sweeps = intent_app::tenant::start_job_runner(
         services,
         &Open,
@@ -219,10 +221,10 @@ async fn owner_starters_do_nothing_on_a_replica() {
         sweeps.is_none(),
         "a replica runs no store sweep or scan jobs"
     );
-    assert_eq!(state.refused_starts(), 3);
+    assert_eq!(state.refused_starts(), 4);
     let jobs = services.spawn_job_runner(Vec::new(), intent_services::jobs::JobLimits::default());
     assert!(jobs.is_none(), "a replica builds no job runner");
-    assert_eq!(state.refused_starts(), 4);
+    assert_eq!(state.refused_starts(), 5);
     served.shutdown().await;
 }
 

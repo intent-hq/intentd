@@ -67,6 +67,7 @@ impl PgStore {
                 &h.hook_id.0,
                 due_in,
                 Some(period),
+                None,
             )
             .await?;
         }

@@ -382,6 +382,7 @@ parity_test!(workspace_archive_retire_and_revive, |store, tenant| {
                     key,
                     std::time::Duration::ZERO,
                     Some(intent_store::PR_REFRESH_JOB_PERIOD),
+                    None,
                 )
                 .await
                 .unwrap();

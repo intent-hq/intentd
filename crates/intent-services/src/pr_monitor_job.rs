@@ -43,7 +43,7 @@ use intent_store::{
 };
 use time::OffsetDateTime;
 
-use crate::jobs::{JobClass, JobContext, JobFuture, JobHandler, JobNext, JobSpec};
+use crate::jobs::{JobClass, JobContext, JobFuture, JobHandler, JobNext, JobPlacement, JobSpec};
 use crate::pr_monitor::{
     pending_survives_recompute, polled_within, pr_key, prune_pr_cache, read_pr_via,
     OverlapListings, PrReadPolicy,
@@ -64,7 +64,7 @@ pub struct PrMonitorPollJob;
 
 impl JobHandler for PrMonitorPollJob {
     fn spec(&self) -> JobSpec {
-        JobSpec::keyed(PR_MONITOR_JOB, JobClass::Forge)
+        JobSpec::keyed(PR_MONITOR_JOB, JobClass::Forge).with_placement(JobPlacement::RuntimeHost)
     }
 
     fn run(&self, ctx: JobContext) -> JobFuture {

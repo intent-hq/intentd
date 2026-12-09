@@ -5,6 +5,7 @@
 //! fence: a hook write (`hook_jobs.rs`, `begin_write`) keeps its job row in
 //! the same transaction, and every such caller is owner work.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use intent_core::Result;
@@ -37,15 +38,45 @@ const DUE_FAIR_SQL: &str = "SELECT kind, job_key, attempt FROM ( \
      WHERE turn <= $3 ORDER BY turn, due_at, kind, job_key";
 
 /// Creates keyed job ($2 kind, $3 key) of tenant $1 due $5 ms from now with
-/// period $4 ms, or moves an existing row earlier (never later) and sets
-/// its period.
+/// period $4 ms and payload $6, or moves an existing row earlier (never later),
+/// sets its period and replaces its payload.
 const ENSURE_KEYED_SQL: &str = "INSERT INTO job \
-     (tenant_id, kind, job_key, period_ms, due_at, created_at) \
+     (tenant_id, kind, job_key, period_ms, due_at, payload, created_at) \
      VALUES ($1, $2, $3, $4, clock_timestamp() + $5::bigint * interval '1 millisecond', \
+     $6, clock_timestamp()) \
+     ON CONFLICT (tenant_id, kind, job_key) DO UPDATE SET \
+     state = 'scheduled', \
+     attempt = CASE WHEN job.state = 'dead' THEN 0 ELSE job.attempt END, \
+     last_error = CASE WHEN job.state = 'dead' THEN NULL ELSE job.last_error END, \
+     due_at = CASE WHEN job.state = 'dead' THEN excluded.due_at ELSE LEAST(job.due_at, excluded.due_at) END, \
+     wake_due_at = LEAST(job.wake_due_at, excluded.due_at), period_ms = excluded.period_ms, \
+     payload = excluded.payload";
+
+/// Creates one-shot keyed job ($2 kind, $3 key) of tenant $1 due now with
+/// payload `[$4]`, or lowers its due time to now and unions `$4` into its
+/// JSON array payload.
+const ENSURE_KEYED_ADD_MEMBER_SQL: &str = "INSERT INTO job \
+     (tenant_id, kind, job_key, period_ms, due_at, payload, created_at) \
+     VALUES ($1, $2, $3, NULL, clock_timestamp(), jsonb_build_array($4::text)::text, \
      clock_timestamp()) \
      ON CONFLICT (tenant_id, kind, job_key) DO UPDATE SET \
-     due_at = LEAST(job.due_at, excluded.due_at), \
-     wake_due_at = LEAST(job.wake_due_at, excluded.due_at), period_ms = excluded.period_ms";
+     state = 'scheduled', \
+     attempt = CASE WHEN job.state = 'dead' THEN 0 ELSE job.attempt END, \
+     last_error = CASE WHEN job.state = 'dead' THEN NULL ELSE job.last_error END, \
+     due_at = CASE WHEN job.state = 'dead' THEN excluded.due_at ELSE LEAST(job.due_at, excluded.due_at) END, \
+     wake_due_at = LEAST(job.wake_due_at, excluded.due_at), \
+     payload = CASE \
+       WHEN job.payload IS NULL OR NOT pg_input_is_valid(job.payload, 'jsonb') \
+         OR jsonb_typeof(job.payload::jsonb) <> 'array' \
+         THEN jsonb_build_array($4::text)::text \
+       WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(job.payload::jsonb) AS e WHERE e = to_jsonb($4::text)) \
+         THEN job.payload \
+       ELSE (job.payload::jsonb || jsonb_build_array($4::text))::text \
+     END";
+
+/// Keys in $3 that have a `scheduled` job row of kind $2 for tenant $1.
+const JOB_ROWS_EXIST_SQL: &str = "SELECT job_key FROM job \
+     WHERE tenant_id = $1 AND kind = $2 AND state = 'scheduled' AND job_key = ANY($3)";
 
 /// Deletes keyed job ($2 kind, $3 key) of tenant $1.
 const DELETE_KEYED_SQL: &str =
@@ -64,6 +95,7 @@ pub(crate) async fn ensure_keyed_job_tx(
     key: &str,
     due_in: Duration,
     period: Option<Duration>,
+    payload: Option<&str>,
 ) -> Result<()> {
     sqlx::query(ENSURE_KEYED_SQL)
         .bind(tenant)
@@ -71,6 +103,7 @@ pub(crate) async fn ensure_keyed_job_tx(
         .bind(key)
         .bind(period.map(millis))
         .bind(millis(due_in))
+        .bind(payload)
         .execute(&mut **tx)
         .await
         .map_err(internal("ensure keyed job"))?;
@@ -164,17 +197,51 @@ impl PgStore {
         Ok(KeyedReconcile { inserted, deleted })
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub async fn ensure_keyed_job(
         &self,
         kind: &str,
         key: &str,
         due_in: Duration,
         period: Option<Duration>,
+        payload: Option<&str>,
     ) -> Result<()> {
         let mut tx: WriteTx = self.begin_owner_write().await?;
-        ensure_keyed_job_tx(&mut tx, self.tenant(), kind, key, due_in, period).await?;
+        ensure_keyed_job_tx(&mut tx, self.tenant(), kind, key, due_in, period, payload).await?;
         tx.commit().await.map_err(db)
+    }
+
+    pub async fn ensure_keyed_job_add_member(
+        &self,
+        kind: &str,
+        key: &str,
+        member: &str,
+    ) -> Result<()> {
+        let mut tx: WriteTx = self.begin_owner_write().await?;
+        sqlx::query(ENSURE_KEYED_ADD_MEMBER_SQL)
+            .bind(self.tenant())
+            .bind(kind)
+            .bind(key)
+            .bind(member)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal("ensure keyed job add member"))?;
+        tx.commit().await.map_err(db)
+    }
+
+    pub async fn job_rows_exist(&self, kind: &str, keys: &[&str]) -> Result<HashSet<String>> {
+        let mut tx = self.begin().await?;
+        let rows = sqlx::query(JOB_ROWS_EXIST_SQL)
+            .bind(self.tenant())
+            .bind(kind)
+            .bind(keys)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(internal("check job rows exist"))?;
+        tx.commit().await.map_err(db)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| r.get::<String, _>("job_key"))
+            .collect())
     }
 
     #[cfg(any(test, feature = "test-support"))]

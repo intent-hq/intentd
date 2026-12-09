@@ -269,6 +269,23 @@ pub async fn restore_registries(services: &Services, orchestration: &impl Admiss
     // `identity.primary-refresh`: see `shared_jobs`.
 }
 
+/// Seed the one-shot startup jobs (completion recovery, agent resumes,
+/// event-subscription catch-up) after [`restore_registries`] and before the
+/// job runner starts. Refused on a replica
+/// ([`Services::refuse_owner_start`]).
+///
+/// Currently a no-op placeholder; slices 4a, 4s and 4e populate it.
+#[expect(
+    clippy::unused_async,
+    reason = "slices 4a, 4s and 4e write startup job rows here"
+)]
+pub async fn seed_startup_jobs(services: &Services, orchestration: &impl Admission) {
+    if services.refuse_owner_start("seed_startup_jobs") {
+        return;
+    }
+    let _ = orchestration.allowed();
+}
+
 /// The backend's startup sweeps and background loops, started under their
 /// admissions.
 #[must_use]
@@ -886,6 +903,7 @@ impl TenantRuntime {
             }
         });
         restore_registries(services, orchestration).await;
+        seed_startup_jobs(services, orchestration).await;
         let mut background = start_background(services, data_dir, startup_work, orchestration);
         let job_runner = JobRunnerSlot::new(
             start_job_runner(services, startup_work, orchestration, sweeps),
