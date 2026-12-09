@@ -2838,12 +2838,13 @@ needed) or focuses the thread in Assistant; older versions may differ.
 
 <!-- Sources: packages/cloudlands-fe/src/lib/utils/workspaces-link-handler.ts; packages/intentd/crates/intent-acp/src/mcp_server/bindings/mod.rs; packages/intentd/crates/intent-services/resources/agent-instructions/v3.20/common.md. -->
 
-In agent chat, highlight any snippet in the conversation and start typing to open a floating
-comment box anchored to that selection. Press **Enter** to insert the snippet as a Markdown
-blockquote followed by your comment into the prompt box with focus at the end, then press
-**Enter** again to send it. **Shift+Enter** adds a new line inside the comment box, and
-**Escape** cancels without changing the prompt. Repeating the action appends another quoted
-comment below the existing draft. Older versions may differ.
+In agent chat, highlight any snippet in the conversation to open a floating comment box
+anchored to that selection without interrupting copy or search. Start typing, click into the
+box, or press **Enter** to insert the snippet as a Markdown blockquote followed by your
+comment into the prompt box with focus at the end, then press **Enter** again to send it.
+**Shift+Enter** adds a new line inside the comment box, and **Escape** cancels without
+changing the prompt. Repeating the action appends another quoted comment below the existing
+draft. Older versions may differ.
 
 <!-- Sources: packages/cloudlands-fe/src/lib/components/chat/{ChatPanel,ChatSelectionQuotePopover}.svelte; packages/cloudlands-fe/src/lib/components/chat/chat-selection-quote.ts; packages/cloudlands-fe/src/lib/components/chat/input/{SimpleRichInput,TipTapEditor}.svelte. -->
 
