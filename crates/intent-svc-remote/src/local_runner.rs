@@ -241,11 +241,11 @@ async fn ready(
             // runner in its folder would only fight it.
             Ok(_) => {
                 runner.mark_started();
-                wait_listening(runner, dir, deadline, false).await?
+                wait_listening(runner, dir, deadline, Start::NoPort).await?
             }
             Err(_) if socket_accepts(dir) => {
                 runner.mark_started();
-                wait_listening(runner, dir, deadline, false).await?
+                wait_listening(runner, dir, deadline, Start::Unresponsive).await?
             }
             Err(_) => {
                 if feature.links_closed() || runner.stopping() {
@@ -269,7 +269,7 @@ async fn ready(
                     }
                     return Err(Error::Internal("this backend is shutting down".into()));
                 }
-                wait_listening(runner, dir, deadline, true).await?
+                wait_listening(runner, dir, deadline, Start::Spawned).await?
             }
         };
         pair(feature, svc, dir, &status).await
@@ -349,14 +349,25 @@ fn start_wait() -> Duration {
         .map_or(START_WAIT, Duration::from_secs)
 }
 
-/// Poll the runner's `system.status` until its listener has a port. Only a
-/// runner `spawned` by this call has a log of this start to quote; one that
-/// was already running logged its warnings when it started.
+/// How [`wait_listening`] found the runner, which decides whether its log
+/// explains a timeout.
+#[derive(Clone, Copy)]
+pub(crate) enum Start {
+    /// This call started it: its log holds this start's warnings.
+    Spawned,
+    /// It answers without a port: its current run logged why.
+    NoPort,
+    /// Its socket accepts but it does not answer: its log dates from its
+    /// own start, not this failure.
+    Unresponsive,
+}
+
+/// Poll the runner's `system.status` until its listener has a port.
 pub(crate) async fn wait_listening(
     runner: &LocalRunner,
     dir: &Path,
     deadline: tokio::time::Instant,
-    spawned: bool,
+    start: Start,
 ) -> Result<Value> {
     loop {
         if dir.join(SOCKET).exists() {
@@ -379,17 +390,19 @@ pub(crate) async fn wait_listening(
             if let Some(child) = crate::lock(&runner.child).as_mut() {
                 let _ = child.start_kill();
             }
-            return Err(Error::Internal(if spawned {
-                format!(
-                    "the runner's intentd did not listen within {}s: {}",
-                    start_wait().as_secs(),
+            let secs = start_wait().as_secs();
+            return Err(Error::Internal(match start {
+                Start::Spawned => format!(
+                    "the runner's intentd did not listen within {secs}s: {}",
                     log_tail(dir)
-                )
-            } else {
-                format!(
-                    "the runner's intentd is running but did not answer within {}s",
-                    start_wait().as_secs()
-                )
+                ),
+                Start::NoPort => format!(
+                    "the runner's intentd answered but had no listener port within {secs}s: {}",
+                    log_tail(dir)
+                ),
+                Start::Unresponsive => {
+                    format!("the runner's intentd did not answer within {secs}s")
+                }
             }));
         }
         // timing-guard: poll interval while the runner starts; it reports
