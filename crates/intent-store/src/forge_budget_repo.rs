@@ -555,6 +555,12 @@ pub(crate) enum BudgetOp<'a> {
         pause: bool,
         probe: bool,
     },
+    /// Test seam: rewinds `refilled_at_ms` by `by`, simulating elapsed
+    /// database-clock time without sleeping.
+    #[cfg(any(test, feature = "test-support"))]
+    RewindRefill {
+        by: Duration,
+    },
 }
 
 /// The PR monitors' pause annotation write that follows a transition in the
@@ -654,6 +660,11 @@ impl BudgetOp<'_> {
                     row.probe_limit = None;
                     row.probe_reset_at_ms = None;
                 }
+                BudgetAnswer::Settled
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            Self::RewindRefill { by } => {
+                row.refilled_at_ms = row.refilled_at_ms.saturating_sub(duration_ms(*by)).max(0);
                 BudgetAnswer::Settled
             }
         }
@@ -921,6 +932,20 @@ impl Store {
         probe: bool,
     ) -> Result<()> {
         self.forge_budget_write(key, BudgetOp::Expire { pause, probe })
+            .await
+            .map(|_| ())
+    }
+
+    /// Test seam: rewinds forge budget `key`'s `refilled_at` timestamp by
+    /// `by`, simulating `by` of elapsed database-clock time without sleeping.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::take_forge_budget`].
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn rewind_forge_budget_refill(&self, key: &str, by: Duration) -> Result<()> {
+        self.forge_budget_write(key, BudgetOp::RewindRefill { by })
             .await
             .map(|_| ())
     }

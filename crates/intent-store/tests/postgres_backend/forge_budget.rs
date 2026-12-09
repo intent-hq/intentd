@@ -114,21 +114,43 @@ parity_test!(the_budget_is_shared_across_handles, |store, tenant, db| {
 
 // An empty bucket refills at the policy rate.
 parity_test!(an_empty_bucket_refills_at_its_rate, |store| {
-    let fast = ForgeBudgetPolicy {
-        rate_per_hour: 36_000,
+    // 1 token per 100 s so wall-clock jitter during the drain cannot refill a
+    // token on its own; elapsed database-clock time is advanced via the store's
+    // refill-clock seam instead of sleeping.
+    let slow = ForgeBudgetPolicy {
+        rate_per_hour: 36,
         capacity: 5,
         ..policy()
     };
-    assert_eq!(drain(&store, &fast).await, 5);
-    let ForgeGrant::Wait(wait) = store.take_forge_budget(KEY, 2, &fast).await.unwrap() else {
+    assert_eq!(drain(&store, &slow).await, 5);
+    let ForgeGrant::Wait(wait) = store.take_forge_budget(KEY, 2, &slow).await.unwrap() else {
         panic!("an empty bucket makes the take wait");
     };
-    assert!(wait <= Duration::from_millis(200), "ten a second: {wait:?}");
-    // timing-guard: the refill is earned by elapsed database-clock time, the thing under test
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        wait <= Duration::from_secs(200) && wait > Duration::from_secs(100),
+        "one token per 100 s: {wait:?}"
+    );
+    // One token's worth of elapsed time still makes a take of 2 wait.
+    store
+        .rewind_forge_budget_refill(KEY, Duration::from_secs(100))
+        .await
+        .unwrap();
+    let ForgeGrant::Wait(half_wait) = store.take_forge_budget(KEY, 2, &slow).await.unwrap() else {
+        panic!("one refilled token is still short of two");
+    };
+    assert!(
+        half_wait <= Duration::from_secs(100),
+        "one token left to refill: {half_wait:?}"
+    );
+    // Another 101 s completes the second token (1 s margin against float rounding
+    // when zero wall-clock milliseconds elapse between calls) and grants the take.
+    store
+        .rewind_forge_budget_refill(KEY, Duration::from_secs(101))
+        .await
+        .unwrap();
     assert!(
         matches!(
-            store.take_forge_budget(KEY, 2, &fast).await.unwrap(),
+            store.take_forge_budget(KEY, 2, &slow).await.unwrap(),
             ForgeGrant::Granted { .. }
         ),
         "tokens refilled after the wait"
