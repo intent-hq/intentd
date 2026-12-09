@@ -446,6 +446,7 @@ settings.list refuse
 settings.reset refuse
 settings.update refuse
 skill.list refuse
+skill.read refuse
 sourceControl.authStatus refuse
 sourceControl.cancelAuth refuse
 sourceControl.checkout.branches refuse
