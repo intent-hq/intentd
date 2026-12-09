@@ -24033,44 +24033,6 @@ fn build_resume_tail_recap(messages: &[AgentMessage]) -> Option<ResumeTailRecap>
     })
 }
 
-/// In-memory visibility reservations for one boot-time recovery sweep. These
-/// never change durable resolution; the normal atomic claim still decides which
-/// automatic or manual resolver wins. Dropping the sweep exposes any unfinished
-/// candidates again, including when startup fails or the worker panics.
-pub struct StartupResumeCandidates {
-    ids: Vec<AgentId>,
-    reserved: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<AgentId>>>,
-}
-
-impl StartupResumeCandidates {
-    /// The fixed candidate set captured before listeners become available.
-    #[must_use]
-    pub fn ids(&self) -> &[AgentId] {
-        &self.ids
-    }
-
-    /// Release one attempted candidate, so a failed resume is immediately
-    /// discoverable even while the remainder of the sweep is still running.
-    pub fn finished(&self, id: &AgentId) {
-        self.reserved
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(id);
-    }
-}
-
-impl Drop for StartupResumeCandidates {
-    fn drop(&mut self) {
-        let mut reserved = self
-            .reserved
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for id in &self.ids {
-            reserved.remove(id);
-        }
-    }
-}
-
 impl Services {
     /// Why an unattended resume (the startup sweep, including the forced
     /// sweep after an update restart, and the wake sweep) must leave
@@ -24143,79 +24105,6 @@ impl Services {
         {
             self.probe_selection_sign_in(provider).await
         }
-    }
-
-    /// Resume one reserved startup candidate, then expose and notify failures.
-    /// The notification invalidates the recovery list; it does not declare a
-    /// terminal agent failure or drive completion watches.
-    ///
-    /// # Errors
-    /// Returns the original resume error after releasing the reservation.
-    pub async fn resume_startup_candidate(
-        &self,
-        candidates: &StartupResumeCandidates,
-        agent_id: &AgentId,
-    ) -> Result<()> {
-        // A held agent goes through the same release + notify path as a failed
-        // resume: the reservation hid its row from `agent.listInterrupted`, and
-        // the `startupRecoveryFailed` update is what makes a window that listed
-        // during the sweep show it again for manual resume.
-        let result = match self.unattended_resume_hold(agent_id).await {
-            Some(reason) => Err(Error::InvalidParams(format!(
-                "left pending for manual resume: {reason}"
-            ))),
-            None => self.resume_interrupted_agent(agent_id).await,
-        };
-        candidates.finished(agent_id);
-        if result.is_err() {
-            // Use the durable pending row's workspace, never a caller-supplied
-            // envelope. A concurrent manual winner may already have removed it.
-            match self.store.get_interrupted_agent(agent_id).await {
-                Ok(Some(pending)) => {
-                    self.publish_agent_mutation_event(
-                        &pending.workspace_id,
-                        agent_id,
-                        AGENT_UPDATED,
-                        json!({"agentId": agent_id, "startupRecoveryFailed": true}),
-                    )
-                    .await;
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(%agent_id, %error, "startup recovery failure notification lookup failed");
-                }
-            }
-        }
-        result
-    }
-
-    /// Capture automatic recovery candidates before exposing listeners.
-    ///
-    /// # Errors
-    /// Returns a store error if the candidate query fails; no reservations are
-    /// installed in that case, so manual recovery remains available.
-    pub async fn prepare_startup_resume(&self) -> Result<StartupResumeCandidates> {
-        // `node_restart` rows wait for their execution node to reconnect via
-        // `resume_exposed_machines` + `node_after_bind`; claiming them at head
-        // startup while the node is offline would fail them into Error.
-        let ids: Vec<_> = self
-            .store
-            .list_interrupted_agents()
-            .await?
-            .into_iter()
-            .filter(|row| {
-                row.reason.as_deref() != Some(crate::agent_session::NODE_RESTART_INTERRUPTED_REASON)
-            })
-            .map(|row| row.agent_id)
-            .collect();
-        self.startup_resume_candidates
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(ids.iter().cloned());
-        Ok(StartupResumeCandidates {
-            ids,
-            reserved: (*self.startup_resume_candidates).clone(),
-        })
     }
 }
 

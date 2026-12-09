@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use intent_core::tenant_fence::SelfFence;
+use intent_services::agent_resume_job::AgentResumeJob;
 use intent_services::attachment_idempotency_sweep::AttachmentIdempotencySweepJob;
 use intent_services::auto_archive::AutoArchiveJob;
 use intent_services::auto_commit::AutoCommitJob;
@@ -246,9 +247,27 @@ pub async fn restore_registries(services: &Services, orchestration: &impl Admiss
 
 /// Seed the one-shot startup jobs (completion recovery, agent resumes,
 /// event-subscription catch-up) after [`restore_registries`] and before the
-/// job runner starts. Refused on a replica
+/// job runner starts, using [`crate::resume::resume_on_claim`] to decide
+/// whether `agent.resume` rows are seeded or cleared. Refused on a replica
 /// ([`Services::refuse_owner_start`]).
 pub async fn seed_startup_jobs(services: &Services, orchestration: &impl Admission) {
+    let resume_interrupted = crate::resume::resume_on_claim(
+        services
+            .effective_settings()
+            .agents
+            .resume_interrupted_on_start,
+    );
+    seed_startup_jobs_with_resume(services, orchestration, resume_interrupted).await;
+}
+
+/// [`seed_startup_jobs`] with an explicit `resume_interrupted` decision (used
+/// by `intentd`, which also honors `--resume-all`, update restarts, and
+/// display detection). Refused on a replica ([`Services::refuse_owner_start`]).
+pub async fn seed_startup_jobs_with_resume(
+    services: &Services,
+    orchestration: &impl Admission,
+    resume_interrupted: bool,
+) {
     if services.refuse_owner_start("seed_startup_jobs") {
         return;
     }
@@ -268,8 +287,25 @@ pub async fn seed_startup_jobs(services: &Services, orchestration: &impl Admissi
         let held = std::env::var_os("INTENTD_TEST_STARTUP_COMPLETION_GATE").is_some();
         #[cfg(not(unix))]
         let held = false;
-        if !held {
+        if held {
+            services.hold_startup_completion_gate();
+        } else {
             services.seed_startup_completion_jobs().await;
+        }
+        if resume_interrupted {
+            match services.seed_startup_agent_resume_jobs().await {
+                Ok(0) => {}
+                Ok(seeded) => tracing::info!(seeded, "seeded startup agent.resume jobs"),
+                Err(e) => tracing::error!(
+                    error = %e,
+                    "resume-on-start: failed to seed startup agent.resume jobs"
+                ),
+            }
+        } else if let Err(e) = services.clear_startup_agent_resume_jobs().await {
+            tracing::warn!(
+                error = %e,
+                "clearing leftover startup agent.resume jobs failed"
+            );
         }
     }
 }
@@ -434,6 +470,7 @@ pub fn shared_jobs(
         jobs.push(Arc::new(PrRefreshJob));
         jobs.push(Arc::new(PrMonitorPollJob));
         jobs.push(Arc::new(EventSubscriptionCatchUpJob));
+        jobs.push(Arc::new(AgentResumeJob));
         jobs.extend(intent_services::completion_jobs::completion_job_handlers());
         jobs.extend(intent_svc_runtime::hook_job_handlers());
     }
@@ -652,7 +689,6 @@ pub struct TenantRuntime {
     tasks: Vec<AbortHandle>,
     loops: Vec<AbortHandle>,
     running: Loops,
-    recovery: Recovery,
 }
 
 /// The tenant's loops, stopped by a graceful stop or the self-fence.
@@ -818,81 +854,6 @@ impl JobRunnerSlot {
     }
 }
 
-/// The tenant's startup recovery (the completion reconcile, then the
-/// interrupted-agent resume): run one after the other, stopped between
-/// operations and joined by the self-fence.
-#[derive(Clone)]
-struct Recovery {
-    stop: Arc<tokio::sync::watch::Sender<bool>>,
-    running: Arc<Mutex<Option<JoinHandle<()>>>>,
-    /// Held while a drain joins the reconcile: a drain that overlaps it
-    /// (a graceful stop and the fence) waits for the same join.
-    joining: Arc<tokio::sync::Mutex<()>>,
-    /// How many recovery steps have not finished yet.
-    pending: Arc<tokio::sync::watch::Sender<usize>>,
-}
-
-impl Default for Recovery {
-    fn default() -> Self {
-        Self {
-            stop: Arc::new(tokio::sync::watch::channel(false).0),
-            running: Arc::default(),
-            joining: Arc::default(),
-            pending: Arc::new(tokio::sync::watch::channel(0).0),
-        }
-    }
-}
-
-/// Counts one recovery step as finished when dropped, even when it is
-/// aborted or panics.
-struct StepDone(Arc<tokio::sync::watch::Sender<usize>>);
-
-impl Drop for StepDone {
-    fn drop(&mut self) {
-        self.0.send_modify(|pending| *pending -= 1);
-    }
-}
-
-impl Recovery {
-    fn stopping(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.stop.subscribe()
-    }
-
-    /// Run `step` once the steps held so far have finished. Each step
-    /// watches [`Self::stopping`] itself, so a stop request ends it between
-    /// operations.
-    fn then(&self, step: impl std::future::Future<Output = ()> + Send + 'static) {
-        let mut running = lock(&self.running);
-        let previous = running.take();
-        self.pending.send_modify(|pending| *pending += 1);
-        let done = StepDone(self.pending.clone());
-        *running = Some(intent_core::spawn_daemon(async move {
-            let _done = done;
-            if let Some(previous) = previous {
-                let _ = previous.await;
-            }
-            step.await;
-        }));
-    }
-
-    async fn finished(&self) {
-        let _ = self
-            .pending
-            .subscribe()
-            .wait_for(|pending| *pending == 0)
-            .await;
-    }
-
-    async fn drain(&self) {
-        self.stop.send_replace(true);
-        let _joining = self.joining.lock().await;
-        let running = lock(&self.running).take();
-        if let Some(running) = running {
-            let _ = running.await;
-        }
-    }
-}
-
 impl TenantRuntime {
     /// Restore and start the tenant's work over `services`, as the daemon
     /// does for its one backend, and register all of it on `runner`, the
@@ -939,7 +900,6 @@ impl TenantRuntime {
                 tasks: Vec::new(),
                 loops: Vec::new(),
                 running: Loops::default(),
-                recovery: Recovery::default(),
             };
         }
         let connections = ClientConnections::default();
@@ -994,14 +954,8 @@ impl TenantRuntime {
             runner.adopt_task(task);
         }
         let stopping = services.clone();
-        let recovery = Recovery::default();
-        let draining = recovery.clone();
         let looping = running.clone();
         runner.on_tasks(move || async move {
-            // Before the agent manager stops: a wake the reconcile admitted
-            // finishes (its durable claim is never stranded); later ones are
-            // skipped.
-            draining.drain().await;
             looping.stop().await;
             stopping.shutdown_pty_sessions().await;
             stopping.host_exec_runtime().shutdown().await;
@@ -1014,7 +968,6 @@ impl TenantRuntime {
             tasks,
             loops,
             running,
-            recovery,
         }
     }
 
@@ -1035,36 +988,6 @@ impl TenantRuntime {
         services: &Services,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
         self.running.job_runner.stop(services)
-    }
-
-    /// Resume the agents a stop interrupted (`candidates`, from
-    /// `Services::prepare_startup_resume`) on a task of its own, as `intentd`
-    /// does at start. The tenant's self-fence stops it between agents and joins
-    /// it before the agent manager stops.
-    pub fn resume_interrupted(
-        &self,
-        services: &Services,
-        candidates: intent_services::StartupResumeCandidates,
-    ) {
-        let services = services.clone();
-        let stopping = self.recovery.stopping();
-        self.recovery.then(async move {
-            crate::resume::run_startup_resume_sweep(&services, candidates, stopping).await;
-        });
-    }
-
-    /// Wait until the tenant's startup recovery (completion reconcile and
-    /// interrupted-agent resume) has finished or was stopped.
-    pub async fn recovered(&self) {
-        self.recovery.finished().await;
-    }
-
-    /// Stop the startup reconcile between operations and join it. A
-    /// graceful stop runs it once admission is closed, before the agent
-    /// checkpoint; the self-fence does it again (a no-op by then).
-    pub fn drain_reconcile(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let recovery = self.recovery.clone();
-        async move { recovery.drain().await }
     }
 
     /// The tenant's client connections.
@@ -1088,8 +1011,6 @@ impl TenantRuntime {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     use super::*;
 
     fn slot(runner: JoinHandle<()>, budget: Duration) -> JobRunnerSlot {
@@ -1196,75 +1117,6 @@ mod tests {
             job_runner_stop_budget(&limits),
             DEFAULT_JOB_RUNNER_STOP_BUDGET
         );
-    }
-
-    /// The fence's drain tells the reconcile to stop and waits until it
-    /// has: an operation it already admitted finishes first.
-    #[tokio::test]
-    async fn the_drain_stops_the_reconcile_and_waits_for_it() {
-        let recovery = Recovery::default();
-        let mut stopping = recovery.stopping();
-        let finished = Arc::new(AtomicBool::new(false));
-        let done = finished.clone();
-        recovery.then(async move {
-            let _ = stopping.wait_for(|stop| *stop).await;
-            // The admitted operation's last step, after the stop request.
-            tokio::task::yield_now().await;
-            done.store(true, Ordering::SeqCst);
-        });
-        recovery.drain().await;
-        assert!(
-            finished.load(Ordering::SeqCst),
-            "the drain joined the reconcile"
-        );
-        // Draining again (nothing held) returns at once.
-        recovery.drain().await;
-    }
-
-    /// A graceful drain and the fence's drain overlap: the fence's waits
-    /// for the same reconcile, so its tasks step cannot report a clean stop
-    /// while the reconcile still runs; past its budget it records an
-    /// overrun.
-    #[tokio::test(start_paused = true)]
-    async fn overlapping_drains_wait_for_the_same_reconcile() {
-        use intent_core::tenant_fence::{FenceStep, SelfFence, TenantFence};
-
-        let recovery = Recovery::default();
-        let (release, held) = tokio::sync::oneshot::channel::<()>();
-        recovery.then(async move {
-            let _ = held.await;
-        });
-        let graceful = tokio::spawn({
-            let recovery = recovery.clone();
-            async move { recovery.drain().await }
-        });
-        // The graceful drain has taken the reconcile and waits for it.
-        tokio::task::yield_now().await;
-        let second = recovery.clone();
-        assert!(
-            tokio::time::timeout(
-                intentd_test_support::test_timeout(Duration::from_millis(50)),
-                second.drain()
-            )
-            .await
-            .is_err(),
-            "a second drain waits for the held reconcile"
-        );
-
-        let fence = TenantFence::new();
-        let mut runner = SelfFence::new(fence.clone()).with_step_budget(Duration::from_millis(100));
-        let draining = recovery.clone();
-        runner.on_tasks(move || async move { draining.drain().await });
-        fence.fire("lease lost");
-        let report = runner.run().await;
-        assert!(
-            report.overran.contains(&FenceStep::Tasks),
-            "the fence's tasks step overran while the reconcile ran: {report:?}"
-        );
-
-        let _ = release.send(());
-        graceful.await.unwrap();
-        recovery.drain().await;
     }
 
     struct FixedAdmission(bool);

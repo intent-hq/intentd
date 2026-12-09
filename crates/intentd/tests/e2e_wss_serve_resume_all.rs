@@ -413,7 +413,7 @@ async fn serve_resume_all_auto_resumes_interrupted_agents() {
     );
     eprintln!("✓ Interrupted agents list is empty on first connect");
 
-    wait_for_sweep(&data_dir).await;
+    wait_for_resume_jobs_in_dir(&data_dir, &[created_agent_id.as_str()]).await;
 
     // Phase 4: Poll agent status to confirm turn completion (agent reached idle)
     eprintln!("Phase 4: Poll agent status to confirm turn completion");
@@ -629,7 +629,7 @@ async fn setting_on_resumes_without_resume_all_flag() {
     );
     eprintln!("✓ Interrupted agents list is empty on first connect");
 
-    wait_for_sweep(&data_dir).await;
+    wait_for_resume_jobs_in_dir(&data_dir, &[created_agent_id.as_str()]).await;
 
     // Phase 4: Poll agent status to confirm turn completion (agent reached idle)
     eprintln!("Phase 4: Poll agent status to confirm turn completion");
@@ -774,19 +774,58 @@ impl RecoveryFixture {
     }
 }
 
-async fn wait_for_sweep(data_dir: &Path) {
+async fn wait_for_resume_jobs_in_dir(data_dir: &Path, agent_ids: &[&str]) {
+    use sqlx::Connection as _;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(data_dir.join("intentd.db"))
+        .read_only(true);
     timeout(common::rpc_read_timeout(), async {
         loop {
-            let log = std::fs::read_to_string(data_dir.join("daemon.log")).unwrap();
-            if log.contains("resume-on-start: auto-resume sweep complete") {
+            let mut conn = sqlx::SqliteConnection::connect_with(&options)
+                .await
+                .expect("open daemon db read-only");
+            let mut remaining = 0i64;
+            for id in agent_ids {
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM job WHERE kind = ?1 AND job_key = ?2 AND state = 'scheduled'",
+                )
+                .bind(intent_store::AGENT_RESUME_JOB_KIND)
+                .bind(id)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+                remaining += count;
+            }
+            conn.close().await.unwrap();
+            if remaining == 0 {
                 return;
             }
-            // timing-guard: poll an observable sweep-completion barrier
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            // timing-guard: poll until all seeded `agent.resume` rows finish
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("sweep completes after release");
+    .expect("seeded agent.resume jobs complete");
+}
+
+async fn wait_for_sweep(fixture: &RecoveryFixture) {
+    let keys: Vec<&str> = fixture.agents.iter().map(|id| id.0.as_str()).collect();
+    timeout(common::rpc_read_timeout(), async {
+        loop {
+            let pending = fixture
+                .store
+                .job_rows_exist(intent_store::AGENT_RESUME_JOB_KIND, &keys)
+                .await
+                .unwrap();
+            if pending.is_empty() {
+                return;
+            }
+            // timing-guard: poll until all seeded `agent.resume` rows finish
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("seeded agent.resume jobs complete after release");
 }
 
 /// The gate holds the actual startup sweep, rather than a provider turn (which
@@ -821,7 +860,7 @@ async fn startup_recovery_serves_rpcs_while_sweep_is_held() {
         "the sweep is still held"
     );
     release.write_u8(1).await.unwrap();
-    wait_for_sweep(fixture.root.path()).await;
+    wait_for_sweep(&fixture).await;
     assert!(fixture
         .store
         .list_interrupted_agents()
@@ -841,7 +880,7 @@ async fn startup_recovery_disabled_keeps_candidates_visible() {
     let pending = wss_rpc(&mut ws, 1, "agent.listInterrupted", json!({})).await;
     assert_eq!(pending["agents"].as_array().unwrap().len(), 2);
     let log = std::fs::read_to_string(fixture.root.path().join("daemon.log")).unwrap();
-    assert!(!log.contains("resume-on-start: resuming interrupted agents"));
+    assert!(!log.contains("seeded startup agent.resume jobs"));
     let decision = log
         .lines()
         .find(|line| line.contains("startup interrupted-agent resume decision"))
@@ -866,7 +905,7 @@ async fn startup_recovery_opt_in_resumes_without_flag_or_setting() {
         .expect("opted-in sweep reached gate")
         .unwrap();
     release.write_u8(1).await.unwrap();
-    wait_for_sweep(fixture.root.path()).await;
+    wait_for_sweep(&fixture).await;
     assert!(fixture
         .store
         .list_interrupted_agents()
@@ -907,7 +946,7 @@ async fn startup_recovery_manual_resolution_wins_before_automatic_claim() {
     assert_eq!(result["resumed"], json!([fixture.agents[0]]));
     assert_eq!(result["abandoned"], json!([fixture.agents[1]]));
     release.write_u8(1).await.unwrap();
-    wait_for_sweep(fixture.root.path()).await;
+    wait_for_sweep(&fixture).await;
     for (i, id) in fixture.agents.iter().enumerate() {
         let session = fixture
             .store
@@ -1018,7 +1057,7 @@ async fn startup_recovery_insecure_ws_serves_while_sweep_is_held() {
     .await
     .expect("insecure WS and UDS ready before recovery release");
     release.write_u8(1).await.unwrap();
-    wait_for_sweep(fixture.root.path()).await;
+    wait_for_sweep(&fixture).await;
     fixture.store.close().await;
 }
 
@@ -1275,7 +1314,7 @@ async fn startup_completion_recovery_serves_wss_before_waking_parents() {
         } else {
             release.write_u8(1).await.unwrap();
         }
-        wait_for_sweep(fixture.root.path()).await;
+        wait_for_sweep(&fixture).await;
         timeout(common::rpc_read_timeout(), async {
             loop {
                 if fixture

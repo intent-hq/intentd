@@ -1349,3 +1349,196 @@ parity_test!(completion_keyed_kinds_reconcile_deletes_orphans, |store| {
         .unwrap()
         .is_some());
 });
+
+parity_test!(
+    delete_keyed_jobs_by_kind_clears_only_matching_kind,
+    |store| {
+        store
+            .ensure_keyed_job(
+                intent_store::AGENT_RESUME_JOB_KIND,
+                "agent-1",
+                Duration::ZERO,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .ensure_keyed_job(
+                intent_store::AGENT_RESUME_JOB_KIND,
+                "agent-2",
+                Duration::ZERO,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .ensure_keyed_job(
+                intent_store::COMPLETION_CHILD_JOB_KIND,
+                "child-1",
+                Duration::ZERO,
+                None,
+                Some(r#"{"origin":"live"}"#),
+            )
+            .await
+            .unwrap();
+
+        let deleted = store
+            .delete_keyed_jobs_by_kind(intent_store::AGENT_RESUME_JOB_KIND)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 2);
+        assert!(store
+            .job_rows_exist(intent_store::AGENT_RESUME_JOB_KIND, &["agent-1", "agent-2"])
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .job_status(intent_store::COMPLETION_CHILD_JOB_KIND, "child-1")
+            .await
+            .unwrap()
+            .is_some());
+    }
+);
+
+parity_test!(
+    has_pending_completion_recovery_jobs_checks_recovery_origin_only,
+    |store| {
+        assert!(!store.has_pending_completion_recovery_jobs().await.unwrap());
+
+        // Live completion.child and non-recovery completion.group do not count.
+        store
+            .ensure_keyed_job(
+                intent_store::COMPLETION_CHILD_JOB_KIND,
+                "child-live",
+                Duration::ZERO,
+                None,
+                Some(r#"{"origin":"live"}"#),
+            )
+            .await
+            .unwrap();
+        store
+            .ensure_completion_group_job("group-live", Duration::ZERO, false)
+            .await
+            .unwrap();
+        assert!(!store.has_pending_completion_recovery_jobs().await.unwrap());
+
+        // Recovery completion.child counts.
+        store
+            .ensure_keyed_job(
+                intent_store::COMPLETION_CHILD_JOB_KIND,
+                "child-rec",
+                Duration::ZERO,
+                None,
+                Some(r#"{"origin":"recovery","watchIds":["w1"]}"#),
+            )
+            .await
+            .unwrap();
+        assert!(store.has_pending_completion_recovery_jobs().await.unwrap());
+
+        // Deleting it clears the check.
+        assert!(store
+            .delete_keyed_job(intent_store::COMPLETION_CHILD_JOB_KIND, "child-rec")
+            .await
+            .unwrap());
+        assert!(!store.has_pending_completion_recovery_jobs().await.unwrap());
+
+        // Recovery completion.group also counts.
+        store
+            .ensure_completion_group_job("group-rec", Duration::ZERO, true)
+            .await
+            .unwrap();
+        assert!(store.has_pending_completion_recovery_jobs().await.unwrap());
+
+        assert!(store
+            .delete_keyed_job(intent_store::COMPLETION_GROUP_JOB_KIND, "group-rec")
+            .await
+            .unwrap());
+        assert!(!store.has_pending_completion_recovery_jobs().await.unwrap());
+    }
+);
+
+parity_test!(
+    reconcile_keyed_jobs_deletes_orphan_agent_resume_rows,
+    |store| {
+        let ws = intent_core::WorkspaceId::new();
+        let now = intent_core::now_iso();
+        store
+            .insert_workspace(&intent_core::Workspace {
+                id: ws.clone(),
+                title: "Agent Resume Reconcile".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let pending_agent = intent_core::AgentId::from("agent-pending");
+        let resolved_agent = intent_core::AgentId::from("agent-resolved");
+        for id in [&pending_agent, &resolved_agent] {
+            store
+                .insert_agent_session(&intent_core::AgentSession {
+                    id: id.clone(),
+                    workspace_id: ws.clone(),
+                    name: id.0.clone(),
+                    provider: Some("mock".into()),
+                    status: intent_core::AgentStatus::RuntimeIdle,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            store
+                .insert_interrupted_agent(id, &ws, "active", &now)
+                .await
+                .unwrap();
+        }
+        assert!(store
+            .set_interrupted_resolution(&resolved_agent, "resumed", &now)
+            .await
+            .unwrap());
+
+        // Seed rows for pending, resolved, and non-existent agents.
+        for key in [
+            pending_agent.0.as_str(),
+            resolved_agent.0.as_str(),
+            "agent-gone",
+        ] {
+            store
+                .ensure_keyed_job(
+                    intent_store::AGENT_RESUME_JOB_KIND,
+                    key,
+                    Duration::ZERO,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let rec = store
+            .reconcile_keyed_jobs(&intent_store::AGENT_RESUME_KEYED_KIND)
+            .await
+            .unwrap();
+        assert_eq!(rec.inserted, 0, "agent.resume never auto-inserts");
+        assert_eq!(rec.deleted, 2, "resolved and missing agents are pruned");
+        let remaining = store
+            .job_rows_exist(
+                intent_store::AGENT_RESUME_JOB_KIND,
+                &[
+                    pending_agent.0.as_str(),
+                    resolved_agent.0.as_str(),
+                    "agent-gone",
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            remaining,
+            std::collections::HashSet::from([pending_agent.0])
+        );
+    }
+);

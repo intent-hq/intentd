@@ -123,6 +123,7 @@ mod assistant_context;
 pub fn app_guide_help(topic: &str) -> Option<std::result::Result<String, String>> {
     assistant_context::help(topic)
 }
+pub mod agent_resume_job;
 mod attachment_upload;
 mod auggie_cli;
 pub mod auto_commit;
@@ -456,7 +457,6 @@ pub use agent_manager::{
 // Re-export the suspend-overlap query trait (Task C) so the composition root
 // can implement it on the daemon's `SuspendTracker` and wire it via
 // [`Services::with_suspend_tracker`].
-pub use agent_ops::StartupResumeCandidates;
 pub use agent_session::SuspendOverlapQuery;
 pub use agent_subscriptions::StartupCompletionRecovery;
 pub use pending_delete_sweep::PendingDeleteSweep;
@@ -945,10 +945,13 @@ pub struct Services {
     /// Restored startup completion bookkeeping stashed by
     /// `prepare_startup_completion_recovery` for `seed_startup_completion_jobs`.
     startup_completion_recovery: ProcessLocal<Arc<Mutex<Option<StartupCompletionRecovery>>>>,
-    /// Keys of `(completion.group, completion.child)` rows seeded at startup so
-    /// `run_startup_resume_sweep` waits for completion recovery before resuming
-    /// interrupted agents (until slice 4e moves resumes onto jobs).
-    startup_completion_seeded_keys: ProcessLocal<Arc<Mutex<(Vec<String>, Vec<String>)>>>,
+    /// E2E test seam: true while `INTENTD_TEST_STARTUP_COMPLETION_GATE` is
+    /// held so `agent.resume` jobs defer until completion recovery is seeded.
+    startup_completion_gate_held: ProcessLocal<Arc<std::sync::atomic::AtomicBool>>,
+    /// E2E test seam: true while `INTENTD_TEST_STARTUP_RESUME_GATE` is held so
+    /// seeded `agent.resume` jobs remain in the store (hiding candidates from
+    /// `agent.listInterrupted`) without running until the gate opens.
+    startup_resume_gate_held: ProcessLocal<Arc<std::sync::atomic::AtomicBool>>,
     /// Per-agent consecutive-identical-terminal-failure streak (monorepo#840):
     /// `agent_id → (last error text, consecutive count)`. Incremented by the
     /// terminal-failure handler when the same error text repeats back-to-back,
@@ -1829,7 +1832,6 @@ pub struct Services {
     pending_workspace_deletes: ProcessLocal<delete_grace::OwnedPendingDeletes>,
     workspace_mutations: workspace_mutations::WorkspaceMutations,
     in_flight_workspace_ids: ProcessLocal<Arc<Mutex<HashSet<WorkspaceId>>>>,
-    startup_resume_candidates: ProcessLocal<Arc<Mutex<HashSet<AgentId>>>>,
     /// Agents whose queue drain is parked after a remote `node-shutting-down`
     /// interruption until their reconnect resume continuation is actually
     /// admitted (or the interruption is abandoned/cleared).
@@ -2189,9 +2191,13 @@ impl Services {
                 "startup_completion_recovery",
                 Arc::new(Mutex::new(None)),
             ),
-            startup_completion_seeded_keys: ProcessLocal::new(
-                "startup_completion_seeded_keys",
-                Arc::new(Mutex::new((Vec::new(), Vec::new()))),
+            startup_completion_gate_held: ProcessLocal::new(
+                "startup_completion_gate_held",
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ),
+            startup_resume_gate_held: ProcessLocal::new(
+                "startup_resume_gate_held",
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ),
             agent_failure_streaks: ProcessLocal::new(
                 "agent_failure_streaks",
@@ -2616,10 +2622,6 @@ impl Services {
             ),
             workspace_mutations: workspace_mutations::WorkspaceMutations::default(),
             in_flight_workspace_ids: ProcessLocal::new("in_flight_workspace_ids", Arc::default()),
-            startup_resume_candidates: ProcessLocal::new(
-                "startup_resume_candidates",
-                Arc::default(),
-            ),
             node_restart_drain_parked: ProcessLocal::new(
                 "node_restart_drain_parked",
                 Arc::default(),
@@ -34841,20 +34843,25 @@ impl WorkspaceApi for Services {
 
     fn agent_list_interrupted(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async {
-            // Snapshot reservations BEFORE reading pending rows: recovery may
-            // claim a row and release its reservation during the database await.
-            // Using the later set would expose that stale row as manual work.
+            let initial = self.store.list_interrupted_agents().await?;
+            if initial.is_empty() {
+                return Ok(serde_json::json!({ "agents": [] }));
+            }
+            let keys: Vec<&str> = initial.iter().map(|ia| ia.agent_id.0.as_str()).collect();
+            // Snapshot `agent.resume` reservations BEFORE the authoritative
+            // pending-row read: if a job claims and finishes during the await,
+            // either the re-read excludes it or `reserved` hides it, so a
+            // successfully resumed candidate is never exposed as manual work.
             let reserved = self
-                .startup_resume_candidates
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
+                .store
+                .job_rows_exist(crate::agent_resume_job::AGENT_RESUME_JOB, &keys)
+                .await?;
             let mut rows = self.store.list_interrupted_agents().await?;
             #[cfg(test)]
             if let Some(park) = &self.interrupted_list_park {
                 park.pause().await;
             }
-            rows.retain(|ia| !reserved.contains(&ia.agent_id));
+            rows.retain(|ia| !reserved.contains(&ia.agent_id.0));
             // Cross-workspace surface: a collaborator sees only member workspaces.
             if let Some(visible) = self.visible_workspace_ids().await? {
                 rows.retain(|ia| visible.contains(&ia.workspace_id));

@@ -2058,7 +2058,6 @@ const READ_ONLY_OWNER_LOCAL_READS: &[(&str, &[&str])] = &[
         ],
     ),
     ("agent.listActive", &["agent_manager"]),
-    ("agent.listInterrupted", &["startup_resume_candidates"]),
     ("agent.memoryUsage", &["agent_manager"]),
     ("agent.pendingPermissions", &["agent_manager"]),
     ("agent.workers.list", &["agent_workers"]),

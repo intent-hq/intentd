@@ -2867,27 +2867,24 @@ async fn cmd_serve_owned(
         resume = resume_on_start,
         "startup interrupted-agent resume decision"
     );
-    let startup_candidates = if resume_on_start && orchestration.allowed() {
-        match services.prepare_startup_resume().await {
-            Ok(candidates) => Some(candidates),
-            Err(error) => {
-                tracing::error!(%error, "resume-on-start: failed to list interrupted agents");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    #[cfg(unix)]
+    if resume_on_start
+        && orchestration.allowed()
+        && std::env::var_os("INTENTD_TEST_STARTUP_RESUME_GATE").is_some()
+    {
+        services.hold_startup_resume_gate();
+    }
 
     // Restore groups before watches, without reconciling or waking agents.
     // Live requests must see the complete registries as soon as listeners open;
-    // `seed_startup_jobs` seeds the `completion.group` and `completion.child`
-    // recovery jobs below.
+    // `seed_startup_jobs_with_resume` seeds the `completion.group`,
+    // `completion.child`, and `agent.resume` recovery jobs below.
     if orchestration.allowed() {
         let _ = services.prepare_startup_completion_recovery().await;
     }
     intent_app::tenant::restore_registries(&services, &orchestration).await;
-    intent_app::tenant::seed_startup_jobs(&services, &orchestration).await;
+    intent_app::tenant::seed_startup_jobs_with_resume(&services, &orchestration, resume_on_start)
+        .await;
     let mut tenant_background = intent_app::tenant::start_background(
         &services,
         &config.data_dir,
@@ -3448,6 +3445,8 @@ async fn cmd_serve_owned(
     let startup_recovery = {
         let services = services.clone();
         let dispatch = bootstrap.dispatch.clone();
+        #[cfg(unix)]
+        let resume_gate_enabled = resume_on_start && orchestration.allowed();
         intent_core::spawn_daemon(async move {
             let mut stopping = startup_stopping;
             tokio::select! {
@@ -3468,8 +3467,20 @@ async fn cmd_serve_owned(
                 }
                 services.seed_startup_completion_jobs().await;
             }
-            if let Some(candidates) = startup_candidates {
-                intent_app::resume::run_startup_resume_sweep(&services, candidates, stopping).await;
+            #[cfg(unix)]
+            if resume_gate_enabled {
+                if let Some(path) = std::env::var_os("INTENTD_TEST_STARTUP_RESUME_GATE") {
+                    use tokio::io::AsyncReadExt;
+                    tokio::select! {
+                        biased;
+                        _ = stopping.wait_for(|stop| *stop) => return,
+                        () = async {
+                            let mut gate = tokio::net::UnixStream::connect(path).await.expect("resume test gate");
+                            let _ = gate.read_u8().await;
+                        } => {},
+                    }
+                    services.release_startup_resume_gate();
+                }
             }
         })
     };

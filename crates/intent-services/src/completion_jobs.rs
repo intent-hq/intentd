@@ -588,8 +588,7 @@ impl Services {
         };
         let groups_count = recovery.groups.len();
         let children_count = recovery.children.len();
-        let mut seeded_groups = Vec::with_capacity(groups_count);
-        let mut seeded_children = Vec::with_capacity(children_count);
+        let mut seeded_any = false;
         for group_id in recovery.groups {
             if let Err(e) = self
                 .store
@@ -602,7 +601,7 @@ impl Services {
                     "failed to seed completion.group recovery job"
                 );
             } else {
-                seeded_groups.push(group_id);
+                seeded_any = true;
             }
         }
         for (child, workspace) in recovery.children {
@@ -643,15 +642,11 @@ impl Services {
                     "failed to seed completion.child recovery job"
                 );
             } else {
-                seeded_children.push(child.0);
+                seeded_any = true;
             }
         }
-        if !seeded_groups.is_empty() || !seeded_children.is_empty() {
-            *self
-                .startup_completion_seeded_keys
-                .lock()
-                .expect("startup completion seeded keys poisoned") =
-                (seeded_groups, seeded_children);
+        self.release_startup_completion_gate();
+        if seeded_any {
             self.job_wake.notify_one();
             tracing::info!(
                 groups = groups_count,
@@ -661,53 +656,18 @@ impl Services {
         }
     }
 
-    /// Whether any `completion.group` or `completion.child` row seeded at
-    /// startup is still scheduled (waiting or running). Used by
-    /// `run_startup_resume_sweep` to keep completion recovery ahead of
-    /// interrupted-agent resume until slice 4e moves resumes onto jobs.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal startup-recovery mutex is poisoned.
+    /// Whether any `completion.group` or `completion.child` row with
+    /// `origin = "recovery"` is still scheduled (or the e2e completion test
+    /// gate is still held). Used by `agent.resume` jobs to keep completion
+    /// recovery ahead of interrupted-agent resumes, including across takeover.
     pub async fn has_pending_startup_completion_jobs(&self) -> bool {
-        let (groups, children) = self
-            .startup_completion_seeded_keys
-            .lock()
-            .expect("startup completion seeded keys poisoned")
-            .clone();
-        if groups.is_empty() && children.is_empty() {
-            return false;
-        }
-        let group_refs: Vec<&str> = groups.iter().map(String::as_str).collect();
-        let child_refs: Vec<&str> = children.iter().map(String::as_str).collect();
-        let groups_left = if group_refs.is_empty() {
-            false
-        } else {
-            self.store
-                .job_rows_exist(COMPLETION_GROUP_JOB_KIND, &group_refs)
-                .await
-                .is_ok_and(|set| !set.is_empty())
-        };
-        if groups_left {
+        if self.is_startup_completion_gate_held() {
             return true;
         }
-        let children_left = if child_refs.is_empty() {
-            false
-        } else {
-            self.store
-                .job_rows_exist(COMPLETION_CHILD_JOB_KIND, &child_refs)
-                .await
-                .is_ok_and(|set| !set.is_empty())
-        };
-        if !children_left {
-            let mut guard = self
-                .startup_completion_seeded_keys
-                .lock()
-                .expect("startup completion seeded keys poisoned");
-            guard.0.clear();
-            guard.1.clear();
-        }
-        children_left
+        self.store
+            .has_pending_completion_recovery_jobs()
+            .await
+            .unwrap_or(false)
     }
 
     /// Test helper: spawn a fast in-process job runner wired with

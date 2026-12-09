@@ -76,6 +76,7 @@ pub const KEYED_KINDS: &[KeyedKind] = &[
     crate::pr_refresh_job_repo::PR_REFRESH_KEYED_KIND,
     crate::completion_watch_repo::COMPLETION_CHILD_KEYED_KIND,
     crate::completion_watch_repo::COMPLETION_GROUP_KEYED_KIND,
+    crate::agent_repo::AGENT_RESUME_KEYED_KIND,
 ];
 
 /// What a reconcile changed.
@@ -418,14 +419,39 @@ impl Store {
     }
 
     /// Deletes keyed row (`kind`, `key`) in a write of its own, as a
-    /// resource write does with [`delete_keyed_job_tx`]. For tests.
+    /// resource write does with [`delete_keyed_job_tx`].
     ///
     /// # Errors
     ///
-    /// As [`Store::wake_job`].
-    #[cfg(any(test, feature = "test-support"))]
+    /// `Error::InvalidParams` for an empty kind; as [`Store::wake_job`]
+    /// otherwise.
     pub async fn delete_keyed_job(&self, kind: &str, key: &str) -> Result<bool> {
+        validate_key(kind)?;
         dispatch!(self, backend => backend.delete_keyed_job(kind, key).await)
+    }
+
+    /// Deletes every job row of `kind` for this tenant. Used at startup when
+    /// a one-shot startup kind (such as `agent.resume`) is disabled so
+    /// leftover rows from an earlier run neither hide candidates nor run.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidParams` for an empty kind; as [`Store::wake_job`]
+    /// otherwise.
+    pub async fn delete_keyed_jobs_by_kind(&self, kind: &str) -> Result<u64> {
+        validate_key(kind)?;
+        dispatch!(self, backend => backend.delete_keyed_jobs_by_kind(kind).await)
+    }
+
+    /// Whether any `scheduled` `completion.child` or `completion.group` row
+    /// with `origin = "recovery"` is still present in the job table. A read
+    /// (works on every handle, including across processes after takeover).
+    ///
+    /// # Errors
+    ///
+    /// `Error::Internal` if the read fails.
+    pub async fn has_pending_completion_recovery_jobs(&self) -> Result<bool> {
+        dispatch!(self, backend => backend.has_pending_completion_recovery_jobs().await)
     }
 
     /// Moves job (`kind`, `key`) `by` into the past: its due time and its
@@ -920,7 +946,6 @@ impl crate::SqliteStore {
         .await
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub async fn delete_keyed_job(&self, kind: &str, key: &str) -> Result<bool> {
         let pool = self.write_pool().clone();
         crate::with_write_txn_retry(|| async {
@@ -935,6 +960,41 @@ impl crate::SqliteStore {
             Ok(deleted)
         })
         .await
+    }
+
+    pub async fn delete_keyed_jobs_by_kind(&self, kind: &str) -> Result<u64> {
+        let pool = self.write_pool().clone();
+        crate::with_write_txn_retry(|| async {
+            let deleted = sqlx::query("DELETE FROM job WHERE kind = ?1")
+                .bind(kind)
+                .execute(&pool)
+                .await
+                .map_err(internal("delete keyed jobs by kind"))?
+                .rows_affected();
+            Ok(deleted)
+        })
+        .await
+    }
+
+    pub async fn has_pending_completion_recovery_jobs(&self) -> Result<bool> {
+        let found: i64 = sqlx::query_scalar(
+            "SELECT EXISTS( \
+               SELECT 1 FROM job \
+               WHERE state = 'scheduled' \
+                 AND ( \
+                   (kind = ?1 AND payload IS NOT NULL AND json_valid(payload) \
+                    AND json_extract(payload, '$.origin') = 'recovery') \
+                   OR (kind = ?2 AND payload IS NOT NULL AND json_valid(payload) \
+                       AND json_extract(payload, '$.origin') = 'recovery') \
+                 ) \
+             )",
+        )
+        .bind(crate::completion_watch_repo::COMPLETION_CHILD_JOB_KIND)
+        .bind(crate::completion_watch_repo::COMPLETION_GROUP_JOB_KIND)
+        .fetch_one(self.read_pool())
+        .await
+        .map_err(internal("has pending completion recovery jobs"))?;
+        Ok(found != 0)
     }
 }
 
