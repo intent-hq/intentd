@@ -758,6 +758,98 @@ parity_test!(
     }
 );
 
+// `remove_keyed_job_members` strips handled members from a running row's JSON
+// array payload while keeping members added during the run in insertion order,
+// ignores non-running rows, and handles quotes/backslashes.
+parity_test!(
+    remove_keyed_job_members_keeps_concurrent_additions_in_order,
+    |store| {
+        assert!(matches!(
+            store.remove_keyed_job_members("", "ws-1", &["a"]).await,
+            Err(Error::InvalidParams(_))
+        ));
+        assert!(!store
+            .remove_keyed_job_members("git.auto-commit", "ws-1", &[])
+            .await
+            .unwrap());
+
+        let tricky = r#"agent-"q"\b"#;
+        for m in ["agent-1", tricky, "agent-2"] {
+            store
+                .ensure_keyed_job_add_member("git.auto-commit", "ws-1", m)
+                .await
+                .unwrap();
+        }
+        // Not running yet → no-op.
+        assert!(!store
+            .remove_keyed_job_members("git.auto-commit", "ws-1", &["agent-1"])
+            .await
+            .unwrap());
+
+        let lease = store
+            .acquire_job_lease("git.auto-commit", "ws-1", TTL, 8)
+            .await
+            .unwrap()
+            .unwrap();
+        let run = store.start_job(&lease, HOUR).await.unwrap().unwrap();
+        let initial: Vec<String> =
+            serde_json::from_str(run.payload.as_deref().expect("payload")).unwrap();
+        assert_eq!(initial, vec!["agent-1", tricky, "agent-2"]);
+
+        // Two new members arrive while the run is in flight.
+        store
+            .ensure_keyed_job_add_member("git.auto-commit", "ws-1", "agent-3")
+            .await
+            .unwrap();
+        store
+            .ensure_keyed_job_add_member("git.auto-commit", "ws-1", "agent-4")
+            .await
+            .unwrap();
+
+        // Removing the initial handled batch leaves only the concurrent additions in order.
+        assert!(store
+            .remove_keyed_job_members("git.auto-commit", "ws-1", &["agent-1", tricky, "agent-2"])
+            .await
+            .unwrap());
+        store
+            .finish_job(&lease, JobResult::Done { next: None })
+            .await
+            .unwrap();
+        store.release_lease(lease).await.unwrap();
+
+        // Row stays due because `wake_due_at` was set by the concurrent additions.
+        assert_eq!(
+            due_in(&store, "git.auto-commit", "ws-1").await,
+            Duration::ZERO
+        );
+        let lease2 = store
+            .acquire_job_lease("git.auto-commit", "ws-1", TTL, 8)
+            .await
+            .unwrap()
+            .unwrap();
+        let run2 = store.start_job(&lease2, HOUR).await.unwrap().unwrap();
+        let remaining: Vec<String> =
+            serde_json::from_str(run2.payload.as_deref().expect("payload")).unwrap();
+        assert_eq!(remaining, vec!["agent-3", "agent-4"]);
+
+        // Removing every remaining member leaves an empty array and finishes cleanly.
+        assert!(store
+            .remove_keyed_job_members("git.auto-commit", "ws-1", &["agent-3", "agent-4"])
+            .await
+            .unwrap());
+        store
+            .finish_job(&lease2, JobResult::Done { next: None })
+            .await
+            .unwrap();
+        store.release_lease(lease2).await.unwrap();
+        assert!(store
+            .job_status("git.auto-commit", "ws-1")
+            .await
+            .unwrap()
+            .is_none());
+    }
+);
+
 // `job_rows_exist` returns the subset of requested keys that currently have
 // a `scheduled` row of `kind`, excluding missing, dead and other-kind rows.
 parity_test!(

@@ -254,6 +254,30 @@ impl Store {
         dispatch!(self, backend => backend.ensure_keyed_job_add_member(kind, key, member).await)
     }
 
+    /// Removes `members` from the JSON string-array payload of a currently
+    /// running (`last_started_at IS NOT NULL AND last_finished_at IS NULL`)
+    /// scheduled keyed job row (`kind`, `key`), preserving any members added
+    /// during the run in insertion order. Returns `true` when the row was
+    /// updated. An owner write (guarded by active lease write guards on
+    /// Postgres).
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidParams` for an empty kind; as [`Store::wake_job`]
+    /// otherwise.
+    pub async fn remove_keyed_job_members(
+        &self,
+        kind: &str,
+        key: &str,
+        members: &[&str],
+    ) -> Result<bool> {
+        validate_key(kind)?;
+        if members.is_empty() {
+            return Ok(false);
+        }
+        dispatch!(self, backend => backend.remove_keyed_job_members(kind, key, members).await)
+    }
+
     /// Ensures one-shot `completion.child` row for `child_id` due in `due_in`
     /// with live event `event_json`. If an existing scheduled row has
     /// `origin: "recovery"`, keeps its recovery origin and `watchIds` while
@@ -641,6 +665,42 @@ impl crate::SqliteStore {
             .await
             .map_err(internal("ensure keyed job add member"))?;
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn remove_keyed_job_members(
+        &self,
+        kind: &str,
+        key: &str,
+        members: &[&str],
+    ) -> Result<bool> {
+        let pool = self.write_pool().clone();
+        let members_json = crate::job_repo::kinds_json(members);
+        crate::with_write_txn_retry(|| async {
+            let updated = sqlx::query(
+                "UPDATE job SET payload = COALESCE( \
+                   (SELECT json_group_array(v) FROM ( \
+                      SELECT value AS v FROM json_each(job.payload) \
+                      WHERE type != 'text' OR value NOT IN (SELECT value FROM json_each(?3)) \
+                      ORDER BY CAST(key AS INTEGER) \
+                   )), \
+                   '[]' \
+                 ) \
+                 WHERE kind = ?1 AND job_key = ?2 \
+                 AND state = 'scheduled' \
+                 AND last_started_at IS NOT NULL AND last_finished_at IS NULL \
+                 AND job.payload IS NOT NULL AND json_valid(job.payload) \
+                 AND json_type(job.payload) = 'array'",
+            )
+            .bind(kind)
+            .bind(key)
+            .bind(&members_json)
+            .execute(&pool)
+            .await
+            .map_err(internal("remove keyed job members"))?
+            .rows_affected();
+            Ok(updated > 0)
         })
         .await
     }

@@ -156,6 +156,7 @@ fn the_shared_jobs_are_upkeep_and_orchestration_work() {
             intent_services::auto_retire::AUTO_RETIRE_JOB,
             intent_services::git_root_maintenance::GIT_ROOT_MAINTENANCE_JOB,
             intent_services::tracked_changes_sweep::TRACKED_CHANGES_SWEEP_JOB,
+            intent_services::auto_commit::AUTO_COMMIT_JOB,
             intent_services::jobs::RECONCILE_KEYED_JOB,
             intent_services::pr_refresh_job::PR_REFRESH_JOB,
             intent_services::pr_monitor_job::PR_MONITOR_JOB,
@@ -195,28 +196,34 @@ fn the_shared_jobs_are_upkeep_and_orchestration_work() {
         specs[6].placement,
         intent_services::jobs::JobPlacement::RuntimeHost
     );
-    assert_eq!(specs[7].period, Some(std::time::Duration::from_secs(3600)));
-    assert_eq!(specs[7].first_delay, std::time::Duration::ZERO);
-    assert!(specs[8].keyed, "a PR refresh row per workspace");
-    assert_eq!(specs[8].class, intent_services::jobs::JobClass::Forge);
-    assert!(specs[9].keyed, "a PR monitor row per PR");
-    assert_eq!(specs[9].class, intent_services::jobs::JobClass::Forge);
-    assert!(
-        specs[10].keyed,
-        "one catch-up row per restored subscription"
-    );
-    assert_eq!(specs[10].class, intent_services::jobs::JobClass::Agent);
+    assert!(specs[7].keyed, "one git.auto-commit row per workspace");
+    assert_eq!(specs[7].class, intent_services::jobs::JobClass::Upkeep);
     assert_eq!(
-        specs[10].placement,
+        specs[7].placement,
         intent_services::jobs::JobPlacement::RuntimeHost
     );
-    assert_eq!(specs[10].retry_base, std::time::Duration::from_secs(1));
-    assert!(specs[11].keyed, "a completion.child row per child");
+    assert_eq!(specs[8].period, Some(std::time::Duration::from_secs(3600)));
+    assert_eq!(specs[8].first_delay, std::time::Duration::ZERO);
+    assert!(specs[9].keyed, "a PR refresh row per workspace");
+    assert_eq!(specs[9].class, intent_services::jobs::JobClass::Forge);
+    assert!(specs[10].keyed, "a PR monitor row per PR");
+    assert_eq!(specs[10].class, intent_services::jobs::JobClass::Forge);
+    assert!(
+        specs[11].keyed,
+        "one catch-up row per restored subscription"
+    );
     assert_eq!(specs[11].class, intent_services::jobs::JobClass::Agent);
-    assert!(specs[12].keyed, "a completion.group row per group");
+    assert_eq!(
+        specs[11].placement,
+        intent_services::jobs::JobPlacement::RuntimeHost
+    );
+    assert_eq!(specs[11].retry_base, std::time::Duration::from_secs(1));
+    assert!(specs[12].keyed, "a completion.child row per child");
     assert_eq!(specs[12].class, intent_services::jobs::JobClass::Agent);
-    assert_eq!(specs[13].period, None, "a hook run is keyed, not periodic");
-    assert_eq!(specs[14].period, Some(std::time::Duration::from_secs(300)));
+    assert!(specs[13].keyed, "a completion.group row per group");
+    assert_eq!(specs[13].class, intent_services::jobs::JobClass::Agent);
+    assert_eq!(specs[14].period, None, "a hook run is keyed, not periodic");
+    assert_eq!(specs[15].period, Some(std::time::Duration::from_secs(300)));
 }
 
 /// The desktop daemon's job runner runs the token-usage scan: a scan job

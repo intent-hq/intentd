@@ -433,7 +433,8 @@ impl Services {
     /// Direct trigger point called after publishing any of the four completion
     /// events (`agent:idle`, `agent:failed`, `agent:deleted`, `agent:retired`).
     /// On `agent:idle`, nudges the workspace's `pr.refresh` and stale
-    /// `pr.monitor` job rows. Writes the keyed `completion.child` row when
+    /// `pr.monitor` job rows and enqueues the idle agent onto the workspace's
+    /// `git.auto-commit` job row. Writes the keyed `completion.child` row when
     /// the child has an armed watch or an open unsealed delegation group (as
     /// parent on `agent:idle`), and wakes the in-process job runner.
     pub(crate) async fn agent_completion_triggers(&self, event: &Event) {
@@ -444,8 +445,11 @@ impl Services {
             return;
         }
         if event.event_type == AGENT_IDLE {
-            crate::stack_frame::boxed_await(|| self.refresh_prs_on_agent_idle(&event.workspace_id))
-                .await;
+            crate::stack_frame::boxed_await(|| async {
+                self.refresh_prs_on_agent_idle(&event.workspace_id).await;
+                self.trigger_auto_commit_on_agent_idle(event).await;
+            })
+            .await;
         }
         let Some(child_id) = completion_event_child_id(event) else {
             tracing::warn!(

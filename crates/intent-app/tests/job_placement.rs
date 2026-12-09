@@ -33,6 +33,7 @@ const EXPECTED_PLACEMENTS: &[(&str, JobPlacement)] = &[
     ("hook.wake-outbox", JobPlacement::Any),
     ("git.root-maintenance", JobPlacement::RuntimeHost),
     ("git.tracked-changes-sweep", JobPlacement::RuntimeHost),
+    ("git.auto-commit", JobPlacement::RuntimeHost),
     ("pr.monitor", JobPlacement::RuntimeHost),
     ("event-subscription.catch-up", JobPlacement::RuntimeHost),
     ("completion.child", JobPlacement::RuntimeHost),
@@ -43,6 +44,7 @@ const EXPECTED_PLACEMENTS: &[(&str, JobPlacement)] = &[
 const EXPECTED_HANDLER_TYPES: &[&str] = &[
     "AttachmentIdempotencySweepJob",
     "AutoArchiveJob",
+    "AutoCommitJob",
     "AutoRetireJob",
     "CompletionChildJob",
     "CompletionGroupJob",
