@@ -149,6 +149,13 @@ fn decode_subscription_row(row: &PgRow) -> Result<PersistedEventSubscription> {
             .try_get("batch_window_ms")
             .map_err(|e| Error::Internal(format!("decode batch_window_ms: {e}")))?,
         created_at: text("created_at")?,
+        delivered_seq: {
+            let raw: i64 = row
+                .try_get("delivered_seq")
+                .map_err(|e| Error::Internal(format!("decode delivered_seq: {e}")))?;
+            u64::try_from(raw)
+                .map_err(|_| Error::Internal(format!("delivered_seq out of range: {raw}")))?
+        },
     })
 }
 
@@ -571,12 +578,13 @@ impl PgStore {
         let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO event_subscription (tenant_id, id, workspace_id, subscriber_agent_id, \
-                 event_types, exclude_self, batch_window_ms, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                 event_types, exclude_self, batch_window_ms, created_at, delivered_seq) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
              ON CONFLICT (tenant_id, id) DO UPDATE SET \
                  event_types = excluded.event_types, \
                  exclude_self = excluded.exclude_self, \
-                 batch_window_ms = excluded.batch_window_ms",
+                 batch_window_ms = excluded.batch_window_ms, \
+                 delivered_seq = GREATEST(event_subscription.delivered_seq, excluded.delivered_seq)",
         )
         .bind(self.tenant())
         .bind(&s.id)
@@ -586,6 +594,7 @@ impl PgStore {
         .bind(i64::from(s.exclude_self))
         .bind(s.batch_window_ms)
         .bind(&s.created_at)
+        .bind(seq_to_db(s.delivered_seq))
         .execute(&mut *tx)
         .await
         .map_err(|e| Error::Internal(format!("upsert event_subscription failed: {e}")))?;
@@ -596,7 +605,7 @@ impl PgStore {
         let mut tx = self.begin().await?;
         let rows = sqlx::query(
             "SELECT id, workspace_id, subscriber_agent_id, event_types, \
-                 exclude_self, batch_window_ms, created_at \
+                 exclude_self, batch_window_ms, created_at, delivered_seq \
              FROM event_subscription WHERE tenant_id = $1 \
              ORDER BY created_at COLLATE \"C\", row_seq",
         )
@@ -606,6 +615,51 @@ impl PgStore {
         .map_err(|e| Error::Internal(format!("list event subscriptions: {e}")))?;
         tx.commit().await.map_err(db)?;
         rows.iter().map(decode_subscription_row).collect()
+    }
+
+    pub async fn get_event_subscription(
+        &self,
+        id: &str,
+    ) -> Result<Option<PersistedEventSubscription>> {
+        let mut tx = self.begin().await?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, subscriber_agent_id, event_types, \
+                 exclude_self, batch_window_ms, created_at, delivered_seq \
+             FROM event_subscription WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(self.tenant())
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| Error::Internal(format!("get event subscription: {e}")))?;
+        tx.commit().await.map_err(db)?;
+        row.as_ref().map(decode_subscription_row).transpose()
+    }
+
+    pub async fn advance_event_subscription_delivered_seq(
+        &self,
+        id: &str,
+        delivered_seq: EventSeq,
+    ) -> Result<bool> {
+        let mut tx = self.begin_write().await?;
+        let seq = seq_to_db(delivered_seq);
+        let res = sqlx::query(
+            "UPDATE event_subscription \
+             SET delivered_seq = $3 \
+             WHERE tenant_id = $1 AND id = $2 AND delivered_seq < $3",
+        )
+        .bind(self.tenant())
+        .bind(id)
+        .bind(seq)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            Error::Internal(format!(
+                "advance event_subscription delivered_seq failed: {e}"
+            ))
+        })?;
+        tx.commit().await.map_err(db)?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn delete_event_subscription(&self, id: &str) -> Result<()> {

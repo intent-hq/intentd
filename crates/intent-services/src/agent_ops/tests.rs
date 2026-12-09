@@ -20643,6 +20643,7 @@ async fn discussion_rehydrated_agent_subscription_excludes_human_events() {
             exclude_self: true,
             batch_window_ms: 1,
             created_at: now_iso(),
+            delivered_seq: 0,
         })
         .await
         .unwrap();

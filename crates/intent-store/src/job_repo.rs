@@ -471,6 +471,16 @@ impl Store {
     pub async fn job_status(&self, kind: &str, key: &str) -> Result<Option<JobStatus>> {
         dispatch!(self, backend => backend.job_status(kind, key).await)
     }
+
+    /// The stored payload of job (`kind`, `key`), or `None` when the row does
+    /// not exist or carries no payload.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Internal` if the read fails.
+    pub async fn job_payload(&self, kind: &str, key: &str) -> Result<Option<String>> {
+        dispatch!(self, backend => backend.job_payload(kind, key).await)
+    }
 }
 
 /// This process's wall clock in Unix milliseconds (`SQLite` due times).
@@ -759,6 +769,17 @@ impl crate::SqliteStore {
             tx.commit().await.map_err(internal("finish job commit"))
         })
         .await
+    }
+
+    pub async fn job_payload(&self, kind: &str, key: &str) -> Result<Option<String>> {
+        let payload: Option<Option<String>> =
+            sqlx::query_scalar("SELECT payload FROM job WHERE kind = ? AND job_key = ?")
+                .bind(kind)
+                .bind(key)
+                .fetch_optional(self.read_pool())
+                .await
+                .map_err(internal("read job payload"))?;
+        Ok(payload.flatten())
     }
 
     pub async fn job_status(&self, kind: &str, key: &str) -> Result<Option<JobStatus>> {

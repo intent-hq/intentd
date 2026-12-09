@@ -647,6 +647,7 @@ fn sub(
         exclude_self: true,
         batch_window_ms: 500,
         created_at: created_at.into(),
+        delivered_seq: 0,
     }
 }
 
@@ -732,6 +733,53 @@ parity_test!(event_subscriptions_round_trip, |store, tenant| {
     );
     assert!(got.event_types.is_empty() && !got.exclude_self);
     assert_eq!((got.batch_window_ms, got.created_at.as_str()), (0, TIE));
+    assert_eq!(got.delivered_seq, 0);
+
+    // `get_event_subscription` and monotonic `advance_event_subscription_delivered_seq`.
+    assert!(store
+        .get_event_subscription("s-ghost")
+        .await
+        .unwrap()
+        .is_none());
+    let fetched = store.get_event_subscription("sc").await.unwrap().unwrap();
+    assert_eq!(fetched.id, "sc");
+    assert_eq!(fetched.delivered_seq, 0);
+    assert!(store
+        .advance_event_subscription_delivered_seq("sc", 42)
+        .await
+        .unwrap());
+    assert!(!store
+        .advance_event_subscription_delivered_seq("sc", 42)
+        .await
+        .unwrap());
+    assert!(!store
+        .advance_event_subscription_delivered_seq("sc", 10)
+        .await
+        .unwrap());
+    assert!(!store
+        .advance_event_subscription_delivered_seq("s-ghost", 99)
+        .await
+        .unwrap());
+    assert_eq!(
+        store
+            .get_event_subscription("sc")
+            .await
+            .unwrap()
+            .unwrap()
+            .delivered_seq,
+        42
+    );
+    // An upsert with a lower delivered_seq never regresses the stored cursor.
+    store.upsert_event_subscription(&changed).await.unwrap();
+    assert_eq!(
+        store
+            .get_event_subscription("sc")
+            .await
+            .unwrap()
+            .unwrap()
+            .delivered_seq,
+        42
+    );
 
     store.delete_event_subscription("sB").await.unwrap();
     store.delete_event_subscription("sB").await.unwrap();

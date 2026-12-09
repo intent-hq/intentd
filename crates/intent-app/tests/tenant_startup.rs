@@ -159,6 +159,7 @@ fn the_shared_jobs_are_upkeep_and_orchestration_work() {
             intent_services::jobs::RECONCILE_KEYED_JOB,
             intent_services::pr_refresh_job::PR_REFRESH_JOB,
             intent_services::pr_monitor_job::PR_MONITOR_JOB,
+            intent_services::event_subscriptions::EVENT_SUBSCRIPTION_CATCH_UP_JOB,
             intent_store::HOOK_JOB_KIND,
             intent_svc_runtime::hook_jobs::HOOK_WAKE_OUTBOX_JOB,
         ]
@@ -198,8 +199,18 @@ fn the_shared_jobs_are_upkeep_and_orchestration_work() {
     assert_eq!(specs[8].class, intent_services::jobs::JobClass::Forge);
     assert!(specs[9].keyed, "a PR monitor row per PR");
     assert_eq!(specs[9].class, intent_services::jobs::JobClass::Forge);
-    assert_eq!(specs[10].period, None, "a hook run is keyed, not periodic");
-    assert_eq!(specs[11].period, Some(std::time::Duration::from_secs(300)));
+    assert!(
+        specs[10].keyed,
+        "one catch-up row per restored subscription"
+    );
+    assert_eq!(specs[10].class, intent_services::jobs::JobClass::Agent);
+    assert_eq!(
+        specs[10].placement,
+        intent_services::jobs::JobPlacement::RuntimeHost
+    );
+    assert_eq!(specs[10].retry_base, std::time::Duration::from_secs(1));
+    assert_eq!(specs[11].period, None, "a hook run is keyed, not periodic");
+    assert_eq!(specs[12].period, Some(std::time::Duration::from_secs(300)));
 }
 
 /// The desktop daemon's job runner runs the token-usage scan: a scan job

@@ -17,6 +17,7 @@ use intent_core::tenant_fence::SelfFence;
 use intent_services::attachment_idempotency_sweep::AttachmentIdempotencySweepJob;
 use intent_services::auto_archive::AutoArchiveJob;
 use intent_services::auto_retire::AutoRetireJob;
+use intent_services::event_subscriptions::EventSubscriptionCatchUpJob;
 use intent_services::git_root_maintenance::GitRootMaintenanceJob;
 use intent_services::jobs::JobHandler;
 use intent_services::pr_monitor_job::PrMonitorPollJob;
@@ -269,17 +270,20 @@ pub async fn restore_registries(services: &Services, orchestration: &impl Admiss
 /// event-subscription catch-up) after [`restore_registries`] and before the
 /// job runner starts. Refused on a replica
 /// ([`Services::refuse_owner_start`]).
-///
-/// Currently a no-op placeholder; slices 4a, 4s and 4e populate it.
-#[expect(
-    clippy::unused_async,
-    reason = "slices 4a, 4s and 4e write startup job rows here"
-)]
 pub async fn seed_startup_jobs(services: &Services, orchestration: &impl Admission) {
     if services.refuse_owner_start("seed_startup_jobs") {
         return;
     }
-    let _ = orchestration.allowed();
+    if orchestration.allowed() {
+        match services.seed_event_subscription_catch_up_jobs().await {
+            Ok(0) => {}
+            Ok(seeded) => tracing::info!(seeded, "seeded startup event-subscription catch-up jobs"),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "seeding event-subscription catch-up jobs failed"
+            ),
+        }
+    }
 }
 
 /// The backend's startup sweeps and background loops, started under their
@@ -440,6 +444,7 @@ pub fn shared_jobs(
         ));
         jobs.push(Arc::new(PrRefreshJob));
         jobs.push(Arc::new(PrMonitorPollJob));
+        jobs.push(Arc::new(EventSubscriptionCatchUpJob));
         jobs.extend(intent_svc_runtime::hook_job_handlers());
     }
     jobs

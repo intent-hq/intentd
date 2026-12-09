@@ -8,7 +8,7 @@ use intent_core::repository_request::{
 use intent_core::{review_monitor::ReviewMonitorBinding, Event, Result};
 
 pub(crate) enum BroadcastEvent {
-    Public(Event),
+    Public(Event, Option<intent_store::EventSeq>),
     Monitor(MonitorEvent),
     // Routing identity only; no message, binding, or private content.
     HistoryChanged(String),
@@ -20,7 +20,7 @@ impl std::ops::Deref for BroadcastEvent {
     type Target = Event;
     fn deref(&self) -> &Event {
         match self {
-            Self::Public(event) => event,
+            Self::Public(event, _) => event,
             Self::Monitor(_) | Self::HistoryChanged(_) => {
                 panic!("private monitor event has no public projection")
             }

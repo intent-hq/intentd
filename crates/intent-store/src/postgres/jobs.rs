@@ -334,6 +334,21 @@ impl PgStore {
         tx.commit().await.map_err(db)
     }
 
+    pub async fn job_payload(&self, kind: &str, key: &str) -> Result<Option<String>> {
+        let mut tx = self.begin().await?;
+        let payload: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT payload FROM job WHERE tenant_id = $1 AND kind = $2 AND job_key = $3",
+        )
+        .bind(self.tenant())
+        .bind(kind)
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal("read job payload"))?;
+        tx.commit().await.map_err(db)?;
+        Ok(payload.flatten())
+    }
+
     pub async fn job_status(&self, kind: &str, key: &str) -> Result<Option<JobStatus>> {
         let mut tx = self.begin().await?;
         let row = sqlx::query(STATUS_SQL)

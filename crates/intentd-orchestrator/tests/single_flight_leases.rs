@@ -12,6 +12,9 @@
 use std::sync::Arc;
 
 use intent_core::{AgentId, AgentSession, AgentStatus, Workspace, WorkspaceId};
+use intent_services::event_subscriptions::{
+    EventSubscriptionCatchUpJob, EVENT_SUBSCRIPTION_CATCH_UP_JOB,
+};
 use intent_services::jobs::{JobContext, JobFuture, JobHandler, JobLimits, JobSpec};
 use intent_services::pr_monitor_job::{PrMonitorPollJob, PR_MONITOR_JOB};
 use intent_services::pr_refresh_job::{PrRefreshJob, PR_REFRESH_JOB};
@@ -527,4 +530,288 @@ async fn a_background_pr_monitor_that_lost_its_job_lease_writes_nothing() {
         .expect("the row stays");
     assert!(!status.finished, "the lost run records no result");
     runner.abort();
+}
+
+/// Wrapper around [`EventSubscriptionCatchUpJob`] that takes its own job lease
+/// via the [`LeaseLoss`](intent_store::LeaseLoss) test seam before delegating
+/// to the real handler, then signals completion.
+struct CatchUpLoseLeaseFirst {
+    ended: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl JobHandler for CatchUpLoseLeaseFirst {
+    fn spec(&self) -> JobSpec {
+        EventSubscriptionCatchUpJob.spec()
+    }
+
+    fn run(&self, ctx: JobContext) -> JobFuture {
+        let ended = Arc::clone(&self.ended);
+        Box::pin(async move {
+            let loss = ctx.lease_loss();
+            loss.take().await.expect("take job lease");
+            let res = EventSubscriptionCatchUpJob.run(ctx).await;
+            ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            res
+        })
+    }
+}
+
+/// A background `event-subscription.catch-up` run keeps its job lease's write
+/// guard: a run whose lease another process took before its guarded writes
+/// writes neither the catch-up wake nor `delivered_seq` (`LeaseLost`) and
+/// records no result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_background_subscription_catch_up_that_lost_its_job_lease_writes_nothing() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("sub-catchup-job-lost");
+    let store_a = open(&pool, &tenant, "process-a").await;
+    let other = open(&pool, &tenant, "process-b").await;
+    let ws = seed_workspace(&store_a).await;
+    let subscriber = AgentId("sub-lost".into());
+    let now = intent_core::now_iso();
+    store_a
+        .insert_agent_session(&AgentSession {
+            id: subscriber.clone(),
+            workspace_id: ws.clone(),
+            name: "Sub".into(),
+            name_explicitly_set: true,
+            status: AgentStatus::Idle,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..AgentSession::default()
+        })
+        .await
+        .expect("seed subscriber");
+    store_a
+        .upsert_event_subscription(&intent_store::PersistedEventSubscription {
+            id: "sub-lease-lost".into(),
+            workspace_id: ws.clone(),
+            subscriber_agent_id: subscriber.clone(),
+            event_types: vec!["note:*".into()],
+            exclude_self: true,
+            batch_window_ms: 500,
+            created_at: now,
+            delivered_seq: 0,
+        })
+        .await
+        .expect("seed subscription");
+    store_a
+        .insert_events(&[intent_store::NewEvent {
+            workspace_id: ws.clone(),
+            event_type: "note:created".into(),
+            actor: intent_core::EventActor {
+                actor_type: intent_core::ActorType::Agent,
+                id: Some("other-agent".into()),
+                ..intent_core::EventActor::default()
+            },
+            timestamp: intent_core::now_iso(),
+            session_id: None,
+            correlation_id: None,
+            parent_event_id: None,
+            metadata: None,
+            data: serde_json::json!({ "ok": true }),
+        }])
+        .await
+        .expect("seed durable event");
+    let to_seq = store_a.max_event_seq().await.unwrap();
+    let payload = serde_json::json!({ "fromSeq": 0, "toSeq": to_seq }).to_string();
+    store_a
+        .ensure_keyed_job(
+            EVENT_SUBSCRIPTION_CATCH_UP_JOB,
+            "sub-lease-lost",
+            Duration::ZERO,
+            None,
+            Some(&payload),
+        )
+        .await
+        .expect("seed catch-up job");
+
+    let a = Services::new_isolated(store_a.clone());
+    let ended = Arc::new(AtomicU32::new(0));
+    let limits = JobLimits {
+        caps: intent_services::jobs::JobCaps::all(4),
+        poll_min: Duration::from_millis(10),
+        poll_max: Duration::from_millis(50),
+        stop_grace: Duration::from_secs(5),
+    };
+    let runner = a
+        .spawn_job_runner(
+            vec![Arc::new(CatchUpLoseLeaseFirst {
+                ended: Arc::clone(&ended),
+            })],
+            limits,
+        )
+        .unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(30)),
+        async {
+            while ended.load(Ordering::SeqCst) == 0 {
+                // timing-guard: poll interval while waiting for the runner
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("the run ends");
+    runner.abort();
+
+    assert!(
+        other
+            .get_agent_messages(&subscriber, None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a run that lost its job lease must not write a catch-up wake"
+    );
+    assert_eq!(
+        other
+            .get_event_subscription("sub-lease-lost")
+            .await
+            .unwrap()
+            .unwrap()
+            .delivered_seq,
+        0,
+        "a run that lost its job lease must not advance delivered_seq"
+    );
+    let status = other
+        .job_status(EVENT_SUBSCRIPTION_CATCH_UP_JOB, "sub-lease-lost")
+        .await
+        .unwrap()
+        .expect("the row stays");
+    assert!(!status.finished, "the lost run records no result");
+}
+
+/// Kill the owner after a durable event is stored (inside the subscription's
+/// batch window) and before delivery: the next owner restores the subscription,
+/// seeds `event-subscription.catch-up`, and delivers the missed event once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_catches_up_once_on_owner_takeover() {
+    use std::time::Duration;
+
+    struct Open;
+    impl intent_app::tenant::Admission for Open {
+        fn allowed(&self) -> bool {
+            true
+        }
+    }
+
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("sub-catchup-takeover");
+    let store_a = open(&pool, &tenant, "owner-a").await;
+    let ws = seed_workspace(&store_a).await;
+    let subscriber = AgentId("sub-takeover".into());
+    let now = intent_core::now_iso();
+    store_a
+        .insert_agent_session(&AgentSession {
+            id: subscriber.clone(),
+            workspace_id: ws.clone(),
+            name: "Sub".into(),
+            name_explicitly_set: true,
+            status: AgentStatus::Idle,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..AgentSession::default()
+        })
+        .await
+        .expect("seed subscriber");
+
+    // Owner A persists a subscription with a long batch window and stores a
+    // matching event, then dies before live delivery runs.
+    let bus_a = intent_services::events::EventBus::new(store_a.clone());
+    let svc_a = Services::new_isolated(store_a.clone()).with_event_bus(bus_a.clone());
+    store_a
+        .upsert_event_subscription(&intent_store::PersistedEventSubscription {
+            id: "sub-takeover-1".into(),
+            workspace_id: ws.clone(),
+            subscriber_agent_id: subscriber.clone(),
+            event_types: vec!["note:*".into()],
+            exclude_self: true,
+            batch_window_ms: 60_000,
+            created_at: now,
+            delivered_seq: store_a.max_event_seq().await.unwrap(),
+        })
+        .await
+        .expect("persist subscription");
+    assert_eq!(
+        svc_a.heal_event_subscriptions_on_startup().await.unwrap(),
+        1
+    );
+    bus_a
+        .publish(&intent_store::NewEvent {
+            workspace_id: ws.clone(),
+            event_type: "note:created".into(),
+            actor: intent_core::EventActor {
+                actor_type: intent_core::ActorType::Agent,
+                id: Some("other-agent".into()),
+                ..intent_core::EventActor::default()
+            },
+            timestamp: intent_core::now_iso(),
+            session_id: None,
+            correlation_id: None,
+            parent_event_id: None,
+            metadata: None,
+            data: serde_json::json!({ "from": "owner-a" }),
+        })
+        .await
+        .expect("publish durable event on owner A");
+    let to_seq = store_a.max_event_seq().await.unwrap();
+    // Kill owner A before its 60s batch window flushes.
+    drop(svc_a);
+    drop(bus_a);
+    drop(store_a);
+
+    // Owner B takes over: restore registries, seed startup jobs, run job runner.
+    let store_b = open(&pool, &tenant, "owner-b").await;
+    let bus_b = intent_services::events::EventBus::new(store_b.clone());
+    let svc_b = Services::new_isolated(store_b.clone()).with_event_bus(bus_b);
+    intent_app::tenant::restore_registries(&svc_b, &Open).await;
+    intent_app::tenant::seed_startup_jobs(&svc_b, &Open).await;
+    let limits = JobLimits {
+        caps: intent_services::jobs::JobCaps::all(4),
+        poll_min: Duration::from_millis(10),
+        poll_max: Duration::from_millis(50),
+        stop_grace: Duration::from_secs(5),
+    };
+    let runner = svc_b
+        .spawn_job_runner(vec![Arc::new(EventSubscriptionCatchUpJob)], limits)
+        .unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(30)),
+        async {
+            loop {
+                if store_b
+                    .job_status(EVENT_SUBSCRIPTION_CATCH_UP_JOB, "sub-takeover-1")
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    break;
+                }
+                // timing-guard: poll interval while waiting for the runner
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("owner B finishes catch-up job");
+    runner.abort();
+
+    let msgs = store_b.get_agent_messages(&subscriber, None).await.unwrap();
+    assert_eq!(msgs.len(), 1, "owner B delivers the missed event once");
+    assert_eq!(
+        msgs[0].id,
+        format!("event-sub-wake:sub-takeover-1:{to_seq}")
+    );
+    assert_eq!(
+        store_b
+            .get_event_subscription("sub-takeover-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .delivered_seq,
+        to_seq
+    );
 }
