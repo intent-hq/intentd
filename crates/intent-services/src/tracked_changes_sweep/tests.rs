@@ -397,13 +397,22 @@ async fn sweep_skips_unscannable_workspaces() {
     track(&svc, &live, "d.rs", "unstaged").await;
 
     let mut memory = std::collections::HashMap::new();
-    assert_eq!(svc.sweep_stale_tracked_changes(&mut memory, None).await, 0);
+    let now = tokio::time::Instant::now();
+    assert_eq!(
+        svc.sweep_stale_tracked_changes(&mut memory, std::time::Duration::ZERO, now, None)
+            .await,
+        0
+    );
     assert_eq!(
         memory.keys().collect::<Vec<_>>(),
         vec![&live],
         "only the scannable workspace marks rows"
     );
-    assert_eq!(svc.sweep_stale_tracked_changes(&mut memory, None).await, 1);
+    assert_eq!(
+        svc.sweep_stale_tracked_changes(&mut memory, std::time::Duration::ZERO, now, None)
+            .await,
+        1
+    );
     assert!(memory.is_empty());
     assert_eq!(paths(&svc, &broken).await.len(), 1);
     assert_eq!(paths(&svc, &pathless).await.len(), 1);
@@ -525,7 +534,14 @@ async fn job_runner_prunes_stale_tracked_changes_in_two_passes() {
         intentd_test_support::test_timeout(Duration::from_secs(15)),
         async {
             loop {
-                if paths(&svc, &ws).await == owned(&[("dirty.rs", "unstaged")]) {
+                let status = svc
+                    .store()
+                    .job_status(TRACKED_CHANGES_SWEEP_JOB, "")
+                    .await
+                    .unwrap();
+                if paths(&svc, &ws).await == owned(&[("dirty.rs", "unstaged")])
+                    && status.is_some_and(|s| s.finished)
+                {
                     break;
                 }
                 // timing-guard: wait for two sweep passes to prune `gone.rs`
@@ -645,20 +661,33 @@ async fn tracked_changes_sweep_stops_when_job_lease_is_lost() {
     track(&svc, &ws2, "gone2.rs", "unstaged").await;
 
     // Pre-mark both workspaces in the job's memory so the run would delete both
-    // if its lease were not lost mid-scan.
+    // if its lease were not lost mid-scan. Use a 1 ms confirmation interval and
+    // let it elapse before starting the runner so the confirming pass is
+    // eligible to delete (the stolen lease keeps any subsequent run from
+    // starting until `taken_holder` is released).
     let job = Arc::new(TrackedChangesSweepJob::new(
-        Duration::from_secs(3600),
+        Duration::from_millis(1),
         Duration::ZERO,
     ));
     {
         let mut mem = job.memory.lock().await;
-        assert_eq!(svc.sweep_stale_tracked_changes(&mut mem, None).await, 0);
+        assert_eq!(
+            svc.sweep_stale_tracked_changes(
+                &mut mem,
+                Duration::from_millis(1),
+                tokio::time::Instant::now(),
+                None,
+            )
+            .await,
+            0
+        );
         assert_eq!(
             mem.len(),
             2,
             "both workspaces marked before the confirming run"
         );
     }
+    tokio::time::sleep(Duration::from_millis(5)).await;
 
     let loss: Arc<Mutex<Option<Arc<intent_store::LeaseLoss>>>> = Arc::default();
     let loss_for_hook = Arc::clone(&loss);
@@ -711,9 +740,10 @@ async fn tracked_changes_sweep_stops_when_job_lease_is_lost() {
     .await
     .expect("lease loss fired during first workspace scan");
 
-    // Let any in-flight draining task finish (its delete must be fenced).
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Drain in-flight store writers deterministically rather than sleeping.
     runner.abort();
+    svc.shutdown_store_writers().await;
+    super::clear_before_scan_hooks(&[&ws1, &ws2]);
 
     assert_eq!(
         paths(&svc, &ws1).await,
@@ -725,6 +755,10 @@ async fn tracked_changes_sweep_stops_when_job_lease_is_lost() {
         owned(&[("gone2.rs", "unstaged")]),
         "second workspace must not be pruned after lease loss"
     );
+    assert!(
+        job.memory.lock().await.is_empty(),
+        "an interrupted pass clears confirmation memory so a retry does not delete prematurely"
+    );
     let status = svc
         .store()
         .job_status(TRACKED_CHANGES_SWEEP_JOB, "")
@@ -733,4 +767,234 @@ async fn tracked_changes_sweep_stops_when_job_lease_is_lost() {
         .expect("job row exists");
     assert!(!status.finished, "a lost run records no completion");
     drop(taken_holder);
+}
+
+/// Losing the job lease after the first workspace was marked clean in pass 1
+/// leaves `TrackedChangesSweepJob`'s confirmation memory empty, so a quick
+/// retry after lease re-acquisition only marks and does not delete before a
+/// full sweep interval.
+#[tokio::test]
+async fn aborted_marking_pass_clears_memory_so_retry_does_not_delete_prematurely() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::{TrackedChangesSweepJob, TRACKED_CHANGES_SWEEP_JOB};
+    use crate::jobs::{JobContext, JobFuture, JobHandler, JobSpec};
+
+    struct HandsOverItsLease {
+        job: Arc<TrackedChangesSweepJob>,
+        loss: Arc<Mutex<Option<Arc<intent_store::LeaseLoss>>>>,
+    }
+
+    impl JobHandler for HandsOverItsLease {
+        fn spec(&self) -> JobSpec {
+            self.job.spec()
+        }
+
+        fn run(&self, ctx: JobContext) -> JobFuture {
+            *self.loss.lock().unwrap() = Some(ctx.lease_loss());
+            self.job.run(ctx)
+        }
+    }
+
+    let repo1 = init_repo();
+    let repo2 = init_repo();
+    let (_t, svc, ws1) = svc_for(Some(&repo1.dir)).await;
+    let ws2 = WorkspaceId::new();
+    let mut row2 = workspace(&ws2);
+    row2.worktree_path = Some(repo2.dir.to_string_lossy().to_string());
+    svc.store().insert_workspace(&row2).await.unwrap();
+    track(&svc, &ws1, "gone1.rs", "unstaged").await;
+    track(&svc, &ws2, "gone2.rs", "unstaged").await;
+
+    let job = Arc::new(TrackedChangesSweepJob::new(
+        Duration::from_secs(3600),
+        Duration::ZERO,
+    ));
+    let loss: Arc<Mutex<Option<Arc<intent_store::LeaseLoss>>>> = Arc::default();
+    let lost_done = Arc::new(tokio::sync::Notify::new());
+    let taken_holder: Arc<Mutex<Option<intent_store::Lease>>> = Arc::default();
+    let seen = Arc::new(AtomicUsize::new(0));
+
+    // Let the first workspace finish marking cleanly, then lose the lease on
+    // the second workspace's scan.
+    for ws in [&ws1, &ws2] {
+        let loss_h = Arc::clone(&loss);
+        let done_h = Arc::clone(&lost_done);
+        let holder_h = Arc::clone(&taken_holder);
+        let seen_h = Arc::clone(&seen);
+        super::set_before_scan_hook(
+            ws,
+            Box::new(move || {
+                Box::pin(async move {
+                    if seen_h.fetch_add(1, Ordering::SeqCst) == 1 {
+                        let seam = loss_h
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .expect("the run's LeaseLoss seam");
+                        let guard = seam.lose().await.expect("lose the job lease");
+                        *holder_h.lock().unwrap() = Some(guard);
+                        done_h.notify_one();
+                    }
+                })
+            }),
+        );
+    }
+
+    let runner = svc
+        .spawn_job_runner(
+            vec![Arc::new(HandsOverItsLease {
+                job: Arc::clone(&job),
+                loss: Arc::clone(&loss),
+            })],
+            fast_limits(),
+        )
+        .expect("spawn job runner");
+
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(15)),
+        lost_done.notified(),
+    )
+    .await
+    .expect("lease loss fired during second workspace scan");
+
+    runner.abort();
+    svc.shutdown_store_writers().await;
+    super::clear_before_scan_hooks(&[&ws1, &ws2]);
+
+    assert!(
+        job.memory.lock().await.is_empty(),
+        "partial clean-row marks from an aborted pass must not be retained"
+    );
+    assert_eq!(paths(&svc, &ws1).await, owned(&[("gone1.rs", "unstaged")]));
+    assert_eq!(paths(&svc, &ws2).await, owned(&[("gone2.rs", "unstaged")]));
+    let status = svc
+        .store()
+        .job_status(TRACKED_CHANGES_SWEEP_JOB, "")
+        .await
+        .unwrap()
+        .expect("job row exists");
+    assert!(!status.finished, "a lost run records no completion");
+
+    // Now release the stolen lease, make the job immediately due again (as a
+    // retry after lease loss), and run a fresh runner with the same job
+    // handler: the retry must only mark (deleting nothing) because the aborted
+    // pass cleared confirmation memory and the 30-minute interval has not
+    // elapsed.
+    let taken = taken_holder
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the stolen lease");
+    svc.store()
+        .release_lease(taken)
+        .await
+        .expect("release stolen lease");
+    // Start a fresh Services on the same store (since `shutdown_store_writers`
+    // closed `svc.store_tasks`) and verify the retry runs to completion
+    // without deleting either workspace's row.
+    let retry_svc = Services::new_isolated(svc.store().clone());
+    retry_svc
+        .store()
+        .pull_job_due(TRACKED_CHANGES_SWEEP_JOB, "", Duration::ZERO)
+        .await
+        .unwrap();
+    let retry_runner = retry_svc
+        .spawn_job_runner(vec![Arc::clone(&job) as Arc<dyn JobHandler>], fast_limits())
+        .expect("spawn retry runner");
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(15)),
+        async {
+            loop {
+                if retry_svc
+                    .store()
+                    .job_status(TRACKED_CHANGES_SWEEP_JOB, "")
+                    .await
+                    .unwrap()
+                    .is_some_and(|s| s.finished)
+                {
+                    break;
+                }
+                // timing-guard: wait for the retry pass to finish
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        },
+    )
+    .await
+    .expect("retry pass completed");
+    retry_runner.abort();
+    retry_svc.shutdown_store_writers().await;
+
+    assert_eq!(
+        paths(&retry_svc, &ws1).await,
+        owned(&[("gone1.rs", "unstaged")]),
+        "retry after aborted pass must only mark, not delete"
+    );
+    assert_eq!(
+        paths(&retry_svc, &ws2).await,
+        owned(&[("gone2.rs", "unstaged")]),
+        "retry after aborted pass must only mark, not delete"
+    );
+    assert_eq!(
+        job.memory.lock().await.len(),
+        2,
+        "retry pass freshly marked both workspaces"
+    );
+}
+
+/// Regression (review P2): an early retry (e.g. 30 s after a marking pass
+/// whose `finish_job` write failed transiently) must not confirm and delete
+/// rows before the full configured sweep interval has elapsed, and must
+/// preserve the original observation instant so the next full-interval pass
+/// confirms them.
+#[tokio::test]
+async fn early_retry_within_interval_does_not_confirm_marked_rows() {
+    use std::time::Duration;
+
+    let repo = init_repo();
+    let (_t, svc, ws) = svc_for(Some(&repo.dir)).await;
+    track(&svc, &ws, "stashed.rs", "unstaged").await;
+
+    let interval = Duration::from_secs(30 * 60);
+    let t0 = tokio::time::Instant::now();
+    let mut memory = std::collections::HashMap::new();
+
+    // Pass 1 at t0: marks `stashed.rs` as clean.
+    assert_eq!(
+        svc.sweep_stale_tracked_changes(&mut memory, interval, t0, None)
+            .await,
+        0
+    );
+    assert_eq!(memory.get(&ws).map(std::collections::HashMap::len), Some(1));
+    let original_seen = *memory.get(&ws).unwrap().values().next().unwrap();
+    assert_eq!(original_seen, t0);
+
+    // Early retry at t0 + 30 s (simulating transient `finish_job` failure):
+    // must NOT delete and must keep `original_seen`.
+    let t_retry = t0 + Duration::from_secs(30);
+    assert_eq!(
+        svc.sweep_stale_tracked_changes(&mut memory, interval, t_retry, None)
+            .await,
+        0,
+        "early retry within sweep interval must not confirm or delete"
+    );
+    assert_eq!(paths(&svc, &ws).await, owned(&[("stashed.rs", "unstaged")]));
+    assert_eq!(
+        *memory.get(&ws).unwrap().values().next().unwrap(),
+        t0,
+        "early retry preserves the original observation instant"
+    );
+
+    // Full interval elapsed (t0 + 30 min): now confirmed and deleted.
+    let t_confirm = t0 + interval;
+    assert_eq!(
+        svc.sweep_stale_tracked_changes(&mut memory, interval, t_confirm, None)
+            .await,
+        1,
+        "pass after full interval confirms and deletes"
+    );
+    assert!(paths(&svc, &ws).await.is_empty());
+    assert!(memory.is_empty());
 }

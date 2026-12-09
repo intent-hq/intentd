@@ -26,13 +26,14 @@
 //! visible to that scan. Any scan failure deletes nothing; paths git cannot
 //! judge ([`PathState::Unknown`]) are kept.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use intent_core::{Result, WorkspaceId};
 use intent_git::attribution::PathState;
 use intent_store::LeaseFence;
+use tokio::time::Instant;
 
 use crate::jobs::{JobClass, JobContext, JobFuture, JobHandler, JobNext, JobPlacement, JobSpec};
 use crate::{git_ops, Services};
@@ -93,11 +94,17 @@ impl JobHandler for TrackedChangesSweepJob {
 
     fn run(&self, ctx: JobContext) -> JobFuture {
         let memory = Arc::clone(&self.memory);
+        let min_confirm_age = self.interval;
         Box::pin(async move {
             let mut guard = memory.lock().await;
             let deleted = ctx
                 .services()
-                .sweep_stale_tracked_changes(&mut guard, Some(ctx.fence()))
+                .sweep_stale_tracked_changes(
+                    &mut guard,
+                    min_confirm_age,
+                    Instant::now(),
+                    Some(ctx.fence()),
+                )
                 .await;
             if deleted > 0 {
                 tracing::info!(deleted, "tracked-changes sweep: pass complete");
@@ -110,8 +117,12 @@ impl JobHandler for TrackedChangesSweepJob {
 /// One row's identity for confirmation: `(id, updated_at)`.
 type RowKey = (String, String);
 
-/// Rows a pass judged clean — the confirmation input of the next pass.
-pub(crate) type CleanRows = HashSet<RowKey>;
+/// Rows a pass judged clean, mapped to the monotonic instant each row was
+/// first observed clean in the current streak — the confirmation input of the
+/// next pass. Requiring `now - first_seen >= min_confirm_age` preserves the
+/// minimum confirmation window even if a job retries early (e.g. after a
+/// transient `finish_job` failure or lease loss).
+pub(crate) type CleanRows = HashMap<RowKey, Instant>;
 
 /// The result of one workspace prune.
 #[derive(Debug, Default)]
@@ -140,14 +151,22 @@ impl Services {
         workspace_id: &WorkspaceId,
         previously_clean: &CleanRows,
     ) -> Result<PruneOutcome> {
-        self.prune_stale_tracked_changes_fenced(workspace_id, previously_clean, None)
-            .await
+        self.prune_stale_tracked_changes_fenced(
+            workspace_id,
+            previously_clean,
+            Duration::ZERO,
+            Instant::now(),
+            None,
+        )
+        .await
     }
 
     async fn prune_stale_tracked_changes_fenced(
         &self,
         workspace_id: &WorkspaceId,
         previously_clean: &CleanRows,
+        min_confirm_age: Duration,
+        now: Instant,
         fence: Option<&LeaseFence>,
     ) -> Result<PruneOutcome> {
         let ws = self.store.get_workspace(workspace_id).await?;
@@ -205,25 +224,40 @@ impl Services {
                 return Ok(PruneOutcome::default());
             }
         };
-        let (confirmed, clean): (Vec<RowKey>, Vec<RowKey>) = rows
-            .into_iter()
-            .zip(states)
-            .filter(|(_, state)| *state == PathState::Clean)
-            .map(|(r, _)| (r.id, r.updated_at))
-            .partition(|key| previously_clean.contains(key));
-        let mut outcome = PruneOutcome {
-            deleted: 0,
-            clean: clean.into_iter().collect(),
-        };
-        if confirmed.is_empty() {
-            return Ok(outcome);
+        let mut confirmed = Vec::new();
+        let mut clean = CleanRows::new();
+        for (row, state) in rows.into_iter().zip(states) {
+            if state != PathState::Clean {
+                continue;
+            }
+            let key = (row.id, row.updated_at);
+            match previously_clean.get(&key) {
+                Some(&first_seen)
+                    if now.saturating_duration_since(first_seen) >= min_confirm_age =>
+                {
+                    confirmed.push(key);
+                }
+                Some(&first_seen) => {
+                    // Clean again, but the minimum confirmation interval has
+                    // not elapsed yet (e.g. an early job retry): keep the
+                    // original observation instant without deleting yet.
+                    clean.insert(key, first_seen);
+                }
+                None => {
+                    clean.insert(key, now);
+                }
+            }
         }
+        let mut outcome = PruneOutcome { deleted: 0, clean };
         if fence.is_some_and(LeaseFence::is_fired) {
             tracing::info!(
                 workspace = %workspace_id.0,
                 "tracked-changes sweep: job lease lost before delete; skipping"
             );
             return Ok(PruneOutcome::default());
+        }
+        if confirmed.is_empty() {
+            return Ok(outcome);
         }
         outcome.deleted = self
             .store
@@ -252,6 +286,8 @@ impl Services {
     pub(crate) async fn sweep_stale_tracked_changes(
         &self,
         memory: &mut HashMap<WorkspaceId, CleanRows>,
+        min_confirm_age: Duration,
+        now: Instant,
         fence: Option<&LeaseFence>,
     ) -> u64 {
         let workspaces = match self
@@ -266,13 +302,17 @@ impl Services {
             }
         };
         let mut previous = std::mem::take(memory);
+        let mut next = HashMap::new();
+        let mut interrupted = false;
         let mut total = 0;
         for workspace_id in workspaces {
             if self.settings_tasks.is_closed() {
+                interrupted = true;
                 break;
             }
             if fence.is_some_and(LeaseFence::is_fired) {
                 tracing::info!("tracked-changes sweep: job lease lost mid-run; stopping");
+                interrupted = true;
                 break;
             }
             let services = self.clone();
@@ -283,17 +323,24 @@ impl Services {
                 self.store_tasks
                     .spawn_draining(intent_store::inherit_lease_write_guards(async move {
                         services
-                            .prune_stale_tracked_changes_fenced(&id, &prior, task_fence.as_ref())
+                            .prune_stale_tracked_changes_fenced(
+                                &id,
+                                &prior,
+                                min_confirm_age,
+                                now,
+                                task_fence.as_ref(),
+                            )
                             .await
                     }))
             else {
+                interrupted = true;
                 break;
             };
             match prune.await {
                 Ok(Ok(outcome)) => {
                     total += outcome.deleted;
                     if !outcome.clean.is_empty() {
-                        memory.insert(workspace_id, outcome.clean);
+                        next.insert(workspace_id, outcome.clean);
                     }
                 }
                 Ok(Err(e)) => tracing::warn!(
@@ -301,8 +348,17 @@ impl Services {
                     error = %e,
                     "tracked-changes sweep: workspace prune failed"
                 ),
-                Err(_) => break,
+                Err(_) => {
+                    interrupted = true;
+                    break;
+                }
             }
+        }
+        if !interrupted
+            && !self.settings_tasks.is_closed()
+            && !fence.is_some_and(LeaseFence::is_fired)
+        {
+            *memory = next;
         }
         total
     }
@@ -330,6 +386,12 @@ fn take_before_scan_hook(workspace_id: &WorkspaceId) -> Option<BeforeScanHook> {
     let mut hooks = BEFORE_SCAN_HOOKS.lock().unwrap();
     let at = hooks.iter().position(|(id, _)| id == workspace_id)?;
     Some(hooks.remove(at).1)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_before_scan_hooks(workspace_ids: &[&WorkspaceId]) {
+    let mut hooks = BEFORE_SCAN_HOOKS.lock().unwrap();
+    hooks.retain(|(id, _)| !workspace_ids.contains(&id));
 }
 
 #[cfg(test)]
